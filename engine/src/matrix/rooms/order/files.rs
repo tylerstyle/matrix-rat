@@ -378,6 +378,10 @@ async fn a_voice_message_is_never_called_by_the_name_of_its_file() {
 
 /// Begins to send a big file, which goes around the send queue.
 fn begins(attempt: u32) -> MatrixCmd {
+    answers_with_a_big_file(attempt, BOBS)
+}
+
+fn answers_with_a_big_file(attempt: u32, to: &str) -> MatrixCmd {
     MatrixCmd::BigUpload(BigUploadCmd::Start {
         metadata: Metadata::Keep,
         upload: 4,
@@ -385,7 +389,7 @@ fn begins(attempt: u32) -> MatrixCmd {
         room_id: ROOM.to_owned(),
         file: PickedFile::from_bytes("big.pdf", "application/pdf", vec![7; 5_000]),
         caption: Some(text("a caption")),
-        reply_to: Some(BOBS.to_owned()),
+        reply_to: Some(to.to_owned()),
     })
 }
 
@@ -476,4 +480,31 @@ async fn a_big_file_that_is_begun_anew_is_sent_once() {
     let taken = stage.took_no_more_than(2).await;
     assert_eq!(taken[0]["body"], "first this");
     assert_eq!(taken[1]["filename"], "big.pdf");
+}
+
+/// A big file is cancelled, or begun anew, while its message waits for the server to send what it
+/// answers. Nothing waits for that any more, neither what is sent next nor the file itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_waits_behind_a_big_file_that_was_cancelled() {
+    let limits = Limits {
+        original: Duration::from_secs(60),
+        ..Limits::default()
+    };
+    for again in [false, true] {
+        let mut stage = Stage::open().await;
+        stage.timelines.lanes.set_limits(limits);
+        let command = answers_with_a_big_file(1, NEVER);
+        stage.timelines.handle_in_session(command).await;
+        stage.uploaded(1).await;
+        let next = if again {
+            begins(2)
+        } else {
+            MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 4 })
+        };
+        stage.timelines.handle_in_session(next).await;
+        stage.timelines.handle_in_session(says(THEN)).await;
+        let taken = stage.took_no_more_than(1 + usize::from(again)).await;
+        let texts = taken.iter().filter(|text| text["body"] == THEN).count();
+        assert_eq!(texts, 1, "{taken:?}");
+    }
 }

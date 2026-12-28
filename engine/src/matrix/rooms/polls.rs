@@ -179,7 +179,7 @@ mod tests {
 
     use super::super::tests::{fake_client_with_cache, live_timelines_of, timeline_where};
     use super::{Message, STILL_WAITING, UnstablePollStartEventContent};
-    use crate::matrix::lanes::{Answer, Turn};
+    use crate::matrix::lanes::{Answer, Rest, Turn};
     use crate::matrix::spaces::fake;
     use crate::matrix::{MatrixCmd, MatrixEvent};
     use crate::model::PollInfo;
@@ -550,7 +550,10 @@ mod tests {
             turn.ready(tokio::time::sleep(long)).await;
         };
         let room = <&RoomId>::try_from(ROOM).unwrap();
-        stage.timelines.lanes.push(room, None, 1, file, reads);
+        stage
+            .timelines
+            .lanes
+            .push(room, None, Rest::of(1), file, reads);
         stage.vote("b").await;
         stage.end().await;
         tokio::time::sleep(long / 2).await;

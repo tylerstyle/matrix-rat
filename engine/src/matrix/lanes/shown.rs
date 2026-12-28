@@ -121,12 +121,17 @@ impl Lanes {
         if !left.is_zero() {
             return (Some(left), None);
         }
-        let mut messages = vec![(first.root.clone(), first.messages)];
-        for piece in waiting {
-            match messages.iter_mut().find(|(root, _)| *root == piece.root) {
-                Some((_, n)) => *n += piece.messages,
-                None => messages.push((piece.root.clone(), piece.messages)),
+        let mut messages: Vec<(Option<String>, usize)> = Vec::new();
+        let behind = waiting.iter().map(|piece| (&piece.root, &piece.rest));
+        for (root, rest) in std::iter::once((&first.root, &first.rest)).chain(behind) {
+            match messages.iter_mut().find(|(other, _)| other == root) {
+                Some((_, n)) => *n += rest.left(),
+                None if rest.left() == 0 => {}
+                None => messages.push((root.clone(), rest.left())),
             }
+        }
+        if messages.is_empty() {
+            return (None, None);
         }
         let waiting = Waiting {
             messages,

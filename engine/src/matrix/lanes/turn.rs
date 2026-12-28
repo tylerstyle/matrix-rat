@@ -9,16 +9,18 @@ use matrix_sdk::Room;
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use tokio::sync::watch;
 
-use super::{Answer, Lanes, Limits, Step, Why};
+use super::{Answer, Lanes, Limits, Rest, Step, Why};
 use crate::matrix::rooms;
 use crate::rt;
 use crate::time::Instant;
 
 /// What a piece can do once it is the first in its lane. Whatever waits here ends with the
-/// session, and then the piece has nothing more to do: its answer is right as it is.
+/// session, or when the user has taken out all that was to be sent, and then the piece has nothing
+/// more to do: its answer is right as it is.
 pub(in crate::matrix) struct Turn {
     lanes: Lanes,
     room: OwnedRoomId,
+    rest: Rest,
     stopped: watch::Receiver<bool>,
     /// What is left of [`Limits::original`].
     loads_for: Duration,
@@ -26,11 +28,12 @@ pub(in crate::matrix) struct Turn {
 
 impl Turn {
     /// The turn of the first piece in the lane of `room`.
-    pub(super) fn new(lanes: &Lanes, room: &RoomId) -> Self {
+    pub(super) fn new(lanes: &Lanes, room: &RoomId, rest: Rest) -> Self {
         Self {
             stopped: lanes.shared.stopped.subscribe(),
             lanes: lanes.clone(),
             room: room.to_owned(),
+            rest,
             loads_for: lanes.limits.original,
         }
     }
@@ -46,16 +49,16 @@ impl Turn {
 
     /// One message of it is with the send queue, or will not be sent, and the others wait on.
     pub(in crate::matrix) fn one_done(&self) {
-        self.lanes.first(&self.room, |first| {
-            first.messages = first.messages.saturating_sub(1);
-        });
+        self.lanes.first(&self.room, |first| first.rest.less());
     }
 
-    /// Does `work`, which sends nothing and may be given up. `None` if the session has stopped.
+    /// Does `work`, which sends nothing and may be given up. `None` if the session has stopped, or
+    /// if nothing is left to be sent.
     pub(in crate::matrix) async fn ready<T>(&mut self, work: impl Future<Output = T>) -> Option<T> {
         tokio::select! {
             biased;
             () = has_stopped(&mut self.stopped) => None,
+            () = self.rest.none_left() => None,
             made = work => Some(made),
         }
     }
@@ -109,7 +112,7 @@ impl Turn {
 
     /// Waits until something may go into the send queue of `room`: the worker may write, the
     /// list of members was looked at that it is encrypted for, and nobody holds the store of the
-    /// queue. `None` if the session has stopped.
+    /// queue. `None` as in [`Self::ready`].
     ///
     /// The deletion of a message that was on its way holds that store for as long as the server
     /// takes to answer, minutes maybe. Whoever waited for it in the middle of writing could not be

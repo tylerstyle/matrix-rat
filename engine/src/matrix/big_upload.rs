@@ -41,7 +41,7 @@ use matrix_sdk_base::crypto::AttachmentEncryptor;
 use matrix_sdk_ui::timeline::Timeline;
 use tokio::sync::oneshot;
 
-use super::lanes::{Answer, Lanes, Turn};
+use super::lanes::{Answer, Lanes, Rest, Turn};
 use super::rooms::to_send::placed;
 use super::{MatrixEvent, on_server};
 use crate::files::PickedFile;
@@ -232,6 +232,21 @@ struct Running {
     attempt: u32,
     task: rt::AbortHandle,
     control: Arc<Control>,
+    /// Of its message, in the lane of its room.
+    rest: Rest,
+}
+
+impl Running {
+    /// Stops it, if that still can be done, and says whether its message went to the send queue
+    /// (see [`Control::cancel`]). It does not wait in its lane any longer, nor holds it up.
+    fn stop(&self, lanes: &Lanes) -> Option<bool> {
+        let sent = self.control.cancel()?;
+        if !sent {
+            self.task.abort();
+            lanes.take_out(&self.rest);
+        }
+        Some(sent)
+    }
 }
 
 impl BigUploads {
@@ -257,9 +272,7 @@ impl BigUploads {
             !running.task.is_finished() || running.control.step() == Step::Queued
         });
         if let Some(earlier) = self.running.remove(&command.upload) {
-            // Also what may wait in the lane of its room.
-            earlier.control.cancel();
-            earlier.task.abort();
+            earlier.stop(&lanes);
         }
         let client = self.client.clone();
         let events = self.events.clone();
@@ -276,8 +289,9 @@ impl BigUploads {
             })
             .await;
         let control = Arc::new(Control::default());
+        let rest = Rest::of(1);
         let task = self.tasks.spawn({
-            let control = Arc::clone(&control);
+            let (control, rest) = (Arc::clone(&control), rest.clone());
             async move {
                 let tell = |state| {
                     let _ = events.send(update(upload, attempt, state));
@@ -287,7 +301,7 @@ impl BigUploads {
                     &timeline,
                     command,
                     &tell,
-                    &control,
+                    (&control, rest),
                     (&lanes, &events, &under_way),
                 )
                 .await;
@@ -317,6 +331,7 @@ impl BigUploads {
                 attempt,
                 task,
                 control,
+                rest,
             },
         );
     }
@@ -333,19 +348,16 @@ impl BigUploads {
     /// sent. Answers whether its message went to the queue; for one whose message is
     /// being handed to it right now, its task answers once that is done. Either way the
     /// user is done with it: it is no longer noted as under way.
-    pub async fn cancel(&mut self, upload: u64) {
+    pub(super) async fn cancel(&mut self, upload: u64, lanes: &Lanes) {
         let Some(running) = self.running.get(&upload) else {
             // Never started, or ended without a message (a failed one put away).
             self.cancelled(upload, 0, false);
             self.under_way.forget(upload).await;
             return;
         };
-        let Some(sent) = running.control.cancel() else {
+        let Some(sent) = running.stop(lanes) else {
             return;
         };
-        if !sent {
-            running.task.abort();
-        }
         let attempt = running.attempt;
         self.running.remove(&upload);
         self.cancelled(upload, attempt, sent);
@@ -992,7 +1004,7 @@ async fn send(
     timeline: &Arc<Timeline>,
     command: Started,
     tell: &impl Fn(BigUploadState),
-    control: &Arc<Control>,
+    (control, rest): (&Arc<Control>, Rest),
     (lanes, events, under_way): (&Lanes, &crate::matrix::MatrixEventTx, &UnderWay),
 ) -> Result<Option<BigUploadState>, String> {
     let room = timeline.room();
@@ -1104,7 +1116,7 @@ async fn send(
     };
     let unsure = move || update(upload, attempt, BigUploadState::Unsure);
     let answer = Answer::elsewhere_or(events.clone(), unsure);
-    lanes.push(room.room_id(), command.thread, 1, answer, piece);
+    lanes.push(room.room_id(), command.thread, rest, answer, piece);
     match was_queued.await {
         Ok(ended) => ended,
         Err(_) if control.unsure() => Ok(None),
@@ -2557,6 +2569,7 @@ mod tests {
                     attempt: 2,
                     task,
                     control,
+                    rest: Rest::of(1),
                 },
             );
             ended
@@ -2565,11 +2578,13 @@ mod tests {
             Ok(MatrixEvent::BigUpload(update)) => Some((update.upload, update.state)),
             _ => None,
         };
+        let (events, _) = crate::matrix::matrix_event_channel();
+        let lanes = Lanes::new(events, Default::default(), Default::default());
         let on_its_way = add(&mut uploads, 1, Step::Uploading);
         let queued = add(&mut uploads, 2, Step::Queued);
         add(&mut uploads, 3, Step::Queueing { cancel: false });
 
-        uploads.cancel(1).await;
+        uploads.cancel(1, &lanes).await;
         assert_eq!(
             answer(),
             Some((1, BigUploadState::Cancelled { sent: false }))
@@ -2583,7 +2598,7 @@ mod tests {
         );
         assert!(!uploads.running.contains_key(&1));
 
-        uploads.cancel(2).await;
+        uploads.cancel(2, &lanes).await;
         assert_eq!(
             answer(),
             Some((2, BigUploadState::Cancelled { sent: true }))
@@ -2593,13 +2608,13 @@ mod tests {
         }
         assert!(!queued.load(std::sync::atomic::Ordering::SeqCst));
 
-        uploads.cancel(9).await;
+        uploads.cancel(9, &lanes).await;
         assert_eq!(
             answer(),
             Some((9, BigUploadState::Cancelled { sent: false }))
         );
 
-        uploads.cancel(3).await;
+        uploads.cancel(3, &lanes).await;
         assert_eq!(answer(), None, "its task answers");
         assert_eq!(
             uploads.running[&3].control.step(),
@@ -2635,6 +2650,7 @@ mod tests {
                     attempt: 1,
                     task,
                     control,
+                    rest: Rest::of(1),
                 },
             );
             uploads
@@ -2708,6 +2724,7 @@ mod tests {
                 attempt: 1,
                 task,
                 control,
+                rest: Rest::of(1),
             },
         );
         uploads.stop().await;
@@ -2747,6 +2764,7 @@ mod tests {
                     attempt: 1,
                     task,
                     control,
+                    rest: Rest::of(1),
                 },
             );
             uploads

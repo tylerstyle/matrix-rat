@@ -14,6 +14,9 @@
 //! whatever becomes of it. Nothing here is aborted from outside: a piece ends by itself when the
 //! session does, also where nobody can wait for it (a worker that crashes).
 //!
+//! The user may take out what waits: a file, or a big upload whose message waits here. Then it
+//! is gone from its lane at once ([`Lanes::take_out`]), and nothing waits for it.
+//!
 //! Here is the order. What a piece may do in its turn is in [`turn`], what it says in the end in
 //! [`answer`], and what the user is told while it waits in [`shown`].
 
@@ -119,7 +122,7 @@ struct Lane {
 struct First {
     root: Option<String>,
     since: Instant,
-    messages: usize,
+    rest: Rest,
     step: Step,
     /// [`Answer::alone`].
     alone: bool,
@@ -130,12 +133,37 @@ type Work = Box<dyn FnOnce(Turn, Answer) -> BoxFuture<'static, ()> + Send>;
 #[cfg(target_family = "wasm")]
 type Work = Box<dyn FnOnce(Turn, Answer) -> BoxFuture<'static, ()>>;
 
+/// How many messages of a piece are still to be sent. Whoever puts it into a lane can keep this,
+/// for [`Lanes::take_out`].
+#[derive(Clone)]
+pub(super) struct Rest(Arc<watch::Sender<usize>>);
+
+impl Rest {
+    pub(super) fn of(messages: usize) -> Self {
+        Self(Arc::new(watch::Sender::new(messages)))
+    }
+
+    /// One less.
+    fn less(&self) {
+        self.0.send_modify(|left| *left = left.saturating_sub(1));
+    }
+
+    pub(super) fn left(&self) -> usize {
+        *self.0.borrow()
+    }
+
+    /// Ends when none is left.
+    async fn none_left(&self) {
+        let _ = self.0.subscribe().wait_for(|left| *left == 0).await;
+    }
+}
+
 /// Something to be sent, and the answer it owes.
 struct Piece {
     /// The thread it goes to.
     root: Option<String>,
     since: Instant,
-    messages: usize,
+    rest: Rest,
     answer: Answer,
     work: Work,
 }
@@ -208,12 +236,12 @@ impl Lanes {
 
     /// Puts `work` into the lane of `room`, behind what is there. Nothing is waited for here: the
     /// order is the one of the calls. `answer` comes back to `work` when its turn has come, which
-    /// is over when `work` is. It is `messages` to the user, in the thread `root` if there is one.
+    /// is over when `work` is. It is `rest` to the user, in the thread `root` if there is one.
     pub(super) fn push<F, Fut>(
         &self,
         room: &RoomId,
         root: Option<String>,
-        messages: usize,
+        rest: Rest,
         answer: Answer,
         work: F,
     ) where
@@ -224,7 +252,7 @@ impl Lanes {
         let mut piece = Piece {
             root,
             since: Instant::now(),
-            messages,
+            rest,
             answer,
             work,
         };
@@ -253,6 +281,29 @@ impl Lanes {
         drop(rt::spawn(self.clone().run(room.to_owned(), changed)));
     }
 
+    /// The user has taken out one message of the piece that has `rest`, and it is not being written
+    /// yet. A piece with nothing left goes without a word, and at once: it waits no longer for its
+    /// turn, nor for anything in it ([`Turn::ready`]).
+    pub(super) fn take_out(&self, rest: &Rest) {
+        let mut gone = None;
+        {
+            let mut rooms = self.rooms();
+            rest.less();
+            for lane in rooms.values_mut() {
+                lane.changed.notify_one();
+                let is_it = |piece: &Piece| Arc::ptr_eq(&piece.rest.0, &rest.0);
+                if rest.left() == 0
+                    && let Some(at) = lane.waiting.iter().position(is_it)
+                {
+                    gone = lane.waiting.remove(at);
+                }
+            }
+        }
+        if let Some(piece) = gone {
+            piece.answer.done();
+        }
+    }
+
     /// The next piece in the lane of `room`. An empty lane goes.
     fn next(&self, room: &RoomId) -> Option<Piece> {
         let mut rooms = self.rooms();
@@ -261,7 +312,7 @@ impl Lanes {
             lane.first = Some(First {
                 root: next.root.clone(),
                 since: next.since,
-                messages: next.messages,
+                rest: next.rest.clone(),
                 step: Step::Opening,
                 alone: next.answer.is_alone(),
             });
@@ -288,8 +339,9 @@ impl Lanes {
     }
 
     async fn work_through(&self, room: &RoomId) {
-        while let Some(Piece { answer, work, .. }) = self.next(room) {
-            let turn = Turn::new(self, room);
+        while let Some(piece) = self.next(room) {
+            let (answer, work) = (piece.answer, piece.work);
+            let turn = Turn::new(self, room, piece.rest);
             // One that panics has answered as it was dropped, and the next one goes on.
             crate::reply_guard::run_or_reply_on_panic(
                 "lanes::piece",

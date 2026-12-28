@@ -5,7 +5,7 @@ use matrix_sdk::Client;
 use matrix_sdk::ruma::RoomId;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Answer, Lanes, Limits, Step, Turn, Waiting, Why};
+use super::{Answer, Lanes, Limits, Rest, Step, Turn, Waiting, Why};
 use crate::matrix::late_members::LateMembers;
 use crate::matrix::left::{LeftRooms, testing::Server};
 use crate::matrix::{
@@ -84,7 +84,8 @@ impl Stage {
                 answer.give(MatrixEvent::TextQueued(send));
             }
         };
-        self.lanes.push(room, None, 1, self.answer(send), work);
+        self.lanes
+            .push(room, None, Rest::of(1), self.answer(send), work);
     }
 
     /// The next `n` answers.
@@ -195,7 +196,9 @@ async fn a_piece_that_panics_is_answered_and_the_next_goes_on() {
             .await
             .unwrap_or(())
     };
-    stage.lanes.push(id(HERE), None, 1, stage.answer(1), work);
+    stage
+        .lanes
+        .push(id(HERE), None, Rest::of(1), stage.answer(1), work);
     stage.writes(2, HERE, async { panic!("synthetic panic in the write") });
     stage.writes(3, HERE, async {});
     // Of the second it is not known what the queue has.
@@ -213,7 +216,9 @@ async fn a_stop_gives_up_what_is_made_ready_at_once_and_what_waits_behind_it_fir
         let made = turn.ready(std::future::pending::<()>()).await;
         assert!(made.is_none());
     };
-    stage.lanes.push(id(HERE), None, 1, stage.answer(1), work);
+    stage
+        .lanes
+        .push(id(HERE), None, Rest::of(1), stage.answer(1), work);
     stage.writes(2, HERE, async {});
     stage.writes(3, HERE, async {});
     begun.await.unwrap();
@@ -422,7 +427,7 @@ async fn what_waits_for_a_moment_is_told_with_its_number_and_its_reason() {
     let root = Some(THREAD.to_owned());
     stage
         .lanes
-        .push(id(HERE), root.clone(), 3, stage.answer(4), files);
+        .push(id(HERE), root.clone(), Rest::of(3), stage.answer(4), files);
     let waiting = |messages: &[(Option<&str>, usize)], first: &Option<String>, step| Waiting {
         messages: messages
             .iter()
@@ -478,7 +483,7 @@ async fn all_that_one_piece_loads_has_one_limit_together() {
         let _ = tell.send((first, second));
         answer.done();
     };
-    stage.lanes.push(id(HERE), None, 1, answer, work);
+    stage.lanes.push(id(HERE), None, Rest::of(1), answer, work);
     let (first, second) = told.await.unwrap();
     assert!(first.unwrap().is_ok());
     let why = second.unwrap().unwrap_err().to_string();
@@ -504,4 +509,61 @@ async fn what_a_stop_gives_up_is_not_said_to_wait_any_more() {
     assert_eq!(waiting.messages, [(None, 1)]);
     go.send(()).unwrap();
     assert_eq!(stage.waits().await, None);
+}
+
+/// The user cancels a big upload whose message waits, or a file of several. Nobody waits for it any
+/// more: not behind another one, and not while it asks the server for something.
+#[tokio::test]
+async fn what_the_user_takes_out_leaves_its_lane_at_once() {
+    let mut stage = Stage::new().await;
+    // Its turn has come, and it would go on for ever.
+    let loads = |mut turn: Turn, _answer: Answer| async move {
+        turn.load("it", std::future::pending::<anyhow::Result<()>>())
+            .await;
+    };
+    let limits = stage.lanes.limits;
+    stage.lanes.set_limits(Limits {
+        original: Duration::from_secs(60),
+        ..limits
+    });
+    let (first, second) = (Rest::of(1), Rest::of(3));
+    let nothing = || Answer::elsewhere(stage.events.clone());
+    let push = |rest: &Rest| {
+        let rest = rest.clone();
+        stage.lanes.push(id(HERE), None, rest, nothing(), loads);
+    };
+    push(&first);
+    push(&second);
+    stage.writes(3, HERE, async {});
+    let waiting = stage.waits().await.expect("all wait");
+    assert_eq!(waiting.messages, [(None, 5)]);
+
+    // One of three files, and then the others.
+    stage.lanes.take_out(&second);
+    let waiting = stage.waits().await.expect("the others wait");
+    assert_eq!(waiting.messages, [(None, 4)]);
+    stage.lanes.take_out(&second);
+    stage.lanes.take_out(&second);
+    let count = |stage: &Stage| {
+        let rooms = stage.lanes.rooms();
+        rooms.get(id(HERE)).map_or(0, |lane| lane.waiting.len())
+    };
+    assert_eq!(count(&stage), 1, "only the text waits behind the first");
+    stage.lanes.take_out(&first);
+    assert_eq!(stage.hears(1).await, ["3 sent"]);
+    stage.lanes.empty().await;
+    // Something may have been taken out before it came to its lane.
+    push_gone(&stage).await;
+}
+
+async fn push_gone(stage: &Stage) {
+    let gone = Rest::of(1);
+    stage.lanes.take_out(&gone);
+    let (tell, told) = oneshot::channel();
+    let work = |mut turn: Turn, _answer: Answer| async move {
+        let _ = tell.send(turn.ready(std::future::pending::<()>()).await);
+    };
+    let nothing = Answer::elsewhere(stage.events.clone());
+    stage.lanes.push(id(HERE), None, gone, nothing, work);
+    assert_eq!(told.await, Ok(None));
 }
