@@ -2104,17 +2104,11 @@ impl Manager {
                         MEMBERS_TIMEOUT.saturating_add(STEPS),
                         "the direct-chat setting was changed",
                     ),
-                    move |_, room| async move {
+                    move |client, room| async move {
                         const WHAT: &str = "update the direct-chat setting";
                         let people = if direct {
-                            let members = room.members(RoomMemberships::ACTIVE);
-                            let members = rt::timeout(MEMBERS_TIMEOUT, members).await;
                             // Nothing was sent yet: it could not be done.
-                            let members = members.map_err(|_| requests::late(WHAT))?;
-                            let members = members.map_err(|err| failed(WHAT, &err).could_not())?;
-                            let ids = members.iter().map(|member| member.user_id());
-                            let others = ids.filter(|&id| id != room.own_user_id());
-                            let others: Vec<_> = others.map(ToString::to_string).collect();
+                            let others = others_in(&client, &room, WHAT).await?;
                             if others.is_empty() {
                                 return Err(ALONE.into());
                             }
@@ -3496,6 +3490,52 @@ async fn fetch_member_events(
 
 async fn server_members(client: &Client, room: &Room) -> Result<ServerMembers, String> {
     fetch_member_events(client, room, None).await
+}
+
+/// Who is in `room` or invited, as the server says it now. `None` if it does not, or sends a list
+/// that lacks us, which is none.
+async fn people_now(client: &Client, room: &Room) -> Option<Vec<OwnedUserId>> {
+    let members = rt::timeout(STEP, server_members(client, room)).await;
+    let entries = members.ok()?.ok()?.entries.into_iter();
+    let there = entries.filter(|entry| match entry.status {
+        EntryStatus::Joined | EntryStatus::Invited => true,
+        EntryStatus::Banned => false,
+    });
+    let there: Vec<_> = there.map(|entry| entry.user).collect();
+    there
+        .iter()
+        .any(|id| id == room.own_user_id())
+        .then_some(there)
+}
+
+/// Who is in `room` or invited, beside us, to do `what` with them.
+///
+/// Also where the store's list counts as whole the server is asked: who was invited a moment ago
+/// is not on it before the sync has told of them. Without an answer that list has to do.
+async fn others_in(
+    client: &Client,
+    room: &Room,
+    what: &'static str,
+) -> Result<Vec<String>, String> {
+    let ask = room.are_members_synced() && room.active_members_count() <= MAX_MEMBERS;
+    let now = if ask {
+        people_now(client, room).await
+    } else {
+        None
+    };
+    let there = match now {
+        Some(there) => there,
+        None => {
+            // (This asks the server if the store's list does not count as whole.)
+            let members = room.members(RoomMemberships::ACTIVE);
+            let members = rt::timeout(MEMBERS_TIMEOUT, members).await;
+            let members = members.map_err(|_| requests::late(what))?;
+            let members = members.map_err(|err| failed(what, &err).could_not())?;
+            members.iter().map(|m| m.user_id().to_owned()).collect()
+        }
+    };
+    let others = there.iter().filter(|&id| id != room.own_user_id());
+    Ok(others.map(ToString::to_string).collect())
 }
 
 async fn server_knocks(client: &Client, room: &Room) -> Result<Vec<RawKnock>, String> {
@@ -5736,6 +5776,75 @@ pub(super) mod tests {
         assert_eq!(result, Err(ALONE.to_owned()));
         assert_eq!(account.sent(), Vec::<serde_json::Value>::new());
         manager.stop();
+    }
+
+    /// Bob was invited a moment ago, and Carol went, but no sync has told of it: the store's list
+    /// counts as whole, and has neither. If the server does not say who is in the room, or sends
+    /// what is no list, that of the store has to do.
+    #[tokio::test]
+    async fn a_chat_is_a_direct_one_with_whoever_is_in_it_by_the_server() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::matrix::spaces::fake::{self, Reply};
+
+        let member = |user: &str, membership: &str| {
+            let content = serde_json::json!({ "membership": membership });
+            fake::state("m.room.member", user, content)
+        };
+        let list = |people: &[(&str, &str)]| {
+            let people = people.iter().map(|(user, membership)| {
+                let mut event = member(user, membership);
+                event["room_id"] = CHAT.into();
+                event
+            });
+            let chunk: Vec<_> = people.collect();
+            Reply::Json(serde_json::json!({ "chunk": chunk }).to_string())
+        };
+        let (bob, carol) = ("@bob:localhost", "@carol:localhost");
+        let before = [(fake::ME, "join"), (carol, "join")];
+        let now = [(fake::ME, "join"), (carol, "leave"), (bob, "invite")];
+        let broken = r#"{"errcode":"M_UNKNOWN","error":"broken"}"#.to_owned();
+        for (answer, with) in [
+            (list(&now), bob),
+            (Reply::Status(400, broken), carol),
+            (list(&[(bob, "join")]), carol),
+        ] {
+            let members = Arc::new(Mutex::new(list(&before)));
+            let says = members.clone();
+            let server = fake::Server::answering(
+                serde_json::json!({ "join": { CHAT: fake::joined(false, Vec::new()) } }),
+                Box::new(move |request| {
+                    let asked = request.path.ends_with("/members");
+                    asked.then(|| says.lock().unwrap().clone())
+                }),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            let room = client.get_room(CHAT.try_into().unwrap()).unwrap();
+            room.sync_members().await.unwrap();
+            assert!(room.are_members_synced());
+            *members.lock().unwrap() = answer;
+
+            let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+            manager.handle(ManageCmd::SetDirect {
+                room_id: CHAT.to_owned(),
+                direct: true,
+            });
+            let ManageEvent::Done { result, .. } = next_manage(&mut received).await else {
+                panic!("no answer to the change");
+            };
+            assert_eq!(result, Ok(()));
+            let requests = server.requests();
+            let sent = requests.iter().filter(|request| request.method == "PUT");
+            let sent: Vec<serde_json::Value> = sent
+                .filter(|request| request.path.ends_with("/account_data/m.direct"))
+                .map(|request| serde_json::from_str(&request.body).unwrap())
+                .collect();
+            assert_eq!(sent, [serde_json::json!({ with: [CHAT] })]);
+            // The room's key goes on: its list did not count as missing in between.
+            assert!(room.are_members_synced());
+            manager.stop();
+        }
     }
 
     /// Nothing was sent by then, so there is nothing that is not known.
