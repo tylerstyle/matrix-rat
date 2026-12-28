@@ -26,6 +26,7 @@ use matrix_sdk_base::Room;
 use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::room_list_service::RoomListItem;
 
+use super::late_members::Saved;
 use super::left::LeftRooms;
 use crate::rt;
 use crate::text::{is_blank, sanitize_line};
@@ -258,9 +259,14 @@ impl Names {
         read().unwrap_or_else(|| room_display_name(room))
     }
 
-    /// The store has other people in `rooms` than before. [`Self::look`] is to follow.
-    pub fn told(&mut self, rooms: HashSet<OwnedRoomId>) {
-        self.again.extend(rooms);
+    /// The store has other people in the rooms that `saved` says than before; if it does not
+    /// say all of them, it may be any. [`Self::look`] is to follow.
+    pub fn told(&mut self, saved: Saved) {
+        self.again.extend(saved.rooms);
+        if saved.others {
+            let known = self.read.keys().chain(self.asked.keys());
+            self.again.extend(known.cloned());
+        }
     }
 
     /// Has the names read that the store can tell by now, those of the first `rooms` first.
@@ -617,6 +623,19 @@ mod tests {
         }
     }
 
+    /// Puts these member events of `room` into the store, and nobody hears of it.
+    async fn save(room: &matrix_sdk::Room, people: Vec<Value>) {
+        let mut changes = matrix_sdk::StateChanges::default();
+        let state = changes.state.entry(room.room_id().to_owned()).or_default();
+        let members = state.entry(StateEventType::RoomMember).or_default();
+        for person in people {
+            let who = person["state_key"].as_str().unwrap().to_owned();
+            members.insert(who, serde_json::from_value(person).unwrap());
+        }
+        let saved = room.client().state_store().save_changes(&changes).await;
+        saved.unwrap();
+    }
+
     /// Continuwuity tells of who comes and goes in the timeline alone. The SDK leaves that
     /// alone; the app saves it (`late_members`), and the SDK's name is older than the store.
     #[tokio::test(flavor = "multi_thread")]
@@ -624,24 +643,17 @@ mod tests {
         let (_server, client) = two_rooms().await;
         let chat = room(&client, CHAT);
         chat.sync_members().await.unwrap();
-        let save = async |people: Vec<Value>| {
-            let mut changes = matrix_sdk::StateChanges::default();
-            let state = changes.state.entry(chat.room_id().to_owned()).or_default();
-            let members = state.entry(StateEventType::RoomMember).or_default();
-            for person in people {
-                let who = person["state_key"].as_str().unwrap().to_owned();
-                members.insert(who, serde_json::from_value(person).unwrap());
-            }
-            let saved = client.state_store().save_changes(&changes).await;
-            saved.unwrap();
-        };
+        let save = async |people: Vec<Value>| save(&chat, people).await;
         let mut names = Names::default();
         let once = || std::iter::once(&*chat);
         names.look(once(), true);
         assert!(reads(&mut names).await);
         assert_eq!(names.of(&chat), "Bob Rat");
 
-        let told = || HashSet::from([chat.room_id().to_owned()]);
+        let told = || Saved {
+            rooms: HashSet::from([chat.room_id().to_owned()]),
+            others: false,
+        };
         let carl = || {
             vec![
                 member(BOB, "leave", "Bob Rat"),
@@ -689,6 +701,39 @@ mod tests {
         names.look(once(), false);
         assert!(reads(&mut names).await);
         assert_eq!(names.of(&chat), "Bob Rat");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_name_is_read_again_when_not_all_rooms_are_said_that_changed() {
+        let (_server, client) = two_rooms().await;
+        let rooms = [room(&client, CHAT), room(&client, GROUP)];
+        for room in &rooms {
+            room.sync_members().await.unwrap();
+        }
+        let all = || rooms.iter().map(|room| &**room);
+        let mut names = Names::default();
+        // The one was read, the other is being read.
+        names.look(all().take(1), true);
+        assert!(reads(&mut names).await);
+        names.look(all(), true);
+        for room in &rooms {
+            save(
+                room,
+                vec![member(BOB, "leave", ""), member(CARL, "invite", "Carla")],
+            )
+            .await;
+        }
+        names.told(Saved {
+            rooms: HashSet::new(),
+            others: true,
+        });
+        names.look(all(), false);
+        while !names.asked.is_empty() {
+            reads(&mut names).await;
+            names.look(all(), false);
+        }
+        assert_eq!(names.of(&rooms[0]), "Carla");
+        assert_eq!(names.of(&rooms[1]), "Carla, dora");
     }
 
     #[tokio::test(flavor = "multi_thread")]

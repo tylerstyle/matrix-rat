@@ -43,7 +43,7 @@ use matrix_sdk::deserialized_responses::{RawAnySyncOrStrippedState, TimelineEven
 use matrix_sdk::ruma::events::room::member::{MembershipState, SyncRoomMemberEvent};
 use matrix_sdk::ruma::events::{AnySyncStateEvent, StateEventType};
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId};
 use matrix_sdk::sync::{JoinedRoomUpdate, RoomUpdates, State as SyncState};
 use matrix_sdk::{Client, Room, RoomMemberships, StateChanges};
 use matrix_sdk_base::RoomInfoNotableUpdateReasons;
@@ -96,8 +96,26 @@ struct Known {
     compared: HashMap<OwnedRoomId, Option<(u64, u64)>>,
     /// The rooms written in since the room list went out of date.
     in_the_dark: HashSet<OwnedRoomId>,
-    /// The rooms of which somebody was saved, until somebody asks ([`LateMembers::saved`]).
-    saved: HashSet<OwnedRoomId>,
+    /// Until somebody asks ([`LateMembers::saved`]).
+    saved: Saved,
+}
+
+/// The rooms of which somebody was saved: `rooms`, at most [`ROOMS`] of them, and where that
+/// was too few also `others`, of which no more is known.
+#[derive(Default)]
+pub(super) struct Saved {
+    pub rooms: HashSet<OwnedRoomId>,
+    pub others: bool,
+}
+
+impl Saved {
+    fn add(&mut self, room: &RoomId) {
+        if self.rooms.len() < ROOMS {
+            self.rooms.insert(room.to_owned());
+        } else {
+            self.others |= !self.rooms.contains(room);
+        }
+    }
 }
 
 /// What an answer tells of a person: how they stand to the room, and the event that says so.
@@ -360,17 +378,17 @@ impl LateMembers {
             );
             return;
         }
-        self.known().saved.insert(room.room_id().to_owned());
+        self.known().saved.add(room.room_id());
         self.news.notify_one();
     }
 
     /// The rooms of which somebody was saved since this was asked last, as soon as there is
     /// one: the SDK called them after their members before that (see `names`).
-    pub(super) async fn saved(&self) -> HashSet<OwnedRoomId> {
+    pub(super) async fn saved(&self) -> Saved {
         loop {
-            let rooms = std::mem::take(&mut self.known().saved);
-            if !rooms.is_empty() {
-                return rooms;
+            let saved = std::mem::take(&mut self.known().saved);
+            if !saved.rooms.is_empty() {
+                return saved;
             }
             self.news.notified().await;
         }

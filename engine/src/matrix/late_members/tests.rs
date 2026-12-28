@@ -246,9 +246,30 @@ async fn who_waits_is_told_at_once_of_a_room_whose_people_changed() {
     hear(&late, &room, &answer(&[member_event(EVE, "invite")], &[])).await;
     let told = tokio::time::timeout(Duration::from_secs(10), waits).await;
     let told = told.expect("nobody was told").unwrap();
-    assert_eq!(told, HashSet::from([room.room_id().to_owned()]));
+    assert_eq!(told.rooms, HashSet::from([room.room_id().to_owned()]));
+    assert!(!told.others);
     // Told once.
-    assert!(late.known().saved.is_empty());
+    assert!(late.known().saved.rooms.is_empty());
+}
+
+/// So many rooms are remembered and no more, but whoever asks hears that there were others.
+#[tokio::test]
+async fn a_room_too_many_is_told_as_another_one() {
+    let (_server, room, late) =
+        stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
+    let rooms = (0..ROOMS).map(|n| format!("!r{n}:localhost").try_into().unwrap());
+    late.known().saved.rooms = rooms.collect();
+    for (person, told) in [(BOB, (ROOMS, true)), (EVE, (1, false))] {
+        hear(
+            &late,
+            &room,
+            &answer(&[member_event(person, "invite")], &[]),
+        )
+        .await;
+        let saved = tokio::time::timeout(Duration::from_secs(10), late.saved()).await;
+        let saved = saved.expect("nobody was told");
+        assert_eq!((saved.rooms.len(), saved.others), told);
+    }
 }
 
 /// The list was asked for before bob came, a message waits for it, and it arrives after him.
