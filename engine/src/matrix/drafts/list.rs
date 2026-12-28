@@ -77,17 +77,17 @@ impl List {
 
     /// Names `place`. Whether that changes the list.
     pub(in crate::matrix) fn add(&mut self, place: &Place) -> bool {
-        if self.places.contains(place) {
+        if self.names(place) {
             return false;
         }
         if self.places.len() >= MOST {
             let room = self.places.iter().position(|(_, thread)| thread.is_none());
             // (What is not named any more is to be asked for.)
-            self.rooms_asked = false;
+            let said_all = std::mem::take(&mut self.rooms_asked);
             self.made_room = true;
             match room {
                 Some(room) => drop(self.places.remove(room)),
-                None if place.1.is_none() => return false,
+                None if place.1.is_none() => return said_all,
                 None => drop(self.places.remove(0)),
             }
         }
@@ -132,10 +132,19 @@ pub struct Listed {
 
 #[derive(Default)]
 struct Known {
-    /// As it is in the store, but for places whose draft is gone. None until it is read.
+    /// As it is in the store. None until it is read.
     list: Option<List>,
-    /// The rooms still to be asked, where not all were.
-    rooms: Option<Vec<OwnedRoomId>>,
+    /// Where not all rooms were asked yet for a draft that no list names.
+    asking: Option<Asking>,
+}
+
+/// The rooms are asked bit by bit, and go on the list together in the end.
+#[derive(Default)]
+struct Asking {
+    /// Those still to be asked.
+    left: Vec<OwnedRoomId>,
+    /// Those of the others that have a draft.
+    found: Vec<Place>,
 }
 
 impl Known {
@@ -146,30 +155,39 @@ impl Known {
         self.list.as_mut().ok_or_else(|| anyhow!("no list"))
     }
 
-    /// Has the store name `place`.
-    async fn name(&mut self, store: &DynStateStore, place: &Place) -> Result<()> {
+    /// Does `change` to the list, and has the store keep it if that says that there is something
+    /// new. The only way to change it: if it cannot be written all is as before, here as in the
+    /// store, so that whoever comes next tries again.
+    async fn change(
+        &mut self,
+        store: &DynStateStore,
+        change: impl FnOnce(&mut List) -> bool,
+    ) -> Result<()> {
         let list = self.list(store).await?;
         let before = list.clone();
-        if !list.add(place) {
+        if !change(list) {
             return Ok(());
         }
         let written = list.write(store).await;
         if written.is_err() {
-            // The next draft there tries again.
             *list = before;
         }
         written
     }
 
+    /// Has the store name `place`.
+    async fn name(&mut self, store: &DynStateStore, place: &Place) -> Result<()> {
+        self.change(store, |list| list.add(place)).await
+    }
+
     /// Has the store name none of the places of which `gone` is true.
     async fn forget(&mut self, store: &DynStateStore, gone: impl Fn(&Place) -> bool) -> Result<()> {
-        let list = self.list(store).await?;
-        let before = list.places.len();
-        list.places.retain(|place| !gone(place));
-        match list.places.len() < before {
-            true => list.write(store).await,
-            false => Ok(()),
-        }
+        let forget = |list: &mut List| {
+            let before = list.places.len();
+            list.places.retain(|place| !gone(place));
+            list.places.len() < before
+        };
+        self.change(store, forget).await
     }
 }
 
@@ -258,7 +276,11 @@ impl Listed {
         until: Instant,
     ) -> Result<There> {
         let store = client.state_store();
-        let mut named = self.known.lock().await.list(store).await?.places.clone();
+        let mut known = self.known.lock().await;
+        let mut named = known.list(store).await?.places.clone();
+        // (Those that the calls before this one have found.)
+        named.extend(known.asking.iter().flat_map(|asking| asking.found.clone()));
+        drop(known);
         named.extend(also);
         let (mut seen, mut places) = (HashSet::new(), Vec::new());
         for place in named {
@@ -271,8 +293,11 @@ impl Listed {
             let is_one = super::ids(&place).is_ok();
             if is_one && !read_in(store, &place).await?.trim().is_empty() {
                 places.push(place);
-            } else if known.list(store).await?.names(&place) && !self.fenced() {
-                known.forget(store, |named| *named == place).await?;
+            } else if !self.fenced()
+                && let Err(err) = known.forget(store, |named| *named == place).await
+            {
+                // (Nothing is found there the next time either.)
+                tracing::warn!(why = %logsafe::kind_any(&err), "could not take a draft off the list");
             }
         }
         loop {
@@ -283,37 +308,61 @@ impl Listed {
             if Instant::now() >= until {
                 return Ok(There { places, all: false });
             }
-            if known.rooms.is_none() {
+            if known.asking.is_none() {
                 known.list(store).await?.made_room = false;
             }
-            let rooms = known.rooms.get_or_insert_with(|| {
+            let asking = known.asking.get_or_insert_with(|| {
                 let rooms = client.rooms().into_iter();
                 let rooms = rooms.filter(|room| may_have_one(room.state()));
-                rooms.map(|room| room.room_id().to_owned()).collect()
+                let left = rooms.map(|room| room.room_id().to_owned()).collect();
+                let found = Vec::new();
+                Asking { left, found }
             });
-            let Some(room) = rooms.last() else {
-                known.rooms = None;
-                let list = known.list(store).await?;
-                // One that was asked may have left the list meanwhile: the next call begins anew.
-                if list.made_room {
-                    return Ok(There { places, all: false });
-                }
-                list.rooms_asked = true;
-                if !self.fenced() {
-                    list.write(store).await?;
-                }
-                continue;
+            let Some(room) = asking.left.last() else {
+                let found = std::mem::take(&mut asking.found);
+                known.asking = None;
+                let all = self.all_were_asked(&mut known, store, found).await;
+                return Ok(There { places, all });
             };
             let place = (room.to_string(), None);
             let has_one = !read_in(store, &place).await?.trim().is_empty();
-            rooms.pop();
+            asking.left.pop();
             if has_one {
-                known.list(store).await?.add(&place);
+                asking.found.push(place.clone());
                 if !seen.contains(&place) {
                     places.push(place);
                 }
             }
         }
+    }
+
+    /// Every room was asked, and these have a draft: they go on the list. Whether these and all
+    /// others that it names are all there are.
+    async fn all_were_asked(
+        &self,
+        known: &mut Known,
+        store: &DynStateStore,
+        found: Vec<Place>,
+    ) -> bool {
+        let mut all = true;
+        if self.fenced() {
+            return all;
+        }
+        let ends = |list: &mut List| {
+            let mut more = false;
+            for place in &found {
+                more |= list.add(place);
+            }
+            // One that was asked may have left the list meanwhile, or now: the next call begins
+            // anew.
+            all = !list.made_room;
+            std::mem::replace(&mut list.rooms_asked, all) != all || more
+        };
+        if let Err(err) = known.change(store, ends).await {
+            // (So does it then.)
+            tracing::warn!(why = %logsafe::kind_any(&err), "could not list the drafts of the rooms");
+        }
+        all
     }
 }
 
@@ -371,8 +420,9 @@ pub(in crate::matrix) struct All {
     pub asked_to: Option<String>,
 }
 
-/// The drafts in the store of a session that has ended, each with its place: those of `also` and
-/// of the list, and then those of the rooms, as far as they can be asked until `until`.
+/// The drafts in the store of a session that has ended, each with its place: those of the list
+/// first, of which the app may have let go ([`waited::comes_back`]), then those of `also`, and then
+/// those of the rooms, as far as they can be asked until `until`.
 pub(in crate::matrix) async fn all_in(
     store: &DynStateStore,
     also: Vec<Place>,
@@ -380,8 +430,8 @@ pub(in crate::matrix) async fn all_in(
     until: Instant,
 ) -> Result<All> {
     let list = List::read(store).await?;
-    let mut named = also;
-    named.extend(list.places);
+    let mut named = list.places;
+    named.extend(also);
     let mut seen = HashSet::new();
     named.retain(|place| seen.insert(place.clone()));
     let (mut drafts, mut last) = match ask {
@@ -427,7 +477,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::matrix::drafts::write_in;
+    use crate::matrix::drafts::{testing, write_in};
     use crate::matrix::left::testing::Server;
 
     const ROOM: &str = "!drafts:localhost";
@@ -494,6 +544,9 @@ mod tests {
         list.rooms_asked = true;
         assert!(list.add(&thread(MOST)));
         assert!(!list.rooms_asked && !list.places.contains(&(id(0), None)));
+        list.rooms_asked = true;
+        let news = list.add(&(id(0), None));
+        assert!(news && !list.rooms_asked, "one is not named");
         assert!(
             !list.add(&(id(0), None)),
             "threads are not dropped for a room"
@@ -614,7 +667,7 @@ mod tests {
         keep(store, &thread, "of an older build").await;
         listed.found(store, &sent).await;
         listed.found(store, &thread).await;
-        assert_eq!(stored(&client).await.places, [thread.clone()]);
+        assert_eq!(stored(&client).await.places, std::slice::from_ref(&thread));
 
         let another_page = Arc::new(AtomicBool::new(true));
         listed.set_write_fence(another_page);
@@ -657,7 +710,7 @@ mod tests {
         // While they are being asked: that has to begin anew.
         {
             let mut known = listed.known.lock().await;
-            known.rooms = Some(Vec::new());
+            known.asking = Some(Asking::default());
             let list = known.list(store).await.expect("the list");
             list.rooms_asked = false;
             list.made_room = true;
@@ -667,6 +720,74 @@ mod tests {
         assert_eq!(there, (Vec::new(), false));
         let there = named(&listed, &client, Vec::new(), true).await;
         assert_eq!(there, (vec![other], true));
+    }
+
+    /// Where the list cannot be written, what is known of it here is what the store has: whoever
+    /// comes next tries again, and nobody goes by something that the next start does not know.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_that_cannot_be_written_stays_as_it_was() {
+        let client = session().await;
+        let store = client.state_store();
+        let (thread, other) = (place(ROOM, Some("$root:localhost")), place(OTHER, None));
+        let listed = Listed::default();
+        listed
+            .with(store, &thread, keep(store, &thread, "begun"))
+            .await;
+        keep(store, &other, "of an older build").await;
+        let known = async || {
+            let mut known = listed.known.lock().await;
+            known.list(store).await.expect("the list").clone()
+        };
+        let before = stored(&client).await;
+        assert!(known().await == before && !before.rooms_asked);
+        testing::refuse(store, &[("write", "list")]).await;
+
+        // All rooms were asked, and what was found is said. It is not known for the next time.
+        let there = named(&listed, &client, Vec::new(), true).await;
+        assert_eq!(there, (vec![thread.clone(), other.clone()], true));
+        assert!(known().await == before);
+        // Sent, and the place is still named.
+        let sent = async {
+            keep(store, &thread, "").await;
+            anyhow::Ok(())
+        };
+        listed.without(store, &thread, sent).await.expect("saved");
+        assert!(known().await == before);
+        let there = named(&listed, &client, Vec::new(), true).await;
+        assert_eq!(there, (vec![other.clone()], true));
+        assert!(known().await == before && stored(&client).await == before);
+
+        testing::refuse(store, &[]).await;
+        let there = named(&listed, &client, Vec::new(), true).await;
+        assert_eq!(there, (vec![other.clone()], true));
+        let now = stored(&client).await;
+        assert!(known().await == now && now.rooms_asked);
+        assert_eq!(now.places, [other]);
+    }
+
+    /// With more drafts than the list names not every room is on it: each look asks them all, and
+    /// those that found their place on it stay there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rooms_that_were_found_are_listed_though_not_all_have_a_place() {
+        let client = session().await;
+        let store = client.state_store();
+        let both = [place(ROOM, None), place(OTHER, None)];
+        for place in &both {
+            keep(store, place, "begun").await;
+        }
+        let mut list = List::default();
+        for n in 1..MOST {
+            let thread = place(ROOM, Some(&format!("$root{n}:localhost")));
+            keep(store, &thread, "begun").await;
+            list.add(&thread);
+        }
+        list.write(store).await.expect("saved");
+        let there = named(&Listed::default(), &client, Vec::new(), true).await;
+        assert_eq!((there.0.len(), there.1), (MOST + 1, false));
+        let listed = stored(&client).await;
+        assert_eq!(listed.places.len(), MOST);
+        assert_eq!(both.iter().filter(|room| listed.names(room)).count(), 1);
+        assert!(!listed.rooms_asked);
     }
 
     /// The store of a session that has ended: its list, the places the caller knows of, and all
@@ -698,7 +819,7 @@ mod tests {
             let places: Vec<Place> = drafts.into_iter().map(|(place, _)| place).collect();
             (places, asked_to)
         };
-        let three = vec![another.clone(), thread.clone(), place(ROOM, None)];
+        let three = vec![thread.clone(), place(ROOM, None), another.clone()];
         assert_eq!(all(Ask::All, soon()).await, (three.clone(), None));
 
         // A room that no list names is asked, unless that was done or there is no time. Then the

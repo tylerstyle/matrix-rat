@@ -260,7 +260,7 @@ mod tests {
             ];
             let (well, kept) = put(&client, &Firsts::default(), drafts).await;
             assert!(!well);
-            let both = vec![room.clone(), other.clone()];
+            let both = [room.clone(), other.clone()];
             let is_kept = refused_too == "mine";
             assert_eq!(kept, both[usize::from(!is_kept)..], "{does}, {below}");
             testing::refuse(client.state_store(), &[]).await;
