@@ -11276,7 +11276,8 @@ mod tests {
                 app.sidebar.filter.clear();
                 app.set_focus(Pane::Sidebar);
             };
-            let open: [(&str, &dyn Fn(&mut App, &mut Terminal<TestBackend>)); 3] = [
+            type Opens<'a> = &'a dyn Fn(&mut App, &mut Terminal<TestBackend>);
+            let open: [(&str, Opens); 3] = [
                 ("", &|app, _| app.perform(Action::FocusRoomFilter)),
                 ("", &|app, terminal| {
                     redraw(app, terminal);
