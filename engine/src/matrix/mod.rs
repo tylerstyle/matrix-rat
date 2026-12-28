@@ -4781,10 +4781,6 @@ impl Worker {
                             // A failure that came with this timer is the next branch's to
                             // tell (through `retry`), never as "sync error".
                             let state = sync.state().get();
-                            if matches!(state, State::Running) {
-                                // Its answer may have come while the state did not say so yet.
-                                keeper.outbox().tell(outbox::Input::Answered);
-                            }
                             if !matches!(state, State::Error(_)) {
                                 self.emit(MatrixEvent::Sync(sync_status(
                                     &state,
@@ -4818,7 +4814,7 @@ impl Worker {
                             }
                             break SessionEnd::Expired;
                         } else if let State::Error(err) = &state {
-                            keeper.outbox().tell(outbox::Input::Restarts);
+                            sync_has_ended(&keeper.outbox());
                             let why = sync_why(err);
                             let failed = retry.failed(why, crate::time::Instant::now());
                             tracing::warn!(
@@ -4893,15 +4889,13 @@ impl Worker {
                             }
                         } else {
                             match state {
-                                State::Running => {
-                                    retry.observed_running();
-                                    retry.silence.waits(crate::time::Instant::now());
-                                }
+                                State::Running => sync_runs(&mut retry, &keeper.outbox()),
                                 // Unexpected Idle / Terminated (e.g. a timed-out nudge or
                                 // pause stop finished late, after a `start()` that was a
                                 // no-op): schedule a restart through `retry` so sync never
                                 // stays parked (`L1`).
                                 State::Idle | State::Terminated => {
+                                    sync_has_ended(&keeper.outbox());
                                     retry.silence.over();
                                     retry.schedule_start(
                                         crate::time::Instant::now(),
@@ -5000,6 +4994,8 @@ impl Worker {
                                 door.resume(retry.starts());
                                 keeper.resume();
                             }
+                            // Who comes back expects what failed to be tried now.
+                            keeper.outbox().try_all();
                             let sync = sync.clone();
                             let started = sync_started.clone();
                             let (begun, has_begun) = tokio::sync::oneshot::channel();
@@ -5184,8 +5180,10 @@ impl Worker {
                                 });
                             } else {
                                 send_ops.enqueue(send_starter.clone().every_queue());
-                                keeper.outbox().try_all();
                             }
+                            // Who comes back expects what failed to be tried now. (Told after
+                            // `Restarts`: it is not to go before that is known.)
+                            keeper.outbox().try_all();
                         }
                     }
                     // The network goes before the requests on their way fail, and in the
@@ -5396,7 +5394,8 @@ impl Worker {
         if !matches!(end, SessionEnd::Abandoned) {
             let _ = rt::timeout(Duration::from_secs(2), stop_sync(&sync, &sync_started)).await;
         }
-        // (Until here, for a file sent right before quitting.)
+        // Not before this: `timelines.stop` gives what is still on its way into a queue its moment,
+        // and with the gate over what was written right before quitting would not go any more.
         Box::pin(keeper.end()).await;
         sync_guard.disarm();
         // It begins no save after this. One whose file is being written goes on: what is
@@ -6226,6 +6225,25 @@ async fn run_nudge_restart<Stop, WaitIdle, Start, Enable>(
         tracing::warn!("sync.start timed out during nudge");
     }
     let _ = rt::timeout(start_timeout, enable_send_queue).await;
+}
+
+/// The state of the sync says that it runs. Its first answer may have come a moment before, when the
+/// session loop could not take it for one of this sync yet: then the owner of the send queues hears of
+/// it now, and does not wait for the next one.
+fn sync_runs(retry: &mut sync_retry::Retry, outbox: &outbox::Outbox) {
+    retry.observed_running();
+    retry.silence.waits(crate::time::Instant::now());
+    if retry.has_answered() {
+        outbox.tell(outbox::Input::Answered);
+    }
+}
+
+/// The state of the sync says that it has failed or stopped. The session loop sees that also of a stop
+/// of its own, when the next sync may have begun already. So it does not say that one is to come
+/// (`Restarts`), or the answers of that one would not count: whoever starts it does, before the start
+/// ([`start_sync`]).
+fn sync_has_ended(outbox: &outbox::Outbox) {
+    outbox.tell(outbox::Input::NetworkGone);
 }
 
 /// Whether the session loop's watchdog starts a sync again that got no answer for long:

@@ -15,6 +15,8 @@ use crate::matrix::{
 };
 use crate::model::{Message, SendState};
 
+mod back;
+
 /// What the server does, by turns.
 struct Turns {
     /// Bob came: its next answer tells of him.
@@ -89,8 +91,19 @@ fn app(root: &Path) -> (MatrixHandle, MatrixEventRx) {
 }
 
 fn app_with(root: &Path, list_patience: Duration) -> (MatrixHandle, MatrixEventRx) {
+    let usual = WorkerOptions::agent(SecretStoreMode::File);
+    app_that_pauses(root, list_patience, usual.send_retry_pauses)
+}
+
+/// It tries what has failed again after these `pauses`.
+fn app_that_pauses(
+    root: &Path,
+    list_patience: Duration,
+    pauses: &'static [Duration],
+) -> (MatrixHandle, MatrixEventRx) {
     let options = WorkerOptions {
         list_patience,
+        send_retry_pauses: pauses,
         ..WorkerOptions::agent(SecretStoreMode::File)
     };
     spawn_with(worker_paths(root, "late"), options)
@@ -259,7 +272,13 @@ impl Stage {
 
     /// The app with the room open and its list of members fetched, from before bob came.
     async fn with_the_room_open(&self) -> (MatrixHandle, MatrixEventRx) {
-        let (handle, mut events) = app(&self.root);
+        self.opens_the_room(app(&self.root)).await
+    }
+
+    async fn opens_the_room(
+        &self,
+        (handle, mut events): (MatrixHandle, MatrixEventRx),
+    ) -> (MatrixHandle, MatrixEventRx) {
         self.log_in(&handle, &mut events, 1).await;
         self.until("the list of members", || lists_asked_for(&self.server) == 1)
             .await;

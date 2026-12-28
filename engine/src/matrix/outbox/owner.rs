@@ -206,7 +206,7 @@ where
             nap: Nap::new(now, wall),
             pace: Pace::new(now),
             #[cfg(all(test, not(target_family = "wasm")))]
-            beside: beside::Beside::new(now),
+            beside: beside::Beside::new(&owner.client, now),
         }
     }
 
@@ -499,5 +499,7 @@ impl Pace {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod beside;
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(in crate::matrix) use beside::held_beside;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;

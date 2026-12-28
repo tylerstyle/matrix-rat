@@ -127,10 +127,10 @@ impl LateDevices {
             in_rooms.push((id, members));
         }
         in_rooms.sort_by_key(|(_, members)| members.len());
-        // To ask once more for one room by itself would bring no more than this does.
-        let is_alone = in_rooms.len() == 1;
         let (mut seen, mut people, mut asked) = (HashSet::new(), Vec::new(), Vec::new());
         for (room, members) in in_rooms {
+            // If this one has too many by itself, another question would bring no more than this does.
+            let is_first = people.is_empty();
             let mut has_all = true;
             for person in members {
                 if seen.contains(&person) {
@@ -143,16 +143,22 @@ impl LateDevices {
                     has_all = false;
                 }
             }
-            if has_all || is_alone {
+            if has_all || is_first {
                 asked.push(room);
             } else {
                 left_out.push(room);
             }
         }
-        let asking = self
-            .crypto
-            .ask_for_devices(client, &people, until, || self.is_fenced());
-        let told = match asking.await {
+        let is_fenced = || self.is_fenced();
+        let told = if people.is_empty() {
+            Ok(())
+        } else {
+            let asking = self
+                .crypto
+                .ask_for_devices(client, &people, until, is_fenced);
+            asking.await
+        };
+        let told = match told {
             // What came after the fence went up was not kept.
             Ok(()) if self.is_fenced() => Devices::LeftOut,
             Ok(()) => Devices::Known,
@@ -442,6 +448,64 @@ pub(super) mod tests {
         // By itself the big one gets as many as it ever will.
         let answers = stage.devices.ask_about(&rooms[..1], None).await;
         assert_eq!(answers, [(vec![id("big")], Devices::Known)]);
+    }
+
+    /// Then as many as may be are asked for in the smaller one, and what came of that is said of it,
+    /// also if it is nothing.
+    #[tokio::test]
+    async fn of_two_rooms_with_more_than_a_thousand_people_one_is_asked_about() {
+        let people = many(1_100);
+        let people: Vec<&UserId> = people.iter().map(|person| &**person).collect();
+        for (answer, told) in [
+            (nobody_has_any as fn() -> fake::Reply, Devices::Known),
+            (|| fake::Reply::Never, Devices::Silent),
+        ] {
+            let mut stage = Stage::new(
+                json!({
+                    "!bigger:localhost": room_of(true, &people),
+                    "!big:localhost": room_of(true, &people[..1_050]),
+                }),
+                Box::new(move |_| answer()),
+            )
+            .await;
+            stage.devices.answer = Duration::from_secs(1);
+            let from = stage.server.requests().len();
+            let rooms = [id("bigger"), id("big")].map(|id| stage.client.get_room(&id).unwrap());
+            let answers = stage.devices.ask_about(&rooms, None).await;
+            let of_each = [
+                (vec![id("big")], told),
+                (vec![id("bigger")], Devices::LeftOut),
+            ];
+            assert_eq!(answers, of_each);
+            assert_eq!(stage.asked(from).concat().len(), PEOPLE);
+        }
+    }
+
+    /// We are in it, so somebody is. That nothing is known of them is no answer of the server's.
+    #[tokio::test]
+    async fn a_room_of_which_nobody_knows_who_is_in_it_does_not_count_as_asked_about() {
+        let mut unknown = room_of(true, &[]);
+        let state = unknown["state"]["events"].as_array_mut().unwrap();
+        state.retain(|event| event["type"] != "m.room.member");
+        let stage = Stage::new(
+            json!({
+                "!unknown:localhost": unknown,
+                "!one:localhost": room_of(true, &[user_id!("@them:localhost")]),
+            }),
+            Box::new(|_| nobody_has_any()),
+        )
+        .await;
+        let rooms = [id("unknown"), id("one")].map(|id| stage.client.get_room(&id).unwrap());
+        let of_each = [
+            (vec![id("one")], Devices::Known),
+            (vec![id("unknown")], Devices::LeftOut),
+        ];
+        assert_eq!(stage.devices.ask_about(&rooms, None).await, of_each);
+        // Nor is there anybody to ask for where it is the only one.
+        let from = stage.server.requests().len();
+        let of_it = [(vec![id("unknown")], Devices::LeftOut)];
+        assert_eq!(stage.devices.ask_about(&rooms[..1], None).await, of_it);
+        assert!(stage.asked(from).is_empty());
     }
 
     /// Whoever waits for the devices has to know whether to ask again, and for which rooms.

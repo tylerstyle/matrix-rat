@@ -90,6 +90,8 @@ mod stage;
 
 pub(super) use handle::{Keeper, Manner, Outbox, is_up_to_date};
 pub(super) use looks::AsksNobody;
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(super) use owner::held_beside;
 
 /// Why a room may not send now. Of several reasons it is the first in this order.
 ///
@@ -194,12 +196,13 @@ pub(super) enum Input {
     Resumed,
 
     // The sync
-    /// The sync failed, or is stopped and started anew. An answer that comes before [`Self::Began`]
-    /// is one of the sync before.
+    /// The sync is about to be started, or to be stopped and started anew. An answer that comes before
+    /// [`Self::Began`] is one of the sync before.
     Restarts,
     /// The new sync has begun.
     Began,
-    /// The system says that the network is gone. The sync is left alone.
+    /// The system says that the network is gone, or the sync has failed or stopped. An answer that
+    /// comes after this counts, whichever sync it is of.
     NetworkGone,
     /// The sync runs, and has had no answer for longer than one takes.
     NoAnswer,

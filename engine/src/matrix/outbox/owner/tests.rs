@@ -18,6 +18,7 @@ use crate::matrix::{MatrixEvent, MatrixEventRx, matrix_event_channel};
 mod breaks;
 mod fence;
 mod news;
+mod returns;
 mod sleeps;
 
 /// The two clocks, which a test can move.

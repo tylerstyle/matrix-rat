@@ -1,0 +1,131 @@
+//! Somebody comes back to the app, where a message has failed a moment before.
+
+use super::*;
+use crate::matrix::outbox::held_beside;
+
+/// No test waits for this one.
+static PAUSE: [Duration; 1] = [Duration::from_secs(600)];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Back {
+    /// The app was paused.
+    Resumed,
+    /// The sync had failed, and was to be tried again after a while.
+    WhileItFails,
+    /// The network was gone, and the sync goes on as if nothing had been.
+    WhileItRuns,
+}
+
+impl Stage {
+    /// Bob is in the room, and has his devices asked for only after an outage.
+    async fn with_bob(&self) -> (MatrixHandle, MatrixEventRx) {
+        self.turns.came.store(true, Ordering::SeqCst);
+        self.turns.late_lists.store(true, Ordering::SeqCst);
+        let app = app_that_pauses(&self.root, Duration::from_secs(600), &PAUSE);
+        let (handle, events) = self.opens_the_room(app).await;
+        self.writes_until_nobody_is_asked_for(&handle).await;
+        (handle, events)
+    }
+
+    /// The sync answers once more. (There are two, that of the rooms and that of the keys, and an
+    /// answer may be on its way already.)
+    async fn the_sync_answers(&self) {
+        let syncs = || {
+            let asked = self.server.requests();
+            let syncs = |request: &&fake::Request| request.path.ends_with("/sync");
+            asked.iter().filter(syncs).count()
+        };
+        let before = syncs();
+        self.until("the answers", || syncs() > before + 4).await;
+    }
+
+    async fn goes_away_and_comes(
+        &self,
+        back: Back,
+        handle: &MatrixHandle,
+        events: &mut MatrixEventRx,
+    ) {
+        match back {
+            Back::Resumed => {
+                handle.send(MatrixCmd::PauseSync);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                handle.send(MatrixCmd::ResumeSync);
+            }
+            Back::WhileItFails => {
+                self.turns.down.store(true, Ordering::SeqCst);
+                while events.try_recv().is_ok() {}
+                wait_for(events, "the failure", |e| {
+                    matches!(e, MatrixEvent::SyncTrouble(_))
+                })
+                .await;
+                self.turns.down.store(false, Ordering::SeqCst);
+                handle.send(MatrixCmd::NudgeSync);
+            }
+            Back::WhileItRuns => {
+                handle.send(MatrixCmd::NetworkGone);
+                handle.send(MatrixCmd::NudgeSync);
+            }
+        }
+    }
+}
+
+const WAYS: [Back; 3] = [Back::Resumed, Back::WhileItFails, Back::WhileItRuns];
+
+/// The sync has answered since the failure, so that is one of the room, with a pause of its own. Who
+/// comes back does not wait for the rest of it, but bob's devices and the list of the members are asked
+/// for first, as after any outage.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_failed_just_before_goes_when_somebody_comes_back() {
+    let runs = WAYS.map(async |back| {
+        let stage = Stage::new(&format!("back-{back:?}"), Tells::ByTheCountAlone).await;
+        let (handle, mut events) = stage.with_bob().await;
+        stage.write_in_vain(&handle).await;
+        stage.the_sync_answers().await;
+        stage.turns.refuses.store(false, Ordering::SeqCst);
+        let from = stage.server.requests().len();
+        let noted = held_beside(&stage.server.url).len();
+        stage.goes_away_and_comes(back, &handle, &mut events).await;
+        stage.lists_before_the_message(from).await;
+        let asked = stage.server.requests();
+        let message = from + asked[from..].iter().position(is_message).unwrap();
+        assert!(
+            asked[from..message].iter().any(is_for_bobs_devices),
+            "{back:?}"
+        );
+        // Nor would the owner of the queues have held it for that.
+        let held = || held_beside(&stage.server.url);
+        stage.until("the note", || held().len() > noted).await;
+        assert!(!held()[noted].contains("failed"), "{back:?}");
+        stop(handle, events).await;
+    });
+    join_all(runs).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_refused_is_not_tried_again_when_somebody_comes_back() {
+    let runs = WAYS.map(async |back| {
+        let stage = Stage::new(&format!("refused-{back:?}"), Tells::ByTheCountAlone).await;
+        let (handle, mut events) = stage.with_bob().await;
+        let from = stage.server.requests().len();
+        stage.turns.forbids.store(true, Ordering::SeqCst);
+        write(&handle);
+        stage.lists_before_the_message(from).await;
+        stage.turns.forbids.store(false, Ordering::SeqCst);
+        stage.the_sync_answers().await;
+        let tries = || {
+            let asked = stage.server.requests();
+            asked[from..]
+                .iter()
+                .filter(|request| is_message(request))
+                .count()
+        };
+        assert_eq!(tries(), 1);
+        stage.goes_away_and_comes(back, &handle, &mut events).await;
+        stage.the_sync_answers().await;
+        // As long as what failed takes to go.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(tries(), 1, "{back:?}");
+        stop(handle, events).await;
+    });
+    join_all(runs).await;
+}
