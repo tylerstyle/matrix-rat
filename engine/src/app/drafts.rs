@@ -31,12 +31,6 @@ use crate::time::Instant;
 
 /// Current on-disk schema version for `pending-drafts.json`.
 const PENDING_DRAFTS_VERSION: u32 = 1;
-/// Maximum bytes read from `pending-drafts.json` (bounded read, hostile disk defense).
-#[cfg(not(target_family = "wasm"))]
-const PENDING_DRAFTS_MAX_BYTES: usize = 1024 * 1024;
-/// Maximum number of conversations restored from `pending-drafts.json`.
-#[cfg(not(target_family = "wasm"))]
-const PENDING_DRAFTS_MAX_ENTRIES: usize = 256;
 /// Label appended when setting aside an unreadable or malformed `pending-drafts.json`.
 #[cfg(not(target_family = "wasm"))]
 const PENDING_DRAFTS_DAMAGED_LABEL: &str = "damaged";
@@ -3019,15 +3013,12 @@ impl App {
 
 /// Atomically writes `file` to `path` with owner-only (`0600`) permissions via
 /// [`crate::storage::write_whole`]. Never logs file paths, account IDs, or draft contents.
+/// What is more than a start reads back goes into a file beside it ([`limits`]).
 #[cfg(not(target_family = "wasm"))]
 pub fn write_pending_drafts(path: &Path, file: &PendingDraftsFile) {
     if file.drafts.is_empty() || file.owner.is_empty() {
         return;
     }
-    let Ok(bytes) = serde_json::to_vec(file) else {
-        tracing::warn!("could not serialize pending offline drafts");
-        return;
-    };
     if let Some(parent) = path.parent()
         && let Err(err) = std::fs::create_dir_all(parent)
     {
@@ -3037,6 +3028,10 @@ pub fn write_pending_drafts(path: &Path, file: &PendingDraftsFile) {
         );
         return;
     }
+    let Ok(bytes) = limits::to_write(path, file) else {
+        tracing::warn!("could not serialize pending offline drafts");
+        return;
+    };
     if let Err(err) = crate::storage::write_whole(path, &bytes, crate::storage::Readers::Owner) {
         tracing::warn!(
             why = %crate::logsafe::kind(&err),
@@ -3075,7 +3070,7 @@ pub fn empty_pending_drafts_in_place(path: &Path, owner: &str) -> std::io::Resul
 }
 
 /// Inspects and parses `pending-drafts.json` for `user_id` without following symlinks,
-/// reading at most `PENDING_DRAFTS_MAX_BYTES + 1` bytes, and without deleting the file.
+/// reading at most [`limits::MAX_BYTES`] and one, and without deleting the file.
 /// Damaged or oversized files are set aside as `pending-drafts.json.damaged` (never
 /// deleted unread); newer versions and other accounts' files are left untouched.
 #[cfg(not(target_family = "wasm"))]
@@ -3129,9 +3124,9 @@ pub fn load_pending_drafts_for_user(path: &Path, user_id: &str) -> PendingDrafts
     }
     let mut bytes = Vec::new();
     let read_res = opened
-        .take(PENDING_DRAFTS_MAX_BYTES as u64 + 1)
+        .take(limits::MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes);
-    if read_res.is_err() || bytes.len() > PENDING_DRAFTS_MAX_BYTES {
+    if read_res.is_err() || bytes.len() > limits::MAX_BYTES {
         return set_aside();
     }
     match serde_json::from_slice::<PendingDraftsVersion>(&bytes) {
@@ -3151,12 +3146,24 @@ pub fn load_pending_drafts_for_user(path: &Path, user_id: &str) -> PendingDrafts
         return PendingDraftsLoad::OtherOwner;
     }
     file.drafts.retain(|d| !d.room_id.is_empty());
-    file.drafts.truncate(PENDING_DRAFTS_MAX_ENTRIES);
+    // (1.9.4 and older ones wrote as many as there were.)
+    if file.drafts.len() > limits::MAX_DRAFTS {
+        let Ok(fits) = limits::leave_out(path, &file) else {
+            return set_aside();
+        };
+        write_pending_drafts(path, &fits);
+        file = fits;
+    }
     PendingDraftsLoad::Ready(file.drafts)
 }
 
 mod known;
 mod last;
+#[cfg(not(target_family = "wasm"))]
+mod limits;
+
+#[cfg(not(target_family = "wasm"))]
+pub use limits::keep_left_out_drafts;
 
 #[cfg(test)]
 pub(super) mod late;

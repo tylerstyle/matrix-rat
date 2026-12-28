@@ -420,18 +420,22 @@ pub(crate) fn remove_with_siblings(file: &Path) {
 #[cfg(not(target_family = "wasm"))]
 /// `name` next to `file`, or `name.1`, `name.2`…: the first that is not taken, so
 /// that what was put aside earlier is not written over.
-fn free_name(file: &Path, name: &str) -> Option<PathBuf> {
-    (0..ASIDE_MOST)
-        .map(|n| match n {
-            0 => file.with_file_name(name),
-            n => file.with_file_name(format!("{name}.{n}")),
-        })
-        .find(|candidate| {
-            matches!(
-                std::fs::symlink_metadata(candidate),
-                Err(err) if err.kind() == io::ErrorKind::NotFound
-            )
-        })
+pub(crate) fn free_name(file: &Path, name: &str) -> Option<PathBuf> {
+    aside_names(file, name).find(|candidate| {
+        matches!(
+            std::fs::symlink_metadata(candidate),
+            Err(err) if err.kind() == io::ErrorKind::NotFound
+        )
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+/// All the names that [`free_name`] chooses from.
+pub(crate) fn aside_names(file: &Path, name: &str) -> impl Iterator<Item = PathBuf> {
+    (0..ASIDE_MOST).map(move |n| match n {
+        0 => file.with_file_name(name),
+        n => file.with_file_name(format!("{name}.{n}")),
+    })
 }
 
 #[cfg(not(target_family = "wasm"))]

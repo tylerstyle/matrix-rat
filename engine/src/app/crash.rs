@@ -1865,8 +1865,8 @@ mod tests {
             b"{corrupt json"
         );
 
-        // 2. Oversized file (> 1 MiB) is rejected via bounded read and set aside.
-        let oversized = vec![b'x'; 1024 * 1024 + 64];
+        // 2. Oversized file (> 16 MiB) is rejected via bounded read and set aside.
+        let oversized = vec![b'x'; 16 * 1024 * 1024 + 64];
         std::fs::write(&file, &oversized).unwrap();
         assert_eq!(
             crate::app::load_pending_drafts_for_user(&file, "@alice:x"),
