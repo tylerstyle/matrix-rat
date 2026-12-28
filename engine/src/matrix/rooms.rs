@@ -2829,9 +2829,7 @@ impl Timelines {
                 self.send_files(&room_id, sent).await;
             }
             MatrixCmd::TakeFileOut { send, at } => {
-                if let Some(noted) = self.uploads.take_out(send, at, &self.lanes) {
-                    noted.forget(at).await;
-                }
+                self.uploads.take_out(send, at, &self.lanes).await;
             }
             MatrixCmd::BigUpload(BigUploadCmd::Start {
                 upload,

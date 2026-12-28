@@ -1607,13 +1607,15 @@ impl App {
         let Some(handed) = self.attach.handed.get_mut(&send) else {
             return;
         };
+        // Not for a room that was left meanwhile: only what is kept goes then.
+        let tell = self.rooms.iter().any(|room| room.id == handed.scope.0);
         let told_of = at < handed.from;
         let Some(file) = handed.files.get_mut(at).filter(|_| !told_of) else {
             return;
         };
         if !taken {
             // (Unless Del came twice, and the first was in time.)
-            if file.is_some() {
+            if tell && file.is_some() {
                 self.show_toast("This file is being read; it can be cancelled after that");
             }
             return;
@@ -1627,7 +1629,7 @@ impl App {
             self.attach.handed.remove(&send);
         }
         self.big_uploads.take_out(send, at);
-        self.file_taken_out(&file.name, emptied.then_some(send));
+        self.file_taken_out(&file.name, emptied.then_some(send), tell);
     }
 
     /// `file` has just come back into the composer of `scope`, the open conversation.
@@ -3638,6 +3640,33 @@ mod tests {
         });
         assert!(app.toast.is_none());
         assert!(names(&app).is_empty());
+    }
+
+    /// The user leaves the room before the worker answers Del, or the session ends: nobody is told
+    /// of the file any more, and nothing of it is kept.
+    #[test]
+    fn a_file_taken_out_is_not_told_of_once_its_room_is_gone() {
+        let scratch = Scratch::new("app-taken-out-gone");
+        for (ended, taken) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut app, _commands) = connected();
+            for n in 1..=4 {
+                send_files(&mut app, &scratch, &[&format!("clip-{n}.bin")], "");
+            }
+            let send = send_files(&mut app, &scratch, &["one.txt"], "a caption");
+            if ended {
+                app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+            } else {
+                app.rooms.retain(|room| room.id != "!a");
+            }
+            app.toast = None;
+            let at = 0;
+            app.on_matrix(MatrixEvent::FileTakenOut { send, at, taken });
+            assert_eq!(toast(&app), "", "{ended} {taken}");
+            let stays = !ended && !taken;
+            assert_eq!(app.attach.handed.contains_key(&send), stays);
+            let caption = super::super::drafts::Hand::Files(send);
+            assert_eq!(app.drafts.is_out(caption), stays, "{ended} {taken}");
+        }
     }
 
     /// The answer about a whole send takes its stand-ins away, also if the worker told of none

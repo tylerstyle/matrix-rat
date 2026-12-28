@@ -195,7 +195,8 @@ pub(crate) struct BigUploads {
     /// Files that waited behind a big upload and went to the worker: the numbers they
     /// are noted under, by send, until it answers (`App::on_big_upload_send_finished`).
     /// The worker forgets those notes itself; these stay kept on resume until then
-    /// (`App::renote_big_uploads`).
+    /// (`App::renote_big_uploads`). Also that of a file that the user took out meanwhile, which
+    /// does no harm: to keep a note that is gone brings nothing back (`BigUploadCmd::Keep`).
     dispatched: HashMap<u64, Vec<u64>>,
     /// The uploads a page cut off were told of in this session: the worker is told so
     /// again on every resume (`App::renote_big_uploads`), as it may have dropped the word.
@@ -1169,7 +1170,7 @@ impl App {
             }
             if let Some((id, name)) = removed_name {
                 self.forget_waiting(vec![WAITING_FILE + id]);
-                self.file_taken_out(&name, emptied_send);
+                self.file_taken_out(&name, emptied_send, true);
             }
             return true;
         }
@@ -1213,11 +1214,14 @@ impl App {
     }
 
     /// The user took out the file `name`, and if it was the last of its send, that is `emptied`:
-    /// the caption (held as the draft) comes back.
-    pub(super) fn file_taken_out(&mut self, name: &str, emptied: Option<u64>) {
+    /// the caption (held as the draft) comes back. With `tell` off there is nobody to tell of it,
+    /// and no conversation for the caption.
+    pub(super) fn file_taken_out(&mut self, name: &str, emptied: Option<u64>, tell: bool) {
         let said = format!("{name}: upload cancelled, nothing was sent");
-        let back = emptied.is_some_and(|send| self.give_draft_back(Hand::Files(send), &said));
-        if !back {
+        let hand = emptied.map(Hand::Files);
+        if !tell {
+            hand.into_iter().for_each(|hand| self.forget_hand(hand));
+        } else if !hand.is_some_and(|hand| self.give_draft_back(hand, &said)) {
             self.show_toast(said);
         }
         self.sweep_attachments();

@@ -194,10 +194,11 @@ async fn refused_for_metadata(
     files: &[OutgoingFile],
     limit: Option<u64>,
     limits: Limits,
+    begins: impl Fn() -> bool,
 ) -> Option<String> {
     // The browser has no files on a disk, and reads none past the limit.
     #[cfg(target_family = "wasm")]
-    let _ = (limit, limits);
+    let _ = (limit, limits, begins);
     for file in files {
         #[cfg(not(target_family = "wasm"))]
         let too_long = || Err(UserPathError::SlowDecode.of_file(&told_of(file, VOICE_TOLD)));
@@ -208,7 +209,7 @@ async fn refused_for_metadata(
                 let looks = crate::user_fs::run_user_path_read_in_turn(
                     path.clone(),
                     crate::user_fs::ReadBounds::for_upload(limits.reading, limits.decoding),
-                    || true,
+                    &begins,
                     move |progress| {
                         upload::can_be_cleaned(
                             &file,
@@ -456,6 +457,7 @@ impl Batch {
             // [`Uploads::stop`] sees to that.)
             let _ = turn.ready(noted.forget_all()).await;
         }
+        let _ = turn.ready(self.on_way.all_told()).await;
         if (self.next..count).any(|n| !self.on_way.is_out(n)) {
             drop(answer);
         } else if self.next == 0 {
@@ -491,9 +493,9 @@ impl Batch {
             turn.at(Step::Metadata);
             let looked = turn.ready(async {
                 for (n, file) in files.chunks(1).enumerate() {
-                    // (Not any more once the user takes it out.)
-                    let looks = refused_for_metadata(file, limit, limits);
-                    if let Some(Some(reason)) = self.on_way.unless_out(n, looks).await {
+                    let begins = || !self.on_way.is_out(n);
+                    let looks = refused_for_metadata(file, limit, limits, begins);
+                    if let Some(reason) = self.on_way.against(n, looks).await {
                         return Some(reason);
                     }
                 }
@@ -505,6 +507,7 @@ impl Batch {
             }
         }
         for (n, file) in files.into_iter().enumerate() {
+            turn.ready(self.on_way.all_told()).await?;
             turn.at(Step::Reading(told_of(&file, VOICE_TOLD_WITHIN)));
             let ready = self.make_ready(n, file, limit, turn.limits());
             let ready = turn.ready(self.on_way.unless_out(n, ready)).await?;
