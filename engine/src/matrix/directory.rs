@@ -13,6 +13,7 @@ use matrix_sdk::{Client, RoomState};
 use tokio::sync::Mutex;
 
 use super::MatrixEvent;
+use super::direct::Door;
 use super::left::LeftRooms;
 use super::manage::{Failed, failed, failed_saying};
 use super::paging::Paging;
@@ -426,6 +427,7 @@ fn parse_via(via: &[String]) -> Vec<OwnedServerName> {
 pub(super) async fn fetch_preview(
     client: &Client,
     left: &LeftRooms,
+    door: &Door,
     target: &str,
     via: Vec<String>,
 ) -> Result<RoomPreview, String> {
@@ -474,7 +476,7 @@ pub(super) async fn fetch_preview(
 
     let encrypted = match local_room {
         Some(ref room) if room.state() == RoomState::Joined => {
-            super::on_server::encrypted(room).await
+            super::on_server::encrypted(room, door).await
         }
         _ => summary_res
             .as_ref()
@@ -586,15 +588,15 @@ mod tests {
             is_world_readable: false,
             joined_members: 2,
         };
-        let left = LeftRooms::default();
+        let (left, door) = (LeftRooms::default(), Door::default());
         assert!(map_public_room(&client, &left, &found).joined);
-        let preview = fetch_preview(&client, &left, room.as_str(), Vec::new()).await;
+        let preview = fetch_preview(&client, &left, &door, room.as_str(), Vec::new()).await;
         assert_eq!(preview.unwrap().membership, PreviewMembership::Joined);
         // Left, and looking joined still: the server's word counts (and this one does
         // not know the room).
         left.mark(room);
         assert!(!map_public_room(&client, &left, &found).joined);
-        let preview = fetch_preview(&client, &left, room.as_str(), Vec::new()).await;
+        let preview = fetch_preview(&client, &left, &door, room.as_str(), Vec::new()).await;
         assert_eq!(preview.unwrap().membership, PreviewMembership::None);
     }
 

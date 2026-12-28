@@ -4230,7 +4230,8 @@ impl Worker {
         )
         .with_crypto(active.crypto.clone())
         .with_bridges(bridges.clone())
-        .with_direct_chats(direct_chats);
+        .with_direct_chats(direct_chats)
+        .with_door(door.clone());
         let mut devices = devices::Devices::new(client.clone(), self.events.clone());
         let mut identities = identity::Identities::new(client.clone(), self.events.clone());
         devices.offer_recovery_hint(&self.options);

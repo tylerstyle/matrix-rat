@@ -18,6 +18,7 @@ use matrix_sdk::ruma::events::{AnyStateEvent, AnyStateEventContent, StateEventTy
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::{HttpError, Room};
 
+use super::direct::Door;
 use super::manage::failed;
 use super::requests;
 use crate::logsafe::{self, Why};
@@ -62,15 +63,10 @@ impl fmt::Debug for NoState {
 pub(super) const ENCRYPTED: Duration = Duration::from_secs(5);
 
 /// Whether `room` is encrypted, or `None` where nobody says. The server is only asked about
-/// a room of which the store does not know it, as just after joining.
-pub(super) async fn encrypted(room: &Room) -> Option<bool> {
-    let why = match rt::timeout(ENCRYPTED, room.latest_encryption_state()).await {
-        Ok(Ok(state)) => return (!state.is_unknown()).then(|| state.is_encrypted()),
-        Ok(Err(err)) => logsafe::kind(&err),
-        Err(_) => logsafe::TIMED_OUT,
-    };
-    tracing::debug!(%why, "could not tell whether a room is encrypted");
-    None
+/// a room of which the store does not know it, as just after joining, and not while the write
+/// fence of `door` is up.
+pub(super) async fn encrypted(room: &Room, door: &Door) -> Option<bool> {
+    door.encrypted_now(room, ENCRYPTED).await.ok()
 }
 
 /// The content of the state event `kind` with the state key `key` in `room`.

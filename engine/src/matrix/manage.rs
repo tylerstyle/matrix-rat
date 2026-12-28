@@ -36,6 +36,7 @@ use tokio::sync::{Notify, watch};
 use super::MatrixEvent;
 use super::access::{KnownRules, RoomAllow, RoomGuestAccess};
 use super::crypto_handle::CryptoHandle;
+use super::direct::{Door, Unsaid};
 use super::directory::map_room_state;
 use super::invite::{Asked, Doubt, InviteFailed, PastMessages, PastShared};
 use super::on_server;
@@ -50,6 +51,8 @@ use crate::time::Instant;
 use crate::way_out::WayOut;
 
 mod leaving;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod while_fenced;
 
 /// Above this many members, the list is asked for again at most this often while the
 /// room info is open: the request is a big one.
@@ -1169,6 +1172,8 @@ pub struct Manager {
     space_service: Arc<SpaceService>,
     /// What is known of the rooms' bridges: a bridged room is not upgraded from here.
     bridges: super::bridge::BridgeStates,
+    /// For the sake of the write fence, where something is asked that the SDK writes down.
+    door: Door,
     /// The commands still running (see `handle`). They hold the session's client: given
     /// up with the session (see `stop`).
     tasks: rt::JoinSet<()>,
@@ -1263,6 +1268,7 @@ impl Manager {
             relist,
             space_service,
             bridges: super::bridge::BridgeStates::default(),
+            door: Door::default(),
             tasks: rt::JoinSet::new(),
             task_budget: TASK_BUDGET,
         }
@@ -1283,6 +1289,12 @@ impl Manager {
     /// With the session's knowledge of bridges (the default knows only the store's).
     pub(super) fn with_bridges(mut self, bridges: super::bridge::BridgeStates) -> Self {
         self.bridges = bridges;
+        self
+    }
+
+    /// With the session's door (the default never closes).
+    pub(super) fn with_door(mut self, door: Door) -> Self {
+        self.door = door;
         self
     }
 
@@ -1523,14 +1535,14 @@ impl Manager {
                 target,
                 via,
             } => {
-                let left = self.left.clone();
+                let (left, door) = (self.left.clone(), self.door.clone());
                 self.spawn_guarded_task(
                     "manage::preview",
                     Limit::asks(TASK_BUDGET),
                     async move {
-                        let result = super::directory::fetch_preview(&client, &left, &target, via)
-                            .await
-                            .map(Box::new);
+                        let preview =
+                            super::directory::fetch_preview(&client, &left, &door, &target, via);
+                        let result = preview.await.map(Box::new);
                         emit(ManageEvent::Preview { request, result });
                     },
                     ManageEvent::Preview {
@@ -1585,6 +1597,7 @@ impl Manager {
                 let notify = self.notify.clone();
                 let left = self.left.clone();
                 let space_service = self.space_service.clone();
+                let door = self.door.clone();
                 self.watcher = Some(rt::spawn(async move {
                     crate::reply_guard::run_or_reply_on_panic(
                         "manage::watch",
@@ -1597,6 +1610,7 @@ impl Manager {
                             notify,
                             left,
                             space_service,
+                            door,
                         ),
                         move || {
                             let _ = events_fail.send(MatrixEvent::Manage(ManageEvent::Info {
@@ -1612,12 +1626,13 @@ impl Manager {
             }
             ManageCmd::StopInfo => self.stop_info(),
             ManageCmd::PastMessages { request, room_id } => {
+                let door = self.door.clone();
                 self.spawn_guarded_task(
                     "manage::past_messages",
                     Limit::asks(TASK_BUDGET),
                     async move {
                         let past = match room(&client, &room_id) {
-                            Ok(room) => super::invite::past_messages(&room).await,
+                            Ok(room) => super::invite::past_messages(&room, &door).await,
                             Err(_) => PastMessages::Unknown,
                         };
                         emit(ManageEvent::PastMessages { request, past });
@@ -1989,17 +2004,21 @@ impl Manager {
                 );
             }
             ManageCmd::EnableEncryption { room_id } => {
+                let door = self.door.clone();
                 self.spawn_setting(
                     room_id,
                     Change::EnableEncryption,
                     Limit::changes(STEPS, "encryption was enabled"),
                     move |_, room| async move {
-                        match on_server::encrypted(&room).await {
-                            Some(true) => Err("Encryption is already enabled in this room.".into()),
-                            None => Err("Could not enable encryption: the server does not say \
-                                         whether it is on already."
+                        match door.encrypted_now(&room, on_server::ENCRYPTED).await {
+                            Ok(true) => Err("Encryption is already enabled in this room.".into()),
+                            Err(blocked @ Unsaid::Blocked(_)) => {
+                                Err(blocked.told("enable encryption").into())
+                            }
+                            Err(_) => Err("Could not enable encryption: the server does not say \
+                                           whether it is on already."
                                 .into()),
-                            Some(false) => room
+                            Ok(false) => room
                                 .enable_encryption()
                                 .await
                                 .map_err(|err| failed("enable encryption", &err)),
@@ -2304,6 +2323,7 @@ impl Manager {
         let client = self.client.clone();
         let events = self.events.clone();
         let refresh = self.refresh.clone();
+        let door = self.door.clone();
         let budget = self.task_budget;
         let fallback = ManageEvent::Invited {
             request,
@@ -2318,6 +2338,7 @@ impl Manager {
             async move {
                 let result = super::invite::invite(
                     &client,
+                    &door,
                     &room_id,
                     &user_id,
                     asked,
@@ -3627,6 +3648,7 @@ fn build_knock_requests(
 /// `own_name`: our name in the room as `OwnRoomNames` has it, if it knows the room.
 async fn head(
     room: &Room,
+    door: &Door,
     notify_settings: &NotificationSettings,
     levels: Option<&RoomPowerLevels>,
     own_name: Option<Option<String>>,
@@ -3637,7 +3659,7 @@ async fn head(
     let can = |check: &dyn Fn(&RoomPowerLevels) -> bool| levels.is_some_and(check);
     let name = super::names::room_name(room).await;
     let encrypted = if joined {
-        on_server::encrypted(room).await
+        on_server::encrypted(room, door).await
     } else {
         None
     };
@@ -3652,7 +3674,7 @@ async fn head(
     let newcomers_read_past = encrypted.is_some()
         && !room.is_space()
         && matches!(
-            super::invite::past_messages(room).await,
+            super::invite::past_messages(room, door).await,
             PastMessages::Shareable | PastMessages::Open
         );
     let own_pl = levels.map(|l| l.for_user(own));
@@ -3883,6 +3905,7 @@ async fn watch(
     notify_settings: NotificationSettings,
     left: super::left::LeftRooms,
     space_service: Arc<SpaceService>,
+    door: Door,
 ) {
     let emit = |result: Result<RoomDetails, String>| {
         events
@@ -3976,6 +3999,7 @@ async fn watch(
         let own_name = own_room_names.get(&room_id);
         let mut current = head(
             &room,
+            &door,
             &notify_settings,
             levels.as_ref(),
             own_name.clone(),
@@ -5528,7 +5552,7 @@ pub(super) mod tests {
                 assert_eq!(sent, 1);
             }
             // And the room's details say beforehand that the past goes along.
-            let details = head(&room, &settings, None, None, &[]).await;
+            let details = head(&room, &Door::default(), &settings, None, None, &[]).await;
             assert!(details.newcomers_read_past);
             manager.stop();
         }
@@ -5538,7 +5562,7 @@ pub(super) mod tests {
             let state = vec![fake::state("m.room.history_visibility", "", history)];
             let (_server, client, room) = inviting::alice_in(state, None, |_| None).await;
             let settings = client.notification_settings().await;
-            let details = head(&room, &settings, None, None, &[]).await;
+            let details = head(&room, &Door::default(), &settings, None, None, &[]).await;
             assert_eq!(details.newcomers_read_past, reads, "{shown}");
         }
     }
@@ -6208,6 +6232,7 @@ pub(super) mod tests {
                 settings,
                 LeftRooms::default(),
                 space_service,
+                Door::default(),
             ),
         )
         .await
@@ -6297,6 +6322,7 @@ pub(super) mod tests {
                 settings.clone(),
                 LeftRooms::default(),
                 space_service.clone(),
+                Door::default(),
             ));
             let details = tokio::time::timeout(
                 Duration::from_secs(10),
@@ -6345,6 +6371,7 @@ pub(super) mod tests {
                 settings,
                 left,
                 space_service,
+                Door::default(),
             ),
         )
         .await

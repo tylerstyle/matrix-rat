@@ -5,6 +5,9 @@
 //! The store knows it of most rooms. Of one that was joined just now the server is asked, and the SDK
 //! writes down what it says. So this is behind the door like the sending: nobody asks while the page
 //! is paused, and whoever has asked gives up when the write fence goes up.
+//!
+//! The windows and commands that only want to know it, and send nothing, ask here as well, for the
+//! sake of the fence alone ([`Door::encrypted_now`]).
 
 use std::time::Duration;
 
@@ -63,6 +66,21 @@ impl Door {
                 said => return said,
             }
         }
+    }
+
+    /// The same for a window or a command that shows it or goes by it: nothing goes there, so
+    /// nothing is waited for. What is known is told behind the write fence too, but nobody is asked
+    /// there.
+    pub(in crate::matrix) async fn encrypted_now(
+        &self,
+        room: &Room,
+        limit: Duration,
+    ) -> Result<bool, Unsaid> {
+        let known = room.encryption_state();
+        if !known.is_unknown() {
+            return Ok(known.is_encrypted());
+        }
+        self.ask_whether_encrypted(room, limit).await
     }
 
     async fn ask_whether_encrypted(&self, room: &Room, limit: Duration) -> Result<bool, Unsaid> {
