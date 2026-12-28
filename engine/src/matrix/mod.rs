@@ -51,6 +51,8 @@ mod media_store;
 mod moderation;
 mod notify;
 mod on_server;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod one_door_tests;
 mod own_keys;
 mod own_lists;
 mod paging;
