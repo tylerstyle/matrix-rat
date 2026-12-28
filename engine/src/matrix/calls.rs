@@ -21,6 +21,7 @@ use matrix_sdk::{Client, Room, RoomState};
 use tokio::sync::watch;
 
 use super::MatrixEvent;
+use super::direct::Door;
 use super::left::LeftRooms;
 use super::notify::is_ignored;
 use super::safety::IgnoredSet;
@@ -33,6 +34,9 @@ const FRESH: Duration = Duration::from_secs(120);
 /// Maximum allowed skew between `sender_ts` and `origin_server_ts` per MSC4075.
 const MAX_SENDER_TS_SKEW_MS: u64 = 20_000;
 const CALL_CMD_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long it is found out at most who is in the room, and on which devices, before a call there
+/// is declined.
+const ASKS_FOR: Duration = Duration::from_secs(2);
 
 /// An incoming call ringing from `m.rtc.notification`.
 #[derive(Clone, PartialEq, Eq)]
@@ -149,8 +153,8 @@ pub(super) struct Calls {
     events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: LeftRooms,
-    /// Looks at a room's list of members before something is sent there.
-    late_members: super::late_members::LateMembers,
+    /// Asked before something is sent.
+    door: Door,
     caught_up: Arc<AtomicBool>,
     notification_settings: NotificationSettings,
     active_decline: Arc<Mutex<Option<ActiveDeclineWatch>>>,
@@ -171,7 +175,7 @@ impl Calls {
             events,
             ignored,
             left,
-            late_members: Default::default(),
+            door: Default::default(),
             caught_up: Arc::new(AtomicBool::new(caught_up_at_start)),
             notification_settings,
             #[cfg_attr(
@@ -186,11 +190,8 @@ impl Calls {
         }
     }
 
-    pub(super) fn with_late_members(
-        mut self,
-        late_members: super::late_members::LateMembers,
-    ) -> Self {
-        self.late_members = late_members;
+    pub(super) fn with_door(mut self, door: Door) -> Self {
+        self.door = door;
         self
     }
 
@@ -417,20 +418,25 @@ impl Calls {
             return;
         };
         let events = self.events.clone();
-        let late_members = self.late_members.clone();
+        let door = self.door.clone();
         self.tasks.spawn(run_guarded_decline_call(
             room_id,
             event_id,
             events,
             async move {
                 match rt::timeout(CALL_CMD_TIMEOUT, async {
-                    // Not `before_sending`, which may wait 10 s for the room list right after
-                    // the start: it rings at the caller's until this is out. While that list
-                    // is not there, `look` has the room's members asked for, so who is in
-                    // the room gets the key all the same.
-                    late_members.look(&room).await;
                     let content = room.make_decline_call_event(&eid).await.map_err(|_| ())?;
-                    room.send(content).await.map_err(|_| ())?;
+                    // It rings at the caller's until this is out, so the room list is not
+                    // waited for. While that is not there, the room's members are asked for,
+                    // so who is in the room gets the key all the same.
+                    let open = door.before_fast(&room, ASKS_FOR).await;
+                    if let Err(blocked) = open {
+                        tracing::warn!(?blocked, "could not decline a call");
+                        return Err(());
+                    }
+                    let sending = room.send(content).into_future();
+                    let sent = door.send(CALL_CMD_TIMEOUT, sending).await;
+                    sent.map_err(|_| ())?.map_err(|_| ())?;
                     Ok::<(), ()>(())
                 })
                 .await

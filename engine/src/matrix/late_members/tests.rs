@@ -11,7 +11,9 @@ use tokio::sync::Semaphore;
 
 use super::*;
 use crate::matrix::agent::{Agent, AgentCmd, AgentEvent};
+use crate::matrix::calls::Calls;
 use crate::matrix::direct::Door;
+use crate::matrix::fence::Unfenced;
 use crate::matrix::left::testing::BOB;
 use crate::matrix::rooms::tests::{
     fake_client_with_cache, in_memory, live_timelines_of, timeline_where,
@@ -567,6 +569,44 @@ async fn the_end_of_a_poll_asks_for_the_list_while_the_queue_is_held() {
     assert_eq!(lists_asked_for(&server), asked_before + 1);
 }
 
+/// What declines calls and asks at this `door`, and where it answers.
+async fn calls_through(room: &Room, door: Door) -> (Calls, crate::matrix::MatrixEventRx) {
+    let (events, said) = crate::matrix::matrix_event_channel();
+    let (_nobody, ignored) = tokio::sync::watch::channel(Default::default());
+    let settings = room.client().notification_settings().await;
+    let calls = Calls::new(
+        room.client(),
+        events,
+        ignored,
+        Default::default(),
+        true,
+        settings,
+    );
+    (calls.with_door(door), said)
+}
+
+/// (A pause may end right away, so it is waited for a moment.)
+#[tokio::test]
+async fn a_call_is_not_declined_while_nothing_may_go_out() {
+    let (server, room, _late) =
+        stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
+    for paused in [true, false] {
+        let door = Door::behind(&tokio::sync::watch::Sender::new(!paused));
+        if paused {
+            door.pause();
+        }
+        let (mut calls, mut said) = calls_through(&room, door).await;
+        let began = Instant::now();
+        calls.decline_call(ROOM.to_owned(), "$ring".to_owned());
+        match said.recv().await {
+            Some(MatrixEvent::CallDeclineResult { result, .. }) => assert!(result.is_err()),
+            other => panic!("{other:?}"),
+        }
+        assert!(began.elapsed() < Duration::from_secs(5));
+    }
+    assert_eq!(sent_as(&server, "m.room.encrypted"), 0);
+}
+
 /// Somebody waits at the other end while it rings: a call that is declined right after the start
 /// does not wait for the room list, but has the list of members asked for.
 #[tokio::test]
@@ -574,22 +614,17 @@ async fn a_call_is_declined_at_once_and_the_list_asked_for_while_the_room_list_i
     let (server, room, mut late) =
         stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
     // One that is never started, and would be waited for longer than a decline may take.
-    let rooms = RoomListService::new(room.client()).await.unwrap();
-    late.list = Some((
-        Arc::new(rooms),
-        Instant::now() + Duration::from_secs(60 * 60),
-    ));
-    let (events, mut said) = crate::matrix::matrix_event_channel();
-    let (_nobody, ignored) = tokio::sync::watch::channel(Default::default());
-    let mut calls = crate::matrix::calls::Calls::new(
-        room.client(),
-        events,
-        ignored,
+    let rooms = Arc::new(RoomListService::new(room.client()).await.unwrap());
+    let hour = Duration::from_secs(60 * 60);
+    late.list = Some((rooms.clone(), Instant::now() + hour));
+    let door = Door::new(
+        Some((rooms, hour)),
+        late,
         Default::default(),
-        true,
-        room.client().notification_settings().await,
-    )
-    .with_late_members(late);
+        Default::default(),
+        Unfenced::never(),
+    );
+    let (mut calls, mut said) = calls_through(&room, door).await;
     calls.decline_call(ROOM.to_owned(), "$ring".to_owned());
     match said.recv().await {
         Some(MatrixEvent::CallDeclineResult { result, .. }) => assert_eq!(result, Ok(())),

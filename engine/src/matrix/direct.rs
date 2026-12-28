@@ -30,11 +30,6 @@
 //! - The devices of the people in a room are asked for once as an outage begins and once as it ends
 //!   ([`Session::outage`]), not for each message.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "what goes through the door follows")
-)]
-
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -199,6 +194,18 @@ impl Door {
             LateDevices::default(),
             left,
             Unfenced::never(),
+        )
+    }
+
+    /// Open as long as this `fence` is down.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn behind(fence: &watch::Sender<bool>) -> Self {
+        Self::new(
+            None,
+            LateMembers::default(),
+            LateDevices::default(),
+            LeftRooms::default(),
+            Unfenced::of(fence),
         )
     }
 

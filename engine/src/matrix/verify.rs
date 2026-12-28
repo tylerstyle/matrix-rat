@@ -47,6 +47,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::crypto_handle::CryptoHandle;
+use super::direct::Door;
 use super::on_server::{self, NoState};
 use super::own_keys::{self, OwnKeys};
 use super::own_lists::{DirectChats, NotChanged};
@@ -606,6 +607,8 @@ pub struct Verifier {
     /// The requests that another device of ours has answered.
     elsewhere: Arc<Elsewhere>,
     direct_chats: DirectChats,
+    /// Asked before a request goes out in a chat.
+    door: Door,
     handlers: Vec<EventHandlerHandle>,
     next_flow: u64,
     running: Option<Running>,
@@ -929,6 +932,7 @@ impl Verifier {
             looks: Looks::default(),
             elsewhere,
             direct_chats: DirectChats::default(),
+            door: Door::default(),
             handlers: vec![from_device, in_room, steps, secrets, undecrypted],
             next_flow: 0,
             running: None,
@@ -950,6 +954,11 @@ impl Verifier {
     /// With what the whole session changes its direct chats by.
     pub(super) fn with_direct_chats(mut self, direct_chats: DirectChats) -> Self {
         self.direct_chats = direct_chats;
+        self
+    }
+
+    pub(super) fn with_door(mut self, door: Door) -> Self {
+        self.door = door;
         self
     }
 
@@ -1242,6 +1251,7 @@ impl Verifier {
             crypto: self.crypto.clone(),
             elsewhere: self.elsewhere.clone(),
             direct_chats: self.direct_chats.clone(),
+            door: self.door.clone(),
             early: None,
             begins: false,
             said_no: false,
@@ -1796,6 +1806,7 @@ struct Flow {
     /// The requests that another device of ours has answered.
     elsewhere: Arc<Elsewhere>,
     direct_chats: DirectChats,
+    door: Door,
     /// The other side was done before the comparison was over here: how often it was
     /// looked at since our own confirmation.
     early: Option<u32>,
@@ -1939,10 +1950,16 @@ impl Flow {
         self.show(VerifyStage::Waiting);
         // (If the chat was forgotten or unmarked meanwhile, the SDK starts another, without its
         // turn in `direct_chats`, but in the list that the server has.)
-        identity
-            .request_verification_with_methods(vec![VerificationMethod::SasV1])
-            .await
-            .map_err(|err| could_not("send the verification request", &err))
+        let what = "send the verification request";
+        self.door
+            .check_live(&chat)
+            .map_err(|blocked| format!("Could not {what}: {blocked}"))?;
+        let methods = vec![VerificationMethod::SasV1];
+        let asking = identity.request_verification_with_methods(methods);
+        match self.door.send(super::manage::STEPS, asking).await {
+            Ok(asked) => asked.map_err(|err| could_not(what, &err)),
+            Err(given_up) => Err(given_up.in_words("the verification request was sent")),
+        }
     }
 
     /// Waits until `user_id` is in `chat`, inviting them if they are not (`invited`: they
@@ -5731,6 +5748,11 @@ pub(super) mod tests {
 
     impl AskingBob {
         async fn start(memberships: &'static [&'static str]) -> Self {
+            Self::start_at(memberships, Door::default()).await
+        }
+
+        /// What Alice sends asks at this `door`.
+        async fn start_at(memberships: &'static [&'static str], door: Door) -> Self {
             use std::sync::atomic::AtomicUsize;
 
             use serde_json::json;
@@ -5778,7 +5800,8 @@ pub(super) mod tests {
                 })
                 .await;
             let (tx, events) = crate::matrix::matrix_event_channel();
-            let mut verifier = Verifier::start(&client, &CryptoHandle::default(), tx);
+            let mut verifier =
+                Verifier::start(&client, &CryptoHandle::default(), tx).with_door(door);
             verifier
                 .handle(VerifyCmd::RequestUser {
                     user_id: inviting::BOB.to_owned(),
@@ -5843,6 +5866,29 @@ pub(super) mod tests {
             let said = membership(&room, bob).await.map_err(|_| ());
             let expected = expected.map(|known| known.map(MembershipState::from));
             assert_eq!(said, expected);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nobody_is_asked_while_nothing_may_go_out() {
+        for (paused, why) in [
+            (true, "this tab is paused"),
+            (false, "another tab is in use"),
+        ] {
+            let door = Door::behind(&tokio::sync::watch::Sender::new(!paused));
+            if paused {
+                door.pause();
+            }
+            let mut asking = AskingBob::start_at(&["join"], door).await;
+            let ended = loop {
+                let stage = asking.next().await.stage;
+                if stage.is_final() {
+                    break stage;
+                }
+            };
+            let reason = format!("Could not send the verification request: {why}");
+            assert_eq!(ended, VerifyStage::Cancelled { reason });
+            assert_eq!(asking.sent(), 0);
         }
     }
 

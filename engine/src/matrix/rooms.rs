@@ -2707,7 +2707,13 @@ impl Timelines {
                     None => "Could not react",
                 };
                 let queues = self.queues.clone();
+                let door = self.door.clone();
                 self.spawn(what, async move {
+                    // (It is not given up halfway: the SDK would not put it back then.)
+                    if ours == Some(false) {
+                        door.check_live(timeline.room())
+                            .map_err(|blocked| anyhow!(blocked))?;
+                    }
                     timeline
                         .toggle_reaction_with_extra_content(&target?, &key, extra)
                         .await

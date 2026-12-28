@@ -4149,7 +4149,8 @@ impl Worker {
         // (On the heap, for the size of this loop's future.)
         let mut names = Box::new(names::Names::default());
         let mut verifier = verify::Verifier::start(client, &active.crypto, self.events.clone())
-            .with_direct_chats(direct_chats.clone());
+            .with_direct_chats(direct_chats.clone())
+            .with_door(door.clone());
         if caught_up_at_start {
             verifier.caught_up();
         }
@@ -4235,7 +4236,7 @@ impl Worker {
             caught_up_at_start,
             notification_settings.clone(),
         )
-        .with_late_members(late_members.clone());
+        .with_door(door.clone());
         let rtc_notify_handler = calls.register_handler();
         let call_relist = relist.clone();
         let call_member_handler = client.event_handler_drop_guard(client.add_event_handler(
