@@ -428,6 +428,45 @@ fn a_text_that_only_the_file_had_is_there_once_as_well() {
     }
 }
 
+/// A draft came back, and the user has not touched it. Closed before it has read the drafts file,
+/// the app leaves there only what that had itself. Until the user was told what came back the next
+/// start says it once more, and then all of the file goes below it.
+#[test]
+fn what_came_back_is_there_once_beside_a_text_that_only_the_file_had() {
+    for again in [true, false] {
+        let came = |app: &mut App, scope: &Scope| {
+            app.on_matrix(MatrixEvent::DraftsCameBack {
+                places: Some(vec![scope.clone()]),
+                note: Some(1),
+            });
+        };
+        let mut run = Run::on(Store::default(), ("!a:x".to_owned(), None));
+        run.answer();
+        run.store.held.insert(run.scope.clone(), OLD.to_owned());
+        run.crash();
+        came(&mut run.app, &run.scope);
+        run.worker_is_back();
+        run.answer();
+        run.pause();
+        assert_eq!(run.composer(), OLD);
+        let written = run.quits_with_a_file_of_its_own("of the file", false);
+        assert_eq!(
+            (&*written.text, written.below_stored),
+            ("of the file", true)
+        );
+
+        let mut next = Run::on(std::mem::take(&mut run.store), run.scope.clone());
+        if again {
+            came(&mut next.app, &run.scope);
+        }
+        next.answer();
+        next.read_file(&written.text, written.below_stored);
+        next.pause();
+        let now = format!("{OLD}\n\nof the file");
+        assert_eq!((next.composer(), next.held()), (&*now, &*now), "{again}");
+    }
+}
+
 /// Until the user was told what came back, every start of the worker says it once more. What they
 /// have done there since is newer than that. But something more may have come back meanwhile, and
 /// that nobody has seen.

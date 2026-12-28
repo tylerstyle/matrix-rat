@@ -2682,10 +2682,16 @@ impl App {
                     Entry::Vacant(_) if ours && text.trim().is_empty() => {}
                     Entry::Vacant(free) => {
                         // (What nobody has touched is in the store, and goes with it.)
-                        let whole = kept.as_told(&owner, &scope);
-                        let whole = kept.with_file(&owner, &scope, &whole, text.clone(), false);
-                        let below_stored =
-                            below_stored || ours || kept.stays_below(&owner, &scope, &whole);
+                        let told = kept.as_told(&owner, &scope);
+                        let whole = kept.with_file(&owner, &scope, &told, text.clone(), false);
+                        // (All of what came back stays, so the file's goes below it. Were both
+                        // written, the next start would put them below it: until the user was
+                        // told, it says once more that this came back.)
+                        let all_stays = kept.is_new(&scope) && whole == above(&told, &text);
+                        let below_stored = below_stored
+                            || ours
+                            || all_stays
+                            || kept.stays_below(&owner, &scope, &whole);
                         let text = if below_stored { text } else { whole };
                         free.insert(OfflineDraft { text, below_stored });
                     }
