@@ -1,7 +1,14 @@
-//! What still waited in the send queue when a session ended for good. The login after that
-//! gets stores of its own, and the old ones are set aside with their queue, which nobody sends
-//! any more. So the texts in it come back as drafts, each in its room or thread, and what
-//! cannot be a draft is counted: the app says it once ([`Waited`]).
+//! What still waited in the send queue when a session ended for good, and the drafts it had.
+//! The login after that gets stores of its own, and the old ones are set aside with their
+//! queue, which nobody sends any more. So the texts in it come back as drafts, each in its room
+//! or thread, and what cannot be a draft is counted: the app says it once ([`Waited`]).
+//!
+//! The drafts of the old store come back with them, each below what waited in its place, for the
+//! user wrote it last; of them nothing is said, as after any other start. But only of a store
+//! whose session this build saw end ([`session::LeftQueue::gives_drafts`]): it has the last of
+//! them all then ([`super::drafts::put_last`]). In one that an older build left there are
+//! drafts that were sent or deleted since, and the app had its own of the others. Of that only
+//! those come back that it had taken over itself ([`Note::places`]).
 //!
 //! At no moment is a text without a place. The old store keeps what it has. Its drafts are
 //! written into the new store first, then the note there ([`Note`]), which names it as taken,
@@ -29,18 +36,16 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
 use matrix_sdk::ruma::events::room::message::{MessageType, Relation, RoomMessageEventContent};
-use matrix_sdk::ruma::{
-    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId,
-};
-use matrix_sdk::{Client, ComposerDraft, ComposerDraftType, RoomState};
+use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedTransactionId, RoomId};
+use matrix_sdk::{Client, RoomState};
 use matrix_sdk_base::store::{
     DependentQueuedRequest, DependentQueuedRequestKind, DynStateStore, QueuedRequest,
     QueuedRequestKind, SerializableEventContent,
 };
-use matrix_sdk_base::{StateStoreDataKey, StateStoreDataValue};
 use serde::{Deserialize, Serialize};
 
-use super::drafts::holds;
+use super::drafts::list::{self, List};
+use super::drafts::{holds, read_in, write_in};
 use super::{MatrixEvent, MatrixEventTx, left, session};
 use crate::format::written_again;
 use crate::logsafe;
@@ -68,6 +73,9 @@ const MAX_TAKEN: usize = 100;
 /// be waiting for its password. Those left are read at the next start.
 const ONE_STORE: Duration = Duration::from_secs(8);
 const ALL_STORES: Duration = Duration::from_secs(20);
+/// So long before that the rooms are not asked for drafts any more that no list names. With
+/// very many of them these must not keep back what waited.
+const ROOMS_ASKED: Duration = Duration::from_secs(3);
 
 /// So long the app waits at most to hear whether something is in the queue.
 const LOOK: Duration = Duration::from_secs(3);
@@ -255,6 +263,8 @@ pub(crate) trait Stores {
     async fn write_note(&self, note: &Note) -> Result<()>;
     /// The draft of `place`; empty if there is none.
     async fn draft(&self, place: &Place) -> Result<String>;
+    /// All of these are to get a draft: they go on the list of those that have one.
+    async fn list(&self, places: &[&Place]) -> Result<()>;
     async fn write_draft(&self, place: &Place, text: String) -> Result<()>;
 
     /// Another page has the session: nothing more may be written.
@@ -381,6 +391,11 @@ async fn put_all(
     if next.places.len() + texts.len() > MAX_PLACES {
         next.forget_empty(stores).await?;
     }
+    if stores.fenced() {
+        return Err(anyhow!("another page has the session"));
+    }
+    let places: Vec<&Place> = texts.iter().map(|(place, _)| place).collect();
+    stores.list(&places).await?;
     for (place, text) in texts {
         let there = stores.draft(&place).await?;
         let noted = next.places.contains(&place);
@@ -430,7 +445,9 @@ impl Stores for OfSession<'_> {
         let Some(rest) = ALL_STORES.checked_sub(self.began.elapsed()) else {
             return Look::TookTooLong;
         };
-        match rt::timeout(ONE_STORE.min(rest), read_left(aside)).await {
+        let rest = ONE_STORE.min(rest);
+        let until = crate::time::Instant::now() + rest.saturating_sub(ROOMS_ASKED);
+        match rt::timeout(rest, read_left(aside, until)).await {
             Ok(Ok(Some(found))) => Look::Found(Box::new(found)),
             Ok(Ok(None)) => Look::Gone,
             Ok(Err(err)) => {
@@ -459,21 +476,24 @@ impl Stores for OfSession<'_> {
     }
 
     async fn draft(&self, place: &Place) -> Result<String> {
-        draft(self.client.state_store(), place).await
+        read_in(self.client.state_store(), place).await
+    }
+
+    async fn list(&self, places: &[&Place]) -> Result<()> {
+        let store = self.client.state_store();
+        let mut list = List::read(store).await?;
+        let mut more = false;
+        for place in places {
+            more |= list.add(place);
+        }
+        if more {
+            list.write(store).await?;
+        }
+        Ok(())
     }
 
     async fn write_draft(&self, place: &Place, text: String) -> Result<()> {
-        let (room, root) = ids(place)?;
-        let draft = ComposerDraft {
-            plain_text: text,
-            html_text: None,
-            draft_type: ComposerDraftType::NewMessage,
-            attachments: Vec::new(),
-        };
-        let key = StateStoreDataKey::ComposerDraft(&room, root.as_deref());
-        let value = StateStoreDataValue::ComposerDraft(draft);
-        self.client.state_store().set_kv_data(key, value).await?;
-        Ok(())
+        write_in(self.client.state_store(), place, text).await
     }
 
     fn fenced(&self) -> bool {
@@ -646,20 +666,6 @@ async fn write_note(store: &DynStateStore, note: &Note) -> Result<()> {
     Ok(())
 }
 
-fn ids((room, thread): &Place) -> Result<(OwnedRoomId, Option<OwnedEventId>)> {
-    let room = RoomId::parse(room).map_err(|_| anyhow!("invalid room id"))?;
-    let root = thread.as_deref().map(EventId::parse).transpose();
-    Ok((room, root.map_err(|_| anyhow!("invalid event id"))?))
-}
-
-async fn draft(store: &DynStateStore, place: &Place) -> Result<String> {
-    let (room, root) = ids(place)?;
-    let key = StateStoreDataKey::ComposerDraft(&room, root.as_deref());
-    let draft = store.get_kv_data(key).await?;
-    let draft = draft.and_then(StateStoreDataValue::into_composer_draft);
-    Ok(draft.map(|draft| draft.plain_text).unwrap_or_default())
-}
-
 /// `there`, the draft of a place, with `text` above it. If it is in there already (a start
 /// before this one ended half way), nothing changes. `None` if that is too long.
 fn with_above(there: &str, text: &str) -> Option<String> {
@@ -679,7 +685,7 @@ pub(crate) struct Found {
     /// The texts that waited, as they were written, in that order.
     pub(crate) texts: Vec<(Place, String)>,
     pub(crate) unsent: Unsent,
-    /// The drafts it had taken over itself and that were still there, one for each place.
+    /// Its drafts, one for each place: those it had taken over itself, or all.
     pub(crate) drafts: Vec<(Place, String)>,
     /// What was not said of those.
     pub(crate) untold: Option<Untold>,
@@ -723,11 +729,32 @@ impl Back {
         }
         // A draft is what the user goes on with: below what they had sent already.
         for (place, text) in found.drafts {
-            if !back.put_below(&place, &text) {
+            let text = back.not_waiting(&place, &text);
+            if !text.trim().is_empty() && !back.put_below(&place, text) {
                 back.untold.unsent.count(Kind::Text);
             }
         }
         back
+    }
+
+    /// `draft` without what waited there as well: a message is taken out of its draft only once
+    /// the queue has it, and the session may end in between.
+    fn not_waiting<'a>(&self, place: &Place, draft: &'a str) -> &'a str {
+        let waited = self.texts.iter().find(|(other, _)| other == place);
+        let Some((_, waited)) = waited else {
+            return draft;
+        };
+        // (The longest end of the one that the other begins with.)
+        let begins = std::iter::once(0).chain(waited.match_indices("\n\n").map(|(at, _)| at + 2));
+        for at in begins {
+            let end = &waited[at..];
+            if let Some(rest) = draft.strip_prefix(end)
+                && (rest.trim().is_empty() || rest.starts_with("\n\n"))
+            {
+                return rest.trim_start_matches('\n');
+            }
+        }
+        draft
     }
 
     /// False if there is no room for it.
@@ -749,12 +776,15 @@ impl Back {
     }
 }
 
-/// What the old store has; `None` if it is not there.
-async fn read_left(left: &session::LeftQueue) -> Result<Option<Found>> {
+/// What the old store has; `None` if it is not there. `until`: see [`list::all_in`].
+async fn read_left(
+    left: &session::LeftQueue,
+    until: crate::time::Instant,
+) -> Result<Option<Found>> {
     let Some(store) = session::open_queue(left).await? else {
         return Ok(None);
     };
-    let read = read(&store).await;
+    let read = read(&store, left.gives_drafts, until).await;
     // What fails to close goes with the last handle on it, here.
     let _ = store.close().await;
     let mut found = read?;
@@ -762,7 +792,11 @@ async fn read_left(left: &session::LeftQueue) -> Result<Option<Found>> {
     Ok(Some(found))
 }
 
-async fn read(store: &Arc<DynStateStore>) -> Result<Found> {
+async fn read(
+    store: &Arc<DynStateStore>,
+    all_drafts: bool,
+    until: crate::time::Instant,
+) -> Result<Found> {
     let mut found = Found::default();
     for room in store.load_rooms_with_unsent_requests().await? {
         let requests = store.load_send_queue_requests(&room).await?;
@@ -772,16 +806,10 @@ async fn read(store: &Arc<DynStateStore>) -> Result<Found> {
         }
     }
     let note = read_note(store).await?;
-    for place in note.places {
-        // (No build writes ids into it that are none.)
-        if ids(&place).is_err() {
-            continue;
-        }
-        let draft = draft(store, &place).await?;
-        if !draft.trim().is_empty() {
-            found.drafts.push((place, draft));
-        }
-    }
+    found.drafts = match all_drafts {
+        true => list::all_in(store, note.places, until).await?,
+        false => list::those_of(store, note.places).await?,
+    };
     found.untold = note.untold;
     found.taken = note.taken;
     Ok(found)

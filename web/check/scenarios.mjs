@@ -12,14 +12,20 @@ import { join } from "node:path";
 import { Browser } from "./piped-browser.mjs";
 
 // Each with its parts, between which the page is loaded anew. `forgets`: the first part ends
-// with a logout, of which the browser keeps nothing. `uploads`: how often the app sends its
-// device's own keys, in all parts together.
+// with a logout, of which the browser keeps nothing. `signsOut`: the app's device is signed out
+// elsewhere, for good (see `isGone`). `uploads`: how often the app sends its device's own keys,
+// in all parts together.
 const SCENARIOS = {
   "joins-a-lively-room": { parts: ["joins-a-lively-room"] },
   "written-while-offline": { parts: ["written-while-offline"] },
   "another-account-after-a-logout": { parts: ["logs-out", "logs-in-after"], forgets: true },
   "waits-as-the-session-ends": {
     parts: ["ends-as-two-wait", "another-in-between", "logs-in-again", "starts-once-more"],
+    signsOut: true,
+  },
+  "drafts-as-the-session-ends": {
+    parts: ["begins-three", "ends-unopened", "another-in-between", "finds-all-three", "starts-with-all-three"],
+    signsOut: true,
   },
   "waits-for-a-login-again": { parts: ["expires-as-two-wait", "says-so-and-sends"] },
   "device-forgotten-by-the-server": { parts: ["forgotten-and-kept", "starts-with-its-keys"], uploads: 2 },
@@ -179,10 +185,10 @@ const STAGE = {
 // The refresh of a device that was signed out. Tuwunel says "forbidden", which does not tell
 // that the device is gone, and with which the app asks to log in on it again and keeps its
 // store. Told as the specification has it, the session has ended for good on every server: that
-// is what this one scenario is about, and nothing else is told so.
+// is what those scenarios are about, and nothing else is told so.
 const REFRESH = /^\/_matrix\/client\/[^/]+\/refresh$/;
 const isGone = (ask, said) =>
-  played === "waits-as-the-session-ends" &&
+  SCENARIOS[played]?.signsOut &&
   said.statusCode === 403 &&
   ask.method === "POST" &&
   REFRESH.test(ask.url.split("?")[0]);

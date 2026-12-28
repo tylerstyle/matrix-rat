@@ -79,6 +79,11 @@ struct Saved {
     /// ended it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     queue_taken: Option<bool>,
+    /// The drafts in the store come back in a later session too: this build saw the session
+    /// end, for good or until a login again (which may bring a new device, and set the store
+    /// aside). An older build ended it otherwise: what became of its drafts nobody can tell.
+    #[serde(default, skip_serializing_if = "is_false")]
+    gives_drafts: bool,
     /// When it was set aside, in milliseconds since 1970: later than any other here
     /// ([`date_aside`]). None if an older build did it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1365,6 +1370,8 @@ pub(super) struct LeftQueue {
     pub name: String,
     /// Its session ended in this build, not in an older one.
     pub ended_here: bool,
+    /// See [`Saved::gives_drafts`].
+    pub gives_drafts: bool,
     files: Paths,
 }
 
@@ -1390,6 +1397,7 @@ pub(super) async fn left_queues(paths: &Paths, user_id: &str) -> Vec<LeftQueue> 
                 Some(LeftQueue {
                     name: format!("{device}/{folder}"),
                     ended_here: saved.queue_taken == Some(false),
+                    gives_drafts: saved.gives_drafts,
                     files,
                 })
             })
@@ -1520,6 +1528,7 @@ fn mark_ended(disk: &OnDisk, paths: &Paths, target: Option<ReauthTarget>) {
         auth: SavedAuth::Ended { target },
         keyring_profile: saved.keyring_profile,
         queue_taken: Some(false),
+        gives_drafts: true,
         set_aside_at: None,
     };
     if write_saved(disk, &path, &ended).is_err() {
@@ -1710,6 +1719,7 @@ pub async fn save_tokens(
         auth,
         keyring_profile: keyring_profile.filter(|_| in_keyring).map(str::to_owned),
         queue_taken: None,
+        gives_drafts: false,
         set_aside_at: None,
     };
     let path = paths.session_file();
@@ -1790,6 +1800,7 @@ pub async fn mark_soft_logout(paths: &Paths, active: &ActiveSession) -> Result<(
         },
         keyring_profile: active.keyring_profile.clone().filter(|_| active.in_keyring),
         queue_taken: None,
+        gives_drafts: true,
         set_aside_at: None,
     };
     let path = paths.session_file();
@@ -2388,6 +2399,7 @@ impl<'a, K: KeyringBackend> Place<'a, K> {
                 auth: login.auth,
                 keyring_profile: None,
                 queue_taken: None,
+                gives_drafts: false,
                 set_aside_at: None,
             };
             let files = self.paths.clone();
@@ -2487,6 +2499,7 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
             auth,
             keyring_profile: kept_profile.clone().filter(|_| in_keyring),
             queue_taken: None,
+            gives_drafts: false,
             set_aside_at: None,
         };
         let files = paths.clone();
@@ -3260,6 +3273,7 @@ mod tests {
             auth: legacy_auth,
             keyring_profile: None,
             queue_taken: None,
+            gives_drafts: false,
             set_aside_at: None,
         };
         // Legacy files on disk had no `soft_logout` key at all: verify deserialization without it.
@@ -3284,6 +3298,7 @@ mod tests {
             auth: SavedAuth::Reauth { target },
             keyring_profile: None,
             queue_taken: None,
+            gives_drafts: false,
             set_aside_at: None,
         };
         let encoded = serde_json::to_string(&soft).unwrap();
@@ -3320,6 +3335,7 @@ mod tests {
             },
             keyring_profile: None,
             queue_taken: None,
+            gives_drafts: false,
             set_aside_at: None,
         };
         write_saved(&DISK, &paths.session_file(), &saved).unwrap();
@@ -3476,7 +3492,7 @@ mod tests {
     }
 
     /// The account and device of [`logged_in`], as a logout names them.
-    fn logged_in_target(device: &str) -> ReauthTarget {
+    pub(super) fn logged_in_target(device: &str) -> ReauthTarget {
         ReauthTarget {
             homeserver: OFFLINE.into(),
             user_id: "@alice:localhost".into(),
@@ -4047,6 +4063,7 @@ mod tests {
             auth: SavedAuth::Reauth { target: old_target },
             keyring_profile: None,
             queue_taken: None,
+            gives_drafts: false,
             set_aside_at: None,
         };
         write_saved(&DISK, &paths.session_file(), &old).unwrap();

@@ -364,6 +364,7 @@ mod tests {
                         thread: None,
                         text: "of the file".to_owned(),
                         below_stored,
+                        older: None,
                     };
                     assert!(app.restore_and_flush_pending_drafts("@alice:x", vec![draft]));
                 }

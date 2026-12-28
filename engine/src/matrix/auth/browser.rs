@@ -1610,6 +1610,8 @@ pub(in crate::matrix) struct LeftQueue {
     pub name: String,
     /// Its session ended in this build, not in an older one.
     pub ended_here: bool,
+    /// See [`record::Record::gives_drafts`].
+    pub gives_drafts: bool,
     queue: old_logins::Queue,
 }
 
@@ -1621,6 +1623,7 @@ pub(in crate::matrix) async fn left_queues(_paths: &Paths, user_id: &str) -> Vec
         .map(|queue| LeftQueue {
             name: queue.store.clone(),
             ended_here: queue.ended_here,
+            gives_drafts: queue.gives_drafts,
             queue,
         })
         .collect()

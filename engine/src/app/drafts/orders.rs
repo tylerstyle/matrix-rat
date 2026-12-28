@@ -24,7 +24,8 @@ use crate::format::Outgoing;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::waited::{Found, Look, Note, Place, Stores, bring_back};
 use crate::matrix::{
-    ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, ReauthKind, ReauthTarget, below_stored,
+    LastDraft, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, ReauthKind, ReauthTarget,
+    above_end, below_stored,
 };
 use crate::modal::Modal;
 use crate::model::{ItemRef, Message};
@@ -93,19 +94,29 @@ struct Aside {
     name: String,
     /// What waited in it to be sent.
     waited: Vec<(Scope, String)>,
-    /// Its drafts.
+    /// Its drafts, and the places it names as those that have one.
     store: HashMap<Scope, String>,
+    list: HashSet<Scope>,
     note: Note,
     marked: bool,
 }
 
 impl Aside {
-    /// The drafts it has of what it had taken over itself, as far as there still is something.
+    /// The drafts it has, in the order of their places. (That of a thread nobody finds that is
+    /// not named.)
     fn drafts(&self) -> impl Iterator<Item = (Scope, String)> {
-        let places = self.note.places.iter();
-        let drafts = places.filter_map(|place| Some((place.clone(), self.store.get(place)?)));
-        let drafts = drafts.filter(|(_, draft)| !draft.trim().is_empty());
-        drafts.map(|(place, draft)| (place, draft.clone()))
+        let found = |scope: &Scope| {
+            let named = self.list.contains(scope) || self.note.places.contains(scope);
+            scope.1.is_none() || named
+        };
+        let places = World::scopes()
+            .into_iter()
+            .filter(move |scope| found(scope));
+        let drafts = places.filter_map(|scope| {
+            let draft = self.store.get(&scope)?.clone();
+            Some((scope, draft))
+        });
+        drafts.filter(|(_, draft)| !draft.trim().is_empty())
     }
 
     /// Everything that comes back from it.
@@ -122,6 +133,7 @@ struct Shelf<'a> {
     asides: RefCell<&'a mut Vec<Aside>>,
     note: RefCell<&'a mut Note>,
     store: RefCell<&'a mut HashMap<Scope, String>>,
+    list: RefCell<&'a mut HashSet<Scope>>,
     /// Which stores this start could not read, and which it did.
     unreadable: RefCell<Vec<String>>,
     found: RefCell<Vec<String>>,
@@ -190,10 +202,20 @@ impl Stores for Shelf<'_> {
         Ok(self.store.borrow().get(place).cloned().unwrap_or_default())
     }
 
+    async fn list(&self, places: &[&Place]) -> Result<()> {
+        if self.full || self.fails(12) {
+            return Err(anyhow!("no"));
+        }
+        let places = places.iter().map(|place| (*place).clone());
+        self.list.borrow_mut().extend(places);
+        Ok(())
+    }
+
     async fn write_draft(&self, place: &Place, text: String) -> Result<()> {
         if self.full || self.fails(12) {
             return Err(anyhow!("no"));
         }
+        assert!(self.list.borrow().contains(place), "it is not named yet");
         self.store.borrow_mut().insert(place.clone(), text);
         Ok(())
     }
@@ -245,6 +267,8 @@ struct World {
     /// Stored drafts that were read for the app, each by a task of its own.
     on_the_way: Vec<MatrixEvent>,
     store: HashMap<Scope, String>,
+    /// The places it names as those that have a draft (`matrix::drafts::list`).
+    list: HashSet<Scope>,
     firsts: HashMap<Scope, First>,
     /// The store takes nothing.
     full: bool,
@@ -346,6 +370,7 @@ impl World {
             events: VecDeque::new(),
             on_the_way: Vec::new(),
             store: HashMap::new(),
+            list: HashSet::new(),
             firsts: HashMap::new(),
             full: false,
             known: Vec::new(),
@@ -411,6 +436,10 @@ impl World {
         }
         if !file.is_empty() {
             self.file = Some(PendingDraftsFile::new(ME.to_owned(), file));
+        }
+        // (Or a build that kept no list had stored them.)
+        if !self.waiting_rolls(4) {
+            self.list = self.store.keys().cloned().collect();
         }
         let store = &self.store;
         self.steps.push(format!("the store: {store:?}"));
@@ -488,6 +517,7 @@ impl World {
             name: format!("aside {}", self.asides.len()),
             waited,
             store,
+            list: std::mem::take(&mut self.list),
             note: std::mem::take(&mut self.note),
             marked: false,
         };
@@ -523,6 +553,7 @@ impl World {
             asides: RefCell::new(&mut self.asides),
             note: RefCell::new(&mut self.note),
             store: RefCell::new(&mut self.store),
+            list: RefCell::new(&mut self.list),
             unreadable: RefCell::default(),
             found: RefCell::default(),
         };
@@ -691,8 +722,12 @@ impl World {
                 room_id,
                 text,
                 below_stored,
+                older,
                 tell,
-            } => self.save((room_id, thread), text, below_stored, tell),
+            } => {
+                let older = older.as_deref();
+                self.save((room_id, thread), text, below_stored, older, tell);
+            }
             MatrixCmd::Send { send, .. } => {
                 if self.dice.one_in(4) {
                     self.events.push_back(MatrixEvent::TextNotSent {
@@ -713,6 +748,9 @@ impl World {
 
     fn tell_draft(&mut self, scope: Scope) {
         let held = self.store.get(&scope).cloned().unwrap_or_default();
+        if !held.trim().is_empty() {
+            self.list.insert(scope.clone());
+        }
         let first = self.firsts.entry(scope.clone()).or_default();
         first.asked = true;
         if !std::mem::replace(&mut first.told, true) {
@@ -726,14 +764,18 @@ impl World {
         }
     }
 
-    fn save(&mut self, scope: Scope, text: String, below: bool, tell: bool) {
+    fn save(&mut self, scope: Scope, text: String, below: bool, older: Option<&str>, tell: bool) {
         let (room_id, thread) = scope.clone();
         let known = self.known.contains(&room_id.as_str());
         if known {
             let held = self.store.get(&scope).cloned().unwrap_or_default();
             let first = self.firsts.entry(scope.clone()).or_default();
             let text = if below {
-                below_stored(first.text.get_or_insert(held), &text)
+                let read = first.text.get_or_insert(held);
+                if let Some(above) = older.and_then(|older| above_end(read, older)) {
+                    *read = above.to_owned();
+                }
+                below_stored(read, &text)
             } else {
                 *first = First {
                     told: true,
@@ -754,6 +796,9 @@ impl World {
                 });
             }
             if !self.full {
+                if !text.trim().is_empty() {
+                    self.list.insert(scope.clone());
+                }
                 self.store.insert(scope, text);
             }
         }
@@ -1125,9 +1170,14 @@ impl World {
             self.worker_ends(!for_good);
         }
         self.queue.clear();
-        self.events.clear();
+        // (What it says of its store before all else is heard, however soon the end comes.)
+        for event in std::mem::take(&mut self.events) {
+            if matches!(event, MatrixEvent::DraftsCameBack(_)) {
+                self.told(event);
+            }
+        }
         self.on_the_way.clear();
-        self.firsts.clear();
+        let firsts = std::mem::take(&mut self.firsts);
         if for_good {
             let app = Self::scopes().map(|scope| self.texts_of(&scope));
             let stored = self.app.drafts.stored.values();
@@ -1137,9 +1187,11 @@ impl World {
                 .chain(stored)
                 .flat_map(|text| words_of(text))
                 .collect();
-            // (The places where something came back go on to the next session.)
-            let goes_on =
-                |scope: &Scope| self.waiting.is_some() && self.note.places.contains(scope);
+            // (They go on to the next session, but for a thread that no list names.)
+            let named = |scope: &Scope| {
+                scope.1.is_none() || self.list.contains(scope) || self.note.places.contains(scope)
+            };
+            let goes_on = |scope: &Scope| self.waiting.is_some() && named(scope);
             for (_, text) in self.store.iter().filter(|(scope, _)| !goes_on(scope)) {
                 for word in words_of(text).filter(|word| !has.contains(word)) {
                     // The app was never told of it.
@@ -1174,11 +1226,45 @@ impl World {
             },
         });
         self.drain();
+        if end != End::Blocked {
+            self.last_drafts(for_good, &firsts);
+        }
         self.queue.clear();
         self.app.modal = None;
         self.session = false;
         // The rooms come anew.
         self.listed.clear();
+    }
+
+    /// The worker writes the last of the drafts into the store of the session that has just
+    /// ended (`matrix::drafts::put_last`), if it can.
+    fn last_drafts(&mut self, for_good: bool, firsts: &HashMap<Scope, First>) {
+        let last = self.queue.iter().find_map(|command| match command {
+            MatrixCmd::KeepDrafts { drafts, .. } => Some(drafts.clone()),
+            _ => None,
+        });
+        for draft in last.into_iter().flatten() {
+            if self.full || self.waiting_rolls(12) {
+                self.steps.push("  a last draft is not stored".to_owned());
+                continue;
+            }
+            let (store, list) = match (for_good, self.asides.last_mut()) {
+                (false, _) => (&mut self.store, &mut self.list),
+                (true, Some(aside)) if self.waiting.is_some() => {
+                    (&mut aside.store, &mut aside.list)
+                }
+                (true, _) => return,
+            };
+            let LastDraft {
+                room_id, thread, ..
+            } = &draft;
+            let scope = (room_id.clone(), thread.clone());
+            let there = store.get(&scope).cloned().unwrap_or_default();
+            let first = firsts.get(&scope).and_then(|first| first.text.as_ref());
+            let text = draft.stored(first.unwrap_or(&there));
+            list.insert(scope.clone());
+            store.insert(scope, text);
+        }
     }
 
     /// The app is closed (`finish_drafts_and_worker_at_quit`), and started again.
@@ -2266,13 +2352,13 @@ fn what_waited_at_the_end_of_a_session_survives_whatever_order_things_happen_in(
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 97] = [
+const FAILED_ONCE: [u64; 98] = [
     77, 109, 200, 206, 346, 376, 406, 530, 649, 901, 1_060, 1_835, 2_559, 2_951, 3_226, 3_258,
     3_391, 3_624, 4_007, 4_185, 4_925, 4_942, 5_095, 5_099, 5_140, 5_485, 5_584, 5_669, 6_360,
     6_375, 8_735, 10_102, 10_385, 10_443, 10_462, 10_871, 11_899, 12_052, 12_412, 12_685, 14_391,
-    14_767, 17_060, 19_729, 20_379, 20_591, 22_214, 22_639, 23_095, 23_223, 25_488, 25_628, 25_960,
-    26_190, 27_062, 28_239, 28_825, 29_489, 33_566, 36_823, 38_925, 44_690, 55_594, 75_699, 76_388,
-    91_809, 97_162, 105_938, 107_921, 109_227, 118_362, 119_674, 129_812, 149_328, 154_876,
+    14_767, 17_060, 17_718, 19_729, 20_379, 20_591, 22_214, 22_639, 23_095, 23_223, 25_488, 25_628,
+    25_960, 26_190, 27_062, 28_239, 28_825, 29_489, 33_566, 36_823, 38_925, 44_690, 55_594, 75_699,
+    76_388, 91_809, 97_162, 105_938, 107_921, 109_227, 118_362, 119_674, 129_812, 149_328, 154_876,
     203_447, 232_329, 265_024, 271_673, 291_336, 2_048_389, 2_053_775, 2_071_950, 2_093_948,
     10_017_655, 10_036_072, 10_037_850, 10_042_466, 10_045_085, 10_047_505, 20_005_206, 20_021_819,
     20_030_259, 20_083_117, 700050601, 1100061764, 1400009310,

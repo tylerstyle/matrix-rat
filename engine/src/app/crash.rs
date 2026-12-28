@@ -3201,6 +3201,7 @@ mod tests {
             thread: None,
             text: "old disk draft".to_owned(),
             below_stored: false,
+            older: None,
         }];
 
         let (h1, _c1) = MatrixHandle::for_test();
@@ -3291,12 +3292,14 @@ mod tests {
                 thread: None,
                 text: "text for B".to_owned(),
                 below_stored: false,
+                older: None,
             },
             crate::app::drafts::PendingDraft {
                 room_id: "!a:x".to_owned(),
                 thread: None,
                 text: "older text for A".to_owned(),
                 below_stored: false,
+                older: None,
             },
         ];
         let (h1, _c1) = MatrixHandle::for_test();
@@ -3389,6 +3392,7 @@ mod tests {
             thread: None,
             text: "See you at 6, bring the keys".to_owned(),
             below_stored: false,
+            older: None,
         }];
         assert!(app.restore_and_flush_pending_drafts("@alice:x", file));
         assert_eq!(app.composer.text(), "See you at 6, bring the keys");
@@ -3455,6 +3459,7 @@ mod tests {
             thread: None,
             text: "an older text from the file".to_owned(),
             below_stored: false,
+            older: None,
         }];
         app.restore_and_flush_pending_drafts("@alice:x", file);
         assert_eq!(

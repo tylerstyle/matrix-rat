@@ -81,6 +81,11 @@ pub(crate) struct Record {
     /// an older build ended it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_taken: Option<bool>,
+    /// The drafts in the store come back in a later session too: this build saw the session
+    /// end, for good or until a login again (which may bring a new device, and set the store
+    /// aside). An older build ended it otherwise: what became of its drafts nobody can tell.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gives_drafts: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -557,6 +562,7 @@ impl Record {
             ended: false,
             set_aside_at: None,
             queue_taken: None,
+            gives_drafts: false,
         }
     }
 
@@ -618,6 +624,7 @@ impl Record {
     pub(crate) fn mark_soft_logout(&mut self) {
         self.soft_logout = true;
         self.tokens = None;
+        self.gives_drafts = true;
     }
 
     /// The server ended the session: see [`Record::ended`].
@@ -626,6 +633,7 @@ impl Record {
         self.soft_logout = false;
         self.tokens = None;
         self.queue_taken = Some(false);
+        self.gives_drafts = true;
     }
 
     /// Refreshed tokens (or a renewed login's) of this session's account and device;
@@ -655,6 +663,7 @@ impl Record {
         }
         self.tokens = Some(tokens);
         self.soft_logout = false;
+        self.gives_drafts = false;
         true
     }
 

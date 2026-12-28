@@ -1295,6 +1295,36 @@ fn an_old_login_whose_queue_is_gone_goes_after_30_days() {
     }
 }
 
+/// The drafts of an old login come back too if this build saw its session end, for good or until
+/// a login again, which was one on a new device then. A login again that keeps the device makes
+/// it a running session, and a build before this one leaves nothing of the mark.
+#[test]
+fn an_old_login_gives_its_drafts_only_where_its_end_was_seen() {
+    let gives = |record: &Record| {
+        let kv = running();
+        let (key, passphrase) = previous_keys(1);
+        kv.set(&key, &serde_json::to_string(record).unwrap())
+            .unwrap();
+        kv.set(&passphrase, "earlier").unwrap();
+        let queues = left_queues(&kv, ALICE);
+        assert_eq!(queues.len(), 1);
+        queues[0].gives_drafts
+    };
+    let mut record = login(ALICE, "EARLIER", store(1));
+    assert!(!gives(&record), "nobody saw it end");
+    record.mark_soft_logout();
+    assert!(gives(&record));
+    let tokens = record::Tokens {
+        access: "again".to_owned(),
+        refresh: None,
+    };
+    assert!(record.take_tokens(ALICE, "EARLIER", tokens, None));
+    assert!(!gives(&record), "it went on");
+    assert!(!serde_json::to_string(&record).unwrap().contains("drafts"));
+    record.mark_ended();
+    assert!(gives(&record));
+}
+
 /// The end of a session says that nobody has looked into its queue yet, whatever stood there.
 #[test]
 fn a_session_that_ends_has_a_queue_nobody_looked_into() {

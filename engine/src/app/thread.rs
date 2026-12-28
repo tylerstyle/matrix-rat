@@ -669,6 +669,7 @@ impl App {
                 | MatrixCmd::AskQueued { .. }
                 | MatrixCmd::SearchHistory { .. }
                 | MatrixCmd::SaveDraft { .. }
+                | MatrixCmd::KeepDrafts { .. }
                 | MatrixCmd::ForgetDrafts { .. }
                 | MatrixCmd::IgnoreUser { .. }
                 | MatrixCmd::UnignoreUser { .. }

@@ -1972,6 +1972,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "devices.recovery_reset",
             "devices.retried",
             "drafts.late",
+            "drafts.older",
             "drafts.unseen_elsewhere",
             "fs_queries.avatar_prepare",
             "fs_queries.default_export",

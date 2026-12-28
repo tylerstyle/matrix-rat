@@ -2095,6 +2095,7 @@ class ScenarioDriverTests(unittest.TestCase):
         others = "403 M_FORBIDDEN, 403 M_FORBIDDEN, 403 M_FORBIDDEN, 200 ok"
         for scenario, told in (
             ("waits-as-the-session-ends", "401 M_UNKNOWN_TOKEN"),
+            ("drafts-as-the-session-ends", "401 M_UNKNOWN_TOKEN"),
             ("joins-a-lively-room", "403 M_FORBIDDEN"),
         ):
             with self.subTest(scenario=scenario):

@@ -13,14 +13,16 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
 
-use super::tests::{DISK, TestKeyring, end, logged_in, temp_paths};
+use super::tests::{DISK, TestKeyring, end, logged_in, logged_in_target, temp_paths};
 use super::{
-    RestoreOutcome, SecretStoreMode, commit_fresh_session, left_queues, mark_ended,
-    mark_queue_taken, open_queue_with, read_saved, restore_with, write_field,
+    Login, RestoreOutcome, Saving, SecretStoreMode, commit_fresh_session, commit_preserved_reauth,
+    left_queues, mark_ended, mark_queue_taken, mark_soft_logout, open_queue_with, open_state_store,
+    read_saved, restore_with, write_field,
 };
 use crate::action::Action;
 use crate::app::App;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+use crate::matrix::drafts::list::all_in;
 use crate::matrix::spaces::fake::{self, Reply};
 use crate::matrix::verify::tests::worker_paths;
 use crate::matrix::waited::Place;
@@ -53,6 +55,8 @@ struct Turns {
     ended: Mutex<Option<Ended>>,
     /// The next login is refused.
     refuses: AtomicBool,
+    /// A login again gets another device than the one it asks for.
+    forgets_devices: AtomicBool,
     logins: AtomicUsize,
     /// The messages it took, in order.
     taken: Mutex<Vec<String>>,
@@ -105,7 +109,8 @@ impl Stage {
                 }
                 let made = now.logins.fetch_add(1, Ordering::SeqCst) + 1;
                 let asked: Value = serde_json::from_str(&request.body).unwrap_or_default();
-                let device = match asked["device_id"].as_str() {
+                let forgotten = now.forgets_devices.load(Ordering::SeqCst);
+                let device = match asked["device_id"].as_str().filter(|_| !forgotten) {
                     Some(device) => device.to_owned(),
                     None => format!("DEVICE{made}"),
                 };
@@ -288,6 +293,19 @@ impl Person {
             self.app.on_event(key(KeyCode::Char(c)));
         }
         self.app.on_event(key(KeyCode::Enter));
+    }
+
+    fn types(&mut self, text: &str) {
+        for c in text.chars() {
+            self.app.on_event(key(KeyCode::Char(c)));
+        }
+    }
+
+    /// `text` is in the composer of the room.
+    async fn has_drafted(&mut self, room: &str, text: &str) {
+        self.opens(room);
+        self.until("the draft", |app| app.composer.text() == text)
+            .await;
     }
 
     /// [`WRITTEN`] is in the send queue, and could not be sent.
@@ -706,6 +724,167 @@ async fn a_draft_in_the_drafts_file_goes_below_what_waited() {
     }
 }
 
+const ELSEWHERE: &str = "a word about the other one";
+const IN_THREAD: &str = "half an answer";
+const THREAD: &str = "$thread:localhost";
+
+/// The drafts in the store of the session at `root`, by room and thread. (The app is closed.)
+async fn drafts_at(root: &Path) -> Vec<(Place, String)> {
+    let paths = worker_paths(root, "app");
+    let passphrase = read_saved(&DISK, &paths).unwrap().passphrase.unwrap();
+    let store = open_state_store(&paths, &passphrase).await.unwrap();
+    let store = store.expect("there is one");
+    let soon = crate::time::Instant::now() + Duration::from_secs(60);
+    let mut drafts = all_in(&store, Vec::new(), soon).await.unwrap();
+    store.close().await.unwrap();
+    drafts.sort();
+    drafts
+}
+
+fn all_three() -> Vec<(Place, String)> {
+    let thread = Some(THREAD.to_owned());
+    let mut all = vec![
+        ((ROOM.to_owned(), None), BEGUN.to_owned()),
+        ((ROOM.to_owned(), thread), IN_THREAD.to_owned()),
+        ((OTHER.to_owned(), None), ELSEWHERE.to_owned()),
+    ];
+    all.sort();
+    all
+}
+
+/// Alice has begun a message in each of the two rooms and in a thread, and starts the app again,
+/// which opens the second room.
+async fn has_begun_three(name: &str) -> (Stage, Person) {
+    let stage = Stage::new(name).await;
+    let mut alice = Person::starts(&stage.root);
+    alice.logs_in(&stage.server).await;
+    alice.opens(ROOM);
+    alice.types(BEGUN);
+    alice.opens(OTHER);
+    alice.types(ELSEWHERE);
+    alice.opens(ROOM);
+    alice.worker.send(MatrixCmd::InThread {
+        root: THREAD.to_owned(),
+        command: Box::new(MatrixCmd::SaveDraft {
+            room_id: ROOM.to_owned(),
+            text: IN_THREAD.to_owned(),
+            below_stored: false,
+            older: None,
+            tell: false,
+        }),
+    });
+    alice.quits().await;
+    assert_eq!(drafts_at(&stage.root).await, all_three());
+
+    let mut alice = Person::starts(&stage.root);
+    alice.app.set_reopen_room(OTHER.to_owned());
+    alice.until("the rooms", has_rooms).await;
+    assert_eq!(alice.app.open_room_id(), Some(OTHER));
+    (stage, alice)
+}
+
+/// Drafts that nobody has looked at since the start are in the store alone, which a login on a
+/// new device sets aside: they come back all the same, each once, and nothing is said of them.
+/// So they do if the app was closed at the login screen (and wrote no drafts file, as a page
+/// that is loaded anew does not); if the login gets another device than the one it asked for;
+/// and after another account, which sees nothing of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn drafts_of_conversations_that_were_not_opened_come_back_after_the_end() {
+    for way in ["at once", "restart", "another device", "after bob"] {
+        let name = format!("begun-{}", way.replace(' ', "-"));
+        let (stage, mut alice) = has_begun_three(&name).await;
+        if way == "another device" {
+            *stage.turns.ended.lock().unwrap() = Some(Ended::Softly);
+            alice.worker.send(MatrixCmd::NudgeSync);
+            alice.until("the login screen", at_the_login).await;
+            *stage.turns.ended.lock().unwrap() = None;
+            stage.turns.forgets_devices.store(true, Ordering::SeqCst);
+            alice.worker.send(MatrixCmd::ReauthPassword {
+                password: String::from("pw").into(),
+            });
+            alice
+                .until("the rooms", |app| !at_the_login(app) && has_rooms(app))
+                .await;
+        } else {
+            alice.is_logged_out(&stage).await;
+            if way == "restart" {
+                alice.quits().await;
+                alice = Person::starts(&stage.root);
+                alice.until("the login screen", at_the_login).await;
+            }
+            if way == "after bob" {
+                alice.asks_to_log_in("bob", &stage.server);
+                alice.until("the rooms", has_rooms).await;
+                alice.opens(ROOM);
+                alice.writes(AFTER_IT);
+                alice
+                    .until("the message to go out", |_| stage.has(AFTER_IT))
+                    .await;
+                alice.is_logged_out(&stage).await;
+            }
+            alice.logs_in(&stage.server).await;
+        }
+        assert!(!alice.screen().contains("waiting"), "{way}");
+        alice.has_drafted(ROOM, BEGUN).await;
+        alice.has_drafted(OTHER, ELSEWHERE).await;
+        alice.quits().await;
+        assert_eq!(drafts_at(&stage.root).await, all_three(), "{way}");
+
+        // At the next start they are drafts like any other: what is sent does not come again.
+        let mut alice = Person::starts(&stage.root);
+        alice.until("the rooms", has_rooms).await;
+        alice.has_drafted(ROOM, BEGUN).await;
+        alice.sends().await;
+        alice.until("it to go out", |_| stage.has(BEGUN)).await;
+        alice.is_logged_out(&stage).await;
+        alice.logs_in(&stage.server).await;
+        alice.has_drafted(OTHER, ELSEWHERE).await;
+        alice.quits().await;
+        let left = drafts_at(&stage.root).await;
+        let texts: Vec<&str> = left.iter().map(|(_, text)| &**text).collect();
+        assert_eq!(texts.len(), 2, "{way}");
+        assert!(
+            !texts.contains(&BEGUN) && texts.contains(&IN_THREAD),
+            "{way}"
+        );
+        let taken = stage.turns.taken.lock().unwrap().clone();
+        let once = taken.iter().filter(|it| it.contains(BEGUN));
+        assert_eq!(once.count(), 1, "{way}");
+    }
+}
+
+/// What was typed or deleted just as the session ended is so after the next login, though the
+/// store had not heard of it, and though the app was closed at the login screen without a
+/// drafts file.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_words_before_the_end_are_the_ones_that_come_back() {
+    let (stage, mut alice) = has_begun_three("last-words").await;
+    alice.has_drafted(OTHER, ELSEWHERE).await;
+    alice.has_drafted(ROOM, BEGUN).await;
+    alice.app.after_a_pause();
+    *stage.turns.ended.lock().unwrap() = Some(Ended::ForGood);
+    alice.opens(OTHER);
+    alice.types(", and more");
+    alice.opens(ROOM);
+    alice.app.on_event(InputEvent::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(alice.app.composer.text(), "");
+    alice.is_logged_out(&stage).await;
+    alice.quits().await;
+
+    let mut alice = Person::starts(&stage.root);
+    alice.until("the login screen", at_the_login).await;
+    alice.logs_in(&stage.server).await;
+    alice
+        .has_drafted(OTHER, &format!("{ELSEWHERE}, and more"))
+        .await;
+    alice.quits().await;
+    let left = drafts_at(&stage.root).await;
+    assert_eq!(left.len(), 2, "one was deleted");
+}
+
 /// The passphrase of an old store is where its session file says: in the file, or in the
 /// keyring. While that is locked, the store cannot be read, which is not the same as if nothing
 /// waited there: another start looks again.
@@ -776,5 +955,63 @@ async fn the_mark_goes_when_the_session_of_an_old_store_runs_again() {
     assert_eq!(read_saved(&DISK, &paths).unwrap().queue_taken, None);
     mark_ended(&DISK, &paths, None);
     assert_eq!(read_saved(&DISK, &paths).unwrap().queue_taken, Some(false));
+    let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+}
+
+/// The drafts of an old store come back too if this build saw its session end. A login again
+/// that keeps the device makes it a running session: nothing says so any more, for an older
+/// build may be the one that sees it end.
+#[tokio::test]
+async fn a_store_gives_its_drafts_only_where_its_end_was_seen() {
+    let paths = temp_paths("gives-drafts");
+    let keyring = TestKeyring::default();
+    let options = WorkerOptions::agent(SecretStoreMode::File);
+    let gives = || read_saved(&DISK, &paths).unwrap().gives_drafts;
+    let client = logged_in("DEV1").await;
+    let active = commit_fresh_session(&paths, client, &options, &keyring).await;
+    let active = active.unwrap();
+    assert!(!gives());
+    mark_soft_logout(&paths, &active).await.unwrap();
+    assert!(gives());
+    end(&paths, active).await;
+    let RestoreOutcome::NeedReauth {
+        passphrase,
+        in_keyring,
+        ..
+    } = restore_with(&paths, &options, &keyring).await
+    else {
+        panic!("the soft logout asks for no login again");
+    };
+    assert!(gives(), "it still waits for that");
+    let again = commit_preserved_reauth(
+        &paths,
+        Login::of(&logged_in("DEV1").await).unwrap(),
+        &passphrase,
+        in_keyring,
+        None,
+        &options,
+        &keyring,
+        None,
+        &Saving::default(),
+    )
+    .await;
+    end(&paths, again.unwrap()).await;
+    assert!(!gives(), "it goes on");
+
+    // Set aside by the next login: once as it is, and once ended.
+    for (ended, device, gives) in [
+        (None, "DEV2", vec![false]),
+        (Some("DEV2"), "DEV3", vec![false, true]),
+    ] {
+        if let Some(ended) = ended {
+            mark_ended(&DISK, &paths, Some(logged_in_target(ended)));
+        }
+        let client = logged_in(device).await;
+        let active = commit_fresh_session(&paths, client, &options, &keyring).await;
+        end(&paths, active.unwrap()).await;
+        let queues = left_queues(&paths, "@alice:localhost").await;
+        let all: Vec<bool> = queues.iter().map(|left| left.gives_drafts).collect();
+        assert_eq!(all, gives);
+    }
     let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
 }

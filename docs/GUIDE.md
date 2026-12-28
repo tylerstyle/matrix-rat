@@ -219,6 +219,9 @@ back in the message box, not sent yet.
 What you have not sent stays with its room or thread, also after a restart. A reply comes back as its text
 alone, without what it answered. `Ctrl-C` clears the box.
 
+If your session ends without a logout of yours, because you signed it out from another device, say, your drafts
+are back in their rooms and threads after the next login with the same account.
+
 Drafts are kept in the encrypted store. **There is one exception:** if the terminal app ends while it cannot
 reach that store, because the connection had stopped, the session had ended or the disk was full, it writes
 them to `pending-drafts.json` in the profile's data folder. That is **plain text**, readable by your user

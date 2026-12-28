@@ -7760,7 +7760,8 @@ impl App {
             MatrixEvent::NeedLogin { reason } => {
                 self.composer.set_selection(None);
                 let untold = self.qr_login_to_tell();
-                self.stash_for_session_reset(false);
+                let last = self.stash_for_session_reset(false);
+                self.tell_last_drafts(last);
                 self.offline_drafts.a_new_store_comes();
                 self.reset_session();
                 self.remove_notes_file();
@@ -7798,7 +7799,8 @@ impl App {
                 // recovery key on screen is shown again then, as it cannot be later.
                 let shown_key = self.take_shown_recovery_key();
                 let room_open = self.open_room_id().is_some();
-                self.stash_for_session_reset(true);
+                let last = self.stash_for_session_reset(true);
+                self.tell_last_drafts(last);
                 self.reset_session();
                 self.first_room.login_again_asked(room_open);
                 self.devices.pending_key = shown_key;

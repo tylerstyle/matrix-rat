@@ -277,6 +277,8 @@ pub(in crate::matrix) struct Queue {
     pub store: String,
     /// It ended in this build, not in an older one.
     pub ended_here: bool,
+    /// See [`Record::gives_drafts`].
+    pub gives_drafts: bool,
 }
 
 /// Those of the account `user`, the oldest first. None while the saved session cannot be read:
@@ -302,6 +304,7 @@ pub(in crate::matrix) fn left_queues(kv: &dyn Kv, user: &str) -> Vec<Queue> {
             n: one.n,
             store: one.record.store,
             ended_here: one.record.queue_taken == Some(false),
+            gives_drafts: one.record.gives_drafts,
         })
         .collect()
 }

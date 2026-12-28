@@ -992,6 +992,11 @@ impl Timelines {
         });
     }
 
+    /// See [`drafts::StoredDrafts::firsts`].
+    pub fn first_drafts(&self) -> drafts::Firsts {
+        self.stored_drafts.firsts()
+    }
+
     /// Tells the UI the stored draft of a room (or of the thread a command is being
     /// handled for) when it is opened for the first time. Runs off the worker loop so
     /// SQLite draft reads never stall commands (`A4-8`).
@@ -1008,16 +1013,29 @@ impl Timelines {
         let room_id = room_id.to_owned();
         let thread = thread.map(str::to_owned);
         let events = self.events.clone();
+        let listed = self.stored_drafts.listed.clone();
         self.spawn_lookup(async move {
             // One that cannot be read is told later (`StoredDrafts::tell`).
-            if let Err(err) = first.read(&room, thread.as_deref()).await {
-                tracing::warn!(why = %logsafe::kind_any(&err), "could not load the draft");
-            } else if let Some(text) = first.to_tell() {
+            let there = match first.read(&room, thread.as_deref()).await {
+                Ok(text) => !text.trim().is_empty(),
+                Err(err) => {
+                    tracing::warn!(why = %logsafe::kind_any(&err), "could not load the draft");
+                    return;
+                }
+            };
+            let place = (room_id, thread);
+            if let Some(text) = first.to_tell() {
+                let (room_id, thread) = place.clone();
                 let _ = events.send(MatrixEvent::Draft {
                     room_id,
                     thread,
                     text,
                 });
+            }
+            // (A build that kept no list has stored it.)
+            if there {
+                let client = room.client();
+                listed.found(client.state_store(), &place).await;
             }
         });
     }
@@ -2617,6 +2635,7 @@ impl Timelines {
                 room_id,
                 text,
                 below_stored,
+                older,
                 tell,
             } => {
                 // Awaited here, not in a task of its own: drafts reach the store in
@@ -2627,7 +2646,8 @@ impl Timelines {
                     Ok(room) => {
                         let thread = self.thread.as_deref();
                         let drafts = &mut self.stored_drafts;
-                        Box::pin(drafts.save(&room, thread, text, below_stored)).await
+                        let older = older.as_deref();
+                        Box::pin(drafts.save(&room, thread, text, below_stored, older)).await
                     }
                     Err(err) => Err(err),
                 };

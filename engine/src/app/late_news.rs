@@ -916,6 +916,7 @@ fn what_a_login_needs_is_heard_after_a_session_has_ended() {
                 thread: None,
                 text: "half written".into(),
                 below_stored: false,
+                older: None,
             }],
         );
         need_login(&mut app);

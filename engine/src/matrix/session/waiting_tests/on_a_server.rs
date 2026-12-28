@@ -291,6 +291,67 @@ async fn what_waited_in_two_rooms_and_a_thread_comes_back_after_a_sign_out() {
     stage.over(ann).await;
 }
 
+/// Ann has begun a message in a thread, in its room and in an encrypted room, and starts the
+/// app again, which opens the room alone. The device is signed out elsewhere. After the next
+/// login all three are there, nothing is said of them, and the server has none. So it is after
+/// another end, but for the one she has sent since.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local homeserver"]
+async fn drafts_in_two_rooms_and_a_thread_come_back_after_a_sign_out() {
+    let stage = AtAServer::new("begun").await;
+    let (plain, encrypted) = (stage.plain(), stage.encrypted());
+    let mut all = vec![
+        ((plain.clone(), None), WRITTEN.to_owned()),
+        (
+            (plain.clone(), Some(stage.thread.clone())),
+            IN_THREAD.to_owned(),
+        ),
+        ((encrypted.clone(), None), NEVER_OPENED.to_owned()),
+    ];
+    all.sort();
+    let mut ann = Person::starts(&stage.root);
+    stage.ann_logs_in(&mut ann).await;
+    ann.opens(&plain);
+    stage.opens_the_thread(&mut ann).await;
+    ann.types(IN_THREAD);
+    ann.closes_the_thread();
+    ann.types(WRITTEN);
+    ann.opens(&encrypted);
+    ann.types(NEVER_OPENED);
+    ann.quits().await;
+    assert!(drafts_at(&stage.root).await == all);
+
+    let mut ann = Person::starts(&stage.root);
+    for sent in [false, true] {
+        ann.app.set_reopen_room(plain.clone());
+        ann.until("the rooms", has_rooms).await;
+        assert_eq!(ann.app.open_room_id(), Some(&*plain));
+        stage.signs_the_app_out().await;
+        ann.worker.send(MatrixCmd::NudgeSync);
+        ann.until("the login screen", at_the_login).await;
+        stage.ann_logs_in(&mut ann).await;
+        ann.has_drafted(&encrypted, NEVER_OPENED).await;
+        ann.opens(&plain);
+        stage.opens_the_thread(&mut ann).await;
+        ann.until_drafted(IN_THREAD).await;
+        ann.closes_the_thread();
+        assert!(!ann.screen().contains("waiting"));
+        if !sent {
+            ann.until_drafted(WRITTEN).await;
+            assert!(stage.written_in(&stage.plain).await.is_empty());
+            ann.sends().await;
+            all.retain(|(_, text)| text != WRITTEN);
+        }
+        let there = stage.has(&mut ann, &stage.plain, 1).await;
+        assert_eq!(there, [WRITTEN]);
+        assert!(stage.written_in(&stage.encrypted).await.is_empty());
+        ann.quits().await;
+        assert!(drafts_at(&stage.root).await == all, "sent: {sent}");
+        ann = Person::starts(&stage.root);
+    }
+    stage.over(ann).await;
+}
+
 /// The server ends the session, and it can go on after a login: the form for that says how many
 /// messages wait, and after the password each goes out, once and in order.
 #[tokio::test(flavor = "multi_thread")]
