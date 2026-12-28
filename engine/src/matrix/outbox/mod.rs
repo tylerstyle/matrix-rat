@@ -85,6 +85,7 @@ mod owner;
 mod rules;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod sdk_tests;
+mod seen;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod stage;
 
@@ -92,6 +93,7 @@ pub(super) use handle::{Keeper, Manner, Outbox, is_up_to_date};
 pub(super) use looks::AsksNobody;
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(super) use owner::held_beside;
+pub(super) use seen::SyncSeen;
 
 /// Why a room may not send now. Of several reasons it is the first in this order.
 ///

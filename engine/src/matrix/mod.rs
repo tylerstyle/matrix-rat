@@ -3949,6 +3949,7 @@ impl Worker {
         let mut keeper = Box::new(Box::pin(keeper).await);
         // When the sync was last started: a stop waits a moment after it (`stop_sync`).
         let sync_started = SyncStarted::telling(keeper.outbox());
+        let mut sync_seen = outbox::SyncSeen::new(keeper.outbox(), sync_started.clone());
         // Ensures `sync.stop()` still runs if `run_session` exits early (`?`) or unwinds
         // on panic, so `SyncService`'s background tasks drop their strong `Client` clones
         // instead of becoming zombies over the SingleProcess SQLite stores.
@@ -4656,8 +4657,8 @@ impl Worker {
                         retry.answered(now);
                         let running = matches!(sync.state().get(), State::Running);
                         let came = running && retry.silence.answered(now);
-                        if running && retry.has_answered() {
-                            keeper.outbox().tell(outbox::Input::Answered);
+                        if retry.has_answered() {
+                            sync_seen.has_answered(running);
                         }
                         if (came || first) && running && !retry.down() {
                             self.emit(MatrixEvent::Sync(SyncStatus::Synced));
@@ -4814,7 +4815,7 @@ impl Worker {
                             }
                             break SessionEnd::Expired;
                         } else if let State::Error(err) = &state {
-                            sync_has_ended(&keeper.outbox());
+                            sync_seen.has_ended();
                             let why = sync_why(err);
                             let failed = retry.failed(why, crate::time::Instant::now());
                             tracing::warn!(
@@ -4889,13 +4890,17 @@ impl Worker {
                             }
                         } else {
                             match state {
-                                State::Running => sync_runs(&mut retry, &keeper.outbox()),
+                                State::Running => {
+                                    retry.observed_running();
+                                    retry.silence.waits(crate::time::Instant::now());
+                                    sync_seen.runs();
+                                }
                                 // Unexpected Idle / Terminated (e.g. a timed-out nudge or
                                 // pause stop finished late, after a `start()` that was a
                                 // no-op): schedule a restart through `retry` so sync never
                                 // stays parked (`L1`).
                                 State::Idle | State::Terminated => {
-                                    sync_has_ended(&keeper.outbox());
+                                    sync_seen.has_ended();
                                     retry.silence.over();
                                     retry.schedule_start(
                                         crate::time::Instant::now(),
@@ -4984,8 +4989,8 @@ impl Worker {
                             // Off the loop like a nudge (`A4-8`): a stalled start must not
                             // hold up `Shutdown` or the commands buffered while paused. A
                             // fence that comes meanwhile cancels it before it stops the sync.
-                            let start =
-                                was_paused || retry.nudged() || !matches!(current, State::Running);
+                            let runs = matches!(current, State::Running);
+                            let start = was_paused || retry.nudged() || !runs;
                             if start {
                                 retry.started();
                                 last_sync_response = crate::time::Instant::now();
@@ -4993,8 +4998,11 @@ impl Worker {
                             if was_paused {
                                 door.resume(retry.starts());
                                 keeper.resume();
+                            } else if !runs {
+                                keeper.outbox().tell(outbox::Input::Restarts);
                             }
-                            // Who comes back expects what failed to be tried now.
+                            // Who comes back expects what failed to be tried now. (As for a nudge,
+                            // told last.)
                             keeper.outbox().try_all();
                             let sync = sync.clone();
                             let started = sync_started.clone();
@@ -6227,25 +6235,6 @@ async fn run_nudge_restart<Stop, WaitIdle, Start, Enable>(
     let _ = rt::timeout(start_timeout, enable_send_queue).await;
 }
 
-/// The state of the sync says that it runs. Its first answer may have come a moment before, when the
-/// session loop could not take it for one of this sync yet: then the owner of the send queues hears of
-/// it now, and does not wait for the next one.
-fn sync_runs(retry: &mut sync_retry::Retry, outbox: &outbox::Outbox) {
-    retry.observed_running();
-    retry.silence.waits(crate::time::Instant::now());
-    if retry.has_answered() {
-        outbox.tell(outbox::Input::Answered);
-    }
-}
-
-/// The state of the sync says that it has failed or stopped. The session loop sees that also of a stop
-/// of its own, when the next sync may have begun already. So it does not say that one is to come
-/// (`Restarts`), or the answers of that one would not count: whoever starts it does, before the start
-/// ([`start_sync`]).
-fn sync_has_ended(outbox: &outbox::Outbox) {
-    outbox.tell(outbox::Input::NetworkGone);
-}
-
 /// Whether the session loop's watchdog starts a sync again that got no answer for long:
 /// only one that runs, and never while the session is paused (a frozen tab) or fenced,
 /// when nothing may start the sync.
@@ -6491,6 +6480,8 @@ impl RoomsDue {
 #[derive(Clone)]
 struct SyncStarted {
     at: std::sync::Arc<std::sync::Mutex<crate::time::Instant>>,
+    /// See [`Self::times`].
+    times: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Who hears of each start, in a session.
     outbox: Option<outbox::Outbox>,
 }
@@ -6501,6 +6492,7 @@ impl SyncStarted {
         let now = crate::time::Instant::now();
         Self {
             at: std::sync::Arc::new(std::sync::Mutex::new(now)),
+            times: std::sync::Arc::default(),
             outbox: None,
         }
     }
@@ -6517,6 +6509,22 @@ impl SyncStarted {
         self.at
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A sync begins, and its first answer may come as soon as it is started: so this is told right
+    /// before that. An answer that comes before the word that it began is taken for one of the sync
+    /// before.
+    fn begins(&self) {
+        if let Some(outbox) = &self.outbox {
+            outbox.tell(outbox::Input::Restarts);
+            outbox.tell(outbox::Input::Began);
+        }
+        self.times.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many syncs have begun.
+    fn times(&self) -> u64 {
+        self.times.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Started now.
@@ -6539,14 +6547,9 @@ impl SyncStarted {
 /// Starts the sync, and notes when in `started`: every start of the worker goes through
 /// here, so that [`stop_sync`] knows how long ago the last one was.
 async fn start_sync(sync: &SyncService, started: &SyncStarted) {
-    // (One that runs is left as it is, and does not begin.) Told before the start: its first answer
-    // may come at once, and one that comes before the word that it began is taken for one of the
-    // sync before.
-    if let Some(outbox) = &started.outbox
-        && !matches!(sync.state().get(), State::Running)
-    {
-        outbox.tell(outbox::Input::Restarts);
-        outbox.tell(outbox::Input::Began);
+    // (One that runs is left as it is, and does not begin.)
+    if !matches!(sync.state().get(), State::Running) {
+        started.begins();
     }
     sync.start().await;
     // The start has spawned the sync's task by now, and awaits nothing after it, so this

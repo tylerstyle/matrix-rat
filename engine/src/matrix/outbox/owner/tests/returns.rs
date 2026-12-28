@@ -2,7 +2,8 @@
 //! session loop does it.
 
 use super::*;
-use crate::matrix::{sync_has_ended, sync_runs};
+use crate::matrix::SyncStarted;
+use crate::matrix::outbox::SyncSeen;
 
 const LONG_PAUSES: &[Duration] = &[Duration::from_secs(600)];
 
@@ -114,29 +115,101 @@ async fn what_the_server_refused_is_not_tried_again_when_somebody_is_back() {
     }
 }
 
-/// The session loop takes an answer for one of a sync only once the state of that says it runs. The
-/// next answer may be half a minute away.
+/// What the session loop comes to, one after the other.
+#[derive(Clone, Copy, Debug)]
+enum Sees {
+    /// A sync is started. (By a task of its own, so the loop may see the end of the one before later.)
+    Begins,
+    /// An answer, and whether the state says by then that a sync runs.
+    Answer {
+        runs: bool,
+    },
+    Runs,
+    Ends,
+}
+
+impl World {
+    /// The loop stops the sync, and then sees this.
+    async fn restarts_and(&self, seen: &[Sees]) -> SyncSeen {
+        let started = SyncStarted::telling(self.outbox.clone());
+        let mut sync = SyncSeen::new(self.outbox.clone(), started.clone());
+        started.begins();
+        self.outbox.tell(Input::Restarts);
+        for what in seen {
+            match what {
+                Sees::Begins => started.begins(),
+                Sees::Answer { runs } => sync.has_answered(*runs),
+                Sees::Runs => sync.runs(),
+                Sees::Ends => sync.has_ended(),
+            }
+        }
+        self.it_was_heard().await;
+        sync
+    }
+}
+
+/// The state may say only after the first answer that the sync runs, and the next answer may be half a
+/// minute away. But what came before the sync began was of another one.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_answer_that_was_there_before_the_sync_was_said_to_run_counts_then() {
-    let mut world = World::new(PATIENCE, PAUSES).await;
-    world.begin();
-    world.stage.write(HERE, "hello").await;
-    let mut retry = sync_retry::Retry::default();
-    retry.started();
-    world.outbox.tell(Input::Restarts);
-    world.outbox.tell(Input::Began);
-    world.list.send_replace(true);
-    sync_runs(&mut retry, &world.outbox);
-    world.only_these_go(HERE, &[]).await;
-    retry.answered(Instant::now());
-    sync_runs(&mut retry, &world.outbox);
-    world.stage.only_these_go(HERE, &["hello"]).await;
-    world.nothing_is_on().await;
-    // The loop may have told of the same answer already.
+async fn an_answer_from_before_the_sync_was_said_to_run_counts_then_if_it_is_of_that_sync() {
+    use Sees::{Answer, Begins, Ends, Runs};
+
+    let early = Answer { runs: false };
+    for (seen, is_back) in [
+        (&[Begins, early, Runs][..], true),
+        (&[Begins, Runs], false),
+        (&[Begins, Runs, Answer { runs: true }], true),
+        // While the sync before is being stopped.
+        (&[early, Begins, Runs], false),
+        (&[early, Ends, Begins, Runs], false),
+        (&[Ends, early, Begins, Runs], false),
+        (&[early, Begins, Ends, Runs], false),
+        (&[early, Begins, early, Runs], true),
+        // Its end is seen only when the next one has answered.
+        (&[Begins, early, Ends, Runs], true),
+        (&[Begins, Ends, early, Runs], true),
+        // It fails before it was seen to run, and the next one has not answered yet.
+        (&[Begins, early, Ends, Begins, Runs], false),
+    ] {
+        let world = World::all_is_well().await;
+        let _sync = world.restarts_and(seen).await;
+        let session = world.outbox.session();
+        assert_eq!(!session.borrow().is_blind(), is_back, "{seen:?}");
+        world.stage.write(HERE, "hello").await;
+        let goes: &[&str] = if is_back { &["hello"] } else { &[] };
+        world.stage.only_these_go(HERE, goes).await;
+        world.nothing_is_on().await;
+    }
+}
+
+/// That the sync runs is seen once more, or the next answer comes at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_word_of_the_same_answer_changes_nothing() {
+    let world = World::all_is_well().await;
+    let early = Sees::Answer { runs: false };
+    let seen = [Sees::Begins, early, Sees::Runs];
+    let mut sync = world.restarts_and(&seen).await;
     let before = (world.outage(), world.asked());
-    sync_runs(&mut retry, &world.outbox);
+    sync.runs();
+    sync.has_answered(true);
     world.it_was_heard().await;
     assert_eq!((world.outage(), world.asked()), before);
+}
+
+/// Nobody can tell of which sync it was, so the sync counts as being back. The room list is asked anew
+/// when a sync begins, and says that it is out of date until that one has answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_an_answer_of_the_sync_before_that_came_too_late_the_room_list_holds_what_waits() {
+    let world = World::all_is_well().await;
+    world.list.send_replace(false);
+    let seen = [Sees::Begins, Sees::Runs, Sees::Answer { runs: true }];
+    let _sync = world.restarts_and(&seen).await;
+    world.stage.write(HERE, "hello").await;
+    world.only_these_go(HERE, &[]).await;
+    assert!(world.outbox.session().borrow().is_blind());
+    world.list.send_replace(true);
+    world.stage.only_these_go(HERE, &["hello"]).await;
+    world.nothing_is_on().await;
 }
 
 /// Nothing goes from then on. The loop may see the end of one when the next has begun already, and the
@@ -144,14 +217,15 @@ async fn an_answer_that_was_there_before_the_sync_was_said_to_run_counts_then() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sync_that_has_ended_is_an_outage_until_the_next_one_answers() {
     let world = World::all_is_well().await;
-    sync_has_ended(&world.outbox);
+    let started = SyncStarted::telling(world.outbox.clone());
+    let mut sync = SyncSeen::new(world.outbox.clone(), started.clone());
+    sync.has_ended();
     world.it_was_heard().await;
     world.stage.write(HERE, "hello").await;
     world.only_these_go(HERE, &[]).await;
-    world.outbox.tell(Input::Restarts);
-    world.outbox.tell(Input::Began);
-    sync_has_ended(&world.outbox);
-    world.outbox.tell(Input::Answered);
+    started.begins();
+    sync.has_ended();
+    sync.has_answered(true);
     world.stage.only_these_go(HERE, &["hello"]).await;
     world.nothing_is_on().await;
 }

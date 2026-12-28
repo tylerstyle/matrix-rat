@@ -10,6 +10,8 @@ static PAUSE: [Duration; 1] = [Duration::from_secs(600)];
 enum Back {
     /// The app was paused.
     Resumed,
+    /// It was not, but the sync had failed.
+    ResumedWhileItFails,
     /// The sync had failed, and was to be tried again after a while.
     WhileItFails,
     /// The network was gone, and the sync goes on as if nothing had been.
@@ -51,7 +53,7 @@ impl Stage {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 handle.send(MatrixCmd::ResumeSync);
             }
-            Back::WhileItFails => {
+            Back::ResumedWhileItFails | Back::WhileItFails => {
                 self.turns.down.store(true, Ordering::SeqCst);
                 while events.try_recv().is_ok() {}
                 wait_for(events, "the failure", |e| {
@@ -59,7 +61,10 @@ impl Stage {
                 })
                 .await;
                 self.turns.down.store(false, Ordering::SeqCst);
-                handle.send(MatrixCmd::NudgeSync);
+                handle.send(match back {
+                    Back::ResumedWhileItFails => MatrixCmd::ResumeSync,
+                    Back::Resumed | Back::WhileItFails | Back::WhileItRuns => MatrixCmd::NudgeSync,
+                });
             }
             Back::WhileItRuns => {
                 handle.send(MatrixCmd::NetworkGone);
@@ -69,7 +74,12 @@ impl Stage {
     }
 }
 
-const WAYS: [Back; 3] = [Back::Resumed, Back::WhileItFails, Back::WhileItRuns];
+const WAYS: [Back; 4] = [
+    Back::Resumed,
+    Back::ResumedWhileItFails,
+    Back::WhileItFails,
+    Back::WhileItRuns,
+];
 
 /// The sync has answered since the failure, so that is one of the room, with a pause of its own. Who
 /// comes back does not wait for the rest of it, but bob's devices and the list of the members are asked
