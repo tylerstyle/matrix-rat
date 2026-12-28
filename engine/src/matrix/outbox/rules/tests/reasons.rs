@@ -1,0 +1,183 @@
+//! Every two reasons together: the end of one never lifts the other.
+//!
+//! The answers are written by hand. Worked out by the rules, they would agree with any mistake
+//! there.
+
+use super::*;
+
+/// Something that keeps a message in its room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Reason {
+    Over,
+    Fenced,
+    Paused,
+    Failed,
+    Down,
+    List,
+    Devices,
+    Members,
+    Blocked,
+}
+
+use Reason::*;
+
+const ALL: [Reason; 9] = [
+    Over, Fenced, Paused, Failed, Down, List, Devices, Members, Blocked,
+];
+
+impl World {
+    fn comes(&mut self, reason: Reason) {
+        match reason {
+            Over => self.hear(Input::Over),
+            Fenced => self.fenced = true,
+            Paused => self.hear(Input::Paused),
+            Failed => self.hear(Input::Failed(here())),
+            Down => self.hear(Input::NetworkGone),
+            List => self.hear(Input::List(false)),
+            // (By itself this number does not rise: it takes an outage or a pause.)
+            Devices => self.rules.outage += 1,
+            Members => self.hear(Input::MembersUnsure),
+            Blocked => self.hear(Input::Refused(here())),
+        }
+    }
+
+    fn goes(&mut self, reason: Reason) {
+        match reason {
+            // Nothing ends it. This is what comes closest.
+            Over => self.hear(Input::Resumed),
+            Fenced => self.fenced = false,
+            Paused => self.hear(Input::Resumed),
+            Failed => self.hear(Input::TryAgain(here())),
+            Down => self.hear(Input::Answered),
+            List => self.hear(Input::List(true)),
+            Devices => self.devices_are_known(),
+            Members => self.members_were_looked_at(),
+            Blocked => {
+                self.hear(Input::Changed(here()));
+                self.is_looked_up(Queue::Ready);
+            }
+        }
+    }
+}
+
+/// Each reason alone: what holds the room, and what does once the reason is gone.
+const ALONE: [(Reason, &str, &str); 9] = [
+    (Over, "over", "over"),
+    (Fenced, "fenced", "goes"),
+    // Nobody told of new devices meanwhile.
+    (Paused, "paused", "people"),
+    (Failed, "failed", "goes"),
+    (Down, "down", "people"),
+    // Somebody may have joined.
+    (List, "list", "people"),
+    (Devices, "people", "goes"),
+    (Members, "people", "goes"),
+    (Blocked, "blocked", "goes"),
+];
+
+/// The first reason, the second, and what holds the room
+/// - with both,
+/// - once the first has gone, and then the second,
+/// - once the second has gone, and then the first.
+type Row = (
+    Reason,
+    Reason,
+    &'static str,
+    [&'static str; 2],
+    [&'static str; 2],
+);
+
+#[rustfmt::skip]
+const TOGETHER: [Row; 36] = [
+    (Over, Fenced,     "over",   ["over", "over"],      ["over", "over"]),
+    (Over, Paused,     "over",   ["over", "over"],      ["over", "over"]),
+    (Over, Failed,     "over",   ["over", "over"],      ["over", "over"]),
+    (Over, Down,       "over",   ["over", "over"],      ["over", "over"]),
+    (Over, List,       "over",   ["over", "over"],      ["over", "over"]),
+    (Over, Devices,    "over",   ["over", "over"],      ["over", "over"]),
+    (Over, Members,    "over",   ["over", "over"],      ["over", "over"]),
+    (Over, Blocked,    "over",   ["over", "over"],      ["over", "over"]),
+
+    (Fenced, Paused,   "fenced", ["paused", "people"],  ["fenced", "people"]),
+    (Fenced, Failed,   "fenced", ["failed", "goes"],    ["fenced", "goes"]),
+    (Fenced, Down,     "fenced", ["down", "people"],    ["fenced", "people"]),
+    (Fenced, List,     "fenced", ["list", "people"],    ["fenced", "people"]),
+    (Fenced, Devices,  "fenced", ["people", "goes"],    ["fenced", "goes"]),
+    (Fenced, Members,  "fenced", ["people", "goes"],    ["fenced", "goes"]),
+    (Fenced, Blocked,  "fenced", ["blocked", "goes"],   ["fenced", "goes"]),
+
+    (Paused, Failed,   "paused", ["failed", "people"],  ["paused", "people"]),
+    (Paused, Down,     "paused", ["down", "people"],    ["paused", "people"]),
+    (Paused, List,     "paused", ["list", "people"],    ["paused", "people"]),
+    (Paused, Devices,  "paused", ["people", "goes"],    ["paused", "goes"]),
+    (Paused, Members,  "paused", ["people", "people"],  ["paused", "people"]),
+    (Paused, Blocked,  "paused", ["people", "people"],  ["paused", "people"]),
+
+    // The first answer after an outage lifts the pause of what failed in it.
+    (Failed, Down,     "failed", ["down", "people"],    ["people", "people"]),
+    (Failed, List,     "failed", ["list", "people"],    ["failed", "people"]),
+    (Failed, Devices,  "failed", ["people", "goes"],    ["failed", "goes"]),
+    (Failed, Members,  "failed", ["people", "goes"],    ["failed", "goes"]),
+    (Failed, Blocked,  "failed", ["blocked", "goes"],   ["failed", "goes"]),
+
+    (Down, List,       "down",   ["list", "people"],    ["down", "people"]),
+    // Who was asked for in an outage is asked for again after it.
+    (Down, Devices,    "down",   ["people", "goes"],    ["down", "people"]),
+    (Down, Members,    "down",   ["people", "people"],  ["down", "people"]),
+    (Down, Blocked,    "down",   ["people", "people"],  ["down", "people"]),
+
+    (List, Devices,    "list",   ["people", "people"],  ["list", "people"]),
+    (List, Members,    "list",   ["people", "goes"],    ["list", "goes"]),
+    (List, Blocked,    "list",   ["people", "people"],  ["list", "people"]),
+
+    (Devices, Members, "people", ["people", "goes"],    ["people", "goes"]),
+    (Devices, Blocked, "people", ["blocked", "goes"],   ["people", "goes"]),
+
+    (Members, Blocked, "people", ["blocked", "goes"],   ["people", "goes"]),
+];
+
+#[test]
+fn each_reason_alone_holds_the_room_until_it_goes() {
+    for (reason, holds, then) in ALONE {
+        let mut world = World::calm();
+        world.comes(reason);
+        assert_eq!(world.says(), holds, "{reason:?}");
+        world.goes(reason);
+        assert_eq!(world.says(), then, "after {reason:?}");
+    }
+}
+
+#[test]
+fn the_end_of_one_reason_never_lifts_another() {
+    for (first, second, both, first_goes, second_goes) in TOGETHER {
+        for coming in [[first, second], [second, first]] {
+            for (going, says) in [
+                ([first, second], first_goes),
+                ([second, first], second_goes),
+            ] {
+                let mut world = World::calm();
+                for reason in coming {
+                    world.comes(reason);
+                }
+                assert_eq!(world.says(), both, "{coming:?} came");
+                for (reason, says) in going.into_iter().zip(says) {
+                    world.goes(reason);
+                    assert_eq!(world.says(), says, "{coming:?} came, {reason:?} went");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_table_has_every_two_reasons() {
+    let mut missing: BTreeSet<_> = ALL
+        .into_iter()
+        .flat_map(|first| ALL.map(|second| (first, second)))
+        .filter(|(first, second)| first < second)
+        .collect();
+    for (first, second, ..) in TOGETHER {
+        assert!(missing.remove(&(first, second)), "{first:?}, {second:?}");
+    }
+    assert_eq!(missing, BTreeSet::new());
+}

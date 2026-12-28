@@ -51,6 +51,7 @@ mod media_store;
 mod moderation;
 mod notify;
 mod on_server;
+mod outbox;
 mod own_keys;
 mod own_lists;
 mod paging;
