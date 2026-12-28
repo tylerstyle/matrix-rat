@@ -544,7 +544,7 @@ async fn the_end_of_a_poll_asks_for_the_list_while_the_queue_is_held() {
         .await;
     timeline_where(&mut events, ROOM, 1, |_| true).await;
     // The room was opened while the room list was up to date.
-    late.known().in_the_dark.clear();
+    late.known().lists += 1;
     about_to_send(&room).await;
     let asked_before = lists_asked_for(&server);
     room.send_queue().set_enabled(false);
@@ -671,6 +671,39 @@ async fn a_reaction_goes_out_in_the_clear_and_asks_for_no_list() {
     assert_eq!(sent_as(&server, "m.reaction"), 1);
     assert_eq!(sent_as(&server, "m.room.encrypted"), 0);
     assert_eq!(lists_asked_for(&server), 1);
+}
+
+/// Each fetch has the SDK give everybody a new key, so one that brings nothing new is to be avoided.
+#[tokio::test]
+async fn while_nobody_tells_who_comes_the_list_is_given_up_once_for_each_number() {
+    let only_us = |_| fake::Reply::Json(list(&[(fake::ME, "join")]));
+    let (_server, room, late) = stage(true, 1, only_us).await;
+    // The counts agree with the list, so with the sync there is nothing to do.
+    late.see_to(&room, 1, false).await;
+    assert!(room.are_members_synced());
+    for (number, is_new) in [(1, true), (1, false), (3, true), (2, false), (3, false)] {
+        late.see_to(&room, number, true).await;
+        assert_eq!(!room.are_members_synced(), is_new, "{number}");
+        about_to_send(&room).await;
+    }
+    // The next one asks while the first is still at it.
+    late.hold_next(Duration::from_millis(50));
+    let mut first = std::pin::pin!(late.see_to(&room, 4, true));
+    assert!(crate::wakers::now(first.as_mut()).await.is_none());
+    late.see_to(&room, 4, true).await;
+    assert!(room.are_members_synced(), "it was seen to already");
+    first.await;
+    assert!(!room.are_members_synced());
+
+    let (_server, plain, late) = stage(false, 1, only_us).await;
+    plain
+        .update_room_info(|mut info| {
+            info.mark_encryption_state_synced();
+            (info, RoomInfoNotableUpdateReasons::empty())
+        })
+        .await;
+    late.see_to(&plain, 1, true).await;
+    assert!(plain.are_members_synced(), "nobody is given a key there");
 }
 
 /// The sync is down, and the list was missing before that already. The one that is fetched then

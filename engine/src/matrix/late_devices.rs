@@ -19,12 +19,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
+use matrix_sdk::ruma::OwnedRoomId;
 use matrix_sdk::{Client, Room, RoomMemberships};
 
 use super::crypto_handle::{CryptoHandle, PEOPLE_AT_ONCE};
 use super::late_members::may_be_encrypted;
+use super::outbox::Devices;
 use crate::crash::catch_unwind_future;
+use crate::logsafe::Why;
 use crate::time::Instant;
 
 /// How long stopped queues wait at most for the devices of the people in their rooms.
@@ -62,63 +64,128 @@ impl LateDevices {
         let stopped = |room: &Room| may_be_encrypted(room) && !room.send_queue().is_enabled();
         let rooms = waiting.iter().filter_map(|room| client.get_room(room));
         let rooms: Vec<Room> = rooms.filter(stopped).collect();
-        if !rooms.is_empty() && !self.is_fenced() {
-            // (The queues start all the same if that panics.)
-            let _panicked = catch_unwind_future(Box::pin(self.ask_in(client, &rooms, None))).await;
-        }
+        // (The queues start whatever comes of it, also if that panics.)
+        let _told = catch_unwind_future(Box::pin(self.ask_about(&rooms, None))).await;
     }
 
     /// Before something goes out in `room` past its send queue, whatever that does: asks for the
     /// devices of the people there, until `until` at the latest. Whether the server told all of
     /// them.
     pub(super) async fn ask_room(&self, room: &Room, until: Instant) -> bool {
-        if self.is_fenced() {
-            return false;
-        }
-        let (client, rooms) = (room.client(), std::slice::from_ref(room));
+        let asking = self.ask_about(std::slice::from_ref(room), Some(until));
         // (What is sent goes all the same if that panics.)
-        let asking = catch_unwind_future(Box::pin(self.ask_in(&client, rooms, Some(until))));
-        asking.await.unwrap_or(false)
+        let answers = catch_unwind_future(Box::pin(asking)).await;
+        let answers = answers.unwrap_or_default();
+        !answers.is_empty() && answers.iter().all(|(_, answer)| *answer == Devices::Known)
+    }
+
+    /// Asks for the devices of the people in `rooms`, for all of them at once, until [`ANSWER`] is
+    /// over, or `by` then if that is before. Says of which rooms the server told what.
+    pub(super) async fn ask_about(
+        &self,
+        rooms: &[Room],
+        by: Option<Instant>,
+    ) -> Vec<(Vec<OwnedRoomId>, Devices)> {
+        let is_encrypted = |room: &&Room| may_be_encrypted(room);
+        let (encrypted, plain): (Vec<_>, Vec<_>) = rooms.iter().partition(is_encrypted);
+        // (What is said there can be read by everybody.)
+        let mut answers = vec![(ids(&plain), Devices::Known)];
+        if let Some(client) = encrypted.first().map(|room| room.client()) {
+            if self.is_fenced() {
+                answers.push((ids(&encrypted), Devices::LeftOut));
+            } else {
+                answers.extend(self.ask_in(&client, &encrypted, by).await);
+            }
+        }
+        answers.retain(|(rooms, _)| !rooms.is_empty());
+        answers
     }
 
     /// Asks for those whose devices the SDK follows (it asks for others by itself), from the
     /// smallest room on: where few are, each counts. Where we are alone it asks for us, who may
-    /// have a new device, too. Whether all of it was answered, `by` then if that is before
-    /// [`ANSWER`] is over.
-    async fn ask_in(&self, client: &Client, rooms: &[Room], by: Option<Instant>) -> bool {
+    /// have a new device, too.
+    async fn ask_in(
+        &self,
+        client: &Client,
+        rooms: &[&Room],
+        by: Option<Instant>,
+    ) -> [(Vec<OwnedRoomId>, Devices); 2] {
         let until = Instant::now() + self.answer;
         let until = by.map_or(until, |by| by.min(until));
         let (followed, store) = (self.crypto.followed().await, client.state_store());
-        let mut people: Vec<Vec<OwnedUserId>> = Vec::new();
+        let (mut in_rooms, mut left_out) = (Vec::new(), Vec::new());
         for room in rooms {
-            let members = store.get_user_ids(room.room_id(), RoomMemberships::ACTIVE);
-            let mut members = members.await.unwrap_or_default();
+            let id = room.room_id().to_owned();
+            let members = store.get_user_ids(&id, RoomMemberships::ACTIVE).await;
+            let mut members = members.unwrap_or_default();
+            if members.is_empty() {
+                // (We are in there, so this says that nobody knows who is.)
+                left_out.push(id);
+                continue;
+            }
             members.retain(|person| followed.contains(person));
-            if !members.is_empty() {
-                people.push(members);
+            in_rooms.push((id, members));
+        }
+        in_rooms.sort_by_key(|(_, members)| members.len());
+        // To ask once more for one room by itself would bring no more than this does.
+        let is_alone = in_rooms.len() == 1;
+        let (mut seen, mut people, mut asked) = (HashSet::new(), Vec::new(), Vec::new());
+        for (room, members) in in_rooms {
+            let mut has_all = true;
+            for person in members {
+                if seen.contains(&person) {
+                    continue;
+                }
+                if people.len() < PEOPLE {
+                    seen.insert(person.clone());
+                    people.push(person);
+                } else {
+                    has_all = false;
+                }
+            }
+            if has_all || is_alone {
+                asked.push(room);
+            } else {
+                left_out.push(room);
             }
         }
-        people.sort_by_key(Vec::len);
-        let mut seen = HashSet::new();
-        let people = people.into_iter().flatten();
-        let people = people.filter(|person| seen.insert(person.clone()));
-        let people: Vec<_> = people.take(PEOPLE).collect();
         let asking = self
             .crypto
             .ask_for_devices(client, &people, until, || self.is_fenced());
-        let told = asking.await;
-        if let Err(why) = told {
-            tracing::warn!(%why, "messages go out without news of all devices");
-        }
-        told.is_ok()
+        let told = match asking.await {
+            // What came after the fence went up was not kept.
+            Ok(()) if self.is_fenced() => Devices::LeftOut,
+            Ok(()) => Devices::Known,
+            Err(why) => {
+                tracing::warn!(%why, "messages go out without news of all devices");
+                without_an_answer(why)
+            }
+        };
+        [(asked, told), (left_out, Devices::LeftOut)]
+    }
+}
+
+fn ids(rooms: &[&Room]) -> Vec<OwnedRoomId> {
+    rooms.iter().map(|room| room.room_id().to_owned()).collect()
+}
+
+/// What to make of it that an answer is missing. (Where the server refused, or the answer could not
+/// be kept, another question would bring no more.)
+fn without_an_answer(why: Why) -> Devices {
+    match why {
+        why if why.timed_out() => Devices::Silent,
+        Why::Network(_) => Devices::NoNetwork,
+        Why::Http { .. } | Why::Io(_) | Why::Word(_) => Devices::LeftOut,
     }
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(super) mod tests {
+    use std::collections::BTreeMap;
+
     use matrix_sdk::config::SyncSettings;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-    use matrix_sdk::ruma::{RoomId, UserId, device_id, user_id};
+    use matrix_sdk::ruma::{OwnedUserId, RoomId, UserId, device_id, user_id};
     use matrix_sdk_base::crypto::OlmMachine;
     use matrix_sdk_ui::RoomListService;
     use serde_json::{Value, json};
@@ -355,8 +422,13 @@ pub(super) mod tests {
         )
         .await;
         let from = stage.server.requests().len();
-        let rooms = [id("big"), id("small")];
-        stage.devices.ask(&stage.client, &rooms).await;
+        let rooms = [id("big"), id("small")].map(|id| stage.client.get_room(&id).unwrap());
+        let answers = stage.devices.ask_about(&rooms, None).await;
+        let of_each = [
+            (vec![id("small")], Devices::Known),
+            (vec![id("big")], Devices::LeftOut),
+        ];
+        assert_eq!(answers, of_each);
         let asked = stage.asked(from);
         let counts: Vec<_> = asked.iter().map(Vec::len).collect();
         assert_eq!(counts, [250; 4]);
@@ -366,6 +438,68 @@ pub(super) mod tests {
         assert_eq!(asked.len(), PEOPLE);
         for person in &people[1_097..] {
             assert!(asked.contains(&person.to_string()));
+        }
+        // By itself the big one gets as many as it ever will.
+        let answers = stage.devices.ask_about(&rooms[..1], None).await;
+        assert_eq!(answers, [(vec![id("big")], Devices::Known)]);
+    }
+
+    /// Whoever waits for the devices has to know whether to ask again, and for which rooms.
+    #[tokio::test]
+    async fn of_each_room_it_is_said_what_the_server_told_of_it() {
+        use fake::Reply;
+
+        type Answers = fn() -> Reply;
+        for (answer, told) in [
+            (nobody_has_any as Answers, Devices::Known),
+            (|| Reply::Status(400, "{}".to_owned()), Devices::LeftOut),
+            (|| Reply::Cut, Devices::NoNetwork),
+            (|| Reply::Never, Devices::Silent),
+        ] {
+            for fence_goes_up in [false, true] {
+                let fence: Arc<std::sync::OnceLock<Arc<AtomicBool>>> = Arc::default();
+                let raised = fence.clone();
+                let mut stage = Stage::new(
+                    json!({
+                        "!one:localhost": room_of(true, &[user_id!("@them:localhost")]),
+                        "!two:localhost": room_of(true, &[]),
+                        "!plain:localhost": room_of(false, &[]),
+                    }),
+                    Box::new(move |_| {
+                        if fence_goes_up {
+                            raised.get().unwrap().store(true, Ordering::SeqCst);
+                        }
+                        answer()
+                    }),
+                )
+                .await;
+                fence.set(stage.fence.clone()).unwrap();
+                stage.devices.answer = Duration::from_secs(1);
+                let room = |name| stage.client.get_room(&id(name)).unwrap();
+                room("plain").latest_encryption_state().await.unwrap();
+                let rooms = ["one", "plain", "two"].map(room);
+                let answers = stage.devices.ask_about(&rooms, None).await;
+                let mut said = BTreeMap::new();
+                for (rooms, answer) in answers {
+                    for room in rooms {
+                        assert_eq!(said.insert(room, answer), None);
+                    }
+                }
+                assert_eq!(said.remove(&id("plain")), Some(Devices::Known));
+                // What came behind the fence was not kept, so the devices are not known.
+                let told = if fence_goes_up && told == Devices::Known {
+                    Devices::LeftOut
+                } else {
+                    told
+                };
+                assert_eq!(said, BTreeMap::from([(id("one"), told), (id("two"), told)]));
+
+                stage.fence.store(true, Ordering::SeqCst);
+                let from = stage.server.requests().len();
+                let answers = stage.devices.ask_about(&rooms[..1], None).await;
+                assert_eq!(answers, [(vec![id("one")], Devices::LeftOut)]);
+                assert_eq!(stage.asked(from).len(), 0, "behind the fence");
+            }
         }
     }
 

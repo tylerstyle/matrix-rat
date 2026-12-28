@@ -67,7 +67,8 @@ const PEOPLE: usize = 200;
 /// on its way when they came; the next was asked for after it.
 const TRIES: u8 = 2;
 
-/// The rooms whose counts are remembered (see [`LateMembers::look`]).
+/// The rooms of which it is remembered what was looked at (see [`LateMembers::look`] and
+/// [`LateMembers::see_to`]).
 const COMPARED: usize = 5000;
 
 /// What the server told of the members, shared by the task that follows the sync and by
@@ -81,8 +82,7 @@ pub(super) struct LateMembers {
     list: Option<Arc<RoomListService>>,
     /// Somebody was saved ([`Self::saved`]).
     news: Arc<tokio::sync::Notify>,
-    /// How long the next that looked at a room waits before it goes on into the send queue
-    /// ([`Self::hold_next`]).
+    /// How long the next that looks at a room is held up ([`Self::hold_next`]).
     #[cfg(test)]
     holds: Arc<Mutex<Option<Duration>>>,
 }
@@ -94,8 +94,11 @@ struct Known {
     /// The rooms written in, or about to be, with the server's counts (joined, invited) that
     /// the list of each was last held against.
     compared: HashMap<OwnedRoomId, Option<(u64, u64)>>,
-    /// The rooms written in since the room list went out of date.
-    in_the_dark: HashSet<OwnedRoomId>,
+    /// How often the room list came up to date.
+    lists: u64,
+    /// The rooms whose list was given up because nobody told who came, each with the highest number
+    /// by which that was asked for ([`LateMembers::see_to`]).
+    seen_to: HashMap<OwnedRoomId, u64>,
     /// Until somebody asks ([`LateMembers::saved`]).
     saved: Saved,
 }
@@ -253,11 +256,20 @@ impl LateMembers {
         }
     }
 
-    /// Has the next that is to be queued wait for `long` between its look at the room and the
-    /// send queue, where whatever is written after it could overtake it.
+    /// Holds the next that looks at a room up for `long`: before the room's list is given up
+    /// ([`Self::see_to`]), or between its look and the send queue, where whatever is written after it
+    /// could overtake it.
     #[cfg(test)]
     pub(super) fn hold_next(&self, long: Duration) {
         *self.holds.lock().unwrap() = Some(long);
+    }
+
+    #[cfg(test)]
+    async fn may_be_held(&self) {
+        let held = self.holds.lock().unwrap().take();
+        if let Some(long) = held {
+            rt::sleep(long).await;
+        }
     }
 
     fn known(&self) -> MutexGuard<'_, Known> {
@@ -297,7 +309,7 @@ impl LateMembers {
                 },
                 Some(state) = async { list.as_mut()?.next().await } => {
                     if matches!(state, ListState::Running) {
-                        self.known().in_the_dark.clear();
+                        self.known().lists += 1;
                     }
                 }
                 _ = looking.join_next(), if !looking.is_empty() => {}
@@ -554,23 +566,49 @@ impl LateMembers {
         self.ask_without_the_room_list(room).await;
     }
 
-    /// Something is encrypted for `room` now. If the room list is not up to date (the sync is
-    /// down, or came to no answer in time), who came since is not known, and the room's list
-    /// counts as missing: the SDK asks for it, which may work all the same. That once, until the
-    /// room list is up to date again: each fetch has the SDK start a new room key, for everybody
-    /// in the room.
-    async fn ask_without_the_room_list(&self, room: &Room) {
+    /// Sees to it that what is encrypted next for `room` is for everybody who is in there.
+    ///
+    /// While nobody tells who comes (`blind`: the sync is down, or came to no answer in time) the
+    /// counts that are known here prove nothing. The room's list counts as missing then: the SDK asks
+    /// for it, which may work all the same. That once for each `number`, which rises whenever somebody
+    /// may have been missed since: each fetch has the SDK start a new room key, for everybody in the
+    /// room.
+    pub(super) async fn see_to(&self, room: &Room, number: u64, blind: bool) {
+        if !blind {
+            self.compare(room).await;
+            return;
+        }
         if !may_be_encrypted(room) {
             return;
         }
+        // Noted before anything is waited for: whoever asks by the same number meanwhile must not give
+        // the list up, too, which may have been fetched by then.
         let first = {
             let mut known = self.known();
-            // (Asked while the rooms are held: they are cleared once the list is up to date, and
-            // one noted after that would be passed over the next time it is not.)
-            !self.has_list() && known.in_the_dark.insert(room.room_id().to_owned())
+            if known.seen_to.len() >= COMPARED {
+                known.seen_to.clear();
+            }
+            let seen = known.seen_to.entry(room.room_id().to_owned()).or_default();
+            let first = *seen < number;
+            *seen = number.max(*seen);
+            first
         };
         if first {
+            #[cfg(test)]
+            self.may_be_held().await;
             self.give_up_list(room).await;
+        }
+    }
+
+    /// Something is encrypted for `room` now: if the room list is not up to date the room is seen to
+    /// ([`Self::see_to`]), once until it is again.
+    async fn ask_without_the_room_list(&self, room: &Room) {
+        let number = {
+            let known = self.known();
+            (!self.has_list()).then_some(known.lists + 1)
+        };
+        if let Some(number) = number {
+            self.see_to(room, number, true).await;
         }
     }
 
@@ -593,12 +631,7 @@ impl LateMembers {
             self.ask_without_the_room_list(room).await;
         }
         #[cfg(test)]
-        {
-            let held = self.holds.lock().unwrap().take();
-            if let Some(long) = held {
-                rt::sleep(long).await;
-            }
-        }
+        self.may_be_held().await;
     }
 
     /// [`Self::look`], for every room in which something waits that goes out now.
