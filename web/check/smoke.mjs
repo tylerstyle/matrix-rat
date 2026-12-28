@@ -4985,6 +4985,50 @@ if (part("viewport")) {
     narrowSb.visible && narrowSb.widthCells === 6 && narrowSb.heightRows === 3,
     `${sizeNote(narrowG)}, line=${JSON.stringify(narrowKb.line)}, arrows=${JSON.stringify(narrowKb.arrowWidths)}/${JSON.stringify(narrowKb.arrowGaps)}, sendBlock=${narrowSb.widthCells}x${narrowSb.heightRows}`);
 
+  // A finger on the key bar comes to the app as the key it stands for, not as a click. Two quick
+  // taps on ↵ ask, and answer nothing; one more a moment later is the answer. (The demo leaves no
+  // room, but its question is closed by a yes.)
+  await page.pressBar("palette", 141);
+  await page.waitText("Command palette", 5000);
+  await page.cmd("Input.insertText", { text: "room info" });
+  await sleep(150);
+  await page.key("Enter", "Enter", 13);
+  const infoOpen = await page.waitText("Room info", 5000);
+  await page.key("End", "End", 35);
+  await page.waitText("Leave room", 5000);
+  const leavePt = await page.find("Leave room");
+  if (leavePt) await page.tap(leavePt[0], leavePt[1], 142);
+  const rowAsks = await page.waitText("Tap again", 5000);
+  // (The arrows take the question back and leave the row as it was, selected.)
+  await page.pressBar("up", 143);
+  await page.pressBar("down", 144);
+  const takenBack = await page.waitGone("Tap again", 5000);
+  await sleep(800);
+  const enterPt = (await page.keybarState()).keys.enter;
+  let doubleTap = { ms: Infinity, asks: false };
+  // On a busy machine the taps may come too far apart to be a double tap: then once more.
+  for (let i = 0; i < 5 && infoOpen && rowAsks && takenBack && doubleTap.ms > 600; i++) {
+    if (i > 0) {
+      await page.pressBar("up", 145);
+      await page.pressBar("down", 146);
+      await sleep(800);
+    }
+    const from = Date.now();
+    await page.tap(enterPt[0], enterPt[1], 147);
+    await sleep(60);
+    await page.tap(enterPt[0], enterPt[1], 148);
+    const ms = Date.now() - from;
+    await sleep(200);
+    doubleTap = { ms, asks: (await page.text()).includes("Tap again") };
+  }
+  await sleep(800);
+  const stillAsks = (await page.text()).includes("Tap again");
+  await page.tap(enterPt[0], enterPt[1], 149);
+  const answered = await page.waitGone("Tap again", 5000);
+  ok("phone key bar: two quick taps by finger on ↵ only ask before a room is left, one more a moment later answers",
+    infoOpen && rowAsks && takenBack && doubleTap.ms <= 600 && doubleTap.asks && stillAsks && answered,
+    JSON.stringify({ infoOpen, rowAsks, takenBack, doubleTap, stillAsks, answered }));
+
   // Safe-area insets (Emulation.setSafeAreaInsetsOverride): #term lies inside the insets,
   // #bar and #overlay clear the top/side/bottom insets, #field.mr-field-overlay stays on
   // the composer's grid cells, and tapping a room still selects the right room.
