@@ -89,9 +89,9 @@ could be answered by accident.
   since matrix-rat was last started, nor, in the browser, if the page was loaded again before that login.
 - **Known:** the first login with thousands of rooms is slow, in the browser about 105 seconds for 5,000 rooms on a fast
   computer. Later starts take about a second.
-- **Tests:** @UNIT@ unit tests, @SERVER@ tests against a real homeserver, all of them on Continuwuity and on Tuwunel,
-  @BROWSER@ checks in a headless Chromium, @FIREFOX@ in Firefox on Linux, 18 fuzz targets for 30 minutes each, and a
-  round on an Android phone. New: @SCEN@ scenarios of the part that talks to the server, played in a real browser on
+- **Tests:** 5,638 unit tests, 164 tests against a real homeserver, all of them on Continuwuity and on Tuwunel,
+  664 checks in a headless Chromium, 215 in Firefox on Linux, 18 fuzz targets for 30 minutes each, and a
+  round on an Android phone. New: 6 scenarios of the part that talks to the server, played in a real browser on
   both servers.
 
 ## For packagers and server operators
@@ -99,7 +99,7 @@ could be answered by accident.
 - `matrix-sdk` stays at `=0.21.0`. The minimum Rust version (1.99), the content security policy and the supported
   browsers are unchanged.
 - `zbus` is 6.9.0; `zocket` is new with it. That is one package more in `Cargo.lock`.
-- The first visit loads @SIZE@ MiB (5.17 MiB with 1.9.3), or about @GZ@ MiB (7.2 MiB) where the web server compresses
+- The first visit loads 5.21 MiB (5.17 MiB with 1.9.3), or about 7.2 MiB, as before, where the web server compresses
   the files itself.
 - Small extra requests: one per start (`/keys/query` for the own device); when User info opens, the member event, the
   permissions, and the member events of shared rooms that were not looked at in the last five minutes (twelve at most,
