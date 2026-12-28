@@ -2795,6 +2795,15 @@ impl InfoPopup {
             .map_or(&[], |space| space.children.as_slice())
     }
 
+    /// The room `child_id` of this space is suggested from now on, or no longer.
+    pub fn suggest(&mut self, child_id: &str, on: bool) {
+        let space = self.details.as_mut().and_then(|it| it.space.as_mut());
+        let children = space.map_or(&mut [][..], |space| &mut space.children[..]);
+        if let Some(child) = children.iter_mut().find(|child| child.room_id == child_id) {
+            child.suggested = on;
+        }
+    }
+
     /// We may put rooms into this space and take them out.
     pub fn can_edit_children(&self) -> bool {
         self.details
