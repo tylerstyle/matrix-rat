@@ -478,9 +478,11 @@ impl Batch {
             // It no longer waits, so its note goes, and a stop may come meanwhile. A
             // file in the send queue is dealt with by then. A refused one is not: the
             // app has not been told of it, and gets it back with those after it.
-            match &result {
-                Ok(()) => after_it(answer),
-                Err(_) => answer.nothing_written(),
+            let queued = result.is_ok();
+            if queued {
+                after_it(answer);
+            } else {
+                answer.nothing_written();
             }
             if let Some(noted) = &self.sent.noted {
                 turn.ready(noted.forget(n)).await?;
@@ -494,7 +496,9 @@ impl Batch {
                 result,
             };
             let _ = self.events.send(told);
-            after_it(answer);
+            if !queued {
+                after_it(answer);
+            }
             turn.one_done();
         }
         Some(())
