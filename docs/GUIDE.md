@@ -272,7 +272,8 @@ On a `✕`, press `Enter` to try again or `Del` to throw it away. `Del` puts the
 the message box, but not a file, a sticker, a poll or an edit. **Until you have dealt with it, what you
 send after it in that room waits.**
 
-A file on its way from your disk cannot be cancelled while it is being read or waits for that.
+`Del` on a file that is still on its way cancels it. Only while matrix-rat is reading it from your disk do
+you have to wait until that is done.
 
 An edit, a deletion or a reaction can fail in the same way, also on somebody else's message.
 
