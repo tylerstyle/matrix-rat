@@ -139,6 +139,7 @@ mod tests {
         let mut app = App::demo();
         app.is_demo = false;
         app.matrix = Some(handle);
+        app.user_id = Some("@alice:example.org".to_owned());
         app.on_matrix(MatrixEvent::Security(Security {
             backup: BackupStatus::Enabled,
             recovery: RecoveryStatus::Ready,

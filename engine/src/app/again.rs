@@ -869,7 +869,10 @@ fn news_of_this_devices_keys_waits_while_log_out_asks() {
             let question = screen.asks("logs out");
             screen.tap(screen.find("Log out").unwrap());
             let sent = screen.sent();
-            let [MatrixCmd::Devices(DevicesCmd::CatchesAfterLogout { request })] = sent.as_slice()
+            let [
+                MatrixCmd::Devices(DevicesCmd::CatchesAfterLogout { request }),
+                MatrixCmd::AskQueued { .. },
+            ] = sent.as_slice()
             else {
                 panic!("{what}: {sent:?}");
             };
@@ -1686,8 +1689,10 @@ fn logs_out(sent: &[MatrixCmd]) -> bool {
 #[test]
 fn what_a_logout_loses_is_no_news_in_fewer_words() {
     let (large, low) = ((100, 40), (100, 8));
+    // (One loss alone has room in both.)
+    let several = LOSES[3..].iter().filter(|loses| loses.keys);
     for (before, after) in [(large, low), (low, large)] {
-        for loses in &LOSES[3..] {
+        for loses in several.clone() {
             let mut screen = with_losses(before, true, Setting::Logout, *loses);
             screen.key(KeyCode::Enter);
             let in_full = reads_all_that_is_lost(&screen, &screen.text());
@@ -3299,10 +3304,13 @@ fn the_login_asks_with_all_that_is_lost_and_with_log_out_beside_it() {
                         if screen.app.question().is_none() {
                             not += 1;
                             assert!(!words.contains("Log out here?"), "{what}");
-                            // (Asked by Esc, the focus stays where it was, in a row of its own:
-                            // the low window has none left then for both that are lost.)
-                            let too_much =
-                                size == (41, 12) && queued != none && stores > 0 && by == By::Esc;
+                            // (Asked by Esc, the focus stays where it was, in a row of its own.
+                            // The low window then has no room for a message that waits and the
+                            // stores, nor for the message alone below a password.)
+                            let too_much = size == (41, 12)
+                                && queued != none
+                                && (stores > 0 || window.ends_with("password"))
+                                && by == By::Esc;
                             assert!(too_much || !named.contains(&(size, bar)), "{what}");
                             screen.key(KeyCode::Enter);
                             assert!(!logs_out(&screen.sent()), "{what}");
