@@ -178,7 +178,7 @@ async fn a_piece_that_panics_is_answered_and_the_next_goes_on() {
     stage.writes(2, HERE, async { panic!("synthetic panic in the write") });
     stage.writes(3, HERE, async {});
     // Of the second it is not known what the queue has.
-    let answers = ["1 stopped", "2 unsure", "3 sent"];
+    let answers = ["1 unexpected error", "2 unsure", "3 sent"];
     assert_eq!(stage.hears(3).await, answers);
 }
 

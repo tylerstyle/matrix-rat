@@ -63,7 +63,9 @@ const PAGE_BUDGET: Duration = Duration::from_secs(45);
 /// At a shutdown, the changes commands left running (a message on its way to the send
 /// queue, a reaction) are waited for this long at most. Stopping the sync (up to two
 /// seconds) and saving the session come after it, and all of it must end within the
-/// three seconds the app waits for the worker when no file is being sent.
+/// three seconds the app waits for the worker when no file is being sent. (What is being
+/// written into a send queue as that ends has a moment of its own, see
+/// [`super::lanes::Limits`].)
 const ACTIONS_WAIT: Duration = Duration::from_millis(750);
 /// Coalesce window for bursts of timeline diffs inside [`forward`] (20 ms; independent
 /// of `RoomsDue`'s 30 ms room-list settle) so reconnect decryption waves or big
@@ -1179,16 +1181,7 @@ impl Timelines {
         F: FnOnce(Turn, Arc<Timeline>, Answer) -> Fut + SendOutsideWasm + 'static,
         Fut: Future<Output = ()> + SendOutsideWasm + 'static,
     {
-        let key = threads::key(room_id, self.thread.as_deref());
-        let timeline = match self.cached(&key) {
-            Some(timeline) => Wanted::Here(timeline),
-            None => {
-                let (opens, opened) = oneshot::channel();
-                self.park(room_id, key, Parked::Piece(opens));
-                Wanted::Opening(opened)
-            }
-        };
-        self.in_lane_with(room_id, timeline, answer, work);
+        self.in_lane_with(None, room_id, answer, work);
     }
 
     /// [`Self::in_lane`], through the timeline the user looks at (see [`Self::shown_detached`]).
@@ -1197,45 +1190,59 @@ impl Timelines {
         F: FnOnce(Turn, Arc<Timeline>, Answer) -> Fut + SendOutsideWasm + 'static,
         Fut: Future<Output = ()> + SendOutsideWasm + 'static,
     {
-        match self.shown_detached(room_id) {
-            Some(timeline) => self.in_lane_with(room_id, Wanted::Here(timeline), answer, work),
-            None => self.in_lane(room_id, answer, work),
-        }
+        self.in_lane_with(self.shown_detached(room_id), room_id, answer, work);
     }
 
-    fn in_lane_with<F, Fut>(&mut self, room_id: &str, timeline: Wanted, answer: Answer, work: F)
-    where
+    fn in_lane_with<F, Fut>(
+        &mut self,
+        detached: Option<Arc<Timeline>>,
+        room_id: &str,
+        mut answer: Answer,
+        work: F,
+    ) where
         F: FnOnce(Turn, Arc<Timeline>, Answer) -> Fut + SendOutsideWasm + 'static,
         Fut: Future<Output = ()> + SendOutsideWasm + 'static,
     {
-        let Ok(room) = RoomId::parse(room_id) else {
-            return answer.refuse("invalid room id".to_owned());
+        // Both asked before a timeline is opened for something that is not sent then.
+        let room = match self.room(room_id) {
+            Ok(room) => room.room_id().to_owned(),
+            Err(err) => return answer.refuse(format!("{err:#}")),
+        };
+        if let Some(why) = self.lanes.is_closed(&room) {
+            return answer.owe(why);
+        }
+        let key = threads::key(room_id, self.thread.as_deref());
+        let timeline = match detached.or_else(|| self.cached(&key)) {
+            Some(timeline) => Wanted::Here(timeline),
+            None => {
+                let (opens, opened) = oneshot::channel();
+                self.park(room_id, key, Parked::Piece(opens));
+                Wanted::Opening(opened)
+            }
         };
         self.lanes
             .push(&room, answer, move |mut turn, answer| async move {
                 let timeline = match timeline {
-                    Wanted::Here(timeline) => timeline,
-                    Wanted::Opening(opened) => match turn.ready(opened).await {
-                        Some(Ok(Ok(timeline))) => timeline,
-                        Some(Ok(Err(why))) => return answer.refuse(why),
-                        // The session has stopped, and the answer says so.
-                        Some(Err(_)) | None => return,
-                    },
+                    Wanted::Here(timeline) => Some(Ok(timeline)),
+                    Wanted::Opening(opened) => turn.ready(opened).await.and_then(Result::ok),
                 };
-                work(turn, timeline, answer).await;
+                match timeline {
+                    Some(Ok(timeline)) => work(turn, timeline, answer).await,
+                    Some(Err(why)) => answer.refuse(why),
+                    // The session stopped, which the answer says.
+                    None => {}
+                }
             });
     }
 
     /// The answer of something that has no text to give back. `failed` begins what is said if it
-    /// is not sent ("Could not vote"), `what` names it ("Your vote").
+    /// is not sent ("Could not vote"), `what` names it ("your vote").
     fn told_alone(&self, failed: &'static str, what: &'static str) -> Answer {
         Answer::new(self.events.clone(), move |why| match why {
             Why::Stopped => MatrixEvent::NotSent(format!(
                 "{failed}: the connection stopped before it was sent"
             )),
-            Why::Unsure => MatrixEvent::NotSent(format!(
-                "{what} may have been sent as the connection closed"
-            )),
+            Why::Unsure => MatrixEvent::NotSent(format!("It is not known whether {what} was sent")),
             Why::Because(why) => MatrixEvent::ActionFailed(format!("{failed}: {why}")),
         })
     }
@@ -2081,7 +2088,7 @@ impl Timelines {
                 item,
                 message,
             } => {
-                let answer = self.told_alone("Could not edit", "Your change");
+                let answer = self.told_alone("Could not edit", "your change");
                 let went = self.went.clone();
                 self.in_lane_shown(
                     &room_id,
@@ -3045,7 +3052,7 @@ impl Timelines {
                     ItemRef::Event(poll) => Some(self.poll_changes.begin(poll)),
                     ItemRef::Transaction(_) => None,
                 };
-                let answer = self.told_alone("Could not edit poll", "Your change of the poll");
+                let answer = self.told_alone("Could not edit poll", "your change of the poll");
                 let went = self.went.clone();
                 self.in_lane_shown(
                     &room_id,

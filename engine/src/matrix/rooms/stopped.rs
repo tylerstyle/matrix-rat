@@ -334,12 +334,11 @@ fn a_text_the_store_is_not_done_with_is_back_and_may_have_been_sent() {
         assert!(took < Duration::from_secs(2), "{took:?}");
         said.push(toast);
     }
-    let unsure = said
-        .iter()
-        .filter(|said| said.contains("may have been sent"));
-    let not_sent = said.iter().filter(|said| said.contains("Nothing was sent"));
-    assert!(unsure.count() > 0 && not_sent.count() > 0, "{said:?}");
+    let unsure = |said: &str| said.contains("It is not known whether this was sent");
+    let not_sent = |said: &str| said.contains("Nothing was sent");
+    assert!(said.iter().any(|said| unsure(said)), "{said:?}");
+    assert!(said.iter().any(|said| not_sent(said)), "{said:?}");
     // One or the other, and both nowhere.
-    let both = |said: &&String| said.contains("may have been") == said.contains("Nothing was");
+    let both = |said: &&String| unsure(said) == not_sent(said);
     assert_eq!(said.iter().find(both), None);
 }

@@ -419,10 +419,9 @@ const LOGOUT_EARLIER_STORE: &str = "Logging out also deletes the store kept here
 pub(crate) const LOGOUT_CAUGHT: &str = "Messages sent while you are logged out are caught: \
      your recovery key fetches them.";
 
-/// Said when the end of the session came before the store was done with something that was being
-/// sent.
-const MAYBE_SENT: &str = "This may have been sent as the connection closed. Look before you send \
-     it again";
+/// Said when the store was not done with something that was being sent before the end came: that of
+/// the session, or a panic.
+const MAYBE_SENT: &str = "It is not known whether this was sent. Look before you send it again";
 /// The status line's note while the session's refreshed tokens are not saved.
 const SESSION_UNSAVED: &str = "session not saved: trying again";
 /// What a toast says when that starts.

@@ -385,6 +385,38 @@ async fn an_answer_to_a_message_that_does_not_come_is_given_back_in_time() {
     assert_eq!(taken.len(), 2);
 }
 
+/// What is not sent opens no timeline for it either, neither in a room that was left nor in one in
+/// which too much waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_is_refused_begins_nothing() {
+    let mut stage = Stage::open().await;
+    stage.timelines.lanes.set_limits(Limits {
+        pieces: 0,
+        ..Limits::default()
+    });
+    stage
+        .timelines
+        .late_members
+        .hold_next(Duration::from_secs(30));
+    stage.timelines.handle_in_session(says("held")).await;
+    stage
+        .timelines
+        .handle_in_session(in_thread(says("in there")))
+        .await;
+    let full = "Could not send: 0 messages wait in this room already";
+    assert_eq!(stage.answers(1).await, [(0, Some(full.to_owned()))]);
+    assert!(stage.timelines.pending_builds.is_empty());
+    let room = matrix_sdk::ruma::RoomId::parse(ROOM).unwrap();
+    stage.timelines.left.mark(&room);
+    stage
+        .timelines
+        .handle_in_session(in_thread(says("in there")))
+        .await;
+    let left = "Could not send: you are not in this room any more";
+    assert_eq!(stage.answers(1).await, [(0, Some(left.to_owned()))]);
+    assert!(stage.timelines.pending_builds.is_empty());
+}
+
 /// It goes out once, as it was changed, and still answers what it answered, in its thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_that_waits_is_changed_where_it_waits() {

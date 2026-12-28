@@ -333,8 +333,9 @@ pub enum MatrixCmd {
         generation: u64,
     },
     /// A new message (or a reply). Answered with [`MatrixEvent::TextQueued`] once the
-    /// send queue holds it, or with [`MatrixEvent::TextNotSent`] if it never got there:
-    /// until then its text is still the draft of its conversation.
+    /// send queue holds it, with [`MatrixEvent::TextNotSent`] if it never got there, or with
+    /// [`MatrixEvent::TextUnsure`] if that is not known: until then its text is still the
+    /// draft of its conversation.
     Send {
         /// The app's number for this send; the answer carries it.
         send: u64,
@@ -2379,6 +2380,8 @@ impl Unfenced {
 
     /// Ends when `fenced` says that the fence is not up, maybe at once.
     async fn while_fenced(mut self, fenced: impl Fn() -> bool) {
+        // How often it came down until now says nothing about the next time.
+        self.0.borrow_and_update();
         while fenced() {
             self.again().await;
         }
@@ -6465,8 +6468,8 @@ impl Owed {
         let _ = self.events.send(answer);
     }
 
-    /// There is nothing to answer.
-    fn nothing(mut self) {
+    /// From here on, stopping the work answers nothing.
+    fn owe_nothing(&mut self) {
         self.owed = None;
     }
 

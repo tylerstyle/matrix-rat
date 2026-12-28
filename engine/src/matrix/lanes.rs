@@ -79,43 +79,50 @@ struct Shared {
     stopped: watch::Sender<bool>,
 }
 
-/// Why something was not sent.
-#[derive(Debug)]
+/// Why something was not sent. (No `Debug`: the words may be the server's.)
 pub(super) enum Why {
     /// The session stopped before it came to it.
     Stopped,
-    /// The session stopped while it was written: it may go out all the same.
+    /// It ended while it was written, with the session or by a panic: it may go out all the same.
     Unsure,
     /// Something else, in words for the user.
     Because(String),
 }
 
+#[cfg(not(target_family = "wasm"))]
+type NotSent = Box<dyn Fn(Why) -> MatrixEvent + Send>;
+#[cfg(target_family = "wasm")]
+type NotSent = Box<dyn Fn(Why) -> MatrixEvent>;
+
 /// What a piece owes the app. Dropped, it says what is owed by then: that the session stopped,
 /// if nothing else is known.
 pub(super) struct Answer {
     owed: Owed,
-    not_sent: Box<dyn Fn(Why) -> MatrixEvent + Send>,
+    not_sent: NotSent,
+    /// Whether [`Why::Unsure`] is owed.
+    unsure: bool,
 }
 
 impl Answer {
     /// `not_sent` makes the answer for each way not to be sent.
     pub(super) fn new(
         events: super::MatrixEventTx,
-        not_sent: impl Fn(Why) -> MatrixEvent + Send + 'static,
+        not_sent: impl Fn(Why) -> MatrixEvent + SendOutsideWasm + 'static,
     ) -> Self {
         Self {
             owed: Owed::new(events, not_sent(Why::Stopped)),
             not_sent: Box::new(not_sent),
+            unsure: false,
         }
     }
 
-    pub(super) fn give(self, answer: MatrixEvent) {
-        self.owed.give(answer);
+    pub(super) fn give(mut self, answer: MatrixEvent) {
+        self.owed.owe(answer);
     }
 
     /// It is in the send queue, and there is nothing to be said of it.
-    pub(super) fn done(self) {
-        self.owed.nothing();
+    pub(super) fn done(mut self) {
+        self.owed.owe_nothing();
     }
 
     /// What was to be written was not, after all: it is as it was before [`Turn::write`].
@@ -128,8 +135,18 @@ impl Answer {
         self.owe(Why::Because(why));
     }
 
-    fn owe(&mut self, why: Why) {
+    pub(super) fn owe(&mut self, why: Why) {
+        self.unsure = matches!(why, Why::Unsure);
         self.owed.owe((self.not_sent)(why));
+    }
+}
+
+impl Drop for Answer {
+    /// A panic while it was made ready: the session goes on, and is not to be blamed.
+    fn drop(&mut self) {
+        if std::thread::panicking() && !self.unsure {
+            self.owe(Why::Because("unexpected error".to_owned()));
+        }
     }
 }
 
@@ -186,6 +203,25 @@ impl Lanes {
         lock_or_recover(&self.shared.rooms)
     }
 
+    /// Whether the lane of `room` takes nothing more, and why: for what would be begun for
+    /// nothing before a [`Self::push`], which asks the same.
+    pub(super) fn is_closed(&self, room: &RoomId) -> Option<Why> {
+        self.closed(&self.rooms(), room)
+    }
+
+    fn closed(&self, rooms: &HashMap<OwnedRoomId, VecDeque<Piece>>, room: &RoomId) -> Option<Why> {
+        // Asked with the rooms held, as `stop_now` says so: what comes after it finds nobody any
+        // more.
+        if *self.shared.stopped.borrow() {
+            return Some(Why::Stopped);
+        }
+        let most = self.limits.pieces;
+        rooms.get(room).filter(|waiting| waiting.len() >= most)?;
+        tracing::warn!("too much waits to be sent in a room");
+        let why = format!("{most} messages wait in this room already");
+        Some(Why::Because(why))
+    }
+
     /// Puts `work` into the lane of `room`, behind what is there. Nothing is waited for here: the
     /// order is the one of the calls. `answer` comes back to `work` when its turn has come, which
     /// is over when `work` is.
@@ -195,25 +231,16 @@ impl Lanes {
         Fut: Future<Output = ()> + SendOutsideWasm + 'static,
     {
         let work: Work = Box::new(move |turn, answer| Box::pin(work(turn, answer)));
-        let piece = Piece { answer, work };
+        let mut piece = Piece { answer, work };
         let mut rooms = self.rooms();
-        // Asked with the rooms held, as `stop_now` says so: what comes after it finds nobody any
-        // more. (Its answer is given with its drop, outside.)
-        if *self.shared.stopped.borrow() {
+        if let Some(why) = self.closed(&rooms, room) {
+            // (The answer is given with its drop, outside.)
             drop(rooms);
-            drop(piece);
+            piece.answer.owe(why);
             return;
         }
         if let Some(waiting) = rooms.get_mut(room) {
-            let most = self.limits.pieces;
-            if waiting.len() < most {
-                waiting.push_back(piece);
-            } else {
-                drop(rooms);
-                tracing::warn!("too much waits to be sent in a room");
-                let why = format!("{most} messages wait in this room already");
-                piece.answer.refuse(why);
-            }
+            waiting.push_back(piece);
             return;
         }
         rooms.insert(room.to_owned(), VecDeque::from([piece]));
