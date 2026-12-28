@@ -16,11 +16,11 @@ use std::time::Duration;
 
 use matrix_sdk::Room;
 use matrix_sdk::ruma::events::StateEventType;
-use matrix_sdk::ruma::events::room::power_levels::{RoomPowerLevels, RoomPowerLevelsSource};
-use matrix_sdk::ruma::room_version_rules::AuthorizationRules;
-use matrix_sdk::ruma::{Int, OwnedRoomId, OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels;
+use matrix_sdk::ruma::{Int, OwnedRoomId, RoomId, UserId};
 use serde_json::{Map, Value};
 
+use super::creators::Made;
 use super::manage::{Failed, PermissionsEdit, RoomPermissions, failed, numeric_level};
 use super::on_server::{self, NoState};
 use super::requests::STEP;
@@ -79,10 +79,11 @@ pub(super) async fn set_role(
     level: Int,
 ) -> Result<(), Failed> {
     const WHAT: &str = "change that member's role";
-    if always_above_all(room, user) {
-        return Err("Could not change that member's role: who made this room may always do everything in it.".into());
-    }
-    change(room, turns, WHAT, |levels| {
+    change(room, turns, WHAT, |levels, made| {
+        // (If nobody says who made it, the server refuses a level for them.)
+        if made.is_some_and(|made| made.above_all(user)) {
+            return Err("Could not change that member's role: who made this room may always do everything in it.".to_owned());
+        }
         with_role(levels, user, level.into()).ok_or_else(|| unreadable(WHAT))
     })
     .await
@@ -96,38 +97,39 @@ pub(super) async fn set_permissions(
     edit: &PermissionsEdit,
 ) -> Result<(), Failed> {
     const WHAT: &str = "update room permissions";
-    let rules = room.clone_info().room_version_rules_or_default();
-    let creators = room.creators().ok_or_else(|| unreadable(WHAT))?;
-    change(room, turns, WHAT, |levels| {
-        let now =
-            understood(levels, &rules.authorization, creators).ok_or_else(|| unreadable(WHAT))?;
+    change(room, turns, WHAT, |levels, made| {
+        let now = made.and_then(|made| understood(levels, made));
+        let now = now.ok_or_else(|| unreadable(WHAT))?;
         with_permissions(levels, &now, room.own_user_id(), edit)
     })
     .await
 }
 
-/// Makes the change `edit` in the levels that the server has. It says itself why it cannot.
+/// Makes the change `edit` in the levels that the server has, with who made the room if that is
+/// known. It says itself why it cannot.
 async fn change(
     room: &Room,
     turns: &Turns,
     what: &'static str,
-    edit: impl FnOnce(&mut Levels) -> Result<(), String>,
+    edit: impl FnOnce(&mut Levels, Option<&Made>) -> Result<(), String>,
 ) -> Result<(), Failed> {
     let turn = turns.of(room.room_id());
     let Ok(_turn) = rt::timeout(WAIT, turn.lock()).await else {
         return Err(format!("Could not {what}: another change is still under way.").into());
     };
-    let content = on_server::state(room, StateEventType::RoomPowerLevels, "", ASK)
-        .await
-        .map_err(|no| match no {
-            NoState::NotThere(_) => {
-                format!("Could not {what}: the server knows of no levels here.")
-            }
-            NoState::Failed(_) | NoState::Late => no.told(what),
-        })?;
+    let (content, made) = tokio::join!(
+        on_server::state(room, StateEventType::RoomPowerLevels, "", ASK),
+        Made::of(room, ASK),
+    );
+    let content = content.map_err(|no| match no {
+        NoState::NotThere(_) => {
+            format!("Could not {what}: the server knows of no levels here.")
+        }
+        NoState::Failed(_) | NoState::Late => no.told(what),
+    })?;
     let before = read(content.json().get()).ok_or_else(|| unreadable(what))?;
     let mut levels = before.clone();
-    edit(&mut levels)?;
+    edit(&mut levels, made.as_ref())?;
     if levels == before {
         // They are what they were to be.
         return Ok(());
@@ -142,15 +144,6 @@ async fn change(
 
 fn unreadable(what: &str) -> String {
     format!("Could not {what}: the room's levels could not be read.")
-}
-
-/// Whether `user` made `room` and the rooms of its version put who did above all levels, from
-/// version 12 on. They must not be among the levels then.
-fn always_above_all(room: &Room, user: &UserId) -> bool {
-    let rules = room.clone_info().room_version_rules_or_default();
-    let creators = || room.creators().unwrap_or_default();
-    rules.authorization.explicitly_privilege_room_creators
-        && creators().iter().any(|creator| creator == user)
 }
 
 fn read(content: &str) -> Option<Levels> {
@@ -179,15 +172,10 @@ fn with_role(levels: &mut Levels, user: &UserId, level: i64) -> Option<()> {
     Some(())
 }
 
-/// What `levels` mean in a room with these `rules` that `creators` made.
-fn understood(
-    levels: &Levels,
-    rules: &AuthorizationRules,
-    creators: Vec<OwnedUserId>,
-) -> Option<RoomPowerLevels> {
+/// What `levels` mean in the room that was `made` so.
+fn understood(levels: &Levels, made: &Made) -> Option<RoomPowerLevels> {
     let content = serde_json::from_value(levels.clone().into()).ok()?;
-    let source = RoomPowerLevelsSource::Original(content);
-    Some(RoomPowerLevels::new(source, rules, creators))
+    Some(made.levels(content))
 }
 
 /// Gives the permissions that `edit` changes their new level, and changes nothing else in
@@ -237,6 +225,7 @@ fn number(level: &Value) -> Option<i64> {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
+    use matrix_sdk::ruma::room_version_rules::AuthorizationRules;
     use matrix_sdk::ruma::user_id;
     use serde_json::json;
 
@@ -343,7 +332,8 @@ mod tests {
         change(&mut edit.next);
         let mut levels = read(&content.to_string()).unwrap();
         let creators = vec![user_id!("@creator:x").to_owned()];
-        let now = understood(&levels, rules, creators).unwrap();
+        let made = Made::for_test(rules, creators);
+        let now = understood(&levels, &made).unwrap();
         with_permissions(&mut levels, &now, own.try_into().unwrap(), &edit)?;
         Ok(levels.into())
     }
@@ -351,7 +341,10 @@ mod tests {
     /// What the window shows of `content`.
     fn permissions(content: &Value) -> RoomPermissions {
         let levels = read(&content.to_string()).unwrap();
-        let levels = understood(&levels, &AuthorizationRules::V11, Vec::new());
+        let levels = understood(
+            &levels,
+            &Made::for_test(&AuthorizationRules::V11, Vec::new()),
+        );
         RoomPermissions::from_levels(&levels.unwrap())
     }
 
