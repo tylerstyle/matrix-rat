@@ -407,6 +407,7 @@ fields!(App {
     drafts,
     offline_drafts,
     waited,
+    queued,
     explicit_logout,
     #[cfg(not(target_family = "wasm"))]
     pending_drafts_load_user,
@@ -717,6 +718,18 @@ const BEGUN: &[Begun] = &[
         // The question for the recovery key waits until it is written.
         stage.hear(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
     }),
+    (
+        "a draft as a session from an earlier run is made anew",
+        TERMINAL,
+        |stage| {
+            // Such a run has no new store, and has not read the account's drafts file yet.
+            stage.app.offline_drafts.clear();
+            stage.app.offline_drafts.file_due_for(samples::ME);
+            stage.press(KeyCode::Char('H'));
+            stage.app.flush_draft();
+            stage.hear(MatrixEvent::SessionRestarting);
+        },
+    ),
     ("a notice that is too long for the window", BOTH, |stage| {
         stage
             .app
@@ -1755,6 +1768,12 @@ const STAYS: &[Stays] = &[
     },
     Stays {
         when: When::ForItsAccount,
+        why: "what the store that this run began with held, as long as the account's drafts \
+              file may still be read: a text that is in both was stored before",
+        fields: &["offline_drafts.first_told"],
+    },
+    Stays {
+        when: When::ForItsAccount,
         why: "what the account's new stores held of their own: no text of its drafts file, \
               which is older, may take the place of what came back there",
         fields: &["offline_drafts.new_stores"],
@@ -1867,11 +1886,6 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "offline_drafts.file_waits",
             "offline_drafts.unmerged_file",
         ],
-    ),
-    (
-        "the same, of the store that a run began with: each session here begins at a login \
-         screen, with a store of its own",
-        &["offline_drafts.first_told"],
     ),
     (
         "for the shell, as its fellow of the recorder is in `STAYS`: the word to stop is in it",

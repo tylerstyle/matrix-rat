@@ -45,6 +45,7 @@ impl MatrixCmd {
             | Self::SearchMessages { .. }
             | Self::CancelSearch
             | Self::WaitedTold
+            | Self::AskQueued { .. }
             | Self::SearchHistory { .. }
             | Self::IgnoreUser { .. }
             | Self::UnignoreUser { .. }
@@ -209,6 +210,7 @@ mod tests {
         },
         MatrixCmd::CancelSearch => MatrixCmd::CancelSearch,
         MatrixCmd::WaitedTold => MatrixCmd::WaitedTold,
+        MatrixCmd::AskQueued { .. } => MatrixCmd::AskQueued { request: 1 },
         MatrixCmd::SearchHistory { .. } => MatrixCmd::SearchHistory { enabled: false },
         MatrixCmd::IgnoreUser { .. } => MatrixCmd::IgnoreUser {
             request: 1,

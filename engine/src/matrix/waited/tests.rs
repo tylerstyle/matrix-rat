@@ -466,6 +466,9 @@ async fn what_cannot_be_a_draft_is_counted() {
     let place = json!({ "msgtype": "m.location", "body": "here", "geo_uri": "geo:1,2" });
     old.event(ROOM, MESSAGE, place).await;
     old.event(ROOM, "org.example.unknown", json!({})).await;
+    // Before a logout: the three pictures, the poll, the sticker and the place are messages.
+    let queued = Queued::of(&old.store).await.unwrap();
+    assert_eq!(queued, Queued::Something(6));
 
     let client = session_in(&[ROOM]).await;
     let taken = takes(&client, &folder).await;
@@ -715,6 +718,52 @@ async fn the_app_hears_where_drafts_came_back() {
     assert_eq!(start().await.unwrap(), there);
     told(&client, &AtomicBool::new(false)).await;
     assert_eq!(start().await.unwrap(), []);
+}
+
+/// Before a logout deletes a store it is looked at. That it cannot be read is not the same
+/// answer as that nothing waits in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn whether_something_waits_is_said_only_where_it_can_be_read() {
+    let folder = Folder::new("asked");
+    let paths = Paths {
+        data_dir: folder.session_file(1).with_file_name(""),
+        ..folder.paths.clone()
+    };
+    let asked = async |passphrase| Queued::of_ended(&paths, passphrase, false).await;
+    assert_eq!(asked(PASSPHRASE).await, Queued::Nothing);
+    assert!(!paths.store_dir().exists(), "none is made");
+    let mut old = folder.old(1, ME).await;
+    assert_eq!(asked(PASSPHRASE).await, Queued::Nothing);
+    old.text(ROOM, "still here").await;
+    assert_eq!(asked(PASSPHRASE).await, Queued::Something(1));
+    assert_eq!(asked("another").await, Queued::Unknown);
+    old.text(OTHER, "and in another room").await;
+    assert_eq!(asked(PASSPHRASE).await, Queued::Something(2));
+    // A tab that may not write leaves the stores alone.
+    let fenced = Queued::of_ended(&paths, PASSPHRASE, true).await;
+    assert_eq!(fenced, Queued::Unknown);
+    // The folder cannot be looked into.
+    let paths = Paths {
+        data_dir: folder.session_file(1),
+        ..paths.clone()
+    };
+    let unseen = Queued::of_ended(&paths, PASSPHRASE, false).await;
+    assert_eq!(unseen, Queued::Unknown);
+}
+
+/// The message went out between the two looks: what was done to it still waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_done_to_a_message_waits_also_by_itself() {
+    let folder = Folder::new("alone");
+    let mut old = folder.old(1, ME).await;
+    let sent = OwnedTransactionId::from("sent");
+    assert_eq!(Queued::found(Vec::new(), Vec::new()), (false, 0));
+    old.dependent(&sent, deleted()).await;
+    let room = ROOM.try_into().unwrap();
+    let dependents = old.store.load_dependent_queued_requests(room).await;
+    let dependents = dependents.unwrap();
+    assert_eq!(dependents.len(), 1);
+    assert_eq!(Queued::found(Vec::new(), dependents), (true, 0));
 }
 
 /// Another account's texts are neither shown nor counted, and stay.

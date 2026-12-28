@@ -17,6 +17,9 @@
 //!
 //! Of an old store only the state store is opened, never a client on it, which would send.
 //! One that does not open is left as it is, without a mark, and does not stop the session.
+//!
+//! A logout deletes the stores, and what waits in them with them: whether something does, the
+//! app asks before ([`Queued`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -65,6 +68,9 @@ const MAX_TAKEN: usize = 100;
 /// be waiting for its password. Those left are read at the next start.
 const ONE_STORE: Duration = Duration::from_secs(8);
 const ALL_STORES: Duration = Duration::from_secs(20);
+
+/// So long the app waits at most to hear whether something is in the queue.
+const LOOK: Duration = Duration::from_secs(3);
 
 /// A room, and in it the thread that starts at that event.
 pub(crate) type Place = (String, Option<String>);
@@ -532,6 +538,94 @@ pub(super) async fn tell(client: Client, untold: Untold, events: MatrixEventTx) 
     let _ = events.send(MatrixEvent::Waited(waited));
 }
 
+/// What the user sent and what still waits in the send queue, in all rooms: a logout would
+/// lose it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Queued {
+    /// Nobody has looked yet, or the store cannot be read.
+    #[default]
+    Unknown,
+    Nothing,
+    /// So many messages; a file is one, with its preview and its caption. None of them, if only
+    /// something else waits (a reaction, a change, a deletion), or if nobody has counted.
+    Something(usize),
+}
+
+/// Hand-written: how many there are is not told.
+impl std::fmt::Debug for Queued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unknown => "Unknown",
+            Self::Nothing => "Nothing",
+            Self::Something(_) => "Something",
+        })
+    }
+}
+
+impl Queued {
+    async fn of(store: &DynStateStore) -> Result<Self> {
+        let (mut something, mut messages) = (false, 0);
+        for room in store.load_rooms_with_unsent_requests().await? {
+            let requests = store.load_send_queue_requests(&room).await?;
+            let dependents = store.load_dependent_queued_requests(&room).await?;
+            let (is_some, so_many) = Self::found(requests, dependents);
+            something |= is_some;
+            messages += so_many;
+        }
+        Ok(match something {
+            true => Self::Something(messages),
+            false => Self::Nothing,
+        })
+    }
+
+    /// Whether something of a room waits, and how many messages. The two are read one after the
+    /// other: what goes out meanwhile can leave what the user did to it alone.
+    fn found(
+        requests: Vec<QueuedRequest>,
+        dependents: Vec<DependentQueuedRequest>,
+    ) -> (bool, usize) {
+        // (Also where the user has deleted all of it since: it may be on its way.)
+        let something = !requests.is_empty() || !dependents.is_empty();
+        let all = waiting(requests, dependents);
+        (something, all.iter().filter(|one| one.is_message()).count())
+    }
+
+    /// What the running session has.
+    pub(super) async fn of_session(client: &Client) -> Self {
+        Self::in_time(Self::of(client.state_store())).await
+    }
+
+    /// What a session has that waits for a login again: it has no client. A tab that may not
+    /// write (`fenced`) opens no store, and does not know.
+    pub(super) async fn of_ended(paths: &Paths, passphrase: &str, fenced: bool) -> Self {
+        if fenced {
+            return Self::Unknown;
+        }
+        let look = async {
+            let Some(store) = session::open_state_store(paths, passphrase).await? else {
+                return Ok(Self::Nothing);
+            };
+            let queued = Self::of(&store).await;
+            let _ = store.close().await;
+            queued
+        };
+        Self::in_time(look).await
+    }
+
+    async fn in_time(look: impl Future<Output = Result<Self>>) -> Self {
+        match rt::timeout(LOOK, look).await {
+            Ok(Ok(queued)) => return queued,
+            Ok(Err(err)) => {
+                tracing::warn!(why = %logsafe::kind_any(&err), "could not look into the send queue");
+            }
+            Err(_) => {
+                tracing::warn!(why = %logsafe::TIMED_OUT, "could not look into the send queue");
+            }
+        }
+        Self::Unknown
+    }
+}
+
 async fn read_note(store: &DynStateStore) -> Result<Note> {
     let Some(bytes) = store.get_custom_value(NOTE).await? else {
         return Ok(Note::default());
@@ -727,6 +821,14 @@ impl What {
 }
 
 impl Waiting {
+    /// Whether it is a message of its own, and not something done to one.
+    fn is_message(&self) -> bool {
+        match self.what {
+            What::Message(_) => true,
+            What::Counted(kind) => matches!(kind, Kind::File | Kind::Sticker | Kind::Poll),
+        }
+    }
+
     /// `content` is what the user made of it.
     fn change(&mut self, content: &SerializableEventContent) {
         let What::Message(before) = &mut self.what else {
