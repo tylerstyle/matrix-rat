@@ -231,6 +231,10 @@ them to `pending-drafts.json` in the profile's data folder. That is **plain text
 only. The next start with the same account puts the drafts back and removes the file. Logging out removes
 it, too. The file holds one account: if another one has to write it first, the drafts in it are lost.
 
+It also holds no more than 500 drafts and 16 MB. The longest ones beyond that are not put back: they are in
+`pending-drafts.json.kept` beside it, and matrix-rat tells you so at the next start. Copy out what you need and
+delete that file. Logging out deletes it as well.
+
 If the screen changes by itself while you type, because your session ended, say, the rest of what you type
 goes nowhere until you pause for two seconds or click. That way it does not end up in the wrong place.
 
