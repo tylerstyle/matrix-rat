@@ -5,12 +5,12 @@ could be answered by accident.
 
 ## Before you upgrade
 
-- **Your profile stays as it is.** Going back to 1.9.3 works. Where an earlier session was ended by the server and its
-  store was set aside, matrix-rat opens that store once, brings it to the form of matrix-sdk 0.21 if it is older, and
-  notes in it that it was read.
+- **Your profile stays as it is.** Going back to 1.9.3 works. Where the store of an earlier session of your account was
+  set aside, matrix-rat opens that store once, brings it to the form of matrix-sdk 0.21 if it is older, and notes beside
+  it that it was read.
 - **Restart `matrix-rat serve`** if you use agents or scripts.
-- **You may find old drafts in your rooms after the first start.** They are messages that were still waiting to be sent
-  when an earlier session ended. Nothing is sent by itself.
+- **You may find old drafts in your rooms and threads after the first start.** They are messages that were still waiting
+  to be sent when an earlier session ended. Nothing is sent by itself.
 
 ## Better than before
 
@@ -18,10 +18,10 @@ could be answered by accident.
   read in full, and only while that step is still possible. When its row, its reason or its window goes, or shows
   something else, the question is gone, too. Where a window is too small for the question nothing is done, and the
   status line says so.
-- **matrix-rat asks before it makes somebody an admin,** or gives any role as high as your own: you cannot take that
-  back.
-- **A key you hold down does its step once.** Only what moves, scrolls, or writes and deletes text goes on until you let
-  go. (In the browser, and in terminals that tell a held key.)
+- **matrix-rat asks before it makes somebody an admin,** or gives any role as high as your own, and says so where you
+  cannot take that back.
+- **A key you hold down does its step once.** Only what moves, scrolls, seeks, turns a setting, or writes and deletes
+  text goes on until you let go. (In the browser, and in terminals that tell a held key.)
 - **The key that opened a window closes it again,** whatever you have bound it to. Hints and help name the key that is
   bound.
 - **The list of roles opens at the level somebody has,** also when it is none of the usual ones.
@@ -40,8 +40,8 @@ could be answered by accident.
 ### Messages
 
 - **What was still waiting to be sent when a session ended is not lost any more:** it comes back as a draft in its room
-  when you log in again with the same account. Before you log out, matrix-rat says how many messages are not sent yet,
-  counted in all rooms, also at the login screen.
+  or thread when you log in again with the same account. Before you log out, matrix-rat says how many messages are not
+  sent yet, counted in all rooms, also at the login screen.
 - **A device whose keys the server has lost mends itself.** That can happen when a session is ended from another device,
   or by a new password, and you log in again: others could then no longer encrypt for it, and new messages stayed
   unreadable. matrix-rat now looks once per start and sends the keys again. Messages from the time in between stay
@@ -58,8 +58,8 @@ could be answered by accident.
   room you leave go along where both rooms say that one replaced the other and you are in both.
 - **`Enter` in one field no longer answers something else.** With the list of roles or the ban form open in Room info, a
   click on **Rename…** opened the name's field, but `Enter` gave the role or carried out the ban.
-- **User info** opens at once with the rooms you share that are known here, and names none that the person has left.
-  Somebody who has left the room is shown so at once.
+- **User info** looks again whether somebody is still in the rooms you share, for a second at most, and leaves out those
+  that the server says the person has left. Somebody who has left the room you opened it in is shown so at once.
 
 ### Logging in and out
 
@@ -71,7 +71,7 @@ could be answered by accident.
 ### Terminal
 
 - **A program on the same Linux computer can no longer cut matrix-rat, or `serve`, off from the keyring and the
-  notifications** with a message it does not know (`zbus`, RUSTSEC-2026-0724, of 27 December).
+  notifications** with a message it does not know (`zbus`, RUSTSEC-2026-0724).
 - **An `Enter` still held** from starting the app, from `fg`, from the editor or from `/upload` sends nothing.
 
 ## Good to know
@@ -95,5 +95,8 @@ could be answered by accident.
 - `zbus` is 6.9.0; `zocket` is new with it. That is one package more in `Cargo.lock`.
 - The first visit loads @SIZE@ MiB (5.17 MiB with 1.9.3), or about @GZ@ MiB (7.2 MiB) where the web server compresses
   the files itself.
-- Small extra requests: one per start (`/keys/query` for the own device), two when User info opens (the member event and
-  the permissions), and one read before each change of roles, permissions, ignored people or direct chats.
+- Small extra requests: one per start (`/keys/query` for the own device); when User info opens, the member event, the
+  permissions, and the member events of shared rooms that were not looked at in the last five minutes (twelve at most,
+  together with those asked before); and one read before each change of roles, permissions, ignored people or direct
+  chats, also before a direct chat is accepted or forgotten. If the sync does not confirm a change to the ignored
+  people, that list is read again, five times at most.

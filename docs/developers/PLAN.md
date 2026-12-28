@@ -78,7 +78,8 @@ runner, 20 of the typing measurement, 658 headless browser checks (20 more aroun
 215 in Firefox, and 18 fuzz targets run 30 minutes each before the release;
 @UNIT@ and @SERVER@ at 1.9.4, with @TOOLS@ tests of the browser build's tools, @RELEASE@ of the release workflow, @FUZZRUN@ of the fuzz
 runner, @TYPING@ of the typing measurement, @BROWSER@ headless browser checks (@CRASH@ more around a deliberate crash) and
-@FIREFOX@ in Firefox, and 18 fuzz targets run 30 minutes each before the release;
+@FIREFOX@ in Firefox, @SCEN@ scenarios of the worker in a real browser, and 18 fuzz targets run 30 minutes each before the
+release;
 besides 16 measurements that are run by hand.
 
 **Stack.** `matrix-sdk` with its sister crates (0.21.0), pinned exactly because every minor release
