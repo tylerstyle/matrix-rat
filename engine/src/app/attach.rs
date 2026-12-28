@@ -437,7 +437,10 @@ impl App {
     /// A send was handed to the worker and not answered yet: at the end, the shell
     /// gives the worker longer to finish.
     pub fn sends_out(&self) -> bool {
-        self.attach.sends_out() || self.big_uploads.running() || self.drafts.texts_out()
+        self.attach.sends_out()
+            || self.big_uploads.running()
+            || self.drafts.texts_out()
+            || self.edits.any_out()
     }
 
     /// What loading the browser's page again now would lose: files that wait to be sent or
@@ -455,7 +458,7 @@ impl App {
                 || self.voice_at_stake()
                 || self.files_at_stake(),
             recovery_key: self.recovery_at_stake(),
-            message: self.drafts.texts_out(),
+            message: self.drafts.texts_out() || self.edits.any(),
             begun_chat: begun_chat && self.message_written(),
             kept_chat: begun_chat && !self.message_written(),
             archive: self.archive_runs(),

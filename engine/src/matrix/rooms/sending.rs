@@ -87,10 +87,23 @@ impl Timelines {
         );
     }
 
-    /// Changes a text of ours into `message`.
-    pub(super) fn edit_text(&mut self, room_id: &str, item: ItemRef, message: Outgoing) {
+    /// Changes a text of ours into `message`. Answered either way: until the send queue holds it,
+    /// the app keeps what was written (`App::hand_edit`).
+    pub(super) fn edit_text(&mut self, send: u64, room_id: &str, item: ItemRef, message: Outgoing) {
+        let answer = Answer::new(self.events.clone(), move |why| match why {
+            Why::Stopped => MatrixEvent::EditNotSent {
+                send,
+                reason: STOPPED.to_owned(),
+            },
+            Why::Unsure => MatrixEvent::EditUnsure(send),
+            Why::Because(why) => MatrixEvent::EditNotSent {
+                send,
+                reason: format!("Could not edit: {why}"),
+            },
+        });
         let new = content_without_relation(&message).map(to_send::New::Message);
-        self.edit(room_id, ("Could not edit", "your change"), item, new);
+        let queued = Some(MatrixEvent::EditQueued(send));
+        self.edit(room_id, answer, queued, item, new);
     }
 
     /// Changes a poll of ours into `new`, which has its words for clients that know no polls, too.
@@ -101,20 +114,20 @@ impl Timelines {
         new: Result<(UnstablePollStartContentBlock, String)>,
     ) {
         let new = new.map(|(block, fallback)| to_send::New::Poll { fallback, block });
-        let words = ("Could not edit poll", "your change of the poll");
-        self.edit(room_id, words, item, new);
+        let answer = self.told_alone("Could not edit poll", "your change of the poll");
+        self.edit(room_id, answer, None, item, new);
     }
 
-    /// Changes `item`, a message of ours, into `new`. The words are those of
-    /// [`Self::told_alone`].
+    /// Changes `item`, a message of ours, into `new`. `answer` says why it is not sent, and
+    /// `queued`, if there is anything to say then, that it is with the send queue.
     fn edit(
         &mut self,
         room_id: &str,
-        (failed, what): (&'static str, &'static str),
+        answer: Answer,
+        queued: Option<MatrixEvent>,
         item: ItemRef,
         new: Result<to_send::New>,
     ) {
-        let answer = self.told_alone(failed, what);
         let new = match new {
             Ok(new) => new,
             Err(err) => return answer.refuse(format!("{err:#}")),
@@ -125,7 +138,10 @@ impl Timelines {
             answer,
             move |mut turn, timeline, mut answer| async move {
                 let changed = change(&mut turn, &timeline, &went, &mut answer, &item, new).await;
-                tell_alone(changed, answer);
+                match (changed, queued) {
+                    (Some(Ok(())), Some(queued)) => answer.give(queued),
+                    (changed, _) => tell_alone(changed, answer),
+                }
             },
         );
     }

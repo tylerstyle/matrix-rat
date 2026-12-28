@@ -27,7 +27,7 @@ use tokio::sync::broadcast::error::RecvError;
 use super::content_without_relation;
 use crate::format::Outgoing;
 use crate::locks::lock_or_recover;
-use crate::matrix::SdkResult;
+use crate::matrix::{MatrixEvent, MatrixEventTx, SdkResult};
 use crate::model::ItemRef;
 use crate::rt;
 
@@ -48,8 +48,9 @@ const WENT: usize = 500;
 pub(super) struct Went(Arc<Mutex<VecDeque<(OwnedTransactionId, OwnedEventId)>>>);
 
 impl Went {
-    /// Listens to the send queue of `client`, until the task it does that in is stopped.
-    pub(super) fn listen(client: &Client) -> (Self, rt::JoinHandle<()>) {
+    /// Listens to the send queue of `client`, until the task it does that in is stopped, and tells
+    /// the app, too ([`MatrixEvent::MessageWent`]).
+    pub(super) fn listen(client: &Client, events: MatrixEventTx) -> (Self, rt::JoinHandle<()>) {
         let went = Self::default();
         let mut news = client.send_queue().subscribe();
         let keeps = went.clone();
@@ -63,7 +64,13 @@ impl Went {
                                 event_id,
                             },
                         ..
-                    }) => keeps.keep(transaction_id, event_id),
+                    }) => {
+                        let _ = events.send(MatrixEvent::MessageWent {
+                            number: transaction_id.to_string(),
+                            event_id: event_id.to_string(),
+                        });
+                        keeps.keep(transaction_id, event_id);
+                    }
                     // (Of what was missed, the timeline knows when it comes back.)
                     Ok(_) | Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => break,

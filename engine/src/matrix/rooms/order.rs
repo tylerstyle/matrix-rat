@@ -204,6 +204,7 @@ impl Stage {
                 match event {
                     MatrixEvent::TextNotSent { reason, .. }
                     | MatrixEvent::FilesNotSent { reason, .. }
+                    | MatrixEvent::EditNotSent { reason, .. }
                     | MatrixEvent::NotSent(reason)
                     | MatrixEvent::ActionFailed(reason) => why.push(reason),
                     _ => {}
@@ -279,6 +280,7 @@ fn answers(send: u64, to: &str, what: &str) -> MatrixCmd {
 
 fn changes(item: ItemRef) -> MatrixCmd {
     MatrixCmd::Edit {
+        send: 7,
         room_id: ROOM.to_owned(),
         item,
         message: text("better"),
@@ -457,7 +459,7 @@ async fn a_change_of_a_message_that_does_not_come_is_given_up_in_time() {
     while told.len() < 2 {
         let next = tokio::time::timeout(Duration::from_secs(20), stage.events.recv()).await;
         match next.expect("an answer").expect("the lanes go on") {
-            MatrixEvent::ActionFailed(why) => told.push(why),
+            MatrixEvent::EditNotSent { reason, .. } => told.push(reason),
             MatrixEvent::TextQueued(0) => told.push("the next one went".to_owned()),
             _ => {}
         }
@@ -625,6 +627,48 @@ async fn a_message_that_went_out_is_changed_by_its_number_in_the_queue_too() {
     stage.timelines.handle_in_session(changes(item)).await;
     let taken = stage.took(2).await;
     assert_eq!(taken[1]["m.relates_to"]["event_id"], "$sent1:localhost");
+}
+
+/// The app keeps what was written until a change is in the send queue, and finds the message again
+/// by the id that the server gave it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_app_hears_what_becomes_of_a_change_and_which_id_its_message_got() {
+    let mut stage = Stage::open().await;
+    stage.sends(false).await;
+    stage.timelines.handle_in_session(says("first this")).await;
+    let item = stage.waits(None).await;
+    stage.sends(true).await;
+    stage.took(1).await;
+    let change = || changes(item.clone());
+    stage.timelines.handle_in_session(change()).await;
+    stage.took(2).await;
+    // The next one behind a text that is not there yet as the session ends.
+    stage
+        .timelines
+        .late_members
+        .hold_next(Duration::from_secs(30));
+    for command in [says(THEN), change()] {
+        stage.timelines.handle_in_session(command).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stage.timelines.stop().await;
+    let mut told = Vec::new();
+    while told.len() < 3 {
+        let next = tokio::time::timeout(Duration::from_secs(20), stage.events.recv()).await;
+        match next.expect("a word of each").expect("the lanes go on") {
+            MatrixEvent::EditQueued(send) => told.push(format!("{send} is queued")),
+            MatrixEvent::EditNotSent { send, reason } => told.push(format!("{send}: {reason}")),
+            MatrixEvent::MessageWent { number, event_id }
+                if item == ItemRef::Transaction(number.clone()) =>
+            {
+                told.push(format!("it is {event_id}"));
+            }
+            _ => {}
+        }
+    }
+    told.sort();
+    let not_sent = "7: The connection stopped before it was sent";
+    assert_eq!(told, ["7 is queued", not_sent, "it is $sent1:localhost"]);
 }
 
 /// The same for one that the server sent with a sync.

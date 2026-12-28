@@ -307,7 +307,7 @@ impl Timelines {
         let (open_tx, open_rx) = unbounded_channel();
         let late_members = super::late_members::LateMembers::default();
         let lanes = Lanes::new(events.clone(), late_members.clone(), left.clone());
-        let (went, went_listens) = to_send::Went::listen(&client);
+        let (went, went_listens) = to_send::Went::listen(&client, events.clone());
         Self {
             media: super::media::Media::new(client.clone(), events.clone()),
             previews: super::previews::Previews::new(client.clone(), events.clone()),
@@ -1950,11 +1950,12 @@ impl Timelines {
                 self.send_text(send, &room_id, message, reply_to);
             }
             MatrixCmd::Edit {
+                send,
                 room_id,
                 item,
                 message,
             } => {
-                self.edit_text(&room_id, item, message);
+                self.edit_text(send, &room_id, item, message);
             }
             MatrixCmd::Pin {
                 room_id,
@@ -14762,6 +14763,7 @@ pub(super) mod tests {
                 // Ensure distinct server timestamps across edits even on fast local servers.
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 alice.handle.send(MatrixCmd::Edit {
+                    send: 0,
                     room_id: room_id.clone(),
                     item: orig_item.clone(),
                     message: crate::format::Outgoing::Text {

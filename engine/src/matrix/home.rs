@@ -276,6 +276,7 @@ mod tests {
         },
         MatrixCmd::Send { .. } => send(1),
         MatrixCmd::Edit { .. } => MatrixCmd::Edit {
+            send: 1,
             room_id: ROOM.into(),
             item: item(),
             message: crate::format::parse("hello"),

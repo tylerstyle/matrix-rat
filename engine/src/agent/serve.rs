@@ -783,6 +783,10 @@ impl Hub {
             | MatrixEvent::TextQueued(_)
             | MatrixEvent::TextNotSent { .. }
             | MatrixEvent::TextUnsure(_)
+            | MatrixEvent::EditQueued(_)
+            | MatrixEvent::EditNotSent { .. }
+            | MatrixEvent::EditUnsure(_)
+            | MatrixEvent::MessageWent { .. }
             | MatrixEvent::FilesUnsure { .. }
             | MatrixEvent::NotSent(_)
             | MatrixEvent::SendsWait { .. }

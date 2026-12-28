@@ -347,7 +347,11 @@ pub enum MatrixCmd {
         /// Event id of the message being replied to.
         reply_to: Option<String>,
     },
+    /// A change of a message of ours. Answered as a [`MatrixCmd::Send`] is, with
+    /// [`MatrixEvent::EditQueued`], [`MatrixEvent::EditNotSent`] or [`MatrixEvent::EditUnsure`].
     Edit {
+        /// The app's number for this change, among those of its messages.
+        send: u64,
         room_id: String,
         item: ItemRef,
         message: Outgoing,
@@ -1593,8 +1597,23 @@ pub enum MatrixEvent {
     /// queue, and that took too long to wait for: it may go out with the next session. Its text
     /// goes back to its conversation all the same.
     TextUnsure(u64),
-    /// The same for a [`MatrixCmd::SendFiles`]: its file at `from`, counted from the first, was
-    /// being put into the send queue. Those before it are there, and those after it are not.
+    /// The change of a [`MatrixCmd::Edit`] (by its number) is in the send queue.
+    EditQueued(u64),
+    /// It was not sent, and why: what was written goes back, as a change of that message.
+    EditNotSent {
+        send: u64,
+        reason: String,
+    },
+    /// The session ended while it was being put into the send queue: it may go out all the same.
+    EditUnsure(u64),
+    /// A message of ours, known by its `number` in the send queue until then, is with the server,
+    /// which calls it `event_id`.
+    MessageWent {
+        number: String,
+        event_id: String,
+    },
+    /// As [`Self::TextUnsure`], for a [`MatrixCmd::SendFiles`]: its file at `from`, counted from the
+    /// first, was being put into the send queue. Those before it are there, and those after it are not.
     FilesUnsure {
         send: u64,
         from: usize,
@@ -2073,6 +2092,15 @@ impl MatrixEvent {
                 vec![Some(format!("send {send}")), text(reason)],
             ),
             Self::TextUnsure(send) => ("TextUnsure", vec![Some(format!("send {send}"))]),
+            Self::EditQueued(send) => ("EditQueued", vec![Some(format!("send {send}"))]),
+            Self::EditNotSent { send, reason } => (
+                "EditNotSent",
+                vec![Some(format!("send {send}")), text(reason)],
+            ),
+            Self::EditUnsure(send) => ("EditUnsure", vec![Some(format!("send {send}"))]),
+            Self::MessageWent { number, event_id } => {
+                ("MessageWent", vec![id(number), id(event_id)])
+            }
             Self::FilesUnsure { from, .. } => ("FilesUnsure", vec![Some(format!("from {from}"))]),
             Self::NotSent(said) => ("NotSent", vec![text(said)]),
             Self::SendsWait { room_id, waiting } => {
@@ -5537,6 +5565,13 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
                 reason: RESTARTING.to_owned(),
             });
         }
+        // And a change to its message (`App::on_edit_not_sent`).
+        MatrixCmd::Edit { send, .. } => {
+            let _ = events.send(MatrixEvent::EditNotSent {
+                send,
+                reason: RESTARTING.to_owned(),
+            });
+        }
         MatrixCmd::Collect(cmd) => match cmd {
             CollectCmd::Archive { request, .. } => {
                 let _ = events.send(MatrixEvent::Collect(CollectEvent::Archived {
@@ -5562,8 +5597,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
             }
             CollectCmd::Cancel => {}
         },
-        MatrixCmd::Edit { .. }
-        | MatrixCmd::Redact { .. }
+        MatrixCmd::Redact { .. }
         | MatrixCmd::ToggleReaction { .. }
         | MatrixCmd::Retry { .. }
         | MatrixCmd::Discard { .. }
@@ -6578,8 +6612,8 @@ async fn log_in_by_code(
 /// A message or files handed over while there is no session to send them in (before a
 /// login, while one is under way, or while a failed session waits to start again) are
 /// answered at once, so that they go back to their conversation (see
-/// [`MatrixEvent::TextNotSent`], [`MatrixEvent::FilesNotSent`]; a big upload fails, to
-/// be tried again). Other commands are left alone: whether `command` was answered.
+/// [`MatrixEvent::TextNotSent`], [`MatrixEvent::EditNotSent`], [`MatrixEvent::FilesNotSent`];
+/// a big upload fails, to be tried again). Other commands are left alone: whether `command` was answered.
 fn refuse_send(events: &crate::matrix::MatrixEventTx, command: &MatrixCmd, reason: &str) -> bool {
     let inner = if let MatrixCmd::InThread { command, .. } = command {
         command.as_ref()
@@ -6589,6 +6623,11 @@ fn refuse_send(events: &crate::matrix::MatrixEventTx, command: &MatrixCmd, reaso
     // Only what sends is answered; the rest waits for nothing.
     let answer = if let MatrixCmd::Send { send, .. } = inner {
         MatrixEvent::TextNotSent {
+            send: *send,
+            reason: reason.to_owned(),
+        }
+    } else if let MatrixCmd::Edit { send, .. } = inner {
+        MatrixEvent::EditNotSent {
             send: *send,
             reason: reason.to_owned(),
         }
@@ -8744,6 +8783,23 @@ mod tests {
             event.describe(),
             "TextNotSent(send 3, Could not send: refused by example.org)"
         );
+        let command = MatrixCmd::Edit {
+            send: 4,
+            room_id: "!room:example.org".into(),
+            item: crate::model::ItemRef::Event("$event:example.org".into()),
+            message: crate::format::parse("secret words"),
+        };
+        assert_eq!(format!("{command:?}"), "Edit");
+        let event = MatrixEvent::EditNotSent {
+            send: 4,
+            reason: "Could not edit: refused by example.org".into(),
+        };
+        assert_eq!(format!("{event:?}"), "EditNotSent(send 4)");
+        let event = MatrixEvent::MessageWent {
+            number: "a number".into(),
+            event_id: "$event:example.org".into(),
+        };
+        assert_eq!(format!("{event:?}"), "MessageWent");
         let event = MatrixEvent::DraftNotSaved {
             room_id: "!room:example.org".into(),
             thread: Some("$root:example.org".into()),

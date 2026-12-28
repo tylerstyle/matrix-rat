@@ -410,6 +410,7 @@ fields!(App {
     waited,
     queued,
     sends_wait,
+    edits,
     explicit_logout,
     #[cfg(not(target_family = "wasm"))]
     pending_drafts_load_user,
@@ -1976,6 +1977,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "devices.retried",
             "drafts.late",
             "drafts.unseen_elsewhere",
+            "edits",
             "fs_queries.avatar_prepare",
             "fs_queries.default_export",
             "fs_queries.drop_single_file",

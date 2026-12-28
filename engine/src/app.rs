@@ -15,6 +15,7 @@ mod details;
 mod devices;
 mod doctor;
 mod drafts;
+mod edits_out;
 mod emoji_browser;
 mod emotes;
 mod external_editor;
@@ -1182,6 +1183,8 @@ pub struct App {
     pub(crate) queued: queued::Seen,
     /// What waits before it is in the send queue, for longer than a moment.
     pub(crate) sends_wait: sends_wait::SendsWait,
+    /// Changes of messages that the worker has, or that were not sent.
+    edits: edits_out::EditsOut,
     /// What of the unsent text is in the store, to have it back after a restart.
     drafts: drafts::Drafts,
     /// Offline drafts held outside `Drafts` so session resets (`NeedReauth`, `NeedLogin`,
@@ -1759,6 +1762,7 @@ impl App {
             waited: Default::default(),
             queued: Default::default(),
             sends_wait: Default::default(),
+            edits: Default::default(),
             drafts: Default::default(),
             offline_drafts: Default::default(),
             explicit_logout: false,
@@ -4351,7 +4355,8 @@ impl App {
         self.pending_date_jump = None;
         self.complete.clear_pending_member_fetch();
         let returned_files = self.return_handed_files_on_restart();
-        let restored_text = self.give_sends_back_on_restart();
+        let restored_edit = self.keep_edits_on_restart();
+        let restored_text = self.give_sends_back_on_restart() || restored_edit;
         if self.big_uploads.fail_running_on_restart() {
             self.timeline_rev += 1;
         }
@@ -4662,6 +4667,7 @@ impl App {
             waited,
             queued,
             sends_wait,
+            edits,
             drafts,
             offline_drafts,
             #[cfg(not(target_family = "wasm"))]
@@ -4813,7 +4819,7 @@ impl App {
 
             // Set by a logout and by the worker's end, and taken back by the next login
             // (`explicit_logout`) or by the next worker ([`Self::attach_worker`]).
-            explicit_logout: _,
+            explicit_logout,
             worker_crashing: _,
             crash_unsure,
             worker_restart_requested: _,
@@ -4900,6 +4906,7 @@ impl App {
         *queued = Default::default();
         *crash_unsure = false;
         sends_wait.clear();
+        edits.end(*explicit_logout);
         drafts.clear();
         offline_drafts.clear_owner_if_empty();
         *unread = Default::default();
@@ -5389,7 +5396,7 @@ impl App {
 
     fn send(&mut self) {
         // Nothing is sent from under a recording: it is ended first, on purpose.
-        if self.recording_refuses_send() {
+        if self.recording_refuses_send() || self.edit_back_refuses_send() {
             return;
         }
         // Nor a stored draft that came into the composer in this very moment.
@@ -5470,6 +5477,7 @@ impl App {
                 }
                 ComposeMode::Edit(i) => match self.messages().get(i).and_then(|m| m.item.clone()) {
                     Some(item) => MatrixCmd::Edit {
+                        send,
                         room_id,
                         item,
                         message: outgoing,
@@ -5484,6 +5492,9 @@ impl App {
                 let text = self.composer.text().to_owned();
                 self.hand_draft(drafts::Hand::Text(send), scope, text);
                 handed = true;
+            }
+            if let MatrixCmd::Edit { item, .. } = &command {
+                self.hand_edit(send, item.clone());
             }
             self.composer.take();
             self.clear_completion_marks();
@@ -6305,11 +6316,7 @@ impl App {
 
     /// Starts editing: the unsent draft is put aside and comes back afterwards.
     fn begin_edit(&mut self, index: usize, text: &str) {
-        let already_editing = matches!(self.compose_mode, ComposeMode::Edit(_));
-        if !already_editing {
-            self.edit_stash = Some(self.composer.take());
-        }
-        let (marks, had_mentions) = self
+        let marks = self
             .messages()
             .get(index)
             .map(|msg| {
@@ -6322,10 +6329,25 @@ impl App {
                 (marks, had)
             })
             .unwrap_or_default();
+        self.edit_in_composer(index, text, marks);
+        self.set_focus(Pane::Composer);
+    }
+
+    /// Puts `text` into the composer as a change of the message at `index`, with whom it
+    /// mentions, and whether that message mentioned somebody.
+    fn edit_in_composer(
+        &mut self,
+        index: usize,
+        text: &str,
+        (marks, had_mentions): (Vec<crate::complete::MentionMark>, bool),
+    ) {
+        let already_editing = matches!(self.compose_mode, ComposeMode::Edit(_));
+        if !already_editing {
+            self.edit_stash = Some(self.composer.take());
+        }
         self.stash_marks_for_edit(marks, had_mentions, already_editing);
         self.composer.set_text(text);
         self.compose_mode = ComposeMode::Edit(index);
-        self.set_focus(Pane::Composer);
     }
 
     /// Ends an edit (sent, cancelled or impossible) and brings the draft back.
@@ -6464,6 +6486,7 @@ impl App {
                 // Del again on it before the timeline shows it gone puts nothing back
                 // a second time.
                 let first = self.drafts.discard_once(&item);
+                self.edits.forget(&item);
                 self.send_matrix(MatrixCmd::Redact {
                     room_id,
                     item,
@@ -8325,6 +8348,12 @@ impl App {
                 self.draft_not_sent(drafts::Hand::Text(send), &reason);
             }
             MatrixEvent::TextUnsure(send) => self.on_text_unsure(send),
+            MatrixEvent::EditQueued(send) => self.on_edit_queued(send),
+            MatrixEvent::EditNotSent { send, reason } => self.on_edit_not_sent(send, &reason),
+            MatrixEvent::EditUnsure(send) => self.on_edit_unsure(send),
+            MatrixEvent::MessageWent { number, event_id } => {
+                self.on_message_went(&number, &event_id);
+            }
             // Whoever logged out was asked before, and the login form is there by now.
             MatrixEvent::NotSent(_) if self.logged_out => {}
             MatrixEvent::NotSent(said) => self.show_toast(said),
@@ -8635,6 +8664,7 @@ impl App {
             let replaced = self.is_left_out(room_id);
             if !replaced {
                 self.forget_room_drafts(room_id);
+                self.edits.forget_room(room_id);
                 self.unread.forget(room_id);
             }
             self.end_work_in(room_id, replaced);
@@ -8836,6 +8866,7 @@ impl App {
         let before = self.keys_place();
         self.look_at_unseen_draft(input);
         self.look_at_files_back(input);
+        self.look_at_edit_back(input);
         self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
         self.first_room_used(&event);
@@ -10263,6 +10294,7 @@ impl App {
         self.release_count_notices(COUNT_NOTICE_WAIT);
         self.hear_late_drafts();
         self.save_idle_draft(drafts::IDLE);
+        self.edits_tick();
         self.first_room_tick();
         self.settle_unread_line();
         let over = self.toast.as_ref().is_some_and(|(text, since)| {

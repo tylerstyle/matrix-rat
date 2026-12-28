@@ -316,6 +316,16 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
             reason: "the session ended".into(),
         },
         MatrixEvent::TextUnsure(1),
+        MatrixEvent::EditQueued(1),
+        MatrixEvent::EditNotSent {
+            send: 1,
+            reason: "the session ended".into(),
+        },
+        MatrixEvent::EditUnsure(1),
+        MatrixEvent::MessageWent {
+            number: "1".into(),
+            event_id: "$1".into(),
+        },
         MatrixEvent::FilesUnsure { send: 1, from: 0 },
         MatrixEvent::NotSent("Could not vote: the connection stopped before it was sent".into()),
         MatrixEvent::SendsWait {

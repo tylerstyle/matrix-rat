@@ -581,6 +581,16 @@ samples! {
         reason: text("Could not send"),
     }];
     TextUnsure => |asked| vec![MatrixEvent::TextUnsure(sent(asked))];
+    EditQueued => |asked| vec![MatrixEvent::EditQueued(edited(asked))];
+    EditNotSent => |asked| vec![MatrixEvent::EditNotSent {
+        send: edited(asked),
+        reason: text("Could not edit"),
+    }];
+    EditUnsure => |asked| vec![MatrixEvent::EditUnsure(edited(asked))];
+    MessageWent => |_| vec![MatrixEvent::MessageWent {
+        number: text("number"),
+        event_id: text("$went:localhost"),
+    }];
     FilesUnsure => |asked| vec![MatrixEvent::FilesUnsure { send: files(asked), from: 0 }];
     NotSent => |_| vec![MatrixEvent::NotSent(text("Could not vote"))];
     SendsWait => |asked| vec![MatrixEvent::SendsWait {
@@ -999,6 +1009,14 @@ fn files(asked: &Asked) -> u64 {
 fn sent(asked: &Asked) -> u64 {
     asked.number(|command| match command {
         MatrixCmd::Send { send, .. } => Some(*send),
+        _ => None,
+    })
+}
+
+/// The last change of a message that was sent.
+fn edited(asked: &Asked) -> u64 {
+    asked.number(|command| match command {
+        MatrixCmd::Edit { send, .. } => Some(*send),
         _ => None,
     })
 }

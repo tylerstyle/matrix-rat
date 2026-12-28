@@ -236,6 +236,8 @@ chat, the lower edge of the message box says so, and why: `2 messages wait: read
 
 It does not wait forever. A file that cannot be read any further for 15 seconds, and an answer whose original does
 not come from the server within 10 seconds, are given back to you, and what is behind them goes on.
+A change of a message that could not be sent comes back into the message box as a change, once the box is empty and
+the message is on the screen. It is kept until you log out or close matrix-rat.
 
 If the connection stops while something is being sent, matrix-rat may not know whether it went. It gives you the
 text or the file back and says so: look in the chat before you send it again.
