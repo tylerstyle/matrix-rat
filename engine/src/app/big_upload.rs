@@ -998,7 +998,16 @@ impl App {
             return;
         };
         let upload = &self.big_uploads.list[at];
-        if upload.phase == Phase::Cancelling {
+        let cancelling = upload.phase == Phase::Cancelling;
+        if !cancelling && (upload.attempt != update.attempt || !upload.active()) {
+            return;
+        }
+        // Also of a cancelled one: the notice of the crash takes the place of what is said here.
+        if self.worker_crashing && update.state == BigUploadState::Unsure {
+            self.unsure_after_crash(true, LAST_MESSAGE);
+        }
+        let upload = &self.big_uploads.list[at];
+        if cancelling {
             // Only the answer to the cancel counts now: what the upload said on its way
             // to it (it was sent, it failed) is said by the answer.
             let name = &upload.name;
@@ -1031,9 +1040,6 @@ impl App {
             self.dirty = true;
             return;
         }
-        if upload.attempt != update.attempt || !upload.active() {
-            return;
-        }
         let mut finished_id = None;
         match update.state {
             BigUploadState::Encrypting => self.big_uploads.list[at].phase = Phase::Encrypting,
@@ -1055,9 +1061,6 @@ impl App {
                 } else {
                     Phase::Unsure
                 };
-                if self.worker_crashing && phase == Phase::Unsure {
-                    self.unsure_after_crash(true, LAST_MESSAGE);
-                }
                 let id = self.big_uploads.list[at].id;
                 let room_id = &self.big_uploads.list[at].scope.0;
                 if self.rooms.iter().any(|room| &room.id == room_id) {
@@ -1783,49 +1786,57 @@ mod tests {
     #[test]
     fn a_big_file_that_may_have_been_sent_says_so() {
         const UNSURE: &str = "It is not known whether this was sent. Look before you send it again";
-        for crash in [false, true] {
-            let (mut app, mut receiver) = connected();
+        let with_a_film = || {
+            let (mut app, receiver) = connected();
             timeline(&mut app, vec![remote("one")]);
             app.on_files(vec![big("film.mp4")]);
             type_text(&mut app, "our film");
             key(&mut app, KeyCode::Enter);
-            if crash {
-                app.on_matrix(MatrixEvent::WorkerCrashing);
-            }
-            app.on_matrix(update(1, 1, BigUploadState::Unsure));
-            if crash {
-                app.on_worker_crashed(true);
-                assert!(
-                    toast(&app).contains("look before you send it again"),
-                    "{}",
-                    toast(&app)
-                );
-            }
+            (app, receiver)
+        };
+        // The session ended; the worker crashed and starts again by itself, or does not.
+        for crash in [None, Some(true), Some(false)] {
+            let answer = |app: &mut App| {
+                if crash.is_some() {
+                    app.on_matrix(MatrixEvent::WorkerCrashing);
+                }
+                app.on_matrix(update(1, 1, BigUploadState::Unsure));
+                if let Some(restarts) = crash {
+                    app.on_worker_crashed(restarts);
+                    let said = "It is not known whether your last message was sent: look before \
+                                you send it again";
+                    assert!(toast(app).ends_with(said), "{crash:?}: {}", toast(app));
+                }
+            };
+            let (mut app, _receiver) = with_a_film();
+            answer(&mut app);
             assert_eq!(label(&app, 1), format!("✕ {UNSURE}"));
             assert!(!app.sends_out(), "the page can be left");
-            if crash {
-                continue;
-            }
-
-            // It can be tried again, or put away.
-            commands(&mut receiver);
-            assert!(app.retry_big_upload_at(1));
-            assert_eq!(starts(&commands(&mut receiver)).len(), 1);
-            app.on_matrix(update(1, 2, BigUploadState::Unsure));
-            assert!(app.drop_big_upload_at(1));
-            assert!(stand_in(&app, 1).is_none());
-            assert_eq!(app.composer.text(), "our film");
-            assert!(toast(&app).starts_with(UNSURE), "{}", toast(&app));
 
             // The user cancelled it in that moment.
-            app.on_files(vec![big("other.mp4")]);
-            key(&mut app, KeyCode::Enter);
+            let (mut app, _receiver) = with_a_film();
             assert!(app.drop_big_upload_at(1));
-            app.on_matrix(update(2, 1, BigUploadState::Unsure));
+            answer(&mut app);
+            assert!(app.big_uploads.list.is_empty());
             assert_eq!(app.composer.text(), "our film");
-            let said = "It is not known whether other.mp4 was sent. Look before you send it again";
-            assert!(toast(&app).starts_with(said), "{}", toast(&app));
+            if crash.is_none() {
+                let said =
+                    "It is not known whether film.mp4 was sent. Look before you send it again";
+                assert!(toast(&app).starts_with(said), "{}", toast(&app));
+            }
         }
+
+        // It can be tried again, or put away.
+        let (mut app, mut receiver) = with_a_film();
+        app.on_matrix(update(1, 1, BigUploadState::Unsure));
+        commands(&mut receiver);
+        assert!(app.retry_big_upload_at(1));
+        assert_eq!(starts(&commands(&mut receiver)).len(), 1);
+        app.on_matrix(update(1, 2, BigUploadState::Unsure));
+        assert!(app.drop_big_upload_at(1));
+        assert!(stand_in(&app, 1).is_none());
+        assert_eq!(app.composer.text(), "our film");
+        assert!(toast(&app).starts_with(UNSURE), "{}", toast(&app));
     }
 
     /// The `SendFiles` among `sent`: its number.

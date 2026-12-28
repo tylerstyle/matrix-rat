@@ -124,8 +124,9 @@ impl Turn {
         let at = |step| lanes.first(&here, |first| first.step = step);
         loop {
             let may = |lanes: &Lanes| !lanes.late_members.is_fenced();
-            // Raced against the end of the session alone, which drops it: a read of the store that
-            // is left half done would hold up everybody else.
+            // Raced only against the end of the session and against nothing being left of the piece,
+            // and both drop it: a read of the store that is left half done would hold up everybody
+            // else.
             self.ready(async {
                 at(Step::Fence);
                 let unfenced = lanes.unfenced.clone();
