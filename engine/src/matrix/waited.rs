@@ -754,6 +754,21 @@ impl Queued {
         Self::in_time(look).await
     }
 
+    /// Tells the app that, for "Log out" on the form of that login.
+    pub(super) async fn tell_of_ended(
+        paths: &Paths,
+        passphrase: &str,
+        fence: &AtomicBool,
+        events: &MatrixEventTx,
+    ) {
+        let (queued, drafts) = Self::of_ended(paths, passphrase, fenced(fence)).await;
+        let _ = events.send(MatrixEvent::Queued {
+            request: None,
+            queued,
+            drafts,
+        });
+    }
+
     /// Where not every room could be asked nobody knows what waits either.
     async fn in_time(look: impl Future<Output = Result<(Self, There)>>) -> (Self, Vec<Place>) {
         match rt::timeout(LOOK, look).await {

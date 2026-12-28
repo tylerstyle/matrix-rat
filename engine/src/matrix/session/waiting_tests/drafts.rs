@@ -177,6 +177,41 @@ async fn a_logout_names_all_drafts_before_it_and_at_the_login_screen() {
     alice.quits().await;
 }
 
+/// What is written or deleted as the session expires reaches its store only at the login screen.
+/// The worker looks once more after that, and says where there are drafts now.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_worker_counts_the_last_drafts_at_the_login_screen_too() {
+    let (stage, mut alice) = has_begun_three("counted-last").await;
+    alice.has_drafted(ROOM, BEGUN).await;
+    alice.app.after_a_pause();
+    *stage.turns.ended.lock().unwrap() = Some(Ended::Softly);
+    alice.app.on_event(InputEvent::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    alice.worker.send(MatrixCmd::NudgeSync);
+    let (mut kept, mut said) = (false, None);
+    let end = tokio::time::Instant::now() + Duration::from_secs(60);
+    while said.is_none() {
+        let event = tokio::time::timeout_at(end, alice.events.recv()).await;
+        let event = event.expect("it says so").expect("the worker runs");
+        match &event {
+            MatrixEvent::DraftsKept { .. } => kept = true,
+            MatrixEvent::Queued { drafts, .. } if kept => said = Some(drafts.clone()),
+            _ => {}
+        }
+        alice.takes(event);
+    }
+    let mut said = said.unwrap_or_default();
+    said.sort();
+    let mut left: Vec<Place> = all_three().into_iter().map(|(place, _)| place).collect();
+    left.retain(|place| *place != (ROOM.to_owned(), None));
+    assert_eq!(said, left);
+    let says = alice.app.logout_offer();
+    assert!(says.contains("2 drafts are not sent yet"), "{says}");
+    alice.quits().await;
+}
+
 /// What was typed or deleted just as the session ended is so after the next login, though the
 /// store had not heard of it, and though the app was closed at the login screen without a
 /// drafts file.

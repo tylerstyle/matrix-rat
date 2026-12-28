@@ -3149,14 +3149,8 @@ impl Worker {
                     self.emit(MatrixEvent::EarlierStores(earlier));
                     // And what waits to be sent. (A daemon has no form.)
                     if self.options.take_waited {
-                        let fenced = self.is_fenced();
-                        let look = Queued::of_ended(&self.paths, &passphrase, fenced);
-                        let (queued, drafts) = look.await;
-                        self.emit(MatrixEvent::Queued {
-                            request: None,
-                            queued,
-                            drafts,
-                        });
+                        let (paths, events) = (&self.paths, &self.events);
+                        Queued::tell_of_ended(paths, &passphrase, &self.fenced, events).await;
                     }
                     let first = browser_login_back(&self.events, true);
                     match self
@@ -3556,8 +3550,15 @@ impl Worker {
                 }
                 MatrixCmd::KeepDrafts { user_id, drafts } => {
                     let places = ended.keep(paths, &user_id, drafts, fenced).await;
-                    if !places.is_empty() {
-                        let _ = events.send(MatrixEvent::DraftsKept { user_id, places });
+                    if places.is_empty() {
+                        continue;
+                    }
+                    let _ = events.send(MatrixEvent::DraftsKept { user_id, places });
+                    // What the form's "Log out" loses was counted before the store had these.
+                    if let Some((_, passphrase, ..)) =
+                        reauth.as_ref().filter(|_| options.take_waited)
+                    {
+                        Queued::tell_of_ended(paths, passphrase, fenced, events).await;
                     }
                     continue;
                 }
