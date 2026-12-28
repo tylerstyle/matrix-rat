@@ -351,7 +351,8 @@ fn the_members_are_looked_at_blindly_while_nobody_tells_of_them() {
         (vec![Input::Slept], true),
         (vec![Input::List(false)], true),
         (vec![Input::NetworkGone, Input::Answered], false),
-        (vec![Input::Paused, Input::Resumed], false),
+        (vec![Input::Paused, Input::Resumed], true),
+        (vec![Input::Paused, Input::Resumed, Input::Answered], false),
     ] {
         let mut world = World::calm();
         for input in inputs {
@@ -574,4 +575,33 @@ fn in_one_outage_the_members_are_asked_for_once_whatever_the_list_does() {
     world.hear(Input::Answered);
     world.hear(Input::Wrote(here()));
     assert_eq!(world.asked_for_blindly(), [false]);
+}
+
+/// The sync was stopped meanwhile. What the list says is from before the pause.
+#[test]
+fn after_a_pause_the_rooms_wait_as_after_any_other_outage() {
+    for before in [None, Some(Input::Restarts)] {
+        let mut world = World::calm();
+        if let Some(before) = before {
+            world.hear(before);
+            world.wait(seconds(30));
+        }
+        world.hear(Input::Paused);
+        world.wait(seconds(60));
+        world.asked.clear();
+        world.hear(Input::Resumed);
+        assert_eq!(world.says(), "down");
+        world.wait(LIST_PATIENCE - MOMENT);
+        assert_eq!(world.says(), "down");
+        world.wait(MOMENT);
+        assert_eq!(world.says(), "people");
+        assert_eq!(world.asked_for_blindly(), [true]);
+    }
+}
+
+#[test]
+fn a_pause_that_never_was_has_no_end() {
+    let mut world = World::calm();
+    world.hear(Input::Resumed);
+    assert_eq!(world.says(), "goes");
 }

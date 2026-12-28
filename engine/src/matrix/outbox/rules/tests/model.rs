@@ -110,24 +110,26 @@ impl Model {
             let is_trusted = trusted_from.is_none_or(|from| at >= from);
             match input {
                 Input::Over => session.over = true,
-                Input::Paused => {
-                    if !session.paused {
-                        session.nobody_told_at(index);
-                    }
-                    session.paused = true;
+                Input::Paused => session.paused = true,
+                Input::Resumed if session.paused => {
+                    session.paused = false;
+                    session.nobody_told_at(index);
+                    session.down = Some(Some(at + LIST_PATIENCE));
                 }
-                Input::Resumed => session.paused = false,
+                Input::Resumed => {}
+                Input::Slept => {
+                    session.nobody_told_at(index);
+                    session.down = Some(Some(at + LIST_PATIENCE));
+                }
                 Input::NoAnswer => {
                     if session.down.is_none() {
                         session.nobody_told_at(index);
                         session.down = Some(None);
                     }
                 }
-                Input::Restarts | Input::NetworkGone | Input::Slept => {
-                    let is_new = session.down.is_none() || matches!(input, Input::Slept);
-                    if is_new {
+                Input::Restarts | Input::NetworkGone => {
+                    if session.down.is_none() {
                         session.nobody_told_at(index);
-                        session.down = None;
                     }
                     let until = session.down.flatten().unwrap_or(at + LIST_PATIENCE);
                     session.down = Some(Some(until));

@@ -46,6 +46,8 @@
 //!   them. It goes on with the next message there.
 //! - While the sync is down, the members of a room are asked for once and not with every message, as
 //!   that costs everybody new keys. Who joins after that can read only what is sent after the return.
+//! - An answer of the sync that had come before a sleep and is read after it counts as one of now. The
+//!   next answer puts that right, for the messages after it.
 //! - What does not go through a send queue (forwarding, the end of a poll) is not switched here.
 //!
 //! # Where to find what

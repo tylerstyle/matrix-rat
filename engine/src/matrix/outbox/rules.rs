@@ -65,7 +65,7 @@ pub(super) struct Rules {
     /// can come at the same moment as an answer, and it matters which was first.)
     answers: u64,
     /// The number for the devices. It rises whenever some may have been missed: as an outage begins, as
-    /// it ends, after a sleep, and at a pause. At the beginning, too, as somebody may write before the
+    /// it ends, and after a sleep or a pause. At the beginning, too, as somebody may write before the
     /// sync is back.
     outage: u64,
     /// The number for the members. It rises with [`Self::outage`], when news of the members were missed,
@@ -159,13 +159,12 @@ impl Rules {
         self.gives_up(now);
         match input {
             Input::Over => self.over = true,
-            Input::Paused => {
-                // Nobody tells of new devices in a pause, whether the sync was up before or not.
-                if !std::mem::replace(&mut self.paused, true) {
-                    self.people_were_missed();
+            Input::Paused => self.paused = true,
+            Input::Resumed => {
+                if std::mem::take(&mut self.paused) {
+                    self.was_away(now);
                 }
             }
-            Input::Resumed => self.paused = false,
 
             Input::Restarts => {
                 self.connection_is_gone(now);
@@ -183,18 +182,7 @@ impl Rules {
             // It may be one big answer on a slow line. So nobody is held for it, but the devices
             // are asked for before something is sent.
             Input::NoAnswer => self.goes_down(now),
-            Input::Slept => {
-                // A new outage, also if the sync was down before: it holds the rooms once more.
-                if let Sync::Down { until, .. } = &mut self.sync {
-                    *until = None;
-                    self.people_were_missed();
-                }
-                self.connection_is_gone(now);
-                // Whoever has waited long enough did so for what was missing before.
-                for on in self.rooms.values_mut().filter_map(|room| room.on.as_mut()) {
-                    on.waited_long_enough = false;
-                }
-            }
+            Input::Slept => self.was_away(now),
             Input::Answered => self.answered(now),
             Input::List(true) => {
                 if !self.is_of_the_sync_before(now) && matches!(self.list, List::Old { .. }) {
@@ -638,6 +626,21 @@ impl Rules {
         self.goes_down(now);
         if let Sync::Down { until, .. } = &mut self.sync {
             until.get_or_insert(now + self.patience);
+        }
+    }
+
+    /// Nothing was heard for a while: the computer was asleep, or the app was paused. That is an outage
+    /// of its own, also if the sync was down before, and it holds the rooms once more.
+    fn was_away(&mut self, now: Instant) {
+        if let Sync::Down { since, until, .. } = &mut self.sync {
+            *since = now;
+            *until = None;
+            self.people_were_missed();
+        }
+        self.connection_is_gone(now);
+        // Whoever has waited long enough did so for what was missing before.
+        for on in self.rooms.values_mut().filter_map(|room| room.on.as_mut()) {
+            on.waited_long_enough = false;
         }
     }
 

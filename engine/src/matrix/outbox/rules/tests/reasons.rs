@@ -73,8 +73,8 @@ impl World {
 const ALONE: [(Reason, &str, &str); 9] = [
     (Over, "over", "over"),
     (Fenced, "fenced", "goes"),
-    // Nobody told of new devices meanwhile.
-    (Paused, "paused", "people"),
+    // The sync was stopped meanwhile, and has not answered yet.
+    (Paused, "paused", "down"),
     (Failed, "failed", "goes"),
     (Down, "down", "people"),
     // Somebody may have joined.
@@ -107,7 +107,7 @@ const TOGETHER: [Row; 36] = [
     (Over, Members,    "over",   ["over", "over"],      ["over", "over"]),
     (Over, Blocked,    "over",   ["over", "over"],      ["over", "over"]),
 
-    (Fenced, Paused,   "fenced", ["paused", "people"],  ["fenced", "people"]),
+    (Fenced, Paused,   "fenced", ["paused", "down"],    ["fenced", "down"]),
     (Fenced, Failed,   "fenced", ["failed", "goes"],    ["fenced", "goes"]),
     (Fenced, Down,     "fenced", ["down", "people"],    ["fenced", "people"]),
     (Fenced, List,     "fenced", ["list", "people"],    ["fenced", "people"]),
@@ -117,13 +117,13 @@ const TOGETHER: [Row; 36] = [
     // Nor is the store read then.
     (Fenced, Blocked,  "fenced", ["blocked", "goes"],   ["fenced", "blocked"]),
 
-    (Paused, Failed,   "paused", ["failed", "people"],  ["paused", "people"]),
-    (Paused, Down,     "paused", ["down", "people"],    ["paused", "people"]),
-    (Paused, List,     "paused", ["list", "people"],    ["paused", "people"]),
-    // After a pause the members are looked at as well.
-    (Paused, Devices,  "paused", ["people", "people"],  ["paused", "people"]),
-    (Paused, Members,  "paused", ["people", "people"],  ["paused", "people"]),
-    (Paused, Blocked,  "paused", ["people", "people"],  ["paused", "people"]),
+    // A pause is an outage: that is still there when it ends.
+    (Paused, Failed,   "paused", ["failed", "down"],    ["paused", "down"]),
+    (Paused, Down,     "paused", ["down", "people"],    ["paused", "down"]),
+    (Paused, List,     "paused", ["down", "down"],      ["paused", "down"]),
+    (Paused, Devices,  "paused", ["down", "down"],      ["paused", "down"]),
+    (Paused, Members,  "paused", ["down", "down"],      ["paused", "down"]),
+    (Paused, Blocked,  "paused", ["down", "down"],      ["paused", "down"]),
 
     // The first answer after an outage lifts the pause of what failed in it.
     (Failed, Down,     "failed", ["down", "people"],    ["people", "people"]),

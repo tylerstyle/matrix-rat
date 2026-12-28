@@ -234,10 +234,12 @@ fn the_people_have_their_time_at_the_end_of_the_longest_wait() {
 /// A minute in a paused app is no minute of waiting for the list.
 #[test]
 fn what_else_holds_a_room_uses_up_none_of_its_time() {
-    let holds: [(Step, Step); 3] = [
+    let holds: [(Step, Step, &str); 3] = [
         (
             |world| world.hear(Input::Paused),
             |world| world.hear(Input::Resumed),
+            // (The sync has to come back, too.)
+            "down",
         ),
         (
             |world| {
@@ -248,13 +250,15 @@ fn what_else_holds_a_room_uses_up_none_of_its_time() {
                 world.fenced = false;
                 world.turn();
             },
+            "list",
         ),
         (
             |world| world.hear(Input::Failed(here())),
             |world| world.hear(Input::TryAgain(here())),
+            "list",
         ),
     ];
-    for (comes, goes) in holds {
+    for (comes, goes, then) in holds {
         let mut world = World::calm();
         world.hear(Input::List(false));
         assert_eq!(world.says(), "list");
@@ -263,9 +267,9 @@ fn what_else_holds_a_room_uses_up_none_of_its_time() {
         goes(&mut world);
         world.hear(Input::List(true));
         world.hear(Input::List(false));
-        assert_eq!(world.says(), "list");
+        assert_eq!(world.says(), then);
         world.wait(seconds(9));
-        assert_eq!(world.says(), "list");
+        assert_eq!(world.says(), then);
     }
 }
 
@@ -319,15 +323,17 @@ fn nobody_is_woken_under_the_fence() {
 /// Each time nobody told for a while who has joined and who has a new device.
 #[test]
 fn after_every_gap_in_the_news_both_devices_and_members_are_looked_up() {
-    for [comes, goes] in [
-        [Input::NetworkGone, Input::Answered],
-        [Input::NoAnswer, Input::Answered],
-        [Input::Slept, Input::Answered],
-        [Input::Paused, Input::Resumed],
+    for gap in [
+        vec![Input::NetworkGone],
+        vec![Input::NoAnswer],
+        vec![Input::Slept],
+        vec![Input::Paused, Input::Resumed],
     ] {
         let mut world = World::calm();
-        world.hear(comes);
-        world.hear(goes);
+        for input in gap {
+            world.hear(input);
+        }
+        world.hear(Input::Answered);
         world.devices_are_known();
         assert_eq!(world.says(), "people");
         world.members_were_looked_at();

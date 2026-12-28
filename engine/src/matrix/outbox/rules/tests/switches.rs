@@ -105,7 +105,9 @@ fn the_fence_wins_over_everything_but_the_end() {
     assert_eq!(world.on, BTreeSet::new());
     world.fenced = false;
     world.turn();
-    // (The pause has made it ask again.)
+    // (The pause was an outage.)
+    assert_eq!(world.says(), "down");
+    world.hear(Input::Answered);
     world.people_are_known();
     assert!(world.is_on(&here()));
 }

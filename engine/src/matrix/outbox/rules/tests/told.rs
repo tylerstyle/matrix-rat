@@ -90,3 +90,18 @@ fn somebody_looks_when_the_words_change() {
     world.wait(UNTOLD);
     assert_eq!(world.next(), Some(since + GRACE));
 }
+
+/// While the app was paused nobody could read it, and the new sync has its moment like any other.
+#[test]
+fn no_connection_counts_from_the_end_of_a_pause() {
+    let mut world = World::calm();
+    world.hear(Input::NetworkGone);
+    world.wait(GRACE);
+    assert_eq!(world.tells(), Some(Why::NoConnection));
+    world.hear(Input::Paused);
+    world.wait(seconds(60));
+    world.hear(Input::Resumed);
+    assert_eq!(world.tells(), None);
+    world.wait(GRACE);
+    assert_eq!(world.tells(), Some(Why::NoConnection));
+}
