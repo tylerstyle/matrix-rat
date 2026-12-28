@@ -1369,7 +1369,7 @@ mod tests {
 /// lets a test answer some of them its own way.
 #[cfg(test)]
 pub(super) mod fake {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -1412,6 +1412,8 @@ pub(super) mod fake {
         Late(String),
         /// Worked out at once, and on its way until there is a permit.
         Held(Arc<tokio::sync::Semaphore>, String),
+        /// Held open while the client keeps the connection; counts how many wait here.
+        UntilClosed(Arc<AtomicUsize>),
     }
 
     pub type Answer = Box<dyn Fn(&Request) -> Option<Reply> + Send + Sync>;
@@ -1471,6 +1473,13 @@ pub(super) mod fake {
                                     return;
                                 };
                                 (200, body)
+                            }
+                            Some(Reply::UntilClosed(held)) => {
+                                held.fetch_add(1, Ordering::SeqCst);
+                                let mut rest = [0u8; 1024];
+                                while matches!(stream.read(&mut rest).await, Ok(n) if n > 0) {}
+                                held.fetch_sub(1, Ordering::SeqCst);
+                                return;
                             }
                             None => (200, usual(&request, &sync)),
                         };
