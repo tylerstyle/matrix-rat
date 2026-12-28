@@ -3995,7 +3995,8 @@ impl Worker {
             left.clone(),
         );
         let mut previews = Previews::default();
-        let mut names = names::Names::default();
+        // (On the heap, for the size of this loop's future.)
+        let mut names = Box::new(names::Names::default());
         let mut verifier = verify::Verifier::start(client, &active.crypto, self.events.clone())
             .with_direct_chats(direct_chats.clone());
         if caught_up_at_start {
@@ -4333,6 +4334,7 @@ impl Worker {
                         let _ = own_members.ensure(&rooms, left);
                         previews.listen(client, &rooms, left);
                         let _ = previews.hydrate(&rooms, left, &ignored);
+                        names.look(names::still_there(&rooms, left), true);
                         rooms_due.soon(crate::time::Instant::now());
                         spaces_summarizer.request(client, &space_filters, left);
                     }
@@ -4369,7 +4371,7 @@ impl Worker {
                         // preview lines in bounded background batches (top rooms first).
                         previews.listen(client, &rooms, left);
                         let more_previews = previews.hydrate(&rooms, left, &ignored);
-                        names.look(rooms.iter().map(|room| &***room), true);
+                        names.look(names::still_there(&rooms, left), true);
                         if more_own || more_previews {
                             rooms_due.soon(crate::time::Instant::now());
                         }
@@ -4387,15 +4389,21 @@ impl Worker {
                     recount = own_members.finished() => {
                         let more = own_members.ensure(&rooms, left);
                         // With our membership came everybody's: a room may be called after them.
-                        names.look(rooms.iter().map(|room| &***room), true);
+                        names.look(names::still_there(&rooms, left), true);
                         // Our membership in a room with unread messages came: what came
                         // before it is counted now (see `OwnMembers::compute_late_counts`).
                         if recount || more {
                             rooms_due.soon(crate::time::Instant::now());
                         }
                     }
+                    // Who came in a timeline is in the store now: the SDK's name is older.
+                    // (On the heap as the names are.)
+                    told = Box::pin(late_members.saved()) => {
+                        names.told(told);
+                        names.look(names::still_there(&rooms, left), false);
+                    }
                     named = names.finished() => {
-                        names.look(rooms.iter().map(|room| &***room), false);
+                        names.look(names::still_there(&rooms, left), false);
                         if named {
                             rooms_due.soon(crate::time::Instant::now());
                         }

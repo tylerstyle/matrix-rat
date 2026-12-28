@@ -83,6 +83,8 @@ pub(super) struct LateMembers {
     list: Option<(Arc<RoomListService>, Instant)>,
     /// Held while a room is looked at for something that is to be queued.
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// Somebody was saved ([`Self::saved`]).
+    news: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Default)]
@@ -94,6 +96,8 @@ struct Known {
     compared: HashMap<OwnedRoomId, Option<(u64, u64)>>,
     /// The rooms written in since the room list went out of date.
     in_the_dark: HashSet<OwnedRoomId>,
+    /// The rooms of which somebody was saved, until somebody asks ([`LateMembers::saved`]).
+    saved: HashSet<OwnedRoomId>,
 }
 
 /// What an answer tells of a person: how they stand to the room, and the event that says so.
@@ -222,6 +226,7 @@ impl LateMembers {
             fenced,
             list: Some((list, Instant::now() + patience)),
             turn: Arc::default(),
+            news: Arc::default(),
         }
     }
 
@@ -353,6 +358,21 @@ impl LateMembers {
                 why = %logsafe::kind(&err),
                 "could not save who came to a room or went"
             );
+            return;
+        }
+        self.known().saved.insert(room.room_id().to_owned());
+        self.news.notify_one();
+    }
+
+    /// The rooms of which somebody was saved since this was asked last, as soon as there is
+    /// one: the SDK called them after their members before that (see `names`).
+    pub(super) async fn saved(&self) -> HashSet<OwnedRoomId> {
+        loop {
+            let rooms = std::mem::take(&mut self.known().saved);
+            if !rooms.is_empty() {
+                return rooms;
+            }
+            self.news.notified().await;
         }
     }
 

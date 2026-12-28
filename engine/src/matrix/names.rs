@@ -9,13 +9,24 @@
 //!
 //! So such a room is called here after its members as the store has them by now, and until
 //! that has them after the person whom the account's list of direct chats has it with.
+//!
+//! The same way the SDK's name gets old when somebody else is invited in place of the first:
+//! Continuwuity tells of them in the timeline only, which the SDK does not take in. The app
+//! does, a moment later (see `late_members`), and has the names of just these rooms read
+//! again. (Tuwunel 2.1 sends the members among the room's state, and the SDK's name is right.)
+//!
+//! What stays: `late_members` leaves out rooms that are not encrypted. There the name of the
+//! first stays until the room's members are fetched anew.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
-use matrix_sdk::{RoomDisplayName, RoomHero, RoomMemberships};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, UserId};
+use matrix_sdk::{RoomDisplayName, RoomHero, RoomMemberships, RoomState};
 use matrix_sdk_base::Room;
+use matrix_sdk_ui::eyeball_im::Vector;
+use matrix_sdk_ui::room_list_service::RoomListItem;
 
+use super::left::LeftRooms;
 use crate::rt;
 use crate::text::{is_blank, sanitize_line};
 
@@ -32,13 +43,20 @@ const PEOPLE: u64 = 100;
 /// The room's name as far as it can be told at once, without a look at the store.
 pub(super) fn room_display_name(room: &Room) -> String {
     let name = by_the_sdk(room);
-    let direct = || Some(called_after(direct_with(room), only_counted(room, &name)?));
+    let direct = || {
+        let people = only_counted(room, &name)?;
+        let known = direct_with(room);
+        // Which of the bots are in the room only the store can tell: all of them, as a rule.
+        let people = people.min(room.active_members_count().saturating_sub(bots(room)));
+        (!known.is_empty()).then(|| called_after(known, people))
+    };
     direct().unwrap_or(name).to_string()
 }
 
-/// The room's name, read from the store where the SDK has only counted who is in it.
+/// The room's name, read from the store where the SDK has its own from there or has only counted
+/// who is in the room.
 pub(super) async fn room_name(room: &Room) -> String {
-    match by_members(room).await {
+    match by_members(room).await.and_then(|read| read.name) {
         Some(name) => name,
         None => room_display_name(room),
     }
@@ -64,25 +82,46 @@ fn by_the_sdk(room: &Room) -> RoomDisplayName {
     )
 }
 
-/// The number of people in `room`, if its `name` by the SDK says nothing else.
+/// How many bridges' bots and the like the room says it has (its `service_members`).
+fn bots(room: &Room) -> u64 {
+    room.service_members().map_or(0, |bots| bots.len() as u64)
+}
+
+/// The number of people in `room` by the SDK, if its `name` for it says nothing else.
+///
+/// The SDK leaves out the room's bots, but only those it finds: among the `heroes`, or
+/// without any among the members in the store. So it may have left out any number of them.
 fn only_counted(room: &Room, name: &RoomDisplayName) -> Option<u64> {
-    if !matches!(name, RoomDisplayName::Calculated(_)) {
+    let RoomDisplayName::Calculated(text) = name else {
         return None;
+    };
+    let people: u64 = text.split(' ').next()?.parse().ok()?;
+    let all = room.active_members_count();
+    let counted = (all.saturating_sub(bots(room))..=all).contains(&people);
+    (counted && *name == called_after(Vec::new(), people)).then_some(people)
+}
+
+/// Whether the store may know more by now than the SDK's `name` for `room` says: the SDK has
+/// only counted, or it has the name from the store itself, as that was when the server last
+/// told of the room. It asks the store where the server names nobody (but bots): while nobody
+/// else has joined.
+fn from_the_store(room: &Room, name: &RoomDisplayName) -> bool {
+    if only_counted(room, name).is_some() {
+        return true;
     }
-    // The SDK leaves out a bridge's bot and the like, where the room says that it is one.
-    let service = room.service_members().map_or(0, |members| {
-        let info = room.clone_info();
-        let heroes = info.heroes().iter();
-        let service = heroes.filter(|hero| members.contains(&hero.user_id));
-        service.count() as u64
-    });
-    let people = room.active_members_count().saturating_sub(service);
-    (*name == called_after(Vec::new(), people)).then_some(people)
+    if !matches!(name, RoomDisplayName::Calculated(_)) || room.state() != RoomState::Joined {
+        return false;
+    }
+    let bots = room.service_members().unwrap_or_default();
+    // (The counts first: the rest is a copy of all that is known of the room.)
+    room.joined_members_count() <= 1 + bots.len() as u64
+        && (room.clone_info().heroes().iter()).all(|hero| bots.contains(&hero.user_id))
 }
 
 /// What a room with so many `people` is called after those of them who are `known`, each with
-/// their name; and with nobody known.
+/// their name; and with nobody known. We are one more than those.
 fn called_after(mut known: Vec<(OwnedUserId, String)>, people: u64) -> RoomDisplayName {
+    let people = people.max(known.len() as u64 + 1);
     known.sort_unstable_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)));
     known.truncate(NAMED);
     let heroes = known.into_iter().map(|(user_id, name)| RoomHero {
@@ -91,6 +130,16 @@ fn called_after(mut known: Vec<(OwnedUserId, String)>, people: u64) -> RoomDispl
         avatar_url: None,
     });
     Room::compute_display_name_with_fields(None, None, heroes.collect(), people)
+}
+
+/// What somebody is called whose `name` is this: by their id, if that shows nothing.
+fn shown(user: &UserId, name: &str) -> String {
+    let name = sanitize_line(name);
+    if is_blank(&name) {
+        sanitize_line(user.localpart())
+    } else {
+        name
+    }
 }
 
 /// Whether `user` is somebody to call `room` after: neither us nor a bridge's bot.
@@ -106,47 +155,93 @@ fn direct_with(room: &Room) -> Vec<(OwnedUserId, String)> {
     let people = people.filter(|user| counts(room, user));
     people
         .map(|user| {
-            let name = user.localpart().to_owned();
+            let name = shown(&user, "");
             (user, name)
         })
         .collect()
 }
 
-/// What `room`, in which the SDK has only counted the people, is called after its members, as
-/// far as the store has them.
-async fn by_members(room: &Room) -> Option<String> {
-    let people = only_counted(room, &by_the_sdk(room))?;
-    if people > PEOPLE {
-        return None;
+/// What was read of a room, and when: it holds for as long as the SDK says the same.
+#[derive(Clone, PartialEq, Eq)]
+struct Read {
+    by_the_sdk: RoomDisplayName,
+    /// How many were in the room, bots and all.
+    people: u64,
+    /// The store had the list of its members, and it was not given up since.
+    whole: bool,
+    /// What the room is called after its members, if any of them is known.
+    name: Option<String>,
+}
+
+impl Read {
+    /// Nothing yet, of `room` as it is; `None` if the store has nothing to add to its name.
+    fn begun(room: &Room) -> Option<Self> {
+        let by_the_sdk = by_the_sdk(room);
+        let people = room.active_members_count();
+        let asks = people <= PEOPLE && from_the_store(room, &by_the_sdk);
+        asks.then(|| Self {
+            by_the_sdk,
+            people,
+            whole: room.are_members_synced(),
+            name: None,
+        })
     }
-    let members = room.members(RoomMemberships::ACTIVE).await.ok()?;
+
+    /// Whether `other` is of the same room as it was at this time.
+    fn stands(&self, other: &Self) -> bool {
+        self.people == other.people && self.by_the_sdk == other.by_the_sdk
+    }
+
+    /// What the room is called now, but for the person in the list of direct chats.
+    fn shows(&self) -> String {
+        let name = self.name.clone();
+        name.unwrap_or_else(|| self.by_the_sdk.to_string())
+    }
+}
+
+/// What `room` is called after its members, as far as the store has them.
+async fn by_members(room: &Room) -> Option<Read> {
+    let mut read = Read::begun(room)?;
+    let Ok(members) = room.members(RoomMemberships::ACTIVE).await else {
+        return Some(read);
+    };
+    let bots = room.service_members().unwrap_or_default();
+    let bots = members.iter().filter(|it| bots.contains(it.user_id()));
+    let people = read.people.saturating_sub(bots.count() as u64);
     let known: Vec<_> = members
         .iter()
         .map(|member| {
             let user = member.user_id().to_owned();
-            let name = member.name();
-            let name = if is_blank(&sanitize_line(name)) {
-                user.localpart()
-            } else {
-                name
-            };
-            let name = name.to_owned();
+            let name = shown(&user, member.name());
             (user, name)
         })
         .filter(|(user, _)| counts(room, user))
         .collect();
-    (!known.is_empty()).then(|| called_after(known, people).to_string())
+    if !known.is_empty() {
+        read.name = Some(called_after(known, people).to_string());
+    }
+    Some(read)
+}
+
+/// The rooms of the list `rooms`, without those that the user left here.
+pub(super) fn still_there<'a>(
+    rooms: &'a Vector<RoomListItem>,
+    left: &'a LeftRooms,
+) -> impl Iterator<Item = &'a Room> {
+    let there = rooms.iter().filter(|room| !left.gone(room));
+    there.map(|room| &***room)
 }
 
 /// The names of the room list. Those that only the store can tell are read in the
 /// background, a few at a time, and kept: no list waits for them, and none reads them again.
 #[derive(Default)]
 pub(super) struct Names {
-    /// By room: how many people were in it, and what it is called after them, if after any.
-    read: HashMap<OwnedRoomId, (u64, Option<String>)>,
-    /// The rooms whose name is being read.
-    asked: HashMap<OwnedRoomId, u64>,
-    reading: rt::JoinSet<(OwnedRoomId, Option<String>)>,
+    read: HashMap<OwnedRoomId, Read>,
+    /// The rooms whose name is being read, as they were when that began.
+    asked: HashMap<OwnedRoomId, Read>,
+    /// The rooms whose name is to be read again, whatever was read before.
+    again: HashSet<OwnedRoomId>,
+    reading: rt::JoinSet<(OwnedRoomId, Option<Read>)>,
 }
 
 impl Names {
@@ -155,40 +250,55 @@ impl Names {
     /// The name of `room` as far as it is known.
     pub fn of(&self, room: &Room) -> String {
         let read = || {
-            let (then, name) = self.read.get(room.room_id())?;
-            let people = only_counted(room, &by_the_sdk(room))?;
-            (*then == people).then(|| name.clone()).flatten()
+            let read = self.read.get(room.room_id())?;
+            let same =
+                read.people == room.active_members_count() && read.by_the_sdk == by_the_sdk(room);
+            same.then(|| read.name.clone())?
         };
         read().unwrap_or_else(|| room_display_name(room))
     }
 
-    /// Has the names read that the store can tell by now. `news`: something of the rooms has
-    /// changed, so one that it could not tell is asked for again.
+    /// The store has other people in `rooms` than before. [`Self::look`] is to follow.
+    pub fn told(&mut self, rooms: HashSet<OwnedRoomId>) {
+        self.again.extend(rooms);
+    }
+
+    /// Has the names read that the store can tell by now, those of the first `rooms` first.
+    /// `news`: something of the rooms has changed, so one that the store could not tell is
+    /// read again, and one that the SDK goes on counting because the server names a bot.
     pub fn look<'a>(&mut self, rooms: impl Iterator<Item = &'a Room>, news: bool) {
-        // Whose list of members is there, that is.
-        let wanted: HashMap<OwnedRoomId, (u64, &Room)> = rooms
-            .filter(|room| room.are_members_synced())
-            .filter_map(|room| {
-                let people = only_counted(room, &by_the_sdk(room))?;
-                (people <= PEOPLE).then(|| (room.room_id().to_owned(), (people, room)))
-            })
-            .collect();
-        self.read.retain(|id, (then, name)| {
-            let same = wanted.get(id).is_some_and(|(people, _)| people == then);
-            same && (name.is_some() || !news)
-        });
-        for (id, (people, room)) in wanted {
-            if self.asked.len() >= Self::AT_ONCE {
-                break;
+        let mut before = std::mem::take(&mut self.read);
+        let told = std::mem::take(&mut self.again);
+        for room in rooms {
+            let Some(now) = Read::begun(room) else {
+                continue;
+            };
+            let id = room.room_id();
+            let read = before.remove(id).filter(|read| read.stands(&now));
+            let unsure = |read: &Read| (read.name.is_none() && now.whole) || bots(room) > 0;
+            let again = told.contains(id) || (news && read.as_ref().is_some_and(unsure));
+            // (With the list of members there may be more of them than were known without.)
+            let done = |read: &Read| read.whole || !now.whole;
+            let wanted = again || !read.as_ref().is_some_and(done);
+            if let Some(mut read) = read {
+                read.whole &= now.whole;
+                self.read.insert(id.to_owned(), read);
             }
-            if self.read.contains_key(&id) || self.asked.contains_key(&id) {
+            if !wanted {
                 continue;
             }
-            self.asked.insert(id.clone(), people);
+            if self.reading.len() >= Self::AT_ONCE || self.asked.contains_key(id) {
+                if again {
+                    self.again.insert(id.to_owned());
+                }
+                continue;
+            }
+            let id = id.to_owned();
+            self.asked.insert(id.clone(), now);
             let room = room.clone();
             self.reading.spawn(async move {
-                let name = crate::crash::catch_unwind_future(by_members(&room)).await;
-                (id, name.ok().flatten())
+                let read = crate::crash::catch_unwind_future(by_members(&room)).await;
+                (id, read.ok().flatten())
             });
         }
     }
@@ -199,24 +309,36 @@ impl Names {
         if self.reading.is_empty() {
             std::future::pending::<()>().await;
         }
-        let Some(Ok((id, name))) = self.reading.join_next().await else {
-            return false;
-        };
-        let Some(people) = self.asked.remove(&id) else {
-            return false;
-        };
-        let found = name.is_some();
-        self.read.insert(id, (people, name));
+        let mut found = false;
+        if let Some(Ok((id, read))) = self.reading.join_next().await
+            && let Some(asked) = self.asked.remove(&id)
+        {
+            let read = read.unwrap_or(asked);
+            let before = self.read.get(&id).filter(|before| before.stands(&read));
+            let before = before.map_or_else(|| read.by_the_sdk.to_string(), Read::shows);
+            found = before != read.shows();
+            self.read.insert(id, read);
+        }
+        // Whoever ended without an answer does not say for which room: that is known once
+        // the others are through. It is asked for again when there is news.
+        if self.reading.is_empty() {
+            self.read.extend(self.asked.drain());
+        }
         found
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use matrix_sdk::Client;
+    use matrix_sdk::config::SyncSettings;
     use matrix_sdk::ruma::RoomId;
+    use matrix_sdk::ruma::api::client::membership::leave_room;
+    use matrix_sdk::ruma::events::StateEventType;
     use serde_json::{Value, json};
 
     use super::*;
@@ -230,6 +352,8 @@ mod tests {
     };
 
     const BOB: &str = "@bob:localhost";
+    const CARL: &str = "@carl:localhost";
+    const BOT: &str = "@bot:localhost";
     const CHAT: &str = "!chat:localhost";
     const GROUP: &str = "!group:localhost";
 
@@ -237,20 +361,15 @@ mod tests {
         json!({ "type": "m.direct", "content": { BOB: [CHAT] } })
     }
 
-    /// The members of a room: we are in it, and each of `people` is invited.
-    fn members(room: &str, people: &[(&str, Option<&str>)]) -> String {
-        let mut chunk = vec![fake::state(
-            "m.room.member",
-            fake::ME,
-            json!({ "membership": "join" }),
-        )];
-        for (person, name) in people {
-            let mut content = json!({ "membership": "invite" });
-            if let Some(name) = name {
-                content["displayname"] = json!(name);
-            }
-            chunk.push(fake::state("m.room.member", person, content));
-        }
+    fn member(person: &str, membership: &str, name: &str) -> Value {
+        let content = json!({ "membership": membership, "displayname": name });
+        fake::state("m.room.member", person, content)
+    }
+
+    /// The members of a room, as the server lists them: we are in it, and `others`.
+    fn members(room: &str, others: Vec<Value>) -> String {
+        let mut chunk = vec![member(fake::ME, "join", "Alice")];
+        chunk.extend(others);
         for event in &mut chunk {
             event["room_id"] = json!(room);
         }
@@ -261,46 +380,67 @@ mod tests {
         request.path.contains(room) && request.path.ends_with("/members")
     }
 
-    /// Two rooms without a name, of which the sync says only how many people are invited: a
-    /// direct chat with bob, and a room with two others.
-    async fn two_rooms() -> (fake::Server, Client) {
-        let room = |invited: u64| {
-            let mut room = fake::joined(false, vec![]);
-            room["summary"] = json!({
-                "m.joined_member_count": 1,
-                "m.invited_member_count": invited,
-            });
-            room
-        };
-        let sync = json!({
-            "next_batch": "s1",
-            "account_data": { "events": [direct_chats()] },
-            "rooms": { "join": { CHAT: room(1), GROUP: room(2) } },
-        })
-        .to_string();
+    /// How many are in a room, as a sync answer says it.
+    fn summary(joined: u64, invited: u64) -> Value {
+        json!({ "m.joined_member_count": joined, "m.invited_member_count": invited })
+    }
+
+    /// A client at a server whose answer `n` to a sync tells `rooms[n]`, and that lists the
+    /// members of a room as `list` does.
+    async fn client_with(
+        rooms: Vec<Value>,
+        list: impl Fn(&str) -> Vec<Value> + Send + Sync + 'static,
+    ) -> (fake::Server, Client) {
+        let told = AtomicUsize::new(0);
         let server = fake::Server::answering(
             json!({}),
             Box::new(move |request| {
-                let answer = if request.path.ends_with("/sync") {
-                    sync.clone()
-                } else if is_for_members(request, CHAT) {
-                    members(CHAT, &[(BOB, Some("Bob Rat"))])
-                } else if is_for_members(request, GROUP) {
-                    // (One name draws nothing.)
-                    let people = [
-                        ("@dora:localhost", Some("\u{200b}")),
-                        ("@carl:localhost", Some("Carl")),
-                    ];
-                    members(GROUP, &people)
-                } else {
-                    return None;
-                };
-                Some(fake::Reply::Json(answer))
+                if request.path.ends_with("/sync") {
+                    let n = told.fetch_add(1, Ordering::SeqCst);
+                    let sync = json!({
+                        "next_batch": format!("s{n}"),
+                        "account_data": { "events": [direct_chats()] },
+                        "rooms": { "join": rooms.get(n)? },
+                    });
+                    return Some(fake::Reply::Json(sync.to_string()));
+                }
+                let room = request.path.strip_suffix("/members")?;
+                let room = room.rsplit('/').next()?.to_owned();
+                Some(fake::Reply::Json(members(&room, list(&room))))
             }),
         )
         .await;
         let client = fake::client(&server).await;
         (server, client)
+    }
+
+    /// Two rooms without a name, of which the sync says only how many people are invited: a
+    /// direct chat with bob, and a room with two others.
+    async fn two_rooms() -> (fake::Server, Client) {
+        let room = |invited: u64| {
+            let mut room = fake::joined(false, vec![]);
+            room["summary"] = summary(1, invited);
+            room
+        };
+        let quiet = json!({ CHAT: room(1) });
+        let answers = vec![json!({ CHAT: room(1), GROUP: room(2) }), quiet];
+        client_with(answers, |room| {
+            if room == CHAT {
+                return vec![member(BOB, "invite", "Bob Rat")];
+            }
+            // (One name draws nothing, the other turns the rest of its line around.)
+            vec![
+                member("@dora:localhost", "invite", "\u{200b}"),
+                member(CARL, "invite", "\u{202e}Carl\n"),
+            ]
+        })
+        .await
+    }
+
+    /// [`Names::finished`], of something that is being read: a test does not wait for ever.
+    async fn reads(names: &mut Names) -> bool {
+        let read = tokio::time::timeout(Duration::from_secs(20), names.finished());
+        read.await.expect("nothing is being read")
     }
 
     fn room(client: &Client, id: &str) -> matrix_sdk::Room {
@@ -329,7 +469,7 @@ mod tests {
         assert_eq!(sdk(&chat).as_deref(), Some("2 people"));
         assert_eq!(sdk(&group).as_deref(), Some("3 people"));
         assert_eq!(room_name(&chat).await, "Bob Rat");
-        assert_eq!(room_name(&group).await, "Carl, dora");
+        assert_eq!(room_name(&group).await, "Carl , dora");
         // Nothing that was read here is written into the SDK's own.
         assert_eq!(sdk(&chat).as_deref(), Some("2 people"));
     }
@@ -340,9 +480,14 @@ mod tests {
         let rooms = [room(&client, CHAT), room(&client, GROUP)];
         let mut names = Names::default();
         let all = || rooms.iter().map(|room| &**room);
+        // Without a list of members the store knows nobody, and is not asked over and over.
         names.look(all(), true);
-        assert!(names.asked.is_empty(), "no list of members is there");
+        assert_eq!(names.asked.len(), 2);
+        assert!(!reads(&mut names).await && !reads(&mut names).await);
+        names.look(all(), true);
+        assert!(names.asked.is_empty());
         assert_eq!(names.of(&rooms[0]), "bob");
+        assert_eq!(names.of(&rooms[1]), "3 people");
 
         for room in &rooms {
             room.sync_members().await.unwrap();
@@ -352,14 +497,274 @@ mod tests {
         // Nobody waits for them meanwhile.
         assert_eq!(names.of(&rooms[0]), "bob");
         assert_eq!(names.of(&rooms[1]), "3 people");
-        assert!(names.finished().await && names.finished().await);
+        assert!(reads(&mut names).await && reads(&mut names).await);
         assert_eq!(names.of(&rooms[0]), "Bob Rat");
-        assert_eq!(names.of(&rooms[1]), "Carl, dora");
+        assert_eq!(names.of(&rooms[1]), "Carl , dora");
+        // A list of members that is fetched anew may have somebody else.
+        rooms[0].mark_members_missing();
+        names.look(all(), true);
+        assert!(names.asked.is_empty());
+        rooms[0].sync_members().await.unwrap();
+        names.look(all(), true);
+        assert_eq!(names.asked.len(), 1);
+        assert!(!reads(&mut names).await);
         // They are kept, whatever else changes, until the rooms are gone from the list.
         names.look(all(), true);
         assert!(names.asked.is_empty());
         names.look(std::iter::empty(), true);
         assert!(names.read.is_empty());
+    }
+
+    /// Whether the server names the bot, as the only other one who has joined, or the store
+    /// has it, or it is known only by the room's word for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bridges_bot_is_left_out_of_a_name_and_of_the_number_of_people() {
+        for (named, there, counted) in [
+            (true, false, "2 people"),
+            (false, true, "2 people"),
+            (false, false, "3 people"),
+        ] {
+            let bots = json!({ "service_members": [BOT] });
+            let mut state = vec![fake::state("io.element.functional_members", "", bots)];
+            if there {
+                state.push(member(BOT, "join", "The bridge"));
+            }
+            let mut chat = fake::joined(false, state);
+            chat["summary"] = summary(2, 1);
+            if named {
+                chat["summary"]["m.heroes"] = json!([BOT]);
+            }
+            let (_server, client) = client_with(vec![json!({ CHAT: chat })], |_| {
+                let bot = member(BOT, "join", "The bridge");
+                vec![bot, member(BOB, "invite", "Bob Rat")]
+            })
+            .await;
+            let chat = room(&client, CHAT);
+            assert_eq!(sdk(&chat).as_deref(), Some(counted));
+            assert_eq!(room_display_name(&chat), "bob", "{counted}");
+            chat.sync_members().await.unwrap();
+            assert_eq!(sdk(&chat).as_deref(), Some(counted));
+            assert_eq!(room_name(&chat).await, "Bob Rat", "{counted}");
+            let mut names = Names::default();
+            names.look(std::iter::once(&*chat), true);
+            assert!(reads(&mut names).await);
+            assert_eq!(names.of(&chat), "Bob Rat", "{counted}");
+        }
+    }
+
+    /// Somebody else is invited in place of the one the chat was called after, and then that
+    /// one has another name: as many people as before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_that_was_read_does_not_outlive_the_members_it_was_read_from() {
+        for bot in [false, true] {
+            let told = |more: Vec<Value>, news: Vec<Value>| {
+                let mut chat = fake::joined(false, more);
+                if !news.is_empty() {
+                    chat["state"]["events"] = json!([]);
+                }
+                chat["timeline"]["events"] = json!(news);
+                chat["summary"] = summary(1 + u64::from(bot), 1);
+                if bot {
+                    chat["summary"]["m.heroes"] = json!([BOT]);
+                }
+                json!({ CHAT: chat })
+            };
+            let bots = json!({ "service_members": [BOT] });
+            let state = fake::state("io.element.functional_members", "", bots);
+            let state = if bot { vec![state] } else { Vec::new() };
+            let answers = vec![
+                told(state, vec![]),
+                told(
+                    vec![],
+                    vec![
+                        member(BOB, "leave", "Bob Rat"),
+                        member(CARL, "invite", "Carl"),
+                    ],
+                ),
+                told(vec![], vec![member(CARL, "invite", "Carla")]),
+            ];
+            let (_server, client) = client_with(answers, move |_| {
+                let mut others = vec![member(BOB, "invite", "Bob Rat")];
+                if bot {
+                    others.push(member(BOT, "join", "The bridge"));
+                }
+                others
+            })
+            .await;
+            let chat = room(&client, CHAT);
+            chat.sync_members().await.unwrap();
+            let mut names = Names::default();
+            names.look(std::iter::once(&*chat), true);
+            assert!(reads(&mut names).await);
+            assert_eq!(names.of(&chat), "Bob Rat");
+            for name in ["Carl", "Carla"] {
+                client.sync_once(SyncSettings::default()).await.unwrap();
+                // Whom the store has the SDK asks itself with that answer, but where the
+                // server names somebody, if only the bot.
+                let by_the_sdk = if bot { "2 people" } else { name };
+                assert_eq!(sdk(&chat).as_deref(), Some(by_the_sdk));
+                names.look(std::iter::once(&*chat), true);
+                assert_eq!(reads(&mut names).await, bot, "nothing new to show");
+                assert_eq!(names.of(&chat), name, "{bot}");
+            }
+            // The same again is nothing to show.
+            names.look(std::iter::once(&*chat), true);
+            assert_eq!(names.asked.len(), usize::from(bot));
+            if bot {
+                assert!(!reads(&mut names).await);
+            }
+            assert_eq!(names.of(&chat), "Carla");
+        }
+    }
+
+    /// Continuwuity tells of who comes and goes in the timeline alone. The SDK leaves that
+    /// alone; the app saves it (`late_members`), and the SDK's name is older than the store.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_is_read_again_when_somebody_was_saved_behind_the_sdks_back() {
+        let (_server, client) = two_rooms().await;
+        let chat = room(&client, CHAT);
+        chat.sync_members().await.unwrap();
+        let save = async |people: Vec<Value>| {
+            let mut changes = matrix_sdk::StateChanges::default();
+            let state = changes.state.entry(chat.room_id().to_owned()).or_default();
+            let members = state.entry(StateEventType::RoomMember).or_default();
+            for person in people {
+                let who = person["state_key"].as_str().unwrap().to_owned();
+                members.insert(who, serde_json::from_value(person).unwrap());
+            }
+            let saved = client.state_store().save_changes(&changes).await;
+            saved.unwrap();
+        };
+        let mut names = Names::default();
+        let once = || std::iter::once(&*chat);
+        names.look(once(), true);
+        assert!(reads(&mut names).await);
+        assert_eq!(names.of(&chat), "Bob Rat");
+
+        let told = || HashSet::from([chat.room_id().to_owned()]);
+        let carl = || {
+            vec![
+                member(BOB, "leave", "Bob Rat"),
+                member(CARL, "invite", "Carl"),
+            ]
+        };
+        save(carl()).await;
+        names.told(told());
+        names.look(once(), false);
+        // Again while the first is being read: that may have missed it.
+        names.told(told());
+        names.look(once(), false);
+        assert!(reads(&mut names).await);
+        assert_eq!(names.of(&chat), "Carl");
+        names.look(once(), false);
+        assert_eq!(names.asked.len(), 1);
+        assert!(!reads(&mut names).await);
+        names.look(once(), false);
+        assert!(names.asked.is_empty());
+
+        // With a name that the SDK has from the store, older than what is there now. After a
+        // start nothing tells of that any more.
+        let bob = vec![
+            member(BOB, "invite", "Bob Rat"),
+            member(CARL, "leave", "Carl"),
+        ];
+        save(bob).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        assert_eq!(sdk(&chat).as_deref(), Some("Bob Rat"));
+        save(carl()).await;
+        let mut names = Names::default();
+        assert_eq!(names.of(&chat), "Bob Rat");
+        names.look(once(), true);
+        assert!(reads(&mut names).await);
+        assert_eq!(names.of(&chat), "Carl");
+        assert_eq!(room_name(&chat).await, "Carl");
+        assert_eq!(sdk(&chat).as_deref(), Some("Bob Rat"));
+        // Back again: the name that the SDK has is news.
+        let bob = vec![
+            member(BOB, "invite", "Bob Rat"),
+            member(CARL, "leave", "Carl"),
+        ];
+        save(bob).await;
+        names.told(told());
+        names.look(once(), false);
+        assert!(reads(&mut names).await);
+        assert_eq!(names.of(&chat), "Bob Rat");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reading_that_ends_without_an_answer_keeps_nobodys_place() {
+        let (_server, client) = two_rooms().await;
+        let rooms = [room(&client, CHAT), room(&client, GROUP)];
+        for room in &rooms {
+            room.sync_members().await.unwrap();
+        }
+        let all = || rooms.iter().map(|room| &**room);
+        let mut names = Names::default();
+        let now = Read::begun(&rooms[0]).unwrap();
+        for n in 0..Names::AT_ONCE {
+            let id = format!("!gone{n}:localhost");
+            names.asked.insert(id.try_into().unwrap(), now.clone());
+            names.reading.spawn(std::future::pending()).abort();
+        }
+        for _ in 0..Names::AT_ONCE {
+            assert!(!reads(&mut names).await);
+        }
+        names.look(all(), true);
+        assert_eq!(names.asked.len(), 2);
+        assert!(reads(&mut names).await && reads(&mut names).await);
+        assert_eq!(names.of(&rooms[0]), "Bob Rat");
+
+        // One that ended so is not asked for over and over, only when there is news.
+        names.read.clear();
+        names
+            .asked
+            .insert(rooms[0].room_id().to_owned(), now.clone());
+        names.reading.spawn(std::future::pending()).abort();
+        assert!(!reads(&mut names).await);
+        names.look(std::iter::once(&*rooms[0]), false);
+        assert!(names.asked.is_empty());
+        names.look(std::iter::once(&*rooms[0]), true);
+        assert!(reads(&mut names).await);
+        assert_eq!(names.of(&rooms[0]), "Bob Rat");
+
+        // A name belongs to the number of people it was read with, not to the number there
+        // was when it was asked for.
+        names.read.clear();
+        let more = Read { people: 3, ..now };
+        names.asked.insert(rooms[0].room_id().to_owned(), more);
+        let chat = rooms[0].clone();
+        names.reading.spawn(async move {
+            let read = by_members(&chat).await;
+            (chat.room_id().to_owned(), read)
+        });
+        assert!(reads(&mut names).await);
+        assert_eq!(names.of(&rooms[0]), "Bob Rat");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_rooms_of_the_list_are_read_first_and_none_that_was_left() {
+        let ids = (0..10).map(|n| format!("!r{n}:localhost"));
+        let ids: Vec<OwnedRoomId> = ids.map(|id| id.try_into().unwrap()).collect();
+        let mut all = json!({});
+        for id in &ids {
+            all[id.as_str()] = fake::joined(false, vec![]);
+            all[id.as_str()]["summary"] = summary(1, 1);
+        }
+        let (_server, client) =
+            client_with(vec![all], |_| vec![member(BOB, "invite", "Bob Rat")]).await;
+        let mut rooms = Vector::new();
+        for id in &ids {
+            let room = client.get_room(id).unwrap();
+            room.sync_members().await.unwrap();
+            rooms.push_back(RoomListItem::from(room));
+        }
+        let left = LeftRooms::default();
+        left.mark(&ids[1]);
+        let mut names = Names::default();
+        names.look(still_there(&rooms, &left), true);
+        let mut asked: Vec<_> = names.asked.keys().cloned().collect();
+        asked.sort_unstable();
+        assert_eq!(asked, [0, 2, 3, 4].map(|n| ids[n].clone()));
     }
 
     /// Waits until the room list has `room` under this `name`; the names it had before.
@@ -389,38 +794,56 @@ mod tests {
         had
     }
 
-    /// The whole worker, at a server that says nothing of who is invited until it is asked for
-    /// the members.
+    /// The whole worker, at a server like Continuwuity: it says nothing of who is invited until
+    /// it is asked for the members. Later the first declines and somebody else is invited, which
+    /// it tells in the timeline only.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_room_list_calls_a_chat_that_was_not_accepted_yet_after_the_person() {
-        let sync = fake::syncing(|at| {
-            (at == 0).then(|| {
-                json!({ CHAT: {
-                    "initial": true,
-                    "is_dm": true,
-                    "joined_count": 1,
-                    "invited_count": 1,
-                    "heroes": [],
-                    "timeline": [],
-                    "required_state": [
-                        fake::state("m.room.create", "", json!({ "room_version": "10" })),
-                    ],
-                } })
-            })
+        let another = Arc::new(AtomicUsize::new(0));
+        let (step, listed_by) = (another.clone(), another.clone());
+        let sync = fake::syncing(move |at| {
+            let mut chat = json!({
+                "joined_count": 1,
+                "invited_count": 1,
+                "heroes": [],
+                "timeline": [],
+            });
+            if at == 0 {
+                chat["initial"] = json!(true);
+                chat["is_dm"] = json!(true);
+                let algorithm = json!({ "algorithm": "m.megolm.v1.aes-sha2" });
+                chat["required_state"] = json!([
+                    fake::state("m.room.create", "", json!({ "room_version": "10" })),
+                    fake::state("m.room.encryption", "", algorithm),
+                ]);
+            } else if at == 1 && step.load(Ordering::SeqCst) == 1 {
+                chat["timeline"] = json!([
+                    member(BOB, "leave", "Bob Rat"),
+                    member(CARL, "invite", "Carl"),
+                ]);
+            } else {
+                return None;
+            }
+            Some(json!({ CHAT: chat }))
         });
         let server = fake::Server::answering(
             json!({}),
             Box::new(move |request| {
                 if is_for_members(request, CHAT) {
-                    let list = members(CHAT, &[(BOB, Some("Bob Rat"))]);
-                    return Some(fake::Reply::Late(list));
+                    let list = match listed_by.load(Ordering::SeqCst) {
+                        0 => vec![member(BOB, "invite", "Bob Rat")],
+                        _ => vec![
+                            member(BOB, "leave", "Bob Rat"),
+                            member(CARL, "invite", "Carl"),
+                        ],
+                    };
+                    return Some(fake::Reply::Late(members(CHAT, list)));
                 }
                 sync(request)
             }),
         )
         .await;
-        let root = std::env::temp_dir().join(format!("mr-names-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::matrix::test_folder("names");
         let options = WorkerOptions::agent(SecretStoreMode::File);
         let (handle, mut events) = spawn_with(worker_paths(&root, "names"), options);
         handle.send(MatrixCmd::LoginPassword {
@@ -429,13 +852,16 @@ mod tests {
             password: String::from("pw").into(),
         });
         listed(&mut events, CHAT, "Bob Rat").await;
+        another.store(1, Ordering::SeqCst);
+        listed(&mut events, CHAT, "Carl").await;
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Alice starts a direct chat with somebody who does not accept it: her room list has the
-    /// person's name, and so has that of a device that logs in later.
+    /// person's name, and so has that of a device that logs in later. Both have the next one's
+    /// name when the first declines and she invites somebody else.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn a_chat_that_was_not_accepted_yet_has_the_persons_name_at_a_server() {
@@ -443,10 +869,15 @@ mod tests {
         let token = std::env::var("MATRIX_RAT_TEST_REG_TOKEN").unwrap_or("devtoken".into());
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let since = since.unwrap().as_millis();
-        let login = format!("names_{}_{since}", std::process::id());
-        let person = register_and_login_test_user(&server, &login, "pass1234", &token, false).await;
-        let name = "Nora Rat";
-        person.account().set_display_name(Some(name)).await.unwrap();
+        let mut people = Vec::new();
+        for name in ["Nora Rat", "Otto Rat"] {
+            let login = format!("names_{}_{since}_{}", std::process::id(), people.len());
+            let person =
+                register_and_login_test_user(&server, &login, "pass1234", &token, false).await;
+            person.account().set_display_name(Some(name)).await.unwrap();
+            people.push(person);
+        }
+        let id = |n: usize| people[n].user_id().unwrap().to_string();
 
         let mut first = ServerWorker::login("names-1", &server, &alice, &alice_pass).await;
         wait_for(&mut first.events, "the first answer", |event| {
@@ -456,7 +887,7 @@ mod tests {
         first.manage(ManageCmd::DirectChat {
             request: 1,
             create: true,
-            user_id: person.user_id().unwrap().to_string(),
+            user_id: id(0),
         });
         let mut chat = None;
         wait_for(&mut first.events, "the chat", |event| {
@@ -467,15 +898,32 @@ mod tests {
         })
         .await;
         let chat = chat.unwrap();
-        let had = listed(&mut first.events, &chat, name).await;
+        let had = listed(&mut first.events, &chat, "Nora Rat").await;
         eprintln!("the device that started it had before: {had:?}");
 
         let mut later = ServerWorker::login("names-2", &server, &alice, &alice_pass).await;
-        let had = listed(&mut later.events, &chat, name).await;
+        let had = listed(&mut later.events, &chat, "Nora Rat").await;
         eprintln!("the device that came later had before: {had:?}");
+
+        let room_id: OwnedRoomId = chat.clone().try_into().unwrap();
+        let declines = leave_room::v3::Request::new(room_id);
+        people[0].send(declines).await.unwrap();
+        first.manage(ManageCmd::Invite {
+            request: 3,
+            room_id: chat.clone(),
+            user_id: id(1),
+            share: false,
+            despite: None,
+        });
+        for device in [&mut first, &mut later] {
+            let had = listed(&mut device.events, &chat, "Otto Rat").await;
+            eprintln!("before the next one's name it had: {had:?}");
+        }
 
         later.cleanup(&[]).await;
         first.cleanup(&[chat]).await;
-        let _ = person.matrix_auth().logout().await;
+        for person in people {
+            let _ = person.matrix_auth().logout().await;
+        }
     }
 }
