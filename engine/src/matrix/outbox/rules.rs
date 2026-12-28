@@ -20,8 +20,9 @@ use std::time::Duration;
 
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 
-use super::{Devices, Hold, Input, Question, Queue};
+use super::{Devices, Hold, Input, Question, Queue, Why};
 use crate::matrix::late_devices::ANSWER;
+use crate::matrix::sync_retry::GRACE;
 use crate::time::Instant;
 use room::{GivenUp, On, Room};
 
@@ -44,6 +45,10 @@ const LONGEST_FOR_THE_LIST: Duration = LONGEST.saturating_sub(ANSWER);
 const LOOK: Duration = Duration::from_secs(60);
 /// How long a look into the queues is waited for. It reads the store on this machine.
 const LOOK_TAKES: Duration = Duration::from_secs(30);
+
+/// How long a room waits for its people before the user is told. Most of the time it is over before
+/// anybody could read it.
+const UNTOLD: Duration = Duration::from_secs(2);
 
 /// What is known of the session and of each room where something waits.
 pub(super) struct Rules {
@@ -81,6 +86,7 @@ pub(super) struct Rules {
 enum Sync {
     Up,
     Down {
+        since: Instant,
         /// How long that holds the rooms. A server whose sync fails may still take messages. `None`:
         /// the sync is only silent so far, and that holds nobody.
         until: Option<Instant>,
@@ -126,6 +132,7 @@ impl Rules {
             over: false,
             paused: false,
             sync: Sync::Down {
+                since: now,
                 until: Some(now + patience),
                 old_until: None,
             },
@@ -175,7 +182,7 @@ impl Rules {
             Input::NetworkGone => self.connection_is_gone(now),
             // It may be one big answer on a slow line. So nobody is held for it, but the devices
             // are asked for before something is sent.
-            Input::NoAnswer => self.goes_down(),
+            Input::NoAnswer => self.goes_down(now),
             Input::Slept => {
                 // A new outage, also if the sync was down before: it holds the rooms once more.
                 if let Sync::Down { until, .. } = &mut self.sync {
@@ -433,6 +440,43 @@ impl Rules {
         }
     }
 
+    /// What to tell the user of a message that waits in `room` at `now`. `None` as well while the
+    /// app is paused or the session is over. (Nor is there anything to tell while the store is
+    /// fenced, but only the caller knows of that.)
+    ///
+    /// The order is another than that of the holds. Without a connection it is no use to know that a
+    /// message is tried again in ten seconds.
+    pub(super) fn waits_for(&self, room: &RoomId, now: Instant) -> Option<Why> {
+        let room = self.rooms.get(room)?;
+        if self.held_with_all(false).is_some() || room.on.is_some() {
+            return None;
+        }
+        match room.queue {
+            Queue::Empty => return None,
+            Queue::Blocked => return Some(Why::Earlier),
+            Queue::Ready => {}
+        }
+        if self.is_known_to_be_down(now) {
+            return Some(Why::NoConnection);
+        }
+        match self.hold_of(room, now, false)? {
+            Hold::Failed { until } if now < until => Some(Why::Again { at: until }),
+            // The pause is over, and no sync has answered since the failure.
+            Hold::Failed { .. } => Some(Why::NoConnection),
+            Hold::List { .. } | Hold::People { .. } => {
+                let waits_long = room.waits_since.is_some_and(|since| now >= since + UNTOLD);
+                waits_long.then_some(Why::Checking)
+            }
+            // (For the moment before it counts: a sync that is only started anew is soon back.)
+            Hold::Down { .. } | Hold::Over | Hold::Fenced | Hold::Paused => None,
+        }
+    }
+
+    /// Whether the sync has been down for as long as it takes until the status bar says so.
+    fn is_known_to_be_down(&self, now: Instant) -> bool {
+        matches!(self.sync, Sync::Down { since, .. } if now >= since + GRACE)
+    }
+
     /// When time alone changes something: the owner is to look again then. Always after `now`: a
     /// moment that has passed would wake it again and again.
     ///
@@ -459,23 +503,25 @@ impl Rules {
 
     /// The moments that matter to a room where something waits. Some may have passed.
     fn next_in(&self, room: &Room, now: Instant) -> Vec<Option<Instant>> {
-        // Nothing else is waited for before the pause is over.
-        if let Some(Hold::Failed { until }) = self.held_by_a_failure(room, now) {
-            return vec![Some(until)];
-        }
-        let down = match self.sync {
-            Sync::Up => None,
-            Sync::Down { until, .. } => until,
+        let (down, told) = match self.sync {
+            Sync::Up => (None, None),
+            Sync::Down { until, since, .. } => (until, Some(since + GRACE)),
         };
+        // Nothing else is waited for before the pause is over. (But there is something else to tell.)
+        if let Some(Hold::Failed { until }) = self.held_by_a_failure(room, now) {
+            return vec![Some(until), told];
+        }
         let list = match self.list {
             List::Fresh => None,
             List::Old { until } => Some(until),
         };
         let since = room.waits_since;
         vec![
+            told,
             down,
             list,
             room.members.next(),
+            since.map(|since| since + UNTOLD),
             since.map(|since| since + LONGEST_FOR_THE_LIST),
             since.map(|since| since + LONGEST),
         ]
@@ -567,10 +613,11 @@ impl Rules {
     }
 
     /// Nothing comes from the sync: an outage begins, if there is none yet.
-    fn goes_down(&mut self) {
+    fn goes_down(&mut self, now: Instant) {
         if matches!(self.sync, Sync::Up) {
             self.people_were_missed();
             self.sync = Sync::Down {
+                since: now,
                 until: None,
                 old_until: None,
             };
@@ -588,7 +635,7 @@ impl Rules {
     /// rooms, once in an outage: while it goes on, further failures come every few seconds, and none
     /// of them makes the rooms wait anew.
     fn connection_is_gone(&mut self, now: Instant) {
-        self.goes_down();
+        self.goes_down(now);
         if let Sync::Down { until, .. } = &mut self.sync {
             until.get_or_insert(now + self.patience);
         }

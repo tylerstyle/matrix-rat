@@ -13,6 +13,7 @@ mod limits;
 mod questions;
 mod reasons;
 mod switches;
+mod told;
 
 const MOMENT: Duration = Duration::from_millis(1);
 

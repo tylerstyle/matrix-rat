@@ -96,6 +96,20 @@ pub(super) enum Hold {
     People { until: Instant },
 }
 
+/// What the user is told of a message that waits. Fewer reasons than there are holds: only what
+/// somebody can do something about, or will wonder about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Why {
+    /// There is no connection to the server.
+    NoConnection,
+    /// It failed, and is tried again at this moment.
+    Again { at: Instant },
+    /// A message before it was refused. The user has to try that again or throw it away.
+    Earlier,
+    /// It is being looked up who is to be able to read it.
+    Checking,
+}
+
 /// What lies in the send queue of a room.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Queue {
