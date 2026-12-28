@@ -330,8 +330,9 @@ impl Person {
             .join("\n")
     }
 
+    /// As the app does it: what is in the composer goes to the store before the worker stops.
     async fn quits(mut self) {
-        self.worker.send(MatrixCmd::Shutdown);
+        self.app.shut_down_worker();
         while self.events.recv().await.is_some() {}
     }
 }

@@ -320,7 +320,7 @@ async fn drafts_in_two_rooms_and_a_thread_come_back_after_a_sign_out() {
     ann.opens(&encrypted);
     ann.types(NEVER_OPENED);
     ann.quits().await;
-    assert!(drafts_at(&stage.root).await == all);
+    assert_eq!(drafts_at(&stage.root).await, all);
 
     let mut ann = Person::starts(&stage.root);
     for sent in [false, true] {
@@ -339,12 +339,14 @@ async fn drafts_in_two_rooms_and_a_thread_come_back_after_a_sign_out() {
         ann.worker.send(MatrixCmd::NudgeSync);
         ann.until("the login screen", at_the_login).await;
         stage.ann_logs_in(&mut ann).await;
+        assert!(!said(&ann.app).contains("waiting"), "{}", said(&ann.app));
         ann.has_drafted(&encrypted, NEVER_OPENED).await;
         ann.opens(&plain);
         stage.opens_the_thread(&mut ann).await;
         ann.until_drafted(IN_THREAD).await;
         ann.closes_the_thread();
-        assert!(!ann.screen().contains("waiting"));
+        // (Not on the screen: the word is in the names of ann and bob.)
+        assert!(!said(&ann.app).contains("waiting"), "{}", said(&ann.app));
         if !sent {
             ann.until_drafted(WRITTEN).await;
             assert!(stage.written_in(&stage.plain).await.is_empty());
@@ -355,7 +357,7 @@ async fn drafts_in_two_rooms_and_a_thread_come_back_after_a_sign_out() {
         assert_eq!(there, [WRITTEN]);
         assert!(stage.written_in(&stage.encrypted).await.is_empty());
         ann.quits().await;
-        assert!(drafts_at(&stage.root).await == all, "sent: {sent}");
+        assert_eq!(drafts_at(&stage.root).await, all, "sent: {sent}");
         ann = Person::starts(&stage.root);
     }
     stage.over(ann).await;
