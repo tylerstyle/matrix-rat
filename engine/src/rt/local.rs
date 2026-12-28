@@ -3,8 +3,7 @@
 //! tokio's `LocalSet` with a clock of their own).
 //!
 //! In the browser, [`Platform`] is `wasm_bindgen_futures::spawn_local` and gloo's timers
-//! (`rt.rs`). Two things are ours because the obvious substitutes are wrong for the worker
-//! (docs/WEB-PHASE-1.md, step 3):
+//! (`rt.rs`). Two things are ours because the obvious substitutes are wrong for the worker:
 //!
 //! - [`JoinHandle::is_finished`] reads a flag the task sets as it ends, however it ends:
 //!   with its output, aborted, panicked, or dropped by its executor. matrix-sdk-common's

@@ -2235,7 +2235,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(keymap.labels_from(Context::Sidebar, Action::Back), ["Esc"]);
-        // It can be given a key of its own there (as the README says).
+        // It can be given a key of its own there (as docs/KEYS.md says).
         let cfg = Config::parse("preset = \"vim\"\n[keys.composer]\nback = \"alt-q\"\n").unwrap();
         let (keymap, warnings) = Keymap::from_config(&cfg);
         assert!(warnings.is_empty(), "{warnings:?}");

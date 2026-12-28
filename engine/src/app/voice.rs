@@ -565,7 +565,7 @@ impl App {
                 control,
                 phase: TakePhase::Starting,
                 saving_since: None,
-                // Browser uses tap-to-start / tap-to-stop (PLAN.md §6.1).
+                // Browser uses tap-to-start / tap-to-stop.
                 held: None,
                 elapsed: Duration::ZERO,
                 level: 0,

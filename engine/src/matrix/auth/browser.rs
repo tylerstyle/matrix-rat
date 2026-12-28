@@ -1,4 +1,4 @@
-//! The browser's session (docs/WEB-PHASE-2.md §2, "Stores, session and login"), with
+//! The browser's session (docs/developers/WEB-PHASE-2.md §2, "Stores, session and login"), with
 //! the calls the native `session` has: the stores in IndexedDB under a prefix of their
 //! own per login (`mr-…`), encrypted with a random passphrase kept in `localStorage`
 //! (`mr.passphrase`); the session in the record `mr.session` ([`super::record`]); a

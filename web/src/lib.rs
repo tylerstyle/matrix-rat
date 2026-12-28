@@ -1,4 +1,4 @@
-//! matrix-rat in the browser: the page's shell around the engine (docs/WEB-PHASE-2.md
+//! matrix-rat in the browser: the page's shell around the engine (docs/developers/WEB-PHASE-2.md
 //! §2), as `shell::terminal` is the terminal's.
 //!
 //! The page (`index.html`) holds a thin top bar with the version, `#term` for the grid

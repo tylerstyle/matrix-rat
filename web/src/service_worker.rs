@@ -1,4 +1,4 @@
-//! The service worker (`sw.js`, docs/WEB-PHASE-2.md §5): registered once the app has
+//! The service worker (`sw.js`, docs/developers/WEB-PHASE-2.md §5): registered once the app has
 //! started, and the update prompt in the status line (and `#bar` while stopped) fed from
 //! it ([`crate::update`]).
 //!

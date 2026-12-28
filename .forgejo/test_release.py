@@ -176,13 +176,21 @@ class Archives(unittest.TestCase):
     def test_binary_inventory(self) -> None:
         top = "matrix-rat-1.4.0-x86_64-unknown-linux-gnu"
         inventory = release.binary_inventory(top)
-        self.assertEqual(len(inventory), 15)
+        self.assertEqual(len(inventory), 22)
         self.assertIn(f"{top}/share/icon-256.png", inventory)
         self.assertIn(f"{top}/share", inventory)
-        # The guides the README links to (since 1.6).
+        # The pages for users, which the README links to.
         self.assertIn(f"{top}/docs", inventory)
         self.assertIn(f"{top}/docs/PUSH-GATEWAY.md", inventory)
         self.assertIn(f"{top}/docs/AUTOMATION.md", inventory)
+
+    def test_the_workflow_packs_the_pages_of_the_inventory(self) -> None:
+        workflow = (Path(release.__file__).parent / "workflows" / "release.yml").read_text()
+        loop = re.search(r"for page in ([A-Z\\\s-]+); do\n\s+cp \"docs/\$page\.md\"", workflow)
+        assert loop is not None
+        pages = loop.group(1).replace("\\", " ").split()
+        inventory = {n for n in release.binary_inventory("top") if n.startswith("top/docs/")}
+        self.assertEqual({f"top/docs/{page}.md" for page in pages}, inventory)
 
 
 class Take(unittest.TestCase):

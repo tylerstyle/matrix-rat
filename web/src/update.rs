@@ -1,5 +1,5 @@
-//! The top bar's update prompt (docs/WEB-PHASE-2.md §5, "The service worker"), apart from
-//! the page so it is tested natively: from what the service worker and the app say, what
+//! The top bar's update prompt (docs/developers/WEB-PHASE-2.md §5, "The service worker"), apart
+//! from the page so it is tested natively: from what the service worker and the app say, what
 //! the bar shows and what the page does next.
 //!
 //! A new build's worker installs next to the one that runs the page and waits. The bar

@@ -9,7 +9,7 @@
 //! - both transparent: ` ` (underlying background kept)
 //!
 //! Every emitted symbol is a single grapheme (`"▀"`, `"▄"`, or `" "`), never `<`, so
-//! ratzilla's `innerHTML` cell writes remain safe (`docs/WEB-PHASE-2.md` §2).
+//! it is safe in a cell of the browser's grid, too (`docs/developers/WEB-PHASE-2.md` §2).
 
 use std::borrow::Cow;
 

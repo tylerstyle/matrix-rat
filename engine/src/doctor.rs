@@ -1976,7 +1976,7 @@ mod tests {
         assert!(!debug.contains("private"), "{debug}");
     }
 
-    // --- The caches (docs/WEB-PHASE-3.md, B4) -----------------------------------------
+    // --- The caches (docs/developers/WEB-PHASE-3.md, B4) -----------------------------------------
 
     fn with_caches(platform: Platform, caches: Caches) -> Report {
         let mut facts = sample();

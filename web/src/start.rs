@@ -1,4 +1,4 @@
-//! The module's start (docs/WEB-PHASE-2.md §2, "Start"): the panic hook, the frame
+//! The module's start (docs/developers/WEB-PHASE-2.md §2, "Start"): the panic hook, the frame
 //! check, the top bar, then the font and the shell.
 
 use std::sync::atomic::{AtomicBool, Ordering};

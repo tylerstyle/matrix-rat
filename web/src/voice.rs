@@ -126,7 +126,7 @@ impl BrowserMeter {
     }
 }
 
-/// Pure limit check matching `PLAN.md` §6.1 (30-second hint at 9:30, auto-stop at 10:00).
+/// Pure limit check (30-second hint at 9:30, auto-stop at 10:00).
 pub fn check_elapsed(elapsed: Duration, limits: RecordLimits) -> RecordLimitStatus {
     record_limit_status(elapsed, limits.longest, BROWSER_WARN_BEFORE)
 }

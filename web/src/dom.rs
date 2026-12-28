@@ -1,6 +1,6 @@
 //! Small wrappers around the page: its elements, the overlay, the top bar, the title, the
 //! colour scheme, the font, links, the clipboard and the console. Our own text goes into
-//! the page with `textContent` only (docs/WEB-PHASE-2.md §8: script on the page is the
+//! the page with `textContent` only (docs/developers/WEB-PHASE-2.md §7: script on the page is the
 //! whole account).
 
 use std::cell::{Cell, RefCell};
@@ -985,7 +985,8 @@ pub(crate) fn set_term_cursor(hint: CursorHint) {
 }
 
 /// Pins `body` to the visual viewport via CSS custom properties on `:root`, or removes
-/// them while pinch-zoomed so `body` keeps its full layout size (docs/WEB-PHASE-2.md §3).
+/// them while pinch-zoomed so `body` keeps its full layout size
+/// (docs/developers/WEB-PHASE-2.md §3).
 pub(crate) fn apply_viewport_pin(pin: Option<ViewportPin>) {
     set_page_zoomed(is_page_zoomed());
     let Some(root) = document()
@@ -1227,7 +1228,7 @@ pub(crate) fn sync_grid_cursor(prev: &mut Option<Element>, next: Option<&HtmlEle
 }
 
 /// Dispatches a `resize` event on `window` so ratzilla's `DomBackend` re-measures
-/// `#term` (docs/WEB-PHASE-2.md §3).
+/// `#term` (docs/developers/WEB-PHASE-2.md §3).
 pub(crate) fn dispatch_resize() {
     if let Some(window) = window()
         && let Ok(resize) = Event::new("resize")

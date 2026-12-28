@@ -1,5 +1,5 @@
 //! DOM side of the native HTML text field (`#field`, `#field-text`, `#field-line`,
-//! `#field-secret`, `#field-send`) (docs/WEB-PHASE-2.md §3).
+//! `#field-secret`, `#field-send`) (docs/developers/WEB-PHASE-2.md §3).
 //!
 //! Mirrors `App::text_focus()` into a single mounted control inside `#field`:
 //! `<textarea id="field-text">` (composer), `<input id="field-line">` (single-line

@@ -141,7 +141,8 @@ pub fn wants_demo(search: &str) -> bool {
 }
 
 /// Whether a link may be opened in a new tab: only `https:`, `http:` and `mailto:`
-/// (§2's table). Anything else (`javascript:`, `data:`, a file's path) is not.
+/// (docs/developers/WEB-PHASE-2.md §2). Anything else (`javascript:`, `data:`, a file's
+/// path) is not.
 pub fn openable(url: &str) -> bool {
     let Some((scheme, _)) = url.trim_start().split_once(':') else {
         return false;

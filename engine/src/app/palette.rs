@@ -736,7 +736,7 @@ mod tests {
                     | Setting::ThemeLight
                     // Only its arrows change it.
                     | Setting::SidebarWidth
-                    // The README names only the settings for it.
+                    // docs/SETTINGS.md names only the settings for it.
                     | Setting::SearchHistory => {
                         assert!(found.is_none(), "{setting:?} on {platform:?}");
                         continue;

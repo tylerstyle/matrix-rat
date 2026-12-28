@@ -13,7 +13,7 @@
 3. Verifies that the committed home-screen icons (web/assets/icons/, copied by trunk) are
    present and valid PNGs in the staging directory.
 4. Writes manifest.webmanifest for the public URL (/ locally, /matrix-rat/ on Pages).
-5. Writes the service worker (sw.js, docs/WEB-PHASE-2.md §5) into the staging directory:
+5. Writes the service worker (sw.js, docs/developers/WEB-PHASE-2.md §5) into the staging directory:
    the one in web/ with this build's name (the version and a digest of every file and of
    the worker itself), its files (each path with its integrity) and the page's preload of
    the wasm, which the worker leaves out of the page it keeps, filled in. Last, so it sees

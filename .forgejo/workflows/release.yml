@@ -176,8 +176,11 @@ jobs:
             python3 -I .forgejo/release.py take --user builder --exec \
               "/home/builder/src/target/$target/release/matrix-rat" "pack/$name/matrix-rat"
             cp README.md LICENSE NOTICE "pack/$name/"
-            # The guides the README links to for setting things up (agents, the push gateway).
-            cp docs/AUTOMATION.md docs/BROWSER.md docs/NOTIFICATIONS.md docs/PUSH-GATEWAY.md "pack/$name/docs/"
+            # The pages for users, which the README links to (release.py's binary_inventory lists them).
+            for page in AUTOMATION BROWSER ENCRYPTION GUIDE INSTALL KEYS NOTIFICATIONS PUSH-GATEWAY README \
+              SETTINGS TROUBLESHOOTING; do
+              cp "docs/$page.md" "pack/$name/docs/"
+            done
             cp contrib/matrix-rat.desktop assets/icon.svg assets/icon-outline.svg assets/icon-256.png "pack/$name/share/"
           done
           check=$(mktemp -d)
