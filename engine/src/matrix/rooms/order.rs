@@ -19,6 +19,7 @@ use crate::model::ItemRef;
 mod alone;
 mod deletion;
 mod files;
+mod on_a_server;
 
 const ROOM: &str = "!order:localhost";
 /// Another room.
