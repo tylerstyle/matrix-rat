@@ -1647,17 +1647,19 @@ pub(in crate::matrix) async fn open_queue(
     open_state_store_of(&left.queue.store, passphrase).await
 }
 
-/// The state store of the session that is saved here, and only that. `None` if it is not there.
+/// The state store of the session that is saved here, if that is the one with this passphrase,
+/// and only that store. `None` if it is not there.
 pub(in crate::matrix) async fn open_state_store(
     _paths: &Paths,
     passphrase: &str,
 ) -> anyhow::Result<Option<std::sync::Arc<matrix_sdk_base::store::DynStateStore>>> {
-    let saved = PageStorage::local().map(|local| record::read(&local));
-    let Some(Saved::Record(saved)) = saved else {
-        return Err(anyhow!("the saved session cannot be read"));
+    let stores = PageStorage::local();
+    let stores = stores.and_then(|local| record::stores_with(&local, passphrase));
+    let Some(stores) = stores else {
+        return Err(anyhow!("that session is not the saved one"));
     };
     let passphrase = zeroize::Zeroizing::new(passphrase.to_owned());
-    open_state_store_of(&saved.store, Ok(passphrase)).await
+    open_state_store_of(&stores, Ok(passphrase)).await
 }
 
 /// `store`: the name of the stores, which is that of its database, too.

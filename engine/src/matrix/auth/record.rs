@@ -264,6 +264,16 @@ pub(crate) fn keep_ended(kv: &dyn Kv, whose: Option<(&str, &str)>) -> bool {
     record.write(kv).is_ok()
 }
 
+/// The stores of the saved session, if `passphrase` is theirs: else another page has logged in
+/// here since, and has stores of its own.
+pub(crate) fn stores_with(kv: &dyn Kv, passphrase: &str) -> Option<String> {
+    let Saved::Record(saved) = read(kv) else {
+        return None;
+    };
+    let its = kv.read(PASSPHRASE).ok()?.map(zeroize::Zeroizing::new)?;
+    (*its == *passphrase).then_some(saved.store)
+}
+
 /// Refreshed tokens of the running session (`user`, `device`) into its record
 /// ([`Record::take_tokens`]). No record, or another session's: nothing to do (it was
 /// logged out, or replaced). One that cannot be read or written now is an error, so
@@ -2254,6 +2264,21 @@ mod tests {
         full.0.set(PASSPHRASE, "passphrase").unwrap();
         assert!(!keep_ended(&full, None));
         assert!(full.0.peek(RECORD).is_some() && full.0.peek(PASSPHRASE).is_some());
+    }
+
+    /// The last drafts of a session that has ended go into its own stores, never into those of a
+    /// login that another page has made since.
+    #[test]
+    fn the_stores_of_a_session_are_known_by_their_passphrase() {
+        let kv = MemoryKv::default();
+        assert_eq!(stores_with(&kv, "passphrase"), None);
+        oauth_record().write(&kv).unwrap();
+        assert_eq!(stores_with(&kv, "passphrase"), None);
+        kv.set(PASSPHRASE, "passphrase").unwrap();
+        assert_eq!(stores_with(&kv, "passphrase").as_deref(), Some(STORE));
+        assert_eq!(stores_with(&kv, "of the login before"), None);
+        kv.fail_reading(PASSPHRASE);
+        assert_eq!(stores_with(&kv, "passphrase"), None);
     }
 
     /// A passphrase that cannot be read is not written over by a new login's (it could
