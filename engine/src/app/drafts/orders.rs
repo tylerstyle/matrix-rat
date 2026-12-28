@@ -83,6 +83,17 @@ enum End {
     ForGood,
 }
 
+/// What becomes of the store of a session that ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ends {
+    /// Nothing waits in it, and what it has is gone with it.
+    WithNothing,
+    /// See [`World::waiting`].
+    WhatWaits,
+    /// So it is, and see [`World::devices`].
+    OnNewDevices,
+}
+
 /// What the worker knows of the stored draft of a conversation (`matrix::drafts::First`).
 #[derive(Default)]
 struct First {
@@ -276,6 +287,9 @@ struct World {
     /// the next one, by `matrix::waited` itself, as soon as that finds nothing in its way. With
     /// dice of their own.
     waiting: Option<Dice>,
+    /// The password for a session that has ended may give another one, on a new device: that has a
+    /// store of its own, and nobody says so to the app. With dice of their own, too.
+    devices: Option<Dice>,
     /// The user misses what waited, sessions end for good more often, and the drafts file is
     /// read late.
     misses: bool,
@@ -392,14 +406,15 @@ fn new_app() -> (App, UnboundedReceiver<MatrixCmd>) {
 }
 
 impl World {
-    fn new(seed: u64, tell: bool, field: bool, waiting: bool) -> Self {
+    fn new(seed: u64, tell: bool, field: bool, ends: Ends) -> Self {
         let (app, commands) = new_app();
         let mut dice = Dice(seed);
         let mut world = Self {
-            // (By dice of their own, `field` and `waiting` change nothing else.)
+            // (By dice of their own, `field` and `ends` change nothing else.)
             quick: dice.one_in(2),
             field,
-            waiting: waiting.then_some(Dice(!seed)),
+            waiting: (ends != Ends::WithNothing).then_some(Dice(!seed)),
+            devices: (ends == Ends::OnNewDevices).then_some(Dice(seed.rotate_left(32))),
             misses: false,
             asides: Vec::new(),
             note: Note::default(),
@@ -1297,9 +1312,11 @@ impl World {
     }
 
     /// The session ends by itself, also right after the worker came back. If it did for good
-    /// (`NeedLogin`), its store goes with it.
+    /// (`NeedLogin`), its store goes with it. So it does if the password gives a new device.
     fn must_log_in_again(&mut self, end: End) {
-        let for_good = end == End::ForGood;
+        let new_device = |dice: &mut Dice| end == End::Password && dice.one_in(2);
+        let new_device = self.devices.as_mut().is_some_and(new_device);
+        let new_store = new_device || end == End::ForGood;
         let mut firsts = HashMap::new();
         if !self.up {
             self.worker_begins();
@@ -1318,7 +1335,7 @@ impl World {
         }
         self.on_the_way.clear();
         self.firsts.clear();
-        if for_good {
+        if new_store {
             let app = Self::scopes().map(|scope| self.texts_of(&scope));
             let stored = self.app.drafts.stored.values();
             let has: HashSet<&str> = app
@@ -1347,6 +1364,9 @@ impl World {
                 self.set_aside(store, marked);
             }
         }
+        if new_device {
+            self.steps.push("  on a new device".to_owned());
+        }
         self.told(match end {
             End::ForGood => MatrixEvent::NeedLogin {
                 reason: Some("session expired".to_owned()),
@@ -1369,22 +1389,22 @@ impl World {
         self.drain();
         self.confirmed.clear();
         if end != End::Blocked {
-            self.last_drafts(for_good, marked, &firsts);
+            self.last_drafts(new_store, marked, &firsts);
         }
         self.queue.clear();
         for scope in untold {
-            if !for_good && !self.confirmed.contains_key(&scope) {
+            if !new_store && !self.confirmed.contains_key(&scope) {
                 self.below_an_unknown(&scope, &firsts[&scope]);
             }
         }
-        if for_good && self.waiting.is_some() {
+        if new_store && self.waiting.is_some() {
             self.sent_and_still_a_draft();
         }
         self.app.modal = None;
         self.session = false;
         // The rooms come anew.
         self.listed.clear();
-        if for_good && self.waiting_rolls(6) {
+        if end == End::ForGood && self.waiting_rolls(6) {
             self.another_account();
         }
     }
@@ -1461,7 +1481,7 @@ impl World {
     /// The worker writes the last of the drafts into the store of the session that has just
     /// ended, as far as it can, and says which that has for certain (`matrix::drafts::last::put`,
     /// `matrix::ended`).
-    fn last_drafts(&mut self, for_good: bool, marked: bool, firsts: &HashMap<Scope, First>) {
+    fn last_drafts(&mut self, new_store: bool, marked: bool, firsts: &HashMap<Scope, First>) {
         let last = self.queue.iter().find_map(|command| match command {
             MatrixCmd::KeepDrafts { drafts, .. } => Some(drafts.clone()),
             _ => None,
@@ -1474,7 +1494,7 @@ impl World {
             let words = drafts.flat_map(|draft| words_of(&draft.text));
             self.in_file = words.map(str::to_owned).collect();
         }
-        if for_good && self.waiting.is_none() {
+        if new_store && self.waiting.is_none() {
             return;
         }
         let list_fails = self.full || self.waiting_rolls(12);
@@ -1488,7 +1508,7 @@ impl World {
             Some(dice) => dice.below(last.len() + 1),
             None => last.len(),
         };
-        let (store, list) = match (for_good, self.asides.last_mut()) {
+        let (store, list) = match (new_store, self.asides.last_mut()) {
             (true, Some(aside)) => (&mut aside.store, &mut aside.list),
             _ => (&mut self.store, &mut self.list),
         };
@@ -1531,10 +1551,10 @@ impl World {
                 store.insert(scope.clone(), text);
             }
             if written && at < in_time && marked && (gone || listed) {
-                confirmed.insert(scope, (told, below && !for_good));
+                confirmed.insert(scope, (told, below && !new_store));
             } else {
                 let there = store.get(&scope).cloned().unwrap_or_default();
-                not_said.push((there, (told, below && !for_good)));
+                not_said.push((there, (told, below && !new_store)));
             }
         }
         for (there, told) in not_said {
@@ -2635,16 +2655,16 @@ impl World {
 }
 
 /// Goes through an order of up to 60 steps for each number. `field`: typed in the browser.
-/// (Nothing else is another then: each number stands for the same order as ever.) `waiting`:
-/// see [`World::waiting`]; each number is another order then.
-fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool, waiting: bool) {
+/// (Nothing else is another then: each number stands for the same order as ever.) With another one
+/// of `ends` each number is another order.
+fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool, ends: Ends) {
     let orders = seeds.len();
     let begun = Instant::now();
     // The shortest of each kind of failure (what, and after which step), and how many.
     let mut failed: BTreeMap<String, (usize, u64, String)> = BTreeMap::new();
     let go = |seed: u64, tell: bool| {
         std::panic::catch_unwind(|| {
-            let mut world = World::new(seed, tell, field, waiting);
+            let mut world = World::new(seed, tell, field, ends);
             for _ in 0..10 + world.dice.below(50) {
                 world.step();
             }
@@ -2698,7 +2718,7 @@ const ORDERS: u32 = 200;
 #[test]
 fn a_draft_survives_whatever_order_things_happen_in() {
     for field in [false, true] {
-        go_through((0..ORDERS).map(u64::from), field, false);
+        go_through((0..ORDERS).map(u64::from), field, Ends::WithNothing);
     }
 }
 
@@ -2708,13 +2728,22 @@ fn a_draft_survives_whatever_order_things_happen_in() {
 #[test]
 fn what_waited_at_the_end_of_a_session_survives_whatever_order_things_happen_in() {
     for field in [false, true] {
-        go_through((0..ORDERS).map(u64::from), field, true);
+        go_through((0..ORDERS).map(u64::from), field, Ends::WhatWaits);
+    }
+}
+
+/// Nor are the drafts of a session whose password was asked for again, and gave a new device: its
+/// store is new, and the app hears of that only by what came back there.
+#[test]
+fn a_draft_survives_a_password_that_gives_a_new_device() {
+    for field in [false, true] {
+        go_through((0..ORDERS).map(u64::from), field, Ends::OnNewDevices);
     }
 }
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 111] = [
+const FAILED_ONCE: [u64; 112] = [
     77, 109, 200, 206, 346, 376, 406, 530, 649, 901, 1_060, 1_835, 2_559, 2_951, 3_226, 3_258,
     3_391, 3_624, 4_007, 4_185, 4_925, 4_942, 5_095, 5_099, 5_140, 5_485, 5_584, 5_669, 6_360,
     6_375, 8_735, 10_102, 10_385, 10_443, 10_462, 10_871, 11_899, 12_052, 12_412, 12_685, 14_391,
@@ -2724,12 +2753,14 @@ const FAILED_ONCE: [u64; 111] = [
     203_447, 232_329, 265_024, 271_673, 291_336, 2_048_389, 2_053_775, 2_071_950, 2_093_948,
     10_017_655, 10_036_072, 10_037_850, 10_042_466, 10_045_085, 10_047_505, 20_005_206, 20_021_819,
     20_030_259, 20_083_117, 700050601, 1100061764, 1400009310, 6_762, 15_430, 17_401, 19_337,
-    23_401, 31_133, 38_821, 51_331, 19_919, 94_440, 82_778, 95_854, 77_543,
+    23_401, 31_133, 38_821, 51_331, 19_919, 94_440, 82_778, 95_854, 77_543, 66_030,
 ];
 
 #[test]
 fn a_draft_survives_the_orders_that_lost_one_before() {
-    for (field, waiting) in [(false, false), (false, true), (true, false), (true, true)] {
-        go_through(FAILED_ONCE.into_iter(), field, waiting);
+    for ends in [Ends::WithNothing, Ends::WhatWaits, Ends::OnNewDevices] {
+        for field in [false, true] {
+            go_through(FAILED_ONCE.into_iter(), field, ends);
+        }
     }
 }
