@@ -21,7 +21,7 @@ use tokio::sync::{Notify, watch};
 
 use super::MatrixEvent;
 use super::creators::Made;
-use super::direct::Door;
+use super::direct::{Door, Unsaid};
 use super::left::LeftRooms;
 use super::manage::{
     Failed, MemberRole, MemberStatus, RoomMember, build_member, changed, failed, numeric_level,
@@ -1320,6 +1320,8 @@ enum FallbackCheck {
     NotMember,
     /// Also where its time was up before the server said anything.
     Failed,
+    /// Nobody could ask, for the write fence is up. That says nothing about the room.
+    Fenced,
 }
 
 struct SharedRoomsResult {
@@ -1398,23 +1400,24 @@ async fn resolve_context_member(
         let count = joined.saturating_add(room.invited_members_count());
         if joined > 0 && count <= SHARED_ROOM_MAX_MEMBERS {
             return match member_from_list(room, target, door).await {
-                Some(member) => (member.as_ref().map(member_from_local), false),
-                None => (None, true),
+                Ok(member) => (member.as_ref().map(member_from_local), false),
+                Err(_) => (None, true),
             };
         }
     }
     (None, true)
 }
 
-/// `target` in `room`, by its whole list, which is loaded if it is not there: `Some(None)` if they
-/// are not on it, `None` if nobody could say it.
+/// `target` in `room`, by its whole list, which is loaded if it is not there. `None`: they are not
+/// on it.
 async fn member_from_list(
     room: &Room,
     target: &UserId,
     door: &Door,
-) -> Option<Option<matrix_sdk::room::RoomMember>> {
-    door.load_members(room, KEYS_TIMEOUT).await.ok()?;
-    room.get_member_no_sync(target).await.ok()
+) -> Result<Option<matrix_sdk::room::RoomMember>, Unsaid> {
+    door.load_members(room, KEYS_TIMEOUT).await?;
+    let member = room.get_member_no_sync(target).await;
+    member.map_err(Unsaid::Failed)
 }
 
 async fn build_shared_room(room: &Room, state: RoomState) -> UserSharedRoom {
@@ -1621,7 +1624,7 @@ async fn fallback_check_room(
 ) -> FallbackCheck {
     let matched = match mode {
         FallbackMode::SyncMembers => match member_from_list(room, target, door).await {
-            Some(Some(member))
+            Ok(Some(member))
                 if matches!(
                     *member.membership(),
                     MembershipState::Join | MembershipState::Invite
@@ -1632,8 +1635,9 @@ async fn fallback_check_room(
                     member.avatar_url().and_then(safety::safe_mxc),
                 ))
             }
-            Some(_) => None,
-            None => return FallbackCheck::Failed,
+            Ok(_) => None,
+            Err(Unsaid::Blocked(_)) => return FallbackCheck::Fenced,
+            Err(_) => return FallbackCheck::Failed,
         },
         FallbackMode::SingleStateEvent => match fetch_single_member_state(room, target).await {
             SingleMemberFetch::Found(m)
@@ -1673,9 +1677,9 @@ async fn fallback_check_room(
 ///    count first, then unknown-count (`0`) rooms last within their tier, truncated to
 ///    [`SHARED_ROOM_MAX_SYNCS`], and queried with at most [`SHARED_ROOM_CONCURRENCY`] in flight
 ///    under a shared [`SHARED_ROOM_SYNC_TIMEOUT`] deadline:
-///    - Unsynced rooms with `1..=SHARED_ROOM_MAX_MEMBERS` joined/invited members call
-///      `room.get_member`, filling the SDK store once so subsequent popups hit Pass 1 with no
-///      network calls.
+///    - Unsynced rooms with `1..=SHARED_ROOM_MAX_MEMBERS` joined/invited members have their
+///      list loaded, filling the SDK store once so subsequent popups hit Pass 1 with no network
+///      calls. (Given up at the write fence, that is no failure of the room's.)
 ///    - Rooms with an unknown member count (`0` joined), larger unsynced rooms, and
 ///      stale-synced rooms (`stored_joined < joined_members_count()`) query only
 ///      `m.room.member/{target}` so huge `/members` responses and full-member Megolm key
@@ -1801,6 +1805,7 @@ async fn collect_shared_rooms(
     if !chosen.is_empty() {
         let chosen_ids: Vec<String> = chosen.iter().map(|c| c.room_id.clone()).collect();
         let mut outcomes: HashMap<String, MembershipCheck> = HashMap::new();
+        let mut fenced = HashSet::new();
         let began = Instant::now();
         let deadline = began + SHARED_ROOM_SYNC_TIMEOUT;
         let stored_deadline = began + SHARED_ROOM_STORED_TIMEOUT;
@@ -1848,6 +1853,9 @@ async fn collect_shared_rooms(
                     outcomes.insert(rid, MembershipCheck::NotMember);
                 }
                 FallbackCheck::Failed => {}
+                FallbackCheck::Fenced => {
+                    fenced.insert(rid);
+                }
             }
         }
         drop(stream);
@@ -1863,7 +1871,9 @@ async fn collect_shared_rooms(
                 None if named.contains(&rid) => {}
                 None => {
                     incomplete = true;
-                    cooldown.record_failure(rid, done_at);
+                    if !fenced.contains(&rid) {
+                        cooldown.record_failure(rid, done_at);
+                    }
                 }
             }
         }

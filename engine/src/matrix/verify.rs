@@ -47,7 +47,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::crypto_handle::CryptoHandle;
-use super::direct::Door;
+use super::direct::{Door, Unsaid};
 use super::on_server::{self, NoState};
 use super::own_keys::{self, OwnKeys};
 use super::own_lists::{DirectChats, NotChanged};
@@ -2847,6 +2847,10 @@ pub(super) async fn know_member(room: &Room, user_id: &UserId, door: &Door) {
                     why = %unsaid.why(),
                     "could not fetch the members of a direct chat"
                 );
+                // Nobody asks behind the write fence, however long this would wait.
+                if matches!(unsaid, Unsaid::Blocked(_)) {
+                    return false;
+                }
             }
             if let Ok(Some(member)) = room.get_member_no_sync(user_id).await
                 && matches!(

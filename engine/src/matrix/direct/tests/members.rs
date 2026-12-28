@@ -204,6 +204,13 @@ async fn who_is_in_a_new_chat_is_not_looked_up_behind_the_write_fence() {
         .await;
     stage.knows(&[ME], false).await;
     assert_eq!(asked(&stage.server, inviting::ROOM), 1);
+    // Nor does it wait to look once more, as it does where the list came without him.
+    tokio::time::pause();
+    let began = tokio::time::Instant::now();
+    know_member(&stage.room, bob, &stage.door).await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(100), "{took:?}");
+    assert!(!stage.room.are_members_synced());
 }
 
 const ROOM: &str = "!room:localhost";
@@ -354,6 +361,22 @@ async fn no_list_of_members_is_written_down_in_a_session_whose_page_has_the_writ
     assert_eq!(failed, [""; 0], "(each says why above)");
 }
 
+/// A session with [`ROOM`], in which nobody says how somebody stands to a room but `lists`.
+fn told_by(
+    lists: impl Fn(&Request) -> Option<Reply> + Send + Sync + 'static,
+) -> impl Fn(&Request) -> Option<Reply> + Send + Sync + 'static {
+    let sync = fake::syncing(|at| (at == 0).then(told_by_the_sync));
+    move |request| {
+        if request.path.ends_with("/createRoom") {
+            return Some(Reply::Json(json!({ "room_id": NEW }).to_string()));
+        }
+        if request.method == "GET" && request.path.contains("/state/m.room.member/") {
+            return Some(refusal());
+        }
+        lists(request).or_else(|| sync(request))
+    }
+}
+
 /// The page puts up the fence while `loader` waits for the list.
 async fn stays_out(loader: Loader) {
     let Loader {
@@ -366,19 +389,7 @@ async fn stays_out(loader: Loader) {
     // The check of the notifications begins by itself, as the sync does not say that Alice is in the
     // room, and asks once. The others are looked at without it.
     let refused = usize::from(command.is_some() && room == ROOM);
-    let lists = lists(room, refused, &way);
-    let sync = fake::syncing(|at| (at == 0).then(told_by_the_sync));
-    let answer = move |request: &Request| {
-        if request.path.ends_with("/createRoom") {
-            return Some(Reply::Json(json!({ "room_id": NEW }).to_string()));
-        }
-        // Nobody says how somebody stands to the room, but for the list.
-        if request.method == "GET" && request.path.contains("/state/m.room.member/") {
-            return Some(refusal());
-        }
-        lists(request).or_else(|| sync(request))
-    };
-    let mut session = Session::begin(what, answer).await;
+    let mut session = Session::begin(what, told_by(lists(room, refused, &way))).await;
     if let Some(command) = command {
         session.is_checked().await;
         session.worker.send(command);
@@ -454,6 +465,35 @@ impl Session {
         assert_eq!(asked(&self.server, ROOM), 1, "somebody else asks");
     }
 
+    /// The user opens Bob's profile, which names the rooms they share.
+    fn looks_for_bob(&self, request: u64) {
+        self.worker.send(MatrixCmd::FetchUserProfile {
+            request,
+            user_id: BOB.to_owned(),
+            room_id: None,
+        });
+    }
+
+    /// The rooms that this look found, and whether some may be missing.
+    async fn shared_with_bob(&mut self, look: u64) -> (Vec<String>, bool) {
+        let mut found = None;
+        wait_for(&mut self.events, "Bob's profile", |event| {
+            if let MatrixEvent::UserProfile {
+                request,
+                result: Ok(profile),
+            } = event
+                && *request == look
+            {
+                let rooms = profile.shared_rooms.iter();
+                let rooms = rooms.map(|room| room.room_id.clone()).collect();
+                found = Some((rooms, profile.shared_rooms_incomplete));
+            }
+            found.is_some()
+        })
+        .await;
+        found.unwrap()
+    }
+
     /// As the page does it when it has its place again.
     fn fence_comes_down(&self) {
         self.worker.disarm_write_fence();
@@ -464,6 +504,31 @@ impl Session {
         stop(self.worker, self.events).await;
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+/// A room whose list does not come is left out of the looks for shared rooms for a while. That the
+/// page had to give its place away for a moment is no reason for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_room_that_was_given_up_at_the_write_fence_is_asked_for_at_the_next_look() {
+    let way = Arc::new(Semaphore::new(0));
+    let answer = told_by(lists(ROOM, 1, &way));
+    let mut session = Session::begin("the next look", answer).await;
+    session.is_checked().await;
+    session.looks_for_bob(1);
+    is_asked(&session.server, ROOM, 2, "the first look").await;
+    session.worker.arm_write_fence();
+    let shared = session.shared_with_bob(1).await;
+    assert_eq!(
+        shared,
+        (vec![], true),
+        "(the rooms, and whether some are missing)"
+    );
+    session.fence_comes_down();
+    session.looks_for_bob(2);
+    let shared = session.shared_with_bob(2).await;
+    assert_eq!(shared, (vec![ROOM.to_owned()], false));
+    assert_eq!(asked(&session.server, ROOM), 3);
+    session.end().await;
 }
 
 /// The senders wait for their names while the list is loaded, and would do so for good.

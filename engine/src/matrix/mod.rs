@@ -4253,8 +4253,8 @@ impl Worker {
         .with_direct_chats(direct_chats)
         .with_door(door.clone());
         let mut devices = devices::Devices::new(client.clone(), self.events.clone());
-        let mut identities = identity::Identities::new(client.clone(), self.events.clone())
-            .with_door(door.clone());
+        let mut identities =
+            identity::Identities::new(client.clone(), self.events.clone()).with_door(door.clone());
         devices.offer_recovery_hint(&self.options);
         devices.catch_messages(&active.crypto, &self.options);
         #[cfg(not(target_family = "wasm"))]
