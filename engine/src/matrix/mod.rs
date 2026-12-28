@@ -2351,6 +2351,28 @@ impl ActiveClientSlot {
     }
 }
 
+/// The word that the write fence came down ([`MatrixHandle::disarm_write_fence`]), for one of
+/// those who wait for it. Each hears it, and also one that was busy when it came: nobody takes it
+/// from another.
+#[derive(Clone)]
+struct Unfenced(tokio::sync::watch::Receiver<()>);
+
+impl Unfenced {
+    /// Ends when the fence has come down since this last ended.
+    async fn again(&mut self) {
+        if self.0.changed().await.is_err() {
+            // Nobody is left who could take it down.
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Of a fence that nobody takes down.
+    #[cfg(test)]
+    fn never() -> Self {
+        Self(tokio::sync::watch::channel(()).1)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MatrixHandle {
     commands: UnboundedSender<MatrixCmd>,
@@ -2359,8 +2381,8 @@ pub struct MatrixHandle {
     /// `UnknownToken`, and shutdown cannot write to shared stores or `mr.session`.
     fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
-    /// The fence came down ([`Self::disarm_write_fence`]): for the session's `token_saver`.
-    unfenced: std::sync::Arc<tokio::sync::Notify>,
+    /// The fence came down ([`Self::disarm_write_fence`]): for everyone with an [`Unfenced`].
+    unfenced: tokio::sync::watch::Sender<()>,
     #[cfg(not(target_family = "wasm"))]
     client_slot: ActiveClientSlot,
 }
@@ -2375,7 +2397,7 @@ impl MatrixHandle {
                 commands,
                 fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-                unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+                unfenced: tokio::sync::watch::Sender::new(()),
                 #[cfg(not(target_family = "wasm"))]
                 client_slot: ActiveClientSlot::default(),
             },
@@ -2423,7 +2445,7 @@ impl MatrixHandle {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         #[cfg(target_family = "wasm")]
         session::set_browser_write_fenced(false);
-        self.unfenced.notify_one();
+        self.unfenced.send_replace(());
     }
 
     /// Whether this handle's write fence is currently armed.
@@ -2663,8 +2685,8 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
     let fence_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let worker_fenced = std::sync::Arc::clone(&fenced);
     let worker_notify = std::sync::Arc::clone(&fence_notify);
-    let unfenced = std::sync::Arc::new(tokio::sync::Notify::new());
-    let worker_unfenced = std::sync::Arc::clone(&unfenced);
+    let unfenced = tokio::sync::watch::Sender::new(());
+    let worker_unfenced = Unfenced(unfenced.subscribe());
     let active_guard = WorkerActiveGuard::enter();
     #[cfg(not(target_family = "wasm"))]
     let client_slot = ActiveClientSlot::default();
@@ -2977,8 +2999,7 @@ struct Worker {
     events: crate::matrix::MatrixEventTx,
     fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
-    /// [`MatrixHandle::disarm_write_fence`] was called.
-    unfenced: std::sync::Arc<tokio::sync::Notify>,
+    unfenced: Unfenced,
     #[cfg(not(target_family = "wasm"))]
     client_slot: ActiveClientSlot,
 }
@@ -3730,7 +3751,7 @@ impl Worker {
             };
             let fenced = std::sync::Arc::clone(&self.fenced);
             let events = self.events.clone();
-            let again = std::sync::Arc::clone(&self.unfenced);
+            let again = self.unfenced.clone();
             crate::reply_guard::SupervisedTask::new("session::token_saver", move |set, save_now| {
                 let changes = client.subscribe_to_session_changes();
                 let saving = saving.clone();
@@ -3739,7 +3760,7 @@ impl Worker {
                 set.spawn(keep_tokens_saved_with_initial(
                     changes,
                     save_now,
-                    std::sync::Arc::clone(&again),
+                    again.clone(),
                     move || {
                         let saving = saving.clone();
                         let fenced = std::sync::Arc::clone(&fenced);
@@ -6075,7 +6096,7 @@ async fn keep_tokens_saved<F: Future<Output = TokensSave>>(
     tell: impl Fn(bool),
     retry: Duration,
 ) {
-    let again = std::sync::Arc::default();
+    let again = Unfenced::never();
     keep_tokens_saved_with_initial(changes, false, again, save, tell, retry).await;
 }
 
@@ -6090,7 +6111,7 @@ async fn keep_tokens_saved<F: Future<Output = TokensSave>>(
 async fn keep_tokens_saved_with_initial<F: Future<Output = TokensSave>>(
     mut changes: tokio::sync::broadcast::Receiver<SessionChange>,
     mut save_now: bool,
-    again: std::sync::Arc<tokio::sync::Notify>,
+    mut again: Unfenced,
     mut save: impl FnMut() -> F,
     tell: impl Fn(bool),
     retry: Duration,
@@ -6115,7 +6136,7 @@ async fn keep_tokens_saved_with_initial<F: Future<Output = TokensSave>>(
             // at the same moment, and one save answers both.
             let change = tokio::select! {
                 biased;
-                () = again.notified() => {
+                () = again.again() => {
                     if !owed {
                         continue;
                     }
@@ -7345,7 +7366,7 @@ mod tests {
             events,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: Unfenced::never(),
             #[cfg(not(target_family = "wasm"))]
             client_slot: ActiveClientSlot::default(),
         };
@@ -8152,7 +8173,7 @@ mod tests {
                 set.spawn(keep_tokens_saved_with_initial(
                     rx,
                     save_now,
-                    Arc::default(),
+                    Unfenced::never(),
                     move || {
                         let saves = Arc::clone(&saves);
                         let attempts = Arc::clone(&attempts);
@@ -10925,7 +10946,7 @@ mod tests {
         fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
         saves: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         told: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
-        again: std::sync::Arc<tokio::sync::Notify>,
+        again: tokio::sync::watch::Sender<()>,
         saver: tokio::task::JoinHandle<()>,
     }
 
@@ -10938,11 +10959,11 @@ mod tests {
             let fenced = Arc::new(AtomicBool::new(true));
             let saves = Arc::new(AtomicUsize::new(0));
             let told = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let again = Arc::new(tokio::sync::Notify::new());
+            let again = tokio::sync::watch::Sender::new(());
             let saver = tokio::spawn(keep_tokens_saved_with_initial(
                 changes,
                 false,
-                again.clone(),
+                Unfenced(again.subscribe()),
                 {
                     let (fenced, saves) = (fenced.clone(), saves.clone());
                     move || {
@@ -11003,7 +11024,7 @@ mod tests {
 
             saver.fence_down();
             if asked {
-                saver.again.notify_one();
+                saver.again.send_replace(());
                 tokio::time::sleep(Duration::from_millis(1)).await;
             } else {
                 tokio::time::sleep(TOKENS_RETRY).await;
@@ -11016,6 +11037,29 @@ mod tests {
         }
     }
 
+    /// The token saver is not the only one that waits for the fence: everyone hears that it came
+    /// down, also one that was busy meanwhile, and each time.
+    #[tokio::test]
+    async fn everyone_who_waits_for_the_write_fence_hears_that_it_came_down() {
+        let (handle, _commands) = MatrixHandle::for_test();
+        let waits = Unfenced(handle.unfenced.subscribe());
+        let mut all = [waits.clone(), waits.clone(), waits];
+        for _ in 0..2 {
+            handle.arm_write_fence();
+            let heard = futures::future::join_all(all.iter_mut().map(Unfenced::again));
+            let heard = tokio::time::timeout(Duration::from_secs(5), heard);
+            let comes_down = async { handle.disarm_write_fence() };
+            let (heard, ()) = futures::join!(heard, comes_down);
+            assert!(heard.is_ok(), "somebody was not told");
+        }
+        // Busy as it came down.
+        handle.disarm_write_fence();
+        for waits in &mut all {
+            let heard = tokio::time::timeout(Duration::from_secs(5), waits.again()).await;
+            assert!(heard.is_ok(), "the word was lost");
+        }
+    }
+
     /// After a long freeze the time to try again is over at the moment the resume asks: one
     /// save answers both. (Many times over, as the two would otherwise take turns by chance.)
     #[tokio::test(start_paused = true)]
@@ -11024,7 +11068,7 @@ mod tests {
             let saver = FencedSaver::start();
             tokio::time::sleep(TOKENS_RETRY * 5).await;
             saver.fence_down();
-            saver.again.notify_one();
+            saver.again.send_replace(());
             tokio::time::sleep(TOKENS_RETRY * 5).await;
             assert_eq!(saver.saves(), 1);
             saver.end().await;
@@ -11039,7 +11083,7 @@ mod tests {
         saver.fence_down();
         tokio::time::sleep(TOKENS_RETRY * 2).await;
         assert_eq!(saver.saves(), 1, "the refreshed tokens");
-        saver.again.notify_one();
+        saver.again.send_replace(());
         tokio::time::sleep(TOKENS_RETRY * 5).await;
         assert_eq!(saver.saves(), 1, "nothing was put off");
         // The next news is saved as ever.
@@ -13810,7 +13854,7 @@ mod tests {
                 events,
                 fenced: fenced.clone(),
                 fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-                unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+                unfenced: Unfenced::never(),
                 client_slot: ActiveClientSlot::default(),
             };
             let asked = || {
@@ -14599,7 +14643,7 @@ mod tests {
             events: events_tx,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: Unfenced::never(),
             client_slot: slot.clone(),
         };
         let active = session::ActiveSession {
@@ -14762,7 +14806,7 @@ mod tests {
             events: events_tx,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: Unfenced::never(),
             #[cfg(not(target_family = "wasm"))]
             client_slot: ActiveClientSlot::default(),
         };
@@ -14849,7 +14893,7 @@ mod tests {
         let saver = tokio::spawn(keep_tokens_saved_with_initial(
             changes,
             true,
-            Arc::default(),
+            Unfenced::never(),
             || std::future::ready(TokensSave::Saved),
             move |saved| told_clone.lock().unwrap().push(saved),
             Duration::from_millis(20),
@@ -14985,7 +15029,7 @@ mod tests {
             events: events_tx,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: Unfenced::never(),
             client_slot: ActiveClientSlot::default(),
         };
         let active = session::ActiveSession {
@@ -15177,7 +15221,7 @@ mod tests {
             events,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: Unfenced::never(),
             client_slot: ActiveClientSlot::default(),
         };
 
