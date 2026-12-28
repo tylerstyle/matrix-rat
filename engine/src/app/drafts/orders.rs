@@ -1387,6 +1387,9 @@ impl World {
             },
         });
         self.drain();
+        if new_device {
+            self.the_old_store_gives_nothing();
+        }
         self.confirmed.clear();
         if end != End::Blocked {
             self.last_drafts(new_store, marked, &firsts);
@@ -1406,6 +1409,31 @@ impl World {
         self.listed.clear();
         if end == End::ForGood && self.waiting_rolls(6) {
             self.another_account();
+        }
+    }
+
+    /// The app is told that the password is asked for, not that the store is gone: so it keeps for
+    /// certain only what was not stored yet. (What was stored last it may have still, but writes it
+    /// into no file.) What the store does not give, for it could not be written there that it is to,
+    /// is lost.
+    fn the_old_store_gives_nothing(&mut self) {
+        let Some(aside) = self.asides.last() else {
+            return;
+        };
+        let given: HashSet<Scope> = aside.drafts().map(|(scope, _)| scope).collect();
+        let lost = aside.store.iter().filter(|(it, _)| !given.contains(*it));
+        let lost: Vec<(Scope, String)> =
+            lost.map(|(it, text)| (it.clone(), text.clone())).collect();
+        for (scope, text) in lost {
+            let kept = self.app.offline_drafts.by_owner.values();
+            let kept = kept.filter_map(|bucket| bucket.dirty.get(&scope));
+            let kept = kept.map(|draft| draft.text.clone()).collect::<String>();
+            for word in words_of(&text).filter(|word| !words_of(&kept).any(|it| it == *word)) {
+                let fate = &mut self.words.get_mut(word).expect("a word").1;
+                if *fate == Fate::Written {
+                    *fate = Fate::Open;
+                }
+            }
         }
     }
 
@@ -2743,7 +2771,7 @@ fn a_draft_survives_a_password_that_gives_a_new_device() {
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 112] = [
+const FAILED_ONCE: [u64; 113] = [
     77, 109, 200, 206, 346, 376, 406, 530, 649, 901, 1_060, 1_835, 2_559, 2_951, 3_226, 3_258,
     3_391, 3_624, 4_007, 4_185, 4_925, 4_942, 5_095, 5_099, 5_140, 5_485, 5_584, 5_669, 6_360,
     6_375, 8_735, 10_102, 10_385, 10_443, 10_462, 10_871, 11_899, 12_052, 12_412, 12_685, 14_391,
@@ -2753,7 +2781,7 @@ const FAILED_ONCE: [u64; 112] = [
     203_447, 232_329, 265_024, 271_673, 291_336, 2_048_389, 2_053_775, 2_071_950, 2_093_948,
     10_017_655, 10_036_072, 10_037_850, 10_042_466, 10_045_085, 10_047_505, 20_005_206, 20_021_819,
     20_030_259, 20_083_117, 700050601, 1100061764, 1400009310, 6_762, 15_430, 17_401, 19_337,
-    23_401, 31_133, 38_821, 51_331, 19_919, 94_440, 82_778, 95_854, 77_543, 66_030,
+    23_401, 31_133, 38_821, 51_331, 19_919, 94_440, 82_778, 95_854, 77_543, 66_030, 16_877,
 ];
 
 #[test]
