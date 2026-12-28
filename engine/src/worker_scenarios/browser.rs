@@ -20,6 +20,8 @@ use crate::matrix::{OwnKeys, Queued, SecretStoreMode, Waited, WorkerOptions, spa
 use crate::model::{ItemRef, Message, MsgKind};
 use crate::paths::Paths;
 
+mod drafts;
+
 /// Whom a scenario is played with: two accounts of the test homeserver, made for this run.
 #[derive(serde::Deserialize)]
 struct Cast {
@@ -53,6 +55,10 @@ pub async fn play(name: &str, cast: &str) -> Result<String, String> {
         "another-in-between" => another_in_between(&cast, &mut app).await,
         "logs-in-again" => logs_in_again(&cast, &mut app).await,
         "starts-once-more" => starts_once_more(&cast, &mut app).await,
+        "begins-three" => drafts::begins_three(&cast, &mut app).await,
+        "ends-unopened" => drafts::ends_unopened(&cast, &mut app).await,
+        "finds-all-three" => drafts::finds_all_three(&cast, &mut app).await,
+        "starts-with-all-three" => drafts::starts_with_all_three(&cast, &mut app).await,
         "expires-as-two-wait" => expires_as_two_wait(&cast, &mut app).await,
         "says-so-and-sends" => says_so_and_sends(&cast, &mut app).await,
         "forgotten-and-kept" => forgotten_and_kept(&cast, &mut app).await,
@@ -386,17 +392,32 @@ async fn shows(
 
 /// Opens a room, and gives the draft that is stored for it.
 async fn draft(app: &mut App, id: &str) -> Result<String, String> {
-    app.worker.send(MatrixCmd::OpenRoom {
-        room_id: id.to_owned(),
-        generation: 1,
+    draft_in(app, id, None).await
+}
+
+/// The same, also for the thread that starts at `root`.
+async fn draft_in(app: &mut App, id: &str, root: Option<&str>) -> Result<String, String> {
+    let room_id = id.to_owned();
+    app.worker.send(match root {
+        None => MatrixCmd::OpenRoom {
+            room_id,
+            generation: 1,
+        },
+        Some(root) => MatrixCmd::OpenThread {
+            room_id,
+            root: root.to_owned(),
+            generation: 1,
+        },
     });
     let stored = |event| match event {
         MatrixEvent::Draft {
             room_id,
-            thread: None,
+            thread,
             text,
-        } if room_id == id => Some(Ok(text)),
-        MatrixEvent::Waited(_) => Some(Err("it was said again".to_owned())),
+        } if room_id == id && thread.as_deref() == root => Some(Ok(text)),
+        MatrixEvent::Waited(waited) if !waited.is_empty() => {
+            Some(Err("it was said again".to_owned()))
+        }
         _ => None,
     };
     app.until("the draft", stored).await?
@@ -420,12 +441,19 @@ async fn on_the_server(cast: &Cast, id: &str) -> Result<usize, String> {
 
 /// What the app says before a logout: whether something waits to be sent.
 async fn queued(app: &mut App) -> Result<Queued, String> {
+    let (queued, _) = queued_and_drafts(app).await?;
+    Ok(queued)
+}
+
+/// The same, and how many rooms and threads have a draft.
+async fn queued_and_drafts(app: &mut App) -> Result<(Queued, usize), String> {
     app.worker.send(MatrixCmd::AskQueued { request: 1 });
     let said = |event| match event {
         MatrixEvent::Queued {
             request: Some(1),
             queued,
-        } => Some(queued),
+            drafts,
+        } => Some((queued, drafts.len())),
         _ => None,
     };
     app.until("whether something waits", said).await
@@ -552,6 +580,7 @@ async fn queued_at_login(app: &mut App) -> Result<Queued, String> {
         MatrixEvent::Queued {
             request: None,
             queued,
+            ..
         } if asks => Some(Ok(queued)),
         _ => None,
     };

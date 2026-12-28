@@ -25,6 +25,7 @@ mod devices;
 mod directory;
 mod drafts;
 mod emotes;
+mod ended;
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) mod fuzzing;
 mod grant;
@@ -130,11 +131,13 @@ pub use devices::{
 #[cfg(any(test, feature = "fuzzing"))]
 pub use directory::PreviewJoinRule;
 pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
+pub use drafts::last::LastDraft;
 pub(crate) use drafts::{below_stored, holds};
 #[cfg(any(test, feature = "fuzzing"))]
 pub use emotes::EmotePack;
 pub(crate) use emotes::clean_shortcode;
 pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_valid_mxc};
+use ended::Ended;
 #[cfg(any(test, feature = "fuzzing"))]
 pub use grant::CodeData;
 pub use grant::{GrantEnd, GrantStep, GrantSupport};
@@ -666,6 +669,15 @@ pub enum MatrixCmd {
         /// elsewhere too.
         tell: bool,
     },
+    /// The server has ended the session of `user_id` ([`MatrixEvent::NeedLogin`],
+    /// [`MatrixEvent::NeedReauth`]): the last the app has of the drafts it knows, for the
+    /// store of that session, which may lack what was typed or sent just before. From there
+    /// they come back after a login on a new device ([`MatrixEvent::DraftsCameBack`]). Answered
+    /// with [`MatrixEvent::DraftsKept`], before the next login.
+    KeepDrafts {
+        user_id: String,
+        drafts: Vec<LastDraft>,
+    },
     /// The room is gone from the room list: remove its stored draft and those of
     /// these threads (by the event they start at), unless the account is still in
     /// the room after all.
@@ -1002,6 +1014,9 @@ impl MatrixCmd {
                 "SaveDraft",
                 vec![id(room_id), Some(format!("{} bytes", text.len()))],
             ),
+            Self::KeepDrafts { drafts, .. } => {
+                ("KeepDrafts", vec![Some(format!("{} drafts", drafts.len()))])
+            }
             Self::ForgetDrafts { room_id, threads } => (
                 "ForgetDrafts",
                 vec![id(room_id), Some(format!("{} threads", threads.len()))],
@@ -1341,8 +1356,22 @@ pub enum MatrixEvent {
     /// Before `LoggedIn`: the store has got drafts for these rooms and threads, of texts that
     /// waited when an earlier session ended ([`Waited`]). Whatever is kept for them, here or in
     /// the drafts file, was written before anybody knew of that: it goes below, and takes the
-    /// place of nothing there. None: there may be some anywhere, the store could not tell.
-    DraftsCameBack(Option<Vec<(String, Option<String>)>>),
+    /// place of nothing there.
+    DraftsCameBack {
+        /// None: there may be some anywhere, the store could not tell.
+        places: Option<Vec<(String, Option<String>)>>,
+        /// The number of the note in the store that names all of them. Until the user was told,
+        /// every start of the worker says it again: with a number that the app has heard it is no
+        /// news, and what the user has done there since is newer. None: no note has them all.
+        note: Option<u64>,
+    },
+    /// Of the drafts in [`MatrixCmd::KeepDrafts`] the store of the session that has ended has
+    /// these for certain, and gives them to the next one: the app lets go of its own. Those that
+    /// could not be written are not named, and stay the app's.
+    DraftsKept {
+        user_id: String,
+        places: Vec<(String, Option<String>)>,
+    },
     /// After `LoggedIn`: how many stores set aside at earlier logins of the same account
     /// are kept here. A logout deletes them with the session, so its confirmation says
     /// so; those of other accounts stay.
@@ -1352,6 +1381,8 @@ pub enum MatrixEvent {
     Queued {
         request: Option<u64>,
         queued: Queued,
+        /// The rooms and threads that have a draft in the store. None with `Unknown`.
+        drafts: Vec<(String, Option<String>)>,
     },
     /// The user logged out (`MatrixCmd::Logout`) and the session's files here are
     /// gone. What the account kept in the app's storage (saved messages, kept notes)
@@ -2060,7 +2091,10 @@ impl MatrixEvent {
             ),
             // Neither the rooms nor how much it was.
             Self::Waited(_) => ("Waited", vec![]),
-            Self::DraftsCameBack(_) => ("DraftsCameBack", vec![]),
+            Self::DraftsCameBack { .. } => ("DraftsCameBack", vec![]),
+            Self::DraftsKept { places, .. } => {
+                ("DraftsKept", vec![Some(format!("{} places", places.len()))])
+            }
             // Member display names and user ids are omitted from the log.
             Self::RoomMembers {
                 room_id,
@@ -2685,6 +2719,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
                 fenced: worker_fenced,
                 fence_notify: worker_notify,
                 unfenced: worker_unfenced,
+                ended: Ended::default(),
                 client_slot: worker_slot,
             }
             .run()
@@ -2712,6 +2747,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
             fenced: worker_fenced,
             fence_notify: worker_notify,
             unfenced: worker_unfenced,
+            ended: Ended::default(),
         }
         .run()
         .await;
@@ -2981,6 +3017,8 @@ struct Worker {
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
     /// [`MatrixHandle::disarm_write_fence`] was called.
     unfenced: std::sync::Arc<tokio::sync::Notify>,
+    /// The session that the server ended last.
+    ended: Ended,
     #[cfg(not(target_family = "wasm"))]
     client_slot: ActiveClientSlot,
 }
@@ -3120,10 +3158,8 @@ impl Worker {
                     self.emit(MatrixEvent::EarlierStores(earlier));
                     // And what waits to be sent. (A daemon has no form.)
                     if self.options.take_waited {
-                        let fenced = self.is_fenced();
-                        let queued = Queued::of_ended(&self.paths, &passphrase, fenced).await;
-                        let request = None;
-                        self.emit(MatrixEvent::Queued { request, queued });
+                        let (paths, events) = (&self.paths, &self.events);
+                        Queued::tell_of_ended(paths, &passphrase, &self.fenced, events).await;
                     }
                     let first = browser_login_back(&self.events, true);
                     match self
@@ -3180,6 +3216,7 @@ impl Worker {
     ) -> bool {
         #[cfg(not(target_family = "wasm"))]
         self.client_slot.set(&active.client);
+        self.ended = Ended::default();
         // Rooms left in this session, which a late sync answer must not bring back.
         let left = left::LeftRooms::default();
         let token_writes = TokenWrites::default();
@@ -3200,12 +3237,16 @@ impl Worker {
                 return false;
             }
             Ok(SessionEnd::SoftLogout) => {
-                *pending = Some(self.end_soft_logout(active, &left).await);
+                self.ended.note(&active);
+                let (auth, marked) = self.end_soft_logout(active, &left).await;
+                self.ended.gives_drafts = marked;
+                *pending = Some(auth);
             }
             Ok(SessionEnd::Expired) => {
+                self.ended.note(&active);
                 let target = active.target.clone();
                 end_session_for_good(&self.paths, active).await;
-                session::forget(&self.paths, Some(&target)).await;
+                self.ended.gives_drafts = session::forget(&self.paths, Some(&target)).await;
                 *pending = Some(PendingAuth::Fresh {
                     reason: Some("Your session has expired. Please log in again.".to_owned()),
                 });
@@ -3360,31 +3401,35 @@ impl Worker {
     /// A session the server ended softly (its device may log in again): recorded as
     /// such, closed (not for good: a login again opens its stores again), and the
     /// folders of the rooms it left pruned from the search index; then what the
-    /// re-authenticate form waits with.
+    /// re-authenticate form waits with, and whether it could be recorded.
     async fn end_soft_logout(
         &self,
         active: session::ActiveSession,
         left: &left::LeftRooms,
-    ) -> PendingAuth {
+    ) -> (PendingAuth, bool) {
         let target = active.target.clone();
         let passphrase = active.passphrase.clone();
         let in_keyring = active.in_keyring;
         let keyring_profile = active.keyring_profile.clone().filter(|_| in_keyring);
-        if let Err(err) = session::mark_soft_logout(&self.paths, &active).await {
-            tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not record soft logout state");
+        let marked = session::mark_soft_logout(&self.paths, &active).await;
+        if let Err(err) = &marked {
+            tracing::warn!(why = %crate::logsafe::kind_any(err), "could not record soft logout state");
         }
+        // (A page that may not write any more records nothing, and that is no error.)
+        let marked = marked.is_ok() && !self.is_fenced();
         let joined = search::joined_room_ids(&active.client, left);
         let held = active.client.downgrade();
         end_session(&self.paths, active).await;
         search::prune_search_dir_off_loop(&self.paths.search_dir(), joined).await;
-        PendingAuth::Reauth {
+        let auth = PendingAuth::Reauth {
             target,
             passphrase,
             in_keyring,
             keyring_profile,
             reason: "Your session expired (soft logout). Log in again to keep this device and its verification.".to_owned(),
             held: Some(held),
-        }
+        };
+        (auth, marked)
     }
 
     /// Handles login (and soft-logout re-authentication) commands until one succeeds,
@@ -3407,6 +3452,8 @@ impl Worker {
             options,
             commands,
             events,
+            fenced,
+            ended,
             #[cfg(not(target_family = "wasm"))]
             client_slot,
             ..
@@ -3492,6 +3539,7 @@ impl Worker {
                             close_held_index_for_good(paths, held, Duration::from_secs(3)).await;
                         }
                         session::clear(paths, Some(&target)).await;
+                        *ended = Ended::default();
                         keep_note_over_reload(auth::LOGGED_OUT_EXPIRED);
                         let _ = events.send(MatrixEvent::LoggedOut);
                         let _ = events.send(MatrixEvent::NeedLogin {
@@ -3507,6 +3555,20 @@ impl Worker {
                 | MatrixCmd::BigUpload(BigUploadCmd::Start { .. })
                 | MatrixCmd::InThread { .. }) => {
                     refuse_send(events, &command, NOT_CONNECTED);
+                    continue;
+                }
+                MatrixCmd::KeepDrafts { user_id, drafts } => {
+                    let places = ended.keep(paths, &user_id, drafts, fenced).await;
+                    if places.is_empty() {
+                        continue;
+                    }
+                    let _ = events.send(MatrixEvent::DraftsKept { user_id, places });
+                    // What the form's "Log out" loses was counted before the store had these.
+                    if let Some((_, passphrase, ..)) =
+                        reauth.as_ref().filter(|_| options.take_waited)
+                    {
+                        Queued::tell_of_ended(paths, passphrase, fenced, events).await;
+                    }
                     continue;
                 }
                 // No login is under way that they could be for, and nothing to try again.
@@ -3867,7 +3929,10 @@ impl Worker {
                 .as_ref()
                 .is_none_or(|places| !places.is_empty())
             {
-                self.emit(MatrixEvent::DraftsCameBack(taken.came_back));
+                self.emit(MatrixEvent::DraftsCameBack {
+                    places: taken.came_back,
+                    note: taken.note,
+                });
             }
             waited = taken.untold;
         }
@@ -4992,12 +5057,17 @@ impl Worker {
                     Some(MatrixCmd::WaitedTold) => waited::told(client, &self.fenced).await,
                     Some(MatrixCmd::AskQueued { request }) => {
                         let (client, events) = (client.clone(), self.events.clone());
+                        let listed = timelines.listed_drafts();
                         // (It comes each second while the question stands.)
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
-                            let queued = Queued::of_session(&client).await;
-                            let request = Some(request);
-                            let _ = events.send(MatrixEvent::Queued { request, queued });
+                            let look = Queued::of_session(&client, &listed);
+                            let (queued, drafts) = look.await;
+                            let _ = events.send(MatrixEvent::Queued {
+                                request: Some(request),
+                                queued,
+                                drafts,
+                            });
                         });
                     }
                     Some(MatrixCmd::CancelSearch) => searcher.cancel(),
@@ -5137,6 +5207,8 @@ impl Worker {
             // persistent store before tearing timelines down.
             timelines.finish_uploads(upload::SHUTDOWN_WAIT).await;
         }
+        // (Nothing is stored any more: this loop did it.)
+        self.ended.firsts = timelines.first_drafts();
         timelines.stop().await;
         // Do not hang on exit if the server is unreachable (already stopped above on Abandoned).
         if !matches!(end, SessionEnd::Abandoned) {
@@ -5602,6 +5674,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         | MatrixCmd::EnsureEmotePacks { .. }
         | MatrixCmd::FetchMembers { .. }
         | MatrixCmd::SaveDraft { .. }
+        | MatrixCmd::KeepDrafts { .. }
         | MatrixCmd::ForgetDrafts { .. }
         | MatrixCmd::CancelSearch
         | MatrixCmd::WaitedTold
@@ -7350,6 +7423,7 @@ mod tests {
             unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
             #[cfg(not(target_family = "wasm"))]
             client_slot: ActiveClientSlot::default(),
+            ended: Ended::default(),
         };
         let active = session::ActiveSession {
             client,
@@ -8854,9 +8928,25 @@ mod tests {
         assert_eq!(format!("{event:?}"), "Waited");
         assert_eq!(event.describe(), "Waited");
         assert_eq!(format!("{:?}", MatrixCmd::WaitedTold), "WaitedTold");
+        let last = LastDraft {
+            room_id: "!room:example.org".into(),
+            thread: Some("$root".into()),
+            text: "secret plans".into(),
+            below_stored: true,
+        };
+        assert_eq!(
+            format!("{last:?}"),
+            "LastDraft { in_thread: true, bytes: 12, below_stored: true, .. }"
+        );
+        let command = MatrixCmd::KeepDrafts {
+            user_id: "@alice:example.org".into(),
+            drafts: vec![last],
+        };
+        assert_eq!(format!("{command:?}"), "KeepDrafts(1 drafts)");
         let event = MatrixEvent::Queued {
             request: Some(7),
             queued: Queued::Something(4711),
+            drafts: vec![("!room:example.org".into(), Some("$root".into()))],
         };
         assert_eq!(format!("{event:?}"), "Queued(Something)");
         assert_eq!(event.describe(), "Queued(Something)");
@@ -8866,10 +8956,19 @@ mod tests {
         );
         let place = ("!room:example.org".into(), Some("$root".into()));
         for places in [None, Some(vec![place])] {
-            let event = MatrixEvent::DraftsCameBack(places);
+            let event = MatrixEvent::DraftsCameBack {
+                places,
+                note: Some(1),
+            };
             assert_eq!(format!("{event:?}"), "DraftsCameBack");
             assert_eq!(event.describe(), "DraftsCameBack");
         }
+        let event = MatrixEvent::DraftsKept {
+            user_id: "@alice:example.org".into(),
+            places: vec![("!room:example.org".into(), Some("$root".into()))],
+        };
+        assert_eq!(format!("{event:?}"), "DraftsKept(1 places)");
+        assert_eq!(event.describe(), "DraftsKept(1 places)");
         let bridges_ev = MatrixEvent::RoomBridges {
             room_id: "!room:example.org".into(),
             networks: vec!["Signal".into()],
@@ -13857,6 +13956,7 @@ mod tests {
                 fenced: fenced.clone(),
                 fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
                 unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+                ended: Ended::default(),
                 client_slot: ActiveClientSlot::default(),
             };
             let asked = || {
@@ -14646,6 +14746,7 @@ mod tests {
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            ended: Ended::default(),
             client_slot: slot.clone(),
         };
         let active = session::ActiveSession {
@@ -14811,6 +14912,7 @@ mod tests {
             unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
             #[cfg(not(target_family = "wasm"))]
             client_slot: ActiveClientSlot::default(),
+            ended: Ended::default(),
         };
         let active = session::ActiveSession {
             client,
@@ -15032,6 +15134,7 @@ mod tests {
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            ended: Ended::default(),
             client_slot: ActiveClientSlot::default(),
         };
         let active = session::ActiveSession {
@@ -15224,13 +15327,15 @@ mod tests {
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            ended: Ended::default(),
             client_slot: ActiveClientSlot::default(),
         };
 
         // The server ended the session softly; the form waits.
-        let pending = worker
+        let (pending, marked) = worker
             .end_soft_logout(active, &left::LeftRooms::default())
             .await;
+        assert!(marked, "its store gives its drafts");
         let PendingAuth::Reauth {
             target,
             passphrase,

@@ -219,8 +219,14 @@ back in the message box, not sent yet.
 What you have not sent stays with its room or thread, also after a restart. A reply comes back as its text
 alone, without what it answered. `Ctrl-C` clears the box.
 
+If your session ends without a logout of yours, because you signed it out from another device, say, your drafts
+are back in their rooms and threads after the next login with the same account. As many as 500 of them come
+back; if there are more, or one is far too long for a message, matrix-rat tells you how many texts are not
+there. It does this for sessions that end while version 1.9.5 or a later one runs. A draft that an older version
+left in a thread is found once you have opened that thread.
+
 Drafts are kept in the encrypted store. **There is one exception:** if the terminal app ends while it cannot
-reach that store, because the connection had stopped, the session had ended or the disk was full, it writes
+reach that store, because the connection had stopped or the disk was full, it writes
 them to `pending-drafts.json` in the profile's data folder. That is **plain text**, readable by your user
 only. The next start with the same account puts the drafts back and removes the file. Logging out removes
 it, too. The file holds one account: if another one has to write it first, the drafts in it are lost.
@@ -251,8 +257,8 @@ tells you how many there were. If the session had only expired and you log in ag
 usual. (On a Tuwunel server up to version 2.1.1, a session you signed out counts as expired, too.)
 
 **Logging out drops what has not been sent**, in every room, and your drafts with it. The question before it
-says how many messages wait, also in rooms you have not opened since the start. If matrix-rat cannot tell, it
-says that some may wait.
+says how many messages wait and how many drafts there are, also in rooms you have not opened since the start.
+If matrix-rat cannot tell, it says that some messages may wait.
 
 Others see that you are typing only while you really type. Typing notices and read receipts can be turned
 off in the [settings](SETTINGS.md).

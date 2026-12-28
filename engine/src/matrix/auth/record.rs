@@ -81,6 +81,11 @@ pub(crate) struct Record {
     /// an older build ended it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_taken: Option<bool>,
+    /// The drafts in the store come back in a later session too: this build saw the session
+    /// end, for good or until a login again (which may bring a new device, and set the store
+    /// aside). An older build ended it otherwise: what became of its drafts nobody can tell.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gives_drafts: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -245,13 +250,30 @@ pub(crate) fn set_aside(kv: &dyn Kv, now: Option<u64>) -> Result<Option<usize>, 
 /// without its tokens (they are dead), with the passphrase, so that the next start keeps
 /// its stores and shows the login screen, as the native session file does. A record
 /// that cannot be read or written again is left as it is: nothing is removed here (the
-/// start would then delete its stores).
-pub(crate) fn keep_ended(kv: &dyn Kv) {
-    if let Saved::Record(mut record) = read(kv) {
-        record.mark_ended();
-        // Smaller than before: it fits where the old one did.
-        let _ = record.write(kv);
+/// start would then delete its stores). Whether it was written. (`whose`: the account and the
+/// device. If another page has logged in here since, the record is not that session's any more.)
+pub(crate) fn keep_ended(kv: &dyn Kv, whose: Option<(&str, &str)>) -> bool {
+    let Saved::Record(mut record) = read(kv) else {
+        return false;
+    };
+    if whose.is_some_and(|whose| whose != (&*record.user, &*record.device)) {
+        return false;
     }
+    record.mark_ended();
+    // Smaller than before: it fits where the old one did.
+    record.write(kv).is_ok()
+}
+
+/// The stores of the saved session, if that has ended and `passphrase` is theirs: else another
+/// page has logged in here since. (On a new device, with stores of its own; or on the same one,
+/// which goes on with these, and it is that page which writes them now.)
+pub(crate) fn stores_of_ended(kv: &dyn Kv, passphrase: &str) -> Option<String> {
+    let Saved::Record(saved) = read(kv) else {
+        return None;
+    };
+    let its = kv.read(PASSPHRASE).ok()?.map(zeroize::Zeroizing::new)?;
+    let ended = saved.ended || saved.needs_reauth();
+    (ended && *its == *passphrase).then_some(saved.store)
 }
 
 /// Refreshed tokens of the running session (`user`, `device`) into its record
@@ -557,6 +579,7 @@ impl Record {
             ended: false,
             set_aside_at: None,
             queue_taken: None,
+            gives_drafts: false,
         }
     }
 
@@ -618,6 +641,7 @@ impl Record {
     pub(crate) fn mark_soft_logout(&mut self) {
         self.soft_logout = true;
         self.tokens = None;
+        self.gives_drafts = true;
     }
 
     /// The server ended the session: see [`Record::ended`].
@@ -626,6 +650,7 @@ impl Record {
         self.soft_logout = false;
         self.tokens = None;
         self.queue_taken = Some(false);
+        self.gives_drafts = true;
     }
 
     /// Refreshed tokens (or a renewed login's) of this session's account and device;
@@ -655,6 +680,7 @@ impl Record {
         }
         self.tokens = Some(tokens);
         self.soft_logout = false;
+        self.gives_drafts = false;
         true
     }
 
@@ -2184,7 +2210,7 @@ mod tests {
         oauth_record().write(&kv).unwrap();
         let running = serde_json::json!(["@alice:example.org", "DEVICEA", null]);
         assert_eq!(named(&kv), running);
-        keep_ended(&kv);
+        assert!(keep_ended(&kv, None));
         let ended = serde_json::json!(["@alice:example.org", "DEVICEA", true]);
         assert_eq!(named(&kv), ended);
     }
@@ -2201,7 +2227,10 @@ mod tests {
             let (record, _) = previous_keys(n);
             kv.set(&record, "x").unwrap();
         }
-        keep_ended(&kv);
+        // (Another page has logged in here since.)
+        assert!(!keep_ended(&kv, Some(("@alice:example.org", "ANOTHER"))));
+        assert!(!read_back(&kv).ended);
+        assert!(keep_ended(&kv, Some(("@alice:example.org", "DEVICEA"))));
         let ended = read_back(&kv);
         assert!(ended.ended && ended.tokens.is_none() && !ended.soft_logout);
         assert_eq!(kv.peek(PASSPHRASE).as_deref(), Some("passphrase"));
@@ -2235,8 +2264,34 @@ mod tests {
         let full = NoWrites(MemoryKv::default());
         oauth_record().write(&full.0).unwrap();
         full.0.set(PASSPHRASE, "passphrase").unwrap();
-        keep_ended(&full);
+        assert!(!keep_ended(&full, None));
         assert!(full.0.peek(RECORD).is_some() && full.0.peek(PASSPHRASE).is_some());
+    }
+
+    /// The last drafts of a session that has ended go into its own stores, as long as nobody has
+    /// logged in here since: neither into those of a new device, nor into its own once another page
+    /// has it again.
+    #[test]
+    fn the_stores_of_a_session_that_has_ended_are_nobodys_yet() {
+        let its = |kv: &MemoryKv| stores_of_ended(kv, "passphrase");
+        let ways: [fn(&mut Record); 2] = [Record::mark_ended, Record::mark_soft_logout];
+        for ends in ways {
+            let kv = MemoryKv::default();
+            assert_eq!(its(&kv), None);
+            let mut ended = oauth_record();
+            ends(&mut ended);
+            ended.write(&kv).unwrap();
+            assert_eq!(its(&kv), None);
+            kv.set(PASSPHRASE, "passphrase").unwrap();
+            assert_eq!(its(&kv).as_deref(), Some(STORE));
+            assert_eq!(stores_of_ended(&kv, "of the login before"), None);
+            // Another page has logged in the same device again.
+            oauth_record().write(&kv).unwrap();
+            assert_eq!(its(&kv), None);
+            ended.write(&kv).unwrap();
+            kv.fail_reading(PASSPHRASE);
+            assert_eq!(its(&kv), None);
+        }
     }
 
     /// A passphrase that cannot be read is not written over by a new login's (it could

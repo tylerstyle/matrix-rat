@@ -1532,15 +1532,16 @@ pub async fn save_tokens(
 /// without its tokens, with its passphrase (`record::keep_ended`), so its stores stay
 /// until a login sets them aside or a logout deletes them; a login by the browser left
 /// under way goes.
-pub async fn forget(_paths: &Paths, _target: Option<&ReauthTarget>) {
+pub async fn forget(_paths: &Paths, target: Option<&ReauthTarget>) -> bool {
     if is_browser_write_fenced() {
-        return;
+        return false;
     }
     let local = PageStorage::local();
-    if let Some(local) = local.as_ref() {
-        record::keep_ended(local);
-    }
+    let whose = target.map(|target| (&*target.user_id, &*target.device_id));
+    let marked = local.as_ref();
+    let marked = marked.is_some_and(|local| record::keep_ended(local, whose));
     forget_under_way(local.as_ref());
+    marked
 }
 
 /// Before the server is told of a logout: the record and the passphrase go, so that a
@@ -1610,6 +1611,10 @@ pub(in crate::matrix) struct LeftQueue {
     pub name: String,
     /// Its session ended in this build, not in an older one.
     pub ended_here: bool,
+    /// See [`record::Record::gives_drafts`].
+    pub gives_drafts: bool,
+    /// See [`old_logins::Queue::only_drafts`].
+    pub only_drafts: bool,
     queue: old_logins::Queue,
 }
 
@@ -1619,8 +1624,13 @@ pub(in crate::matrix) async fn left_queues(_paths: &Paths, user_id: &str) -> Vec
     let queues = queues.unwrap_or_default().into_iter();
     queues
         .map(|queue| LeftQueue {
-            name: queue.store.clone(),
+            name: match queue.only_drafts {
+                true => crate::matrix::waited::only_drafts_of(&queue.store),
+                false => queue.store.clone(),
+            },
             ended_here: queue.ended_here,
+            gives_drafts: queue.gives_drafts,
+            only_drafts: queue.only_drafts,
             queue,
         })
         .collect()
@@ -1637,17 +1647,19 @@ pub(in crate::matrix) async fn open_queue(
     open_state_store_of(&left.queue.store, passphrase).await
 }
 
-/// The state store of the session that is saved here, and only that. `None` if it is not there.
+/// The state store of the session that is saved here, if that is the one with this passphrase,
+/// and only that store. `None` if it is not there.
 pub(in crate::matrix) async fn open_state_store(
     _paths: &Paths,
     passphrase: &str,
 ) -> anyhow::Result<Option<std::sync::Arc<matrix_sdk_base::store::DynStateStore>>> {
-    let saved = PageStorage::local().map(|local| record::read(&local));
-    let Some(Saved::Record(saved)) = saved else {
-        return Err(anyhow!("the saved session cannot be read"));
+    let stores = PageStorage::local();
+    let stores = stores.and_then(|local| record::stores_of_ended(&local, passphrase));
+    let Some(stores) = stores else {
+        return Err(anyhow!("that session is not the saved one"));
     };
     let passphrase = zeroize::Zeroizing::new(passphrase.to_owned());
-    open_state_store_of(&saved.store, Ok(passphrase)).await
+    open_state_store_of(&stores, Ok(passphrase)).await
 }
 
 /// `store`: the name of the stores, which is that of its database, too.

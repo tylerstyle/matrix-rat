@@ -669,6 +669,7 @@ impl App {
                 | MatrixCmd::AskQueued { .. }
                 | MatrixCmd::SearchHistory { .. }
                 | MatrixCmd::SaveDraft { .. }
+                | MatrixCmd::KeepDrafts { .. }
                 | MatrixCmd::ForgetDrafts { .. }
                 | MatrixCmd::IgnoreUser { .. }
                 | MatrixCmd::UnignoreUser { .. }
@@ -987,6 +988,7 @@ mod tests {
         app.on_matrix(MatrixEvent::Queued {
             request: None,
             queued: crate::matrix::Queued::Nothing,
+            drafts: Vec::new(),
         });
         assert_eq!(app.logout_losses(), None);
         app.rooms[0].messages.push(Message {

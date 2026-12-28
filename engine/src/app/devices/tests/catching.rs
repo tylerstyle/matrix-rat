@@ -699,6 +699,7 @@ fn the_question_before_a_logout_says_that_messages_are_caught() {
         app.on_matrix(MatrixEvent::Queued {
             request: None,
             queued: crate::matrix::Queued::Nothing,
+            drafts: Vec::new(),
         });
         app.modal = Some(Modal::Settings(crate::modal::SettingsMenu::select_on(
             Setting::Logout,

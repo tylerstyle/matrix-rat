@@ -319,7 +319,11 @@ samples! {
     NewLogin => |_| vec![MatrixEvent::NewLogin];
     LoggedIn => |_| vec![MatrixEvent::LoggedIn { user_id: text(ME) }];
     EarlierStores => |_| vec![MatrixEvent::EarlierStores(2)];
-    DraftsCameBack => |_| vec![MatrixEvent::DraftsCameBack(Some(vec![(text("!waited:example.org"), None)]))];
+    DraftsCameBack => |_| vec![MatrixEvent::DraftsCameBack { places: Some(vec![(text("!waited:example.org"), None)]), note: Some(1) }];
+    DraftsKept => |_| vec![MatrixEvent::DraftsKept {
+        user_id: text(ME),
+        places: vec![(text("!waited:example.org"), None)],
+    }];
     Queued => |asked| {
         let request = asked.last(|command| match command {
             MatrixCmd::AskQueued { request } => Some(*request),
@@ -328,6 +332,7 @@ samples! {
         vec![MatrixEvent::Queued {
             request,
             queued: crate::matrix::Queued::Something(3),
+            drafts: vec![(text(OTHER_ROOM), None)],
         }]
     };
     LoggedOut => |_| vec![MatrixEvent::LoggedOut];
