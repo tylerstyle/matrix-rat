@@ -11,9 +11,7 @@ use matrix_sdk::ruma::api::client::profile::{AvatarUrl, DisplayName, get_profile
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::room::member::{MembershipState, SyncRoomMemberEvent};
-use matrix_sdk::ruma::events::room::power_levels::{
-    RoomPowerLevels, RoomPowerLevelsEventContent, RoomPowerLevelsSource, UserPowerLevel,
-};
+use matrix_sdk::ruma::events::room::power_levels::{RoomPowerLevels, UserPowerLevel};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedMxcUri, OwnedUserId, UserId};
 use matrix_sdk::sync::{RoomUpdates, State as SyncState};
@@ -22,6 +20,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{Notify, watch};
 
 use super::MatrixEvent;
+use super::creators::Made;
 use super::left::LeftRooms;
 use super::manage::{
     Failed, MemberRole, MemberStatus, RoomMember, build_member, changed, failed, numeric_level,
@@ -1356,20 +1355,19 @@ async fn fetch_single_member_state(room: &Room, target: &UserId) -> SingleMember
 /// member it has as it was (see [`super::late_members`]). Somebody just removed would stay a
 /// member here. The power levels go along, since a step may have changed them a moment ago.
 async fn member_on_server(room: &Room, target: &UserId) -> OnServer {
-    let levels = async {
-        let kind = StateEventType::RoomPowerLevels;
-        let content = on_server::state(room, kind, "", KEYS_TIMEOUT).await.ok()?;
-        let content = content.deserialize_as_unchecked::<RoomPowerLevelsEventContent>();
-        let source = RoomPowerLevelsSource::Original(content.ok()?);
-        let rules = room.clone_info().room_version_rules_or_default();
-        Some(RoomPowerLevels::new(
-            source,
-            &rules.authorization,
-            room.creators()?,
-        ))
+    let (member, levels, made) = tokio::join!(
+        fetch_single_member_state(room, target),
+        on_server::state(room, StateEventType::RoomPowerLevels, "", KEYS_TIMEOUT),
+        Made::of(room, KEYS_TIMEOUT),
+    );
+    let levels = || {
+        let content = levels.ok()?.deserialize_as_unchecked().ok()?;
+        Some(made?.levels(content))
     };
-    let (member, levels) = tokio::join!(fetch_single_member_state(room, target), levels);
-    OnServer { member, levels }
+    OnServer {
+        member,
+        levels: levels(),
+    }
 }
 
 /// The same where the server did not say it: from the store, or from the whole list of a small

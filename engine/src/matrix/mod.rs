@@ -17,6 +17,7 @@ mod chaos;
 mod collect;
 pub use channel::{MatrixEventRx, MatrixEventTx, matrix_event_channel};
 mod convert;
+mod creators;
 pub(crate) mod crypto_handle;
 mod dehydrated;
 #[cfg(all(test, not(target_family = "wasm")))]
