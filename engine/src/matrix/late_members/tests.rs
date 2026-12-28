@@ -228,6 +228,29 @@ async fn who_went_is_gone_from_the_list_the_next_message_is_encrypted_for() {
     assert_eq!(lists_asked_for(&server), 2);
 }
 
+/// What somebody is told who waits for it: the room, once somebody was saved, and not before.
+#[tokio::test]
+async fn who_waits_is_told_at_once_of_a_room_whose_people_changed() {
+    let (_server, room, late) = stage(true, 2, |_| {
+        fake::Reply::Json(list(&[(fake::ME, "join"), (BOB, "join")]))
+    })
+    .await;
+    let waits = tokio::spawn({
+        let late = late.clone();
+        async move { late.saved().await }
+    });
+    // Bob is in the store as the answer tells of him: there is nothing to save.
+    hear(&late, &room, &answer(&[member_event(BOB, "join")], &[])).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waits.is_finished());
+    hear(&late, &room, &answer(&[member_event(EVE, "invite")], &[])).await;
+    let told = tokio::time::timeout(Duration::from_secs(10), waits).await;
+    let told = told.expect("nobody was told").unwrap();
+    assert_eq!(told, HashSet::from([room.room_id().to_owned()]));
+    // Told once.
+    assert!(late.known().saved.is_empty());
+}
+
 /// The list was asked for before bob came, a message waits for it, and it arrives after him.
 /// The next message has a new one asked for: from the old one the SDK does not know that it is to
 /// follow bob's devices, and would ask for them with each message.
