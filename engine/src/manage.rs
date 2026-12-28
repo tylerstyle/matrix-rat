@@ -2811,6 +2811,9 @@ impl InfoPopup {
             return;
         }
         if !taken {
+            // An earlier one that the server takes counts again, even if its answer comes after
+            // the details were fetched anew. They may be older than somebody else's change then,
+            // until they are fetched the next time.
             self.suggested.remove(child_id);
             return;
         }

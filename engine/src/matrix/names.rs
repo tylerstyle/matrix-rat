@@ -92,6 +92,7 @@ fn bots(room: &Room) -> u64 {
 ///
 /// The SDK leaves out the room's bots, but only those it finds: among the `heroes`, or
 /// without any among the members in the store. So it may have left out any number of them.
+/// Somebody whose name is "2 people" is taken for a count, until the store was asked.
 fn only_counted(room: &Room, name: &RoomDisplayName) -> Option<u64> {
     let RoomDisplayName::Calculated(text) = name else {
         return None;
@@ -139,21 +140,16 @@ fn shown(user: &UserId, name: &str) -> String {
     if is_blank(&name) {
         sanitize_line(user.localpart())
     } else {
-        name
+        name.trim().to_owned()
     }
-}
-
-/// Whether `user` is somebody to call `room` after: neither us nor a bridge's bot.
-fn counts(room: &Room, user: &OwnedUserId) -> bool {
-    let service = room.service_members();
-    user != room.own_user_id() && !service.is_some_and(|members| members.contains(user))
 }
 
 /// Whom the account's list of direct chats has `room` with. It has no names, only ids.
 fn direct_with(room: &Room) -> Vec<(OwnedUserId, String)> {
+    let bots = room.service_members().unwrap_or_default();
     let people = room.direct_targets().into_iter();
     let people = people.filter_map(|person| person.into_user_id());
-    let people = people.filter(|user| counts(room, user));
+    let people = people.filter(|user| user != room.own_user_id() && !bots.contains(user));
     people
         .map(|user| {
             let name = shown(&user, "");
@@ -209,17 +205,17 @@ async fn by_members(room: &Room) -> Option<Read> {
     let mut read = Read::begun(room)?;
     let members = room.members(RoomMemberships::ACTIVE).await.ok()?;
     let bots = room.service_members().unwrap_or_default();
-    let bots = members.iter().filter(|it| bots.contains(it.user_id()));
-    let people = read.people.saturating_sub(bots.count() as u64);
-    let known: Vec<_> = members
-        .iter()
+    let (bots, people): (Vec<_>, Vec<_>) =
+        (members.iter()).partition(|member| bots.contains(member.user_id()));
+    let known: Vec<_> = people
+        .into_iter()
+        .filter(|member| member.user_id() != room.own_user_id())
         .map(|member| {
-            let user = member.user_id().to_owned();
-            let name = shown(&user, member.name());
-            (user, name)
+            let user = member.user_id();
+            (user.to_owned(), shown(user, member.name()))
         })
-        .filter(|(user, _)| counts(room, user))
         .collect();
+    let people = read.people.saturating_sub(bots.len() as u64);
     if !known.is_empty() {
         read.name = Some(called_after(known, people).to_string());
     }
@@ -499,7 +495,7 @@ mod tests {
         assert_eq!(sdk(&chat).as_deref(), Some("2 people"));
         assert_eq!(sdk(&group).as_deref(), Some("3 people"));
         assert_eq!(room_name(&chat).await, "Bob Rat");
-        assert_eq!(room_name(&group).await, "Carl , dora");
+        assert_eq!(room_name(&group).await, "Carl, dora");
         // Nothing that was read here is written into the SDK's own.
         assert_eq!(sdk(&chat).as_deref(), Some("2 people"));
     }
@@ -529,7 +525,7 @@ mod tests {
         assert_eq!(names.of(&rooms[1]), "3 people");
         assert!(reads(&mut names).await && reads(&mut names).await);
         assert_eq!(names.of(&rooms[0]), "Bob Rat");
-        assert_eq!(names.of(&rooms[1]), "Carl , dora");
+        assert_eq!(names.of(&rooms[1]), "Carl, dora");
         // A list of members that is fetched anew may have somebody else.
         rooms[0].mark_members_missing();
         names.look(all(), true);
