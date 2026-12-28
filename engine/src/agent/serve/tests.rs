@@ -583,6 +583,11 @@ async fn a_key_goes_with_its_message_and_with_no_other() {
     for (with, bytes) in [(with, b"abd"), (captioned, b"abc"), (answering, b"abc")] {
         refused.push(give(&socket, ROOM, with, file(bytes)).await.map(drop));
     }
+    let renamed = Taken {
+        name: "b.txt".into(),
+        bytes: b"abc".to_vec(),
+    };
+    refused.push(give(&socket, ROOM, with, renamed).await.map(drop));
     for (n, refused) in refused.into_iter().enumerate() {
         let refusal = refusal(refused);
         assert_eq!(refusal.code, Code::BadRequest, "{n}");

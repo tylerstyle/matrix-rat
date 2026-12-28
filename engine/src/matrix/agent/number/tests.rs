@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_sdk::Room;
-use matrix_sdk::ruma::{UserId, room_id};
-use serde_json::json;
+use matrix_sdk::ruma::{EventId, UserId, room_id};
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use super::super::tests::{agent_of, next};
@@ -190,6 +190,27 @@ async fn count(room: &Room, sender: &UserId) -> usize {
     events.count()
 }
 
+/// Where the file of the message `id` lies, as soon as the message can be read.
+async fn address(room: &Room, id: &str) -> String {
+    let id = EventId::parse(id).unwrap();
+    let readable = async {
+        loop {
+            if let Ok(event) = room.event(&id, None).await {
+                let event: Value = serde_json::from_str(event.raw().json().get()).unwrap();
+                let content = &event["content"];
+                let url = content["url"].as_str().or(content["file"]["url"].as_str());
+                if let Some(url) = url {
+                    return url.to_owned();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), readable)
+        .await
+        .expect("the person can read it")
+}
+
 /// Two servers go about it in two ways: this runs against each of them. A person looks
 /// into the room and counts.
 #[tokio::test]
@@ -287,8 +308,11 @@ async fn a_server_has_what_came_twice_with_one_key_once() {
             ..With::default()
         };
         let (_, one) = give(socket, id, with, list()).await.unwrap();
+        let uploaded = address(room, &one).await;
         let (_, two) = give(socket, id, with, list()).await.unwrap();
         assert_eq!(one, two);
+        // It was uploaded again, and the message names the first upload.
+        assert_eq!(address(room, &one).await, uploaded);
         assert_eq!(count(room, &account_id).await, 7);
 
         // The second try comes while the first is still on its way.
