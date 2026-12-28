@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, UserId};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
 use matrix_sdk::{RoomDisplayName, RoomHero, RoomMemberships, RoomState};
 use matrix_sdk_base::Room;
 use matrix_sdk_ui::eyeball_im::Vector;
@@ -172,6 +172,8 @@ struct Read {
     whole: bool,
     /// What the room is called after its members, if any of them is known.
     name: Option<String>,
+    /// The last try to read it came to nothing. The name is the one from before.
+    failed: bool,
 }
 
 impl Read {
@@ -185,6 +187,7 @@ impl Read {
             people,
             whole: room.are_members_synced(),
             name: None,
+            failed: false,
         })
     }
 
@@ -200,12 +203,11 @@ impl Read {
     }
 }
 
-/// What `room` is called after its members, as far as the store has them.
+/// What `room` is called after its members, as far as the store has them; `None` if they could
+/// not be read, or if the store has nothing to add to the room's name.
 async fn by_members(room: &Room) -> Option<Read> {
     let mut read = Read::begun(room)?;
-    let Ok(members) = room.members(RoomMemberships::ACTIVE).await else {
-        return Some(read);
-    };
+    let members = room.members(RoomMemberships::ACTIVE).await.ok()?;
     let bots = room.service_members().unwrap_or_default();
     let bots = members.iter().filter(|it| bots.contains(it.user_id()));
     let people = read.people.saturating_sub(bots.count() as u64);
@@ -222,6 +224,15 @@ async fn by_members(room: &Room) -> Option<Read> {
         read.name = Some(called_after(known, people).to_string());
     }
     Some(read)
+}
+
+/// What came of reading the room `id` by `read`: nothing either if that panicked.
+async fn answered(
+    id: OwnedRoomId,
+    read: impl Future<Output = Option<Read>>,
+) -> (OwnedRoomId, Option<Read>) {
+    let read = crate::crash::catch_unwind_future(read).await;
+    (id, read.ok().flatten())
 }
 
 /// The rooms of the list `rooms`, without those that the user left here.
@@ -270,8 +281,9 @@ impl Names {
     }
 
     /// Has the names read that the store can tell by now, those of the first `rooms` first.
-    /// `news`: something of the rooms has changed, so one that the store could not tell is
-    /// read again, and one that the SDK goes on counting because the server names a bot.
+    /// `news`: something of the rooms has changed, so one that the store could not tell or
+    /// that failed is read again, and one that the SDK goes on counting because the server
+    /// names a bot.
     pub fn look<'a>(&mut self, rooms: impl Iterator<Item = &'a Room>, news: bool) {
         let mut before = std::mem::take(&mut self.read);
         let told = std::mem::take(&mut self.again);
@@ -281,7 +293,8 @@ impl Names {
             };
             let id = room.room_id();
             let read = before.remove(id).filter(|read| read.stands(&now));
-            let unsure = |read: &Read| (read.name.is_none() && now.whole) || bots(room) > 0;
+            let unsure =
+                |read: &Read| read.failed || (read.name.is_none() && now.whole) || bots(room) > 0;
             let again = told.contains(id) || (news && read.as_ref().is_some_and(unsure));
             // (With the list of members there may be more of them than were known without.)
             let done = |read: &Read| read.whole || !now.whole;
@@ -302,10 +315,19 @@ impl Names {
             let id = id.to_owned();
             self.asked.insert(id.clone(), now);
             let room = room.clone();
-            self.reading.spawn(async move {
-                let read = crate::crash::catch_unwind_future(by_members(&room)).await;
-                (id, read.ok().flatten())
-            });
+            self.reading
+                .spawn(answered(id, async move { by_members(&room).await }));
+        }
+    }
+
+    /// What is known of the room `id` now that it could not be read as it was `asked` for:
+    /// the name from before, if as many were in the room then.
+    fn unread(&self, id: &RoomId, asked: Read) -> Read {
+        let before = self.read.get(id).filter(|before| before.stands(&asked));
+        Read {
+            name: before.and_then(|before| before.name.clone()),
+            failed: true,
+            ..asked
         }
     }
 
@@ -319,7 +341,7 @@ impl Names {
         if let Some(Ok((id, read))) = self.reading.join_next().await
             && let Some(asked) = self.asked.remove(&id)
         {
-            let read = read.unwrap_or(asked);
+            let read = read.unwrap_or_else(|| self.unread(&id, asked));
             let before = self.read.get(&id).filter(|before| before.stands(&read));
             let before = before.map_or_else(|| read.by_the_sdk.to_string(), Read::shows);
             found = before != read.shows();
@@ -328,7 +350,10 @@ impl Names {
         // Whoever ended without an answer does not say for which room: that is known once
         // the others are through. It is asked for again when there is news.
         if self.reading.is_empty() {
-            self.read.extend(self.asked.drain());
+            for (id, asked) in std::mem::take(&mut self.asked) {
+                let read = self.unread(&id, asked);
+                self.read.insert(id, read);
+            }
         }
         found
     }
@@ -342,7 +367,6 @@ mod tests {
 
     use matrix_sdk::Client;
     use matrix_sdk::config::SyncSettings;
-    use matrix_sdk::ruma::RoomId;
     use matrix_sdk::ruma::api::client::membership::leave_room;
     use matrix_sdk::ruma::events::StateEventType;
     use serde_json::{Value, json};
@@ -734,6 +758,77 @@ mod tests {
         }
         assert_eq!(names.of(&rooms[0]), "Carla");
         assert_eq!(names.of(&rooms[1]), "Carla, dora");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_that_is_known_stays_while_the_store_cannot_be_read() {
+        let (_server, client) = two_rooms().await;
+        let chat = room(&client, CHAT);
+        chat.sync_members().await.unwrap();
+        let told = || Saved {
+            rooms: HashSet::from([chat.room_id().to_owned()]),
+            others: false,
+        };
+        let once = || std::iter::once(&*chat);
+        let mut names = Names::default();
+        names.look(once(), true);
+        assert!(reads(&mut names).await);
+        assert_eq!(names.of(&chat), "Bob Rat");
+
+        // The store files an event that it cannot read, and stumbles over it from then on.
+        let broken = fake::state("m.room.member", BOB, json!({ "membership": 5 }));
+        save(&chat, vec![broken]).await;
+        assert!(chat.members(RoomMemberships::ACTIVE).await.is_err());
+        names.told(told());
+        names.look(once(), false);
+        assert!(!reads(&mut names).await, "nothing new to show");
+        assert_eq!(names.of(&chat), "Bob Rat");
+        // It is tried again, not over and over but when there is news.
+        names.look(once(), false);
+        assert!(names.asked.is_empty());
+        save(&chat, vec![member(BOB, "invite", "Bobby")]).await;
+        names.look(once(), true);
+        assert!(reads(&mut names).await);
+        assert_eq!(names.of(&chat), "Bobby");
+        names.look(once(), true);
+        assert!(names.asked.is_empty());
+
+        // The store can be read, and nobody is there: the name goes.
+        save(&chat, vec![member(BOB, "leave", "Bobby")]).await;
+        names.told(told());
+        names.look(once(), false);
+        assert!(reads(&mut names).await);
+        assert_eq!(names.of(&chat), "bob");
+    }
+
+    /// Whether the reading panicked, or its task was gone before it could say for which room.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_that_is_known_stays_when_reading_it_again_breaks_off() {
+        let (_server, client) = two_rooms().await;
+        let chat = room(&client, CHAT);
+        chat.sync_members().await.unwrap();
+        let once = || std::iter::once(&*chat);
+        let mut shown = Vec::new();
+        for panics in [true, false] {
+            let mut names = Names::default();
+            names.look(once(), true);
+            assert!(reads(&mut names).await);
+            let id = chat.room_id().to_owned();
+            let now = Read::begun(&chat).unwrap();
+            names.asked.insert(id.clone(), now);
+            if panics {
+                names.reading.spawn(answered(id, async { panic!() }));
+            } else {
+                names.reading.spawn(std::future::pending()).abort();
+            }
+            reads(&mut names).await;
+            shown.push(names.of(&chat));
+            names.look(once(), false);
+            assert!(names.asked.is_empty());
+            names.look(once(), true);
+            assert_eq!(names.asked.len(), 1);
+        }
+        assert_eq!(shown, ["Bob Rat", "Bob Rat"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
