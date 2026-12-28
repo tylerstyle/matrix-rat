@@ -81,10 +81,12 @@ pub(super) struct LateMembers {
     /// The room list of the session, and until when something sent past the send queues
     /// waits for it (see [`Self::before_sending`]).
     list: Option<(Arc<RoomListService>, Instant)>,
-    /// Held while a room is looked at for something that is to be queued.
-    turn: Arc<tokio::sync::Mutex<()>>,
     /// Somebody was saved ([`Self::saved`]).
     news: Arc<tokio::sync::Notify>,
+    /// How long the next that looked at a room waits before it goes on into the send queue
+    /// ([`Self::hold_next`]).
+    #[cfg(test)]
+    holds: Arc<Mutex<Option<Duration>>>,
 }
 
 #[derive(Default)]
@@ -243,9 +245,26 @@ impl LateMembers {
             known: Arc::default(),
             fenced,
             list: Some((list, Instant::now() + patience)),
-            turn: Arc::default(),
             news: Arc::default(),
+            #[cfg(test)]
+            holds: Arc::default(),
         }
+    }
+
+    /// For a worker with this write fence, and no room list.
+    #[cfg(test)]
+    pub(super) fn fenced_by(fenced: Arc<AtomicBool>) -> Self {
+        Self {
+            fenced,
+            ..Self::default()
+        }
+    }
+
+    /// Has the next that is to be queued wait for `long` between its look at the room and the
+    /// send queue, where whatever is written after it could overtake it.
+    #[cfg(test)]
+    pub(super) fn hold_next(&self, long: Duration) {
+        *self.holds.lock().unwrap() = Some(long);
     }
 
     fn known(&self) -> MutexGuard<'_, Known> {
@@ -394,7 +413,7 @@ impl LateMembers {
         }
     }
 
-    fn is_fenced(&self) -> bool {
+    pub(super) fn is_fenced(&self) -> bool {
         self.fenced.load(Ordering::SeqCst) || super::is_browser_write_fenced_any()
     }
 
@@ -586,14 +605,20 @@ impl LateMembers {
     /// the sync) it does not go out yet, and is looked at once more before it does
     /// (`send_retry::Starter`).
     ///
-    /// One after the other: a look at a big room takes a moment, and what is written next must
-    /// not overtake what waits for it.
+    /// A look at a big room takes a moment. That nothing written next overtakes what waits for it is
+    /// up to `lanes`.
     pub(super) async fn before_queueing(&self, room: &Room) {
-        let _turn = self.turn.lock().await;
         self.compare(room).await;
         // (Asked after that: the queues may have been started meanwhile.)
         if room.send_queue().is_enabled() {
             self.ask_without_the_room_list(room).await;
+        }
+        #[cfg(test)]
+        {
+            let held = self.holds.lock().unwrap().take();
+            if let Some(long) = held {
+                rt::sleep(long).await;
+            }
         }
     }
 

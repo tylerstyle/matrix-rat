@@ -157,7 +157,6 @@ pub fn bytes_name(name: &str) -> String {
     }
 }
 
-#[cfg(any(not(target_family = "wasm"), test))]
 fn display_name(path: &Path) -> String {
     let name = path
         .file_name()
@@ -177,7 +176,6 @@ pub(crate) fn told_name(name: &str) -> String {
 }
 
 /// [`told_name`] of `source`.
-#[cfg(not(target_family = "wasm"))]
 pub(crate) fn told_name_of(source: &Source) -> String {
     told_name(&match source {
         Source::Path(path) => display_name(path),
@@ -3102,7 +3100,7 @@ pub(crate) mod tests {
             if name != "by its type" {
                 let path = scratch.file(name, &bytes);
                 ways.push(prepare(&path, Metadata::Remove, None));
-                let looked = can_be_cleaned(&path, None, || true, |_| true);
+                let looked = can_be_cleaned(&path, None, || true, |_| true, || true);
                 assert_eq!(looked, Err(NotReady::Metadata(name.to_owned())));
             }
             for refused in ways {

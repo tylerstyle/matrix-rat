@@ -211,8 +211,9 @@ impl App {
             false => self.queued.said,
         };
         match said {
-            // Not in the queue yet, and in no number.
-            _ if self.sends_out() => Queued::Something(0),
+            // Not in the queue yet, and in no number. (Nor a change that comes back into the
+            // message box.)
+            _ if self.sends_out() || self.edits.any() => Queued::Something(0),
             Queued::Something(_) => said,
             _ if here => Queued::Something(0),
             // Of a room that is not open the app has what it saw there last.

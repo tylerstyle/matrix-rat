@@ -32,14 +32,17 @@ use matrix_sdk::Client;
 use matrix_sdk::encryption::MediaEncryptionInfo;
 use matrix_sdk::ruma::events::room::message::{
     AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent,
-    ImageMessageEventContent, MessageType, RoomMessageEventContent, TextMessageEventContent,
-    VideoInfo, VideoMessageEventContent,
+    ImageMessageEventContent, MessageType, RoomMessageEventContentWithoutRelation,
+    TextMessageEventContent, VideoInfo, VideoMessageEventContent,
 };
 use matrix_sdk::ruma::events::room::{EncryptedFile, ImageInfo, MediaSource, ThumbnailInfo};
-use matrix_sdk::ruma::{EventId, OwnedMxcUri, UInt};
+use matrix_sdk::ruma::{OwnedMxcUri, UInt};
 use matrix_sdk_base::crypto::AttachmentEncryptor;
 use matrix_sdk_ui::timeline::Timeline;
+use tokio::sync::oneshot;
 
+use super::lanes::{Answer, Lanes, Rest, Turn};
+use super::rooms::to_send::placed;
 use super::{MatrixEvent, on_server};
 use crate::files::PickedFile;
 use crate::format::Outgoing;
@@ -183,6 +186,10 @@ pub enum BigUploadState {
     /// the same whether it was still waiting or already on its way, and one on its way
     /// is sent and then deleted, which the room sees.
     Cancelled { sent: bool },
+    /// The session ended while the message about it was being handed to the send queue, and
+    /// that took too long to wait for: if the queue has it, it goes out at the next start.
+    /// Also the answer to a cancel that came meanwhile.
+    Unsure,
 }
 
 /// Hand-written: a reason may be the server's words.
@@ -194,8 +201,18 @@ impl std::fmt::Debug for BigUploadState {
             Self::Sent => f.write_str("Sent"),
             Self::Failed(_) => f.write_str("Failed"),
             Self::Cancelled { sent } => write!(f, "Cancelled(sent: {sent})"),
+            Self::Unsure => f.write_str("Unsure"),
         }
     }
+}
+
+/// Says that the upload numbered `upload` is at `state`.
+fn update(upload: u64, attempt: u32, state: BigUploadState) -> MatrixEvent {
+    MatrixEvent::BigUpload(BigUploadUpdate {
+        upload,
+        attempt,
+        state,
+    })
 }
 
 /// The big uploads of the session.
@@ -208,8 +225,6 @@ pub struct BigUploads {
     /// is in the send queue is kept after its task ended, for a cancel that crossed the
     /// news of it on its way to the app.
     running: HashMap<u64, Running>,
-    /// Looks at a room's list of members before the message about a file is queued there.
-    late_members: super::late_members::LateMembers,
 }
 
 /// An upload of the session.
@@ -217,6 +232,21 @@ struct Running {
     attempt: u32,
     task: rt::AbortHandle,
     control: Arc<Control>,
+    /// Of its message, in the lane of its room.
+    rest: Rest,
+}
+
+impl Running {
+    /// Stops it, if that still can be done, and says whether its message went to the send queue
+    /// (see [`Control::cancel`]). It does not wait in its lane any longer, nor holds it up.
+    fn stop(&self, lanes: &Lanes) -> Option<bool> {
+        let sent = self.control.cancel()?;
+        if !sent {
+            self.task.abort();
+            lanes.take_out(&self.rest);
+        }
+        Some(sent)
+    }
 }
 
 impl BigUploads {
@@ -227,31 +257,26 @@ impl BigUploads {
             events,
             tasks: JoinSet::new(),
             running: HashMap::new(),
-            late_members: Default::default(),
         }
-    }
-
-    pub(super) fn set_late_members(&mut self, late_members: super::late_members::LateMembers) {
-        self.late_members = late_members;
     }
 
     /// Starts an upload into `timeline` (the room's, or the thread's the command was
     /// for). Another attempt at the same one stops what may be left of the last. It is
     /// noted as under way before this returns: a cancel, which the worker takes after
     /// it, then always finds the note to remove (noted by the upload's task, the note
-    /// could come after the cancel, and stay).
-    pub async fn start(&mut self, command: Started, timeline: Arc<Timeline>) {
+    /// could come after the cancel, and stay). In `lanes` the message about the file waits for what
+    /// was sent in its room before.
+    pub(super) async fn start(&mut self, command: Started, timeline: Arc<Timeline>, lanes: Lanes) {
         while self.tasks.try_join_next().is_some() {}
         self.running.retain(|_, running| {
             !running.task.is_finished() || running.control.step() == Step::Queued
         });
         if let Some(earlier) = self.running.remove(&command.upload) {
-            earlier.task.abort();
+            earlier.stop(&lanes);
         }
         let client = self.client.clone();
         let events = self.events.clone();
         let under_way = self.under_way.clone();
-        let late_members = self.late_members.clone();
         let (upload, attempt) = (command.upload, command.attempt);
         under_way
             .note(Noted {
@@ -260,33 +285,43 @@ impl BigUploads {
                 name: noted_name(command.file.name()),
                 size: command.file.size(),
                 waiting: false,
+                handed: false,
             })
             .await;
         let control = Arc::new(Control::default());
+        let rest = Rest::of(1);
         let task = self.tasks.spawn({
-            let control = Arc::clone(&control);
+            let (control, rest) = (Arc::clone(&control), rest.clone());
             async move {
                 let tell = |state| {
-                    let _ = events.send(MatrixEvent::BigUpload(BigUploadUpdate {
-                        upload,
-                        attempt,
-                        state,
-                    }));
+                    let _ = events.send(update(upload, attempt, state));
                 };
-                let ready = || late_members.before_queueing(timeline.room());
-                let outcome = send(&client, &timeline, command, &tell, &control, ready).await;
-                if let Some(state) = control.end(outcome) {
-                    // Sent or cancelled: nothing is left to tell at the next start. One
-                    // that failed stays noted: its page may still go before it is tried
-                    // again or put away. Told first: the task may be stopped while the
-                    // note is written (the session's end then forgets the note of one
-                    // whose message is in the send queue, `Self::stop`, and writes again
-                    // what a write cut short left out, `Notes::unwritten`).
-                    let done = !matches!(state, BigUploadState::Failed(_));
-                    tell(state);
-                    if done {
+                let ended = send(
+                    &client,
+                    &timeline,
+                    command,
+                    &tell,
+                    (&control, rest),
+                    (&lanes, &events, &under_way),
+                )
+                .await;
+                let told = ended.unwrap_or_else(|reason| {
+                    let state = control.end(Err(reason))?;
+                    tell(state.clone());
+                    Some(state)
+                });
+                // Told first: the task may be stopped while the note is written (the
+                // session's end then forgets the note of one whose message is in the send
+                // queue, `Self::stop`, and writes again what a write cut short left out,
+                // `Notes::unwritten`).
+                match told {
+                    // Nothing is left to tell at the next start.
+                    Some(BigUploadState::Sent | BigUploadState::Cancelled { .. }) => {
                         under_way.forget(upload).await;
                     }
+                    // Its page may still go before it is tried again or put away.
+                    Some(_) => under_way.handed(upload, false).await,
+                    None => {}
                 }
             }
         });
@@ -296,6 +331,7 @@ impl BigUploads {
                 attempt,
                 task,
                 control,
+                rest,
             },
         );
     }
@@ -303,11 +339,8 @@ impl BigUploads {
     /// Answers a start that could not even begin.
     pub fn refuse(&self, upload: u64, attempt: u32, reason: &str) {
         tracing::warn!("a big upload could not start");
-        let _ = self.events.send(MatrixEvent::BigUpload(BigUploadUpdate {
-            upload,
-            attempt,
-            state: BigUploadState::Failed(reason.to_owned()),
-        }));
+        let failed = BigUploadState::Failed(reason.to_owned());
+        let _ = self.events.send(update(upload, attempt, failed));
     }
 
     /// Stops the upload numbered `upload` if its message is not in the send queue yet:
@@ -315,19 +348,16 @@ impl BigUploads {
     /// sent. Answers whether its message went to the queue; for one whose message is
     /// being handed to it right now, its task answers once that is done. Either way the
     /// user is done with it: it is no longer noted as under way.
-    pub async fn cancel(&mut self, upload: u64) {
+    pub(super) async fn cancel(&mut self, upload: u64, lanes: &Lanes) {
         let Some(running) = self.running.get(&upload) else {
             // Never started, or ended without a message (a failed one put away).
             self.cancelled(upload, 0, false);
             self.under_way.forget(upload).await;
             return;
         };
-        let Some(sent) = running.control.cancel() else {
+        let Some(sent) = running.stop(lanes) else {
             return;
         };
-        if !sent {
-            running.task.abort();
-        }
         let attempt = running.attempt;
         self.running.remove(&upload);
         self.cancelled(upload, attempt, sent);
@@ -345,6 +375,7 @@ impl BigUploads {
                 name: noted_name(&file.name),
                 size: file.size,
                 waiting: true,
+                handed: false,
             })
             .collect();
         self.under_way.note_all(noted).await;
@@ -401,11 +432,8 @@ impl BigUploads {
     }
 
     fn cancelled(&self, upload: u64, attempt: u32, sent: bool) {
-        let _ = self.events.send(MatrixEvent::BigUpload(BigUploadUpdate {
-            upload,
-            attempt,
-            state: BigUploadState::Cancelled { sent },
-        }));
+        let cancelled = BigUploadState::Cancelled { sent };
+        let _ = self.events.send(update(upload, attempt, cancelled));
     }
 
     /// At the end of the session: every upload stops, nothing more is sent. Those not
@@ -413,9 +441,8 @@ impl BigUploads {
     /// queue already goes out: its note goes, also where its task, stopped now, had not
     /// removed it yet. One whose message is being handed to the send queue right now may
     /// be in it already: it is given [`QUEUEING_WAIT`] to learn whether it is. What is
-    /// still being handed over then is stopped, and stays noted: if it reached the queue
-    /// all the same, it goes out at the next login and is told as not sent (the window
-    /// that remains, for a store that takes that long to write).
+    /// still being handed over then is given up ([`BigUploadState::Unsure`]), and stays
+    /// noted: the next start says of it, too, that it may have been sent.
     pub async fn stop(&mut self) {
         let handing = async {
             while self
@@ -435,7 +462,8 @@ impl BigUploads {
             .collect();
         self.running.clear();
         self.tasks.abort_all();
-        self.under_way.forget_all(&queued).await;
+        // (It may be the store that is slow, or stuck.)
+        let _ = rt::timeout(QUEUEING_WAIT, self.under_way.forget_all(&queued)).await;
     }
 
     /// The uploads noted as under way, by number and name, as they are right now.
@@ -530,8 +558,21 @@ impl Control {
         }
     }
 
-    /// The task's end, `outcome` as `send` had it: what to tell the app, if anything is
-    /// left to tell (nothing after a cancel that stopped it).
+    /// The lane ended without a word on what became of the message: whether it was being handed
+    /// over then. (The app has been told that it may be in the queue.)
+    fn unsure(&self) -> bool {
+        let Ok(mut step) = self.0.lock() else {
+            return false;
+        };
+        let unsure = matches!(*step, Step::Queueing { .. });
+        if unsure {
+            *step = Step::Ended;
+        }
+        unsure
+    }
+
+    /// The upload's end, with `outcome`: what to tell the app, if anything is left to tell
+    /// (nothing after a cancel that stopped it).
     fn end(&self, outcome: Result<(), String>) -> Option<BigUploadState> {
         let Ok(mut step) = self.0.lock() else {
             return None;
@@ -588,6 +629,9 @@ struct Noted {
     /// without it is of an upload that started.
     #[serde(default)]
     waiting: bool,
+    /// The message about it was being handed to the send queue: it may have been sent.
+    #[serde(default)]
+    handed: bool,
 }
 
 /// A big upload that a closed or killed page cut off: the room it was going to, and the
@@ -599,6 +643,8 @@ pub struct Interrupted {
     pub size: u64,
     /// It was waiting its turn and never started: a file, not an upload cut off.
     pub waiting: bool,
+    /// Its message may be in the send queue, and goes out then.
+    pub maybe_sent: bool,
 }
 
 /// Hand-written: the room and the name are the user's.
@@ -696,6 +742,17 @@ impl UnderWay {
             notes.all.push(noted);
         }
         self.write(&mut notes).await;
+    }
+
+    /// The message about the upload numbered `upload` is being handed to the send queue
+    /// (`handed`), or did not get there.
+    async fn handed(&self, upload: u64, handed: bool) {
+        let mut notes = self.noted.lock().await;
+        let mut all = notes.all.iter_mut();
+        if let Some(noted) = all.find(|other| other.upload == upload && other.handed != handed) {
+            noted.handed = handed;
+            self.write(&mut notes).await;
+        }
     }
 
     /// The upload numbered `upload` is no longer under way.
@@ -850,6 +907,7 @@ pub async fn take_interrupted(client: &Client, fence: &AtomicBool) -> (Vec<Inter
             name: noted_name(&noted.name),
             size: noted.size,
             waiting: noted.waiting,
+            maybe_sent: noted.handed,
         })
         .collect();
     (interrupted, more)
@@ -933,29 +991,26 @@ pub struct Started {
     pub attempt: u32,
     pub file: PickedFile,
     pub caption: Option<Outgoing>,
+    /// The thread it goes to, if it is not the room itself.
+    pub thread: Option<String>,
     pub reply_to: Option<String>,
     pub metadata: Metadata,
 }
 
-/// Uploads the file and hands the message about it to the send queue, after `ready`; or why not.
+/// Uploads the file and hands the message about it to the send queue, in the lane of its room;
+/// or why not. What became of the message in the lane has been told by then, and is the answer.
 async fn send(
     client: &Client,
-    timeline: &Timeline,
+    timeline: &Arc<Timeline>,
     command: Started,
     tell: &impl Fn(BigUploadState),
-    control: &Control,
-    ready: impl AsyncFnOnce(),
-) -> Result<(), String> {
+    (control, rest): (&Arc<Control>, Rest),
+    (lanes, events, under_way): (&Lanes, &crate::matrix::MatrixEventTx, &UnderWay),
+) -> Result<Option<BigUploadState>, String> {
     let room = timeline.room();
     if room.state() != matrix_sdk::RoomState::Joined {
         return Err("you are not in this room".to_owned());
     }
-    let reply_to = command
-        .reply_to
-        .as_deref()
-        .map(EventId::parse)
-        .transpose()
-        .map_err(|_| "the message it answers is not known".to_owned())?;
     // (Asked of a room that was joined just now. The file stays, to be sent again.)
     let encrypted = on_server::encrypted(room)
         .await
@@ -1008,7 +1063,7 @@ async fn send(
         .caption
         .map(super::upload::caption_content)
         .unwrap_or((None, None));
-    let mut content = RoomMessageEventContent::new(message_type(
+    let mut content = RoomMessageEventContentWithoutRelation::new(message_type(
         &gathered.big,
         gathered.size,
         source,
@@ -1018,23 +1073,60 @@ async fn send(
     if let Some(mentions) = mentions {
         content = content.add_mentions(mentions);
     }
-    ready().await;
-    // From here it goes: a cancel that comes now is answered once it is in the queue.
-    if !control.begin_queueing() {
-        return Err("cancelled".to_owned());
-    }
-    let queued = match reply_to {
-        Some(event_id) => timeline
-            .send_reply(content.into(), event_id)
-            .await
-            .map(drop),
-        None => timeline.send(content.into()).await.map(drop),
+    let (upload, attempt) = (command.upload, command.attempt);
+    let (queued, was_queued) = oneshot::channel();
+    let piece = {
+        let (timeline, control) = (Arc::clone(timeline), Arc::clone(control));
+        let under_way = under_way.clone();
+        let (thread, reply_to) = (command.thread.clone(), command.reply_to);
+        move |mut turn: Turn, mut answer: Answer| async move {
+            let content = placed(&timeline, thread.as_deref(), content, reply_to.as_deref());
+            let content = match turn.load("the message you answer", content).await {
+                Some(Ok(content)) => content,
+                Some(Err(err)) => {
+                    let _ = queued.send(Err(format!("{err:#}")));
+                    return;
+                }
+                None => return,
+            };
+            let queue = async {
+                // From here it goes: a cancel that comes now is answered once it is in the
+                // queue.
+                if !control.begin_queueing() {
+                    return Err("cancelled".to_owned());
+                }
+                // First, as the page may be closed or killed in the middle of it.
+                under_way.handed(upload, true).await;
+                let queued = timeline.send(content.into()).await;
+                queued.map(drop).map_err(|err| {
+                    tracing::warn!(why = %logsafe::kind(&err), "could not queue the message about a big file");
+                    NOT_QUEUED.to_owned()
+                })
+            };
+            if let Some(outcome) = turn.write(timeline.room(), &mut answer, queue).await {
+                // Told here: the upload's own task is gone where the worker has crashed meanwhile.
+                let state = control.end(outcome);
+                match state.clone() {
+                    Some(state) => answer.give(update(upload, attempt, state)),
+                    None => answer.done(),
+                }
+                let _ = queued.send(Ok(state));
+            }
+        }
     };
-    queued.map_err(|err| {
-        tracing::warn!(why = %logsafe::kind(&err), "could not queue the message about a big file");
-        "the message about it could not be queued".to_owned()
-    })
+    let unsure = move || update(upload, attempt, BigUploadState::Unsure);
+    let answer = Answer::elsewhere_or(events.clone(), unsure);
+    lanes.push(room.room_id(), command.thread, rest, answer, piece);
+    match was_queued.await {
+        Ok(ended) => ended,
+        Err(_) if control.unsure() => Ok(None),
+        // The session stopped before its turn came, or the room was left.
+        Err(_) => Err(NOT_QUEUED.to_owned()),
+    }
 }
+
+/// Why a file that was uploaded was not sent all the same.
+const NOT_QUEUED: &str = "the message about it could not be queued";
 
 /// Uploads what `io` gathered; a session the server does not accept is renewed once
 /// (where it can be: `refresh_access_token`) and the upload tried again.
@@ -1580,6 +1672,7 @@ mod tests {
     use std::io::Cursor;
 
     use futures::executor::block_on;
+    use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
     use matrix_sdk_base::crypto::AttachmentDecryptor;
 
     use super::*;
@@ -2400,16 +2493,18 @@ mod tests {
                 requests.iter().filter(|r| r.path.contains(what)).count()
             };
             let (events, mut told) = crate::matrix::matrix_event_channel();
+            let lanes = Lanes::new(events.clone(), Default::default(), Default::default());
             let mut uploads = BigUploads::new(client, events);
             let file = Started {
                 upload: 1,
                 attempt: 1,
                 file: picked("a.bin", "", &noise(5_000)),
                 caption: None,
+                thread: None,
                 reply_to: None,
                 metadata: Metadata::Keep,
             };
-            uploads.start(file, timeline).await;
+            uploads.start(file, timeline, lanes).await;
             let end = async {
                 loop {
                     let event = told.recv().await.expect("the worker goes on");
@@ -2474,6 +2569,7 @@ mod tests {
                     attempt: 2,
                     task,
                     control,
+                    rest: Rest::of(1),
                 },
             );
             ended
@@ -2482,11 +2578,13 @@ mod tests {
             Ok(MatrixEvent::BigUpload(update)) => Some((update.upload, update.state)),
             _ => None,
         };
+        let (events, _) = crate::matrix::matrix_event_channel();
+        let lanes = Lanes::new(events, Default::default(), Default::default());
         let on_its_way = add(&mut uploads, 1, Step::Uploading);
         let queued = add(&mut uploads, 2, Step::Queued);
         add(&mut uploads, 3, Step::Queueing { cancel: false });
 
-        uploads.cancel(1).await;
+        uploads.cancel(1, &lanes).await;
         assert_eq!(
             answer(),
             Some((1, BigUploadState::Cancelled { sent: false }))
@@ -2500,7 +2598,7 @@ mod tests {
         );
         assert!(!uploads.running.contains_key(&1));
 
-        uploads.cancel(2).await;
+        uploads.cancel(2, &lanes).await;
         assert_eq!(
             answer(),
             Some((2, BigUploadState::Cancelled { sent: true }))
@@ -2510,13 +2608,13 @@ mod tests {
         }
         assert!(!queued.load(std::sync::atomic::Ordering::SeqCst));
 
-        uploads.cancel(9).await;
+        uploads.cancel(9, &lanes).await;
         assert_eq!(
             answer(),
             Some((9, BigUploadState::Cancelled { sent: false }))
         );
 
-        uploads.cancel(3).await;
+        uploads.cancel(3, &lanes).await;
         assert_eq!(answer(), None, "its task answers");
         assert_eq!(
             uploads.running[&3].control.step(),
@@ -2552,6 +2650,7 @@ mod tests {
                     attempt: 1,
                     task,
                     control,
+                    rest: Rest::of(1),
                 },
             );
             uploads
@@ -2562,6 +2661,7 @@ mod tests {
                     name: format!("{upload}.mp4"),
                     size: 1,
                     waiting: false,
+                    handed: false,
                 })
                 .await;
         }
@@ -2599,6 +2699,7 @@ mod tests {
                 name: "1.mp4".into(),
                 size: 1,
                 waiting: false,
+                handed: false,
             })
             .await;
         // The task's forget, gone from memory but not from the store.
@@ -2623,6 +2724,7 @@ mod tests {
                 attempt: 1,
                 task,
                 control,
+                rest: Rest::of(1),
             },
         );
         uploads.stop().await;
@@ -2662,6 +2764,7 @@ mod tests {
                     attempt: 1,
                     task,
                     control,
+                    rest: Rest::of(1),
                 },
             );
             uploads
@@ -2672,6 +2775,7 @@ mod tests {
                     name: format!("{upload}.mp4"),
                     size: 1,
                     waiting: false,
+                    handed: false,
                 })
                 .await;
         }
@@ -2843,6 +2947,7 @@ mod tests {
             name: "secret-holiday.mov".into(),
             size: 3,
             waiting: false,
+            maybe_sent: false,
         };
         assert_eq!(format!("{cut:?}"), "Interrupted(3 bytes)");
     }
@@ -2863,6 +2968,7 @@ mod tests {
             name,
             size: 5,
             waiting: false,
+            handed: false,
         };
         // As an earlier version noted them.
         let all = [
@@ -2910,6 +3016,7 @@ mod tests {
                 name: format!("{upload}-{}", "x".repeat(3000)),
                 size: 1,
                 waiting: false,
+                handed: false,
             })
             .collect();
         let bytes = encode(&all, 0);
@@ -3018,6 +3125,7 @@ mod tests {
             name: format!("{upload}.mp4"),
             size: 1,
             waiting,
+            handed: false,
         };
         let under_way = UnderWay::new(client.clone());
         let numbers = |under_way: &UnderWay| -> Vec<u64> {
@@ -3127,6 +3235,7 @@ mod tests {
             name: name.to_owned(),
             size: 1,
             waiting: false,
+            handed: false,
         };
         let store = client.state_store();
         let names = || async {

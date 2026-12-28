@@ -9,8 +9,6 @@ use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::api::client::uiaa::{
     AuthData, MatrixUserIdentifier, Password, UserIdentifier,
 };
-use matrix_sdk::ruma::events::InitialStateEvent;
-use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::{OwnedDeviceId, OwnedUserId, RoomId};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -48,6 +46,7 @@ pub async fn play(name: &str, cast: &str) -> Result<String, String> {
     let mut app = start();
     let went = match name {
         "joins-a-lively-room" => lively_room(&cast, &mut app).await,
+        "sends-in-order" => in_order(&cast, &mut app).await,
         "written-while-offline" => written_while_offline(&cast, &mut app).await,
         "logs-out" => logs_out(&cast, &mut app).await,
         "logs-in-after" => logs_in_after(&cast, &mut app).await,
@@ -115,16 +114,6 @@ async fn log_in_elsewhere(cast: &Cast, account: &Account) -> Result<Client, Stri
     Ok(client)
 }
 
-/// Opens a room that the app is in.
-async fn open(app: &mut App, id: &str) -> Result<(), String> {
-    app.worker.send(MatrixCmd::OpenRoom {
-        room_id: id.to_owned(),
-        generation: 1,
-    });
-    let is_open = |event| matches!(event, MatrixEvent::Timeline { .. }).then_some(());
-    app.until("the open room", is_open).await
-}
-
 /// Writes in a room, until the app has the message on its way.
 async fn write(app: &mut App, id: &str, text: &str) -> Result<(), String> {
     app.worker.send(MatrixCmd::Send {
@@ -174,29 +163,16 @@ async fn says(app: &mut App, room: &Room, reader: &Client, text: &str) -> Result
         .ok_or_else(|| format!("{text:?} cannot be read, and there was a connection"))
 }
 
-async fn encrypted_room(client: &Client) -> Result<Room, String> {
-    let mut create = CreateRoom::new();
-    create.preset = Some(RoomPreset::PrivateChat);
-    let encrypted = RoomEncryptionEventContent::with_recommended_defaults();
-    create.initial_state = vec![InitialStateEvent::with_empty_state_key(encrypted).to_raw_any()];
-    make_room(client, create).await
-}
-
-async fn joins(app: &mut App, id: &str) -> Result<(), String> {
-    app.worker.send(MatrixCmd::Join {
-        room_id: id.to_owned(),
-    });
-    let is_joined = |event| {
-        let room = listed(event, id)?;
-        (room.category != RoomCategory::Invite).then_some(())
-    };
-    app.until("the join", is_joined).await
-}
-
 async fn lively_room(cast: &Cast, app: &mut App) -> Result<String, String> {
     let bob = log_in_elsewhere(cast, &cast.bob).await?;
     log_in(app, cast, &cast.ann).await?;
     joins_a_lively_room(app, &cast.ann.id, &bob).await
+}
+
+async fn in_order(cast: &Cast, app: &mut App) -> Result<String, String> {
+    let bob = log_in_elsewhere(cast, &cast.bob).await?;
+    log_in(app, cast, &cast.ann).await?;
+    sends_in_order(app, &cast.ann.id, &bob).await
 }
 
 /// Ann writes without a connection in an encrypted room, and bob logs in on one more device

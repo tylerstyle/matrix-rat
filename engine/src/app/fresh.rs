@@ -271,6 +271,7 @@ fields!(App {
     is_demo,
     session_restarting,
     worker_crashing,
+    crash_unsure,
     worker_state,
     worker_restarted,
     worker_restart_requested,
@@ -408,6 +409,8 @@ fields!(App {
     offline_drafts,
     waited,
     queued,
+    sends_wait,
+    edits,
     explicit_logout,
     #[cfg(not(target_family = "wasm"))]
     pending_drafts_load_user,
@@ -880,6 +883,7 @@ const BEGUN: &[Begun] = &[
                 name: "cat.mp4".to_owned(),
                 size: 3,
                 waiting: false,
+                maybe_sent: false,
             }],
             more: 2,
         });
@@ -1969,6 +1973,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "complete.marks",
             "complete.thread_marks",
             "composer.selection",
+            "crash_unsure",
             "devices.catch_again",
             "devices.grant",
             "devices.leave_asked",

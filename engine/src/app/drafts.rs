@@ -942,6 +942,11 @@ impl Drafts {
             .any(|hand| matches!(hand, Hand::Text(_) | Hand::Files(_)))
     }
 
+    /// Whether what `hand` stands for is with the worker.
+    pub(super) fn is_out(&self, hand: Hand) -> bool {
+        self.handed.contains_key(&hand)
+    }
+
     /// Takes the messages and files' captions out: the text of each conversation's, in
     /// the order it was written. The captions of big uploads stay.
     fn take_sends_out(&mut self) -> Vec<(Scope, String)> {
