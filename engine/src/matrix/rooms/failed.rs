@@ -216,6 +216,17 @@ impl Stage {
             .filter(|request| request.method == "PUT" && refused.matches(request))
             .count()
     }
+
+    /// Waits for the first of these. (What the timeline shows may be ahead of what is sent.)
+    async fn until_sent(&self, refused: Refused) {
+        let sent = async {
+            while self.sent(refused) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(15), sent);
+        sent.await.expect("it is sent");
+    }
 }
 
 fn text_of(text: &str) -> Outgoing {
@@ -493,13 +504,7 @@ async fn a_reaction_is_not_taken_back_while_nothing_may_go_out() {
     stage
         .until(|messages| message_of(messages, BOBS).is_some_and(|m| !m.reactions.is_empty()))
         .await;
-    tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        while stage.sent(Refused::Reaction) == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the reaction is sent");
+    stage.until_sent(Refused::Reaction).await;
     // (The timeline hears of the answer a moment later.)
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
@@ -533,6 +538,7 @@ async fn a_reaction_is_not_taken_back_while_nothing_may_go_out() {
     stage
         .until(|messages| message_of(messages, BOBS).is_some_and(|m| m.reactions.is_empty()))
         .await;
+    stage.until_sent(Refused::Deletion).await;
     assert_eq!(stage.sent(Refused::Deletion), 1);
 }
 
