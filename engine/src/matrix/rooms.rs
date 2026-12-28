@@ -22,8 +22,9 @@ use matrix_sdk_ui::timeline::{
     TimelineItemContent, TimelineReadReceiptTracking,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
+use super::lanes::{Answer, Lanes, Turn, Why};
 use super::paging::{self, PageError, Paging};
 use super::safety::{IgnoredSet, is_ignored_in};
 use super::{BigUploadCmd, DetachedTimeline, MatrixCmd, MatrixEvent, SdkResult, drafts, threads};
@@ -35,6 +36,7 @@ use crate::rt::{self, JoinHandle};
 use crate::time::Instant;
 
 mod polls;
+mod to_send;
 
 /// Returns `(max_timelines, idle_expiry)` for the worker's room-timeline cache. Tighter
 /// on wasm32 so a phone tab keeps fewer SDK room event caches resident at once (`A1-3`).
@@ -136,23 +138,29 @@ type PendingTimelineWork =
 type PendingTimelineWork =
     Box<dyn FnOnce(Arc<Timeline>) -> matrix_sdk::BoxFuture<'static, Result<()>> + 'static>;
 
-/// What a parked action answers instead of a toast when its timeline cannot be had.
-#[cfg(not(target_family = "wasm"))]
-type FailedTimelineWork = Box<dyn FnOnce(&anyhow::Error) + Send + 'static>;
-#[cfg(target_family = "wasm")]
-type FailedTimelineWork = Box<dyn FnOnce(&anyhow::Error) + 'static>;
+/// Who waits for a timeline that is being built.
+enum Parked {
+    /// Something of its own, that starts once the timeline is there. If it cannot be had, a toast
+    /// says why ([`Timelines::fail`]).
+    Action {
+        what: &'static str,
+        work: PendingTimelineWork,
+    },
+    /// Something in its room's lane ([`super::lanes`]), which is told the timeline, or why it
+    /// cannot be had.
+    Piece(oneshot::Sender<Result<Arc<Timeline>, String>>),
+}
 
-struct QueuedTimelineAction {
-    what: &'static str,
-    work: PendingTimelineWork,
-    /// Its own answer when its timeline cannot be had (a message's send: not sent, with
-    /// the reason); without one, a toast says why ([`Timelines::fail`]).
-    on_fail: Option<FailedTimelineWork>,
+/// The timeline that something in a lane is sent through.
+enum Wanted {
+    Here(Arc<Timeline>),
+    /// It is being built. (Dropped only at the end of the session.)
+    Opening(oneshot::Receiver<Result<Arc<Timeline>, String>>),
 }
 
 #[derive(Default)]
 struct PendingBuild {
-    actions: VecDeque<QueuedTimelineAction>,
+    actions: VecDeque<Parked>,
     standalone_task: Option<JoinHandle<()>>,
 }
 
@@ -232,9 +240,8 @@ pub struct Timelines {
     /// contention on one room never stalls `Shutdown`/`Send`/`OpenRoom` (`A4-8`).
     room_opener: Option<JoinHandle<()>>,
     pending_open_room: Option<PendingOpenRoom>,
-    /// Cache-miss actions parked behind an in-flight timeline build keyed by
-    /// `threads::key(room_id, thread)` so at most one build runs per view and queued
-    /// sends execute in strict FIFO order.
+    /// Who waits for an in-flight timeline build, keyed by `threads::key(room_id, thread)`, so
+    /// that at most one build runs per view.
     pending_builds: std::collections::HashMap<String, PendingBuild>,
     open_tx: UnboundedSender<OpenedTimeline>,
     open_rx: UnboundedReceiver<OpenedTimeline>,
@@ -279,6 +286,8 @@ pub struct Timelines {
     direct_chats: super::own_lists::DirectChats,
     /// Looks at a room's list of members before something is sent there.
     late_members: super::late_members::LateMembers,
+    /// What is sent, room by room, in the order it was written in.
+    lanes: Lanes,
     /// How far the user has read, for what is announced late.
     read_here: super::notify::ReadHere,
     /// Has a room's send queue started once more, by the session loop.
@@ -299,6 +308,7 @@ impl Timelines {
         left: super::left::LeftRooms,
     ) -> Self {
         let (open_tx, open_rx) = unbounded_channel();
+        let late_members = super::late_members::LateMembers::default();
         Self {
             media: super::media::Media::new(client.clone(), events.clone()),
             previews: super::previews::Previews::new(client.clone(), events.clone()),
@@ -338,9 +348,10 @@ impl Timelines {
             edit_history: None,
             actions: rt::JoinSet::new(),
             lookups: rt::JoinSet::new(),
+            lanes: Lanes::new(late_members.clone(), left.clone()),
             left,
             direct_chats: Default::default(),
-            late_members: Default::default(),
+            late_members,
             read_here: Default::default(),
             // (Nobody listens before `with_queues`.)
             queues: unbounded_channel().0,
@@ -375,7 +386,13 @@ impl Timelines {
     ) -> Self {
         self.uploads.set_late_members(late_members.clone());
         self.big_uploads.set_late_members(late_members.clone());
+        self.lanes.set_late_members(late_members.clone());
         self.late_members = late_members;
+        self
+    }
+
+    pub(super) fn with_unfenced(mut self, unfenced: super::Unfenced) -> Self {
+        self.lanes.set_unfenced(unfenced);
         self
     }
 
@@ -526,7 +543,7 @@ impl Timelines {
                         let reason = format!("{err:#}");
                         if let Some(build) = self.pending_builds.remove(&key) {
                             for action in build.actions {
-                                self.fail_queued(action, anyhow!("{reason}"));
+                                self.fail_parked(action, anyhow!("{reason}"));
                             }
                         }
                     }
@@ -571,16 +588,14 @@ impl Timelines {
         if let Some(task) = build.standalone_task.take() {
             task.abort();
         }
-        if build.actions.is_empty() {
-            return;
+        for parked in build.actions {
+            match parked {
+                Parked::Action { what, work } => self.spawn(what, work(timeline.clone())),
+                Parked::Piece(waits) => {
+                    let _ = waits.send(Ok(timeline.clone()));
+                }
+            }
         }
-        let actions: Vec<_> = build
-            .actions
-            .into_iter()
-            .map(|action| (action.what, action.work))
-            .collect();
-        let events = self.events.clone();
-        self.spawn_action(run_parked_actions_with(actions, timeline, events));
     }
 
     pub(super) fn flush_open_timeline(&self) {
@@ -654,7 +669,7 @@ impl Timelines {
         self.uploads.finish(wait).await;
         let deadline = deadline.min(Instant::now() + ACTIONS_WAIT);
         let actions = async { while self.actions.join_next().await.is_some() {} };
-        let _ = rt::timeout_at(deadline, actions).await;
+        let _ = rt::timeout_at(deadline, futures::future::join(actions, self.lanes.empty())).await;
     }
 
     /// At the end of the session: closes the timelines, and stops a request for the
@@ -663,15 +678,22 @@ impl Timelines {
     /// session goes on after it: a logout clears its stores right after.
     pub async fn stop(&mut self) {
         self.abort_tasks();
-        // Files being sent go no further, and are answered as not sent.
-        self.uploads.stop().await;
-        // A big file being sent goes no further: its page keeps it, for another try.
-        self.big_uploads.stop().await;
+        let (uploads, big_uploads) = (&mut self.uploads, &mut self.big_uploads);
+        let files = async {
+            // Files being sent go no further, and are answered as not sent.
+            uploads.stop().await;
+            // A big file being sent goes no further: its page keeps it, for another try.
+            big_uploads.stop().await;
+        };
+        // What is being put into a send queue has a moment to get there, all of it the same one.
+        futures::future::join(files, self.lanes.stop()).await;
     }
 
     /// What of [`Self::stop`] needs no wait: the timelines closed, and every task they
     /// started stopped (a task held by its handle alone would run on).
     fn abort_tasks(&mut self) {
+        // First, while what waits for a timeline still can be told that the session stopped.
+        self.lanes.stop_now();
         self.close();
         for (_, mut build) in self.pending_builds.drain() {
             if let Some(task) = build.standalone_task.take() {
@@ -1031,26 +1053,16 @@ impl Timelines {
             .send(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
     }
 
-    /// A parked action whose timeline cannot be had: it answers by its own way if it has
-    /// one, else a toast says why.
-    fn fail_queued(&self, action: QueuedTimelineAction, err: anyhow::Error) {
-        match action.on_fail {
-            Some(on_fail) => {
-                tracing::warn!(why = %logsafe::kind_any(&err), "{}", action.what);
-                on_fail(&err);
+    /// The timeline cannot be had that something waits for: a toast says why, or, if it is in a
+    /// lane, its own answer.
+    fn fail_parked(&self, parked: Parked, err: anyhow::Error) {
+        match parked {
+            Parked::Action { what, .. } => self.fail(what, err),
+            Parked::Piece(waits) => {
+                tracing::warn!(why = %logsafe::kind_any(&err), "no timeline to send in");
+                let _ = waits.send(Err(format!("{err:#}")));
             }
-            None => self.fail(action.what, err),
         }
-    }
-
-    /// A [`MatrixCmd::Send`] whose message cannot reach the send queue: its text goes
-    /// back to the composer. The log only gets what kind of error it was.
-    fn text_not_sent(&self, send: u64, err: &anyhow::Error) {
-        tracing::warn!(why = %logsafe::kind_any(err), "Could not send");
-        let _ = self.events.send(MatrixEvent::TextNotSent {
-            send,
-            reason: format!("Could not send: {err:#}"),
-        });
     }
 
     /// A [`MatrixCmd::SendFiles`] that could not even start is answered like one whose
@@ -1106,39 +1118,26 @@ impl Timelines {
     ///
     /// Looks up the room's live timeline (parking behind any in-flight build for the same
     /// view or spawning one shared off-loop build on cache miss so SQLite contention never
-    /// blocks the worker loop and queued sends run in strict FIFO order).
+    /// blocks the worker loop).
     async fn with_timeline<F, Fut>(&mut self, room_id: &str, what: &'static str, work: F)
     where
         F: FnOnce(Arc<Timeline>) -> Fut + SendOutsideWasm + 'static,
         Fut: Future<Output = Result<()>> + SendOutsideWasm + 'static,
     {
-        self.with_timeline_or(room_id, what, work, None).await;
-    }
-
-    /// [`Self::with_timeline`], with `on_fail` to answer instead of a toast when the
-    /// timeline cannot be had.
-    async fn with_timeline_or<F, Fut>(
-        &mut self,
-        room_id: &str,
-        what: &'static str,
-        work: F,
-        on_fail: Option<FailedTimelineWork>,
-    ) where
-        F: FnOnce(Arc<Timeline>) -> Fut + SendOutsideWasm + 'static,
-        Fut: Future<Output = Result<()>> + SendOutsideWasm + 'static,
-    {
         let key = threads::key(room_id, self.thread.as_deref());
+        let late_members = self.late_members.clone();
         if let Some(timeline) = self.cached(&key) {
-            let late_members = self.late_members.clone();
             self.spawn(what, after_a_look(late_members, timeline, work));
             return;
         }
-        let late_members = self.late_members.clone();
-        let queued = QueuedTimelineAction {
-            what,
-            work: Box::new(move |timeline| Box::pin(after_a_look(late_members, timeline, work))),
-            on_fail,
-        };
+        let work: PendingTimelineWork =
+            Box::new(move |timeline| Box::pin(after_a_look(late_members, timeline, work)));
+        self.park(room_id, key, Parked::Action { what, work });
+    }
+
+    /// Has `parked` wait for the timeline `key` (see `threads::key`) of the room `room_id`, which
+    /// is not at hand: for the build under way, or for one that starts now.
+    fn park(&mut self, room_id: &str, key: String, parked: Parked) {
         let opening_live = self.pending_open_room.as_ref().is_some_and(|pending| {
             threads::key(&pending.room_id, pending.thread.as_deref()) == key
         });
@@ -1147,28 +1146,62 @@ impl Timelines {
                 .entry(key)
                 .or_default()
                 .actions
-                .push_back(queued);
+                .push_back(parked);
             return;
         }
         if let Some(existing) = self.pending_builds.get_mut(&key) {
-            existing.actions.push_back(queued);
+            existing.actions.push_back(parked);
             return;
         }
         let room = match self.room(room_id) {
             Ok(room) => room,
-            Err(err) => return self.fail_queued(queued, err),
+            Err(err) => return self.fail_parked(parked, err),
         };
         let task =
             self.spawn_standalone_build(room, room_id.to_owned(), self.thread.clone(), key.clone());
-        let mut actions = VecDeque::new();
-        actions.push_back(queued);
         self.pending_builds.insert(
             key,
             PendingBuild {
-                actions,
+                actions: VecDeque::from([parked]),
                 standalone_task: Some(task),
             },
         );
+    }
+
+    /// Sends something in the room `room_id`, through its live timeline (or the one of the thread
+    /// a command is being handled for): `work` runs when everything that was sent there before it
+    /// is in the send queue, and the timeline is there. It gives `answer`, which says why if it
+    /// does not get to run.
+    fn in_lane<F, Fut>(&mut self, room_id: &str, answer: Answer, work: F)
+    where
+        F: FnOnce(Turn, Arc<Timeline>, Answer) -> Fut + SendOutsideWasm + 'static,
+        Fut: Future<Output = ()> + SendOutsideWasm + 'static,
+    {
+        let Ok(room) = RoomId::parse(room_id) else {
+            return answer.refuse("invalid room id".to_owned());
+        };
+        let key = threads::key(room_id, self.thread.as_deref());
+        let timeline = match self.cached(&key) {
+            Some(timeline) => Wanted::Here(timeline),
+            None => {
+                let (opens, opened) = oneshot::channel();
+                self.park(room_id, key, Parked::Piece(opens));
+                Wanted::Opening(opened)
+            }
+        };
+        self.lanes
+            .push(&room, answer, move |mut turn, answer| async move {
+                let timeline = match timeline {
+                    Wanted::Here(timeline) => timeline,
+                    Wanted::Opening(opened) => match turn.ready(opened).await {
+                        Some(Ok(Ok(timeline))) => timeline,
+                        Some(Ok(Err(why))) => return answer.refuse(why),
+                        // The session has stopped, and the answer says so.
+                        Some(Err(_)) | None => return,
+                    },
+                };
+                work(turn, timeline, answer).await;
+            });
     }
 
     /// Returns the detached timeline when viewing it for `(room_id, self.thread)`,
@@ -1415,7 +1448,7 @@ impl Timelines {
                 self.fail("Could not open the room", error);
                 if let Some(build) = self.pending_builds.remove(&key) {
                     for action in build.actions {
-                        self.fail_queued(action, anyhow!("{reason}"));
+                        self.fail_parked(action, anyhow!("{reason}"));
                     }
                 }
             }
@@ -1437,7 +1470,7 @@ impl Timelines {
                 let Ok(room) = self.room(&room_id) else {
                     if let Some(build) = self.pending_builds.remove(&key) {
                         for action in build.actions {
-                            self.fail_queued(action, anyhow!("room is no longer available"));
+                            self.fail_parked(action, anyhow!("room is no longer available"));
                         }
                     }
                     return;
@@ -1445,7 +1478,7 @@ impl Timelines {
                 if room.state() != matrix_sdk::RoomState::Joined {
                     if let Some(build) = self.pending_builds.remove(&key) {
                         for action in build.actions {
-                            self.fail_queued(action, anyhow!("room is no longer joined"));
+                            self.fail_parked(action, anyhow!("room is no longer joined"));
                         }
                     }
                     return;
@@ -1479,10 +1512,10 @@ impl Timelines {
                     let reason = format!("{error:#}");
                     let mut actions = build.actions.into_iter();
                     if let Some(first) = actions.next() {
-                        self.fail_queued(first, error);
+                        self.fail_parked(first, error);
                     }
                     for action in actions {
-                        self.fail_queued(action, anyhow!("{reason}"));
+                        self.fail_parked(action, anyhow!("{reason}"));
                     }
                 }
             }
@@ -1958,66 +1991,46 @@ impl Timelines {
                 message,
                 reply_to,
             } => {
-                // Answered either way, also when the session stops it half-way, or its
-                // timeline cannot be had (then with the reason, and the work is dropped
-                // unrun): until the send queue holds the message, its text is still the
-                // draft of its conversation (`App::draft_not_sent`). The timeline is
-                // built off the session loop if it is not at hand.
-                if let Err(err) = self.room(&room_id) {
-                    return self.text_not_sent(send, &err);
-                }
-                // Held by the work and by its answer to a timeline that cannot be had:
-                // whichever comes takes it.
-                let answer = Arc::new(std::sync::Mutex::new(Some(super::Owed::new(
-                    self.events.clone(),
-                    MatrixEvent::TextNotSent {
+                // Answered either way: until the send queue holds the message, its text is still
+                // the draft of its conversation (`App::draft_not_sent`).
+                let answer = Answer::new(self.events.clone(), move |why| match why {
+                    Why::Stopped => MatrixEvent::TextNotSent {
                         send,
                         reason: super::STOPPED.to_owned(),
                     },
-                ))));
-                let failed = Arc::clone(&answer);
-                let on_fail: FailedTimelineWork = Box::new(move |err: &anyhow::Error| {
-                    if let Some(failed) = lock_or_recover(&failed).take() {
-                        failed.give(MatrixEvent::TextNotSent {
-                            send,
-                            reason: format!("Could not send: {err:#}"),
-                        });
-                    }
+                    Why::Unsure => MatrixEvent::TextUnsure(send),
+                    Why::Because(why) => MatrixEvent::TextNotSent {
+                        send,
+                        reason: format!("Could not send: {why}"),
+                    },
                 });
-                let work = move |timeline: Arc<Timeline>| async move {
-                    let Some(answer) = lock_or_recover(&answer).take() else {
-                        return Ok(());
-                    };
-                    let queued = async {
-                        match reply_to {
-                            Some(event_id) => {
-                                let event_id = EventId::parse(&event_id)
-                                    .map_err(|_| anyhow!("invalid event id"))?;
-                                timeline
-                                    .send_reply(content_without_relation(&message)?, event_id)
+                let thread = self.thread.clone();
+                self.in_lane(
+                    &room_id,
+                    answer,
+                    move |mut turn, timeline, mut answer| async move {
+                        let (thread, reply_to) = (thread.as_deref(), reply_to.as_deref());
+                        let made = to_send::message(&timeline, thread, &message, reply_to);
+                        let queued = match turn.ready(made).await {
+                            Some(Ok(message)) => {
+                                let queue = timeline.send(message.into());
+                                turn.write(timeline.room(), &mut answer, queue)
                                     .await
-                                    .sdk()?;
+                                    .map(|queued| queued.sdk())
                             }
-                            None => {
-                                timeline.send(content(&message)?.into()).await.sdk()?;
+                            Some(Err(err)) => Some(Err(err)),
+                            None => None,
+                        };
+                        match queued {
+                            Some(Ok(_)) => answer.give(MatrixEvent::TextQueued(send)),
+                            Some(Err(err)) => {
+                                tracing::warn!(why = %logsafe::kind_any(&err), "could not send");
+                                answer.refuse(format!("{err:#}"));
                             }
+                            None => {}
                         }
-                        anyhow::Ok(())
-                    };
-                    answer.give(match queued.await {
-                        Ok(()) => MatrixEvent::TextQueued(send),
-                        Err(err) => {
-                            tracing::warn!(why = %logsafe::kind_any(&err), "Could not send");
-                            MatrixEvent::TextNotSent {
-                                send,
-                                reason: format!("Could not send: {err:#}"),
-                            }
-                        }
-                    });
-                    Ok(())
-                };
-                self.with_timeline_or(&room_id, "Could not send", work, Some(on_fail))
-                    .await;
+                    },
+                );
             }
             MatrixCmd::Edit {
                 room_id,
@@ -3456,7 +3469,7 @@ fn receipt_type(public: bool) -> ReceiptType {
 
 /// Whether the account is still joined to `room` (neither left/invited in the SDK nor
 /// already marked left here while a stale sync catches up).
-fn is_joined(room: &Room, left: &super::left::LeftRooms) -> bool {
+pub(super) fn is_joined(room: &Room, left: &super::left::LeftRooms) -> bool {
     room.state() == matrix_sdk::RoomState::Joined && !left.gone(room)
 }
 
@@ -4188,39 +4201,6 @@ fn apply_diff_batches<T: Clone>(items: &mut Vector<T>, batches: Vec<Vec<VectorDi
         }
     }
     saw_clear
-}
-
-/// Runs parked cache-miss actions sequentially in FIFO order, wrapping EACH action in its
-/// own panic guard so a panic in one action reports failure without dropping subsequent
-/// actions queued behind it.
-async fn run_parked_actions_with<T, F>(
-    actions: Vec<(&'static str, F)>,
-    target: T,
-    events: crate::matrix::MatrixEventTx,
-) where
-    T: Clone,
-    F: FnOnce(T) -> matrix_sdk::BoxFuture<'static, Result<()>>,
-{
-    for (what, work) in actions {
-        let events_ok = events.clone();
-        let events_panic = events.clone();
-        let arg = target.clone();
-        crate::reply_guard::run_or_reply_on_panic(
-            "rooms::pending_action",
-            async move {
-                if let Err(err) = work(arg).await {
-                    tracing::warn!(why = %logsafe::kind_any(&err), "{what}");
-                    let _ = events_ok.send(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
-                }
-            },
-            move || {
-                let _ = events_panic.send(MatrixEvent::ActionFailed(format!(
-                    "{what}: unexpected error"
-                )));
-            },
-        )
-        .await;
-    }
 }
 
 /// Panic-guarded wrapper for `spawn_standalone_build`.
@@ -5519,6 +5499,12 @@ pub(super) mod reuse;
 
 #[cfg(test)]
 mod failed;
+
+#[cfg(test)]
+mod order;
+
+#[cfg(test)]
+mod stopped;
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -7416,49 +7402,48 @@ pub(super) mod tests {
         );
     }
 
-    /// A panic inside one parked cache-miss action reports `ActionFailed` for
-    /// that action and STILL executes subsequent actions parked behind it in FIFO order.
+    /// A panic in one of several actions that wait for a room to open is told, and the others go
+    /// on.
     #[tokio::test]
-    async fn panicking_parked_action_reports_failure_and_still_runs_following_actions() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+    async fn an_action_that_waited_for_a_room_and_panics_is_told_and_stops_no_other() {
+        use crate::matrix::left::{LeftRooms, testing::Server};
+        use crate::matrix::{MatrixCmd, MatrixEvent};
 
-        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let server = Server {
+            joined: vec!["!parked:localhost"],
+            ..Server::default()
+        };
+        let (mut timelines, mut events) =
+            timelines_of(server.client().await, &LeftRooms::default());
+        let opens = MatrixCmd::OpenRoom {
+            room_id: "!parked:localhost".to_owned(),
+            generation: 1,
+        };
+        timelines.handle_in_session(opens).await;
+        timelines
+            .with_timeline("!parked:localhost", "Could not vote", |_| async {
+                panic!("synthetic parked action panic")
+            })
+            .await;
         let second_ran = Arc::new(AtomicBool::new(false));
-        let second_flag = Arc::clone(&second_ran);
+        let ran = Arc::clone(&second_ran);
+        timelines
+            .with_timeline("!parked:localhost", "Could not vote", |_| async move {
+                ran.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        timelines.settle_open().await;
+        while timelines.actions.join_next().await.is_some() {}
 
-        type TestParkedWork =
-            Box<dyn FnOnce(()) -> matrix_sdk::BoxFuture<'static, anyhow::Result<()>> + Send>;
-        let actions: Vec<(&'static str, TestParkedWork)> = vec![
-            (
-                "Could not send",
-                Box::new(|()| Box::pin(async move { panic!("synthetic parked action panic") })),
-            ),
-            (
-                "Could not send",
-                Box::new(move |()| {
-                    Box::pin(async move {
-                        second_flag.store(true, Ordering::SeqCst);
-                        Ok(())
-                    })
-                }),
-            ),
-        ];
-
-        super::run_parked_actions_with(actions, (), events_tx).await;
-
-        assert!(
-            second_ran.load(Ordering::SeqCst),
-            "second parked action must still execute after first panics (L7)"
-        );
-        let ev = events_rx
-            .try_recv()
-            .expect("panicking parked action must emit ActionFailed");
-        assert!(
-            matches!(ev, crate::matrix::MatrixEvent::ActionFailed(ref msg) if msg.contains("Could not send")),
-            "expected ActionFailed for first action, got {ev:?}"
-        );
-        assert!(events_rx.try_recv().is_err());
+        assert!(second_ran.load(Ordering::SeqCst));
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let MatrixEvent::ActionFailed(why) = event {
+                told.push(why);
+            }
+        }
+        assert_eq!(told, ["Could not vote: unexpected error"]);
     }
 
     /// Panics inside cache-miss room/standalone/event openers and edit-history,
@@ -7620,6 +7605,7 @@ pub(super) mod tests {
             })
             .await;
 
+        timelines.lanes.empty().await;
         let mut answers = Vec::new();
         while let Ok(answer) = events.try_recv() {
             answers.push(answer);
@@ -7669,10 +7655,15 @@ pub(super) mod tests {
                 drop(timelines);
             }
 
+            // (The message is in its room's lane, which answers by itself.)
             let mut told = Vec::new();
-            while let Ok(event) = events.try_recv() {
-                told.push(event);
-            }
+            let answered = async {
+                while !matches!(told.last(), Some(MatrixEvent::TextNotSent { .. })) {
+                    told.push(events.recv().await.expect("an answer"));
+                }
+            };
+            let answered = tokio::time::timeout(Duration::from_secs(10), answered).await;
+            assert!(answered.is_ok(), "{told:?}");
             if panics {
                 assert!(
                     matches!(
@@ -7864,15 +7855,15 @@ pub(super) mod tests {
         );
     }
 
-    /// Actions arriving during a cache-miss `OpenRoom` park behind the single
-    /// in-flight build and execute strictly in FIFO order on that same `Arc<Timeline>`,
-    /// so two quick sends cannot race or build parallel timelines.
+    /// What is sent while its room opens waits for the one build under way, goes out in the
+    /// order it was sent in, and all of it through the timeline that was built.
     #[tokio::test]
-    async fn pending_open_parks_actions_in_strict_fifo_order() {
+    async fn what_is_sent_while_a_room_opens_waits_for_that_one_timeline_in_order() {
         use std::sync::{Arc, Mutex};
 
-        use crate::matrix::MatrixCmd;
+        use crate::matrix::lanes::{Answer, Turn};
         use crate::matrix::left::{LeftRooms, testing::Server};
+        use crate::matrix::{MatrixCmd, MatrixEvent};
         use crate::rt;
         use matrix_sdk::ruma::room_id;
 
@@ -7895,34 +7886,27 @@ pub(super) mod tests {
             .await;
         assert!(timelines.room_opener.is_some());
 
-        let order = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let ptrs = Arc::new(Mutex::new(Vec::<usize>::new()));
-
-        // Action 1 sleeps 20 ms before recording; action 2 records immediately. Without
-        // strict FIFO queueing behind `pending_open_room`, action 2 would overtake action 1
-        // and build a second `Timeline`.
-        let (o1, p1) = (Arc::clone(&order), Arc::clone(&ptrs));
-        timelines
-            .with_timeline(room.as_str(), "Could not send", move |tl| async move {
-                rt::sleep(Duration::from_millis(20)).await;
-                p1.lock().unwrap().push(Arc::as_ptr(&tl) as usize);
-                o1.lock().unwrap().push(1);
-                Ok(())
-            })
-            .await;
-        let (o2, p2) = (Arc::clone(&order), Arc::clone(&ptrs));
-        timelines
-            .with_timeline(room.as_str(), "Could not send", move |tl| async move {
-                p2.lock().unwrap().push(Arc::as_ptr(&tl) as usize);
-                o2.lock().unwrap().push(2);
-                Ok(())
-            })
-            .await;
+        // The first takes a while, the second none.
+        let went = Arc::new(Mutex::new(Vec::<(u8, usize)>::new()));
+        for (n, takes) in [(1, 20), (2, 0)] {
+            let answer = Answer::new(timelines.events.clone(), move |_| {
+                MatrixEvent::TextUnsure(n.into())
+            });
+            let went = Arc::clone(&went);
+            let work = move |mut turn: Turn, timeline, answer: Answer| async move {
+                turn.ready(rt::sleep(Duration::from_millis(takes))).await;
+                went.lock()
+                    .unwrap()
+                    .push((n, Arc::as_ptr(&timeline) as usize));
+                answer.give(MatrixEvent::TextQueued(n.into()));
+            };
+            timelines.in_lane(room.as_str(), answer, work);
+        }
 
         let pending = timelines
             .pending_builds
             .get(room.as_str())
-            .expect("actions must park behind pending_open_room");
+            .expect("they wait for the room that opens");
         assert_eq!(pending.actions.len(), 2);
         assert!(
             pending.standalone_task.is_none(),
@@ -7930,15 +7914,12 @@ pub(super) mod tests {
         );
 
         timelines.settle_open().await;
-        while timelines.actions.join_next().await.is_some() {}
+        timelines.lanes.empty().await;
 
-        assert_eq!(*order.lock().unwrap(), vec![1, 2]);
-        let seen_ptrs = ptrs.lock().unwrap();
-        assert_eq!(seen_ptrs.len(), 2);
-        assert_eq!(
-            seen_ptrs[0], seen_ptrs[1],
-            "both parked actions must run on the exact same built Timeline"
-        );
+        let went = went.lock().unwrap();
+        let order: Vec<u8> = went.iter().map(|(n, _)| *n).collect();
+        assert_eq!(order, [1, 2]);
+        assert_eq!(went[0].1, went[1].1, "both through the timeline built");
     }
 
     /// `next_background` observes a panicking timeline forwarder,
@@ -12919,7 +12900,7 @@ pub(super) mod tests {
 
     /// An app, signed in as the client of [`fake_client_with_cache`], with `room` open, and
     /// what it asks of its worker.
-    fn app_in(
+    pub(super) fn app_in(
         room: &str,
     ) -> (
         crate::app::App,

@@ -315,6 +315,7 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
             send: 1,
             reason: "the session ended".into(),
         },
+        MatrixEvent::TextUnsure(1),
         MatrixEvent::BigUpload(BigUploadUpdate {
             upload: 1,
             attempt: 1,

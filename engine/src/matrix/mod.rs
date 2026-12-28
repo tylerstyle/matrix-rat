@@ -34,6 +34,7 @@ mod invite;
 #[cfg(not(target_family = "wasm"))]
 mod keyring;
 mod keywords;
+mod lanes;
 mod late_devices;
 mod late_members;
 mod latest;
@@ -1583,6 +1584,10 @@ pub enum MatrixEvent {
         send: u64,
         reason: String,
     },
+    /// The session ended while the message of a [`MatrixCmd::Send`] was being put into the send
+    /// queue, and that took too long to wait for: it may go out with the next session. Its text
+    /// goes back to its conversation all the same.
+    TextUnsure(u64),
     /// How a [`MatrixCmd::BigUpload`] goes.
     BigUpload(BigUploadUpdate),
     /// At the start of a session: big uploads that were under way when the last page of
@@ -2046,6 +2051,7 @@ impl MatrixEvent {
                 "TextNotSent",
                 vec![Some(format!("send {send}")), text(reason)],
             ),
+            Self::TextUnsure(send) => ("TextUnsure", vec![Some(format!("send {send}"))]),
             // A failure's reason may be the server's words: its `Debug` leaves it out.
             Self::BigUpload(update) => ("BigUpload", vec![Some(format!("{update:?}"))]),
             // The rooms and the names are the user's.
@@ -2366,8 +2372,14 @@ impl Unfenced {
         }
     }
 
+    /// Ends when `fenced` says that the fence is not up, maybe at once.
+    async fn while_fenced(mut self, fenced: impl Fn() -> bool) {
+        while fenced() {
+            self.again().await;
+        }
+    }
+
     /// Of a fence that nobody takes down.
-    #[cfg(test)]
     fn never() -> Self {
         Self(tokio::sync::watch::channel(()).1)
     }
@@ -4004,6 +4016,7 @@ impl Worker {
         .with_write_fence(std::sync::Arc::clone(&self.fenced))
         .with_bridges(bridges.clone(), bridge_fetcher.clone())
         .with_late_members(late_members.clone())
+        .with_unfenced(self.unfenced.clone())
         .with_read_here(read_here)
         .with_queues(send_retries.asks());
         let mut people_mgr = people::People::start(

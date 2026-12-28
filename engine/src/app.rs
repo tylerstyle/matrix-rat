@@ -419,6 +419,10 @@ const LOGOUT_EARLIER_STORE: &str = "Logging out also deletes the store kept here
 pub(crate) const LOGOUT_CAUGHT: &str = "Messages sent while you are logged out are caught: \
      your recovery key fetches them.";
 
+/// Said when the end of the session came before the store was done with something that was being
+/// sent.
+const MAYBE_SENT: &str = "This may have been sent as the connection closed. Look before you send \
+     it again";
 /// The status line's note while the session's refreshed tokens are not saved.
 const SESSION_UNSAVED: &str = "session not saved: trying again";
 /// What a toast says when that starts.
@@ -8290,9 +8294,13 @@ impl App {
             }
             MatrixEvent::TextQueued(send) => self.draft_queued(drafts::Hand::Text(send)),
             // While the worker crashes, the crash's rescue gives it back with the others.
-            MatrixEvent::TextNotSent { .. } if self.worker_crashing => {}
+            MatrixEvent::TextNotSent { .. } | MatrixEvent::TextUnsure(_)
+                if self.worker_crashing => {}
             MatrixEvent::TextNotSent { send, reason } => {
                 self.draft_not_sent(drafts::Hand::Text(send), &reason);
+            }
+            MatrixEvent::TextUnsure(send) => {
+                self.give_draft_back(drafts::Hand::Text(send), MAYBE_SENT);
             }
             MatrixEvent::BigUpload(update) => self.on_big_upload(update),
             MatrixEvent::BigUploadsInterrupted { uploads, more } => {

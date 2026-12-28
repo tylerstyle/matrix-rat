@@ -580,6 +580,7 @@ samples! {
         send: sent(asked),
         reason: text("Could not send"),
     }];
+    TextUnsure => |asked| vec![MatrixEvent::TextUnsure(sent(asked))];
     BigUpload => |asked| {
         let (upload, attempt) = asked
             .last(|command| match command {
