@@ -22,10 +22,10 @@
 //! What stays: `late_members` leaves out rooms that are not encrypted. There the name of the
 //! first stays until the room's members are fetched anew.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use matrix_sdk::ruma::{OwnedMxcUri, OwnedRoomId, OwnedUserId, RoomId, UserId};
-use matrix_sdk::{RoomDisplayName, RoomHero, RoomMemberships, RoomState};
+use matrix_sdk::{Client, RoomDisplayName, RoomHero, RoomMemberships, RoomState};
 use matrix_sdk_base::Room;
 use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::room_list_service::RoomListItem;
@@ -275,6 +275,8 @@ pub(super) fn still_there<'a>(
 
 /// The names of the room list. Those that only the store can tell are read in the
 /// background, a few at a time, and kept: no list waits for them, and none reads them again.
+/// Which ones is found by a walk over the list ([`Self::look`]); a name that was read has the
+/// next one read from a queue ([`Self::go_on`]), without another walk.
 #[derive(Default)]
 pub(super) struct Names {
     read: HashMap<OwnedRoomId, Read>,
@@ -282,6 +284,9 @@ pub(super) struct Names {
     asked: HashMap<OwnedRoomId, Read>,
     /// The rooms whose name is to be read again, whatever was read before.
     again: HashSet<OwnedRoomId>,
+    /// The rooms whose name is to be read when there is a place, in the order of the list. (Each
+    /// is read as it is by then.)
+    waiting: VecDeque<Room>,
     reading: rt::JoinSet<(OwnedRoomId, Option<Read>)>,
 }
 
@@ -303,7 +308,7 @@ impl Names {
     }
 
     /// The store has other people in the rooms that `saved` says than before; if it does not
-    /// say all of them, it may be any. [`Self::look`] is to follow.
+    /// say all of them, it may be any. [`Self::go_on`] is to follow, or [`Self::look`].
     pub fn told(&mut self, saved: Saved) {
         self.again.extend(saved.rooms);
         if saved.others {
@@ -312,13 +317,16 @@ impl Names {
         }
     }
 
-    /// Has the names read that the store can tell by now, those of the first `rooms` first.
-    /// `news`: something of the rooms has changed, so one that the store could not tell or
-    /// that failed is read again, and one that the SDK goes on counting because the server
-    /// names a bot.
+    /// Has the names read that the store can tell by now, those of the first `rooms` first, and
+    /// forgets the rooms that are not among them. `news`: something of the rooms has changed, so
+    /// one that the store could not tell or that failed is read again, and one that the SDK goes
+    /// on counting because the server names a bot. (It costs as much as there are rooms.)
     pub fn look<'a>(&mut self, rooms: impl Iterator<Item = &'a Room>, news: bool) {
         let mut before = std::mem::take(&mut self.read);
-        let told = std::mem::take(&mut self.again);
+        let mut told = std::mem::take(&mut self.again);
+        // Who waited goes on waiting, in the place that its room has in the list now.
+        let waited = self.waiting.drain(..);
+        told.extend(waited.map(|room| room.room_id().to_owned()));
         for room in rooms {
             let Some(now) = Read::begun(room) else {
                 continue;
@@ -338,15 +346,45 @@ impl Names {
             if !wanted {
                 continue;
             }
-            if self.reading.len() >= Self::AT_ONCE || self.asked.contains_key(id) {
-                if again {
-                    self.again.insert(id.to_owned());
-                }
+            if !self.asked.contains_key(id) {
+                self.waiting.push_back(room.clone());
+            } else if again {
+                self.again.insert(id.to_owned());
+            }
+        }
+        self.read_next(|_| true);
+    }
+
+    /// Has the next names read, without a look at the other rooms: those that [`Self::told`]
+    /// says, and what waits since [`Self::look`]. To be called when a name was read.
+    pub fn go_on(&mut self, client: &Client, left: &LeftRooms) {
+        for id in std::mem::take(&mut self.again) {
+            if self.asked.contains_key(&id) {
+                // What is being read can be older than that: it is read again afterwards.
+                self.again.insert(id);
+            } else if let Some(room) = client.get_room(&id) {
+                self.waiting.push_back(Room::clone(&room));
+            }
+        }
+        self.read_next(|room| !left.gone_as(room.room_id(), room.state()));
+    }
+
+    /// Reads the names of the next rooms that wait, as long as there is a place; one that is not
+    /// `there` any more loses its turn.
+    fn read_next(&mut self, there: impl Fn(&Room) -> bool) {
+        while self.reading.len() < Self::AT_ONCE {
+            let Some(room) = self.waiting.pop_front() else {
+                return;
+            };
+            let Some(now) = Read::begun(&room).filter(|_| there(&room)) else {
+                continue;
+            };
+            let id = room.room_id().to_owned();
+            if self.asked.contains_key(&id) {
+                self.again.insert(id);
                 continue;
             }
-            let id = id.to_owned();
             self.asked.insert(id.clone(), now);
-            let room = room.clone();
             self.reading
                 .spawn(answered(id, async move { by_members(&room).await }));
         }
@@ -364,7 +402,7 @@ impl Names {
     }
 
     /// Resolves when a room was read, never while none is: whether the list has another name or
-    /// picture to show. [`Self::look`] is to follow.
+    /// picture to show. [`Self::go_on`] is to follow.
     pub async fn finished(&mut self) -> bool {
         if self.reading.is_empty() {
             std::future::pending::<()>().await;
@@ -1001,6 +1039,50 @@ mod tests {
         let mut asked: Vec<_> = names.asked.keys().cloned().collect();
         asked.sort_unstable();
         assert_eq!(asked, [0, 2, 3, 4].map(|n| ids[n].clone()));
+    }
+
+    /// A walk over the list for each name that was read would be rooms times rooms in the first
+    /// login of a big account.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_that_was_read_has_the_next_one_read_without_a_look_at_the_list() {
+        let ids = (0..12).map(|n| format!("!r{n}:localhost"));
+        let ids: Vec<OwnedRoomId> = ids.map(|id| id.try_into().unwrap()).collect();
+        let mut all = json!({});
+        for id in &ids {
+            all[id.as_str()] = fake::joined(false, vec![]);
+            all[id.as_str()]["summary"] = summary(1, 1);
+        }
+        let (_server, client) =
+            client_with(vec![all], |_| vec![member(BOB, "invite", "Bob Rat")]).await;
+        let rooms: Vec<_> = ids.iter().map(|id| client.get_room(id).unwrap()).collect();
+        for room in &rooms {
+            room.sync_members().await.unwrap();
+        }
+        let left = LeftRooms::default();
+        let mut names = Names::default();
+        names.look(rooms.iter().map(|room| &**room), true);
+        assert_eq!((names.asked.len(), names.waiting.len()), (4, 8));
+        // Meanwhile one that waits is left, and somebody else is in the first.
+        left.mark(&ids[11]);
+        let people = vec![
+            member(BOB, "leave", "Bob Rat"),
+            member(CARL, "invite", "Carl"),
+        ];
+        save(&rooms[0], people).await;
+        names.told(Saved {
+            rooms: HashSet::from([ids[0].clone()]),
+            others: false,
+        });
+        names.go_on(&client, &left);
+        while !names.reading.is_empty() {
+            reads(&mut names).await;
+            names.go_on(&client, &left);
+        }
+        assert!(names.again.is_empty() && names.asked.is_empty() && names.waiting.is_empty());
+        let read: Vec<_> = rooms.iter().map(|room| names.of(room)).collect();
+        assert_eq!(read[0], "Carl");
+        assert_eq!(read[1..11], ["Bob Rat"; 10]);
+        assert!(!names.read.contains_key(&ids[11]));
     }
 
     /// Waits until the room list has `room` under this `name` and with this `picture`; what it

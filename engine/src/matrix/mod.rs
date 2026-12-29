@@ -1855,9 +1855,11 @@ impl Worker {
                         rooms_due.soon(crate::time::Instant::now());
                     }
                     recount = own_members.finished(), if !first_room.holds() => {
-                        let more = own_members.ensure(&rooms, left);
+                        let more = own_members.go_on(left);
                         // With our membership came everybody's: a room may be called after them.
-                        names.look(names::still_there(&rooms, left), true);
+                        let came = own_members.whose_members_came().into_iter().collect();
+                        names.told(late_members::Saved { rooms: came, others: false });
+                        names.go_on(client, left);
                         // Our membership in a room with unread messages came: what came
                         // before it is counted now (see `OwnMembers::compute_late_counts`).
                         if recount || more {
@@ -1869,11 +1871,11 @@ impl Worker {
                     told = Box::pin(late_members.saved()) => {
                         names.told(told);
                         if !first_room.holds() {
-                            names.look(names::still_there(&rooms, left), false);
+                            names.go_on(client, left);
                         }
                     }
                     named = names.finished() => {
-                        names.look(names::still_there(&rooms, left), false);
+                        names.go_on(client, left);
                         if named {
                             rooms_due.soon(crate::time::Instant::now());
                         }

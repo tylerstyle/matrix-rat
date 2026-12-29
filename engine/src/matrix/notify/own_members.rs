@@ -3,10 +3,16 @@
 //! for the rooms of the list, a few at a time, asks the server where nothing is known, and names
 //! the rooms in which messages came too early for the rules.
 //!
+//! What is to be done in a room is found by a walk over the list ([`OwnMembers::ensure`]), which
+//! goes on by itself from there ([`OwnMembers::go_on`]): each task that ends starts the next one
+//! from a queue. While an account's rooms come in, the list changes many times a second and
+//! thousands of checks end. A walk for each would be rooms times rooms, and took most of the time
+//! of the first login of a big account.
+//!
 //! How many of those messages are still unread is counted in `late_counts.rs`, and what of them is
 //! still news is announced by the `Announcer` in `notify.rs`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use matrix_sdk::deserialized_responses::TimelineEvent;
@@ -190,6 +196,20 @@ pub struct OwnMembers {
     /// Each waits for the member list of one room, and answers whether it came
     /// ([`members_came`]).
     lists: rt::JoinSet<(Task, bool)>,
+    /// Rooms in [`Self::unruled`] that are named or of which our membership is known now, since
+    /// they were last seen to.
+    to_see: Vec<OwnedRoomId>,
+    /// Rooms whose membership is to be looked up in the store, as the last walk over the list
+    /// found them, in its order. (Here and in [`Self::to_count`] only which rooms: how one is by
+    /// then is asked of the client when its turn comes.)
+    to_check: VecDeque<OwnedRoomId>,
+    /// Rooms of [`Self::late`] that may have something new to count.
+    to_count: VecDeque<OwnedRoomId>,
+    /// Rooms whose list of members came, for [`Self::whose_members_came`].
+    came: Vec<OwnedRoomId>,
+    /// How many rooms were looked at, in walks and from the queues.
+    #[cfg(test)]
+    visits: usize,
     /// Knows a room before the room list does.
     client: Option<Client>,
     /// The lists are loaded behind it.
@@ -275,10 +295,10 @@ impl OwnMembers {
     }
 
     /// Resolves when one of the running checks, fetches, or late-count tasks ends, or a room
-    /// is to be seen to ([`Self::see_to_unruled`]), so the next rooms can start without
+    /// is to be seen to ([`Self::see_to`]), so the next rooms can start without
     /// waiting for the room list to change: `true` when a fetch went through in a room with
     /// unread messages or a background late-count task changed a room's cached counts. Never
-    /// resolves while idle. [`Self::ensure`] is to follow.
+    /// resolves while idle. [`Self::go_on`] is to follow.
     pub async fn finished(&mut self) -> bool {
         tokio::select! {
             room_id = next_named(&mut self.named), if self.named.is_some() => {
@@ -311,7 +331,11 @@ impl OwnMembers {
     /// announced if its members are fetched here.)
     fn is_unruled(&mut self, room_id: OwnedRoomId) {
         if self.unruled.len() < Self::MOST {
-            self.unruled.insert(room_id);
+            self.unruled.insert(room_id.clone());
+        }
+        // (Also one that is there already: more can be known of it.)
+        if self.unruled.contains(&room_id) {
+            self.to_see.push(room_id);
         }
     }
 
@@ -325,10 +349,28 @@ impl OwnMembers {
             return;
         }
         if came {
-            self.fine.insert(task.room_id);
+            self.fine.insert(task.room_id.clone());
+            self.came.push(task.room_id.clone());
+            self.to_see.push(task.room_id);
         } else {
             self.unruled.remove(&task.room_id);
         }
+    }
+
+    /// Whether we are in `room`: one that was left here can look joined (see `left`), but its
+    /// members are none of our business any more, and asking for them would only fail.
+    fn is_in(room: &Room, left: &LeftRooms) -> bool {
+        room.state() == matrix_sdk::RoomState::Joined && !left.gone(room)
+    }
+
+    /// The room `id` as it is now, if we are in it.
+    fn joined(&mut self, id: &RoomId, left: &LeftRooms) -> Option<Room> {
+        #[cfg(test)]
+        {
+            self.visits += 1;
+        }
+        let room = self.client.as_ref()?.get_room(id)?;
+        Self::is_in(&room, left).then_some(room)
     }
 
     /// What is remembered of a room goes when we are no longer in it: joined again, it is a new
@@ -338,18 +380,18 @@ impl OwnMembers {
         rooms: &matrix_sdk_ui::eyeball_im::Vector<matrix_sdk_ui::room_list_service::RoomListItem>,
         left: &LeftRooms,
     ) {
-        let is_in = |room: &Room| room.state() == matrix_sdk::RoomState::Joined && !left.gone(room);
         let joined: HashSet<&RoomId> = rooms
             .iter()
-            .filter(|room| is_in(room))
+            .filter(|room| Self::is_in(room, left))
             .map(|room| room.room_id())
             .collect();
-        let stays = |id: &OwnedRoomId| joined.contains(&**id);
-        // One that came just now can be named before it is in the list.
+        // One that came just now can be named, and seen to, before it is in the list.
         let client = self.client.as_ref();
         let known = |id: &OwnedRoomId| client.and_then(|client| client.get_room(id));
-        self.unruled
-            .retain(|id| stays(id) || known(id).is_some_and(|room| is_in(&room)));
+        let stays = |id: &OwnedRoomId| {
+            joined.contains(&**id) || known(id).is_some_and(|room| Self::is_in(&room, left))
+        };
+        self.unruled.retain(stays);
         self.fine.retain(stays);
         self.tried.retain(stays);
         self.missing.retain(stays);
@@ -371,45 +413,37 @@ impl OwnMembers {
         self.unruled.remove(&room_id);
         self.late.entry(room_id.clone()).or_default();
         self.late_stamp.remove(&room_id);
+        self.to_count.push_back(room_id.clone());
         if let Some(announce) = &self.announce {
             // (Each once as a rule: see `Self::unruled`, `Self::tried`.)
             let _ = announce.send(room_id);
         }
     }
 
-    /// Sees to the rooms where a message came without rules, in those where our membership is
-    /// known by now: from a check, or from the whole member list, whoever asked for it. The
-    /// list of the others is waited for, also where our own fetch of it failed. Whether one of
-    /// them has unread messages.
-    fn see_to_unruled(
-        &mut self,
-        rooms: &matrix_sdk_ui::eyeball_im::Vector<matrix_sdk_ui::room_list_service::RoomListItem>,
-    ) -> bool {
-        if self.unruled.is_empty() {
+    /// Sees to `room` if a message came there without rules and our membership is known by now:
+    /// from a check, or from the whole member list, whoever asked for it. If it is not, the list
+    /// is waited for, also where our own fetch of it failed. Whether the room is seen to and has
+    /// unread messages.
+    fn see_to(&mut self, room: &Room) -> bool {
+        let id = room.room_id();
+        if !self.unruled.contains(id) {
             return false;
         }
-        let mut unread = false;
-        for room in rooms {
-            let id = room.room_id();
-            if !self.unruled.contains(id) {
-                continue;
-            }
-            if room.is_space() {
-                self.unruled.remove(id);
-            } else if self.fine.contains(id) || room.are_members_synced() {
-                unread |= room.num_unread_messages() > 0;
-                self.members_are_known(id.to_owned());
-            } else if self.awaited.rooms.len() < Self::MOST && !self.awaited.rooms.contains_key(id)
-            {
-                let task = self.awaited.start(id.to_owned());
-                let room = Room::clone(room);
-                self.lists.spawn(async move {
-                    let came = crate::crash::catch_unwind_future(members_came(room)).await;
-                    (task, came.unwrap_or(false))
-                });
-            }
+        if room.is_space() {
+            self.unruled.remove(id);
+        } else if self.fine.contains(id) || room.are_members_synced() {
+            let unread = room.num_unread_messages() > 0;
+            self.members_are_known(id.to_owned());
+            return unread;
+        } else if self.awaited.rooms.len() < Self::MOST && !self.awaited.rooms.contains_key(id) {
+            let task = self.awaited.start(id.to_owned());
+            let room = room.clone();
+            self.lists.spawn(async move {
+                let came = crate::crash::catch_unwind_future(members_came(room)).await;
+                (task, came.unwrap_or(false))
+            });
         }
-        unread
+        false
     }
 
     /// Takes note of a fetch that ended; `true` as for [`Self::finished`].
@@ -420,6 +454,7 @@ impl OwnMembers {
         let (true, Some(unread)) = (self.fetching.ended(&task), unread) else {
             return false;
         };
+        self.came.push(task.room_id.clone());
         self.members_are_known(task.room_id);
         unread
     }
@@ -430,7 +465,14 @@ impl OwnMembers {
         let Some(Ok((task, outcome))) = ended else {
             return false;
         };
-        let (true, Some(outcome)) = (self.late_counting.ended(&task), outcome) else {
+        if !self.late_counting.ended(&task) {
+            return false;
+        }
+        // It can have changed while it was counted. (If not, that is seen when its turn comes.)
+        if !outcome.as_ref().is_some_and(|outcome| outcome.done) {
+            self.to_count.push_back(task.room_id.clone());
+        }
+        let Some(outcome) = outcome else {
             return false;
         };
         if outcome.done {
@@ -491,7 +533,7 @@ impl OwnMembers {
 
     /// Takes note of a local membership check that ended: known rooms move straight to
     /// [`Self::fine`] without counting against [`Self::MOST`] or asking for a recount;
-    /// missing ones queue for a fetch in [`Self::ensure`]; panicked ones enter cooldown.
+    /// missing ones queue for a fetch in [`Self::go_on`]; panicked ones enter cooldown.
     fn took_check<E>(&mut self, ended: Option<Result<(Task, Option<bool>), E>>) {
         let Some(Ok((task, known))) = ended else {
             return;
@@ -502,7 +544,10 @@ impl OwnMembers {
         let room_id = task.room_id;
         match known {
             Some(true) => {
-                self.fine.insert(room_id);
+                self.fine.insert(room_id.clone());
+                if self.unruled.contains(&room_id) {
+                    self.to_see.push(room_id);
+                }
             }
             Some(false) if !self.tried.contains(&room_id) && !self.fine.contains(&room_id) => {
                 self.missing.insert(room_id);
@@ -525,67 +570,61 @@ impl OwnMembers {
             .unwrap_or_default()
     }
 
-    /// Spawns bounded background tasks to refresh late counts for rooms in [`Self::late`]
-    /// whose unread count or read receipt changed.
-    fn refresh_late(
-        &mut self,
-        rooms: &matrix_sdk_ui::eyeball_im::Vector<matrix_sdk_ui::room_list_service::RoomListItem>,
-    ) {
-        if self.late.is_empty() {
+    /// Counts the messages without rules in `room` again, in the background, if it is one of
+    /// [`Self::late`] and its unread count or read receipt changed.
+    fn count_again(&mut self, room: &Room) {
+        let id = room.room_id();
+        // (One that is being counted has its turn again after that: see `Self::took_late`.)
+        if self.late_counting.rooms.contains_key(id) {
             return;
         }
-        if self.late_tasks.is_empty() {
-            self.late_counting.rooms.clear();
+        let Some(known) = self.late.get(id) else {
+            return;
+        };
+        let unread = room.num_unread_messages();
+        if unread == 0 {
+            self.late_cached.remove(id);
+            self.late_stamp.remove(id);
+            return;
         }
-        for room in rooms {
-            let id = room.room_id();
-            if !self.late.contains_key(id) {
-                continue;
-            }
-            let unread = room.num_unread_messages();
-            if unread == 0 {
-                self.late_cached.remove(id);
-                self.late_stamp.remove(id);
-                continue;
-            }
-            let stamp: LateStamp = (
-                unread,
-                counted(room),
-                room.read_receipts()
-                    .latest_active
-                    .map(|receipt| receipt.event_id),
-            );
-            if self.late_stamp.get(id) == Some(&stamp) || self.late_counting.rooms.contains_key(id)
-            {
-                continue;
-            }
-            if self.late_tasks.len() >= Self::CHECKS_AT_ONCE {
-                break;
-            }
-            let known = self.late.get(id).cloned().unwrap_or_default();
-            self.late_stamp.insert(id.to_owned(), stamp);
-            let task = self.late_counting.start(id.to_owned());
-            let room: Room = (**room).clone();
-            self.late_tasks.spawn(async move {
-                let work = Self::compute_late_counts(room, known);
-                let outcome = crate::crash::catch_unwind_future(work).await.ok();
-                if outcome.is_none() {
-                    tracing::warn!("own-member late-count task panicked");
-                }
-                (task, outcome)
-            });
+        let stamp: LateStamp = (
+            unread,
+            counted(room),
+            room.read_receipts()
+                .latest_active
+                .map(|receipt| receipt.event_id),
+        );
+        if self.late_stamp.get(id) == Some(&stamp) {
+            return;
         }
+        let known = known.clone();
+        self.late_stamp.insert(id.to_owned(), stamp);
+        let task = self.late_counting.start(id.to_owned());
+        let room = room.clone();
+        self.late_tasks.spawn(async move {
+            let work = Self::compute_late_counts(room, known);
+            let outcome = crate::crash::catch_unwind_future(work).await.ok();
+            if outcome.is_none() {
+                tracing::warn!("own-member late-count task panicked");
+            }
+            (task, outcome)
+        });
     }
 
-    /// Starts bounded local checks and server fetches for rooms that need them, and
-    /// takes note of those that ended meanwhile: `true` as for [`Self::finished`], for
-    /// any fetch that went through in a room with unread messages. Never awaits store I/O
-    /// on the session loop.
-    pub fn ensure(
-        &mut self,
-        rooms: &matrix_sdk_ui::eyeball_im::Vector<matrix_sdk_ui::room_list_service::RoomListItem>,
-        left: &LeftRooms,
-    ) -> bool {
+    /// Whether our membership in `room`, one we are in, is to be looked up in the store.
+    fn wants_check(&self, room: &Room) -> bool {
+        let id = room.room_id();
+        !(self.fine.contains(id)
+            || self.tried.contains(id)
+            || self.checking.rooms.contains_key(id)
+            || self.missing.contains(id)
+            || self.failed_checks.contains_key(id)
+            || room.is_space())
+    }
+
+    /// Takes note of the tasks that ended, and of the rooms that were named, since the last time;
+    /// `true` as for [`Self::finished`], for any of them.
+    fn take_in(&mut self) -> bool {
         let mut recount = false;
         while let Some(ended) = self.fetches.try_join_next() {
             recount |= self.took_fetch(Some(ended));
@@ -602,83 +641,141 @@ impl OwnMembers {
         while let Some(room_id) = self.named.as_mut().and_then(|named| named.try_recv().ok()) {
             self.is_unruled(room_id);
         }
+        recount
+    }
+
+    /// Looks at every room of the list for what is to be done there, and starts with it as
+    /// [`Self::go_on`] does, whose answer it gives. To be called when the list changed, but not
+    /// for each change while many rooms come in: it costs as much as there are rooms.
+    pub fn ensure(
+        &mut self,
+        rooms: &matrix_sdk_ui::eyeball_im::Vector<matrix_sdk_ui::room_list_service::RoomListItem>,
+        left: &LeftRooms,
+    ) -> bool {
+        let mut recount = self.take_in();
         self.forget_left(rooms, left);
-        recount |= self.see_to_unruled(rooms);
-        self.refresh_late(rooms);
         let now = Instant::now();
         self.failed_checks
             .retain(|_, at| now.saturating_duration_since(*at) < Self::PANIC_COOLDOWN);
+        self.back_off_lost_checks(now);
+        // Both queues are filled anew, so that the first rooms of the list have the first turns.
+        // Nothing that waited is lost: a room that is not in the list yet changes the list when
+        // it comes, and then there is another walk.
+        self.to_check.clear();
+        self.to_count.clear();
+        for room in rooms {
+            #[cfg(test)]
+            {
+                self.visits += 1;
+            }
+            recount |= self.see_to(room);
+            if self.late.contains_key(room.room_id()) {
+                self.to_count.push_back(room.room_id().to_owned());
+            }
+            if self.wants_check(room) && Self::is_in(room, left) {
+                self.to_check.push_back(room.room_id().to_owned());
+            }
+        }
+        self.go_on(left) || recount
+    }
+
+    /// Takes note of the tasks that ended, and starts the next local checks, server fetches and
+    /// late counts from what waits, a few of each at a time. It looks at these rooms only, so it
+    /// may be called for each task that ends. `true` as for [`Self::finished`], for any fetch
+    /// that went through in a room with unread messages. Never awaits store I/O on the session
+    /// loop.
+    pub fn go_on(&mut self, left: &LeftRooms) -> bool {
+        let mut recount = self.take_in();
+        for id in std::mem::take(&mut self.to_see) {
+            if let Some(room) = self.joined(&id, left) {
+                recount |= self.see_to(&room);
+            }
+        }
+        self.back_off_lost_checks(Instant::now());
+        self.start_counts(left);
+        self.start_fetches(left);
+        self.start_checks(left);
+        recount
+    }
+
+    /// The rooms whose list of members came since this was last asked: a room may be called after
+    /// them.
+    pub fn whose_members_came(&mut self) -> Vec<OwnedRoomId> {
+        std::mem::take(&mut self.came)
+    }
+
+    /// Belt-and-suspenders: the check of any room left in [`Self::checking`] after
+    /// [`Self::checks`] emptied died without an answer (e.g. panic during drop); it is backed off
+    /// rather than immediately respawned forever.
+    fn back_off_lost_checks(&mut self, now: Instant) {
         if self.checks.is_empty() && !self.checking.rooms.is_empty() {
-            // Belt-and-suspenders: the check of any room left in `checking` after `checks`
-            // emptied died without an answer (e.g. panic during drop); back it off
-            // rather than immediately respawning it forever.
-            let stale: Vec<OwnedRoomId> = self.checking.rooms.drain().map(|(id, _)| id).collect();
-            for id in stale {
+            let lost: Vec<OwnedRoomId> = self.checking.rooms.drain().map(|(id, _)| id).collect();
+            for id in lost {
                 self.mark_check_panicked(id, now);
             }
         }
-        // Promote checked rooms missing our membership into fetches first, dropping any
-        // room that left or vanished from the list so it cannot stall future checks.
-        if !self.missing.is_empty() {
-            let mut remaining = HashSet::new();
-            for room in rooms {
-                let id = room.room_id();
-                if !self.missing.contains(id) {
-                    continue;
-                }
-                if room.state() != matrix_sdk::RoomState::Joined
-                    || left.gone(room)
-                    || room.is_space()
-                    || self.tried.contains(id)
-                    || self.fine.contains(id)
-                {
-                    continue;
-                }
-                if self.fetches.len() < Self::AT_ONCE && self.tried.len() < Self::MOST {
-                    self.tried.insert(id.to_owned());
-                    let task = self.fetching.start(id.to_owned());
-                    let (room, door) = (Room::clone(room), self.door.clone());
-                    self.fetches.spawn(async move {
-                        let work = Self::fetch(room, door, Self::FETCH_BUDGET);
-                        let unread = crate::crash::catch_unwind_future(work).await;
-                        if unread.is_err() {
-                            tracing::warn!("own-member fetch panicked");
-                        }
-                        (task, unread.ok().flatten())
-                    });
-                } else {
-                    remaining.insert(id.to_owned());
-                }
-            }
-            self.missing = remaining;
+    }
+
+    fn start_counts(&mut self, left: &LeftRooms) {
+        if self.late_tasks.is_empty() {
+            self.late_counting.rooms.clear();
         }
-        if self.fetches.len() >= Self::AT_ONCE
-            || self.missing.len() >= Self::AT_ONCE
-            || self.tried.len() >= Self::MOST
-        {
-            return recount;
-        }
-        for room in rooms {
-            if self.checks.len() >= Self::CHECKS_AT_ONCE {
-                return recount;
+        while self.late_tasks.len() < Self::CHECKS_AT_ONCE {
+            let Some(id) = self.to_count.pop_front() else {
+                return;
+            };
+            if let Some(room) = self.joined(&id, left) {
+                self.count_again(&room);
             }
-            // A room left here can look joined (see `super::left`): its members are
-            // none of our business any more, and asking would only fail.
-            if room.state() != matrix_sdk::RoomState::Joined
-                || left.gone(room)
-                || room.is_space()
-                || self.tried.contains(room.room_id())
-                || self.fine.contains(room.room_id())
-                || self.checking.rooms.contains_key(room.room_id())
-                || self.missing.contains(room.room_id())
-                || self.failed_checks.contains_key(room.room_id())
-            {
+        }
+    }
+
+    /// Fetches the members of the rooms that a check found without our membership. One that was
+    /// left meanwhile goes, so that it cannot stall the checks.
+    fn start_fetches(&mut self, left: &LeftRooms) {
+        for id in std::mem::take(&mut self.missing) {
+            let Some(room) = self.joined(&id, left) else {
+                continue;
+            };
+            if room.is_space() || self.tried.contains(&id) || self.fine.contains(&id) {
                 continue;
             }
-            // Only rooms whose check finds no own member count against `MOST` (when
-            // promoted to a fetch above).
-            let id = room.room_id().to_owned();
-            let room = room.clone();
+            if self.fetches.len() >= Self::AT_ONCE || self.tried.len() >= Self::MOST {
+                self.missing.insert(id);
+                continue;
+            }
+            self.tried.insert(id.clone());
+            let task = self.fetching.start(id);
+            let door = self.door.clone();
+            self.fetches.spawn(async move {
+                let work = Self::fetch(room, door, Self::FETCH_BUDGET);
+                let unread = crate::crash::catch_unwind_future(work).await;
+                if unread.is_err() {
+                    tracing::warn!("own-member fetch panicked");
+                }
+                (task, unread.ok().flatten())
+            });
+        }
+    }
+
+    /// Looks up our membership in the next rooms, unless as many already wait for a fetch as run
+    /// at a time. Only rooms whose check finds no own member count against [`Self::MOST`] (when
+    /// their fetch starts).
+    fn start_checks(&mut self, left: &LeftRooms) {
+        while self.checks.len() < Self::CHECKS_AT_ONCE
+            && self.fetches.len() < Self::AT_ONCE
+            && self.missing.len() < Self::AT_ONCE
+            && self.tried.len() < Self::MOST
+        {
+            let Some(id) = self.to_check.pop_front() else {
+                return;
+            };
+            let Some(room) = self.joined(&id, left) else {
+                continue;
+            };
+            if !self.wants_check(&room) {
+                continue;
+            }
             self.spawn_check(id, async move {
                 matches!(
                     room.get_member_no_sync(room.own_user_id()).await,
@@ -686,7 +783,6 @@ impl OwnMembers {
                 )
             });
         }
-        recount
     }
 }
 

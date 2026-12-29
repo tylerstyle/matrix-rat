@@ -1,9 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use matrix_sdk::Client;
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
+use matrix_sdk_ui::eyeball_im::Vector;
+use matrix_sdk_ui::room_list_service::RoomListItem;
 use tokio::sync::mpsc;
 
 use super::{OwnMembers, Running, Task, came_without_rules, members_came};
@@ -14,14 +17,20 @@ use crate::matrix::notify::late_counts::{LateCountOutcome, LateCounts};
 use crate::matrix::notify::tests::cached;
 use crate::time::Instant;
 
+/// As a session has it, but nobody names rooms and nobody announces.
+fn own_of(client: &Client) -> OwnMembers {
+    OwnMembers {
+        client: Some(client.clone()),
+        ..OwnMembers::default()
+    }
+}
+
 /// Fetches that end together are all taken in, whichever `finished` reports: one
 /// in a room with unread messages asks for the counts again (from `finished` or
 /// from the next `ensure`), and each room fetched has its counts looked at; a fetch
 /// that failed adds nothing.
 #[tokio::test]
 async fn fetches_that_end_together_are_all_taken_in() {
-    use matrix_sdk_ui::room_list_service::RoomListItem;
-
     let quiet = matrix_sdk::ruma::room_id!("!quiet:localhost").to_owned();
     let unread = matrix_sdk::ruma::room_id!("!unread:localhost").to_owned();
     let failed = matrix_sdk::ruma::room_id!("!failed:localhost").to_owned();
@@ -85,7 +94,6 @@ fn only_a_message_of_somebody_else_that_can_be_read_came_without_rules() {
 #[tokio::test]
 async fn no_members_are_fetched_for_a_room_left_here() {
     use matrix_sdk::ruma::room_id;
-    use matrix_sdk_ui::room_list_service::RoomListItem;
 
     let room = room_id!("!quiet:localhost");
     let client = Server {
@@ -97,7 +105,7 @@ async fn no_members_are_fetched_for_a_room_left_here() {
     let rooms = client.rooms().into_iter().map(RoomListItem::from).collect();
     let left = LeftRooms::default();
     left.mark(room);
-    let mut own = OwnMembers::default();
+    let mut own = own_of(&client);
     own.ensure(&rooms, &left);
     assert!(own.tried.is_empty());
     assert!(own.checks.is_empty());
@@ -117,7 +125,6 @@ async fn no_members_are_fetched_for_a_room_left_here() {
 #[tokio::test]
 async fn known_own_member_marks_fine_without_recount_or_counting_against_most() {
     use matrix_sdk::ruma::room_id;
-    use matrix_sdk_ui::room_list_service::RoomListItem;
 
     let room = room_id!("!known:localhost");
     let client = Server {
@@ -128,7 +135,7 @@ async fn known_own_member_marks_fine_without_recount_or_counting_against_most() 
     .await;
     let rooms = client.rooms().into_iter().map(RoomListItem::from).collect();
     let left = LeftRooms::default();
-    let mut own = OwnMembers::default();
+    let mut own = own_of(&client);
     // `ensure` is non-blocking: the local store check runs in `checks`, not inline.
     assert!(!own.ensure(&rooms, &left));
     assert!(own.checking.rooms.contains_key(room));
@@ -165,7 +172,6 @@ fn assert_nothing_is_remembered(own: &OwnMembers) {
 #[tokio::test]
 async fn nothing_is_remembered_of_a_room_once_we_are_out_of_it() {
     use matrix_sdk::ruma::room_id;
-    use matrix_sdk_ui::room_list_service::RoomListItem;
 
     let id = || room_id!("!known:localhost").to_owned();
     let client = Server {
@@ -311,7 +317,6 @@ fn an_answer_from_before_we_left_a_room_changes_nothing_once_we_joined_it_again(
 #[tokio::test]
 async fn a_named_room_is_given_up_when_nobody_can_answer_for_it() {
     use matrix_sdk::ruma::room_id;
-    use matrix_sdk_ui::room_list_service::RoomListItem;
 
     let (new, gone) = (room_id!("!new:localhost"), room_id!("!gone:localhost"));
     let client = Server {
@@ -383,7 +388,6 @@ async fn once_nobody_names_rooms_nobody_is_asked_for_them() {
 #[tokio::test]
 async fn own_member_checks_are_bounded_and_stale_missing_rooms_are_pruned() {
     use matrix_sdk::ruma::room_id;
-    use matrix_sdk_ui::room_list_service::RoomListItem;
 
     let ids = [
         "!r0:localhost",
@@ -401,7 +405,7 @@ async fn own_member_checks_are_bounded_and_stale_missing_rooms_are_pruned() {
     .await;
     let rooms = client.rooms().into_iter().map(RoomListItem::from).collect();
     let left = LeftRooms::default();
-    let mut own = OwnMembers::default();
+    let mut own = own_of(&client);
     // A stale room in `missing` that is no longer in `rooms` must be pruned rather
     // than blocking subsequent checks.
     own.missing
@@ -456,7 +460,6 @@ async fn a_member_fetch_the_server_never_answers_gives_its_slot_back() {
 #[tokio::test]
 async fn panicked_own_member_check_backs_off_and_does_not_respawn() {
     use matrix_sdk::ruma::room_id;
-    use matrix_sdk_ui::room_list_service::RoomListItem;
 
     let room = room_id!("!a:example");
     let client = Server {
@@ -467,7 +470,7 @@ async fn panicked_own_member_check_backs_off_and_does_not_respawn() {
     .await;
     let rooms = client.rooms().into_iter().map(RoomListItem::from).collect();
     let left = LeftRooms::default();
-    let mut own = OwnMembers::default();
+    let mut own = own_of(&client);
 
     // 1. Panic inside `spawn_check` is caught and records a cooldown.
     own.spawn_check(room.to_owned(), async {
@@ -514,4 +517,150 @@ async fn panicked_own_member_check_backs_off_and_does_not_respawn() {
     assert!(!own.failed_checks.contains_key(room));
     assert!(!own.ensure(&rooms, &left));
     assert!(own.checks.is_empty());
+}
+
+fn server_with(joined: &[&'static str]) -> Server {
+    Server {
+        joined: joined.to_vec(),
+        ..Server::default()
+    }
+}
+
+/// The rooms of `client` as the room list has them.
+fn listed(client: &Client) -> Vector<RoomListItem> {
+    client.rooms().into_iter().map(RoomListItem::from).collect()
+}
+
+/// Goes on as the session does until nothing is left to do; how many rooms were looked at.
+async fn worked_off(own: &mut OwnMembers, left: &LeftRooms) -> usize {
+    while !(own.checks.is_empty() && own.fetches.is_empty() && own.late_tasks.is_empty()) {
+        own.finished().await;
+        own.go_on(left);
+    }
+    std::mem::take(&mut own.visits)
+}
+
+/// Every check that ends starts the next one. That each of them had a walk over all rooms was
+/// most of the first login of a big account: with ten times the rooms, a hundred times the work.
+#[tokio::test(flavor = "multi_thread")]
+async fn ten_times_the_rooms_are_ten_times_the_visits() {
+    let mut visits = Vec::new();
+    for rooms in [1_000, 10_000] {
+        let ids: Vec<&'static str> = (0..rooms)
+            .map(|n| &*Box::leak(format!("!r{n}:localhost").into_boxed_str()))
+            .collect();
+        let client = server_with(&ids).client().await;
+        let left = LeftRooms::default();
+        let mut own = own_of(&client);
+        own.ensure(&listed(&client), &left);
+        visits.push(worked_off(&mut own, &left).await);
+        assert_eq!(own.fine.len(), rooms);
+    }
+    // In the walk, and when its turn came.
+    assert_eq!(visits, [2 * 1_000, 2 * 10_000]);
+}
+
+/// Rooms wait for their check while one of them changes, is left and joined again, another is
+/// left for good, and one comes that the list did not have.
+#[tokio::test]
+async fn a_room_that_waits_is_seen_as_it_is_when_its_turn_comes() {
+    const ROOMS: [&str; 8] = [
+        "!r0:localhost",
+        "!r1:localhost",
+        "!r2:localhost",
+        "!r3:localhost",
+        "!r4:localhost",
+        "!back:localhost",
+        "!gone:localhost",
+        "!new:localhost",
+    ];
+    let client = server_with(&ROOMS).client().await;
+    let room = |id: &str| client.get_room(&RoomId::parse(id).unwrap()).unwrap();
+    let ordered = |ids: &[&str]| -> Vector<RoomListItem> {
+        ids.iter().map(|id| RoomListItem::from(room(id))).collect()
+    };
+    let left = LeftRooms::default();
+    let mut own = own_of(&client);
+    own.ensure(&ordered(&ROOMS[..7]), &left);
+    let waits = |own: &OwnMembers| {
+        let ids = own.to_check.iter();
+        ids.map(ToString::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(waits(&own), ROOMS[4..7]);
+    let (back, gone) = (room("!back:localhost"), room("!gone:localhost"));
+    left.mark(back.room_id());
+    left.mark(gone.room_id());
+    left.clear(back.room_id());
+    // The next walk is later than all of this, or before the last room came: both are right.
+    worked_off(&mut own, &left).await;
+    let fine = |own: &OwnMembers| {
+        let mut ids: Vec<_> = own.fine.iter().map(ToString::to_string).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let mut there = vec!["!back:localhost"];
+    there.extend(&ROOMS[..5]);
+    assert_eq!(fine(&own), there);
+    own.ensure(&ordered(&ROOMS), &left);
+    worked_off(&mut own, &left).await;
+    there.insert(1, "!new:localhost");
+    assert_eq!(fine(&own), there);
+}
+
+/// A message came without rules in a room that the list does not have yet, and then its members.
+/// The next walk, before the list has the room, does not take that back: the messages would be
+/// counted never.
+#[tokio::test]
+async fn a_room_is_seen_to_before_the_list_has_it() {
+    let client = Server {
+        without_members: vec!["!new:localhost"],
+        ..Server::default()
+    }
+    .client()
+    .await;
+    let id = client.rooms().pop().unwrap().room_id().to_owned();
+    let left = LeftRooms::default();
+    let mut own = own_of(&client);
+    own.is_unruled(id.clone());
+    own.go_on(&left);
+    let number = own.awaited.rooms[&id];
+    own.ensure(&Default::default(), &left);
+    let room_id = id.clone();
+    Answer::List(true).comes(&mut own, Task { room_id, number });
+    assert_eq!(own.whose_members_came(), std::slice::from_ref(&id));
+    own.go_on(&left);
+    assert!(own.unruled.is_empty() && own.late.contains_key(&id));
+    own.ensure(&Default::default(), &left);
+    assert!(own.late.contains_key(&id) && own.fine.contains(&id));
+    left.mark(&id);
+    own.ensure(&Default::default(), &left);
+    assert_nothing_is_remembered(&own);
+}
+
+/// More messages without rules come into a room while those before them are counted: they are
+/// counted after that, without a walk over the list.
+#[tokio::test]
+async fn a_room_that_changed_while_it_was_counted_is_counted_again() {
+    let client = server_with(&["!r:localhost"]).client().await;
+    let id = client.rooms().pop().unwrap().room_id().to_owned();
+    let left = LeftRooms::default();
+    let mut own = own_of(&client);
+    own.members_are_known(id.clone());
+    assert_eq!(own.to_count, std::slice::from_ref(&id));
+    own.to_count.clear();
+    for (answer, again) in [
+        (Answer::Count { done: false }, 1),
+        (Answer::Count { done: true }, 0),
+    ] {
+        let task = answer.start(&mut own, id.clone());
+        // Its turn comes while it is counted: not now.
+        own.to_count.push_back(id.clone());
+        own.late_tasks.spawn(std::future::pending());
+        own.go_on(&left);
+        assert!(own.to_count.is_empty() && own.late_counting.rooms.contains_key(&id));
+        answer.comes(&mut own, task);
+        assert_eq!(own.to_count.len(), again);
+        own.to_count.clear();
+        own.late_tasks = Default::default();
+    }
 }
