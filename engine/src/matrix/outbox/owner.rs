@@ -367,8 +367,10 @@ where
 
     fn asks(&mut self, question: Question) {
         let owner = self.owner;
-        let answer = looks::answer(question, owner.client.clone(), owner.people.clone());
-        self.helpers.spawn(answer);
+        for question in question.apart() {
+            let answer = looks::answer(question, owner.client.clone(), owner.people.clone());
+            self.helpers.spawn(answer);
+        }
     }
 }
 

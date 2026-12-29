@@ -7,10 +7,10 @@
 //! alone the list stays as it was when it was fetched.
 //!
 //! So the member events of every sync answer are held against the store here, and where the
-//! two differ the list counts as missing again: the SDK fetches it before the next message is
-//! encrypted, and nobody asks before that. Where the server sends the members itself the two
-//! agree, and nothing is asked. A fetch also has the SDK start a new room key, so a new name
-//! or picture is no reason for one.
+//! two differ the list counts as missing again: it is fetched before the next message is
+//! encrypted (by `Door::see_to_the_members`, or else by the SDK), and nobody asks before that.
+//! Where the server sends the members itself the two agree, and nothing is asked. A fetch also has
+//! the SDK start a new room key, so a new name or picture is no reason for one.
 //!
 //! What it takes besides:
 //! - A list that was asked for before somebody came can arrive after they did, counts as
@@ -602,8 +602,8 @@ impl LateMembers {
     /// Sees to it that what is encrypted next for `room` is for everybody who is in there.
     ///
     /// While nobody tells who comes (`blind`: the sync is down, or came to no answer in time) the
-    /// counts that are known here prove nothing. The room's list counts as missing then: the SDK asks
-    /// for it, which may work all the same. That once for each `number`, which rises whenever somebody
+    /// counts that are known here prove nothing. The room's list counts as missing then, and is asked
+    /// for, which may work all the same. That once for each `number`, which rises whenever somebody
     /// may have been missed since: each fetch has the SDK start a new room key, for everybody in the
     /// room.
     pub(super) async fn see_to(&self, room: &Room, number: u64, blind: bool) {

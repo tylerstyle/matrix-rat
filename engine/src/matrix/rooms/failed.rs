@@ -129,7 +129,7 @@ impl Stage {
         let people = People {
             client: client.clone(),
             devices: Default::default(),
-            members: Default::default(),
+            door: Default::default(),
         };
         let keeper = Keeper::at_work(people, PAUSES, timelines.events.clone()).await;
         let mut timelines = timelines.with_outbox(keeper.outbox());

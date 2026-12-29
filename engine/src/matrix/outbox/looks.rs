@@ -6,6 +6,7 @@
 //! here, a store that cannot be read or a panic, ends in an answer that says so.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use matrix_sdk::{Client, Room, RoomState, SendOutsideWasm, SyncOutsideWasm};
@@ -15,8 +16,12 @@ use matrix_sdk_base::store::{
 
 use super::{Devices, Input, Question, Queue};
 use crate::crash::catch_unwind_future;
+use crate::matrix::direct::Door;
 use crate::matrix::late_devices::LateDevices;
-use crate::matrix::late_members::LateMembers;
+
+/// How long a list of members is waited for. The room does so for a few seconds only (`rules`), and what
+/// goes out in it then waits for the same answer. So this is as long as the SDK would wait for it.
+const LIST: Duration = Duration::from_secs(60);
 
 /// Who finds out about the people in rooms.
 pub(in crate::matrix) trait AsksForPeople:
@@ -57,7 +62,8 @@ pub(in crate::matrix) trait AsksForPeople:
 pub(in crate::matrix) struct People {
     pub(in crate::matrix) client: Client,
     pub(in crate::matrix) devices: LateDevices,
-    pub(in crate::matrix) members: LateMembers,
+    /// It remembers the members, and loads the lists.
+    pub(in crate::matrix) door: Door,
 }
 
 impl People {
@@ -75,7 +81,8 @@ impl AsksForPeople for People {
 
     async fn members(self, rooms: Vec<OwnedRoomId>, number: u64, blind: bool) {
         for room in self.rooms(&rooms) {
-            self.members.see_to(&room, number, blind).await;
+            let looks = self.door.see_to_the_members(&room, number, blind, LIST);
+            looks.await;
         }
     }
 }

@@ -348,9 +348,29 @@ async fn what_waits_from_before_goes_once_its_people_are_asked_for() {
         world.stage.only_these_go(room, &["from before"]).await;
     }
     world.nothing_is_on().await;
-    assert_eq!(world.asked(), (1, 1), "one question for both rooms");
+    assert_eq!(world.asked(), (1, 2), "one question for all devices");
     let members = world.people.members.lock().unwrap().clone();
-    assert!(members[0].rooms.len() == 2 && !members[0].blind);
+    let is_one = |asked: &Members| asked.rooms.len() == 1 && !asked.blind;
+    assert!(members.iter().all(is_one));
+}
+
+/// The list of a big room takes long.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_waits_for_the_members_of_another_room() {
+    let mut world = World::new(PATIENCE, PAUSES).await;
+    let answers = Arc::new(Semaphore::new(1));
+    world.people.answers = Some(answers.clone());
+    for room in [HERE, THERE] {
+        world.stage.write(room, "hello").await;
+    }
+    world.sync_is_up();
+    world.begin();
+    let gone = || world.stage.asked(HERE).len() + world.stage.asked(THERE).len();
+    until("one of them goes", || gone() > 0).await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(gone(), 1);
+    answers.add_permits(1);
+    until("the other one, too", || gone() == 2).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

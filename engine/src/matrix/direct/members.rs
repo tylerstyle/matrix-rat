@@ -14,9 +14,36 @@ use std::time::Duration;
 
 use matrix_sdk::Room;
 
-use super::{Blocked, Door, GivenUp, Unsaid};
+use super::{Blocked, Door, GivenUp, Unsaid, may_be_encrypted};
+use crate::rt;
+
+/// How many lists are loaded at once for what is about to go out: after an outage that may be in many
+/// rooms.
+pub(super) const AT_ONCE: usize = 8;
 
 impl Door {
+    /// Sees to it that what goes out next in `room` is for everybody who is in there
+    /// (`LateMembers::see_to`), and has the list loaded if it is not whole then. The SDK would do that,
+    /// too, but only as it encrypts the message, and nothing stops it at the write fence there. That is
+    /// what happens still if the list does not come within `limit`.
+    pub(in crate::matrix) async fn see_to_the_members(
+        &self,
+        room: &Room,
+        number: u64,
+        blind: bool,
+        limit: Duration,
+    ) {
+        self.0.late_members.see_to(room, number, blind).await;
+        if may_be_encrypted(room) {
+            let loading = async {
+                let _place = self.0.lists.acquire().await;
+                self.load_members(room, limit).await
+            };
+            // (If that fails the SDK asks once more, and the message says what is wrong.)
+            let _loaded = rt::timeout(limit, Box::pin(loading)).await;
+        }
+    }
+
     /// Has the store know who is in `room`: `members_no_sync` and `get_member_no_sync` tell it then.
     /// The server is only asked where the stored list is not whole, and gets `limit` to answer.
     pub(in crate::matrix) async fn load_members(

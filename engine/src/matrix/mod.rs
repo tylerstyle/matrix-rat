@@ -4023,7 +4023,7 @@ impl Worker {
         let people_to_ask = outbox::People {
             client: client.clone(),
             devices: late_devices,
-            members: late_members.clone(),
+            door: door.clone(),
         };
         // Before `sync.start()` so to-device decryption failures in the very first sync
         // response are observed and can repair a wedged 1-to-1 Olm session.

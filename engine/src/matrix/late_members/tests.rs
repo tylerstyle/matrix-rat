@@ -153,6 +153,12 @@ async fn stage(
     (server, room, LateMembers::default())
 }
 
+/// For an owner of the send queues that has the members looked at as `late` remembers them.
+fn door_with(late: &LateMembers) -> Door {
+    let (devices, left) = Default::default();
+    Door::new(outbox::Outbox::nobody(), late.clone(), devices, left)
+}
+
 /// What the SDK does with the members before it encrypts a message.
 async fn about_to_send(room: &Room) {
     room.sync_members().await.unwrap();
@@ -477,7 +483,7 @@ async fn whatever_is_written_in_an_open_room_goes_to_who_came_unheard() {
     let people = outbox::People {
         client: client.clone(),
         devices: Default::default(),
-        members: late.clone(),
+        door: door_with(&late),
     };
     let (nobody, _) = crate::matrix::matrix_event_channel();
     let keeper = outbox::Keeper::at_work(people, &[], nobody).await;
@@ -880,7 +886,7 @@ async fn that_news_of_the_members_were_missed_is_told_to_the_owner_of_the_send_q
     let people = outbox::People {
         client: client.clone(),
         devices: Default::default(),
-        members: late.clone(),
+        door: door_with(&late),
     };
     keeper.begin(client.clone(), people, || {
         futures::stream::pending::<bool>()

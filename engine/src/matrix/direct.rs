@@ -48,6 +48,7 @@ use std::time::Duration;
 
 use matrix_sdk::ruma::OwnedRoomId;
 use matrix_sdk::{Room, RoomState};
+use tokio::sync::Semaphore;
 
 use super::late_devices::{self, LateDevices};
 use super::late_members::{LateMembers, may_be_encrypted};
@@ -147,6 +148,8 @@ struct Inner {
     late_members: LateMembers,
     late_devices: LateDevices,
     devices_told: Mutex<Told>,
+    /// A place for each list of members that is loaded now ([`Door::see_to_the_members`]).
+    lists: Semaphore,
 }
 
 /// The door of a session that never pauses and knows everybody: for what is used without a
@@ -204,6 +207,7 @@ impl Door {
             late_members,
             late_devices,
             devices_told: Mutex::default(),
+            lists: Semaphore::new(members::AT_ONCE),
         }))
     }
 
@@ -358,10 +362,12 @@ impl Door {
             let session = session.borrow();
             (session.list_no(), session.is_blind())
         };
-        self.0.late_members.see_to(room, number, blind).await;
-        if self.check_session().is_ok() {
-            self.ask_for_devices(room, until).await;
-        }
+        // Both at once, as for the queues.
+        let for_members = late_devices::ANSWER.min(until.saturating_duration_since(Instant::now()));
+        futures::join!(
+            self.see_to_the_members(room, number, blind, for_members),
+            self.ask_for_devices(room, until),
+        );
     }
 
     /// Waits until it is known again who is in which room, for as long as the queues wait for that

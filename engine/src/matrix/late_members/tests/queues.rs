@@ -23,7 +23,7 @@ async fn owner(room: &Room, late: &LateMembers, patience: Duration) -> Keeper {
     let people = People {
         client: client.clone(),
         devices: Default::default(),
-        members: late.clone(),
+        door: door_with(late),
     };
     keeper.begin(client, people, || {
         stream::iter([true]).chain(stream::pending())
@@ -82,6 +82,50 @@ async fn the_queue_and_the_door_have_the_list_fetched_once_between_them_in_each_
         }
         keeper.end().await;
     }
+}
+
+/// Everybody can read what is said there.
+#[tokio::test(flavor = "multi_thread")]
+async fn before_a_message_that_is_not_encrypted_nobody_asks_who_is_there() {
+    let (server, room, late) = stage(false, 1, only_us).await;
+    room.update_room_info(|mut info| {
+        info.mark_encryption_state_synced();
+        (info, RoomInfoNotableUpdateReasons::empty())
+    })
+    .await;
+    room.mark_members_missing();
+    let mut keeper = owner(&room, &late, Duration::ZERO).await;
+    let hello = RoomMessageEventContent::text_plain("hello");
+    room.send_queue().send(hello.into()).await.unwrap();
+    until("the message", || sent_as(&server, "m.room.message") == 1).await;
+    assert_eq!(lists_asked_for(&server), 1);
+    keeper.end().await;
+}
+
+/// A room waits for a list for a few seconds, and what goes out then for the same one: a server that
+/// takes long is asked once, and nobody waits longer than it takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_takes_longer_than_the_room_waits_is_asked_for_once() {
+    let way = Arc::new(Semaphore::new(0));
+    let on_its_way = way.clone();
+    let (server, room, late) = stage(true, 1, move |n| match n {
+        0 => only_us(n),
+        _ => fake::Reply::Held(on_its_way.clone(), list(&[(fake::ME, "join")])),
+    })
+    .await;
+    let mut keeper = owner(&room, &late, Duration::ZERO).await;
+    let hello = RoomMessageEventContent::text_plain("hello");
+    room.send_queue().send(hello.into()).await.unwrap();
+    until("the question", || lists_asked_for(&server) == 2).await;
+    let goes = room.send_queue();
+    until("the room goes on", || goes.is_enabled()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(sent_as(&server, "m.room.encrypted"), 0);
+    // (For one more request there would be no answer.)
+    way.add_permits(1);
+    until("the message", || sent_as(&server, "m.room.encrypted") == 1).await;
+    assert_eq!(lists_asked_for(&server), 2);
+    keeper.end().await;
 }
 
 /// The computer slept, and the sync does not answer since. What is written then goes after a while all

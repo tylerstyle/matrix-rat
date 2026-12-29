@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Semaphore, watch};
 
 use super::stage::{BOB, member_event, member_list, spawn_worker, stop};
+use crate::matrix::direct::members::AT_ONCE;
 use crate::matrix::direct::{Blocked, Door, Unsaid};
 use crate::matrix::invite::tests as inviting;
 use crate::matrix::manage::{ManageCmd, ManageEvent};
@@ -194,6 +195,45 @@ async fn a_list_that_does_not_come_in_time_is_given_up() {
     assert!(matches!(loaded, Ok(Err(Unsaid::Late))));
 }
 
+/// Whoever is about to send something has the list loaded, and does not leave that to the SDK, which
+/// does it as it encrypts the message and knows nothing of the fence.
+#[tokio::test]
+async fn the_list_that_a_message_needs_is_loaded_before_that_and_not_behind_the_write_fence() {
+    let stage = Stage::new().await;
+    let goes = stage.cut_short(stage.door.before_direct(&stage.room, LIMIT));
+    assert_eq!(goes.await, Err(Blocked::Fenced));
+    stage.knows(&[ME], false).await;
+    assert_eq!(asked(&stage.server, inviting::ROOM), 1);
+    stage.fence.send_replace(false);
+    let goes = stage.door.before_direct(&stage.room, LIMIT);
+    assert_eq!(goes.await, Ok(()));
+    stage.knows(&[ME, BOB], true).await;
+    assert_eq!(asked(&stage.server, inviting::ROOM), 2);
+}
+
+/// Not when the server does not answer, and not when it is asked for as many lists as may be on their
+/// way at once.
+#[tokio::test]
+async fn a_message_does_not_wait_for_ever_for_the_list() {
+    let stage = Stage::new().await;
+    let goes = async || {
+        let goes = stage
+            .door
+            .before_direct(&stage.room, Duration::from_millis(300));
+        let goes = tokio::time::timeout(LIMIT, goes).await;
+        assert_eq!(goes, Ok(Ok(())));
+        asked(&stage.server, inviting::ROOM)
+    };
+    assert_eq!(goes().await, 1);
+    let places = u32::try_from(AT_ONCE).unwrap();
+    let others = stage.door.0.lists.acquire_many(places).await.unwrap();
+    assert_eq!(goes().await, 1, "there is no place for it");
+    stage.knows(&[ME], false).await;
+    drop(others);
+    assert_eq!(goes().await, 2);
+    stage.knows(&[ME, BOB], true).await;
+}
+
 /// Whoever writes in the new chat next asks once more who is in it.
 #[tokio::test]
 async fn who_is_in_a_new_chat_is_not_looked_up_behind_the_write_fence() {
@@ -254,6 +294,17 @@ fn loaders() -> Vec<Loader> {
             command: Some(MatrixCmd::OpenRoom {
                 room_id: ROOM.to_owned(),
                 generation: 1,
+            }),
+            room: ROOM,
+            ends: None,
+        },
+        Loader {
+            what: "a message that waits",
+            command: Some(MatrixCmd::Send {
+                send: 1,
+                room_id: ROOM.to_owned(),
+                message: crate::format::parse("hello"),
+                reply_to: None,
             }),
             room: ROOM,
             ends: None,

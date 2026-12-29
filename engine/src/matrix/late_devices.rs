@@ -648,7 +648,7 @@ pub(super) mod tests {
                     },
                     ..stage.devices.clone()
                 },
-                members: Default::default(),
+                door: Default::default(),
             };
             let from = stage.server.requests().len();
             let (events, _events) = matrix_event_channel();

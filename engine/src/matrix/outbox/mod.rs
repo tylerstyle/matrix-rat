@@ -36,7 +36,9 @@
 //! # What this does not cover
 //!
 //! - What is on its way to the server when a room is switched off arrives all the same. If the list
-//!   of members is missing then, the SDK loads it for this message, and writes it into the store.
+//!   of members is missing then, the SDK loads it for this message, and writes it into the store. (So it
+//!   is loaded before the room is on. It is missing all the same if that took too long, or if somebody
+//!   came just after it.)
 //! - The SDK itself works in a room that is off. When a message is written there, when the room is
 //!   opened, and after a new access token, it sends the deletion of a message that was on its way
 //!   when the user deleted it, and makes an edit of such a message ready.
@@ -187,6 +189,27 @@ pub(super) enum Question {
         /// nothing, and the server has to be asked for the lists.
         blind: bool,
     },
+}
+
+impl Question {
+    /// What can be looked up apart. The list of a big room takes long, and no other room is to wait for
+    /// it.
+    fn apart(self) -> Vec<Self> {
+        let Self::Members {
+            number,
+            rooms,
+            blind,
+        } = self
+        else {
+            return vec![self];
+        };
+        let of = |room| Self::Members {
+            number,
+            rooms: vec![room],
+            blind,
+        };
+        rooms.into_iter().map(of).collect()
+    }
 }
 
 /// Something that happened. It says what is so, and nothing of what should follow from it.
