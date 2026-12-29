@@ -18,6 +18,8 @@ use crate::matrix::{
     AgentCmd, AgentEvent, FileToSend, HeldFile, MatrixEvent, MatrixHandle, RoomCategory,
 };
 
+mod requests;
+
 #[tokio::test]
 async fn without_the_rooms_a_request_is_refused_after_a_while() {
     let limits = Limits {
