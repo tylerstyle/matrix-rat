@@ -1,5 +1,5 @@
 ---
-source: engine/src/app/devices.rs
+source: engine/src/app/devices/tests.rs
 expression: text
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────╮"
@@ -8,17 +8,17 @@ expression: text
 "│ Rooms                ││                                                      │"
 "│▌ R   Rats            ││                                                      │"
 "│▌     bob: Unable to… ││                                                      │"
-"│    ╭ Set up recovery ───────────────────────────────────────────────────╮    │"
+"│    ╭ Your recovery key ─────────────────────────────────────────────────╮    │"
 "│    │                                                                    │    │"
-"│    │ Setting up recovery backs up your message keys on your server,     │    │"
-"│    │ encrypted, and gives you a recovery key. With it, a new device can │    │"
-"│    │ read your encrypted history and is trusted at once.                │    │"
+"│    │ This is your recovery key. With it, a new device can read your     │    │"
+"│    │ encrypted history and is trusted at once. It is shown only this    │    │"
+"│    │ once: copy it or save it, and keep it somewhere safe, away from    │    │"
+"│    │ this device.                                                       │    │"
 "│    │                                                                    │    │"
-"│    │ The key is shown once: save it somewhere safe, away from this      │    │"
-"│    │ device.                                                            │    │"
+"│    │   EsTx Test Key1 2345 6789 abcd efgh ijkm nopq rstu vwxy zABC      │    │"
 "│    │                                                                    │─── │"
-"│    │  Set up    Cancel                                                  │    │"
-"│    ╰───────────────────────────────────── Tab choose · Enter · Esc back ╯    │"
+"│    │  Copy    Save as .txt…    I've saved it                            │    │"
+"│    ╰────────────────────────────── c copy · s save · Tab choose · Enter ╯    │"
 "│                      ││· Unable to decrypt: sent before this device was      │"
 "│                      ││  logged in. Verify this device to read it            │"
 "│                      │╰──────────────────────────────────────────────────────╯"

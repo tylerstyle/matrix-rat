@@ -1,5 +1,5 @@
 ---
-source: engine/src/app/devices.rs
+source: engine/src/app/devices/tests.rs
 expression: text
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────────────────────────╮"
@@ -11,24 +11,24 @@ expression: text
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
-"│              ╭ Sign out a session ────────────────────────────────────────────────╮              │"
-"│              │                                                                    │              │"
-"│              │ Sign out Element Android (PHONEDEVICE)?                            │              │"
-"│              │                                                                    │              │"
-"│              │ That session is logged out at once and has to log in again.        │              │"
-"│              │ Encrypted messages whose keys only it had (not backed up, not on   │              │"
-"│              │ another session) can no longer be read by anyone. This cannot be   │              │"
-"│              │ undone.                                                            │              │"
-"│              │                                                                    │              │"
-"│              │  Sign out    Cancel                                                │              │"
-"│              ╰───────────────────────────────────── Tab choose · Enter · Esc back ╯              │"
-"│                      ││───────────────────────────────── Today ───────────────────────────────── │"
-"│                      ││● bob  12:00                                                              │"
-"│                      ││  hello from bob                                                          │"
+"│                      ││    ╭─────────────────────────╮                                           │"
+"│                      ││    │ Reply             Enter │                                           │"
+"│                      ││    │ Reply in thread       t │                                           │"
+"│                      ││    │ Copy text             c │                                           │"
+"│                      ││    │ Copy link to message    │                                           │"
+"│                      ││    │ Try decrypting again  d │                                           │"
+"│                      ││    │ Enter recovery key…     │                                           │"
+"│                      ││    │ Save for later        b │                                           │"
+"│                      ││    │ Remind me…              │                                           │"
+"│                      ││    │ User info               │                                           │"
+"│                      ││    │ Message details       i │                                           │"
+"│                      ││────│ Ignore user             │── Today ───────────────────────────────── │"
+"│                      ││● bo│ Report…                 │                                           │"
+"│                      ││  he╰─────────────────────────╯                                           │"
 "│                      ││· Unable to decrypt: sent before this device was logged in. Verify this   │"
 "│                      ││  device to read it                                                       │"
 "│                      │╰──────────────────────────────────────────────────────────────────────────╯"
 "│                      │╭ 3 Message ──────────────────────────────────────────────────── A  alice ─╮"
-"│                      ││ Type a message…                                                    📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
+"│                      ││ Click here or press Alt-3 to write                                 📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
 "╰──────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯"
-" This is the session you are using. Use Log out (in the settings) for it.                           "
+" ◌ connecting…  ⚠ unverified device — verify  Enter reply         F1 help  F2 settings  F3 rat-dark "

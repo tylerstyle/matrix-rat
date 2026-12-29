@@ -1,5 +1,5 @@
 ---
-source: engine/src/app/devices.rs
+source: engine/src/app/devices/tests.rs
 expression: text
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────────────────────────╮"
@@ -11,18 +11,18 @@ expression: text
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
-"│                      ││                                                                          │"
-"│                      ││                                                                          │"
 "│              ╭ Key backup and recovery ───────────────────────────────────────────╮              │"
 "│              │                                                                    │              │"
 "│              │   The server has a key backup (version 7): 1234 message keys.      │              │"
-"│              │ ! This device cannot read the backup: enter your recovery key.     │              │"
+"│              │ ✓ This device has a backup key: it saves new message keys to its   │              │"
+"│              │ backup and can read old ones from it.                              │              │"
+"│              │ ✓ No keys are waiting to be uploaded.                              │              │"
+"│              │ ✓ Recovery is set up: your recovery key unlocks all this on a new  │              │"
+"│              │ device.                                                            │              │"
 "│              │                                                                    │              │"
-"│              │  Enter recovery key    Catch messages…    Export keys…             │              │"
+"│              │  Reset recovery key…    Catch messages…    Export keys…            │              │"
 "│              │  Import keys…    Close                                             │              │"
-"│              ╰──────── k recovery key · c catch · e export · i import · Esc close ╯              │"
-"│                      ││                                                                          │"
-"│                      ││───────────────────────────────── Today ───────────────────────────────── │"
+"│              ╰─────────── r reset key · c catch · e export · i import · Esc close ╯───────────── │"
 "│                      ││● bob  12:00                                                              │"
 "│                      ││  hello from bob                                                          │"
 "│                      ││· Unable to decrypt: sent before this device was logged in. Verify this   │"
@@ -31,4 +31,4 @@ expression: text
 "│                      │╭ 3 Message ──────────────────────────────────────────────────── A  alice ─╮"
 "│                      ││ Type a message…                                                    📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
 "╰──────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯"
-" Nothing to unlock: this device already has everything the recovery key gives.                      "
+" ◌ connecting…  Enter send  Shift-Enter line break                F1 help  F2 settings  F3 rat-dark "

@@ -1,5 +1,5 @@
 ---
-source: engine/src/app/devices.rs
+source: engine/src/app/devices/tests.rs
 expression: text
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────────────────────────╮"
@@ -13,15 +13,15 @@ expression: text
 "│                      ││                                                                          │"
 "│              ╭ Key backup and recovery ───────────────────────────────────────────╮              │"
 "│              │                                                                    │              │"
-"│              │ ! There is no key backup on the server: message keys exist only on │              │"
-"│              │ your devices.                                                      │              │"
-"│              │   Setting up recovery makes one.                                   │              │"
-"│              │ ! Recovery is not set up: there is no recovery key that would      │              │"
-"│              │ unlock your keys on a new device.                                  │              │"
+"│              │   Could not ask the server whether a key backup is there.          │              │"
+"│              │   This device is set up to save its message keys to a backup;      │              │"
+"│              │ whether the server still has that backup could not be checked.     │              │"
+"│              │ ✓ Recovery is set up: your recovery key unlocks all this on a new  │              │"
+"│              │ device.                                                            │              │"
 "│              │                                                                    │              │"
-"│              │  Set up recovery…    Catch messages…    Export keys…               │              │"
+"│              │  Reset recovery key…    Catch messages…    Export keys…            │              │"
 "│              │  Import keys…    Close                                             │              │"
-"│              ╰───── s set up recovery · c catch · e export · i import · Esc close ╯              │"
+"│              ╰─────────── r reset key · c catch · e export · i import · Esc close ╯              │"
 "│                      ││───────────────────────────────── Today ───────────────────────────────── │"
 "│                      ││● bob  12:00                                                              │"
 "│                      ││  hello from bob                                                          │"
@@ -31,4 +31,4 @@ expression: text
 "│                      │╭ 3 Message ──────────────────────────────────────────────────── A  alice ─╮"
 "│                      ││ Type a message…                                                    📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
 "╰──────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯"
-" ◌ connecting…   This device is now verified                      F1 help  F2 settings  F3 rat-dark "
+" ◌ connecting…  Enter send  Shift-Enter line break                F1 help  F2 settings  F3 rat-dark "

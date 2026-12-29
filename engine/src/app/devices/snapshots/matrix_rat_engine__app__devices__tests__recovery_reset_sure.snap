@@ -1,5 +1,5 @@
 ---
-source: engine/src/app/devices.rs
+source: engine/src/app/devices/tests.rs
 expression: text
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────╮"
@@ -8,17 +8,17 @@ expression: text
 "│ Rooms                ││                                                      │"
 "│▌ R   Rats            ││                                                      │"
 "│▌     bob: Unable to… ││                                                      │"
-"│    ╭ Set up recovery ───────────────────────────────────────────────────╮    │"
+"│                      ││                                                      │"
+"│    ╭ New recovery key ──────────────────────────────────────────────────╮    │"
 "│    │                                                                    │    │"
-"│    │ Your server asks for your account password to create your          │    │"
-"│    │ encryption identity.                                               │    │"
+"│    │ The recovery key you have now stops working as soon as the new one │    │"
+"│    │ is made, also where you wrote it down or saved it.                 │    │"
 "│    │                                                                    │    │"
-"│    │ Password     ____________________________________________________  │    │"
+"│    │ Make a new one only if you can save it now.                        │    │"
 "│    │                                                                    │    │"
-"│    │  Continue    Cancel                                                │    │"
-"│    │                                                                    │─── │"
-"│    │ That password was not accepted. Nothing was changed.               │    │"
-"│    ╰─────────────────────────────────────── Enter continue · Esc cancel ╯    │"
+"│    │  Keep the old key    Make a new key                                │─── │"
+"│    ╰───────────────────────────────────── Tab choose · Enter · Esc back ╯    │"
+"│                      ││  hello from bob                                      │"
 "│                      ││· Unable to decrypt: sent before this device was      │"
 "│                      ││  logged in. Verify this device to read it            │"
 "│                      │╰──────────────────────────────────────────────────────╯"

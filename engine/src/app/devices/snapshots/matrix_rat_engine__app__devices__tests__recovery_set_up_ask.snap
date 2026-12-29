@@ -1,5 +1,5 @@
 ---
-source: engine/src/app/devices.rs
+source: engine/src/app/devices/tests.rs
 expression: text
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────╮"
@@ -8,17 +8,17 @@ expression: text
 "│ Rooms                ││                                                      │"
 "│▌ R   Rats            ││                                                      │"
 "│▌     bob: Unable to… ││                                                      │"
-"│                      ││                                                      │"
-"│    ╭ New recovery key ──────────────────────────────────────────────────╮    │"
+"│    ╭ Set up recovery ───────────────────────────────────────────────────╮    │"
 "│    │                                                                    │    │"
-"│    │ The recovery key you have now stops working as soon as the new one │    │"
-"│    │ is made, also where you wrote it down or saved it.                 │    │"
+"│    │ Setting up recovery backs up your message keys on your server,     │    │"
+"│    │ encrypted, and gives you a recovery key. With it, a new device can │    │"
+"│    │ read your encrypted history and is trusted at once.                │    │"
 "│    │                                                                    │    │"
-"│    │ Make a new one only if you can save it now.                        │    │"
-"│    │                                                                    │    │"
-"│    │  Keep the old key    Make a new key                                │─── │"
+"│    │ The key is shown once: save it somewhere safe, away from this      │    │"
+"│    │ device.                                                            │    │"
+"│    │                                                                    │─── │"
+"│    │  Set up    Cancel                                                  │    │"
 "│    ╰───────────────────────────────────── Tab choose · Enter · Esc back ╯    │"
-"│                      ││  hello from bob                                      │"
 "│                      ││· Unable to decrypt: sent before this device was      │"
 "│                      ││  logged in. Verify this device to read it            │"
 "│                      │╰──────────────────────────────────────────────────────╯"

@@ -1,5 +1,5 @@
 ---
-source: engine/src/app/devices.rs
+source: engine/src/app/devices/tests.rs
 expression: text
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────────────────────────╮"
@@ -11,17 +11,17 @@ expression: text
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
-"│                      ││                                                                          │"
 "│              ╭ Sign out a session ────────────────────────────────────────────────╮              │"
 "│              │                                                                    │              │"
-"│              │ Sign out Element Android (PHONEDEVICE): the server asks for your   │              │"
-"│              │ account password.                                                  │              │"
+"│              │ This server takes no password for this: the sessions of your       │              │"
+"│              │ account are managed on its web pages. Sign out Element Android (   │              │"
+"│              │ PHONEDEVICE) there:                                                │              │"
 "│              │                                                                    │              │"
-"│              │ Password     ____________________________________________________  │              │"
+"│              │ https://account.example.org/account/?action=                       │              │"
+"│              │ org.matrix.device_delete&device_id=PHONEDEVICE                     │              │"
 "│              │                                                                    │              │"
-"│              │  Sign out    Cancel                                                │              │"
-"│              ╰───────────────────────────────────────── Enter sign out · Esc back ╯              │"
-"│                      ││                                                                          │"
+"│              │  Open in browser    Back                                           │              │"
+"│              ╰───────────────────────────────────── Tab choose · Enter · Esc back ╯              │"
 "│                      ││───────────────────────────────── Today ───────────────────────────────── │"
 "│                      ││● bob  12:00                                                              │"
 "│                      ││  hello from bob                                                          │"
@@ -31,4 +31,4 @@ expression: text
 "│                      │╭ 3 Message ──────────────────────────────────────────────────── A  alice ─╮"
 "│                      ││ Type a message…                                                    📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
 "╰──────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯"
-" This is the session you are using. Use Log out (in the settings) for it.                           "
+" ◌ connecting…  Enter send  Shift-Enter line break                F1 help  F2 settings  F3 rat-dark "

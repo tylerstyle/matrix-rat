@@ -1,5 +1,5 @@
 ---
-source: engine/src/app/devices.rs
+source: engine/src/app/devices/tests.rs
 expression: text
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────────────────────────╮"
@@ -11,24 +11,24 @@ expression: text
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
-"│                      ││    ╭─────────────────────────╮                                           │"
-"│                      ││    │ Reply             Enter │                                           │"
-"│                      ││    │ Reply in thread       t │                                           │"
-"│                      ││    │ Copy text             c │                                           │"
-"│                      ││    │ Copy link to message    │                                           │"
-"│                      ││    │ Try decrypting again  d │                                           │"
-"│                      ││    │ Enter recovery key…     │                                           │"
-"│                      ││    │ Save for later        b │                                           │"
-"│                      ││    │ Remind me…              │                                           │"
-"│                      ││    │ User info               │                                           │"
-"│                      ││    │ Message details       i │                                           │"
-"│                      ││────│ Ignore user             │── Today ───────────────────────────────── │"
-"│                      ││● bo│ Report…                 │                                           │"
-"│                      ││  he╰─────────────────────────╯                                           │"
+"│              ╭ Key backup and recovery ───────────────────────────────────────────╮              │"
+"│              │                                                                    │              │"
+"│              │ ! There is no key backup on the server: message keys exist only on │              │"
+"│              │ your devices.                                                      │              │"
+"│              │   Setting up recovery makes one.                                   │              │"
+"│              │ ! Recovery is not set up: there is no recovery key that would      │              │"
+"│              │ unlock your keys on a new device.                                  │              │"
+"│              │                                                                    │              │"
+"│              │  Set up recovery…    Catch messages…    Export keys…               │              │"
+"│              │  Import keys…    Close                                             │              │"
+"│              ╰───── s set up recovery · c catch · e export · i import · Esc close ╯              │"
+"│                      ││───────────────────────────────── Today ───────────────────────────────── │"
+"│                      ││● bob  12:00                                                              │"
+"│                      ││  hello from bob                                                          │"
 "│                      ││· Unable to decrypt: sent before this device was logged in. Verify this   │"
 "│                      ││  device to read it                                                       │"
 "│                      │╰──────────────────────────────────────────────────────────────────────────╯"
 "│                      │╭ 3 Message ──────────────────────────────────────────────────── A  alice ─╮"
-"│                      ││ Click here or press Alt-3 to write                                 📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
+"│                      ││ Type a message…                                                    📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
 "╰──────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯"
-" ◌ connecting…  ⚠ unverified device — verify  Enter reply         F1 help  F2 settings  F3 rat-dark "
+" ◌ connecting…   This device is now verified                      F1 help  F2 settings  F3 rat-dark "
