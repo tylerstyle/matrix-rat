@@ -1,9 +1,10 @@
 //! Every kind of question is among those that the tests of `again.rs` press, hold and answer in
-//! windows of every size ([`super::everything_that_asks`]).
+//! windows of every size ([`everything_that_asks`]).
 
 use std::collections::BTreeSet;
 
-use super::{everything_that_asks, press_and_see};
+use super::everywhere::everything_that_asks;
+use super::press_and_see;
 use crate::app::question::About;
 use crate::manage::Confirm;
 use crate::ui;
@@ -73,7 +74,7 @@ fn every_kind_of_question_is_pressed_held_and_answered_here() {
             )),
         }
     }
-    let tests = include_str!("../again.rs");
+    let tests = include_str!("chats.rs");
     for name in KINDS {
         let elsewhere = ELSEWHERE.iter().find(|(kind, _)| kind == name);
         if let Some((_, test)) = elsewhere {
@@ -82,7 +83,8 @@ fn every_kind_of_question_is_pressed_held_and_answered_here() {
         if !asked.contains(name) && elsewhere.is_none() {
             wrong.push(format!(
                 "no test asks a question of the kind `{name}`: add the window where it is asked, \
-                 with the key that asks, to `everything_that_asks` in engine/src/app/again.rs"
+                 with the key that asks, to `everything_that_asks` in \
+                 engine/src/app/again/everywhere.rs"
             ));
         }
     }

@@ -4,15 +4,27 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
+use anyhow::Result;
+use matrix_sdk::reqwest;
 use serde_json::json;
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use url::Url;
 
+use super::by_browser::{BAD_LOGIN_PAGE, login_browser_tracked, reauth_browser_tracked};
+use super::by_password::{login_password, reauth_password};
+use super::homeserver::{LoginAt, PlainHttp, discover_within};
+use super::restore::restore_with;
 use super::tests::{TestKeyring, end, temp_paths};
 use super::tls_front::Front;
-use super::*;
 use crate::logsafe::{self, PLAIN_HTTP};
+use crate::matrix::auth::{ActiveSession, RestoreOutcome};
+use crate::matrix::keyring::SecretStoreMode;
+use crate::matrix::saving::Saving;
 use crate::matrix::spaces::fake::{self, Reply, Request};
+use crate::matrix::{MatrixEvent, WorkerOptions};
+use crate::paths::Paths;
 
 const WELL_KNOWN: &str = "/.well-known/matrix/client";
 pub(super) const LOGIN: &str = "/_matrix/client/v3/login";
