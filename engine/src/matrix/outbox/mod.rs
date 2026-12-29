@@ -35,7 +35,8 @@
 //!
 //! # What this does not cover
 //!
-//! - What is on its way to the server when a room is switched off arrives all the same.
+//! - What is on its way to the server when a room is switched off arrives all the same. If the list
+//!   of members is missing then, the SDK loads it for this message, and writes it into the store.
 //! - The SDK itself works in a room that is off. When a message is written there, when the room is
 //!   opened, and after a new access token, it sends the deletion of a message that was on its way
 //!   when the user deleted it, and makes an edit of such a message ready.
@@ -90,6 +91,7 @@ mod worker_tests;
 pub(super) use gate::Shut;
 pub(super) use handle::{BROKEN, Keeper, Manner, Outbox, is_up_to_date};
 pub(super) use looks::People;
+pub(super) use rules::PAUSES;
 pub(super) use seen::SyncSeen;
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(super) use testing::ByHand;

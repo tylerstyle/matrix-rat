@@ -78,7 +78,6 @@ mod saving;
 mod sdk_error;
 pub(crate) mod search;
 mod search_history;
-mod send_retry;
 #[cfg(not(target_family = "wasm"))]
 mod session;
 #[cfg(target_family = "wasm")]
@@ -2631,7 +2630,7 @@ pub struct WorkerOptions {
     /// shorter in tests).
     pub list_patience: Duration,
     /// The pauses before a message is tried again that failed for a reason that may pass, by the
-    /// failures in a row in its room ([`send_retry::PAUSES`]; shorter in tests).
+    /// failures in a row in its room ([`outbox::PAUSES`]; shorter in tests).
     pub send_retry_pauses: &'static [Duration],
     /// The pauses before each try to get this device signed after the start, and before each
     /// question whether its keys, which the server had lost, have arrived
@@ -2666,7 +2665,7 @@ impl WorkerOptions {
             sync_stall: SYNC_STALL,
             sync_patience: sync_retry::PATIENCE,
             list_patience: LIST_PATIENCE,
-            send_retry_pauses: &send_retry::PAUSES,
+            send_retry_pauses: &outbox::PAUSES,
             sign_pauses: &recovery::SIGN_PAUSES,
             ignore_grace: safety::LOCAL_IGNORE_GRACE,
             #[cfg(test)]
@@ -2691,7 +2690,7 @@ impl WorkerOptions {
             sync_stall: SYNC_STALL,
             sync_patience: sync_retry::PATIENCE,
             list_patience: LIST_PATIENCE,
-            send_retry_pauses: &send_retry::PAUSES,
+            send_retry_pauses: &outbox::PAUSES,
             sign_pauses: &recovery::SIGN_PAUSES,
             ignore_grace: safety::LOCAL_IGNORE_GRACE,
             #[cfg(test)]

@@ -6,7 +6,6 @@ use matrix_sdk::ruma::owned_room_id;
 
 use super::*;
 use crate::matrix::LIST_PATIENCE;
-use crate::matrix::send_retry::PAUSES;
 
 mod failures;
 mod limits;

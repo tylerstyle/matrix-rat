@@ -32,6 +32,15 @@ pub(super) mod session;
 #[cfg(test)]
 mod tests;
 
+/// The pauses before a room goes on after a failure that may pass, by the failures in a row there.
+pub(in crate::matrix) const PAUSES: [Duration; 5] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(40),
+    Duration::from_secs(60),
+];
+
 /// How long a room waits for the sync, the list and the people in it, all together. Each of them has
 /// a limit of its own that is much shorter. But where the sync comes and goes every few seconds,
 /// they begin anew each time, and the message would never go.

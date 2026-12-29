@@ -604,6 +604,16 @@ pub fn day_label(when: &ZonedDateTime, now: &ZonedDateTime) -> String {
     crate::dates::day_line(when.date(), now.date())
 }
 
+/// The text of a message, a change or a deletion that could not be sent: `reason`, and when the
+/// failure may pass, that it is tried again by itself (`outbox` does that).
+fn send_error(reason: String, recoverable: bool) -> String {
+    match (recoverable, reason.is_empty()) {
+        (true, true) => "trying again".to_owned(),
+        (true, false) => format!("{reason} · trying again"),
+        (false, _) => reason,
+    }
+}
+
 /// `None` for events that are not worth a line in a chat view.
 pub(super) fn event_message(
     id: String,
@@ -649,7 +659,7 @@ pub(super) fn event_message(
             error,
             is_recoverable,
         }) => {
-            message.send_error = Some(super::send_retry::send_error(
+            message.send_error = Some(send_error(
                 super::upload::failure_reason(error),
                 *is_recoverable,
             ));
@@ -664,7 +674,7 @@ pub(super) fn event_message(
         is_recoverable,
     }) = event.edit_send_state()
     {
-        message.edit_error = Some(super::send_retry::send_error(
+        message.edit_error = Some(send_error(
             super::upload::failure_reason(error),
             *is_recoverable,
         ));
@@ -674,7 +684,7 @@ pub(super) fn event_message(
         is_recoverable,
     }) = event.redaction_send_state()
     {
-        message.delete_error = Some(super::send_retry::send_error(
+        message.delete_error = Some(send_error(
             super::upload::failure_reason(error),
             *is_recoverable,
         ));
@@ -1693,6 +1703,20 @@ mod tests {
             content,
             prev_content: None,
         })
+    }
+
+    #[test]
+    fn a_failure_that_may_pass_says_it_is_tried_again() {
+        let says = |reason: &str, may_pass| send_error(reason.to_owned(), may_pass);
+        assert_eq!(
+            says("the server could not be reached", true),
+            "the server could not be reached · trying again"
+        );
+        assert_eq!(says("", true), "trying again");
+        assert_eq!(
+            says("not allowed in this room", false),
+            "not allowed in this room"
+        );
     }
 
     /// Only the creation of a room leads back to an older one, whatever is said of another
