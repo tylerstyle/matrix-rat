@@ -381,6 +381,20 @@ fn the_members_are_looked_at_blindly_while_nobody_tells_of_them() {
     }
 }
 
+/// It has no answer then. Nobody waits for the rest of its time as the app goes on.
+#[test]
+fn a_look_that_a_pause_has_cut_short_is_had_again_as_soon_as_it_is_over() {
+    let mut world = World::calm();
+    world.hear(Input::MembersUnsure);
+    let before = world.asked_for_members();
+    world.hear(Input::Paused);
+    world.hear(Input::Resumed);
+    world.hear(Input::Answered);
+    let again = world.asked_for_members();
+    assert!(again.len() == 1 && again[0].0 > before[0].0);
+    assert_eq!(again[0].1, [here()]);
+}
+
 /// The news were lost while the members were looked at.
 #[test]
 fn a_look_at_the_members_from_before_does_not_count() {

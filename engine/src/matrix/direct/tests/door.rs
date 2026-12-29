@@ -8,7 +8,9 @@ use matrix_sdk::ruma::{RoomId, user_id};
 use matrix_sdk::{Room, RoomState};
 use matrix_sdk_ui::RoomListService;
 use serde_json::json;
+use tokio::sync::Semaphore;
 
+use crate::matrix::direct::members::AT_ONCE;
 use crate::matrix::direct::{Blocked, Door, GivenUp};
 use crate::matrix::late_devices::tests::{self as devices, nobody_has_any, room_of};
 use crate::matrix::late_members::LateMembers;
@@ -290,6 +292,37 @@ async fn a_pause_that_begins_while_the_door_waits_holds_as_well() {
     );
 }
 
+/// It may be over again before the devices are known. Nothing goes without the list for that reason.
+#[tokio::test]
+async fn a_look_that_a_short_pause_has_cut_short_is_had_again_before_anything_goes() {
+    let way = Arc::new(Semaphore::new(0));
+    let on_its_way = way.clone();
+    let answer = move |_: &fake::Request| {
+        let nobody = json!({ "device_keys": {} }).to_string();
+        fake::Reply::Held(on_its_way.clone(), nobody)
+    };
+    let stage = Stage::new(Duration::ZERO, Box::new(answer)).await;
+    let room = stage.room(SECRET);
+    assert!(!room.are_members_synced());
+    let places = u32::try_from(AT_ONCE).unwrap();
+    let others = stage.door.0.lists.acquire_many(places).await.unwrap();
+    let from = stage.requests();
+    let pauses = async {
+        while stage.asked(from) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stage.session.pause();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stage.session.resume();
+        drop(others);
+        way.add_permits(5);
+    };
+    let goes = async { futures::join!(stage.door.before_direct(&room, LONG), pauses).0 };
+    let goes = tokio::time::timeout(LONG / 2, goes).await;
+    assert_eq!(goes.expect("it goes"), Ok(()));
+    assert!(room.are_members_synced());
+}
+
 /// Whoever waits is told at once when the fence goes up: the page may be frozen a moment later.
 #[tokio::test]
 async fn whoever_waits_hears_that_the_fence_goes_up() {
@@ -544,7 +577,8 @@ async fn nobody_is_looked_for_once_the_session_is_over() {
     stage.session.ends();
     for for_the_list in [true, false] {
         for _ in 0..30 {
-            door.learn_whom_it_is_for(&room, LONG, for_the_list).await;
+            let learned = door.learn_whom_it_is_for(&room, LONG, for_the_list).await;
+            assert_eq!(learned, Err(Blocked::Over));
             assert!(room.are_members_synced(), "the room was looked at");
         }
     }

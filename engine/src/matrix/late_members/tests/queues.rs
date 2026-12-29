@@ -2,6 +2,7 @@
 
 use futures::stream::{self, StreamExt as _};
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use tokio::sync::watch;
 
 use super::*;
 use crate::matrix::matrix_event_channel;
@@ -14,16 +15,23 @@ fn only_us(_: usize) -> fake::Reply {
 /// The owner for the queues of the room's client, which has heard nothing of the sync yet. A room waits
 /// for that for `patience`.
 async fn owner(room: &Room, late: &LateMembers, patience: Duration) -> Keeper {
+    owner_behind(&watch::Sender::new(false), room, late, patience).await
+}
+
+async fn owner_behind(
+    fence: &watch::Sender<bool>,
+    room: &Room,
+    late: &LateMembers,
+    patience: Duration,
+) -> Keeper {
     let client = room.client();
-    let (events, fence) = (
-        matrix_event_channel().0,
-        tokio::sync::watch::channel(false).1,
-    );
+    let (events, fence) = (matrix_event_channel().0, fence.subscribe());
     let mut keeper = Keeper::new(client.clone(), fence, events, Manner::new(patience, &[])).await;
+    let (devices, left) = Default::default();
     let people = People {
         client: client.clone(),
         devices: Default::default(),
-        door: door_with(late),
+        door: Door::new(keeper.outbox(), late.clone(), devices, left),
     };
     keeper.begin(client, people, || {
         stream::iter([true]).chain(stream::pending())
@@ -102,17 +110,59 @@ async fn before_a_message_that_is_not_encrypted_nobody_asks_who_is_there() {
     keeper.end().await;
 }
 
+/// Every list but the first is on its way until there is a permit.
+async fn with_slow_lists(way: &Arc<Semaphore>) -> (fake::Server, Room, LateMembers) {
+    let way = way.clone();
+    let lists = move |n| match n {
+        0 => only_us(n),
+        _ => fake::Reply::Held(way.clone(), list(&[(fake::ME, "join")])),
+    };
+    stage(true, 1, lists).await
+}
+
+/// The room does not go on without its list, for which the SDK would ask then, nor wait until the time
+/// of the first question is over. The fence is one that nobody else has noticed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_that_a_pause_or_the_write_fence_cuts_short_is_had_again() {
+    let runs = [false, true].map(async |pauses| {
+        let way = Arc::new(Semaphore::new(0));
+        let (server, room, late) = with_slow_lists(&way).await;
+        let fence = watch::Sender::new(false);
+        let mut keeper = owner_behind(&fence, &room, &late, Duration::ZERO).await;
+        let hello = RoomMessageEventContent::text_plain("hello");
+        room.send_queue().send(hello.into()).await.unwrap();
+        until("the question", || lists_asked_for(&server) == 2).await;
+        if pauses {
+            keeper.pause();
+        } else {
+            fence.send_replace(true);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(lists_asked_for(&server), 2);
+        if pauses {
+            keeper.resume();
+        } else {
+            fence.send_replace(false);
+        }
+        let since = Instant::now();
+        until("the next one", || lists_asked_for(&server) == 3).await;
+        assert!(since.elapsed() < Duration::from_secs(2), "pauses: {pauses}");
+        assert!(!room.send_queue().is_enabled(), "pauses: {pauses}");
+        // (One may be taken for the answer that nobody waits for any more.)
+        way.add_permits(2);
+        until("the message", || sent_as(&server, "m.room.encrypted") == 1).await;
+        assert_eq!(lists_asked_for(&server), 3, "pauses: {pauses}");
+        keeper.end().await;
+    });
+    futures::future::join_all(runs).await;
+}
+
 /// A room waits for a list for a few seconds, and what goes out then for the same one: a server that
 /// takes long is asked once, and nobody waits longer than it takes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_list_that_takes_longer_than_the_room_waits_is_asked_for_once() {
     let way = Arc::new(Semaphore::new(0));
-    let on_its_way = way.clone();
-    let (server, room, late) = stage(true, 1, move |n| match n {
-        0 => only_us(n),
-        _ => fake::Reply::Held(on_its_way.clone(), list(&[(fake::ME, "join")])),
-    })
-    .await;
+    let (server, room, late) = with_slow_lists(&way).await;
     let mut keeper = owner(&room, &late, Duration::ZERO).await;
     let hello = RoomMessageEventContent::text_plain("hello");
     room.send_queue().send(hello.into()).await.unwrap();

@@ -17,6 +17,7 @@ use crate::matrix::direct::members::AT_ONCE;
 use crate::matrix::direct::{Blocked, Door, Unsaid};
 use crate::matrix::invite::tests as inviting;
 use crate::matrix::manage::{ManageCmd, ManageEvent};
+use crate::matrix::outbox;
 use crate::matrix::rooms::tests::timeline_where;
 use crate::matrix::spaces::fake::{self, ME, Reply, Request, Server};
 use crate::matrix::verify::know_member;
@@ -232,6 +233,59 @@ async fn a_message_does_not_wait_for_ever_for_the_list() {
     drop(others);
     assert_eq!(goes().await, 2);
     stage.knows(&[ME, BOB], true).await;
+}
+
+/// What was on its way does not take the place of what is asked for after the pause.
+#[tokio::test]
+async fn a_pause_ends_the_loading_of_the_lists_and_none_begins_in_it() {
+    let mut stage = Stage::new().await;
+    let session = outbox::ByHand::new(&stage.fence, Duration::ZERO);
+    let (members, devices) = Default::default();
+    stage.door = Door::new(session.outbox(), members, devices, Default::default());
+    let lists = &stage.door.0.lists;
+    let one_is_left = u32::try_from(AT_ONCE).unwrap() - 1;
+    let _others = lists.acquire_many(one_is_left).await.unwrap();
+    let looks = async || {
+        let looks = stage.door.see_to_the_members(&stage.room, 1, false, LIMIT);
+        let looks = tokio::time::timeout(LIMIT / 2, looks).await;
+        looks.expect("it ends by itself")
+    };
+    let pauses = async {
+        is_asked(&stage.server, inviting::ROOM, 1, "at first").await;
+        session.pause();
+        stage.way.add_permits(1);
+    };
+    let paused = Err(Blocked::Paused);
+    let (one, other, ()) = futures::join!(looks(), looks(), pauses);
+    assert_eq!((one, other), (paused, paused));
+    assert_eq!(looks().await, paused);
+    // Nor before it is known what the pause means for the members.
+    session.goes_on_and_nobody_heard_yet();
+    assert_eq!(looks().await, paused);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stage.knows(&[ME], false).await;
+    assert_eq!(asked(&stage.server, inviting::ROOM), 1);
+    assert_eq!(lists.available_permits(), 1);
+    // As it is known everybody is looked for by a new number.
+    let number = || session.outbox().session().borrow().list_no();
+    let before = number();
+    session.resume();
+    assert!(number() > before);
+    assert_eq!(looks().await, Ok(()));
+    stage.knows(&[ME, BOB], true).await;
+}
+
+#[tokio::test]
+async fn a_room_whose_list_is_whole_does_not_stand_in_line() {
+    let stage = Stage::new().await;
+    stage.way.add_permits(1);
+    let loaded = stage.door.load_members(&stage.room, LIMIT).await;
+    assert!(loaded.is_ok());
+    let places = u32::try_from(AT_ONCE).unwrap();
+    let _others = stage.door.0.lists.acquire_many(places).await.unwrap();
+    let looks = stage.door.see_to_the_members(&stage.room, 1, false, LIMIT);
+    let looks = tokio::time::timeout(LIMIT / 2, looks).await;
+    assert_eq!(looks, Ok(Ok(())));
 }
 
 /// Whoever writes in the new chat next asks once more who is in it.

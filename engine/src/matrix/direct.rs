@@ -303,13 +303,16 @@ impl Door {
         let mut patience = limit;
         loop {
             self.until_it_goes_on(room, &mut patience).await?;
-            if may_be_encrypted(room) {
-                self.learn_whom_it_is_for(room, limit, for_the_list).await;
-            }
-            match self.check_live(room) {
-                // It began meanwhile. What was asked before it may be old when it ends.
-                Err(Blocked::Paused | Blocked::NotReady) => {}
-                checked => return checked,
+            let learned = if may_be_encrypted(room) {
+                self.learn_whom_it_is_for(room, limit, for_the_list).await
+            } else {
+                Ok(())
+            };
+            match (learned, self.check_live(room)) {
+                // It began meanwhile, and may be over already. What was asked before it may be old when
+                // it ends.
+                (_, Err(Blocked::Paused | Blocked::NotReady)) | (Err(_), Ok(())) => {}
+                (_, checked) => return checked,
             }
         }
     }
@@ -331,17 +334,25 @@ impl Door {
         }
     }
 
-    /// Ends when nothing may go out any more in this session, or for now.
-    async fn stops(&self) {
+    /// Ends when nothing may go out any more in this session, or for now, and says why.
+    async fn stops(&self) -> Blocked {
         let mut moves = self.0.outbox.moves();
-        while self.check_session().is_ok() {
+        loop {
+            if let Err(why) = self.check_session() {
+                return why;
+            }
             moves.next().await;
         }
     }
 
     /// Finds out who is in `room` and with which devices, as far as it can be known within
-    /// `limit`.
-    async fn learn_whom_it_is_for(&self, room: &Room, limit: Duration, for_the_list: bool) {
+    /// `limit`. Says why if that was cut short.
+    async fn learn_whom_it_is_for(
+        &self,
+        room: &Room,
+        limit: Duration,
+        for_the_list: bool,
+    ) -> Result<(), Blocked> {
         let until = Instant::now() + limit;
         if for_the_list {
             // A list that does not come may not take the time that the devices need.
@@ -349,14 +360,12 @@ impl Door {
             tokio::select! {
                 // First: there may be no list to wait for.
                 biased;
-                () = self.stops() => return,
+                why = self.stops() => return Err(why),
                 () = self.until_the_list_is_there(limit.saturating_sub(for_devices)) => {}
             }
         }
         // (It may be over since the list came, or was not waited for at all.)
-        if self.check_session().is_err() {
-            return;
-        }
+        self.check_session()?;
         let (number, blind) = {
             let session = self.0.outbox.session();
             let session = session.borrow();
@@ -364,10 +373,11 @@ impl Door {
         };
         // Both at once, as for the queues.
         let for_members = late_devices::ANSWER.min(until.saturating_duration_since(Instant::now()));
-        futures::join!(
+        let (looked, ()) = futures::join!(
             self.see_to_the_members(room, number, blind, for_members),
             self.ask_for_devices(room, until),
         );
+        looked
     }
 
     /// Waits until it is known again who is in which room, for as long as the queues wait for that

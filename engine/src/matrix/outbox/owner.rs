@@ -129,7 +129,7 @@ where
     async fn turns(
         &self,
         told: &mut UnboundedReceiver<Told>,
-        helpers: &mut JoinSet<Vec<Input>>,
+        helpers: &mut JoinSet<Answers>,
     ) -> Ended {
         let mut run = Run::new(self, helpers);
         // What the rules before these had heard. (If the word that it is over is still to come, the
@@ -152,6 +152,9 @@ where
     }
 }
 
+/// What a look has found, with the number of its question.
+type Answers = (u64, Vec<Input>);
+
 /// What a turn begins with.
 enum Heard {
     /// This moment has come (`None`: the first turn).
@@ -164,7 +167,7 @@ enum Heard {
     /// Whether the room list is up to date.
     List(bool),
     /// What was looked up.
-    Answers(Result<Vec<Input>, JoinError>),
+    Answers(Result<Answers, JoinError>),
 }
 
 /// The owner from its beginning to where it breaks down or the session is over.
@@ -178,7 +181,7 @@ struct Run<'a, People, Lists, List> {
     fence: watch::Receiver<bool>,
     /// Whether the last turn took the fence to be up.
     fenced: bool,
-    helpers: &'a mut JoinSet<Vec<Input>>,
+    helpers: &'a mut JoinSet<Answers>,
     /// The time of the last turn.
     now: Instant,
     nap: Nap,
@@ -191,7 +194,7 @@ where
     Lists: Fn() -> List,
     List: Stream<Item = bool> + Unpin,
 {
-    fn new(owner: &'a Owner<People, Lists>, helpers: &'a mut JoinSet<Vec<Input>>) -> Self {
+    fn new(owner: &'a Owner<People, Lists>, helpers: &'a mut JoinSet<Answers>) -> Self {
         let (now, wall) = (owner.clock)();
         let mut rules = Rules::new(now, owner.patience, owner.pauses);
         rules.count_on_from(&owner.session.borrow());
@@ -255,8 +258,14 @@ where
             }
             Heard::News(Err(RecvError::Lagged(_))) => self.rules.hear(Input::NewsLost, now),
             Heard::List(fresh) => self.rules.hear(Input::List(fresh), now),
-            Heard::Answers(Ok(answers)) => {
+            Heard::Answers(Ok((number, answers))) => {
                 for mut answer in answers {
+                    // The fence cuts all looks at the members short at once, and the first that says so
+                    // has everybody looked for again.
+                    let is_old = number < self.rules.session().list_no();
+                    if is_old && matches!(answer, Input::MembersUnsure) {
+                        continue;
+                    }
                     if let Input::Waiting { still, .. } = &mut answer {
                         *still = self.owner.gate.went_off(std::mem::take(still));
                     }
@@ -368,8 +377,9 @@ where
     fn asks(&mut self, question: Question) {
         let owner = self.owner;
         for question in question.apart() {
+            let number = question.number();
             let answer = looks::answer(question, owner.client.clone(), owner.people.clone());
-            self.helpers.spawn(answer);
+            self.helpers.spawn(async move { (number, answer.await) });
         }
     }
 }

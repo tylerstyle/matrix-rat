@@ -181,7 +181,8 @@ pub(super) enum Question {
         number: u64,
         rooms: Vec<OwnedRoomId>,
     },
-    /// Who is in `rooms`? Answered with [`Input::Members`].
+    /// Who is in `rooms`? Answered with [`Input::Members`], or, if the write fence has cut the look
+    /// short, with [`Input::MembersUnsure`].
     Members {
         number: u64,
         rooms: Vec<OwnedRoomId>,
@@ -192,6 +193,14 @@ pub(super) enum Question {
 }
 
 impl Question {
+    fn number(&self) -> u64 {
+        match self {
+            Self::Waiting { number, .. }
+            | Self::Devices { number, .. }
+            | Self::Members { number, .. } => *number,
+        }
+    }
+
     /// What can be looked up apart. The list of a big room takes long, and no other room is to wait for
     /// it.
     fn apart(self) -> Vec<Self> {

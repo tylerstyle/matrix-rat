@@ -16,6 +16,8 @@ fn id(room: &str) -> OwnedRoomId {
 #[derive(Clone)]
 struct People {
     panics: bool,
+    /// Why a look at the members comes to nothing.
+    cut_short: Option<Blocked>,
 }
 
 impl AsksForPeople for People {
@@ -38,13 +40,18 @@ impl AsksForPeople for People {
         ]
     }
 
-    async fn members(self, _: Vec<OwnedRoomId>, _: u64, _: bool) {
+    async fn members(self, _: Vec<OwnedRoomId>, _: u64, _: bool) -> Result<(), Blocked> {
         assert!(!self.panics, "on purpose");
+        self.cut_short.map_or(Ok(()), Err)
     }
 }
 
 async fn asked(stage: &Stage, panics: bool, question: Question) -> Vec<Input> {
-    answer(question, stage.client.clone(), People { panics }).await
+    let people = People {
+        panics,
+        cut_short: None,
+    };
+    answer(question, stage.client.clone(), people).await
 }
 
 async fn queue_in(stage: &Stage, room: &str) -> Queue {
@@ -252,5 +259,35 @@ async fn whoever_asks_for_people_may_panic_or_forget_a_room() {
             panic!("{answers:?}");
         };
         assert_eq!(rooms.len(), 3);
+    }
+}
+
+/// Of the fence nobody else may have heard. After everything else the members are asked for by a new
+/// number anyway, and an answer that has them asked for at once could go round and round.
+#[tokio::test]
+async fn a_look_that_was_cut_short_is_no_answer_and_only_the_fence_has_it_had_again() {
+    let stage = Stage::new().await;
+    for why in [
+        Blocked::Over,
+        Blocked::Broken,
+        Blocked::Fenced,
+        Blocked::Paused,
+        Blocked::NotReady,
+    ] {
+        let people = People {
+            panics: false,
+            cut_short: Some(why),
+        };
+        let question = Question::Members {
+            number: 4,
+            rooms: vec![id(HERE)],
+            blind: false,
+        };
+        let answers = answer(question, stage.client.clone(), people).await;
+        match answers.as_slice() {
+            [Input::MembersUnsure] => assert_eq!(why, Blocked::Fenced),
+            [] => assert_ne!(why, Blocked::Fenced),
+            other => panic!("{why:?}: {other:?}"),
+        }
     }
 }

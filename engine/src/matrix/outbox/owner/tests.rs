@@ -10,6 +10,7 @@ use matrix_sdk::ruma::OwnedRoomId;
 use tokio::sync::Semaphore;
 
 use super::*;
+use crate::matrix::direct::Blocked;
 use crate::matrix::outbox::handle::{Keeper, Manner, NOTHING_GOES, Outbox};
 use crate::matrix::outbox::stage::{Does, HERE, LONG, QUIET, ROOMS, Stage, THERE, text, until};
 use crate::matrix::outbox::{Devices, Queue};
@@ -59,6 +60,8 @@ struct People {
     members: Arc<Mutex<Vec<Members>>>,
     /// What an answer about members takes, if it does not come at once.
     answers: Option<Arc<Semaphore>>,
+    /// So many of the next looks at members are cut short by the fence, which is down again already.
+    cuts: Arc<AtomicUsize>,
     /// How the gate was each time a look was given up.
     given_up: Arc<Mutex<Vec<Option<Shut>>>>,
     outbox: Arc<OnceLock<Outbox>>,
@@ -147,7 +150,12 @@ impl AsksForPeople for People {
         vec![(rooms, Devices::Known)]
     }
 
-    async fn members(self, rooms: Vec<OwnedRoomId>, number: u64, blind: bool) {
+    async fn members(
+        self,
+        rooms: Vec<OwnedRoomId>,
+        number: u64,
+        blind: bool,
+    ) -> Result<(), Blocked> {
         self.members.lock().unwrap().push(Members {
             rooms,
             number,
@@ -156,6 +164,11 @@ impl AsksForPeople for People {
         if let Some(answers) = self.answers {
             answers.acquire().await.unwrap().forget();
         }
+        let one_less = |left: usize| left.checked_sub(1);
+        let cut = self
+            .cuts
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+        cut.map_or(Ok(()), |_| Err(Blocked::Fenced))
     }
 }
 
@@ -371,6 +384,24 @@ async fn nobody_waits_for_the_members_of_another_room() {
     assert_eq!(gone(), 1);
     answers.add_permits(1);
     until("the other one, too", || gone() == 2).await;
+}
+
+/// All of them once more, and not all for each that was cut short: every time costs whoever is there new
+/// keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_was_looked_for_as_the_fence_went_up_is_looked_for_again() {
+    let mut world = World::new(PATIENCE, PAUSES).await;
+    world.people.cuts.store(2, Ordering::SeqCst);
+    for room in [HERE, THERE] {
+        world.stage.write(room, "hello").await;
+    }
+    world.sync_is_up();
+    world.begin();
+    for room in [HERE, THERE] {
+        world.stage.only_these_go(room, &["hello"]).await;
+    }
+    world.nothing_is_on().await;
+    assert_eq!(world.asked(), (1, 4));
 }
 
 #[tokio::test(flavor = "multi_thread")]

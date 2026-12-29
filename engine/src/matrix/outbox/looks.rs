@@ -3,7 +3,8 @@
 //! Reading the store and asking the server take a while, so it is done in tasks beside the owner. The
 //! rules wait for what comes of it: without an answer about the queues they would never ask for them
 //! again, and a room without one about its people waits for as long as it may. So whatever goes wrong
-//! here, a store that cannot be read or a panic, ends in an answer that says so.
+//! here, a store that cannot be read or a panic, ends in an answer that says so. Only a look that a
+//! pause or the end has cut short has none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -16,7 +17,7 @@ use matrix_sdk_base::store::{
 
 use super::{Devices, Input, Question, Queue};
 use crate::crash::catch_unwind_future;
-use crate::matrix::direct::Door;
+use crate::matrix::direct::{Blocked, Door};
 use crate::matrix::late_devices::LateDevices;
 
 /// How long a list of members is waited for. The room does so for a few seconds only (`rules`), and what
@@ -48,12 +49,13 @@ pub(in crate::matrix) trait AsksForPeople:
 
     /// Sees to it that the next message in each of `rooms` is for everybody who is in there. `number`
     /// is that of the question, and `blind` whether what is known here of the members proves nothing.
+    /// Says why if it was cut short.
     fn members(
         self,
         rooms: Vec<OwnedRoomId>,
         number: u64,
         blind: bool,
-    ) -> impl Future<Output = ()> + SendOutsideWasm;
+    ) -> impl Future<Output = Result<(), Blocked>> + SendOutsideWasm;
 }
 
 /// In a session: the server is asked for the devices, and the members are looked at as the session
@@ -79,11 +81,17 @@ impl AsksForPeople for People {
         self.devices.ask_about(&rooms, None).await
     }
 
-    async fn members(self, rooms: Vec<OwnedRoomId>, number: u64, blind: bool) {
+    async fn members(
+        self,
+        rooms: Vec<OwnedRoomId>,
+        number: u64,
+        blind: bool,
+    ) -> Result<(), Blocked> {
         for room in self.rooms(&rooms) {
             let looks = self.door.see_to_the_members(&room, number, blind, LIST);
-            looks.await;
+            looks.await?;
         }
+        Ok(())
     }
 }
 
@@ -133,10 +141,23 @@ pub(super) async fn answer(
             rooms,
             blind,
         } => {
-            // (The message goes all the same if that panics.)
             let looks = async { people.members(rooms.clone(), number, blind).await };
-            let _panicked = catch_unwind_future(looks).await;
-            vec![Input::Members { number, rooms }]
+            match catch_unwind_future(looks).await {
+                // (The message goes all the same if that panics.)
+                Ok(Ok(())) | Err(_) => vec![Input::Members { number, rooms }],
+                // The fence may be down again before anybody else has seen it: only this says that the
+                // look has to be had again. (While it is up nobody asks, so that cannot go round.)
+                Ok(Err(Blocked::Fenced)) => vec![Input::MembersUnsure],
+                // When that is over the number for the members rises anyway, and they are asked for by
+                // the new one. If it rose for this, too, that could go round without an end.
+                Ok(Err(
+                    Blocked::Over
+                    | Blocked::Broken
+                    | Blocked::Paused
+                    | Blocked::NotReady
+                    | Blocked::NotJoined,
+                )) => Vec::new(),
+            }
         }
     }
 }
