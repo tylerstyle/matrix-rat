@@ -328,7 +328,7 @@ fn a_background_colour_with_e_acute_is_refused() {
     replay_case("osc11", "hash-a-e-acute");
 }
 
-/// manage.rs: checked_room sliced `é` inside the é.
+/// manage/address.rs: checked_room sliced `é` inside the é.
 #[test]
 fn a_room_id_that_starts_with_e_acute_is_refused() {
     replay_case("addresses", "e-acute");

@@ -2013,6 +2013,29 @@ mod tests {
         app
     }
 
+    /// The palette pauses the message that was selected when it opened. While it was open, the
+    /// message can have gone.
+    #[test]
+    fn the_palette_says_when_the_message_to_pause_is_gone() {
+        let dir = Dir::new("palette-pause");
+        let mut app = playing_app(&dir);
+        for gone in [false, true] {
+            app.toast = None;
+            app.perform(Action::OpenPalette);
+            for letter in "pause audio".chars() {
+                app.on_event(key(KeyCode::Char(letter)));
+            }
+            if gone {
+                app.rooms[0].messages.truncate(1);
+            }
+            app.after_a_pause();
+            app.on_event(key(KeyCode::Enter));
+            assert!(app.modal.is_none());
+            let said = app.toast.as_ref().map(|(text, _)| text.as_str());
+            assert_eq!(said, gone.then_some("That message is no longer available"));
+        }
+    }
+
     fn screen(app: &mut App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
