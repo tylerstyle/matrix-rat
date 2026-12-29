@@ -704,9 +704,7 @@ impl Shell {
                 Work::Tick => app.on_tick(),
                 // Each does its search only if its deadline has come.
                 Work::Deadlines => {
-                    app.tick_global_search();
-                    app.tick_user_search();
-                    app.tick_dir_search();
+                    app.tick_searches();
                 }
                 Work::Scheme(scheme) => {
                     self.color_scheme.set(scheme);
@@ -850,14 +848,7 @@ impl Shell {
         }
         let (dirty, deadline, held, stored, theme_update, scheme_colors, text_size_update) = {
             let mut app = self.app.borrow_mut();
-            let deadline = [
-                app.search_debounce_deadline(),
-                app.user_search_debounce_deadline(),
-                app.dir_search_debounce_deadline(),
-            ]
-            .into_iter()
-            .flatten()
-            .min();
+            let deadline = app.search_deadline();
             let rev = app.theme_rev();
             let theme_update = (self.theme_rev.get() != Some(rev)).then(|| {
                 self.theme_rev.set(Some(rev));

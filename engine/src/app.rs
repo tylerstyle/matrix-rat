@@ -72,6 +72,7 @@ mod safety;
 mod samples;
 mod saved;
 pub mod search;
+mod search_deadlines;
 mod selected;
 mod sends_wait;
 mod spaces;

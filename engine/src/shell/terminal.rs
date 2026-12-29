@@ -1974,9 +1974,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                     fs_runner.promote_expired();
                     app.tick_fs_queries();
                 }
-                _ = rt::until(app.search_debounce_deadline()) => app.tick_global_search(),
-                _ = rt::until(app.user_search_debounce_deadline()) => app.tick_user_search(),
-                _ = rt::until(app.dir_search_debounce_deadline()) => app.tick_dir_search(),
+                _ = rt::until(app.search_deadline()) => app.tick_searches(),
                 _ = tick.tick() => app.on_tick(),
                 _ = tokio::signal::ctrl_c() => app.quit(),
                 _ = sigterm.recv() => app.quit(),
