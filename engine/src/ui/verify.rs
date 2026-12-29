@@ -106,7 +106,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
     let inner_width = WIDTH.min(area.width.saturating_sub(2)).saturating_sub(4) as usize;
     let btn_rows = |btns: &[Button]| -> u16 {
         let labels: Vec<&str> = btns.iter().map(|b| b.label()).collect();
-        super::devices::button_rows(&labels, inner_width)
+        super::pills::button_rows(&labels, inner_width)
             .last()
             .map_or(1, |(r, _)| *r + 1)
     };
@@ -152,7 +152,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
     // Inside the border, as `popup` hands it back.
     let inner_height = rect.height.saturating_sub(2);
     let labels: Vec<&str> = buttons.iter().map(|b| b.label()).collect();
-    let placed = super::devices::button_rows(&labels, inner_width);
+    let placed = super::pills::button_rows(&labels, inner_width);
     let btn_count = placed.last().map_or(1, |(r, _)| *r + 1).min(inner_height);
     let paste_rows = u16::from(show_paste && inner_height >= 5);
     let field_rows = |gap: u16| if has_field { 1 + gap } else { 0 };

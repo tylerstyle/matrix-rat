@@ -6,7 +6,8 @@ mod new_room;
 mod subviews;
 
 use super::hit::{HitId, InputTarget};
-use super::modal::{button, centered, popup, row};
+use super::modal::{centered, popup, row};
+use super::pills::{Pill, pill_row};
 use crate::action::Action;
 use crate::app::App;
 use crate::app::question::About;
@@ -2086,6 +2087,8 @@ fn knock_row(
     draw_pill_buttons(frame, app, theme, rect, buttons_w, &buttons);
 }
 
+/// The buttons of a row of a list, at the end of the last `buttons_width` columns of `rect`,
+/// one column apart.
 fn draw_pill_buttons(
     frame: &mut Frame,
     app: &mut App,
@@ -2094,30 +2097,21 @@ fn draw_pill_buttons(
     buttons_width: usize,
     buttons: &[(&str, Click)],
 ) {
-    let mut x = rect
-        .right()
-        .saturating_sub(buttons_width as u16)
-        .max(rect.x);
-    for &(label, click) in buttons {
-        let avail = rect.right().saturating_sub(x);
-        if avail == 0 {
-            break;
-        }
-        let w = (width(label) as u16).min(avail);
-        let button_rect = Rect::new(x, rect.y, w, 1);
-        let id = hit(click);
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(label, w as usize),
-                theme.style(Role::Pill),
-            )),
-            button_rect,
-        );
-        app.hits.add(button_rect, id);
-        x = x.saturating_add(w).saturating_add(1);
-    }
+    let left = (rect.width).saturating_sub(buttons_width as u16);
+    let close = tight_pills_width(buttons) as u16;
+    let area = Rect {
+        x: rect.x + left,
+        width: close.min(rect.width - left),
+        ..rect
+    };
+    let pills: Vec<Pill> = buttons
+        .iter()
+        .map(|&(label, click)| Pill::new(label, hit(click)))
+        .collect();
+    pill_row(frame, &mut app.hits, theme, area, &pills);
 }
 
+/// The buttons of a setting's page, each with the number of its place in the order of Tab.
 fn draw_slot_buttons(
     frame: &mut Frame,
     app: &mut App,
@@ -2127,28 +2121,19 @@ fn draw_slot_buttons(
     busy: bool,
     buttons: &[(usize, &str)],
 ) {
-    let needed_wide: usize =
-        buttons.iter().map(|(_, l)| width(l)).sum::<usize>() + buttons.len().saturating_sub(1) * 2;
-    let gap: u16 = if needed_wide <= rect.width as usize {
-        2
-    } else {
-        1
-    };
-    let mut x = rect.x;
-    for &(slot, label) in buttons {
-        let w = width(label) as u16;
-        if x + w > rect.right() {
-            break;
-        }
-        let r = Rect::new(x, rect.y, w, 1);
-        let id = hit(Click::SettingSlot(slot));
-        let focused = focus == slot;
-        button(frame, theme, r, label, focused);
-        if !busy {
-            app.hits.add(r, id);
-        }
-        x += w + gap;
-    }
+    let pills: Vec<Pill> = buttons
+        .iter()
+        .map(|&(slot, label)| Pill {
+            label,
+            role: if focus == slot {
+                Role::Pill
+            } else {
+                Role::StatusKey
+            },
+            hit: (!busy).then(|| hit(Click::SettingSlot(slot))),
+        })
+        .collect();
+    pill_row(frame, &mut app.hits, theme, rect, &pills);
 }
 
 fn draw_subview_status(

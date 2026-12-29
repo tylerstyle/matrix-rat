@@ -32,6 +32,7 @@ mod modal;
 mod nochat;
 mod palette;
 mod people;
+mod pills;
 mod poll;
 mod qr_login;
 mod roominfo;

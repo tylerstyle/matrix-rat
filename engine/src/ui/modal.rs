@@ -1438,14 +1438,14 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     let labels: Vec<&str> = ways.iter().map(|(label, ..)| *label).collect();
     // Those that do not fit beside the others go on the lines under them (a narrow
     // window, or "Try again" first).
-    let placed = super::devices::button_rows(&labels, inner_w);
+    let placed = super::pills::button_rows(&labels, inner_w);
     let reauth_buttons: Option<[LoginBtn; 2]> = form
         .reauth
         .as_ref()
         .map(|reauth| [login_again(reauth.kind), LOG_OUT]);
     let reauth_placed = reauth_buttons
         .as_ref()
-        .map(|btns| super::devices::button_rows(&btns.map(|(label, ..)| label), inner_w));
+        .map(|btns| super::pills::button_rows(&btns.map(|(label, ..)| label), inner_w));
     let reauth_btn_rows = reauth_placed
         .as_ref()
         .and_then(|p| p.last().map(|(row, _)| *row + 1))

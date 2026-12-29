@@ -1,0 +1,114 @@
+//! Buttons in a row: words on the colour of a button, each clicked where it stands.
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+
+use super::hit::{HitId, HitMap};
+use crate::text::{truncate, width};
+use crate::theme::{Role, Theme};
+
+/// A button of a row.
+pub(super) struct Pill<'a> {
+    pub(super) label: &'a str,
+    pub(super) role: Role,
+    /// What a click does; `None` while it does nothing.
+    pub(super) hit: Option<HitId>,
+}
+
+impl<'a> Pill<'a> {
+    pub(super) fn new(label: &'a str, hit: HitId) -> Self {
+        Self {
+            label,
+            role: Role::Pill,
+            hit: Some(hit),
+        }
+    }
+}
+
+/// Draws `pills` from the left on the rows of `area`, and returns the columns that are left
+/// beside the last of them.
+///
+/// Every button has a place, also where it is tight: they stand two columns apart, on as many
+/// rows as they need; if there are fewer, one column apart, and then the widest are cut.
+pub(super) fn pill_row(
+    frame: &mut Frame,
+    hits: &mut HitMap,
+    theme: &Theme,
+    area: Rect,
+    pills: &[Pill],
+) -> Rect {
+    let widths: Vec<u16> = pills.iter().map(|pill| width(pill.label) as u16).collect();
+    let mut rest = area;
+    for (pill, at) in pills.iter().zip(places(&widths, area)) {
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(pill.label, at.width.into()),
+                theme.style(pill.role),
+            )),
+            at,
+        );
+        if let Some(hit) = pill.hit {
+            hits.add(at, hit);
+        }
+        let x = at.right().saturating_add(GAP).min(area.right());
+        rest = Rect::new(x, at.y, area.right() - x, 1);
+    }
+    rest
+}
+
+/// The columns between two buttons, where there is room.
+const GAP: u16 = 2;
+
+/// Where buttons of these widths stand in `area`. All of them, unless there is not even a
+/// column for each.
+fn places(widths: &[u16], area: Rect) -> Vec<Rect> {
+    let widest = widths.iter().copied().max().unwrap_or(0).min(area.width);
+    let ways = std::iter::once((widest, GAP)).chain((1..=widest).rev().map(|most| (most, 1)));
+    let mut placed = Vec::new();
+    for (most, gap) in ways {
+        placed = flow(widths, most, gap, area);
+        if placed.last().is_none_or(|last| last.y < area.bottom()) {
+            break;
+        }
+    }
+    placed.retain(|at| at.y < area.bottom());
+    placed
+}
+
+/// Buttons of these widths, but of `most` columns each at most, one after the other, on the
+/// next row where one has no room.
+fn flow(widths: &[u16], most: u16, gap: u16, area: Rect) -> Vec<Rect> {
+    let mut placed = Vec::with_capacity(widths.len());
+    let (mut x, mut y) = (area.x, area.y);
+    for width in widths {
+        let width = (*width).min(most);
+        if x > area.x && x.saturating_add(width) > area.right() {
+            x = area.x;
+            y = y.saturating_add(1);
+        }
+        placed.push(Rect::new(x, y, width, 1));
+        x = x.saturating_add(width + gap);
+    }
+    placed
+}
+
+/// Lays buttons out left to right, on as many rows as they need in `width` columns:
+/// for each, its row and its column.
+pub(super) fn button_rows(labels: &[&str], width: usize) -> Vec<(u16, u16)> {
+    let mut at = Vec::with_capacity(labels.len());
+    let (mut row, mut x) = (0u16, 0usize);
+    for label in labels {
+        let w = crate::text::width(label);
+        if x > 0 && x + w > width {
+            row += 1;
+            x = 0;
+        }
+        at.push((row, x as u16));
+        x += w + 2;
+    }
+    at
+}
+
+#[cfg(test)]
+mod tests;
