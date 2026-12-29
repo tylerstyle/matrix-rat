@@ -649,6 +649,8 @@ impl App {
         let (pre_paste_text, expected_after_paste, inserted_text) = match original_focus {
             Pane::Sidebar => {
                 let before = self.sidebar.filter.as_str().to_owned();
+                // (Not by `edit_line`: if these are files the text goes out again, and whether
+                // the filter was opened to type into must be as before.)
                 if self.sidebar.filter.paste(first_line).changed() {
                     self.sidebar.cursor = 0;
                     self.sidebar.reveal_cursor = true;

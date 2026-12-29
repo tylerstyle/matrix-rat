@@ -1041,7 +1041,7 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
         .iter()
         .map(|btn| btn.label())
         .collect();
-    let placed = crate::ui::devices::button_rows(&labels, inner_w);
+    let placed = crate::ui::pills::button_rows(&labels, inner_w);
     let button_rows = placed.last().map_or(0, |(row, _)| row + 1);
     let desired_h = (body_rows + u16::from(has_reason) * 2 + button_rows + tail_rows + 2).max(7);
     let Some(rect) = centered(area, 66, desired_h) else {

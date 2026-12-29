@@ -12,7 +12,6 @@ use super::App;
 use super::global_search::find_target_message;
 use crate::action::Action;
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::EditKeys;
 use crate::matrix::{MatrixCmd, Notice, SAVED_MAX_FETCH, SavedCmd, SavedEvent};
 use crate::modal::Modal;
 use crate::model::{Message, MsgKind, SendState};
@@ -22,6 +21,7 @@ use crate::saved::{
 };
 use crate::text::{sanitize_line, truncate};
 use crate::time::Instant;
+use crate::ui::hit::InputTarget;
 
 /// How long a due reminder waits for its message's text before its notification goes
 /// out without it (offline, say).
@@ -469,13 +469,11 @@ impl App {
                 KeyCode::Enter => self.accept_reminder(),
                 // Typing anywhere in the form types a time.
                 KeyCode::Char(_) if plain && form.selected != RemindForm::TYPED => {
-                    form.select(RemindForm::TYPED);
-                    form.input.handle_key(code, mods, EditKeys::FULL);
+                    self.focus_line(InputTarget::Reminder);
+                    self.type_in(InputTarget::Reminder, code, mods);
                 }
-                _ if form.selected == RemindForm::TYPED
-                    && form.input.handle_key(code, mods, EditKeys::FULL).changed() =>
-                {
-                    form.error = None;
+                _ if form.selected == RemindForm::TYPED => {
+                    self.type_in(InputTarget::Reminder, code, mods);
                 }
                 _ => {}
             }
@@ -496,26 +494,6 @@ impl App {
             _ => {}
         }
         self.saved_fetch_visible();
-    }
-
-    pub(super) fn on_saved_paste(&mut self, first_line: &str) {
-        if let Some(Modal::Saved(popup)) = &mut self.modal
-            && let Stage::Remind(form) = &mut popup.stage
-        {
-            form.select(RemindForm::TYPED);
-            form.input.paste(first_line);
-        }
-    }
-
-    pub(super) fn click_saved_input(&mut self, column: Option<usize>) {
-        if let Some(Modal::Saved(popup)) = &mut self.modal
-            && let Stage::Remind(form) = &mut popup.stage
-        {
-            form.select(RemindForm::TYPED);
-            if let Some(column) = column {
-                form.input.place(column, false);
-            }
-        }
     }
 
     /// Esc, or a click beside the popup: from the form back to the list it came from,

@@ -2,10 +2,10 @@
 
 use super::{App, ComposeMode, Pane};
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::{EditKeys, EditOutcome};
 use crate::matrix::{DirectSend, MatrixCmd};
 use crate::modal::{Modal, PollFormPopup, PollFormSlot, PollVotePopup};
 use crate::model::{ItemRef, Message, MsgKind, PollAnswer, PollInfo, SendState};
+use crate::ui::hit::InputTarget;
 
 /// Extracts the optional question argument from a `/poll` command, or `None` if `text`
 /// is not a `/poll` command.
@@ -330,29 +330,24 @@ impl App {
                     form.remove_answer(i);
                     return;
                 }
-                if let Some(input) = form.active_input_mut()
-                    && input.handle_key(code, mods, EditKeys::FULL) == EditOutcome::Changed
-                {
-                    form.error = None;
-                }
+                self.type_in_poll(slot, code, mods);
             }
-            _ => {
-                if let Some(input) = form.active_input_mut()
-                    && input.handle_key(code, mods, EditKeys::FULL) == EditOutcome::Changed
-                {
-                    form.error = None;
-                }
-            }
+            _ => self.type_in_poll(slot, code, mods),
         }
     }
 
-    pub(super) fn on_poll_form_paste(&mut self, first_line: &str) {
-        if let Some(Modal::PollForm(form)) = &mut self.modal
-            && let Some(input) = form.active_input_mut()
-        {
-            input.paste(first_line);
-            form.error = None;
-        }
+    /// A key for the question or the answer in `slot`; the switches and buttons take no text.
+    fn type_in_poll(&mut self, slot: PollFormSlot, code: KeyCode, mods: KeyModifiers) {
+        let target = match slot {
+            PollFormSlot::Question => InputTarget::PollQuestion,
+            PollFormSlot::Answer(i) => InputTarget::PollAnswer(i),
+            PollFormSlot::AddAnswer
+            | PollFormSlot::Kind
+            | PollFormSlot::MaxSelections
+            | PollFormSlot::Submit
+            | PollFormSlot::Cancel => return,
+        };
+        self.type_in(target, code, mods);
     }
 
     pub(super) fn click_poll_form_slot(&mut self, slot_idx: usize) {

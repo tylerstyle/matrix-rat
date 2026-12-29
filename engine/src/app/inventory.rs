@@ -2139,9 +2139,7 @@ fn every_modal_chord_is_reported_by_app_binds() {
     let mut poll = open("poll form", Platform::Browser);
     assert!(poll.binds(alt_bs));
     if let Some(Modal::PollForm(form)) = &mut poll.modal {
-        while form.active_input_mut().is_some() {
-            form.focus += 1;
-        }
+        form.focus = 1 + form.answers.len();
     }
     assert!(!poll.binds(alt_bs));
     assert!(poll.binds(ctrl_del));

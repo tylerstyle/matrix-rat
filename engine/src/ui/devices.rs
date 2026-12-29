@@ -6,6 +6,7 @@ use ratatui::text::{Line, Span};
 
 use super::hit::{HitId, InputTarget};
 use super::modal::{button, centered, draw_paste_text, field, popup, row};
+use super::pills::button_rows;
 use crate::action::Action;
 use crate::app::App;
 use crate::catching::{CatchForm, CatchStep, catch_label, catch_lines};
@@ -1158,23 +1159,6 @@ fn draw_catch(frame: &mut Frame, app: &mut App, area: Rect, form: &mut CatchForm
         paste_text,
     };
     draw_dialog(frame, app, area, dialog);
-}
-
-/// Lays buttons out left to right, on as many rows as they need in `width` columns:
-/// for each, its row and its column.
-pub(super) fn button_rows(labels: &[&str], width: usize) -> Vec<(u16, u16)> {
-    let mut at = Vec::with_capacity(labels.len());
-    let (mut row, mut x) = (0u16, 0usize);
-    for label in labels {
-        let w = crate::text::width(label);
-        if x > 0 && x + w > width {
-            row += 1;
-            x = 0;
-        }
-        at.push((row, x as u16));
-        x += w + 2;
-    }
-    at
 }
 
 /// Of the buttons `labels` those that show where not all have their rows, and where: the one
