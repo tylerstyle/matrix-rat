@@ -6,7 +6,6 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use super::encoding::Encoded;
-use super::small::{Small, SmallState};
 use super::{Entry, ImageStore, State};
 use crate::images::kitty_cells::KittyCells;
 
@@ -20,11 +19,13 @@ pub(super) enum Target {
 
 impl ImageStore {
     pub(super) fn fresh_id(&mut self) -> u32 {
-        self.next_id = self.next_id.wrapping_add(1);
-        if self.next_id == 0 {
-            self.next_id = 1;
-        }
-        self.next_id
+        Self::next_kitty_id(&mut self.next_id)
+    }
+
+    /// [`Self::fresh_id`] for what has only the count at hand. Never 0.
+    pub(super) fn next_kitty_id(next_id: &mut u32) -> u32 {
+        *next_id = next_id.wrapping_add(1).max(1);
+        *next_id
     }
 
     pub(super) fn discard(garbage: &mut Vec<u32>, encoded: impl IntoIterator<Item = Encoded>) {
@@ -118,25 +119,13 @@ impl ImageStore {
                     }
                 }
                 Target::Avatar(url, cells) => {
-                    if let Some(Small {
-                        state: SmallState::Ready { encoded, .. },
-                        ..
-                    }) = self.avatars.get_mut(url)
-                    {
-                        Self::settle_one(&mut self.garbage, encoded, *cells, kept);
-                    }
+                    self.avatars.settle(url, *cells, kept, &mut self.garbage);
                 }
                 Target::Emote(url, cells) => {
-                    if let Some(Small {
-                        state: SmallState::Ready { encoded, .. },
-                        ..
-                    }) = self.emotes.get_mut(url)
-                    {
-                        Self::settle_one(&mut self.garbage, encoded, *cells, kept);
-                        if !kept {
-                            emote_lost = true;
-                            self.emotes_painted_over.push((x, y));
-                        }
+                    let sent = self.emotes.settle(url, *cells, kept, &mut self.garbage);
+                    if sent && !kept {
+                        emote_lost = true;
+                        self.emotes_painted_over.push((x, y));
                     }
                 }
             }
@@ -159,26 +148,6 @@ impl ImageStore {
         }
     }
 
-    /// [`ImageStore::settle`] for the one of a small picture's encodings that is made
-    /// for `cells`.
-    fn settle_one(
-        garbage: &mut Vec<u32>,
-        encoded: &mut Vec<Encoded>,
-        cells: (u16, u16),
-        kept: bool,
-    ) {
-        let Some(at) = encoded.iter().position(|encoded| encoded.size == cells) else {
-            return;
-        };
-        if kept {
-            if let Some(encoded) = encoded.get_mut(at) {
-                encoded.shown = true;
-            }
-        } else {
-            Self::discard(garbage, Some(encoded.remove(at)));
-        }
-    }
-
     /// The terminal lost what it was sent (it was cleared or resized): everything is
     /// transmitted again when it is next drawn.
     pub fn forget_encoded(&mut self) {
@@ -187,11 +156,8 @@ impl ImageStore {
                 Self::discard(&mut self.garbage, encoded.take());
             }
         }
-        for small in self.avatars.values_mut().chain(self.emotes.values_mut()) {
-            if let SmallState::Ready { encoded, .. } = &mut small.state {
-                Self::discard(&mut self.garbage, std::mem::take(encoded));
-            }
-        }
+        self.avatars.forget_encoded(&mut self.garbage);
+        self.emotes.forget_encoded(&mut self.garbage);
         if let Some(viewer) = &mut self.viewer {
             Self::discard(&mut self.garbage, viewer.encoded.take());
             // An encoding still under way is not to be used when it arrives.

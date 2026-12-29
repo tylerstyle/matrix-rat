@@ -1,7 +1,7 @@
-use super::{AVATAR_ENTRIES, BROWSER_AVATAR_BYTES};
+use super::{AVATAR_ENTRIES, BROWSER_AVATAR_BYTES, BROWSER_AVATAR_ENTRIES};
 use crate::app::OsRequest;
-use crate::images::store::small::{AVATAR_REENCODE_BYTES, AVATAR_TIMEOUT_RETRIES_MAX};
-use crate::images::store::{AvatarKind, AvatarScaleError, ImageStore, SmallState};
+use crate::images::store::small::{AVATAR_REENCODE_BYTES, AVATAR_TIMEOUT_RETRIES_MAX, SmallState};
+use crate::images::store::{AvatarKind, AvatarScaleError, ImageStore};
 use crate::images::testing::{decoded, kitty};
 use crate::images::{Decoded, Graphics};
 use crate::platform::Platform;
@@ -21,10 +21,10 @@ fn room_pictures_have_their_own_limit() {
         store.on_avatar(&url, Ok(decoded(96, 96)));
         assert!(store.avatar(&url, (2, 1), false).is_some());
     }
-    assert_eq!(store.avatars.len(), AVATAR_ENTRIES);
+    assert_eq!(store.avatars.items.len(), AVATAR_ENTRIES);
     // The oldest are gone, their copies in the terminal are freed, and the
     // pictures in messages are not touched by any of it.
-    assert!(!store.avatars.contains_key("mxc://x/0"));
+    assert!(!store.avatars.items.contains_key("mxc://x/0"));
     assert_eq!(store.cleanup_sequence(false).matches("a=d,d=I").count(), 50);
     assert!(store.entries.is_empty());
     assert_eq!(store.take_avatar_requests().len(), AVATAR_ENTRIES + 50);
@@ -158,7 +158,7 @@ fn a_failed_room_picture_is_not_tried_again() {
     assert!(store.request_avatar(url).is_none());
     assert_eq!(store.take_avatar_requests().len(), 1);
     store.on_avatar(url, Err("could not be loaded".into()));
-    store.avatars.get_mut(url).unwrap().state = SmallState::Failed {
+    store.avatars.items.get_mut(url).unwrap().state = SmallState::Failed {
         retry_at: Instant::now(),
     };
     store.begin_frame();
@@ -206,7 +206,7 @@ fn terminal_avatar_path_keeps_original_pixel_format_and_empty_browser_index() {
         "terminal avatar must not be converted to RGBA8"
     );
     assert!(pixels.as_rgba8().is_none());
-    assert!(kitty_store.avatar_bytes_by_id.is_empty());
+    assert!(kitty_store.avatars.files.is_empty());
     assert!(kitty_store.avatar_placements().is_empty());
 
     // Browser path: stores compressed bytes directly without RGBA decode or PNG re-encode,
@@ -221,7 +221,7 @@ fn terminal_avatar_path_keeps_original_pixel_format_and_empty_browser_index() {
     assert!(web_store.place_avatar(url, Rect::new(2, 3, 2, 1), 0, 1, AvatarKind::Room, false));
     let id = web_store.avatar_placements()[0].id;
     assert_ne!(id, 0);
-    assert_eq!(web_store.avatar_bytes_by_id.len(), 1);
+    assert_eq!(web_store.avatars.files.len(), 1);
     assert!(web_store.has_avatar(id));
     assert_eq!(
         web_store.avatar_bytes(id),
@@ -406,29 +406,25 @@ fn browser_avatar_cache_enforces_byte_budget_below_entry_cap() {
         let _ = store.place_avatar(&url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::Room, false);
         store.on_avatar_bytes(&url, vec![0xFF; chunk_size], "image/jpeg", (96, 96));
     }
-    let actual_bytes: usize = store
-        .avatar_bytes_by_id
-        .values()
-        .map(|a| a.bytes.len())
-        .sum();
-    assert_eq!(store.avatar_bytes_total, actual_bytes);
+    let actual_bytes: usize = store.avatars.files.values().map(|a| a.bytes.len()).sum();
+    assert_eq!(store.avatars.file_bytes, actual_bytes);
     assert!(
         actual_bytes <= BROWSER_AVATAR_BYTES,
         "retained avatar bytes ({actual_bytes}) exceeded {BROWSER_AVATAR_BYTES}"
     );
     assert!(
-        store.avatar_bytes_by_id.len() < 80,
+        store.avatars.files.len() < 80,
         "byte eviction should have dropped oldest avatars before hitting 128 entries"
     );
 
     // Clearing resets the running byte counter cleanly.
     store.clear();
-    assert_eq!(store.avatar_bytes_total, 0);
-    assert!(store.avatar_bytes_by_id.is_empty());
+    assert_eq!(store.avatars.file_bytes, 0);
+    assert!(store.avatars.files.is_empty());
 }
 
 /// Discriminates `images N1` store-side cancellation: superseding an avatar rescale or
-/// evicting a `Loading` avatar removes its old id from `pending_avatar_rescales` so
+/// evicting a `Loading` avatar removes its old id from the jobs of the page so
 /// `has_pending_avatar_rescale` returns `false` and the browser shell drops the queued job.
 #[test]
 fn superseded_or_evicted_loading_avatar_clears_pending_rescale_id() {
@@ -461,9 +457,9 @@ fn superseded_or_evicted_loading_avatar_clears_pending_rescale_id() {
     assert!(!store.has_pending_avatar_rescale(first_id));
     assert!(store.has_pending_avatar_rescale(second_id));
 
-    // 2. Eviction: filling past `max_avatar_entries()` evicts the oldest Loading avatar
-    //    and removes `second_id` from `pending_avatar_rescales`.
-    let cap = store.max_avatar_entries();
+    // 2. Eviction: filling past `BROWSER_AVATAR_ENTRIES` evicts the oldest Loading avatar
+    //    and removes `second_id` from the jobs of the page.
+    let cap = BROWSER_AVATAR_ENTRIES;
     for n in 0..=cap {
         store.begin_frame();
         let url = format!("mxc://example.org/fill-{n}");
@@ -505,13 +501,13 @@ fn avatar_downscale_overflow_and_timeout_stay_retryable_while_decode_error_fails
     // Expire the retry deadline while the avatar stays off screen: `tick()` wakes
     // exactly ONCE (edge-triggered) so an off-screen avatar does not redraw 4x/s,
     // and the later placement still consumes the due retry and re-requests it.
-    let first_wait = match store.avatars.get(url).unwrap().state {
+    let first_wait = match store.avatars.items.get(url).unwrap().state {
         SmallState::RetryLater { retry_at: Some(at) } => {
             at.saturating_duration_since(Instant::now())
         }
         _ => panic!("expected SmallState::RetryLater with deadline"),
     };
-    store.avatars.get_mut(url).unwrap().state = SmallState::RetryLater {
+    store.avatars.items.get_mut(url).unwrap().state = SmallState::RetryLater {
         retry_at: Some(Instant::now() - Duration::from_millis(1)),
     };
     assert!(
@@ -537,7 +533,7 @@ fn avatar_downscale_overflow_and_timeout_stay_retryable_while_decode_error_fails
         panic!("expected second DownscaleAvatar");
     };
     assert!(store.on_browser_avatar_scaled(id2, Err(AvatarScaleError::RetryLater)));
-    let second_wait = match store.avatars.get(url).unwrap().state {
+    let second_wait = match store.avatars.items.get(url).unwrap().state {
         SmallState::RetryLater { retry_at: Some(at) } => {
             at.saturating_duration_since(Instant::now())
         }
@@ -558,7 +554,7 @@ fn avatar_downscale_overflow_and_timeout_stay_retryable_while_decode_error_fails
         };
         assert!(store.on_browser_avatar_scaled(id, Err(AvatarScaleError::RetryLater)));
         assert!(matches!(
-            store.avatars[url].state,
+            store.avatars.items[url].state,
             SmallState::RetryLater { .. }
         ));
     }
@@ -589,13 +585,13 @@ fn avatar_downscale_overflow_and_timeout_stay_retryable_while_decode_error_fails
         assert!(store.on_browser_avatar_scaled(id, Err(AvatarScaleError::TimedOut)));
         if attempt < AVATAR_TIMEOUT_RETRIES_MAX {
             assert!(matches!(
-                store.avatars[hang_url].state,
+                store.avatars.items[hang_url].state,
                 SmallState::RetryLater { retry_at: Some(_) }
             ));
             store.expire_avatar_retry_for_test(hang_url);
         } else {
             assert!(matches!(
-                store.avatars[hang_url].state,
+                store.avatars.items[hang_url].state,
                 SmallState::Failed { .. }
             ));
         }
@@ -630,10 +626,10 @@ fn avatar_downscale_overflow_and_timeout_stay_retryable_while_decode_error_fails
     };
     assert!(store.on_browser_avatar_scaled(bad_id, Err(AvatarScaleError::Failed)));
     assert!(matches!(
-        store.avatars[bad_url].state,
+        store.avatars.items[bad_url].state,
         SmallState::Failed { .. }
     ));
-    store.avatars.get_mut(bad_url).unwrap().state = SmallState::Failed {
+    store.avatars.items.get_mut(bad_url).unwrap().state = SmallState::Failed {
         retry_at: Instant::now() - Duration::from_secs(60),
     };
     store.begin_frame();
@@ -646,4 +642,60 @@ fn avatar_downscale_overflow_and_timeout_stay_retryable_while_decode_error_fails
         false,
     );
     assert!(store.take_avatar_requests().is_empty());
+}
+
+/// The page has room for 64 files of this size, and none of them needs scaling.
+#[test]
+fn a_room_picture_that_arrives_late_is_not_dropped_for_the_room_it_takes() {
+    let file = || vec![0x42u8; AVATAR_REENCODE_BYTES];
+    let place = |store: &mut ImageStore, url: &str| {
+        store.place_avatar(url, Rect::new(0, 0, 2, 1), 0, 1, AvatarKind::Room, false)
+    };
+    let late = "mxc://example.org/late";
+    for scaled in [false, true] {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        store.set_platform(Platform::Browser);
+        store.begin_frame();
+        assert!(!place(&mut store, late));
+        let job = scaled.then(|| {
+            store.on_avatar_bytes(late, b"GIF89a".to_vec(), "image/gif", (64, 64));
+            let requests = store.take_os_requests();
+            let [OsRequest::DownscaleAvatar { id, .. }] = requests.as_slice() else {
+                panic!("the page is asked to scale it: {requests:?}");
+            };
+            *id
+        });
+        // Scrolled on: others are drawn and arrive, as many as there is room for.
+        for n in 0..BROWSER_AVATAR_BYTES / AVATAR_REENCODE_BYTES {
+            store.begin_frame();
+            let url = format!("mxc://example.org/{n}");
+            assert!(!place(&mut store, &url));
+            store.on_avatar_bytes(&url, file(), "image/png", (64, 64));
+        }
+        store.begin_frame();
+        match job {
+            Some(id) => assert!(store.on_browser_avatar_scaled(id, Ok((file(), "image/png")))),
+            None => store.on_avatar_bytes(late, file(), "image/png", (64, 64)),
+        }
+        let _ = store.take_avatar_requests();
+        assert!(place(&mut store, late), "scaled: {scaled}");
+        // The one unseen for longest made room, and no other.
+        assert!(place(&mut store, "mxc://example.org/1"));
+        assert!(store.take_avatar_requests().is_empty());
+        assert!(!place(&mut store, "mxc://example.org/0"));
+        assert_eq!(store.take_avatar_requests(), ["mxc://example.org/0"]);
+    }
+}
+
+/// Unlike a custom emoji's, whose address stands in a text and has a limit of its own.
+#[test]
+fn a_room_picture_with_a_long_address_is_asked_for() {
+    let long = format!("mxc://example.org/{}", "a".repeat(300));
+    assert!(!crate::matrix::is_valid_mxc(&long));
+    let mut store = ImageStore::new(kitty());
+    store.begin_frame();
+    assert!(store.request_avatar(&long).is_none());
+    assert_eq!(store.take_avatar_requests(), [long.as_str()]);
+    store.request_emote(&long);
+    assert!(store.take_emote_requests().is_empty());
 }

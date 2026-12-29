@@ -288,8 +288,8 @@ impl ImageStore {
     /// fallback stays visible instead of blinking every second.
     pub fn on_browser_avatar_failed(&mut self, id: u64) {
         self.record_avatar_failure_at(id, Instant::now());
-        if self.emote_bytes_by_id.contains_key(&id) {
-            self.emote_rev += 1;
+        if self.emotes.has_file(id) {
+            self.emotes.rev += 1;
         }
     }
 
@@ -298,9 +298,9 @@ impl ImageStore {
     pub fn on_browser_avatar_succeeded(&mut self, id: u64) {
         if !self.avatar_retries.is_empty()
             && self.avatar_retries.remove(&id).is_some()
-            && self.emote_bytes_by_id.contains_key(&id)
+            && self.emotes.has_file(id)
         {
-            self.emote_rev += 1;
+            self.emotes.rev += 1;
         }
     }
 
@@ -370,6 +370,33 @@ impl ImageStore {
             .get(&id)
             .and_then(|r| r.retry_at)
             .is_some_and(|at| Instant::now() < at)
+    }
+
+    /// Records where the file `id` of a room picture or a custom emoji is shown in the current
+    /// browser frame. `false` in the pause after the page could not show it.
+    pub(super) fn place_small(
+        &mut self,
+        id: u64,
+        area: Rect,
+        skip: u16,
+        total_rows: u16,
+        kind: AvatarKind,
+    ) -> bool {
+        if Self::retry_in_cooldown(&mut self.avatar_retries, id) {
+            return false;
+        }
+        self.avatar_placements.push(AvatarPlacement {
+            id,
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: area.height,
+            skip,
+            total_rows: total_rows.max(area.height),
+            kind,
+        });
+        self.avatar_guards.push(BrowserAvatarGuard::default());
+        true
     }
 
     /// Records a real inline picture `<canvas>` placement for the current browser frame.

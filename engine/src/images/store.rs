@@ -59,7 +59,7 @@ use playing::Playing;
 pub use playing::{AT_ONCE as ANIMATIONS_AT_ONCE, MOST as ANIMATIONS_MOST};
 use sent::Target;
 pub use small::AvatarScaleError;
-use small::{BrowserAvatar, Small, SmallState};
+use small::SmallCache;
 #[cfg(any(not(target_family = "wasm"), test))]
 pub use viewer::EncodeDone;
 pub use viewer::{Viewer, ViewerContent};
@@ -159,20 +159,12 @@ pub struct ImageStore {
     /// Where finished viewer encodings go. Without it they are done on the spot.
     #[cfg(any(not(target_family = "wasm"), test))]
     encoder: Option<UnboundedSender<EncodeDone>>,
-    /// Room pictures by their `mxc://` address. They are tiny and have their own
-    /// limit, apart from the pictures in messages.
-    avatars: HashMap<String, Small>,
-    avatar_requests: Vec<String>,
-    /// Monotonic non-zero id assigned to each browser avatar placement.
+    /// Room pictures. They are tiny and have their own limit, apart from the pictures in
+    /// messages.
+    avatars: SmallCache,
+    /// Monotonic non-zero id assigned to each file of a room picture or a custom emoji that
+    /// the browser's page may show.
     next_avatar_id: u64,
-    /// Active compressed browser avatar bytes indexed by opaque `id`, cleared on eviction
-    /// and [`ImageStore::clear`].
-    avatar_bytes_by_id: HashMap<u64, BrowserAvatar>,
-    /// Running byte total across [`Self::avatar_bytes_by_id`] for [`BROWSER_AVATAR_BYTES`].
-    avatar_bytes_total: usize,
-    /// In-flight browser `DownscaleAvatar` requests (`id -> mxc:// url`) for oversized,
-    /// padded (`> AVATAR_REENCODE_BYTES`), or animated avatars.
-    pending_avatar_rescales: HashMap<u64, String>,
     /// Browser avatar placements recorded during the current frame (empty on terminal).
     avatar_placements: Vec<AvatarPlacement>,
     /// Per-placement tile backup and expected cleared cells (1-to-1 with `avatar_placements`).
@@ -192,20 +184,8 @@ pub struct ImageStore {
     browser_pictures_enabled: bool,
     /// Measured browser cell size, DPR, and viewport size (`None` outside browser).
     browser_metrics: Option<BrowserMetrics>,
-    /// Custom emoji pictures by their `mxc://` address, with a limit of their own.
-    emotes: HashMap<String, Small>,
-    emote_requests: Vec<String>,
-    /// Active compressed browser custom emoji bytes indexed by opaque `id` (from the same
-    /// monotonic generator as `avatar_bytes_by_id` so IDs never collide).
-    emote_bytes_by_id: HashMap<u64, BrowserAvatar>,
-    /// Running byte total across [`Self::emote_bytes_by_id`] for [`BROWSER_EMOTE_BYTES`].
-    emote_bytes_total: usize,
-    /// In-flight browser `DownscaleAvatar` requests (`id -> mxc:// url`) for oversized,
-    /// padded (`> AVATAR_REENCODE_BYTES`), or animated custom emoji.
-    pending_emote_rescales: HashMap<u64, String>,
-    /// Changes when a custom emoji's picture arrives or goes: the lines it is in are
-    /// laid out again, with two cells for it or with its name.
-    pub emote_rev: u64,
+    /// Custom emoji pictures, with a limit of their own.
+    emotes: SmallCache,
     /// Cells where a custom emoji's data was painted over by something drawn later in
     /// the frame: no copy there carries it in the next frame (see
     /// [`ImageStore::verify`]).
@@ -280,12 +260,8 @@ impl ImageStore {
             next_id: seed,
             #[cfg(any(not(target_family = "wasm"), test))]
             encoder: None,
-            avatars: HashMap::new(),
-            avatar_requests: Vec::new(),
+            avatars: SmallCache::new(avatars::RULES),
             next_avatar_id: 1,
-            avatar_bytes_by_id: HashMap::new(),
-            avatar_bytes_total: 0,
-            pending_avatar_rescales: HashMap::new(),
             avatar_placements: Vec::new(),
             avatar_guards: Vec::new(),
             avatar_retries: HashMap::new(),
@@ -295,12 +271,7 @@ impl ImageStore {
             picture_retries: HashMap::new(),
             browser_pictures_enabled: true,
             browser_metrics: None,
-            emotes: HashMap::new(),
-            emote_requests: Vec::new(),
-            emote_bytes_by_id: HashMap::new(),
-            emote_bytes_total: 0,
-            pending_emote_rescales: HashMap::new(),
-            emote_rev: 0,
+            emotes: SmallCache::new(emotes::RULES),
             emotes_painted_over: Vec::new(),
             redraw: false,
             encode_budget: None,
@@ -349,10 +320,8 @@ impl ImageStore {
             self.platform = platform;
             self.layout_rev += 1;
             if !platform.is_browser() {
-                self.clear_browser_avatars();
-                self.pending_avatar_rescales.clear();
-                self.clear_browser_emotes();
-                self.pending_emote_rescales.clear();
+                self.avatars.forget_files();
+                self.emotes.forget_files();
                 self.bitmap_requests
                     .retain(|req| !matches!(req, OsRequest::DownscaleAvatar { .. }));
                 self.avatar_placements.clear();
@@ -426,28 +395,25 @@ impl ImageStore {
         let mut retry_due = false;
         let now = Instant::now();
         if !self.avatar_retries.is_empty() || !self.picture_retries.is_empty() {
-            for retry in self
-                .avatar_retries
-                .values_mut()
-                .chain(self.picture_retries.values_mut())
-            {
+            // (A picture of a message has no number: an emoji's lines are laid out again.)
+            let small = self.avatar_retries.iter_mut();
+            let small = small.map(|(id, retry)| (Some(*id), retry));
+            let large = self.picture_retries.values_mut().map(|retry| (None, retry));
+            for (small, retry) in small.chain(large) {
                 if retry.retry_at.is_some_and(|at| at <= now) {
                     // Keep `failures` so a consecutive failure doubles the backoff; cleared
                     // once a draw actually succeeds (`on_browser_avatar_succeeded` /
                     // `on_browser_picture_succeeded`).
                     retry.retry_at = None;
                     retry_due = true;
+                    if small.is_some_and(|id| self.emotes.has_file(id)) {
+                        self.emotes.rev += 1;
+                    }
                 }
             }
         }
-        for small in self.avatars.values_mut() {
-            if let SmallState::RetryLater { retry_at } = &mut small.state
-                && retry_at.is_some_and(|at| at <= now)
-            {
-                *retry_at = None;
-                retry_due = true;
-            }
-        }
+        retry_due |= self.avatars.wake(now);
+        retry_due |= self.emotes.wake(now);
         for retry_at in self.busy_picture_retries.values_mut() {
             if retry_at.is_some_and(|at| at <= now) {
                 *retry_at = None;
@@ -641,8 +607,6 @@ impl ImageStore {
     pub fn clear(&mut self) {
         self.close_viewer();
         self.forget_encoded();
-        self.clear_browser_avatars();
-        self.clear_browser_emotes();
         let Self {
             entries,
             learned,
@@ -651,8 +615,6 @@ impl ImageStore {
             unverified,
             kitty_cells,
             avatars,
-            avatar_requests,
-            pending_avatar_rescales,
             avatar_placements,
             avatar_guards,
             avatar_retries,
@@ -660,9 +622,6 @@ impl ImageStore {
             picture_guards,
             picture_retries,
             emotes,
-            emote_requests,
-            pending_emote_rescales,
-            emote_rev,
             emotes_painted_over,
             pending_decodes,
             released_bitmaps,
@@ -672,10 +631,6 @@ impl ImageStore {
             playing,
             // Emptied just now.
             viewer: _,
-            avatar_bytes_by_id: _,
-            avatar_bytes_total: _,
-            emote_bytes_by_id: _,
-            emote_bytes_total: _,
             // What the terminal still holds: it is told to free that with the next frame.
             garbage: _,
             // What the terminal or the browser can show, and how.
@@ -718,8 +673,6 @@ impl ImageStore {
         unverified.clear();
         kitty_cells.clear();
         avatars.clear();
-        avatar_requests.clear();
-        pending_avatar_rescales.clear();
         avatar_placements.clear();
         avatar_guards.clear();
         avatar_retries.clear();
@@ -728,13 +681,10 @@ impl ImageStore {
         picture_retries.clear();
         busy_picture_retries.clear();
         emotes.clear();
-        emote_requests.clear();
-        pending_emote_rescales.clear();
         emotes_painted_over.clear();
         previews.clear();
         playing.clear();
         *layout_rev += 1;
-        *emote_rev += 1;
     }
 
     /// The worker fetched (or failed to fetch) a picture.
@@ -920,11 +870,7 @@ crate::app::fresh::fields!(ImageStore {
     #[cfg(any(not(target_family = "wasm"), test))]
     encoder,
     avatars,
-    avatar_requests,
     next_avatar_id,
-    avatar_bytes_by_id,
-    avatar_bytes_total,
-    pending_avatar_rescales,
     avatar_placements,
     avatar_guards,
     avatar_retries,
@@ -935,11 +881,6 @@ crate::app::fresh::fields!(ImageStore {
     browser_pictures_enabled,
     browser_metrics,
     emotes,
-    emote_requests,
-    emote_bytes_by_id,
-    emote_bytes_total,
-    pending_emote_rescales,
-    emote_rev,
     emotes_painted_over,
     redraw,
     encode_budget,

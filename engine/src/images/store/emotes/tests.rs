@@ -1,6 +1,7 @@
 use super::{BROWSER_EMOTE_BYTES, BROWSER_EMOTE_ENTRIES, EMOTE_BYTES, EMOTE_ENTRIES};
 use crate::app::OsRequest;
-use crate::images::store::{AvatarKind, ImageStore, Small, SmallState};
+use crate::images::store::small::{Small, SmallState};
+use crate::images::store::{AvatarKind, AvatarScaleError, ImageStore};
 use crate::images::testing::{decoded, kitty};
 use crate::images::{EMOTE_CELLS, EMOTE_IN_FLIGHT, Graphics};
 use crate::platform::Platform;
@@ -57,7 +58,7 @@ fn a_failed_custom_emoji_picture_is_tried_again_after_a_growing_pause() {
     let mut store = ImageStore::new(kitty());
     let url = "mxc://example.org/flaky";
     let due = |store: &mut ImageStore| {
-        store.emotes.get_mut(url).unwrap().state = SmallState::Failed {
+        store.emotes.items.get_mut(url).unwrap().state = SmallState::Failed {
             retry_at: Instant::now(),
         };
     };
@@ -65,7 +66,7 @@ fn a_failed_custom_emoji_picture_is_tried_again_after_a_growing_pause() {
     store.request_emote(url);
     assert_eq!(store.take_emote_requests().len(), 1);
     store.on_emote(url, Err("could not be loaded".into()));
-    assert_eq!(store.emotes[url].failures, 1);
+    assert_eq!(store.emotes.items[url].failures, 1);
 
     // Within the pause, drawn again and again: nothing is asked for.
     store.begin_frame();
@@ -76,7 +77,10 @@ fn a_failed_custom_emoji_picture_is_tried_again_after_a_growing_pause() {
     due(&mut store);
     store.begin_frame();
     assert!(store.take_emote_requests().is_empty());
-    assert!(matches!(store.emotes[url].state, SmallState::Failed { .. }));
+    assert!(matches!(
+        store.emotes.items[url].state,
+        SmallState::Failed { .. }
+    ));
 
     // Over, and drawn: asked for once, and the name stays while it loads.
     store.request_emote(url);
@@ -87,8 +91,8 @@ fn a_failed_custom_emoji_picture_is_tried_again_after_a_growing_pause() {
 
     // Failing again waits twice as long.
     store.on_emote(url, Err("could not be loaded".into()));
-    assert_eq!(store.emotes[url].failures, 2);
-    let SmallState::Failed { retry_at } = store.emotes[url].state else {
+    assert_eq!(store.emotes.items[url].failures, 2);
+    let SmallState::Failed { retry_at } = store.emotes.items[url].state else {
         panic!("failed");
     };
     assert!(retry_at > Instant::now() + Duration::from_secs(100));
@@ -99,7 +103,7 @@ fn a_failed_custom_emoji_picture_is_tried_again_after_a_growing_pause() {
     assert_eq!(store.take_emote_requests(), [url]);
     store.on_emote(url, Ok(decoded(64, 64)));
     assert!(store.emote_ready(url));
-    assert_eq!(store.emotes[url].failures, 0);
+    assert_eq!(store.emotes.items[url].failures, 0);
 }
 
 /// Failed pictures that are all due at once are fetched a few at a time.
@@ -111,7 +115,7 @@ fn failed_pictures_due_at_once_are_fetched_only_a_few_at_a_time() {
         .collect();
     store.begin_frame();
     for url in &urls {
-        store.emotes.insert(
+        store.emotes.items.insert(
             url.clone(),
             Small {
                 state: SmallState::Failed {
@@ -138,16 +142,16 @@ fn a_custom_emoji_picture_that_arrives_changes_the_layout_and_one_that_fails_doe
     assert!(!store.emote_ready(good));
     assert!(store.emote(good, EMOTE_CELLS, false).is_none());
 
-    let before = store.emote_rev;
+    let before = store.emote_rev();
     store.on_emote(bad, Err("could not be loaded".into()));
-    assert_eq!(store.emote_rev, before);
+    assert_eq!(store.emote_rev(), before);
     assert!(!store.emote_ready(bad));
     // A failure is not asked for again at once.
     store.request_emote(bad);
     assert!(store.take_emote_requests().is_empty());
 
     store.on_emote(good, Ok(decoded(128, 64)));
-    assert!(store.emote_rev > before);
+    assert!(store.emote_rev() > before);
     assert!(store.emote_ready(good));
     // Nothing new is sent to the terminal while a popup may cover it.
     assert!(store.emote(good, EMOTE_CELLS, true).is_none());
@@ -161,16 +165,16 @@ fn a_custom_emoji_picture_that_arrives_changes_the_layout_and_one_that_fails_doe
     assert!(store.emote(good, EMOTE_CELLS, true).unwrap().shown);
 
     // A late or unasked-for answer changes nothing.
-    let rev = store.emote_rev;
+    let rev = store.emote_rev();
     store.on_emote(good, Ok(decoded(10, 10)));
     store.on_emote("mxc://example.org/never", Ok(decoded(10, 10)));
-    assert_eq!(store.emote_rev, rev);
+    assert_eq!(store.emote_rev(), rev);
     assert!(!store.emote_ready("mxc://example.org/never"));
 
     // Logging out forgets them, and the lines show names again.
     store.clear();
     assert!(!store.emote_ready(good));
-    assert!(store.emote_rev > rev);
+    assert!(store.emote_rev() > rev);
 }
 
 #[test]
@@ -183,13 +187,13 @@ fn custom_emoji_pictures_have_their_own_limit() {
         store.on_emote(&url, Ok(decoded(64, 64)));
         assert!(store.emote(&url, EMOTE_CELLS, false).is_some());
     }
-    assert_eq!(store.emotes.len(), EMOTE_ENTRIES);
+    assert_eq!(store.emotes.items.len(), EMOTE_ENTRIES);
     // The oldest are gone, their copies in the terminal are freed, and room
     // pictures and pictures in messages are not touched by any of it.
     assert!(!store.emote_ready("mxc://x/e0"));
     assert!(store.emote_ready(&format!("mxc://x/e{}", EMOTE_ENTRIES + 19)));
     assert_eq!(store.cleanup_sequence(false).matches("a=d,d=I").count(), 20);
-    assert!(store.entries.is_empty() && store.avatars.is_empty());
+    assert!(store.entries.is_empty() && store.avatars.items.is_empty());
 }
 
 /// In a line of text, and big in two or three rows: each is made once, all of them
@@ -221,7 +225,7 @@ fn a_custom_emoji_is_made_for_each_size_it_is_drawn_at() {
             .all(|cells| store.emote(url, *cells, true).is_some())
     );
     store.begin_frame();
-    let small = store.emotes.get_mut(url).unwrap();
+    let small = store.emotes.items.get_mut(url).unwrap();
     let SmallState::Ready { encoded, .. } = &mut small.state else {
         panic!("the picture is there");
     };
@@ -240,7 +244,7 @@ fn a_custom_emoji_is_made_for_each_size_it_is_drawn_at() {
 #[test]
 fn custom_emoji_pictures_have_a_limit_of_memory_too() {
     let mut store = ImageStore::new(kitty());
-    let bytes = |store: &ImageStore| store.emotes.values().map(Small::bytes).sum::<usize>();
+    let bytes = |store: &ImageStore| store.emotes.items.values().map(Small::bytes).sum::<usize>();
     for n in 0..EMOTE_ENTRIES {
         store.begin_frame();
         let url = format!("mxc://x/e{n}");
@@ -251,8 +255,12 @@ fn custom_emoji_pictures_have_a_limit_of_memory_too() {
         }
         assert!(bytes(&store) <= EMOTE_BYTES, "{n}: {}", bytes(&store));
     }
-    assert!(store.emotes.len() > 60, "{}", store.emotes.len());
-    assert!(store.emotes.len() < EMOTE_ENTRIES);
+    assert!(
+        store.emotes.items.len() > 60,
+        "{}",
+        store.emotes.items.len()
+    );
+    assert!(store.emotes.items.len() < EMOTE_ENTRIES);
     assert!(!store.emote_ready("mxc://x/e0"));
     assert!(store.emote_ready(&format!("mxc://x/e{}", EMOTE_ENTRIES - 1)));
 
@@ -288,7 +296,7 @@ fn a_custom_emoji_that_arrives_late_is_not_dropped_for_the_room_it_takes() {
         store.request_emote(&url);
         store.on_emote(&url, Ok(decoded(128, 128)));
     }
-    let bytes = |store: &ImageStore| store.emotes.values().map(Small::bytes).sum::<usize>();
+    let bytes = |store: &ImageStore| store.emotes.items.values().map(Small::bytes).sum::<usize>();
     assert_eq!(bytes(&store), EMOTE_BYTES);
     assert!(store.emote_ready("mxc://x/e0"));
     store.begin_frame();
@@ -355,9 +363,9 @@ fn browser_emotes_queue_store_rescale_backoff_and_clear() {
     assert!(!store.has_pending_avatar_rescale(rescale_id));
 
     // Failure enters retry cooldown and hides emote_ready until cooldown passes.
-    let rev_before = store.emote_rev;
+    let rev_before = store.emote_rev();
     store.on_browser_avatar_failed(id);
-    assert!(store.emote_rev > rev_before);
+    assert!(store.emote_rev() > rev_before);
     assert!(!store.emote_ready(url_static));
 
     // Clear wipes all browser emote bytes, requests, and placements.
@@ -365,7 +373,7 @@ fn browser_emotes_queue_store_rescale_backoff_and_clear() {
     assert!(!store.has_avatar(id));
     assert!(!store.emote_ready(url_static));
     assert!(!store.emote_ready(url_anim));
-    assert_eq!(store.emote_bytes_total, 0);
+    assert_eq!(store.emotes.file_bytes, 0);
     assert!(store.avatar_placements().is_empty());
 }
 
@@ -406,8 +414,8 @@ fn browser_late_emote_arrival_refreshes_used_before_eviction() {
         assert!(
             store.on_browser_avatar_scaled(*extra_id, Ok((vec![0x43u8; 128 * 1024], "image/png")))
         );
-        assert_eq!(store.emotes.len(), BROWSER_EMOTE_ENTRIES);
-        assert_eq!(store.emote_bytes_total, BROWSER_EMOTE_BYTES);
+        assert_eq!(store.emotes.items.len(), BROWSER_EMOTE_ENTRIES);
+        assert_eq!(store.emotes.file_bytes, BROWSER_EMOTE_BYTES);
 
         // Late arrival pushes total to 16 MiB + 64 KiB, forcing byte eviction.
         store.frame = (BROWSER_EMOTE_ENTRIES as u64) + 50;
@@ -416,11 +424,11 @@ fn browser_late_emote_arrival_refreshes_used_before_eviction() {
             store.emote_ready(late_url),
             "late direct emote must refresh used before evict_emotes()"
         );
-        assert!(store.emotes.len() <= BROWSER_EMOTE_ENTRIES);
-        assert!(store.emote_bytes_total <= BROWSER_EMOTE_BYTES);
+        assert!(store.emotes.items.len() <= BROWSER_EMOTE_ENTRIES);
+        assert!(store.emotes.file_bytes <= BROWSER_EMOTE_BYTES);
     }
 
-    // 2. Async `finish_browser_emote_scale` arrival path into a full byte budget cache.
+    // 2. Async `on_browser_avatar_scaled` arrival path into a full byte budget cache.
     {
         let mut store = ImageStore::new(Graphics::halfblocks());
         store.set_platform(Platform::Browser);
@@ -450,7 +458,7 @@ fn browser_late_emote_arrival_refreshes_used_before_eviction() {
             };
             assert!(store.on_browser_avatar_scaled(*cid, Ok((chunk.clone(), "image/png"))));
         }
-        assert_eq!(store.emote_bytes_total, BROWSER_EMOTE_BYTES);
+        assert_eq!(store.emotes.file_bytes, BROWSER_EMOTE_BYTES);
 
         // Scaled emote arrives on frame 50: must evict an older 2 MiB entry and survive!
         store.frame = 50;
@@ -459,7 +467,7 @@ fn browser_late_emote_arrival_refreshes_used_before_eviction() {
             store.emote_ready(late_url),
             "late scaled emote must refresh used before evict_emotes()"
         );
-        assert!(store.emote_bytes_total <= BROWSER_EMOTE_BYTES);
+        assert!(store.emotes.file_bytes <= BROWSER_EMOTE_BYTES);
     }
 }
 
@@ -531,14 +539,80 @@ fn browser_picker_with_1000_custom_emoji_respects_cache_and_request_bounds() {
                 app.images
                     .on_emote_bytes(&url, payload.clone(), "image/png", (64, 64));
             }
-            assert!(app.images.emote_bytes_by_id.len() <= BROWSER_EMOTE_ENTRIES);
-            assert!(app.images.emote_bytes_total <= BROWSER_EMOTE_BYTES);
+            assert!(app.images.emotes.files.len() <= BROWSER_EMOTE_ENTRIES);
+            assert!(app.images.emotes.file_bytes <= BROWSER_EMOTE_BYTES);
         }
     }
     assert!(
         seen_requests > 100,
         "expected sliding window to fetch emotes"
     );
-    assert!(app.images.emote_bytes_by_id.len() <= BROWSER_EMOTE_ENTRIES);
-    assert!(app.images.emote_bytes_total <= BROWSER_EMOTE_BYTES);
+    assert!(app.images.emotes.files.len() <= BROWSER_EMOTE_ENTRIES);
+    assert!(app.images.emotes.file_bytes <= BROWSER_EMOTE_BYTES);
+}
+
+/// Nobody presses a key: the frame that asks for it again has to come from the clock.
+#[test]
+fn a_custom_emoji_whose_scaling_was_put_off_draws_a_frame_when_its_pause_is_over() {
+    let url = "mxc://example.org/blob";
+    let mut store = ImageStore::new(Graphics::halfblocks());
+    store.set_platform(Platform::Browser);
+    store.begin_frame();
+    store.request_emotes([url]);
+    assert_eq!(store.take_emote_requests(), [url]);
+    store.on_emote_bytes(url, b"GIF89a".to_vec(), "image/gif", (64, 64));
+    let requests = store.take_os_requests();
+    let [OsRequest::DownscaleAvatar { id, .. }] = requests.as_slice() else {
+        panic!("the page is asked to scale it: {requests:?}");
+    };
+    assert!(store.on_browser_avatar_scaled(*id, Err(AvatarScaleError::RetryLater)));
+    assert!(!store.tick(), "the pause is not over");
+
+    store.emotes.items.get_mut(url).unwrap().state = SmallState::RetryLater {
+        retry_at: Some(Instant::now()),
+    };
+    assert!(store.tick(), "the pause is over");
+    assert!(!store.tick(), "once is enough");
+    store.begin_frame();
+    store.request_emotes([url]);
+    assert_eq!(store.take_emote_requests(), [url]);
+}
+
+/// Its lines were laid out with its name when the page could not show it.
+#[test]
+fn a_custom_emoji_the_page_could_not_show_is_laid_out_again_when_its_pause_is_over() {
+    let url = "mxc://example.org/blob";
+    let mut store = ImageStore::new(Graphics::halfblocks());
+    store.set_platform(Platform::Browser);
+    store.begin_frame();
+    store.request_emotes([url]);
+    store.on_emote_bytes(url, vec![1; 8], "image/png", (64, 64));
+    let (id, ..) = store.emote_image(url).unwrap();
+    store.on_browser_avatar_failed(id);
+    assert!(!store.emote_ready(url));
+    let with_its_name = store.emote_rev();
+
+    store.avatar_retries.get_mut(&id).unwrap().retry_at = Some(Instant::now());
+    assert!(store.tick(), "the pause is over");
+    assert!(store.emote_ready(url));
+    assert_ne!(store.emote_rev(), with_its_name);
+}
+
+/// Scrolled back to, above it a line with one that was never seen.
+#[test]
+fn a_custom_emoji_on_screen_does_not_make_room_for_a_new_one_named_before_it() {
+    let mut store = ImageStore::new(kitty());
+    for n in 0..EMOTE_ENTRIES {
+        store.begin_frame();
+        let url = format!("mxc://example.org/{n}");
+        store.request_emote(&url);
+        store.on_emote(&url, Ok(decoded(16, 16)));
+    }
+    let _ = store.take_emote_requests();
+    let (new, old) = ("mxc://example.org/new", "mxc://example.org/0");
+    store.begin_frame();
+    store.request_emotes([new, old]);
+    assert_eq!(store.take_emote_requests(), [new]);
+    assert!(store.emote_ready(old));
+    assert!(!store.emote_ready("mxc://example.org/1"));
 }

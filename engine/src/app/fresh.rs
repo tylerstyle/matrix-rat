@@ -1579,7 +1579,8 @@ const STAYS: &[Stays] = &[
             "generation",
             "identities.last_number",
             "identities.next_watch",
-            "images.emote_rev",
+            "images.avatars.rev",
+            "images.emotes.rev",
             "images.frame",
             "images.layout_rev",
             "images.next_avatar_id",
@@ -1722,7 +1723,7 @@ const STAYS: &[Stays] = &[
     Stays {
         when: When::SinceALogin,
         why: "the pictures of the room list, which a user can hide: then there are none",
-        fields: &["images.avatars"],
+        fields: &["images.avatars.items"],
     },
     Stays {
         when: When::UntilALogin,
@@ -1867,6 +1868,10 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "what is written in the program, the same in every app",
+        &["images.avatars.rules", "images.emotes.rules"],
+    ),
+    (
         "what the user named at the start of the program, for the login to come",
         &[
             "startup_missing_since",
@@ -1997,17 +2002,17 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "fs_queries.saved_file",
             "fs_queries.upload_complete",
             "identities.pending",
-            "images.avatar_requests",
             "images.avatar_retries",
+            "images.avatars.requests",
+            "images.avatars.scaling",
             "images.busy_picture_retries",
-            "images.emote_bytes_by_id",
-            "images.emote_bytes_total",
-            "images.emote_requests",
-            "images.emotes",
+            "images.emotes.file_bytes",
+            "images.emotes.files",
+            "images.emotes.items",
+            "images.emotes.requests",
+            "images.emotes.scaling",
             "images.emotes_painted_over",
             "images.kitty_cells",
-            "images.pending_avatar_rescales",
-            "images.pending_emote_rescales",
             "images.picture_guards",
             "images.picture_placements",
             "images.picture_retries",
@@ -2070,7 +2075,7 @@ const BY_DEBUG: &[(&str, &[&str])] = &[
         "a new app has none at its login screen, where one that was left is seen: only after \
          the login there are some in both",
         &[
-            "images.avatars",
+            "images.avatars.items",
             "images.entries",
             "images.requests",
             "rooms.each.messages",

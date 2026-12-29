@@ -176,7 +176,7 @@ fn browser_avatars_queue_place_cover_evict_and_redact_debug() {
     assert_eq!(store.avatar_placements(), &[p_user]);
 
     // Eviction uses the tighter 128-entry browser cap and drops old entries from
-    // `avatar_bytes_by_id`; re-fetching yields a strictly newer id.
+    // the files; re-fetching yields a strictly newer id.
     let evicted_id = p_room.id;
     for n in 0..BROWSER_AVATAR_ENTRIES + 10 {
         store.begin_frame();
@@ -193,7 +193,7 @@ fn browser_avatars_queue_place_cover_evict_and_redact_debug() {
     }
     assert!(!store.has_avatar(evicted_id));
     assert!(store.avatar_bytes(evicted_id).is_none());
-    assert!(store.avatar_bytes_by_id.len() <= BROWSER_AVATAR_ENTRIES);
+    assert!(store.avatars.files.len() <= BROWSER_AVATAR_ENTRIES);
 
     // Re-fetching the evicted URL allocates a strictly newer id.
     store.begin_frame();

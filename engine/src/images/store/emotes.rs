@@ -1,21 +1,15 @@
-//! The pictures of custom emoji: a few are fetched at a time, a failed one is tried again after
-//! a while, and a line shows the emoji's name until its picture is there. They have limits of
-//! their own, apart from room pictures ([`super::avatars`]) and the pictures of messages.
+//! The pictures of custom emoji. A line shows the emoji's name until its picture is there, and
+//! is laid out again then; those on screen are asked for apart from the drawing, a few at a
+//! time. How they are kept is in [`super::small`]; where the browser's page puts them is in
+//! [`super::placements`].
 
 use ratatui::layout::Rect;
 
-use super::encoding::{Encoded, encode_emote};
-use super::placements::{
-    AvatarKind, AvatarPlacement, BrowserAvatarGuard, browser_avatar_retry_wait,
-};
-use super::small::{
-    AVATAR_TIMEOUT_RETRIES_MAX, AvatarScaleError, BrowserAvatar, Small, SmallState,
-    needs_browser_avatar_reencode,
-};
-use super::{ImageStore, REQUEST_TIMEOUT};
-use crate::app::OsRequest;
+use super::ImageStore;
+use super::encoding::Encoded;
+use super::placements::AvatarKind;
+use super::small::{BrowserAvatar, Limits, Rules, Shape, SmallState};
 use crate::images::{Decoded, EMOTE_IN_FLIGHT};
-use crate::time::Instant;
 
 /// Custom emoji pictures kept natively, and the memory they may take together with what
 /// was made of them for the terminal: 128 of the largest (128x128), or all 256 of the
@@ -24,31 +18,28 @@ const EMOTE_ENTRIES: usize = 256;
 
 const EMOTE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Compressed-byte budget for browser custom emoji held in wasm memory (`emote_bytes_by_id`).
+/// The same in the browser, where they are kept as compressed bytes in wasm memory.
 const BROWSER_EMOTE_ENTRIES: usize = 256;
 
 const BROWSER_EMOTE_BYTES: usize = 16 * 1024 * 1024;
 
+pub(super) const RULES: Rules = Rules {
+    terminal: Limits {
+        entries: EMOTE_ENTRIES,
+        bytes: Some(EMOTE_BYTES),
+    },
+    browser: Limits {
+        entries: BROWSER_EMOTE_ENTRIES,
+        bytes: Some(BROWSER_EMOTE_BYTES),
+    },
+    in_flight: Some(EMOTE_IN_FLIGHT),
+    // Its name stands in the line until then.
+    failed_again: true,
+    only_valid: true,
+    shape: Shape::Whole,
+};
+
 impl ImageStore {
-    fn insert_browser_emote(&mut self, id: u64, emote: BrowserAvatar) {
-        let added = emote.bytes.len();
-        if let Some(prev) = self.emote_bytes_by_id.insert(id, emote) {
-            self.emote_bytes_total = self.emote_bytes_total.saturating_sub(prev.bytes.len());
-        }
-        self.emote_bytes_total = self.emote_bytes_total.saturating_add(added);
-    }
-
-    fn remove_browser_emote(&mut self, id: u64) {
-        if let Some(prev) = self.emote_bytes_by_id.remove(&id) {
-            self.emote_bytes_total = self.emote_bytes_total.saturating_sub(prev.bytes.len());
-        }
-    }
-
-    pub(super) fn clear_browser_emotes(&mut self) {
-        self.emote_bytes_by_id.clear();
-        self.emote_bytes_total = 0;
-    }
-
     /// Whether custom emoji are placed as square `<img>` tiles in the browser overlay.
     pub fn browser_emotes(&self) -> bool {
         self.browser_avatars()
@@ -60,17 +51,18 @@ impl ImageStore {
         self.is_kitty() || self.browser_emotes()
     }
 
+    /// Changes when a custom emoji's picture arrives or goes: the lines it is in are
+    /// laid out again, with two cells for it or with its name.
+    pub fn emote_rev(&self) -> u64 {
+        self.emotes.rev
+    }
+
     /// Whether the picture of a custom emoji is there to be drawn. Lines are laid out
     /// with two cells for it then, and with its name until then.
     pub fn emote_ready(&self, url: &str) -> bool {
-        match self.emotes.get(url).map(|small| &small.state) {
+        match self.emotes.items.get(url).map(|small| &small.state) {
             Some(SmallState::Ready { .. }) => self.is_kitty(),
-            Some(SmallState::BrowserReady { id }) => {
-                self.browser_emotes()
-                    && *id != 0
-                    && self.emote_bytes_by_id.contains_key(id)
-                    && !Self::is_in_cooldown(&self.avatar_retries, *id)
-            }
+            Some(SmallState::BrowserReady { .. }) => self.emote_id(url).is_some(),
             Some(
                 SmallState::Loading { .. }
                 | SmallState::Failed { .. }
@@ -85,11 +77,9 @@ impl ImageStore {
         if !self.browser_emotes() {
             return None;
         }
-        let SmallState::BrowserReady { id } = self.emotes.get(url)?.state else {
-            return None;
-        };
-        let entry = self.emote_bytes_by_id.get(&id)?;
-        (!entry.bytes.is_empty()).then_some((id, entry.bytes.as_slice(), entry.mime))
+        let id = self.emotes.file_id(url)?;
+        let (bytes, mime) = self.emotes.file(id)?;
+        Some((id, bytes, mime))
     }
 
     /// Opaque id of a browser-ready custom emoji (for the native HTML emoji picker to fetch
@@ -98,13 +88,19 @@ impl ImageStore {
         if !self.browser_emotes() {
             return None;
         }
-        let SmallState::BrowserReady { id } = self.emotes.get(url)?.state else {
-            return None;
-        };
-        (id != 0
-            && self.emote_bytes_by_id.contains_key(&id)
-            && !Self::is_in_cooldown(&self.avatar_retries, id))
-        .then_some(id)
+        self.emotes
+            .file_id(url)
+            .filter(|id| !Self::is_in_cooldown(&self.avatar_retries, *id))
+    }
+
+    /// Keeps the custom emoji pictures within their limits.
+    pub(super) fn evict_emotes(&mut self) {
+        self.emotes.evict(
+            self.frame,
+            self.platform.is_browser(),
+            &mut self.garbage,
+            &mut self.avatar_retries,
+        );
     }
 
     /// Makes sure the pictures of the custom emoji that are on screen (or in the open
@@ -112,67 +108,7 @@ impl ImageStore {
     /// only [`EMOTE_IN_FLIGHT`] are fetched at a time, the others are asked for again in
     /// later frames.
     pub fn request_emotes<'a>(&mut self, urls: impl IntoIterator<Item = &'a str>) {
-        if !self.emote_pictures() {
-            return;
-        }
-        let frame = self.frame;
-        let mut loading = self
-            .emotes
-            .values()
-            .filter(|small| small.on_its_way())
-            .count();
-        for url in urls {
-            if let Some(small) = self.emotes.get_mut(url) {
-                small.used = frame;
-                // One the worker never answered (it restarted) is asked for again.
-                if let SmallState::Loading { since } = &mut small.state
-                    && since.elapsed() >= REQUEST_TIMEOUT
-                    && loading < EMOTE_IN_FLIGHT
-                {
-                    *since = Instant::now();
-                    loading += 1;
-                    self.emote_requests.push(url.to_owned());
-                }
-                // One that failed is tried again once its pause is over, and only as
-                // it is drawn again.
-                if let SmallState::Failed { retry_at } = small.state
-                    && Instant::now() >= retry_at
-                    && loading < EMOTE_IN_FLIGHT
-                {
-                    small.state = SmallState::Loading {
-                        since: Instant::now(),
-                    };
-                    loading += 1;
-                    self.emote_requests.push(url.to_owned());
-                }
-                if let SmallState::RetryLater { retry_at } = small.state
-                    && retry_at.is_none_or(|at| Instant::now() >= at)
-                    && loading < EMOTE_IN_FLIGHT
-                {
-                    small.state = SmallState::Loading {
-                        since: Instant::now(),
-                    };
-                    loading += 1;
-                    self.emote_requests.push(url.to_owned());
-                }
-                continue;
-            }
-            if loading >= EMOTE_IN_FLIGHT || !crate::matrix::is_valid_mxc(url) {
-                continue;
-            }
-            loading += 1;
-            self.emotes.insert(
-                url.to_owned(),
-                Small {
-                    state: SmallState::Loading {
-                        since: Instant::now(),
-                    },
-                    used: frame,
-                    failures: 0,
-                    timeouts: 0,
-                },
-            );
-            self.emote_requests.push(url.to_owned());
+        if self.emote_pictures() && self.emotes.request(urls, self.frame) {
             self.evict_emotes();
         }
     }
@@ -185,45 +121,19 @@ impl ImageStore {
 
     /// The addresses of custom emoji asked for since the last call, for the worker.
     pub fn take_emote_requests(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.emote_requests)
+        self.emotes.take_requests()
     }
 
     /// The worker fetched (or failed to fetch) a custom emoji's picture (native decoded
     /// path, or failure from either platform).
     pub fn on_emote(&mut self, url: &str, result: Result<Decoded, String>) {
-        // Not asked for (any more), such as after logging out.
-        let Some(small) = self.emotes.get_mut(url) else {
-            return;
-        };
-        if !matches!(small.state, SmallState::Loading { .. }) {
-            return;
-        }
-        match result {
-            Ok(decoded) => {
-                if !self.platform.is_browser() {
-                    // Two cells instead of the name: the lines are laid out again.
-                    self.emote_rev += 1;
-                    small.failures = 0;
-                    small.state = SmallState::Ready {
-                        pixels: decoded.pixels,
-                        encoded: Vec::new(),
-                    };
-                    // It may have been asked for many frames ago. Room for it is made by
-                    // dropping others: gone at once, it would only be fetched again.
-                    small.used = self.frame;
-                    self.evict_emotes();
-                }
-            }
-            // The name stays where it is, and the picture is tried again later.
-            Err(_) => small.fail(),
-        }
+        let browser = self.platform.is_browser();
+        self.emotes.on_fetched(url, result, self.frame, browser);
+        self.evict_emotes();
     }
 
-    /// The worker fetched header-verified compressed custom emoji bytes on the browser.
-    /// Compact static emoji (`<= 512×512`, `<= 64 KiB`, non-animated) are stored directly
-    /// for native square `<img>` `blob:` display; oversized, padded, or animated
-    /// (GIF/WebP/APNG) emoji queue an asynchronous browser-side re-encode
-    /// (`OsRequest::DownscaleAvatar`) matching `on_avatar_bytes`.
+    /// The worker fetched header-verified compressed custom emoji bytes on the browser, for
+    /// native square `<img>` `blob:` display.
     pub fn on_emote_bytes(
         &mut self,
         url: &str,
@@ -231,98 +141,16 @@ impl ImageStore {
         mime: &'static str,
         original: (u32, u32),
     ) {
-        let Some(small) = self.emotes.get_mut(url) else {
-            return;
-        };
-        if !matches!(small.state, SmallState::Loading { .. }) {
-            return;
-        }
-        if bytes.is_empty()
-            || bytes.len() > BROWSER_EMOTE_BYTES
-            || original.0 == 0
-            || original.1 == 0
-        {
-            small.fail();
-            return;
-        }
-        if needs_browser_avatar_reencode(&bytes, mime, original) {
-            let rescale_id = self.next_bitmap_id;
-            self.next_bitmap_id = self.next_bitmap_id.wrapping_add(1).max(1);
-            small.state = SmallState::Loading {
-                since: Instant::now(),
-            };
-            self.pending_emote_rescales
-                .retain(|_, pending_url| pending_url != url);
-            self.pending_emote_rescales
-                .insert(rescale_id, url.to_owned());
-            self.bitmap_requests.push(OsRequest::DownscaleAvatar {
-                id: rescale_id,
-                bytes,
-                mime,
-                original,
-                crop: false,
-            });
-            return;
-        }
-        small.failures = 0;
-        small.timeouts = 0;
-        let id = self.next_avatar_id;
-        self.next_avatar_id = self.next_avatar_id.wrapping_add(1).max(1);
-        small.state = SmallState::BrowserReady { id };
-        small.used = self.frame;
-        self.insert_browser_emote(id, BrowserAvatar { bytes, mime });
+        let job = self.emotes.on_file(
+            url,
+            BrowserAvatar { bytes, mime },
+            original,
+            self.frame,
+            &mut self.next_avatar_id,
+            &mut self.next_bitmap_id,
+        );
+        self.bitmap_requests.extend(job);
         self.evict_emotes();
-        self.emote_rev += 1;
-    }
-
-    pub(super) fn finish_browser_emote_scale(
-        &mut self,
-        url: &str,
-        result: Result<(Vec<u8>, &'static str), AvatarScaleError>,
-    ) -> bool {
-        let Some(small) = self.emotes.get_mut(url) else {
-            return false;
-        };
-        if !matches!(small.state, SmallState::Loading { .. }) {
-            return false;
-        }
-        match result {
-            Ok((bytes, mime)) if !bytes.is_empty() && bytes.len() <= BROWSER_EMOTE_BYTES => {
-                small.failures = 0;
-                small.timeouts = 0;
-                let id = self.next_avatar_id;
-                self.next_avatar_id = self.next_avatar_id.wrapping_add(1).max(1);
-                small.state = SmallState::BrowserReady { id };
-                small.used = self.frame;
-                self.insert_browser_emote(id, BrowserAvatar { bytes, mime });
-                self.evict_emotes();
-                self.emote_rev += 1;
-                true
-            }
-            Err(AvatarScaleError::RetryLater) => {
-                small.failures = small.failures.saturating_add(1);
-                small.state = SmallState::RetryLater {
-                    retry_at: Some(Instant::now() + browser_avatar_retry_wait(small.failures)),
-                };
-                true
-            }
-            Err(AvatarScaleError::TimedOut) => {
-                small.timeouts = small.timeouts.saturating_add(1);
-                small.failures = small.failures.saturating_add(1);
-                if small.timeouts >= AVATAR_TIMEOUT_RETRIES_MAX {
-                    small.fail();
-                } else {
-                    small.state = SmallState::RetryLater {
-                        retry_at: Some(Instant::now() + browser_avatar_retry_wait(small.failures)),
-                    };
-                }
-                true
-            }
-            Ok(_) | Err(AvatarScaleError::Failed) => {
-                small.fail();
-                true
-            }
-        }
     }
 
     /// Records a square custom emoji placement for the current browser frame.
@@ -345,35 +173,12 @@ impl ImageStore {
         if !self.browser_emotes() || area.width == 0 || area.height == 0 {
             return false;
         }
-        let frame = self.frame;
-        let Some(small) = self.emotes.get_mut(url) else {
-            return false;
-        };
-        small.used = frame;
-        if covered {
-            return false;
-        }
-        let SmallState::BrowserReady { id } = small.state else {
-            return false;
-        };
-        if id == 0
-            || !self.emote_bytes_by_id.contains_key(&id)
-            || Self::retry_in_cooldown(&mut self.avatar_retries, id)
-        {
-            return false;
-        }
-        self.avatar_placements.push(AvatarPlacement {
-            id,
-            x: area.x,
-            y: area.y,
-            width: area.width,
-            height: area.height,
-            skip,
-            total_rows: total_rows.max(area.height),
-            kind: AvatarKind::Emote,
-        });
-        self.avatar_guards.push(BrowserAvatarGuard::default());
-        true
+        self.emotes.used_in(url, self.frame);
+        !covered
+            && self
+                .emotes
+                .file_id(url)
+                .is_some_and(|id| self.place_small(id, area, skip, total_rows, AvatarKind::Emote))
     }
 
     /// A custom emoji's picture ready to draw into `cells`, if it is there: two cells in
@@ -382,95 +187,17 @@ impl ImageStore {
         if !self.is_kitty() {
             return None;
         }
-        let graphics = self.graphics;
-        let frame = self.frame;
-        let missing = matches!(
-            &self.emotes.get(url)?.state,
-            SmallState::Ready { encoded, .. } if encoded.iter().all(|made| made.size != cells)
-        );
-        let id = if missing && !covered {
-            self.fresh_id()
-        } else {
-            0
-        };
-        let small = self.emotes.get_mut(url)?;
-        small.used = frame;
-        let SmallState::Ready {
-            pixels, encoded, ..
-        } = &mut small.state
-        else {
-            return None;
-        };
-        if missing {
-            if covered {
-                return None;
-            }
-            encoded.extend(encode_emote(pixels, graphics, id, cells));
+        self.emotes.used_in(url, self.frame);
+        if !covered
+            && self
+                .emotes
+                .make(url, cells, self.graphics, &mut self.next_id)
+        {
             // What was made counts too. This emoji stays: it is drawn in this frame.
             self.evict_emotes();
         }
-        let SmallState::Ready { encoded, .. } = &mut self.emotes.get_mut(url)?.state else {
-            return None;
-        };
-        encoded
-            .iter_mut()
-            .find(|made| made.size == cells)
-            .filter(|encoded| encoded.shown || !covered)
-    }
-
-    /// Keeps the custom emoji pictures within their count and memory limits (decoded pixels
-    /// plus encoded terminal output natively; compressed bytes in the browser), dropping
-    /// those unseen for longest. One on its way stays for count caps, or more than
-    /// [`EMOTE_IN_FLIGHT`] could be.
-    fn evict_emotes(&mut self) {
-        let is_browser = self.platform.is_browser();
-        let limit = if is_browser {
-            BROWSER_EMOTE_ENTRIES
-        } else {
-            EMOTE_ENTRIES
-        };
-        while self.emotes.len() > limit
-            || if is_browser {
-                self.emote_bytes_total > BROWSER_EMOTE_BYTES
-            } else {
-                self.emotes.values().map(Small::bytes).sum::<usize>() > EMOTE_BYTES
-            }
-        {
-            let over_count = self.emotes.len() > limit;
-            let oldest = self
-                .emotes
-                .iter()
-                .filter(|(_, small)| small.used < self.frame)
-                .filter(|(_, small)| {
-                    if over_count {
-                        !matches!(small.state, SmallState::Loading { .. })
-                    } else if is_browser {
-                        matches!(small.state, SmallState::BrowserReady { .. })
-                    } else {
-                        matches!(small.state, SmallState::Ready { .. })
-                    }
-                })
-                .min_by_key(|(_, small)| small.used)
-                .map(|(url, _)| url.clone());
-            let Some(url) = oldest else { return };
-            match self.emotes.remove(&url).map(|small| small.state) {
-                Some(SmallState::Ready { encoded, .. }) => {
-                    Self::discard(&mut self.garbage, encoded);
-                    // Its lines show its name again.
-                    self.emote_rev += 1;
-                }
-                Some(SmallState::BrowserReady { id }) => {
-                    self.remove_browser_emote(id);
-                    self.avatar_retries.remove(&id);
-                    self.emote_rev += 1;
-                }
-                Some(SmallState::Loading { .. }) => {
-                    self.pending_emote_rescales
-                        .retain(|_, pending_url| pending_url != &url);
-                }
-                Some(SmallState::Failed { .. } | SmallState::RetryLater { .. }) | None => {}
-            }
-        }
+        self.emotes
+            .made(url, cells, covered, self.frame, &mut self.garbage)
     }
 }
 

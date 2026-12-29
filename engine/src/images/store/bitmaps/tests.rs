@@ -1,8 +1,7 @@
 use crate::app::OsRequest;
+use crate::images::store::small::{Small, SmallState};
 use crate::images::store::viewer::ViewerState;
-use crate::images::store::{
-    CACHE_ENTRIES, Entry, ImageStore, Small, SmallState, State, ViewerContent,
-};
+use crate::images::store::{CACHE_ENTRIES, Entry, ImageStore, State, ViewerContent};
 use crate::images::testing::remote_image;
 use crate::images::{BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, Graphics};
 use crate::platform::Platform;
@@ -441,7 +440,7 @@ fn release_inline_bitmaps_preserves_learned_viewer_avatars_and_emotes() {
 
     // 4. Avatar and emote entries remain intact.
     store.request_avatar("mxc://example.org/av");
-    store.emotes.insert(
+    store.emotes.items.insert(
         "mxc://example.org/em".to_owned(),
         Small {
             state: SmallState::Loading {
@@ -479,8 +478,8 @@ fn release_inline_bitmaps_preserves_learned_viewer_avatars_and_emotes() {
             ..
         }) if *id == viewer_id
     ));
-    assert!(store.avatars.contains_key("mxc://example.org/av"));
-    assert!(store.emotes.contains_key("mxc://example.org/em"));
+    assert!(store.avatars.items.contains_key("mxc://example.org/av"));
+    assert!(store.emotes.items.contains_key("mxc://example.org/em"));
 }
 
 #[test]
