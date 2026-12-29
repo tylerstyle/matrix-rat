@@ -4092,6 +4092,7 @@ impl Worker {
             left.clone(),
             read_here.clone(),
             notices.told(),
+            door.clone(),
         ));
 
         // Before the start: with the first sync of a new login they go up.
@@ -4192,6 +4193,7 @@ impl Worker {
             own_refresh.clone(),
             own_room_names.clone(),
             left.clone(),
+            door.clone(),
         );
         let mut previews = Previews::default();
         // (On the heap, for the size of this loop's future.)
@@ -4251,7 +4253,8 @@ impl Worker {
         .with_direct_chats(direct_chats)
         .with_door(door.clone());
         let mut devices = devices::Devices::new(client.clone(), self.events.clone());
-        let mut identities = identity::Identities::new(client.clone(), self.events.clone());
+        let mut identities =
+            identity::Identities::new(client.clone(), self.events.clone()).with_door(door.clone());
         devices.offer_recovery_hint(&self.options);
         devices.catch_messages(&active.crypto, &self.options);
         #[cfg(not(target_family = "wasm"))]
@@ -14856,6 +14859,7 @@ mod tests {
                 own_refresh.clone(),
                 own_room_names.clone(),
                 left.clone(),
+                direct::Door::default(),
             );
             let relist = std::sync::Arc::new(tokio::sync::Notify::new());
             let manager = manage::Manager::new(

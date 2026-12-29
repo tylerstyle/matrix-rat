@@ -37,6 +37,7 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use super::MatrixEvent;
+use super::direct::Door;
 use crate::identity::{ChangedPerson, IdentityKey, LIST_MAX, Warning};
 use crate::rt::{self, JoinHandle, JoinSet};
 
@@ -189,6 +190,8 @@ pub struct Identities {
     keeper: Option<JoinHandle<()>>,
     watcher: Option<JoinHandle<()>>,
     tasks: JoinSet<()>,
+    /// The members of a watched room are loaded behind it.
+    door: Door,
 }
 
 impl Identities {
@@ -200,7 +203,14 @@ impl Identities {
             keeper: None,
             watcher: None,
             tasks: JoinSet::new(),
+            door: Door::default(),
         }
+    }
+
+    /// With the session's door (the default never closes).
+    pub(super) fn with_door(mut self, door: Door) -> Self {
+        self.door = door;
+        self
     }
 
     /// Every request runs in a task of its own: none may hold up the session.
@@ -224,11 +234,17 @@ impl Identities {
                                 move || keep(client.clone(), looked.clone()),
                             )));
                     }
-                    self.watcher = Some(rt::spawn(run_guarded_identity_watch(
-                        id,
-                        events.clone(),
-                        watch(client, events, looked, id, room_id),
-                    )));
+                    let (door, told) = (self.door.clone(), events.clone());
+                    // The SDK loads who is in the room by itself, now and later on. (Begun anew,
+                    // the watch tells first how it is then.)
+                    let work = async move {
+                        let watching = || {
+                            let (client, looked) = (client.clone(), looked.clone());
+                            watch(client, events.clone(), looked, id, room_id.clone())
+                        };
+                        door.anew_after_the_fence(watching).await;
+                    };
+                    self.watcher = Some(rt::spawn(run_guarded_identity_watch(id, told, work)));
                 }
             }
             IdentityCmd::Resolve {
@@ -438,7 +454,12 @@ impl Changes {
         id: u64,
         events: &crate::matrix::MatrixEventTx,
     ) -> matrix_sdk::Result<(Vec<IdentityStatusChange>, Self)> {
-        let mut stream = Box::pin(room.subscribe_to_identity_status_changes().await?);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "`Identities` gives up the watch at the fence"
+        )]
+        let changes = room.subscribe_to_identity_status_changes();
+        let mut stream = Box::pin(changes.await?);
         // Its first item, those people, is ready before it waits for anything (the SDK works
         // it out when it is made). So the first list there is is the room as it is, not
         // "nobody" for a moment. Nothing is waited for between here and the task.

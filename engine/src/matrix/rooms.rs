@@ -969,10 +969,22 @@ impl Timelines {
 
     fn spawn_members_if_needed(&mut self, room: &Room, timeline: &Arc<Timeline>) {
         if is_joined(room, &self.left) && !room.are_members_synced() {
-            let members = timeline.clone();
             while self.member_fetches.try_join_next().is_some() {}
-            self.member_fetches
-                .spawn(async move { members.fetch_members().await });
+            let (door, timeline) = (self.door.clone(), Arc::downgrade(timeline));
+            // Cut short, it leaves the senders waiting for their names: so it is done anew then,
+            // unless the timeline is gone by that time.
+            self.member_fetches.spawn(async move {
+                let load = || async {
+                    if let Some(timeline) = timeline.upgrade() {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "given up at the write fence"
+                        )]
+                        timeline.fetch_members().await;
+                    }
+                };
+                door.anew_after_the_fence(load).await;
+            });
         }
     }
 
@@ -2577,9 +2589,9 @@ impl Timelines {
                     return;
                 }
                 while self.member_fetches.try_join_next().is_some() {}
-                let events = self.events.clone();
+                let (events, door) = (self.events.clone(), self.door.clone());
                 self.member_fetches.spawn(async move {
-                    if let Some(event) = load_room_members(room, room_id).await {
+                    if let Some(event) = load_room_members(room, room_id, &door).await {
                         let _ = events.send(event);
                     }
                 });
@@ -3256,13 +3268,19 @@ async fn end_poll_fallback(timeline: &Timeline, poll_id: &EventId) -> String {
 
 const MAX_COMPLETION_MEMBERS: usize = 50_000;
 
-async fn load_room_members(room: Room, room_id: String) -> Option<MatrixEvent> {
-    let raw_members = if room.are_members_synced() {
-        room.members_no_sync(RoomMemberships::JOIN).await
-    } else {
-        room.members(RoomMemberships::JOIN).await
-    };
-    let raw_members = match raw_members {
+/// How long the server gets for that. The list of a big room can take it more than half a minute, and
+/// the SDK tries three times, for a minute each.
+const COMPLETION_MEMBERS_WITHIN: Duration = Duration::from_secs(200);
+
+/// Who is in the open `room`, for the completion of names. The app asks once each time a room is
+/// opened, so what the write fence cuts short is asked again here.
+async fn load_room_members(room: Room, room_id: String, door: &Door) -> Option<MatrixEvent> {
+    let loaded = door.load_members_whenever(&room, COMPLETION_MEMBERS_WITHIN);
+    if let Err(unsaid) = loaded.await {
+        tracing::warn!(why = %unsaid.why(), "could not load room members");
+        return None;
+    }
+    let raw_members = match room.members_no_sync(RoomMemberships::JOIN).await {
         Ok(members) => members,
         Err(err) => {
             tracing::warn!(why = %logsafe::kind(&err), "could not load room members");
