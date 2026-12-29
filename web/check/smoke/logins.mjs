@@ -1,7 +1,7 @@
 // Other ways into a session and out of it: a login on the page of an account service (OAuth), logins
 // that were made one over the other, and what every open tab does when the login ends.
 
-import { consoleLines, info, noted, oauthHomeserver, ok, pageUrl, sessionUrl, sleep } from "./driver/run.mjs";
+import { consoleLines, info, noted, oauthHomeserver, ok, pageUrl, sessionUrl, sleep, until } from "./driver/run.mjs";
 import { expectedFailures } from "./driver/network.mjs";
 import { evalInWorker, send } from "./driver/devtools.mjs";
 import { Page } from "./driver/page.mjs";
@@ -869,8 +869,9 @@ export async function sessionEnd() {
       signal: AbortSignal.timeout(10000),
     });
     if (!uploaded.ok) throw new Error(`session-end: the server took no picture (${uploaded.status})`);
+    const mxc = (await uploaded.json()).content_uri;
     await api("PUT", `rooms/${encodeURIComponent(roomId)}/send/m.room.message/end_picture_${Date.now()}`, {
-      msgtype: "m.image", body: "end.png", url: (await uploaded.json()).content_uri,
+      msgtype: "m.image", body: "end.png", url: mxc,
       info: { mimetype: "image/png", w: 64, h: 64, size: picture.length },
     }, laterToken);
     const openInB = await openRoom(tabB, roomName, marker);
@@ -889,6 +890,23 @@ export async function sessionEnd() {
       before = await holds();
     }
     const savedInB = before.urls > urlsAtFirst;
+    // And a video, whose window (with the file's name) was open and is closed again. It need
+    // not play for that.
+    await api("PUT", `rooms/${encodeURIComponent(roomId)}/send/m.room.message/end_video_${Date.now()}`, {
+      msgtype: "m.video", body: `${marker}.webm`, url: mxc, info: { mimetype: "video/webm", size: picture.length },
+    }, laterToken);
+    const videoName = () => tabB.eval("document.getElementById('video-title').textContent");
+    await tabB.waitText(`${marker}.webm`, 15000);
+    await tabB.key("End", "End", 35);
+    await tabB.key("o", "KeyO", 79, 0, "o");
+    const namedInB = await until(async () => (await videoName()).includes(marker), 10000);
+    await tabB.key("Escape", "Escape", 27);
+    const closedInB = await until(async () => !(await holds()).open.includes("video-overlay"), 5000);
+    const nameLeft = await videoName();
+    const NAME_GONE = "session-end: the window of a video that is closed keeps no name of its file";
+    ok(NAME_GONE,
+      !!namedInB && !!closedInB && nameLeft === "",
+      JSON.stringify({ namedInB: !!namedInB, closedInB: !!closedInB, left: nameLeft.length }));
     await tabB.key("3", "Digit3", 51, 1);
     await sleep(100);
     if (!(await tabB.text()).includes(draft)) await tabB.type(draft);
@@ -900,8 +918,7 @@ export async function sessionEnd() {
       before = await holds();
     }
     // (Whatever the app asks for just then is refused, with the sync.)
-    const TAKEN_LATER = "session-end: a tab that saw a logout and was logged in to again keeps its unsent draft at a later takeover";
-    expectedFailures.push({ under: "/_matrix/client/", status: 401, after: TAKEN_LATER });
+    expectedFailures.push({ under: "/_matrix/client/", status: 401, after: NAME_GONE });
     await api("POST", "logout", {}, laterToken);
     await tabB.waitFor((t) => t.includes("Log in to Matrix") || t.includes("Re-authenticate session"), "the login's end", 60000);
     // (The login form has a backdrop of its own.)
@@ -913,7 +930,7 @@ export async function sessionEnd() {
     }
     const asksAgain = (await tabB.text()).includes("Re-authenticate session");
     if (asksAgain) {
-      expectedFailures.push({ path: "/_matrix/client/v3/refresh", status: 403, after: TAKEN_LATER });
+      expectedFailures.push({ path: "/_matrix/client/v3/refresh", status: 403, after: NAME_GONE });
       const soft = await tabB.eval("(({ soft_logout: soft, tokens }) => ({ soft, tokens: !!tokens }))(JSON.parse(localStorage.getItem('mr.session')))");
       await sleep(3000);
       const [stillC, overlayC, leftC] = [await tabC.eval(inOldDocument), await tabC.overlay(), await tabC.eval(left)];
