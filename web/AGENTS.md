@@ -12,7 +12,7 @@ Browser shell around `matrix-rat-engine`, compiled to `wasm32-unknown-unknown` w
 - **Build tool & pin checks**: `scripts/check.sh` runs the tools' tests (`python3 -I -B web/tools/test_tools.py`); `.forgejo/workflows/release.yml` runs `python3 -I -B web/tools/check_versions.py` against the shell's pinned versions.
 - **Release bundle**: inside `web/shell.nix`:
   `cd web && trunk build --release --cargo-profile web`
-- **Headless Chromium suite**: `web/check/smoke.sh` (`SMOKE_ONLY=<part>` for one part; syntax-check edits with `node --check web/check/smoke.mjs`). Full runs (without `SMOKE_ONLY` or custom `SMOKE_DIST`) automatically build `--features test-crash-hook` into a temporary directory and run `check/crash-panic.sh` at the end (`SMOKE_SKIP_CRASH_HOOK=1` skips it); `SMOKE_ONLY=crash-note-panic` alone does only that build and run.
+- **Headless Chromium suite**: `web/check/smoke.sh` (`SMOKE_ONLY=<part>` for one part). `web/check/smoke.mjs` lists the parts in their order; each is a function in a file of `web/check/smoke/`, and `smoke/driver/` holds what they drive the browser with (syntax-check an edited file with `node --check`). Full runs (without `SMOKE_ONLY` or custom `SMOKE_DIST`) automatically build `--features test-crash-hook` into a temporary directory and run `check/crash-panic.sh` at the end (`SMOKE_SKIP_CRASH_HOOK=1` skips it); `SMOKE_ONLY=crash-note-panic` alone does only that build and run.
 - **Round in Firefox** (`web/check/firefox.sh`, before each release and for changes to keys, mouse, clipboard, media, tabs or
   storage): the main flows of a built page in playwright's Firefox, from outside, against a test homeserver
   (`scripts/dev-homeserver.sh`). Inside `web/`, after the release bundle:
