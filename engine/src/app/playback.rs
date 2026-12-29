@@ -28,6 +28,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::attach::Scope;
+use super::worker_restart::STOPPED;
 use super::{App, OsRequest};
 use crate::action::Action;
 use crate::audio::recorder::{NoRecorder, Recorder};
@@ -1076,6 +1077,15 @@ impl App {
         let mpv = self.audio.player.as_ref().is_ok_and(Player::controllable);
         if !mpv {
             self.show_toast("Pause and seek need mpv as the audio player");
+        }
+    }
+
+    /// The worker has stopped: a sound that it was fetching does not come any more.
+    pub(super) fn no_audio_comes(&mut self) {
+        let sound = self.audio.current.as_ref();
+        let loading = sound.filter(|sound| matches!(sound.phase, Phase::Loading));
+        if let Some(id) = loading.map(|sound| sound.id) {
+            self.on_audio_fetched(id, Err(STOPPED.to_owned()));
         }
     }
 

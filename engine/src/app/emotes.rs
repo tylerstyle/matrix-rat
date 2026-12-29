@@ -68,6 +68,18 @@ impl App {
         }
     }
 
+    /// The worker that was asked for the packs is gone, and with it the answer and the news of
+    /// later changes: the new one is asked.
+    pub(super) fn ask_emotes_again(&mut self) {
+        if !std::mem::take(&mut self.emotes.requested) {
+            return;
+        }
+        self.want_emotes();
+        if let Some(Modal::Stickers(picker)) = &mut self.modal {
+            picker.loading = !self.emotes.loaded;
+        }
+    }
+
     /// Packs loaded for `room_id`. Those of a room left while they were on their way
     /// are dropped: the packs of the room open now follow.
     pub(super) fn on_emote_packs(&mut self, room_id: Option<String>, catalog: EmoteCatalog) {

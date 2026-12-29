@@ -19,6 +19,8 @@ use crate::time::Instant;
 /// Pause after typing before sending a search query to the index worker.
 pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
 const DEMO_MAX_HITS: usize = 200;
+/// Instead of matches, until the search is made again.
+const CUT_SHORT: &str = "The connection stopped before the search was done";
 
 #[derive(Clone)]
 pub struct GlobalSearch {
@@ -63,6 +65,15 @@ impl GlobalSearch {
 
     pub fn hit_at(&self, index: usize) -> Option<&SearchHit> {
         self.hits.get(index)
+    }
+
+    /// The worker stopped: what it was looking for does not come any more.
+    pub(super) fn stop_waiting(&mut self) {
+        if self.searching || self.pending_at.is_some() {
+            self.note = Some(CUT_SHORT.to_owned());
+        }
+        self.searching = false;
+        self.pending_at = None;
     }
 }
 
@@ -178,6 +189,17 @@ impl App {
         };
         if was_searching {
             self.send_matrix(MatrixCmd::CancelSearch);
+        }
+    }
+
+    /// After a restart of the worker: a search that the one before it did not finish.
+    pub(super) fn search_messages_again(&mut self) {
+        let cut_short = matches!(
+            &self.modal,
+            Some(Modal::GlobalSearch(search)) if search.note.as_deref() == Some(CUT_SHORT)
+        );
+        if cut_short {
+            self.dispatch_global_search();
         }
     }
 

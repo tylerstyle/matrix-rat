@@ -48,6 +48,38 @@ impl App {
         }
     }
 
+    /// After a restart of the worker: the preview that the one before it did not bring.
+    pub(in crate::app) fn ask_preview_again(&mut self) {
+        let Some(Modal::New(popup)) = &self.modal else {
+            return;
+        };
+        if let Some(request) = popup.preview_request.filter(|_| popup.preview_loading) {
+            let (target, via) = (popup.preview_target.clone(), popup.preview_via.clone());
+            self.manage(ManageCmd::Preview {
+                request,
+                target,
+                via,
+            });
+        }
+    }
+
+    /// After a restart of the worker: the rooms of a server's list, or the people, that the one
+    /// before it was looking for.
+    pub(in crate::app) fn search_again(&mut self) {
+        let Some(Modal::New(popup)) = &self.modal else {
+            return;
+        };
+        // (Only the worker that brought the first page can bring the next one.)
+        let rooms = popup.dir_searching || popup.dir_loading_more || popup.dir_has_more;
+        let people = popup.user_searching;
+        if rooms {
+            self.start_dir_search();
+        }
+        if people {
+            self.user_search_debounce = Some(Instant::now());
+        }
+    }
+
     fn prepare_preview_popup(
         popup: &mut NewPopup,
         target: String,

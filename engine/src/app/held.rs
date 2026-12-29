@@ -135,6 +135,22 @@ fn page_on_top(on_top: &OnTop) -> Option<Page> {
     }
 }
 
+#[cfg(test)]
+impl Window {
+    /// Whether it is the same page of the same kind of window, whenever each was opened.
+    pub(super) fn same_page(self, other: Self) -> bool {
+        (self.kind, self.page) == (other.kind, other.page)
+    }
+
+    /// Whether it was opened where `before` was: another window, or another page of that one.
+    /// (Back on its first page is not.)
+    pub(super) fn opened_from(self, before: Option<Self>) -> bool {
+        before.is_none_or(|before| {
+            self.kind != before.kind || (self.page.is_some() && self.page != before.page)
+        })
+    }
+}
+
 /// Where Enter goes: the window that is open, or else what has the focus.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Place {

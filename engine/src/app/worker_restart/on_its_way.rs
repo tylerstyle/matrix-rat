@@ -1,0 +1,167 @@
+//! The worker stops while an answer is on its way, in the windows where that has a page of its own
+//! or more to it than being asked again: `every_request` goes through all of them.
+
+use super::super::needs::{SELECTED, Seat};
+use super::every_request::restart;
+use crate::action::{Action, Pane};
+use crate::app::tests::type_text;
+use crate::details::{EditHistoryState, SourceState};
+use crate::gallery::Walk;
+use crate::manage::{Click, Stage};
+use crate::matrix::{DirectoryPage, MatrixCmd, MatrixEvent, PublicRoom};
+use crate::modal::Modal;
+
+/// Longer than any search waits for the next letter.
+const PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What the worker was asked to look for since the last call.
+fn searched(seat: &mut Seat) -> Vec<String> {
+    let mut words = Vec::new();
+    while let Ok(command) = seat.commands.try_recv() {
+        match command {
+            MatrixCmd::SearchMessages { query, .. }
+            | MatrixCmd::SearchUsers { query, .. }
+            | MatrixCmd::SearchDirectory { query, .. } => words.push(query),
+            _ => {}
+        }
+    }
+    words
+}
+
+/// Time for a search to begin.
+fn wait(seat: &mut Seat) {
+    seat.clock.pass(PAUSE);
+    seat.app.tick_global_search();
+    seat.app.tick_user_search();
+    seat.app.tick_dir_search();
+}
+
+#[test]
+fn the_details_of_a_message_say_that_the_connection_stopped() {
+    let mut seat = Seat::new();
+    seat.app.set_focus(Pane::Timeline);
+    let asks = (0..SELECTED).any(|at| {
+        seat.app.modal = None;
+        seat.app.timeline.selected = Some(at);
+        seat.app.perform(Action::MessageDetails);
+        matches!(&seat.app.modal, Some(Modal::Details(popup))
+            if matches!(popup.source, SourceState::Loading))
+    });
+    assert!(asks);
+    let Some(Modal::Details(popup)) = &mut seat.app.modal else {
+        panic!("no details");
+    };
+    popup.history = EditHistoryState::Loading;
+
+    seat.app.on_worker_crashed(false);
+    let Some(Modal::Details(popup)) = &seat.app.modal else {
+        panic!("the window stays");
+    };
+    let stopped = |why: &str| why.contains("connection stopped");
+    assert!(matches!(&popup.source, SourceState::Missing(why) if stopped(why)));
+    assert!(matches!(&popup.history, EditHistoryState::Failed(why) if stopped(why)));
+}
+
+#[test]
+fn the_gallery_offers_to_go_on_where_it_was() {
+    let mut seat = Seat::new();
+    seat.app.perform(Action::OpenGallery);
+    let walk = |seat: &Seat| match &seat.app.modal {
+        Some(Modal::Gallery(list)) => list.walk.clone(),
+        _ => panic!("no gallery"),
+    };
+    assert!(matches!(walk(&seat), Walk::Running { .. }));
+    restart(&mut seat);
+    assert!(matches!(walk(&seat), Walk::Paused { .. }));
+}
+
+#[test]
+fn a_search_in_the_messages_says_that_it_was_cut_short_and_is_made_again() {
+    let mut seat = Seat::new();
+    seat.app.perform(Action::SearchEverywhere);
+    type_text(&mut seat.app, "lunch");
+    wait(&mut seat);
+    assert_eq!(searched(&mut seat), ["lunch"]);
+
+    seat.app.on_worker_crashed(true);
+    seat.seen();
+    let words = "The connection stopped before the search was done";
+    assert!(seat.text().contains(words), "{}", seat.text());
+    restart(&mut seat);
+    assert_eq!(searched(&mut seat), ["lunch"]);
+    seat.seen();
+    assert!(!seat.text().contains(words), "{}", seat.text());
+}
+
+#[test]
+fn a_search_that_was_done_is_not_made_again() {
+    let mut seat = Seat::new();
+    seat.app.perform(Action::SearchEverywhere);
+    type_text(&mut seat.app, "lunch");
+    wait(&mut seat);
+    let generation = match &seat.app.modal {
+        Some(Modal::GlobalSearch(search)) => search.generation,
+        _ => panic!("no search"),
+    };
+    seat.app.on_matrix(MatrixEvent::SearchResults {
+        generation,
+        hits: Vec::new(),
+        done: true,
+        note: None,
+    });
+    restart(&mut seat);
+    wait(&mut seat);
+    assert!(searched(&mut seat).is_empty());
+}
+
+#[test]
+fn the_people_that_were_looked_for_are_looked_for_again() {
+    let mut seat = Seat::new();
+    let direct = Action::Manage(Click::Stage(Stage::Direct));
+    seat.app.perform(direct);
+    type_text(&mut seat.app, "bo");
+    wait(&mut seat);
+    assert_eq!(searched(&mut seat), ["bo"]);
+    restart(&mut seat);
+    wait(&mut seat);
+    assert_eq!(searched(&mut seat), ["bo"]);
+}
+
+/// Only the worker that brought the first rooms of a server's list can bring the next ones.
+#[test]
+fn a_list_of_rooms_that_goes_on_is_asked_for_again() {
+    let mut seat = Seat::new();
+    let browse = Action::Manage(Click::Stage(Stage::Browse));
+    seat.app.perform(browse);
+    wait(&mut seat);
+    searched(&mut seat);
+    let generation = match &seat.app.modal {
+        Some(Modal::New(popup)) => popup.dir_search_gen.unwrap(),
+        _ => panic!("no list of rooms"),
+    };
+    let room = PublicRoom {
+        room_id: "!public:example.org".into(),
+        name: Some("Public".into()),
+        alias: None,
+        topic: None,
+        avatar: None,
+        joined_members: 3,
+        world_readable: false,
+        knock: false,
+        joined: false,
+    };
+    let page = |has_more| {
+        MatrixEvent::DirectoryResults(DirectoryPage {
+            generation,
+            append: false,
+            rooms: vec![room.clone()],
+            has_more,
+        })
+    };
+    seat.app.on_matrix(page(false));
+    restart(&mut seat);
+    assert!(searched(&mut seat).is_empty(), "all of it is there");
+    seat.app.on_matrix(page(true));
+    restart(&mut seat);
+    assert_eq!(searched(&mut seat), [""]);
+}

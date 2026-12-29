@@ -124,6 +124,21 @@ impl App {
         }
     }
 
+    /// After a restart of the worker: what the one before it was still measuring.
+    pub(super) fn measure_again(&mut self) {
+        let Some(Modal::Doctor(popup)) = &self.modal else {
+            return;
+        };
+        let generation = popup.generation;
+        let waits = popup.facts.caches.as_ref().is_some_and(|caches| {
+            matches!(caches.stores, Some(Measure::Pending))
+                || matches!(caches.media, Some(Measure::Pending))
+        });
+        if waits {
+            self.send_matrix(MatrixCmd::MeasureStores { generation });
+        }
+    }
+
     /// The popup of this opening of the doctor, if it is still open.
     fn doctor_for(&mut self, generation: u64) -> Option<&mut Popup> {
         match &mut self.modal {
