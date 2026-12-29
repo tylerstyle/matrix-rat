@@ -2065,31 +2065,47 @@ pub(crate) mod tests {
         }
     }
 
-    /// Work that takes longer than it may counts as any read that was given up on.
+    /// Work that takes longer than it may counts as any read that was given up on, also if a read
+    /// began to wait for it before that.
     #[tokio::test]
     async fn a_read_does_not_wait_for_work_that_never_ends() {
-        let mut runner = WorkerFsRunner::new(1);
-        runner.given_up_wait = Duration::from_millis(50);
-        let runner = Arc::new(runner);
-        let (let_go, held) = std::sync::mpsc::channel::<()>();
-        let bounds = ReadBounds {
-            decode_timeout: Duration::from_millis(200),
-            ..roomy_bounds()
-        };
-        let work = move |progress: ReadProgress| {
-            progress.opened();
-            progress.decoding();
-            let _ = held.recv_timeout(Duration::from_secs(20));
-        };
-        let path = PathBuf::from("/mnt/one/a.png");
-        let given_up = runner.run(path, bounds, WhenFull::Wait, || true, work);
-        assert_eq!(given_up.await, Err(UserPathError::SlowDecode));
-        let path = PathBuf::from("/mnt/one/b.png");
-        let next = runner.run(path, roomy_bounds(), WhenFull::Wait, || true, |_| ());
-        let next = tokio::time::timeout(Duration::from_secs(10), next).await;
-        assert_eq!(next, Ok(Err(UserPathError::Busy)));
-        drop(let_go);
-        wait_until_idle(&runner).await;
+        for waits_before in [false, true] {
+            let mut runner = WorkerFsRunner::new(1);
+            runner.given_up_wait = Duration::from_millis(50);
+            let runner = Arc::new(runner);
+            let (let_go, held) = std::sync::mpsc::channel::<()>();
+            let bounds = ReadBounds {
+                decode_timeout: Duration::from_millis(300),
+                ..roomy_bounds()
+            };
+            let work = move |progress: ReadProgress| {
+                progress.opened();
+                progress.decoding();
+                let _ = held.recv_timeout(Duration::from_secs(20));
+            };
+            let for_task = Arc::clone(&runner);
+            let given_up = tokio::spawn(async move {
+                let path = PathBuf::from("/mnt/one/a.png");
+                for_task
+                    .run(path, bounds, WhenFull::Wait, || true, work)
+                    .await
+            });
+            if waits_before {
+                is_so(&runner, "it is worked on", |state| {
+                    state.active.values().any(|it| it.works_until.is_some())
+                })
+                .await;
+                is_given_up(&runner, given_up).await;
+            } else {
+                assert_eq!(given_up.await.unwrap(), Err(UserPathError::SlowDecode));
+            }
+            let path = PathBuf::from("/mnt/one/b.png");
+            let next = runner.run(path, roomy_bounds(), WhenFull::Wait, || true, |_| ());
+            let next = tokio::time::timeout(Duration::from_secs(10), next).await;
+            assert_eq!(next, Ok(Err(UserPathError::Busy)), "{waits_before}");
+            drop(let_go);
+            wait_until_idle(&runner).await;
+        }
     }
 
     /// Only so many reads wait at a time: one more is refused.
