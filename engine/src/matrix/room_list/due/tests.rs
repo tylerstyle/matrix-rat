@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
-use matrix_sdk_ui::eyeball_im::Vector;
+use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
+use matrix_sdk_ui::room_list_service::RoomListItem;
 
 use super::{Came, FEW, LONGEST, MANY, ROOMS_SETTLE, RoomsDue};
 use crate::time::Instant;
@@ -193,5 +194,137 @@ fn a_change_after_a_quiet_while_is_looked_at_at_once() {
         come(&mut due, start, 0..1_000);
         let _ = due.made(start);
         assert_eq!(come(&mut due, start + quiet, 0..1), looked_at);
+    }
+}
+
+/// The same where it is no change of the list that comes first, but what is worked out in the
+/// background: a preview, a name.
+#[test]
+fn what_comes_after_a_quiet_while_does_not_wait_for_the_pause_whatever_it_is() {
+    let start = Instant::now();
+    let mut due = RoomsDue::default();
+    assert_eq!(come(&mut due, start, 0..MANY), Came::First);
+    let mut now = start;
+    for turn in 1..20 {
+        let _ = due.made(now);
+        come(&mut due, now + ms(1), turn * MANY..(turn + 1) * MANY);
+        now = due.at.unwrap();
+    }
+    let _ = due.made(now);
+    assert_eq!(due.pause, LONGEST);
+    let after = now + LONGEST;
+    for _ in 0..2 * FEW {
+        due.soon(after);
+    }
+    assert_eq!(due.at, Some(after + ROOMS_SETTLE));
+    let _ = due.made(after + ROOMS_SETTLE);
+    let next = after + ms(40);
+    assert_eq!(come(&mut due, next, 0..2 * FEW), Came::Look);
+    assert_eq!(due.at, Some(next + ROOMS_SETTLE));
+}
+
+/// Whether many rooms come in is all that is asked: ten thousand are not kept for that.
+#[test]
+fn no_more_rooms_are_kept_than_it_takes_to_know_that_many_come_in() {
+    let mut due = RoomsDue::default();
+    let now = Instant::now();
+    come(&mut due, now, 0..MANY - 1);
+    assert!(!due.is_rush());
+    come(&mut due, now, 0..10_000);
+    assert!(due.is_rush());
+    assert_eq!(due.rush.len(), MANY);
+}
+
+/// What becomes of the list with each kind of change, which rooms that brings or takes away, and
+/// which of them count as having changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_kind_of_change_of_the_list_says_which_rooms_it_is_about() {
+    let client = crate::matrix::left::testing::Server {
+        joined: vec!["!a:x", "!b:x", "!c:x", "!d:x"],
+        ..Default::default()
+    }
+    .client()
+    .await;
+    let room = |name: char| {
+        let id = RoomId::parse(format!("!{name}:x")).unwrap();
+        RoomListItem::from(client.get_room(&id).unwrap())
+    };
+    let rooms = |names: &str| -> Vector<RoomListItem> { names.chars().map(room).collect() };
+    let called = |id: &RoomId| id.as_str().chars().nth(1).unwrap();
+    type Diff = VectorDiff<RoomListItem>;
+    // The list was "abc". (What the change is, the list after it, whom it is about, who changed.)
+    let kinds: [(Diff, &str, &str, &str); 14] = [
+        (Diff::Append { values: rooms("d") }, "abcd", "d", "d"),
+        (Diff::Clear, "", "abc", ""),
+        (Diff::PushFront { value: room('d') }, "dabc", "d", "d"),
+        (Diff::PushBack { value: room('d') }, "abcd", "d", "d"),
+        (Diff::PopFront, "bc", "a", ""),
+        (Diff::PopBack, "ab", "c", ""),
+        (
+            Diff::Insert {
+                index: 1,
+                value: room('d'),
+            },
+            "adbc",
+            "d",
+            "d",
+        ),
+        (
+            Diff::Set {
+                index: 1,
+                value: room('d'),
+            },
+            "adc",
+            "bd",
+            "d",
+        ),
+        (
+            Diff::Set {
+                index: 1,
+                value: room('b'),
+            },
+            "abc",
+            "bb",
+            "b",
+        ),
+        (Diff::Remove { index: 1 }, "ac", "b", ""),
+        (Diff::Truncate { length: 1 }, "a", "bc", ""),
+        (Diff::Truncate { length: 3 }, "abc", "", ""),
+        (
+            Diff::Reset {
+                values: rooms("db"),
+            },
+            "db",
+            "abcdb",
+            "bd",
+        ),
+        (
+            Diff::Reset {
+                values: Vector::new(),
+            },
+            "",
+            "abc",
+            "",
+        ),
+    ];
+    for (diff, after, about, changed) in kinds {
+        let said = format!("{diff:?}").chars().take(12).collect::<String>();
+        let mut due = RoomsDue::default();
+        let mut list = rooms("abc");
+        let mut seen = String::new();
+        due.apply(Instant::now(), vec![diff], &mut list, |room| {
+            seen.push(called(room.room_id()));
+        });
+        let now: String = list.iter().map(|room| called(room.room_id())).collect();
+        let mut rush: Vec<_> = due.rush.iter().map(|id| called(id)).collect();
+        rush.sort_unstable();
+        let rush: String = rush.into_iter().collect();
+        assert_eq!((&*now, &*seen, &*rush), (after, about, changed), "{said}");
+    }
+    // Nothing is there to be taken from an empty list.
+    for diff in [Diff::PopFront, Diff::PopBack, Diff::Clear] {
+        let mut list = Vector::new();
+        let nobody = |_: &matrix_sdk::Room| panic!("a room that is not there");
+        RoomsDue::default().apply(Instant::now(), vec![diff], &mut list, nobody);
     }
 }

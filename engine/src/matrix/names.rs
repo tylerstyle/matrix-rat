@@ -22,7 +22,7 @@
 //! What stays: `late_members` leaves out rooms that are not encrypted. There the name of the
 //! first stays until the room's members are fetched anew.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use matrix_sdk::ruma::{OwnedMxcUri, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use matrix_sdk::{Client, RoomDisplayName, RoomHero, RoomMemberships, RoomState};
@@ -32,6 +32,7 @@ use matrix_sdk_ui::room_list_service::RoomListItem;
 
 use super::late_members::Saved;
 use super::left::LeftRooms;
+use super::room_queue::RoomQueue;
 use super::safety::safe_mxc;
 use crate::rt;
 use crate::text::{is_blank, sanitize_line};
@@ -291,9 +292,10 @@ pub(super) struct Names {
     /// The rooms whose name is to be read again, whatever was read before.
     again: HashSet<OwnedRoomId>,
     /// The rooms whose name is to be read when there is a place, in the order of the list. (Each
-    /// is read as it is by then.)
-    waiting: VecDeque<Room>,
-    /// The rooms that were read since [`Self::go_on`].
+    /// is read as it is by then.) None of them is in `asked`.
+    waiting: RoomQueue<Room>,
+    /// The rooms that were read since [`Self::go_on`] or [`Self::look`]: no more than were read
+    /// at a time.
     ended: Vec<OwnedRoomId>,
     reading: rt::JoinSet<(OwnedRoomId, Option<Read>)>,
 }
@@ -333,8 +335,9 @@ impl Names {
         let mut before = std::mem::take(&mut self.read);
         let mut told = std::mem::take(&mut self.again);
         // Who waited goes on waiting, in the place that its room has in the list now.
-        let waited = self.waiting.drain(..);
-        told.extend(waited.map(|room| room.room_id().to_owned()));
+        told.extend(self.waiting.take());
+        // (Every room is held against what was read of it.)
+        self.ended.clear();
         for room in rooms {
             let Some(now) = Read::begun(room) else {
                 continue;
@@ -353,7 +356,7 @@ impl Names {
                 continue;
             }
             if !self.asked.contains_key(id) {
-                self.waiting.push_back(room.clone());
+                self.waiting.push(id.to_owned(), room.clone());
             } else if again {
                 self.again.insert(id.to_owned());
             }
@@ -379,27 +382,27 @@ impl Names {
                 // What is being read can be older than that: it is read again afterwards.
                 self.again.insert(id);
             } else if let Some(room) = client.get_room(&id) {
-                self.waiting.push_back(Room::clone(&room));
+                self.waiting.push(id, Room::clone(&room));
             }
         }
-        self.read_next(|room| !left.gone_as(room.room_id(), room.state()));
+        // (The list, which `look` goes by, has none of these.)
+        let gone = |room: &Room| {
+            matches!(room.state(), RoomState::Left | RoomState::Banned)
+                || left.gone_as(room.room_id(), room.state())
+        };
+        self.read_next(|room| !gone(room));
     }
 
     /// Reads the names of the next rooms that wait, as long as there is a place; one that is not
     /// `there` any more loses its turn.
     fn read_next(&mut self, there: impl Fn(&Room) -> bool) {
         while self.reading.len() < Self::AT_ONCE {
-            let Some(room) = self.waiting.pop_front() else {
+            let Some((id, room)) = self.waiting.pop() else {
                 return;
             };
             let Some(now) = Read::begun(&room).filter(|_| there(&room)) else {
                 continue;
             };
-            let id = room.room_id().to_owned();
-            if self.asked.contains_key(&id) {
-                self.again.insert(id);
-                continue;
-            }
             self.asked.insert(id.clone(), now);
             self.reading
                 .spawn(answered(id, async move { by_members(&room).await }));
@@ -516,6 +519,15 @@ mod tests {
         rooms: Vec<Value>,
         list: impl Fn(&str) -> Vec<Value> + Send + Sync + 'static,
     ) -> (fake::Server, Client) {
+        let joined = rooms.into_iter().map(|rooms| json!({ "join": rooms }));
+        client_told(joined.collect(), list).await
+    }
+
+    /// The same with rooms that were joined, left and all the others.
+    async fn client_told(
+        rooms: Vec<Value>,
+        list: impl Fn(&str) -> Vec<Value> + Send + Sync + 'static,
+    ) -> (fake::Server, Client) {
         let told = AtomicUsize::new(0);
         let server = fake::Server::answering(
             json!({}),
@@ -525,7 +537,7 @@ mod tests {
                     let sync = json!({
                         "next_batch": format!("s{n}"),
                         "account_data": { "events": [direct_chats()] },
-                        "rooms": { "join": rooms.get(n)? },
+                        "rooms": rooms.get(n)?,
                     });
                     return Some(fake::Reply::Json(sync.to_string()));
                 }
@@ -1062,19 +1074,8 @@ mod tests {
     /// login of a big account.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_name_that_was_read_has_the_next_one_read_without_a_look_at_the_list() {
-        let ids = (0..12).map(|n| format!("!r{n}:localhost"));
-        let ids: Vec<OwnedRoomId> = ids.map(|id| id.try_into().unwrap()).collect();
-        let mut all = json!({});
-        for id in &ids {
-            all[id.as_str()] = fake::joined(false, vec![]);
-            all[id.as_str()]["summary"] = summary(1, 1);
-        }
-        let (_server, client) =
-            client_with(vec![all], |_| vec![member(BOB, "invite", "Bob Rat")]).await;
+        let (_server, client, ids) = twelve().await;
         let rooms: Vec<_> = ids.iter().map(|id| client.get_room(id).unwrap()).collect();
-        for room in &rooms {
-            room.sync_members().await.unwrap();
-        }
         let left = LeftRooms::default();
         let mut names = Names::default();
         names.look(rooms.iter().map(|room| &**room), true);
@@ -1095,11 +1096,95 @@ mod tests {
             reads(&mut names).await;
             names.go_on(&client, &left);
         }
-        assert!(names.again.is_empty() && names.asked.is_empty() && names.waiting.is_empty());
+        assert!(names.again.is_empty() && names.asked.is_empty() && names.waiting.len() == 0);
         let read: Vec<_> = rooms.iter().map(|room| names.of(room)).collect();
         assert_eq!(read[0], "Carl");
         assert_eq!(read[1..11], ["Bob Rat"; 10]);
         assert!(!names.read.contains_key(&ids[11]));
+    }
+
+    /// Twelve rooms that are called after their members, as the store has them.
+    async fn twelve() -> (fake::Server, Client, Vec<OwnedRoomId>) {
+        let ids = (0..12).map(|n| format!("!r{n}:localhost"));
+        let ids: Vec<OwnedRoomId> = ids.map(|id| id.try_into().unwrap()).collect();
+        let mut all = json!({});
+        for id in &ids {
+            all[id.as_str()] = fake::joined(false, vec![]);
+            all[id.as_str()]["summary"] = summary(1, 1);
+        }
+        let (server, client) =
+            client_with(vec![all], |_| vec![member(BOB, "invite", "Bob Rat")]).await;
+        for id in &ids {
+            room(&client, id.as_str()).sync_members().await.unwrap();
+        }
+        (server, client, ids)
+    }
+
+    /// While four names are read, members come to the others again and again: each of these is
+    /// read once, and no more of them wait than there are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_that_waits_is_read_once_however_often_somebody_came() {
+        let (_server, client, ids) = twelve().await;
+        let rooms: Vec<_> = ids.iter().map(|id| client.get_room(id).unwrap()).collect();
+        let left = LeftRooms::default();
+        let mut names = Names::default();
+        names.look(rooms.iter().map(|room| &**room), true);
+        for _ in 0..50 {
+            names.told(Saved {
+                rooms: ids[4..].iter().cloned().collect(),
+                others: false,
+            });
+            names.go_on(&client, &left);
+        }
+        assert_eq!((names.asked.len(), names.waiting.len()), (4, 8));
+        let mut read = 0;
+        while !names.reading.is_empty() {
+            reads(&mut names).await;
+            names.go_on(&client, &left);
+            read += 1;
+        }
+        assert_eq!(read, 12);
+        assert_eq!(names.waiting.len(), 0);
+        assert!(names.again.is_empty() && names.asked.is_empty() && names.ended.is_empty());
+        assert!(rooms.iter().all(|room| names.of(room) == "Bob Rat"));
+    }
+
+    /// We were removed from a room, or left it from another device, before its turn: the list has
+    /// it no longer, and its members are not read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_name_is_read_of_a_room_that_we_are_out_of() {
+        for membership in ["leave", "ban"] {
+            let mut chat = fake::joined(false, vec![]);
+            chat["summary"] = summary(1, 1);
+            let out = member(fake::ME, membership, "Alice");
+            let answers = vec![
+                json!({ "join": { CHAT: chat } }),
+                json!({ "leave": { CHAT: { "timeline": { "events": [out] } } } }),
+            ];
+            let (_server, client) =
+                client_told(answers, |_| vec![member(BOB, "invite", "Bob Rat")]).await;
+            let chat = room(&client, CHAT);
+            let told = || Saved {
+                rooms: HashSet::from([chat.room_id().to_owned()]),
+                others: false,
+            };
+            let left = LeftRooms::default();
+            let mut names = Names::default();
+            names.told(told());
+            names.go_on(&client, &left);
+            assert_eq!(names.asked.len(), 1);
+            client.sync_once(SyncSettings::default()).await.unwrap();
+            // (This kind of sync says no more of a ban than that we are out.)
+            assert_eq!(chat.state(), RoomState::Left);
+            assert!(Read::begun(&chat).is_some(), "it is still only counted");
+            let mut names = Names::default();
+            names.told(told());
+            names.go_on(&client, &left);
+            assert!(
+                names.asked.is_empty() && names.waiting.len() == 0,
+                "{membership}"
+            );
+        }
     }
 
     /// Waits until the room list has `room` under this `name` and with this `picture`; what it
@@ -1232,9 +1317,9 @@ mod tests {
         assert!(names.asked.is_empty());
     }
 
-    /// The whole worker again. A chat comes in while many other rooms do, when the names are not
-    /// looked at with each change (`RoomsDue`): its members are asked for all the same, and it is
-    /// called after them.
+    /// The whole worker again. A chat comes in with many other rooms, when the names are not looked
+    /// at with each change (`RoomsDue`): its members are asked for all the same, and it is called
+    /// after them. (All in one answer: nothing here depends on how soon a second one comes.)
     #[tokio::test(flavor = "multi_thread")]
     async fn a_chat_that_comes_with_many_rooms_at_once_has_its_name_too() {
         let create = || fake::state("m.room.create", "", json!({ "room_version": "10" }));
@@ -1252,13 +1337,6 @@ mod tests {
                 1 => {
                     let mut rooms = json!({});
                     for n in 0..200 {
-                        rooms[format!("!r{n}:localhost")] = room("One of many");
-                    }
-                    Some(rooms)
-                }
-                2 => {
-                    let mut rooms = json!({});
-                    for n in 200..220 {
                         rooms[format!("!r{n}:localhost")] = room("One of many");
                     }
                     rooms[CHAT] = json!({

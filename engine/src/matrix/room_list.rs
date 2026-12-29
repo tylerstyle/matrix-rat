@@ -168,6 +168,8 @@ pub(super) fn read_for_the_list(
     // first).
     previews.listen(client, rooms, left);
     let more_previews = previews.hydrate(rooms, left, ignored);
+    // (Whose members came is known after `ensure`, and the names are looked at once.)
+    names.told(own_members.whose_members_came());
     names.look(names::still_there(rooms, left), true);
     more_own || more_previews
 }

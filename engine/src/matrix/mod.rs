@@ -79,6 +79,7 @@ mod relogin;
 mod requests;
 mod room_list;
 mod room_list_previews;
+mod room_queue;
 mod rooms;
 mod safety;
 mod saved;
@@ -1862,8 +1863,7 @@ impl Worker {
                     recount = own_members.finished(), if !first_room.holds() => {
                         let more = own_members.go_on(left);
                         // With our membership came everybody's: a room may be called after them.
-                        let came = own_members.whose_members_came().into_iter().collect();
-                        names.told(late_members::Saved { rooms: came, others: false });
+                        names.told(own_members.whose_members_came());
                         names.go_on(client, left);
                         // Our membership in a room with unread messages came: what came
                         // before it is counted now (see `OwnMembers::compute_late_counts`).

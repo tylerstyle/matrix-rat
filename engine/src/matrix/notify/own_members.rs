@@ -25,7 +25,9 @@ use tokio::sync::{broadcast, mpsc, watch};
 use super::late_counts::{Late, LateCountOutcome, LateCounts, LateStamp, counted, is_message};
 use super::{Announcer, ReadHere, Told};
 use crate::matrix::direct::Door;
+use crate::matrix::late_members::Saved;
 use crate::matrix::left::LeftRooms;
+use crate::matrix::room_queue::RoomQueue;
 use crate::matrix::safety::IgnoredSet;
 use crate::rt;
 use crate::time::Instant;
@@ -137,7 +139,7 @@ impl Running {
 /// Somebody else can have the members fetched first: whoever opens the room or looks at a
 /// person in it. So the rooms with such messages are named as they come
 /// ([`name_rooms_without_rules`]), and each is seen to once our membership is known there,
-/// however that came about ([`Self::see_to_unruled`]).
+/// however that came about ([`Self::see_to`]).
 ///
 /// The SDK's store gives such messages back with empty rules, which cannot be told from
 /// rules that matched nothing, and the SDK reloads a room from there whenever nobody looks
@@ -198,15 +200,15 @@ pub struct OwnMembers {
     lists: rt::JoinSet<(Task, bool)>,
     /// Rooms in [`Self::unruled`] that are named or of which our membership is known now, since
     /// they were last seen to.
-    to_see: Vec<OwnedRoomId>,
+    to_see: HashSet<OwnedRoomId>,
     /// Rooms whose membership is to be looked up in the store, as the last walk over the list
     /// found them, in its order. (Here and in [`Self::to_count`] only which rooms: how one is by
-    /// then is asked of the client when its turn comes.)
+    /// then is asked of the client when its turn comes.) Only the walk puts them here, each once.
     to_check: VecDeque<OwnedRoomId>,
     /// Rooms of [`Self::late`] that may have something new to count.
-    to_count: VecDeque<OwnedRoomId>,
+    to_count: RoomQueue<()>,
     /// Rooms whose list of members came, for [`Self::whose_members_came`].
-    came: Vec<OwnedRoomId>,
+    came: HashSet<OwnedRoomId>,
     /// How many rooms were looked at, in walks and from the queues.
     #[cfg(test)]
     visits: usize,
@@ -335,7 +337,7 @@ impl OwnMembers {
         }
         // (Also one that is there already: more can be known of it.)
         if self.unruled.contains(&room_id) {
-            self.to_see.push(room_id);
+            self.to_see.insert(room_id);
         }
     }
 
@@ -350,8 +352,8 @@ impl OwnMembers {
         }
         if came {
             self.fine.insert(task.room_id.clone());
-            self.came.push(task.room_id.clone());
-            self.to_see.push(task.room_id);
+            self.came.insert(task.room_id.clone());
+            self.to_see.insert(task.room_id);
         } else {
             self.unruled.remove(&task.room_id);
         }
@@ -392,6 +394,8 @@ impl OwnMembers {
             joined.contains(&**id) || known(id).is_some_and(|room| Self::is_in(&room, left))
         };
         self.unruled.retain(stays);
+        self.to_see.retain(stays);
+        self.came.retain(stays);
         self.fine.retain(stays);
         self.tried.retain(stays);
         self.missing.retain(stays);
@@ -415,6 +419,8 @@ impl OwnMembers {
         }
         let id = room.room_id();
         self.unruled.remove(id);
+        self.to_see.remove(id);
+        self.came.remove(id);
         self.fine.remove(id);
         self.tried.remove(id);
         self.missing.remove(id);
@@ -436,7 +442,7 @@ impl OwnMembers {
         self.unruled.remove(&room_id);
         self.late.entry(room_id.clone()).or_default();
         self.late_stamp.remove(&room_id);
-        self.to_count.push_back(room_id.clone());
+        self.to_count.push(room_id.clone(), ());
         if let Some(announce) = &self.announce {
             // (Each once as a rule: see `Self::unruled`, `Self::tried`.)
             let _ = announce.send(room_id);
@@ -456,6 +462,10 @@ impl OwnMembers {
             self.unruled.remove(id);
         } else if self.fine.contains(id) || room.are_members_synced() {
             let unread = room.num_unread_messages() > 0;
+            // Somebody else had the list fetched: then no task here says that it came.
+            if room.are_members_synced() {
+                self.came.insert(id.to_owned());
+            }
             self.members_are_known(id.to_owned());
             return unread;
         } else if self.awaited.rooms.len() < Self::MOST && !self.awaited.rooms.contains_key(id) {
@@ -477,7 +487,7 @@ impl OwnMembers {
         let (true, Some(unread)) = (self.fetching.ended(&task), unread) else {
             return false;
         };
-        self.came.push(task.room_id.clone());
+        self.came.insert(task.room_id.clone());
         self.members_are_known(task.room_id);
         unread
     }
@@ -493,7 +503,7 @@ impl OwnMembers {
         }
         // It can have changed while it was counted. (If not, that is seen when its turn comes.)
         if !outcome.as_ref().is_some_and(|outcome| outcome.done) {
-            self.to_count.push_back(task.room_id.clone());
+            self.to_count.push(task.room_id.clone(), ());
         }
         let Some(outcome) = outcome else {
             return false;
@@ -569,7 +579,7 @@ impl OwnMembers {
             Some(true) => {
                 self.fine.insert(room_id.clone());
                 if self.unruled.contains(&room_id) {
-                    self.to_see.push(room_id);
+                    self.to_see.insert(room_id);
                 }
             }
             Some(false) if !self.tried.contains(&room_id) && !self.fine.contains(&room_id) => {
@@ -691,9 +701,11 @@ impl OwnMembers {
             {
                 self.visits += 1;
             }
+            // (Not once more in `go_on`.)
+            self.to_see.remove(room.room_id());
             recount |= self.see_to(room);
             if self.late.contains_key(room.room_id()) {
-                self.to_count.push_back(room.room_id().to_owned());
+                self.to_count.push(room.room_id().to_owned(), ());
             }
             if self.wants_check(room) && Self::is_in(room, left) {
                 self.to_check.push_back(room.room_id().to_owned());
@@ -721,10 +733,13 @@ impl OwnMembers {
         recount
     }
 
-    /// The rooms whose list of members came since this was last asked: a room may be called after
-    /// them.
-    pub fn whose_members_came(&mut self) -> Vec<OwnedRoomId> {
-        std::mem::take(&mut self.came)
+    /// The rooms whose list of members came since this was last asked, for the names: a room may
+    /// be called after them.
+    pub(in crate::matrix) fn whose_members_came(&mut self) -> Saved {
+        Saved {
+            rooms: std::mem::take(&mut self.came),
+            others: false,
+        }
     }
 
     /// Belt-and-suspenders: the check of any room left in [`Self::checking`] after
@@ -744,7 +759,7 @@ impl OwnMembers {
             self.late_counting.rooms.clear();
         }
         while self.late_tasks.len() < Self::CHECKS_AT_ONCE {
-            let Some(id) = self.to_count.pop_front() else {
+            let Some((id, ())) = self.to_count.pop() else {
                 return;
             };
             if let Some(room) = self.joined(&id, left) {

@@ -66,7 +66,8 @@ pub(in crate::matrix) struct RoomsDue {
     /// The least time between that and the next one, if more than [`FEW`] changes wait.
     pause: Duration,
     /// The rooms that changed since there were last few changes from one list to the next: with
-    /// [`MANY`] of them the pause grows from list to list.
+    /// [`MANY`] of them the pause grows from list to list. (No more are kept: which ones they
+    /// are tells nothing.)
     rush: HashSet<OwnedRoomId>,
     /// Whether the rooms are to be looked at when the list is made.
     look: bool,
@@ -77,6 +78,7 @@ impl RoomsDue {
     /// is over, unless it is due already. Changes that come meanwhile wait for the same one, and
     /// none puts it off for longer than the pause.
     pub(in crate::matrix) fn soon(&mut self, now: Instant) {
+        self.after_a_quiet_while(now);
         self.changes += 1;
         self.wait(now);
     }
@@ -96,11 +98,7 @@ impl RoomsDue {
         rooms: &mut Vector<RoomListItem>,
         mut of: impl FnMut(&Room),
     ) {
-        // Nothing has changed for a while: whatever came in before, that is over.
-        let quiet = self.at.is_none() && self.made.is_some_and(|made| now >= made + LONGEST);
-        if quiet {
-            self.is_over();
-        }
+        self.after_a_quiet_while(now);
         for diff in diffs {
             taken_by(&diff, rooms).for_each(|room| of(room));
             for room in brought_by(&diff) {
@@ -113,7 +111,7 @@ impl RoomsDue {
 
     fn changed(&mut self, room_id: &RoomId) {
         self.changes += 1;
-        if !self.rush.contains(room_id) {
+        if !self.is_rush() && !self.rush.contains(room_id) {
             self.rush.insert(room_id.to_owned());
         }
     }
@@ -134,6 +132,14 @@ impl RoomsDue {
 
     fn is_rush(&self) -> bool {
         self.rush.len() >= MANY
+    }
+
+    /// To be called before a change at `now` is taken note of: if nothing has changed for a while,
+    /// then whatever came in before is over.
+    fn after_a_quiet_while(&mut self, now: Instant) {
+        if self.at.is_none() && self.made.is_some_and(|made| now >= made + LONGEST) {
+            self.is_over();
+        }
     }
 
     fn is_over(&mut self) {
