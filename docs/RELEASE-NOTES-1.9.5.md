@@ -62,6 +62,8 @@ to you when it cannot go.
 
 ### Lists and help
 
+- **Code in a message gets its colours on a slow phone, too.** If the first block in a language took too long to
+  colour, it stayed plain; after three such blocks, all new ones did.
 - **Letters that are keys in the room list** can be typed into its filter.
 - **What the app found here** begins with **Encryption** when the server no longer has this device's keys. There and
   in `matrix-rat doctor` the keys are named as you have bound them.
