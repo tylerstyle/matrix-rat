@@ -2,9 +2,11 @@
 //! [`crate::lists`] has what the lists have in common.
 
 use super::collect::{ArchiveStage, Popup as CollectPopup};
+use super::mouse::ScrollAmount;
 use super::*;
 use crate::devices::SessionStage;
-use crate::keymap::EditorStage;
+use crate::input::KeyEvent;
+use crate::keymap::{Context, EditorStage};
 use crate::lists::{Keys, Move, Place};
 use crate::manage::{
     InfoPopup, NewPopup, OnTop, PermAction, RoomSetting, SettingSubview, Stage as NewStage,

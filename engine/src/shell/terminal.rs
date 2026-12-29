@@ -1675,15 +1675,11 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 // The terminal frees its copies of the pictures now, in case we are
                 // never resumed; they are sent again when drawn.
                 flush_images(&mut app, terminal.backend_mut());
-                // A video being converted is not given up: its ffmpeg (a process group
-                // of its own, too) stops with us and goes on when we are back. So do
-                // the programs run for a message (transcribing, translating) and the
-                // summary command, whose time waits meanwhile.
-                crate::transcode::hold(true);
-                crate::audio::hold_programs(true);
+                // Every other program (converting a video, transcribing, a summary) is not
+                // given up: it stops with us and goes on when we are back.
+                crate::child::hold_programs(true);
                 let suspended = suspend(&mut terminal);
-                crate::audio::hold_programs(false);
-                crate::transcode::hold(false);
+                crate::child::hold_programs(false);
                 suspended?;
                 app.terminal_is_back();
                 app.mark_dirty();
@@ -1754,19 +1750,14 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 }
             }
             if let Some(request) = app.take_paste_request() {
-                // Off the UI thread: the tool may take its time (up to its limit), and the
-                // picture is decoded to check it. Messages and keys are handled meanwhile.
-                // The picture goes into the profile's private folder, swept at start and
-                // at the end.
+                // Messages and keys are handled meanwhile: the tool may take its time (up to
+                // its limit). The picture goes into the profile's private folder, swept at
+                // start and at the end.
                 let dir = paths.compose_dir();
                 let back = pasted.clone();
                 rt::spawn(async move {
                     let id = request.id;
-                    let result = tokio::task::spawn_blocking(move || {
-                        crate::clipboard::paste(&request, &dir, crate::clipboard::run_tool)
-                    })
-                    .await
-                    .unwrap_or(Err(crate::clipboard::Failure::Failed));
+                    let result = crate::clipboard::paste(request, dir).await;
                     // Nobody to take it only once the app has ended: then the picture's
                     // file is removed as the answer is dropped.
                     let _ = back.send(crate::clipboard::Done { id, result });
@@ -1775,7 +1766,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
             if let Some(mut request) = app.take_audio_start() {
                 name_socket(&mut request, &paths.audio_dir());
                 // A task on the async threads, which live as long as the app: the player is
-                // started from there (see `audio::play`).
+                // started from there (see `child::group`).
                 let id = request.id;
                 let news = player_news.clone();
                 let news_fail = player_news.clone();
@@ -1984,9 +1975,6 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         Ok::<(), anyhow::Error>(())
     })
     .await;
-    // A clipboard tool (or ffmpeg asked what it can do) that still runs, on a blocking
-    // thread the runtime would wait for at its end, is killed now.
-    crate::clipboard::stop_tools();
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(panic) => {
@@ -2179,7 +2167,7 @@ mod tests {
         // SAFETY: a plain system call; the program runs for a second.
         assert_eq!(unsafe { libc::getpgid(pid) }, pid);
         assert!(
-            crate::audio::becomes(pid, |state| state.is_none()).await,
+            crate::child::testing::becomes(pid, |state| state.is_none()).await,
             "it was waited for"
         );
         assert_eq!(super::open_with("/nonexistent/opener", "x"), None);

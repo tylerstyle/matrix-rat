@@ -18,8 +18,6 @@
 //! [`PlayerEvent`]s as a player here, and [`formats`] says what it can play.
 
 #[cfg(not(target_family = "wasm"))]
-mod child;
-#[cfg(not(target_family = "wasm"))]
 mod find;
 mod formats;
 #[cfg(not(target_family = "wasm"))]
@@ -39,18 +37,10 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
-#[cfg(not(target_family = "wasm"))]
-pub use child::hold_programs;
-#[cfg(all(test, not(target_family = "wasm")))]
-pub(crate) use child::tests::becomes;
-#[cfg(not(target_family = "wasm"))]
-pub(crate) use child::{Group, Holds, PROGRAMS, READ_GRACE, read_bounded};
 #[cfg(test)]
 pub use find::choose;
 #[cfg(not(target_family = "wasm"))]
 pub use find::choose_here;
-#[cfg(not(target_family = "wasm"))]
-pub(crate) use find::{find_on_path, is_executable};
 pub use formats::{Format, Formats};
 #[cfg(not(target_family = "wasm"))]
 pub use play::run;

@@ -25,9 +25,11 @@
 //! so on its chip.
 //!
 //! What is looked at, ffmpeg's arguments, its progress lines and what the app and the
-//! job tell each other are here; finding ffmpeg, the temporary file and the job itself
-//! are in [`run`].
+//! job tell each other are here; finding ffmpeg is in [`find`], the temporary file and the
+//! job itself are in [`run`].
 
+#[cfg(not(target_family = "wasm"))]
+mod find;
 #[cfg(not(target_family = "wasm"))]
 mod run;
 
@@ -43,7 +45,9 @@ use tokio::sync::oneshot;
 #[cfg(any(not(target_family = "wasm"), test))]
 use crate::movie::{Hdr, Movie};
 #[cfg(not(target_family = "wasm"))]
-pub use run::{found_here, hold, remove_leftovers, run};
+pub use find::found_here;
+#[cfg(not(target_family = "wasm"))]
+pub use run::{remove_leftovers, run};
 
 /// The endings of the files looked at: the MP4 and QuickTime files phones write.
 const ENDINGS: [&str; 4] = ["mov", "qt", "mp4", "m4v"];
