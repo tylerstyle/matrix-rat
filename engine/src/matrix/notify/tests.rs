@@ -1239,7 +1239,7 @@ fn only_a_message_of_somebody_else_that_can_be_read_came_without_rules() {
     let own = matrix_sdk::ruma::user_id!("@alice:localhost");
     let text = json!({ "msgtype": "m.text", "body": "hi" });
     let came = |sender: &str, content: &serde_json::Value, rules: bool| {
-        super::came_without_rules(&cached("$1", sender, content.clone(), rules), own)
+        came_without_rules(&cached("$1", sender, content.clone(), rules), own)
     };
     assert!(came("@bob:localhost", &text, false));
     assert!(!came("@bob:localhost", &text, true));
@@ -1254,7 +1254,7 @@ fn only_a_message_of_somebody_else_that_can_be_read_came_without_rules() {
         "content": { "membership": "join" },
     });
     let joined = Raw::from_json_string(joined.to_string()).unwrap();
-    assert!(!super::came_without_rules(
+    assert!(!came_without_rules(
         &TimelineEvent::from_plaintext(joined),
         own
     ));
