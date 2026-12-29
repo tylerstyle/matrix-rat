@@ -9,7 +9,7 @@ mod update;
 
 use super::hit::{Button, HitId};
 use crate::action::{Action, Dir, Pane};
-use crate::app::{App, UpdateBanner};
+use crate::app::App;
 use crate::keymap::Context;
 use crate::model::FailedChange;
 use crate::notes::NoteKind;
@@ -28,10 +28,6 @@ use terminal::{
     RESTART_PILL, WorkerStoppedLayout, render_full_row_worker_stopped, worker_stopped_layout,
 };
 use toast::{full_width_toast, render_full_width_toast};
-use update::{
-    RELOAD_PILL, UPDATE_AFTER_SEND, UPDATE_UPDATING, UpdateBannerLayout, offer_words,
-    render_full_row_update, update_banner_layout,
-};
 
 const VIEW_PILL: &str = " View ";
 
@@ -49,11 +45,6 @@ pub fn height(app: &App, area_width: u16, area_height: u16) -> u16 {
     }
     if let Some(layout) = full_width_toast(app, area_width, 2) {
         return u16::try_from(layout.lines.len()).unwrap_or(1).clamp(1, 2);
-    }
-    if let Some(UpdateBannerLayout::FullRow { lines, .. }) =
-        update_banner_layout(app, area_width, 2)
-    {
-        return u16::try_from(lines.len()).unwrap_or(1).clamp(1, 2);
     }
     match full_width_notice(app, area_width, 2) {
         Some(FullWidthNotice::Wrapped { lines, .. }) => {
@@ -84,12 +75,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let status = theme.style(Role::Status);
     let key = theme.style(Role::StatusKey);
 
-    let banner_layout = update_banner_layout(app, area.width, area.height);
-    if let Some(UpdateBannerLayout::FullRow { lines, pill }) = banner_layout {
-        render_full_row_update(frame, app, area, lines, pill);
-        return;
-    }
-
     let notice_layout = full_width_notice(app, area.width, area.height);
     if let Some(FullWidthNotice::Wrapped {
         mark,
@@ -115,7 +100,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
     let notice_full_row = matches!(notice_layout, Some(FullWidthNotice::WithPrefix))
-        || matches!(banner_layout, Some(UpdateBannerLayout::WithPrefix))
         || matches!(worker_layout, Some(WorkerStoppedLayout::WithPrefix));
 
     // Right side: essential clickable buttons. Palette is placed only into leftover slack
@@ -139,7 +123,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
-    // Left side: connection state, then a toast, or hints for the focused pane.
+    // Left side: connection state, then a toast, or hints for the focused pane. (An update is
+    // only ever offered in the browser.)
     let (dot, dot_role, text) = sync_label(app);
     let text_style = if app.worker_stopped() {
         theme.style(Role::Error)
@@ -194,9 +179,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             app.hits.add(Rect::new(x, area.y, w, 1), HitId::ReminderDue);
         }
     }
-    if app.banner() == UpdateBanner::None
-        && let Some(note) = app.status_note()
-    {
+    if let Some(note) = app.status_note() {
         spans.push(Span::styled(format!("{note}  "), theme.style(Role::Banner)));
     }
     super::verify::status_hint(
@@ -206,7 +189,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         Rect::new(area.x, area.y, right - area.x, 1),
         &mut spans,
     );
-    if app.toast.is_none() && app.banner() == UpdateBanner::None && show_crash_pill(app) {
+    if app.toast.is_none() && show_crash_pill(app) {
         let start = area.x + spans.iter().map(|s| width(&s.content) as u16).sum::<u16>();
         let avail = usize::from(right.saturating_sub(start));
         let pill_w = width(VIEW_PILL);
@@ -257,33 +240,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                 spans.push(Span::styled(pill, pill_style));
                 app.hits
                     .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::Toast);
-            }
-        }
-    } else if app.banner() != UpdateBanner::None {
-        match app.banner() {
-            UpdateBanner::None => {}
-            UpdateBanner::Offer | UpdateBanner::SyncReload => {
-                let (offer, _) = offer_words(app.banner());
-                let label = format!("{offer}  ");
-                let pill_x = area.x
-                    + spans.iter().map(|s| width(&s.content) as u16).sum::<u16>()
-                    + width(&label) as u16;
-                let pill_w = width(RELOAD_PILL) as u16;
-                spans.push(Span::styled(label, theme.style(Role::Banner)));
-                if pill_x + pill_w <= right {
-                    let pill_style = theme
-                        .style(Role::Pill)
-                        .add_modifier(ratatui::style::Modifier::BOLD);
-                    spans.push(Span::styled(RELOAD_PILL, pill_style));
-                    app.hits
-                        .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::UpdateReload);
-                }
-            }
-            UpdateBanner::AfterSending => {
-                spans.push(Span::styled(UPDATE_AFTER_SEND, theme.style(Role::Banner)));
-            }
-            UpdateBanner::Updating => {
-                spans.push(Span::styled(UPDATE_UPDATING, theme.style(Role::Banner)));
             }
         }
     } else if let Some(hint) = app.fs_busy_hint() {

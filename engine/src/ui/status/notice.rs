@@ -65,7 +65,7 @@ pub(super) fn full_width_notice(
     area_width: u16,
     max_rows: u16,
 ) -> Option<FullWidthNotice> {
-    if app.toast.is_some() || app.banner() != UpdateBanner::None || area_width == 0 {
+    if app.toast.is_some() || area_width == 0 {
         return None;
     }
     let buttons = right_buttons(app);

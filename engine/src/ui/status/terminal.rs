@@ -3,7 +3,7 @@
 
 use super::buttons::{right_buttons, right_edge_after_buttons};
 use super::items::{WORKER_STOPPED, sync_label, what_waits};
-use crate::app::{App, UpdateBanner};
+use crate::app::App;
 use crate::text::{truncate, width};
 use crate::theme::Role;
 use crate::ui::hit::HitId;
@@ -72,20 +72,14 @@ pub(super) fn prefix_before_verify(app: &App, limit: u16) -> usize {
             cols += width(&label) + 2;
         }
     }
-    if app.banner() == UpdateBanner::None
-        && let Some(note) = app.status_note()
-    {
+    if let Some(note) = app.status_note() {
         cols += width(note) + 2;
     }
     cols
 }
 
 pub(super) fn worker_stopped_layout(app: &App, area_width: u16) -> Option<WorkerStoppedLayout> {
-    if !app.worker_stopped()
-        || app.toast.is_some()
-        || app.banner() != UpdateBanner::None
-        || area_width == 0
-    {
+    if !app.worker_stopped() || app.toast.is_some() || area_width == 0 {
         return None;
     }
     let buttons = right_buttons(app);

@@ -1,11 +1,8 @@
 //! The browser's offer to load the page anew, for an update or because the sync keeps failing,
 //! and what the line says while an update is under way.
 
-use super::buttons::{
-    monitor_buttons, monitor_right_edge, right_buttons, right_edge_after_buttons,
-};
+use super::buttons::{monitor_buttons, monitor_right_edge};
 use super::notice::wrap_two_lines;
-use super::terminal::prefix_width;
 use crate::app::{App, UpdateBanner};
 use crate::text::{truncate, width};
 use crate::theme::Role;
@@ -35,7 +32,6 @@ pub(super) const UPDATE_UPDATING: &str = "Updating…";
 
 pub(super) enum UpdateBannerLayout {
     Inline,
-    WithPrefix,
     FullRow { lines: Vec<String>, pill: bool },
 }
 
@@ -45,54 +41,6 @@ pub(super) fn offer_words(banner: UpdateBanner) -> (&'static str, &'static str) 
         (SYNC_RELOAD, SYNC_RELOAD_SHORT)
     } else {
         (UPDATE_OFFER, UPDATE_OFFER_SHORT)
-    }
-}
-
-pub(super) fn update_banner_layout(
-    app: &App,
-    area_width: u16,
-    max_rows: u16,
-) -> Option<UpdateBannerLayout> {
-    if app.toast.is_some() || app.banner() == UpdateBanner::None || area_width == 0 {
-        return None;
-    }
-    let buttons = right_buttons(app);
-    let right = right_edge_after_buttons(area_width, &buttons);
-    let full = usize::from(area_width);
-    match app.banner() {
-        UpdateBanner::None => None,
-        UpdateBanner::Offer | UpdateBanner::SyncReload => {
-            let (offer, offer_short) = offer_words(app.banner());
-            let pill_w = width(RELOAD_PILL);
-            let needed = width(offer) + 2 + pill_w;
-            if prefix_width(app, right) + needed <= usize::from(right) {
-                return Some(UpdateBannerLayout::Inline);
-            }
-            if prefix_width(app, area_width) + needed <= full {
-                return Some(UpdateBannerLayout::WithPrefix);
-            }
-            Some(full_row_update_offer(full, (offer, offer_short)))
-        }
-        UpdateBanner::AfterSending => {
-            let needed = width(UPDATE_AFTER_SEND);
-            if prefix_width(app, right) + needed <= usize::from(right) {
-                return Some(UpdateBannerLayout::Inline);
-            }
-            if prefix_width(app, area_width) + needed <= full {
-                return Some(UpdateBannerLayout::WithPrefix);
-            }
-            Some(full_row_update_after_send(full, max_rows))
-        }
-        UpdateBanner::Updating => {
-            let needed = width(UPDATE_UPDATING);
-            if prefix_width(app, right) + needed <= usize::from(right) {
-                return Some(UpdateBannerLayout::Inline);
-            }
-            if prefix_width(app, area_width) + needed <= full {
-                return Some(UpdateBannerLayout::WithPrefix);
-            }
-            Some(full_row_update_updating(full, max_rows))
-        }
     }
 }
 
