@@ -70,11 +70,11 @@ archive with its checksums, and the packages in the NUR with a binary cache.
 
 **How big it is.** About 660,000 lines of Rust with its tests (at 1.9.5).
 
-Tests that run by themselves and tests against a real homeserver: 6208 and 189 at 1.9.5, with 87 tests
-of the browser build's tools, 31 of the release workflow, 22 of the fuzz runner, 20 of the typing
-measurement, 664 headless browser checks (21 more around a deliberate crash) and 215 in Firefox, 8
-scenarios of the worker in a real browser, and 18 fuzz targets run 30 minutes each before the release;
-besides 16 measurements that are run by hand.
+At 1.9.5, 6208 tests run by themselves, and 189 only when they are asked for: 169 of these need a real
+homeserver, 17 are measurements, and three have a use of their own. There are 87 tests of the browser
+build's tools, 31 of the release workflow, 22 of the fuzz runner, 20 of the typing measurement, 664
+headless browser checks (21 more around a deliberate crash) and 215 in Firefox, 8 scenarios of the
+worker in a real browser, and 18 fuzz targets run 30 minutes each before the release.
 
 **How a release is made.** On the commit that is to be released: the new version in `Cargo.toml`,
 `scripts/check.sh`, the server tests on both homeservers, the checks in Firefox, the worker's scenarios

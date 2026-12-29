@@ -1,9 +1,9 @@
 # How the program fits together
 
-Read this before you change more than one file. It says who owns what, follows one message out and one
-message in, and lists the places a new window, setting or command needs. Which folder holds what is in
-[README.md](README.md#where-things-are). Paths here start at `engine/src/` unless they name another
-folder.
+Read this before you change more than one file. It says who owns what, and follows one message out and
+one message in. The places that a new command, window, setting or message to the worker needs are in
+[ADDING.md](ADDING.md). Which folder holds what is in [README.md](README.md#where-things-are). Paths
+here start at `engine/src/` unless they name another folder.
 
 ## The two halves
 
@@ -63,13 +63,15 @@ never gets code of its own, and has the same questions and the same check of rig
 4. **The app sends `MatrixCmd::Send`** with a number for this message. The text stays stored as a draft
    until the worker says that it is safe (`app/drafts.rs`).
 5. **The worker looks up whose command it is.** `matrix/home.rs` names the part that handles each
-   command. This one goes to `matrix/rooms/sending.rs`.
+   command. This one belongs to the open rooms (`Timelines` in `matrix/rooms.rs`), which hand it to
+   `matrix/rooms/sending.rs`.
 6. **The message waits for its turn.** Each room has a lane (`matrix/lanes.rs`), so that what was
    written first goes first. `matrix/rooms/to_send.rs` makes the content, for a reply with the message
    it answers.
 7. **It goes into the SDK's send queue,** which is kept on disk. The app hears `TextQueued` and lets go
-   of the draft. If that did not work it hears `TextNotSent` and puts the text back, or `TextUnsure` and
-   says so (`app/unsure.rs`).
+   of the draft. If that did not work it hears `TextNotSent`, or `TextUnsure` where nobody knows whether
+   the message went into the queue. Both give the text back to its conversation. After `TextUnsure` the
+   user is also told to look before sending it again (`app/unsure.rs`).
 8. **The queue sends when it may.** `matrix/outbox/` decides that: not while the connection is down, not
    before it is known who is in the room. The SDK encrypts, sends and tries again.
 
@@ -90,7 +92,9 @@ comes back the way that everything comes.
 5. **`App::on_matrix` takes it in.** A timeline of a room that is no longer open is dropped. If
    something changed, the app is marked as dirty.
 6. **The shell draws a frame** when the app is dirty: `ui::draw` (`ui/mod.rs`), the messages in
-   `ui/timeline.rs`. The `HitMap` is made anew with it.
+   `ui/timeline.rs`. The `HitMap` is made anew with it. News can change a list before that: then
+   `app/drawn.rs` moves the places of the last frame along, so that a click still means what the user
+   sees.
 
 ## Who decides
 
@@ -104,8 +108,10 @@ write the rule a second time next to your code.
 | Whether a room may send now | `matrix/outbox/`. Only its `gate.rs` turns a send queue on. Tell the `Outbox` what happened, not what to do. |
 | The order in a room | `matrix/lanes.rs` |
 | What goes to the server past the queue (forwarding, the end of a poll, an agent's message) | the `Door` in `matrix/direct.rs` |
+| Whether a room is encrypted, asked before something goes there | `matrix/direct/encrypted.rs` |
 | Loading who is in a room | `Door::load_members` in `matrix/direct/members.rs` |
 | Which page may write the browser's stores | the write fence, `matrix/fence.rs`. Which tab has the session is settled in `web/src/lock.rs`. |
+| Which rooms go when one is left | `matrix/manage/leaving.rs` |
 | Levels and permissions of a room | `matrix/levels.rs` |
 | What may be done to a person in a room | `person.rs` |
 | "Press again to confirm" | `app/question.rs` |
@@ -151,83 +157,7 @@ first:
 `app/keywords.rs` is an `impl App` block. A child module sees the private fields of its parent, so `App`
 can be divided into files without making anything public.
 
-In the lists below **the compiler finds most places for you.** A `match` on one of our own enums names
-every variant (the lint `wildcard_enum_match_arm`), so add the variant first and follow the errors. The
-lists name the places where you have to decide something, and those that nothing points at.
-
-## Add a command
-
-The example is `Action::Doctor`, which opens "What the app found here".
-
-1. `action.rs`: the variant. Say whether it goes on while its key is held, and whether it needs an open
-   chat.
-2. `keymap.rs`: a line in the table of actions with its name for the config, where it holds, and its
-   description, which the help, the key editor and the palette show. A default key is a `bind` in the
-   same file.
-3. `App::perform`: one arm that calls a function in `app/<subject>.rs`.
-4. `palette.rs`: when it is greyed, and the words it is found by. An action with a default key is listed
-   by itself; one without, like this one, needs an entry of its own there. `menu.rs`, if it belongs into
-   the menu of a message or a room.
-5. `platform.rs`, if the browser cannot do it.
-6. `docs/KEYS.md`.
-
-`every_action_has_a_way_without_esc_ctrl_or_alt` (`app/inventory.rs`) fails if a phone has no way to it.
-
-A **slash command** is a `RoomCommand` in `app/commands.rs`: its name, its usage line and what it does.
-Add it to the completions in `complete.rs` as well; a test fails if it is missing there.
-
-## Add a window
-
-The example is the same: `doctor.rs`, `app/doctor.rs`, `ui/doctor.rs`.
-
-1. `modal.rs`: a variant of `Modal`, and a sample with private words in `every_popup`, which the privacy
-   test and the tests of small screens use.
-2. `app/<subject>.rs`: open it with `App::open_modal`, handle its keys, take its answers.
-3. `ui/<subject>.rs`: a `draw` function, called from `ui/modal.rs`. Use `centered` and `popup` from
-   there: they draw the frame and the hint line, whose `Esc` can be tapped. What can be clicked gets a
-   `HitId`.
-4. Then the compiler asks the rest: does it close when the session ends (`app.rs`), which keys move in
-   its list (`app/lists.rs`), does Enter act or only show (`app/held.rs`), what does a held key do
-   (`app/once.rs`), what does a paste do. It does not ask for `App::modal_text`: name a window there
-   that only scrolls a text, or the wheel does nothing in it.
-5. `app/inventory.rs`: a line in the table of windows for each page it has. From there the tests, and
-   the random runs of `app/random.rs`, open it.
-6. A stored screen at 80x24 ([TESTING.md](TESTING.md#stored-screens)).
-
-A window scrolls when it does not fit, keeps its hint line, and works at 80x24 and in the 40 columns of
-a phone.
-
-## Add a setting
-
-The example is `typing_notices`.
-
-1. `config.rs`: the field of `Config` with its default, its line in `Config::parse` and in `Debug`, and
-   a changed value in `EVERY_SETTING_CHANGED`, which the tests read. A value that is not understood
-   keeps the default and is told to the user.
-2. `modal.rs`: a line in `settings!`, then its group, its kind (`SettingKind`: a switch, a choice, a
-   text), its label and its hint.
-3. The field of `App`: filled from the config, shown in `App::setting_value`, changed and saved in
-   `App::change_setting`.
-4. `App::reset_session` and the list `STAYS` in `app/fresh.rs`: a setting of the device stays when the
-   session ends.
-5. `palette.rs`: the words it is found by. `platform.rs`, if one of the two apps does not have it.
-6. `docs/SETTINGS.md`: the table.
-
-## Add a message to the worker
-
-1. `matrix/mod.rs`: the variants of `MatrixCmd` and `MatrixEvent`, with what may be said of them in
-   `Debug`.
-2. `matrix/home.rs`: which part of the worker handles it.
-3. `matrix/<subject>.rs`: the work. **Keep the arm in the worker's loop small:** a request runs in a
-   task of its own (`rt::spawn`), or the loop stands still for as long as the server takes. Every
-   request ends with an answer, also when it fails; `reply_guard.rs` sees to that if the task panics.
-4. `App::on_matrix` leads to a function in `app/<subject>.rs`. Check the number that the answer quotes.
-5. `app/samples.rs`: a sample of the event, for the tests that let the app hear everything a worker can
-   say.
-6. `agent/serve.rs` and `shell/held_events.rs`: whether `serve` cares, and whether a newer one replaces
-   an older one.
-
-Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUNDS.md).
+[ADDING.md](ADDING.md) goes through all the places.
 
 ## The browser app
 

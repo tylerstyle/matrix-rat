@@ -69,7 +69,8 @@ def pages() -> list[Path]:
     listed = subprocess.run(git, capture_output=True, text=True, check=False).stdout.split("\n")
     found = [ROOT / name for name in listed if name]
     # (An unpacked archive has no list.)
-    found = found or [*ROOT.glob("*.md"), *(ROOT / "docs").rglob("*.md")]
+    others = [ROOT / "web/AGENTS.md", ROOT / "fuzz/README.md"]
+    found = found or [*ROOT.glob("*.md"), *(ROOT / "docs").rglob("*.md"), *others]
     return [page for page in found if "vendor" not in page.parts and page.exists()]
 
 

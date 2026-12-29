@@ -107,8 +107,9 @@ wishes](https://github.com/tylerstyle/matrix-rat/issues).
 
 ## The other pages
 
-- [ARCHITECTURE.md](ARCHITECTURE.md): how the program fits together, and the steps to add a window, a
-  setting or a command.
+- [ARCHITECTURE.md](ARCHITECTURE.md): how the program fits together.
+- [ADDING.md](ADDING.md): every place that a new command, window, setting or message to the worker
+  needs, also those that nothing asks for.
 - [TESTING.md](TESTING.md): how to prove that a change works.
 - [DECISIONS.md](DECISIONS.md): why things are as they are, and what is not wanted.
 - [SDK-WORKAROUNDS.md](SDK-WORKAROUNDS.md): where the Matrix library and the homeservers need care.

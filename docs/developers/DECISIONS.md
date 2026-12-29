@@ -69,8 +69,9 @@ code is put together is in [ARCHITECTURE.md](ARCHITECTURE.md), the reasons behin
 - **Voice messages are Opus at 64 kbit/s, without echo cancellation** and the like. On an iPhone these
   switch the microphone to the narrow sound of a call.
 - **A recording in the browser ends after 10 minutes** or at 16 MiB, with a note half a minute before.
-- **Videos and downloads in the browser end at 100 MB on phones and 250 MB on computers.** Both limits
-  are the same, so that nobody is offered a download that cannot work.
+- **Playing a video and downloading a file end in the browser at 100 MB on phones and 250 MB on
+  computers.** Both have the same limit, so that nobody is offered a download that cannot work. What the
+  browser sends ends at 100 MiB everywhere.
 - **"via Signal" stands in the header of a bridged room and nowhere else.** A message that the room's
   own bridge encrypted has no warning mark; one that anybody else encrypted for its sender has.
 
