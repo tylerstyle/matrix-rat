@@ -218,8 +218,8 @@ pub fn is_one_with_a_tone(glyph: &str) -> bool {
 /// a patch of the colour, told by how far the pen moves for it and for a single emoji.
 ///
 /// What is seen of the two can be narrower than two emoji: where the emoji font does not know a
-/// new emoji, another font of the system draws it, small and in one colour, and only the patch
-/// comes from the emoji font. Sequences of several emoji ([`should_hide_glyph`] looks at those)
+/// new emoji, another font of the system draws it with its patch, smaller and in one colour.
+/// Sequences of several emoji ([`should_hide_glyph`] looks at those)
 /// are left out here, since some fonts draw a family wider than one emoji.
 pub fn tone_stands_beside(glyph: &str, single_advance: f64, advance: f64) -> bool {
     is_one_with_a_tone(glyph)
@@ -452,11 +452,12 @@ mod tests {
 
     #[test]
     fn a_skin_tone_drawn_beside_its_emoji_is_noticed_by_the_way_of_the_pen() {
-        // Noto Color Emoji moves the pen by 1.245 em for each emoji and each patch of colour, a
-        // font that stands in for an emoji it does not know by 1 em; here at 16 pixels.
-        let single = 19.92;
+        // Measured in Chromium at 16 pixels: Noto Color Emoji moves the pen by 20 pixels for an
+        // emoji, with a skin tone or without. Unifont, which stands in for an emoji that Noto does
+        // not know, moves it by 16 for the emoji and by 16 for the patch.
+        let single = 20.0;
         let toned = "\u{1FAF9}\u{1F3FB}";
-        assert!(tone_stands_beside(toned, single, 16.0 + single));
+        assert!(tone_stands_beside(toned, single, 32.0));
         assert!(tone_stands_beside(toned, single, single * 2.0));
         assert!(!tone_stands_beside("👍🏻", single, single));
         // Without a skin tone, or as part of a longer sequence, the width says nothing here.
