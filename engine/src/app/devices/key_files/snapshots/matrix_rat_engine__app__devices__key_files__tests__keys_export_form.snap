@@ -1,6 +1,6 @@
 ---
-source: engine/src/app/devices/tests.rs
-expression: text
+source: engine/src/app/devices/key_files/tests.rs
+expression: "screen(&mut app, &mut terminal)"
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────────────────────────╮"
 "│ Filter rooms…        ││                                                                          │"
@@ -10,19 +10,19 @@ expression: text
 "│▌     bob: Unable to… ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
-"│                      ││                                                                          │"
-"│                      ││                                                                          │"
-"│              ╭ Sign out a session ────────────────────────────────────────────────╮              │"
+"│              ╭ Export message keys ───────────────────────────────────────────────╮              │"
 "│              │                                                                    │              │"
-"│              │ Sign out Element Android (PHONEDEVICE): the server asks for your   │              │"
-"│              │ account password.                                                  │              │"
+"│              │ Writes every message key this device has into a new file,          │              │"
+"│              │ protected by a passphrase you choose. Another session (matrix-rat, │              │"
+"│              │ Element) can import it to read your encrypted history. So can      │              │"
+"│              │ anyone else who gets hold of the file and the passphrase.          │              │"
 "│              │                                                                    │              │"
-"│              │ Password     ____________________________________________________  │              │"
+"│              │ File         ~/Downloads/matrix-rat-keys-2026-11-14.txt__________  │              │"
+"│              │ Passphrase   ____________________________________________________  │              │"
+"│              │ Once more    ____________________________________________________  │              │"
 "│              │                                                                    │              │"
-"│              │  Sign out    Cancel                                                │              │"
-"│              ╰───────────────────────────────────────── Enter sign out · Esc back ╯              │"
-"│                      ││                                                                          │"
-"│                      ││───────────────────────────────── Today ───────────────────────────────── │"
+"│              │  Export    Cancel                                                  │              │"
+"│              ╰─────────────────────────────────────── Tab next · Enter · Esc back ╯───────────── │"
 "│                      ││● bob  12:00                                                              │"
 "│                      ││  hello from bob                                                          │"
 "│                      ││· Unable to decrypt: sent before this device was logged in. Verify this   │"
@@ -31,4 +31,4 @@ expression: text
 "│                      │╭ 3 Message ──────────────────────────────────────────────────── A  alice ─╮"
 "│                      ││ Type a message…                                                    📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
 "╰──────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯"
-" This is the session you are using. Use Log out (in the settings) for it.                           "
+" ◌ connecting…  Enter send  Shift-Enter line break                F1 help  F2 settings  F3 rat-dark "

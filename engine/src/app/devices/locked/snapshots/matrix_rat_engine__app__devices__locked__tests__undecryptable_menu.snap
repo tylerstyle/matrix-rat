@@ -1,5 +1,5 @@
 ---
-source: engine/src/app/devices/tests.rs
+source: engine/src/app/devices/locked/tests.rs
 expression: text
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────────────────────────╮"
@@ -11,24 +11,24 @@ expression: text
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
-"│              ╭ Key backup and recovery ───────────────────────────────────────────╮              │"
-"│              │                                                                    │              │"
-"│              │   Could not ask the server whether a key backup is there.          │              │"
-"│              │   This device is set up to save its message keys to a backup;      │              │"
-"│              │ whether the server still has that backup could not be checked.     │              │"
-"│              │ ✓ Recovery is set up: your recovery key unlocks all this on a new  │              │"
-"│              │ device.                                                            │              │"
-"│              │                                                                    │              │"
-"│              │  Reset recovery key…    Catch messages…    Export keys…            │              │"
-"│              │  Import keys…    Close                                             │              │"
-"│              ╰─────────── r reset key · c catch · e export · i import · Esc close ╯              │"
-"│                      ││───────────────────────────────── Today ───────────────────────────────── │"
-"│                      ││● bob  12:00                                                              │"
-"│                      ││  hello from bob                                                          │"
+"│                      ││    ╭─────────────────────────╮                                           │"
+"│                      ││    │ Reply             Enter │                                           │"
+"│                      ││    │ Reply in thread       t │                                           │"
+"│                      ││    │ Copy text             c │                                           │"
+"│                      ││    │ Copy link to message    │                                           │"
+"│                      ││    │ Try decrypting again  d │                                           │"
+"│                      ││    │ Enter recovery key…     │                                           │"
+"│                      ││    │ Save for later        b │                                           │"
+"│                      ││    │ Remind me…              │                                           │"
+"│                      ││    │ User info               │                                           │"
+"│                      ││    │ Message details       i │                                           │"
+"│                      ││────│ Ignore user             │── Today ───────────────────────────────── │"
+"│                      ││● bo│ Report…                 │                                           │"
+"│                      ││  he╰─────────────────────────╯                                           │"
 "│                      ││· Unable to decrypt: sent before this device was logged in. Verify this   │"
 "│                      ││  device to read it                                                       │"
 "│                      │╰──────────────────────────────────────────────────────────────────────────╯"
 "│                      │╭ 3 Message ──────────────────────────────────────────────────── A  alice ─╮"
-"│                      ││ Type a message…                                                    📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
+"│                      ││ Click here or press Alt-3 to write                                 📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
 "╰──────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯"
-" ◌ connecting…  Enter send  Shift-Enter line break                F1 help  F2 settings  F3 rat-dark "
+" ◌ connecting…  ⚠ unverified device — verify  Enter reply         F1 help  F2 settings  F3 rat-dark "

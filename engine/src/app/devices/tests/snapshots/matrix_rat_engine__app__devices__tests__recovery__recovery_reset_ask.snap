@@ -1,5 +1,5 @@
 ---
-source: engine/src/app/devices/tests.rs
+source: engine/src/app/devices/tests/recovery.rs
 expression: text
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────╮"
@@ -11,14 +11,14 @@ expression: text
 "│                      ││                                                      │"
 "│    ╭ New recovery key ──────────────────────────────────────────────────╮    │"
 "│    │                                                                    │    │"
-"│    │ The recovery key you have now stops working as soon as the new one │    │"
-"│    │ is made, also where you wrote it down or saved it.                 │    │"
+"│    │ A new recovery key takes the place of the one you have: the old    │    │"
+"│    │ key stops working, on every device. Your backup and your signing   │    │"
+"│    │ keys stay as they are.                                             │    │"
 "│    │                                                                    │    │"
-"│    │ Make a new one only if you can save it now.                        │    │"
-"│    │                                                                    │    │"
-"│    │  Keep the old key    Make a new key                                │─── │"
+"│    │ The new key is shown once. Save it before you close it.            │    │"
+"│    │                                                                    │─── │"
+"│    │  Make a new key    Cancel                                          │    │"
 "│    ╰───────────────────────────────────── Tab choose · Enter · Esc back ╯    │"
-"│                      ││  hello from bob                                      │"
 "│                      ││· Unable to decrypt: sent before this device was      │"
 "│                      ││  logged in. Verify this device to read it            │"
 "│                      │╰──────────────────────────────────────────────────────╯"

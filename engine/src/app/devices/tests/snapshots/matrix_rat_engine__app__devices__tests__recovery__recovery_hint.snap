@@ -1,5 +1,5 @@
 ---
-source: engine/src/app/devices/tests.rs
+source: engine/src/app/devices/tests/recovery.rs
 expression: text
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────╮"
@@ -7,20 +7,20 @@ expression: text
 "│ ○ Unread  ○ People   ││                                                      │"
 "│ Rooms                ││                                                      │"
 "│▌ R   Rats            ││                                                      │"
-"│▌     bob: Unable to… ││                                                      │"
-"│    ╭ Set up recovery ───────────────────────────────────────────────────╮    │"
+"│▌   ╭ Set up recovery ───────────────────────────────────────────────────╮    │"
+"│    │                                                                    │    │"
+"│    │ Your account has no key backup. Your encrypted history exists only │    │"
+"│    │ on your devices: if you lose them, it cannot be read again.        │    │"
 "│    │                                                                    │    │"
 "│    │ Setting up recovery backs up your message keys on your server,     │    │"
 "│    │ encrypted, and gives you a recovery key. With it, a new device can │    │"
 "│    │ read your encrypted history and is trusted at once.                │    │"
 "│    │                                                                    │    │"
-"│    │ The key is shown once: save it somewhere safe, away from this      │    │"
+"│    │ The key is shown once: save it somewhere safe, away from this      │─── │"
 "│    │ device.                                                            │    │"
-"│    │                                                                    │─── │"
-"│    │  Set up    Cancel                                                  │    │"
-"│    ╰───────────────────────────────────── Tab choose · Enter · Esc back ╯    │"
-"│                      ││· Unable to decrypt: sent before this device was      │"
-"│                      ││  logged in. Verify this device to read it            │"
+"│    │                                                                    │    │"
+"│    │  Set up    Not now                                                 │    │"
+"│    ╰────────────────────────────────── Tab choose · Enter · Esc not now ╯    │"
 "│                      │╰──────────────────────────────────────────────────────╯"
 "│                      │╭ 3 Message ──────────────────────────────── A  alice ─╮"
 "│                      ││ Type a message…                                📎 🙂 │" Hidden by multi-width symbols: [(74, " "), (77, " ")]

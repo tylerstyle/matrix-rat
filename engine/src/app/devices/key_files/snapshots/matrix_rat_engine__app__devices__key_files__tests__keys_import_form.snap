@@ -1,6 +1,6 @@
 ---
-source: engine/src/app/devices/tests.rs
-expression: text
+source: engine/src/app/devices/key_files/tests.rs
+expression: "screen(&mut app, &mut terminal)"
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────────────────────────╮"
 "│ Filter rooms…        ││                                                                          │"
@@ -11,17 +11,17 @@ expression: text
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
-"│                      ││                                                                          │"
-"│              ╭ Rename session ────────────────────────────────────────────────────╮              │"
+"│              ╭ Import message keys ───────────────────────────────────────────────╮              │"
 "│              │                                                                    │              │"
-"│              │ The name is shown to you and to the people you talk to. It proves  │              │"
-"│              │ nothing: anyone with access to the account can change it.          │              │"
+"│              │ Reads message keys from a file that matrix-rat or Element          │              │"
+"│              │ exported, so this device can read the messages they belong to.     │              │"
+"│              │ Type where the file is, or drop it on this window.                 │              │"
 "│              │                                                                    │              │"
-"│              │ Name         Element Android_____________________________________  │              │"
+"│              │ File         ____________________________________________________  │              │"
+"│              │ Passphrase   ____________________________________________________  │              │"
 "│              │                                                                    │              │"
-"│              │  Rename    Cancel                                                  │              │"
-"│              ╰─────────────────────────────────────────── Enter rename · Esc back ╯              │"
-"│                      ││                                                                          │"
+"│              │  Import    Cancel                                                  │              │"
+"│              ╰─────────────────────────────────────── Tab next · Enter · Esc back ╯              │"
 "│                      ││───────────────────────────────── Today ───────────────────────────────── │"
 "│                      ││● bob  12:00                                                              │"
 "│                      ││  hello from bob                                                          │"
