@@ -63,7 +63,7 @@ leaves out `engine/src/` in front of the engine's files.
 | What | Where |
 |---|---|
 | The app's state and what happens on a key or click | `app.rs`, `app/` (a file per feature) |
-| What a user can do, and its keys, menus and palette entries | `action.rs`, `keymap.rs`, `menu.rs`, `palette.rs` |
+| What a user can do, and its keys, menus and palette entries | `action.rs`, with a row for each action in `action/table.rs`; `keymap.rs`, `menu.rs`, `palette.rs` |
 | Drawing, and what a click hits | `ui/`, `ui/timeline.rs` for the messages, `ui/hit.rs` |
 | Windows and text fields | `modal.rs`, `lineedit.rs` |
 | Message text | `rich.rs` (received HTML), `format.rs` (typed Markdown), `highlight.rs` (code), `complete.rs` |
