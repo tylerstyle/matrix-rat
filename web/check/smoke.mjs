@@ -26,6 +26,7 @@ import { desktopTyping, heldKeys, kb } from "./smoke/typing.mjs";
 import {
   doctor, framed, noClipboard, noNotifications, notificationsAllowed, refusedCopy, scheme,
 } from "./smoke/browser.mjs";
+import { listeners } from "./smoke/listeners.mjs";
 import { session } from "./smoke/session.mjs";
 import { oauth, oldLogins, sessionEnd } from "./smoke/logins.mjs";
 import { avatars } from "./smoke/avatars.mjs";
@@ -77,6 +78,9 @@ if (part("desktop-typing")) await desktopTyping();
 
 // The app's doctor shows what the browser keeps of it: caches and storage.
 if (part("doctor")) await doctor();
+
+// Every listener of the page is there once, and in its order.
+if (part("listeners")) await listeners();
 
 // In another page's frame the app refuses to start.
 if (part("framed")) await framed();

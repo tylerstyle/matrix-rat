@@ -182,14 +182,12 @@ async fn behind_a_refused_message_nothing_goes_until_it_is_tried_again_or_thrown
         let mut all = vec!["refused"];
         if again {
             refused.unwedge().await.unwrap();
-            assert_eq!(stage.told(HERE).await.0, What::Again);
-            assert_eq!(stage.told(HERE).await.0, What::Sent);
+            stage.told_beside_sent(HERE, What::Again, 3).await;
             all.push("refused");
         } else {
             assert!(refused.abort().await.unwrap());
-            assert_eq!(stage.told(HERE).await.0, What::Cancelled);
+            stage.told_beside_sent(HERE, What::Cancelled, 2).await;
         }
-        assert_eq!(stage.all_told(HERE, 2).await, [What::Sent, What::Sent]);
         all.extend(["behind it", "later"]);
         stage.only_these_go(HERE, &all).await;
     }

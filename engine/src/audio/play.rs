@@ -19,9 +19,9 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, MissedTickBehavior};
 
-use super::child::Group;
 use super::ipc::{self, Lines, Said};
 use super::{Control, End, PlaybackSpeed, Player, PlayerEvent, PlayerUpdate, Reported, Request};
+use crate::child::Group;
 
 /// How long mpv gets to open its control socket, and how often it is tried.
 const CONNECT_TIME: Duration = Duration::from_secs(5);
@@ -251,21 +251,18 @@ mod tests {
     use super::*;
     use crate::audio::tests::Dir;
     use crate::audio::{Kind, TempAudio};
+    use crate::child::testing::{WAIT, alive, ended, notes_its_number, number, reaped};
     use std::path::PathBuf;
     use tokio::io::AsyncBufReadExt;
     use tokio::sync::mpsc::unbounded_channel;
-
-    const WAIT: Duration = Duration::from_secs(10);
 
     /// A player that is a shell script, read by `sh` (never executed itself, so no
     /// test can find it busy being written): it notes its arguments and then its
     /// process number in `dir`, then does `body`. It plays nothing.
     fn fake(dir: &Dir, body: &str, kind: Kind) -> Player {
         let at = dir.0.display();
-        let script = format!(
-            "printf '%s\\n' \"$@\" > '{at}/args'\n\
-             echo $$ > '{at}/pid.new' && mv '{at}/pid.new' '{at}/pid'\n{body}\n"
-        );
+        let noted = notes_its_number(&dir.0.join("pid"));
+        let script = format!("printf '%s\\n' \"$@\" > '{at}/args'\n{noted}\n{body}\n");
         let file = dir.file("player.sh", &script, 0o644);
         let mut player = Player::for_test(PathBuf::from("/bin/sh"), kind);
         player.args = vec![file.display().to_string()];
@@ -274,46 +271,6 @@ mod tests {
 
     fn sound(dir: &Dir) -> TempAudio {
         TempAudio::create(&dir.0.join("audio"), Some("audio/ogg"), b"OggS").unwrap()
-    }
-
-    /// The number in the file at `path`, once it is there.
-    async fn number(path: &Path) -> libc::pid_t {
-        let wait = async {
-            loop {
-                if let Ok(text) = std::fs::read_to_string(path)
-                    && let Ok(number) = text.trim().parse()
-                {
-                    return number;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(WAIT, wait)
-            .await
-            .expect("the player started")
-    }
-
-    /// Whether a process runs: it is there and not a zombie waiting to be reaped.
-    fn alive(pid: libc::pid_t) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-            stat.rsplit_once(')')
-                .and_then(|(_, rest)| rest.trim_start().chars().next())
-                .is_some_and(|state| !matches!(state, 'Z' | 'X'))
-        })
-    }
-
-    /// Whether no process has this number any more, not even a zombie.
-    fn reaped(pid: libc::pid_t) -> bool {
-        !Path::new(&format!("/proc/{pid}")).exists()
-    }
-
-    async fn stops_running(pid: libc::pid_t) -> bool {
-        let wait = async {
-            while alive(pid) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(WAIT, wait).await.is_ok()
     }
 
     async fn next(updates: &mut UnboundedReceiver<PlayerUpdate>) -> PlayerEvent {
@@ -367,7 +324,7 @@ mod tests {
         assert_eq!(next(&mut updates).await, PlayerEvent::Ended(End::Stopped));
         task.await.unwrap();
         assert!(reaped(pid), "the player was waited for");
-        assert!(stops_running(started).await, "what it started is gone too");
+        assert!(ended(started).await, "what it started is gone too");
         assert!(!path.exists(), "the sound file is removed");
     }
 
@@ -420,40 +377,8 @@ mod tests {
         let pid = number(&dir.0.join("pid")).await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert!(stops_running(pid).await);
+        assert!(ended(pid).await);
         assert!(!path.exists());
-    }
-
-    #[tokio::test]
-    async fn the_kernel_kills_the_player_when_the_thread_that_started_it_ends() {
-        let dir = Dir::new("play-parent");
-        let player = fake(&dir, "exec sleep 60", Kind::Other);
-        let file = dir.file("sound.ogg", "OggS", 0o600);
-        let runtime = tokio::runtime::Handle::current();
-        let pid = std::thread::spawn(move || {
-            let _inside = runtime.enter();
-            let running = Running::start(&player, &file, None, PlaybackSpeed::X1).unwrap();
-            let pid = running.program.id();
-            // Neither killed nor waited for here: only the kernel can end it now.
-            std::mem::forget(running);
-            pid
-        })
-        .join()
-        .unwrap();
-        let wait = async {
-            loop {
-                let mut status = 0;
-                // SAFETY: a plain system call with a valid pointer.
-                match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
-                    0 => tokio::time::sleep(Duration::from_millis(10)).await,
-                    found => return (found, status),
-                }
-            }
-        };
-        let (found, status) = tokio::time::timeout(WAIT, wait).await.expect("it ended");
-        assert_eq!(found, pid);
-        assert!(libc::WIFSIGNALED(status));
-        assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
     }
 
     /// Line by line, what the app sent to "mpv".

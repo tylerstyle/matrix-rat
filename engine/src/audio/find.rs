@@ -1,17 +1,15 @@
 //! Looking for the player on this machine: the known ones on `PATH`, or the program a
-//! command of the user's names. Nothing is run; a program counts when it is an
-//! executable file (a `stat`, no more).
+//! command of the user's names. Nothing is run (see `child::find`).
 
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
 
 use super::{Kind, NoPlayer, Player, is_auto};
+use crate::child::{BadCommand, command_line, find_on_path};
 
 /// The player for an `audio_player` setting. `"auto"` looks for the known players on
 /// `path` (the `PATH` variable), in order, without running anything; anything else is
-/// a command line, split into words as a shell would (`mpv --volume=60`,
-/// `'/opt/my player/play' -q`), to which the file is added. Its program is looked up
-/// on `path` too, unless it names a file (`~/bin/play`, with `home` for `~`).
+/// a command line ([`command_line`]: `mpv --volume=60`, `'/opt/my player/play' -q`), to
+/// which the file is added.
 pub fn choose(
     setting: &str,
     path: Option<&OsStr>,
@@ -30,9 +28,10 @@ pub fn choose(
             })
             .ok_or(NoPlayer::NoneFound);
     }
-    let words = shlex::split(setting.trim()).ok_or(NoPlayer::BadCommand)?;
-    let (first, args) = words.split_first().ok_or(NoPlayer::BadCommand)?;
-    let program = named_program(first, path, home).ok_or(NoPlayer::Missing)?;
+    let (program, args) = command_line(setting, path, home).map_err(|bad| match bad {
+        BadCommand::Unreadable => NoPlayer::BadCommand,
+        BadCommand::Missing => NoPlayer::Missing,
+    })?;
     // A known player under the user's own arguments is still that player: mpv gets
     // its control socket.
     let kind = Kind::KNOWN
@@ -42,7 +41,7 @@ pub fn choose(
     Ok(Player {
         kind,
         program,
-        args: args.to_vec(),
+        args,
         custom: true,
     })
 }
@@ -56,45 +55,10 @@ pub fn choose_here(setting: &str) -> Result<Player, NoPlayer> {
     )
 }
 
-/// The program a command of the user's starts with: looked up on `path`, unless it
-/// names a file (`~/bin/play`, with `home` for `~`). `None`: not there, or not to be
-/// run.
-pub(super) fn named_program(
-    first: &str,
-    path: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> Option<PathBuf> {
-    if first.contains('/') {
-        let named = match (first.strip_prefix("~/"), home) {
-            (Some(rest), Some(home)) => Path::new(home).join(rest),
-            _ => PathBuf::from(first),
-        };
-        is_executable(&named).then_some(named)
-    } else {
-        find_on_path(first, path)
-    }
-}
-
-/// The first executable file called `name` in a folder of `path`. Relative folders
-/// (and the empty entry, which means the current folder) are skipped.
-pub(crate) fn find_on_path(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
-    if name.is_empty() || name.contains('/') {
-        return None;
-    }
-    std::env::split_paths(path?)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(name))
-        .find(|candidate| is_executable(candidate))
-}
-
-pub(crate) fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::audio::tests::Dir;
 

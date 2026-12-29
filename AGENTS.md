@@ -12,7 +12,7 @@
 
 ## Architecture & Invariants (see `docs/developers/ARCHITECTURE.md`)
 - **Strict UI / worker split**: UI thread (`engine/src/app*.rs`, `ui/*.rs`) owns all state and never calls `matrix-sdk`; the tokio worker (`engine/src/matrix/*.rs`) owns the SDK. Talk only via `MatrixCmd` / `MatrixEvent` with request IDs or generations dropping stale replies. Keep worker command handlers small (spawn or box heavy work).
-- **One way in**: Keys, mouse clicks (`HitMap` in `ui/hit.rs`), menus, palette entries, and slash commands resolve to the same `Action` (`action.rs`, `keymap.rs`). Omit or grey actions the user lacks rights for, with the reason.
+- **One way in**: Keys, mouse clicks (`HitMap` in `ui/hit.rs`), menus, palette entries, and slash commands resolve to the same `Action` (`action.rs`; a new one gets a row in `action/table.rs`, whose head says what else it needs). Omit or grey actions the user lacks rights for, with the reason.
 - **Hostile network input**: Bound all counts and lengths, sanitise untrusted text for the terminal (`text.rs`), validate addresses, and keep time/size budgets on remote media and work.
 - **Popups work at 80×24**: Popups scroll and keep their hint line.
 
@@ -25,7 +25,7 @@ cargo metadata --locked --format-version 1 >/dev/null  # Cargo.lock matches ever
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-CLIPPY_CONF_DIR=scripts/wasm32 cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings  # + ban on std clocks
+CLIPPY_CONF_DIR=scripts/wasm32 cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings  # + the browser's own bans (std's clocks, listeners past web/src/listener.rs)
 cargo deny --all-features --workspace check
 # Server-backed ignored tests — run against Continuwuity and Tuwunel 2.1 before each release:
 #   scripts/dev-homeserver.sh              # Continuwuity (default; data in target/dev-homeserver)

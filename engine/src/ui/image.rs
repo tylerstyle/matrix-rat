@@ -1823,10 +1823,11 @@ mod tests {
         assert_eq!(buffer[(rect.x, rect.y)].symbol(), "╭");
         assert!(!background_covered(&app));
         // In the terminal the menu keeps them all back, as every popup does: a picture
-        // sent where something is drawn over it never arrives.
-        app.set_platform(Platform::Terminal);
+        // sent where something is drawn over it never arrives. (Only that is asked here: a
+        // store that is told of it forgets the pictures of the page.)
+        app.platform = Platform::Terminal;
         assert!(background_covered(&app));
-        app.set_platform(Platform::Browser);
+        app.platform = Platform::Browser;
 
         // Closed, cutouts clear and every picture is back.
         app.modal = None;
@@ -1841,9 +1842,9 @@ mod tests {
         draw(&mut app);
         assert_eq!(app.avatar_placements().len(), before.len());
         assert!(!app.pictures_may_move());
-        app.set_platform(Platform::Terminal);
+        app.platform = Platform::Terminal;
         assert!(background_covered(&app));
-        app.set_platform(Platform::Browser);
+        app.platform = Platform::Browser;
 
         // A popup that dims what lies behind it still hides them all and adds no cutouts.
         app.modal = None;

@@ -1,9 +1,9 @@
 //! Pasting a picture from the desktop's clipboard (`Action::PastePicture`).
 //!
 //! The action only records what is to be read (`attach.paste_request`): the run loop
-//! reads the clipboard on a blocking thread (`clipboard::paste`) and hands the answer
-//! back to [`App::finish_paste`], which a test can call with any outcome. The picture,
-//! in a temporary file of ours, then goes the way of any attached file: a chip in the
+//! reads the clipboard (`clipboard::paste`) and hands the answer back to
+//! [`App::finish_paste`], which a test can call with any outcome. The picture, in a
+//! temporary file of ours, then goes the way of any attached file: a chip in the
 //! composer, sent with Enter, or taken off again. The file stays as long as a chip or a
 //! send needs it (`AttachState::sweep`) and is removed when it is dropped, at the
 //! latest when the app ends.
@@ -108,7 +108,8 @@ mod tests {
     use super::*;
     use crate::action::Action;
     use crate::app::ComposeMode;
-    use crate::clipboard::{self, Ran};
+    use crate::child::Ran;
+    use crate::clipboard;
     use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
     use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
     use crate::model::{ItemRef, Message, Room, RoomKind};
@@ -149,12 +150,12 @@ mod tests {
     }
 
     /// A Wayland clipboard holding `content` as a PNG.
-    fn clipboard(content: Vec<u8>) -> impl FnMut(&[&str], u64, crate::time::Instant) -> Ran {
-        move |argv, _, _| {
+    fn clipboard(content: Vec<u8>) -> impl FnMut(&[&str], u64) -> Ran {
+        move |argv, _| {
             if argv.contains(&"--list-types") {
-                Ran::Output(b"text/html\nimage/png\n".to_vec())
+                Ran::well(b"text/html\nimage/png\n")
             } else {
-                Ran::Output(content.clone())
+                Ran::well(content.clone())
             }
         }
     }
@@ -164,11 +165,11 @@ mod tests {
     fn paste_with(
         app: &mut App,
         dir: &Path,
-        runner: impl FnMut(&[&str], u64, crate::time::Instant) -> Ran,
+        runner: impl FnMut(&[&str], u64) -> Ran,
     ) -> Option<Request> {
         app.request_paste_with(vec![Tool::WlPaste]);
         let request = app.take_paste_request()?;
-        let result = clipboard::paste(&request, dir, runner);
+        let result = clipboard::paste_from(&request, dir, runner);
         app.finish_paste(Done {
             id: request.id,
             result,
@@ -449,11 +450,11 @@ mod tests {
             assert!(app.attachments().is_empty());
         }
         // A real reading that finds no picture says the same.
-        paste_with(&mut app, &dir.0, |argv: &[&str], _, _| {
+        paste_with(&mut app, &dir.0, |argv: &[&str], _| {
             if argv.contains(&"--list-types") {
-                Ran::Output(b"text/plain\n".to_vec())
+                Ran::well(b"text/plain\n")
             } else {
-                Ran::Output(b"words".to_vec())
+                Ran::well(b"words")
             }
         });
         assert_eq!(toast(&app), "No picture in the clipboard");
@@ -508,7 +509,7 @@ mod tests {
         let request = app.take_paste_request().unwrap();
         // The user goes to another room while the clipboard is read.
         app.open_room(1);
-        let result = clipboard::paste(&request, &dir.0, clipboard(png()));
+        let result = clipboard::paste_from(&request, &dir.0, clipboard(png()));
         app.finish_paste(Done {
             id: request.id,
             result,
@@ -527,7 +528,7 @@ mod tests {
         let request = app.take_paste_request().unwrap();
         app.open_room(0);
         app.rooms.truncate(1);
-        let result = clipboard::paste(&request, &dir.0, clipboard(png()));
+        let result = clipboard::paste_from(&request, &dir.0, clipboard(png()));
         app.finish_paste(Done {
             id: request.id,
             result,
@@ -549,7 +550,7 @@ mod tests {
         app.request_paste_with(vec![Tool::WlPaste]);
         let new = app.take_paste_request().unwrap();
         assert_ne!(new.id, request.id);
-        let result = clipboard::paste(&request, &dir.0, clipboard(png()));
+        let result = clipboard::paste_from(&request, &dir.0, clipboard(png()));
         app.finish_paste(Done {
             id: request.id,
             result,
@@ -557,7 +558,7 @@ mod tests {
         assert!(app.attachments().is_empty());
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
         // The new one's answer is taken.
-        let result = clipboard::paste(&new, &dir.0, clipboard(png()));
+        let result = clipboard::paste_from(&new, &dir.0, clipboard(png()));
         app.finish_paste(Done { id: new.id, result });
         assert_eq!(app.attachments().len(), 1);
     }
@@ -603,7 +604,7 @@ mod tests {
         app.open_room(1);
         assert_eq!(app.rooms[0].draft, "/upload ");
 
-        let result = clipboard::paste(&request, &dir.0, clipboard(png()));
+        let result = clipboard::paste_from(&request, &dir.0, clipboard(png()));
         app.finish_paste(Done {
             id: request.id,
             result,
@@ -618,7 +619,7 @@ mod tests {
         app.request_paste_with(vec![Tool::WlPaste]);
         let request = app.take_paste_request().unwrap();
         app.open_thread(0);
-        let result = clipboard::paste(&request, &dir.0, clipboard(png()));
+        let result = clipboard::paste_from(&request, &dir.0, clipboard(png()));
         app.finish_paste(Done {
             id: request.id,
             result,

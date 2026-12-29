@@ -15,10 +15,11 @@ use anyhow::{Result, anyhow};
 use futures::FutureExt as _;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use super::aside::is_slash_command;
 use super::late::{ME, listed};
+use super::offline::OfflineDraft;
 use super::{
-    App, ComposeMode, OfflineDraft, PendingDraft, PendingDraftsFile, PendingDraftsLoad, Scope,
-    is_slash_command, starts_with_slash,
+    App, ComposeMode, PendingDraft, PendingDraftsFile, PendingDraftsLoad, Scope, starts_with_slash,
 };
 use crate::action::{Action, Pane};
 use crate::format::Outgoing;
