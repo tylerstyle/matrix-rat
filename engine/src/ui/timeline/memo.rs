@@ -146,6 +146,9 @@ pub(super) fn lay_out(
         dates: lay.dates,
         big: lay.big,
     };
+    let colour_tries = (previous.as_ref())
+        .filter(|cache| cache.key.room == key.room)
+        .map_or(0, |cache| cache.colour_tries);
     let (mut old, keys, mut out) = match previous {
         Some(cache) if cache.memo.shared == shared => {
             // Room for a few more rows than before: a change seldom adds many.
@@ -233,17 +236,19 @@ pub(super) fn lay_out(
     trim(&mut out.rows);
     trim(&mut out.wants);
     trim(&mut out.emote_wants);
+    let memo = Memo {
+        shared,
+        keys,
+        laid,
+        kept,
+    };
     RowCache {
         key,
         rows: out.rows,
         wants: out.wants,
         emote_wants: out.emote_wants,
-        memo: Memo {
-            shared,
-            keys,
-            laid,
-            kept,
-        },
+        colour_tries: if memo.is_cut_short() { colour_tries } else { 0 },
+        memo,
         anchor: None,
     }
 }

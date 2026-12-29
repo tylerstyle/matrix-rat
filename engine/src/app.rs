@@ -8765,6 +8765,7 @@ impl App {
                     self.first_room_opened(again.is_some());
                 }
                 self.timeline = TimelineState::default();
+                self.row_cache = None;
                 if matches!(self.compose_mode, ComposeMode::Edit(_)) {
                     self.end_edit();
                 }

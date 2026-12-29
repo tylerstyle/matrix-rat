@@ -2,12 +2,12 @@
 //! as keywords, strings, comments and so on. The theme turns those marks into colours.
 //!
 //! The code comes from other people, so the work is bounded: blocks over a size are left
-//! plain, and a block that takes too long by itself is left plain at its second try (the
+//! plain, and a block that takes too long by itself is left plain after [`TRIES`] tries (the
 //! first may have gone into preparing its language's grammar). Only the time stops a
 //! slow line: a grammar whose matcher gives up on a line (fancy-regex's backtrack limit)
 //! does not leave the block plain, as syntect takes that for "no match" and goes on, so
 //! the time is looked at after each line. Outcomes are remembered, so a block is looked
-//! at once however often the timeline is laid out again. A block left for its second try, or
+//! at once however often the timeline is laid out again. A block left for its next try, or
 //! because its message's time ran out before or while it was looked at, may be coloured by
 //! the next layout: [`colour`] says when that happened, and the app has it laid out again
 //! soon after (`app/code_colours.rs`).
@@ -48,10 +48,7 @@ const MAX_BYTES: usize = 48 * 1024;
 const MAX_LINE_BYTES: usize = 2000;
 /// The blocks of one message may take this long together, then the rest waits for the
 /// next layout; one block that takes this long by itself counts towards [`MAX_OVERRUNS`]
-/// and is tried once more. The first block in a language also prepares that language's
-/// grammar, which can take a slow phone longer than this; what is prepared stays, so the
-/// second try has only the block to do. In time then, it does not count any more; too slow
-/// again, it stays plain.
+/// and has [`TRIES`] tries.
 #[cfg(not(test))]
 const BUDGET: Duration = Duration::from_millis(200);
 /// Unoptimised and on a busy machine, the tests must not depend on speed.
@@ -60,10 +57,14 @@ const BUDGET: Duration = Duration::from_secs(30);
 /// After this many blocks ran out of time, new blocks stay plain until the program ends:
 /// somebody is sending code that is made to be slow.
 const MAX_OVERRUNS: usize = 3;
-/// How long after a block's first try the others wait for the outcome of its second, when
+/// So often a block that takes too long by itself is tried. The first in a language also
+/// prepares that language's grammar, which can take a slow phone longer than [`BUDGET`]:
+/// stopped in the middle, it goes on from there at the next try, as what is prepared stays.
+const TRIES: u8 = 3;
+/// How long after a block's last try the others wait for the outcome of its next, when
 /// that decides whether colours are switched off. The app lays the room out again within a
 /// moment; later than this, the room was left.
-const SECOND_TRY: Duration = Duration::from_secs(5);
+const NEXT_TRY: Duration = Duration::from_secs(5);
 /// Remembered outcomes; when full, the least lately used goes.
 const REMEMBERED: usize = 256;
 /// Upper bound on a lazy-fetched `syntaxes-*.packdump` payload (`syntect 5.3.0`'s
@@ -599,9 +600,9 @@ enum Unfinished {
 enum Found {
     /// Its marks; `None`: it stays plain.
     Marks(Option<Arc<Marks>>),
-    /// It took too long at its first try, made then, and counts as an overrun until the
-    /// second.
-    SlowOnce(Instant),
+    /// It took too long at each of its tries so far, and counts as an overrun until it is in
+    /// time or has had them all.
+    Slow { tries: u8, last: Instant },
 }
 
 static MEMORY: LazyLock<Mutex<Memory>> = LazyLock::new(Mutex::default);
@@ -631,14 +632,15 @@ impl Memory {
     }
 
     /// Remembers what was found for the block `key`, in place of the least lately used
-    /// block when [`REMEMBERED`] are remembered already.
+    /// block when [`REMEMBERED`] are remembered already. One whose next try is due stays:
+    /// forgotten, it would count as an overrun for good.
     fn insert(&mut self, key: u64, found: Found) {
         if self.found.len() >= REMEMBERED
             && !self.found.contains_key(&key)
             && let Some(oldest) = self
                 .found
                 .iter()
-                .min_by_key(|(_, (_, used))| *used)
+                .min_by_key(|(_, (found, used))| (matches!(found, Found::Slow { .. }), *used))
                 .map(|(oldest, _)| *oldest)
         {
             self.found.remove(&oldest);
@@ -647,14 +649,17 @@ impl Memory {
         self.found.insert(key, (found, self.uses));
     }
 
-    /// Whether too many blocks took too long for others to be looked at now; `Err` when that
-    /// can change in a moment, with the second tries that are due.
-    fn is_switched_off(&self) -> Result<bool, Late> {
+    /// Whether too many blocks took too long for others to be looked at at `now`; `Err` when
+    /// that can change in a moment, with the next tries that are due.
+    fn is_switched_off(&self, now: Instant) -> Result<bool, Late> {
         if self.overruns < MAX_OVERRUNS {
             return Ok(false);
         }
-        let due = |(found, _): &&(Found, u64)| matches!(found, Found::SlowOnce(first) if first.elapsed() < SECOND_TRY);
-        let due = self.found.values().filter(due).count();
+        let due = |found: &Found| match found {
+            Found::Slow { last, .. } => now.saturating_duration_since(*last) < NEXT_TRY,
+            Found::Marks(_) => false,
+        };
+        let due = self.found.values().filter(|(found, _)| due(found)).count();
         if self.overruns.saturating_sub(due) < MAX_OVERRUNS {
             return Err(Late);
         }
@@ -810,40 +815,43 @@ fn remembered_in(
     lang.hash(&mut hasher);
     lines.hash(&mut hasher);
     let key = hasher.finish();
-    let second_try = match memory.get(key) {
+    let tries = match memory.get(key) {
         Some(Found::Marks(marks)) => return Ok(marks),
-        Some(Found::SlowOnce(_)) => true,
-        None => false,
+        Some(Found::Slow { tries, .. }) => tries,
+        None => 0,
     };
     // Switched off or out of time (this time): the block was not looked at, so nothing is
-    // remembered about it. A second try is due all the same: it is counted already, and in
-    // time it is one overrun less.
-    if !second_try && memory.is_switched_off()? {
+    // remembered about it. A next try is due all the same: the block is counted already, and
+    // in time it is one overrun less.
+    if tries == 0 && memory.is_switched_off(Instant::now())? {
         return Ok(None);
     }
     if spent(started) {
         return Err(Late);
     }
-    match marks(syntaxes, lang, lines, started) {
+    let marks = match marks(syntaxes, lang, lines, started) {
         Ok(marks) => {
-            if second_try {
+            if tries > 0 {
                 memory.overruns = memory.overruns.saturating_sub(1);
             }
-            let marks = marks.map(Arc::new);
-            memory.insert(key, Found::Marks(marks.clone()));
-            Ok(marks)
+            marks.map(Arc::new)
         }
-        Err(Unfinished::MessageLate) => Err(Late),
-        Err(Unfinished::TooSlow) if second_try => {
-            memory.insert(key, Found::Marks(None));
-            Ok(None)
-        }
+        Err(Unfinished::MessageLate) => return Err(Late),
         Err(Unfinished::TooSlow) => {
-            memory.overruns += 1;
-            memory.insert(key, Found::SlowOnce(Instant::now()));
-            Err(Late)
+            if tries == 0 {
+                memory.overruns += 1;
+            }
+            let tries = tries + 1;
+            if tries < TRIES {
+                let last = Instant::now();
+                memory.insert(key, Found::Slow { tries, last });
+                return Err(Late);
+            }
+            None
         }
-    }
+    };
+    memory.insert(key, Found::Marks(marks.clone()));
+    Ok(marks)
 }
 
 /// The marks for every line, or `None` when the block stays plain; [`Unfinished`] when the
@@ -1006,19 +1014,35 @@ mod tests {
     }
 
     #[test]
-    fn a_block_too_slow_at_first_is_tried_once_more() {
+    fn a_block_too_slow_at_first_is_tried_again() {
         let mut memory = Memory::default();
         // The first try prepared the grammar and took too long with it.
+        assert_eq!(tried(&mut memory, "fn a() {}", true), Err(Late));
         assert_eq!(tried(&mut memory, "fn a() {}", true), Err(Late));
         assert_eq!(memory.overruns, 1);
         assert_eq!(tried(&mut memory, "fn a() {}", false), Ok(true));
         assert_eq!(memory.overruns, 0, "in time after all");
-        // One that is slow by itself stays plain after two tries, and counts once.
-        assert_eq!(tried(&mut memory, "fn b() {}", true), Err(Late));
+        // One that is slow by itself stays plain after its tries, and counts once.
+        for _ in 1..TRIES {
+            assert_eq!(tried(&mut memory, "fn b() {}", true), Err(Late));
+        }
         assert_eq!(tried(&mut memory, "fn b() {}", true), Ok(false));
         assert_eq!(memory.overruns, 1);
         assert_eq!(tried(&mut memory, "fn b() {}", false), Ok(false));
         assert_eq!(memory.overruns, 1);
+    }
+
+    /// A room of many blocks: those that were quick go first.
+    #[test]
+    fn a_block_whose_next_try_is_due_is_not_forgotten() {
+        let mut memory = Memory::default();
+        assert_eq!(tried(&mut memory, "fn a() {}", true), Err(Late));
+        for key in 0..2 * REMEMBERED as u64 {
+            memory.insert(key, Found::Marks(None));
+        }
+        assert_eq!(memory.found.len(), REMEMBERED);
+        assert_eq!(tried(&mut memory, "fn a() {}", false), Ok(true));
+        assert_eq!(memory.overruns, 0);
     }
 
     const SLOW: [&str; 3] = ["fn a() {}", "fn b() {}", "fn c() {}"];
@@ -1030,7 +1054,7 @@ mod tests {
         for code in SLOW {
             assert_eq!(tried(&mut memory, code, true), Err(Late));
         }
-        // Another block is not looked at now, but once these had their second try.
+        // Another block is not looked at now, but once these were tried again.
         assert_eq!(tried(&mut memory, "fn d() {}", false), Err(Late));
         for code in SLOW {
             assert_eq!(tried(&mut memory, code, false), Ok(true));
@@ -1042,7 +1066,7 @@ mod tests {
     #[test]
     fn many_slow_blocks_switch_colours_off() {
         let mut memory = Memory::default();
-        for expected in [Err(Late), Ok(false)] {
+        for expected in [Err(Late), Err(Late), Ok(false)] {
             for code in SLOW {
                 assert_eq!(tried(&mut memory, code, true), expected);
             }
@@ -1052,21 +1076,17 @@ mod tests {
         assert_eq!(memory.overruns, MAX_OVERRUNS);
     }
 
-    /// The room with the slow blocks was left before their second try: another room's blocks
+    /// The room with the slow blocks was left before their next try: another room's blocks
     /// do not wait for it, and are not laid out again and again.
     #[test]
-    fn nothing_waits_long_for_a_second_try() {
+    fn nothing_waits_long_for_a_next_try() {
         let mut memory = Memory::default();
         for code in SLOW {
             assert_eq!(tried(&mut memory, code, true), Err(Late));
         }
-        let before = Instant::now()
-            .checked_sub(SECOND_TRY)
-            .expect("a clock that began earlier");
-        for (found, _) in memory.found.values_mut() {
-            *found = Found::SlowOnce(before);
-        }
-        assert_eq!(tried(&mut memory, "fn d() {}", false), Ok(false));
+        assert_eq!(memory.is_switched_off(Instant::now()), Err(Late));
+        let later = Instant::now() + NEXT_TRY;
+        assert_eq!(memory.is_switched_off(later), Ok(true));
         // Back in that room, they have it all the same.
         for code in SLOW {
             assert_eq!(tried(&mut memory, code, false), Ok(true));

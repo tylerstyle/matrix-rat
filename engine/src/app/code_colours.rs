@@ -12,11 +12,12 @@ impl App {
     }
 
     /// Has the open room laid out again while code in it was cut short for lack of time. That
-    /// comes to an end: each block gets its colours or stays plain at its second try, and
-    /// none waits long for another's.
+    /// comes to an end: each block gets its colours or stays plain after a few tries, none
+    /// waits long for another's, and a room is laid out again only so often.
     pub(super) fn code_colours_tick(&mut self) {
-        let cut_short = (self.row_cache.as_ref()).is_some_and(crate::ui::RowCache::wants_colours);
-        if cut_short && crate::highlight::is_ready() {
+        let rev = self.timeline_rev;
+        let asked = |rows: &mut crate::ui::RowCache| rows.asks_for_colours(rev);
+        if crate::highlight::is_ready() && self.row_cache.as_mut().is_some_and(asked) {
             self.lay_out_again();
         }
     }
@@ -58,11 +59,9 @@ mod tests {
         panic!("the code is not on the screen");
     }
 
-    /// Nothing else happens in the room: no message comes, nobody presses a key.
-    #[test]
-    fn code_left_plain_for_lack_of_time_gets_its_colours_by_itself() {
-        // No other test's code: what one of them coloured is remembered.
-        let code = "fn coloured_by_the_tick() {}";
+    /// The demo with `code` as the open room's last message. No other test's: what one of
+    /// them coloured is remembered.
+    fn with_code(code: &str) -> App {
         let mut app = App::demo();
         let room = app.open_room_id().unwrap().to_owned();
         let room = app.rooms.iter_mut().find(|r| r.id == room).unwrap();
@@ -74,7 +73,14 @@ mod tests {
         ));
         room.messages.push(message);
         app.timeline_rev += 1;
+        app
+    }
 
+    /// Nothing else happens in the room: no message comes, nobody presses a key.
+    #[test]
+    fn code_left_plain_for_lack_of_time_gets_its_colours_by_itself() {
+        let code = "fn coloured_by_the_tick() {}";
+        let mut app = with_code(code);
         let late = crate::highlight::OutOfTime::start();
         let plain = colour_of(&mut app, code);
         // Out of time again: it goes on trying.
@@ -89,5 +95,45 @@ mod tests {
         let rev = app.timeline_rev;
         app.on_tick();
         assert_eq!(app.timeline_rev, rev);
+    }
+
+    /// The room list alone is on a phone's screen, or the browser's tab is hidden.
+    #[test]
+    fn a_room_out_of_sight_is_not_asked_for_again_and_again() {
+        let code = "fn out_of_sight() {}";
+        let mut app = with_code(code);
+        let late = crate::highlight::OutOfTime::start();
+        let plain = colour_of(&mut app, code);
+        app.on_tick();
+        let rev = app.timeline_rev;
+        app.dirty = false;
+        for _ in 0..3 {
+            app.on_tick();
+        }
+        assert_eq!(app.timeline_rev, rev);
+        assert!(!app.dirty);
+        // In sight again, it goes on.
+        drop(late);
+        assert_ne!(colour_of(&mut app, code), plain);
+    }
+
+    /// Somebody's message holds more code than is ever done.
+    #[test]
+    fn a_room_that_is_never_done_is_laid_out_again_only_so_often() {
+        let code = "fn never_done() {}";
+        let mut app = with_code(code);
+        let late = crate::highlight::OutOfTime::start();
+        let plain = colour_of(&mut app, code);
+        let rev = app.timeline_rev;
+        let tries = u64::from(crate::ui::COLOUR_TRIES);
+        for _ in 0..tries + 5 {
+            app.on_tick();
+            assert_eq!(colour_of(&mut app, code), plain);
+        }
+        assert_eq!(app.timeline_rev, rev + tries);
+        // Something happens in the room: what can have its colours now has them.
+        drop(late);
+        app.timeline_rev += 1;
+        assert_ne!(colour_of(&mut app, code), plain);
     }
 }

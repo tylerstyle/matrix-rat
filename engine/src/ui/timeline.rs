@@ -1879,6 +1879,9 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
     }
 }
 
+/// See [`RowCache::asks_for_colours`].
+pub(crate) const COLOUR_TRIES: u8 = 20;
+
 /// The laid-out rows of the open room, reused between frames while nothing that
 /// affects them has changed.
 pub struct RowCache {
@@ -1891,15 +1894,28 @@ pub struct RowCache {
     /// What the rows of each message were laid out from: when anything changes, those
     /// of the messages that are as they were are kept.
     memo: memo::Memo,
+    /// How often the room was laid out again only for the colours of its code, since all of
+    /// it had them (see [`RowCache::asks_for_colours`]).
+    colour_tries: u8,
     /// What was at the bottom of the view when it was last drawn scrolled up.
     anchor: Option<Anchor>,
 }
 
 impl RowCache {
-    /// Whether code in it was left without its colours for now (see
-    /// [`crate::highlight::colour`]).
-    pub(crate) fn wants_colours(&self) -> bool {
-        self.memo.is_cut_short()
+    /// Whether it is worth laying the room out again for the colours of its code: some was
+    /// left without them for now (see [`crate::highlight::colour`]). Asked with the app's
+    /// `timeline_rev`, which has to rise after a yes: nothing more is asked for until the
+    /// room was drawn with it, as it may be out of sight for long. And only [`COLOUR_TRIES`]
+    /// times while some code goes without: a message can hold more blocks than are
+    /// remembered, and would never be done.
+    pub(crate) fn asks_for_colours(&mut self, rev: u64) -> bool {
+        let asks = self.key.messages == rev
+            && self.colour_tries < COLOUR_TRIES
+            && self.memo.is_cut_short();
+        if asks {
+            self.colour_tries += 1;
+        }
+        asks
     }
 }
 
@@ -1912,6 +1928,7 @@ impl std::fmt::Debug for RowCache {
             .field("rows", &self.rows.len())
             .field("wants", &self.wants.len())
             .field("emote_wants", &self.emote_wants.len())
+            .field("colour_tries", &self.colour_tries)
             .field("memo", &self.memo)
             .field("anchor", &self.anchor)
             .finish_non_exhaustive()
