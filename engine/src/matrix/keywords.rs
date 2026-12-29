@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
 use super::MatrixEvent;
+use super::answer::{self, Missed};
 use crate::rt::{self, JoinHandle, JoinSet};
 
 /// The most keywords sent to the popup; the rest are only counted.
@@ -143,27 +144,21 @@ impl Keywords {
                 if let Some(id) = watch_id {
                     let settings = self.settings.clone();
                     let events = self.events.clone();
-                    let events_fail = events.clone();
                     let refresh = self.refresh.clone();
-                    self.watcher = Some(rt::spawn(async move {
-                        crate::reply_guard::run_or_reply_on_panic(
-                            "keywords::watch",
-                            watch(settings, events, refresh, id),
-                            move || {
-                                let _ = events_fail.send(MatrixEvent::Keywords(
-                                    KeywordsEvent::WatchEnded {
-                                        watch: id,
-                                        reason: "Keyword updates stopped unexpectedly.".to_owned(),
-                                    },
-                                ));
-                            },
-                        )
-                        .await;
-                    }));
+                    let ended = KeywordsEvent::WatchEnded {
+                        watch: id,
+                        reason: "Keyword updates stopped unexpectedly.".to_owned(),
+                    };
+                    self.watcher = Some(rt::spawn(answer::watch(
+                        "keywords::watch",
+                        events.clone(),
+                        MatrixEvent::Keywords(ended),
+                        watch(settings, events, refresh, id),
+                    )));
                 }
             }
             KeywordsCmd::Add { request, keyword } => {
-                self.tasks.spawn(answer(
+                self.tasks.spawn(change(
                     self.events.clone(),
                     self.refresh.clone(),
                     request,
@@ -172,7 +167,7 @@ impl Keywords {
                 ));
             }
             KeywordsCmd::Remove { request, keyword } => {
-                self.tasks.spawn(answer(
+                self.tasks.spawn(change(
                     self.events.clone(),
                     self.refresh.clone(),
                     request,
@@ -234,45 +229,32 @@ async fn watch(
     }
 }
 
-/// Runs one request and tells its outcome; the open popup is then sent the list as
-/// it is now. Guarded with `run_or_reply_on_panic` so a panic never wedges `popup.pending`,
-/// and given up after `budget`, which is told, for the same reason.
-async fn answer(
+/// Runs one request and tells its outcome, also if it panics or takes longer than `budget`, as
+/// the popup waits for it; the open popup is then sent the list as it is now.
+async fn change(
     events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     request: u64,
     budget: Duration,
     work: impl Future<Output = Result<(), String>>,
 ) {
-    let events_fail = events.clone();
-    let refresh_fail = refresh.clone();
-    crate::reply_guard::run_or_reply_on_panic(
+    answer::answer_within(
         "keywords::request",
-        async move {
-            let result = rt::timeout(budget, work).await.unwrap_or_else(|_| {
-                tracing::warn!(why = %crate::logsafe::TIMED_OUT, "a notification keyword could not be changed");
-                Err(format!(
-                    "Could not update the keyword: {}",
-                    super::requests::TOO_SLOW
-                ))
-            });
-            let _ = events.send(MatrixEvent::Keywords(KeywordsEvent::Done {
-                request,
-                result,
-            }));
-            // Also after a failure: a keyword can be added and then fail to be marked as a
-            // mention, and the list must show it for it to be removed.
-            refresh.notify_one();
+        budget,
+        events,
+        move |result| MatrixEvent::Keywords(KeywordsEvent::Done { request, result }),
+        |missed| {
+            Err(match missed {
+                Missed::Panicked => "Could not update the keyword.".to_owned(),
+                Missed::Late => super::requests::late("update the keyword"),
+            })
         },
-        move || {
-            let _ = events_fail.send(MatrixEvent::Keywords(KeywordsEvent::Done {
-                request,
-                result: Err("Could not update the keyword.".to_owned()),
-            }));
-            refresh_fail.notify_one();
-        },
+        work,
     )
     .await;
+    // Also after a failure: a keyword can be added and then fail to be marked as a mention, and
+    // the list must show it for it to be removed.
+    refresh.notify_one();
 }
 
 async fn add(
@@ -468,7 +450,7 @@ mod tests {
         let refresh = Arc::new(Notify::new());
         let answered = tokio::time::timeout(
             Duration::from_secs(5),
-            answer(
+            change(
                 tx,
                 refresh,
                 78,
@@ -491,16 +473,18 @@ mod tests {
         );
     }
 
-    /// A panic inside `keywords::answer` delivers `KeywordsEvent::Done(Err)`
+    /// A panic inside `keywords::change` delivers `KeywordsEvent::Done(Err)`
     /// and notifies `refresh` so `popup.pending` clears instead of staying wedged.
     #[tokio::test]
     async fn panicking_keyword_request_delivers_done_error() {
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let refresh = Arc::new(Notify::new());
-        answer(tx, refresh, 77, BUDGET, async {
+        change(tx, refresh.clone(), 77, BUDGET, async {
             panic!("synthetic keyword request panic");
         })
         .await;
+        let looks_again = tokio::time::timeout(Duration::from_secs(5), refresh.notified());
+        assert!(looks_again.await.is_ok(), "the list is not looked at again");
         assert!(matches!(
             rx.try_recv(),
             Ok(MatrixEvent::Keywords(KeywordsEvent::Done {

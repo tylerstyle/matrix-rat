@@ -18,7 +18,6 @@
 //!
 //! In the browser a panic ends the whole program, which says so itself (see [`crate::crash`]):
 //! there only the limit does something.
-#![cfg_attr(not(test), expect(dead_code, reason = "its callers follow"))]
 
 use std::time::Duration;
 
