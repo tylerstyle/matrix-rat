@@ -16,12 +16,12 @@ use matrix_sdk::ruma::EventId;
 use matrix_sdk::{Room, RoomMemberships};
 use matrix_sdk_ui::timeline::Timeline;
 
-use super::building::{build_timeline, room_timeline};
+use super::building::build_timeline;
 use super::forward_changes::deliver_after_forward_flush;
 use super::jump_to_date::event_at;
 use super::message_content::{poll_start_block, sticker_content};
 use super::older_messages::{forward_answer, page_failed, thread_needs_page};
-use super::unread::{mark_room_read, note_read, receipt_type};
+use super::unread::{mark_room_read, mark_rooms_read, note_read, receipt_type};
 use super::{
     ActiveStream, OpenedTimeline, PAGE, PAGE_BUDGET, PendingOpenRoom, StreamKind, Timelines,
     is_joined, polls,
@@ -30,6 +30,7 @@ use crate::logsafe;
 use crate::matrix::answer::{Listener as _, answer, caught};
 use crate::matrix::direct::{DirectSend, Door, Try};
 use crate::matrix::paging::{self, Paging};
+use crate::matrix::requests::BOTH_TRIES;
 use crate::matrix::{
     BigUploadCmd, DateJumpError, MatrixCmd, MatrixEvent, SdkResult, drafts, threads,
 };
@@ -347,16 +348,7 @@ impl Timelines {
                 let pinning = async move {
                     crate::matrix::moderation::pin(&room, &event_id, pinned, &cache).await
                 };
-                self.spawn_action(answer(
-                    "rooms::pin",
-                    self.events.clone(),
-                    move |pinned| match pinned {
-                        Ok(ids) => MatrixEvent::PinnedEvents { room_id, ids },
-                        Err(err) => MatrixEvent::ActionFailed(err),
-                    },
-                    Err("Could not update pinned message: unexpected error".to_owned()),
-                    pinning,
-                ));
+                self.spawn_action(tell_pins(self.events.clone(), room_id, pinning));
             }
             MatrixCmd::FetchPinned { room_id } => {
                 let room = match self.room(&room_id) {
@@ -385,7 +377,8 @@ impl Timelines {
                         Some("Could not load pinned messages.".to_owned()),
                     ),
                     async move {
-                        crate::matrix::moderation::fetch_pinned(&room, &cache, &ignored).await
+                        crate::matrix::moderation::fetch_pinned(&room, &cache, &ignored, BOTH_TRIES)
+                            .await
                     },
                 ));
             }
@@ -508,13 +501,15 @@ impl Timelines {
                     Err(err) => return self.events.tell(told(Err(format!("{err:#}")))),
                 };
                 let again = async move {
-                    decrypt_again(&timeline, &id).await.map_err(|err| {
-                        tracing::warn!(
-                            why = %logsafe::kind_any(&err),
-                            "could not retry decryption"
-                        );
-                        format!("{err:#}")
-                    })
+                    decrypt_again(&timeline, &id, BOTH_TRIES)
+                        .await
+                        .map_err(|err| {
+                            tracing::warn!(
+                                why = %logsafe::kind_any(&err),
+                                "could not retry decryption"
+                            );
+                            format!("{err:#}")
+                        })
                 };
                 self.spawn_lookup(answer(
                     "rooms::retry_decryption",
@@ -689,35 +684,12 @@ impl Timelines {
                 let left = self.left.clone();
                 let read_here = self.read_here.clone();
                 self.spawn("Could not mark everything as read", async move {
-                    let mut failed = 0;
-                    for (room, open) in rooms {
-                        if !is_joined(&room, &left) {
-                            continue;
-                        }
-                        let done = async {
-                            #[cfg_attr(
-                                target_family = "wasm",
-                                expect(
-                                    clippy::arc_with_non_send_sync,
-                                    reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
-                                )
-                            )]
-                            let timeline = match open {
-                                Some(timeline) => timeline,
-                                None => Arc::new(room_timeline(&room).await?),
-                            };
-                            mark_room_read(&timeline, receipt.clone(), &flags, &left, &read_here)
-                                .await
-                        };
-                        if let Err(err) = done.await {
-                            tracing::debug!(why = %logsafe::kind_any(&err), "could not mark a room as read");
-                            failed += 1;
-                        }
+                    let marking =
+                        mark_rooms_read(rooms, receipt, &flags, &left, &read_here, BOTH_TRIES);
+                    match marking.await {
+                        0 => Ok(()),
+                        failed => bail!("{failed} rooms could not be marked"),
                     }
-                    if failed > 0 {
-                        bail!("{failed} rooms could not be marked");
-                    }
-                    Ok(())
                 });
             }
             // Accepting an invitation.
@@ -1100,13 +1072,34 @@ impl Timelines {
     }
 }
 
+/// Does `pinning` (or takes a pin back), and tells what is pinned in the room then, or why it did
+/// not work.
+fn tell_pins(
+    events: crate::matrix::MatrixEventTx,
+    room_id: String,
+    pinning: impl Future<Output = Result<Vec<String>, String>>,
+) -> impl Future<Output = ()> {
+    let event = move |pinned| match pinned {
+        Ok(ids) => MatrixEvent::PinnedEvents { room_id, ids },
+        Err(err) => MatrixEvent::ActionFailed(err),
+    };
+    let panicked = Err("Could not update pinned message: unexpected error".to_owned());
+    answer("rooms::pin", events, event, panicked, pinning)
+}
+
 /// Tries once more to read a message that could not be decrypted: fetches its key
 /// from the key backup (if this device can use the backup) and has the SDK decrypt
 /// again.
 ///
 /// The SDK asks the user's other devices for a missing key by itself, once per
 /// session; matrix-sdk 0.21.0 offers no way to ask them again.
-async fn decrypt_again(timeline: &Timeline, event_id: &str) -> Result<crate::matrix::Retried> {
+///
+/// The key backup gets `within` for its answer.
+async fn decrypt_again(
+    timeline: &Timeline,
+    event_id: &str,
+    within: Duration,
+) -> Result<crate::matrix::Retried> {
     use matrix_sdk_ui::timeline::EncryptedMessage;
 
     use crate::matrix::Retried;
@@ -1122,11 +1115,11 @@ async fn decrypt_again(timeline: &Timeline, event_id: &str) -> Result<crate::mat
     };
     let room = timeline.room();
     let backups = room.client().encryption().backups();
-    // `Ok(false)`: this device has no access to a backup. An error is usual too: the
-    // backup does not have this key.
-    if let Err(err) = backups.download_room_key(room.room_id(), &session_id).await {
-        tracing::debug!(why = %logsafe::kind(&err), "no key from the backup");
-    }
+    key_from_backup(
+        backups.download_room_key(room.room_id(), &session_id),
+        within,
+    )
+    .await;
     timeline.retry_decryption([session_id]).await;
     // The answer shows in the timeline; it takes a moment.
     for _ in 0..15 {
@@ -1140,6 +1133,18 @@ async fn decrypt_again(timeline: &Timeline, event_id: &str) -> Result<crate::mat
         }
     }
     Ok(Retried::StillLocked)
+}
+
+/// Waits until the key backup's answer has come `within` that time, whatever it is: the key may
+/// be here without it. `Ok(false)` means that this device has no access to a backup, and an error is
+/// usual: the backup does not have this key.
+async fn key_from_backup(asking: impl Future<Output = matrix_sdk::Result<bool>>, within: Duration) {
+    let why = match rt::timeout(within, asking).await {
+        Ok(Ok(_)) => return,
+        Ok(Err(err)) => logsafe::kind(&err),
+        Err(_) => logsafe::TIMED_OUT,
+    };
+    tracing::debug!(%why, "no key from the backup");
 }
 
 const MAX_COMPLETION_MEMBERS: usize = 50_000;

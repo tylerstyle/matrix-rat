@@ -9,6 +9,36 @@ use crate::format::parse_with_mentions;
 use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
 use crate::paths::Paths;
 
+/// The browser gives no request up by itself, and the app says "opening" until it hears.
+#[tokio::test]
+async fn a_message_the_server_does_not_answer_for_is_not_waited_for() {
+    use crate::matrix::spaces::fake;
+
+    let server = fake::Server::answering(
+        serde_json::json!({ "join": { "!room:localhost": fake::joined(false, vec![]) } }),
+        Box::new(|request| {
+            let asked = ["/event/", "/context/"];
+            let silent = asked.iter().any(|asked| request.path.contains(asked));
+            silent.then_some(fake::Reply::Never)
+        }),
+    )
+    .await;
+    let client = fake::waiting_client(&server).await;
+    let room = client.get_room(matrix_sdk::ruma::room_id!("!room:localhost"));
+    let (_, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
+    let opening = super::around_message(
+        room.unwrap(),
+        matrix_sdk::ruma::owned_event_id!("$there"),
+        None,
+        ignored,
+        Duration::from_millis(300),
+    );
+    let opened = tokio::time::timeout(Duration::from_secs(20), opening).await;
+    let why = opened.expect("not answered").err();
+    let late = "Could not open the message: the server did not answer in time";
+    assert_eq!(why.as_deref(), Some(late));
+}
+
 /// The session's timelines, for a client of the stand-in server.
 pub(super) fn timelines_of(
     client: matrix_sdk::Client,

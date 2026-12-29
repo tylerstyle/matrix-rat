@@ -20,6 +20,7 @@ use super::first_room::View;
 use super::lanes::Lanes;
 use super::outbox::Outbox;
 use super::paging::Paging;
+use super::requests::{self, BOTH_TRIES};
 use super::safety::{IgnoredSet, is_ignored_in};
 use super::{MatrixEvent, drafts, threads};
 use crate::logsafe;
@@ -1107,7 +1108,8 @@ impl Timelines {
         }
 
         self.pending_open_event_gen = Some(generation);
-        let opening = around_message(room, parsed_event, thread_root, self.ignored.clone());
+        let ignored = self.ignored.clone();
+        let opening = around_message(room, parsed_event, thread_root, ignored, JUMP_WITHIN);
         self.event_opener = Some(rt::spawn(answer(
             "rooms::open_event",
             self.open_tx.clone(),
@@ -1437,12 +1439,30 @@ fn friendly_jump_message(msg: &str) -> String {
     }
 }
 
-/// The messages around `target`, and the thread they are of; or why it cannot be shown.
+/// How long a jump to a message may take: asking for it, for the messages around it and, in a
+/// thread, for the thread's own.
+const JUMP_WITHIN: Duration = BOTH_TRIES.saturating_mul(2);
+
+/// The messages around `target`, and the thread they are of; or why it cannot be shown, also if
+/// that takes longer than `within`.
+async fn around_message(
+    room: Room,
+    target: OwnedEventId,
+    thread_root: Option<String>,
+    ignored: watch::Receiver<IgnoredSet>,
+    within: Duration,
+) -> Result<(Arc<Timeline>, Option<String>), String> {
+    let opening = open_around(room, target, thread_root, ignored);
+    let opened = rt::timeout(within, opening).await;
+    opened.unwrap_or_else(|_| Err(requests::late("open the message")))
+}
+
+/// [`around_message`], for as long as it takes.
 ///
 /// The message is asked for before a timeline is opened at it: one that is not there, that the
 /// server withholds (MSC4406) or that is from an ignored user would leave a broken entry behind
 /// in the SDK's event cache.
-async fn around_message(
+async fn open_around(
     room: Room,
     target: OwnedEventId,
     thread_root: Option<String>,
