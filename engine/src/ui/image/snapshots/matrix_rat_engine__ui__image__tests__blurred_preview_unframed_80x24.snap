@@ -1,5 +1,5 @@
 ---
-source: engine/src/ui/image.rs
+source: engine/src/ui/image/tests.rs
 expression: window(&mut app).0
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Pictures ─────────────────────────────────────────╮"
