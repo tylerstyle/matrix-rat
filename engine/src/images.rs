@@ -32,6 +32,10 @@ mod store;
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 use std::io::Cursor;
 use std::sync::Arc;
+// The clock of a decoder's deadline. The worker of the terminal gives it as std's; the browser
+// has no such clock, and decodes here only to measure pictures.
+#[cfg(not(target_family = "wasm"))]
+use std::time::Instant;
 
 #[cfg(any(not(target_family = "wasm"), test))]
 use image::imageops::FilterType;
@@ -42,6 +46,8 @@ use matrix_sdk::ruma::events::room::MediaSource;
 
 use crate::model::{ImageInfo, ImageSource, MediaRef};
 use crate::platform::Platform;
+#[cfg(all(target_family = "wasm", any(test, feature = "bench-pictures")))]
+use crate::time::Instant;
 
 #[cfg(not(target_family = "wasm"))]
 pub use animation::prepare as prepare_animation;
@@ -715,7 +721,7 @@ pub fn decode(bytes: &[u8], max: (u32, u32)) -> Result<Decoded, String> {
 pub fn decode_within(
     bytes: &[u8],
     max: (u32, u32),
-    deadline: Option<std::time::Instant>,
+    deadline: Option<Instant>,
 ) -> Result<Decoded, String> {
     decode_with_limits_within(bytes, max, DecodeLimits::for_target(), deadline)
 }
@@ -1056,8 +1062,8 @@ fn jpeg_may_be_whole(scan_bytes: usize, width: u32, height: u32) -> bool {
 }
 
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
-fn deadline_expired(deadline: Option<std::time::Instant>) -> bool {
-    deadline.is_some_and(|limit| std::time::Instant::now() >= limit)
+fn deadline_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|limit| Instant::now() >= limit)
 }
 
 /// Number of read bytes/calls between clock checks in [`DeadlineCursor`].
@@ -1073,14 +1079,14 @@ const DEADLINE_CHECK_STRIDE: usize = 4096;
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 struct DeadlineCursor<'a> {
     inner: Cursor<&'a [u8]>,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<Instant>,
     /// Remaining read/seek budget before the next clock check (`0` checks immediately).
     until_check: usize,
 }
 
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 impl<'a> DeadlineCursor<'a> {
-    fn new(bytes: &'a [u8], deadline: Option<std::time::Instant>) -> Self {
+    fn new(bytes: &'a [u8], deadline: Option<Instant>) -> Self {
         Self {
             inner: Cursor::new(bytes),
             deadline,
@@ -1180,7 +1186,7 @@ fn decode_jpeg_scaled(
     bytes: &[u8],
     max: (u32, u32),
     decode_limits: DecodeLimits,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<Instant>,
 ) -> Result<Decoded, JpegScaledError> {
     let map_err = |err: jpeg_decoder::Error| {
         if matches!(&err, jpeg_decoder::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
@@ -1315,7 +1321,7 @@ fn decode_with_limits_within(
     bytes: &[u8],
     max: (u32, u32),
     decode_limits: DecodeLimits,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<Instant>,
 ) -> Result<Decoded, String> {
     if deadline_expired(deadline) {
         return Err(TIMED_OUT_REASON.to_owned());
@@ -1467,10 +1473,7 @@ pub fn decode_avatar(bytes: &[u8]) -> Result<Decoded, String> {
 
 /// [`decode_avatar`], stopping early once `deadline` has passed.
 #[cfg(any(not(target_family = "wasm"), test))]
-pub fn decode_avatar_within(
-    bytes: &[u8],
-    deadline: Option<std::time::Instant>,
-) -> Result<Decoded, String> {
+pub fn decode_avatar_within(bytes: &[u8], deadline: Option<Instant>) -> Result<Decoded, String> {
     // Larger than it is kept at, to leave enough of a non-square one for cutting.
     let decoded = decode_within(bytes, (AVATAR_PIXELS.0 * 4, AVATAR_PIXELS.1 * 4), deadline)?;
     let (width, height) = (decoded.pixels.width(), decoded.pixels.height());
