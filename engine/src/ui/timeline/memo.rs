@@ -642,6 +642,8 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
         send_lost,
         edit_error,
         delete_error,
+        reaction_error,
+        waits,
         held,
         shield,
         mentions,
@@ -760,6 +762,8 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
     send_lost.hash(h);
     edit_error.hash(h);
     delete_error.hash(h);
+    reaction_error.hash(h);
+    waits.hash(h);
     held.hash(h);
     shield.map(|shield| discriminant(&shield)).hash(h);
     match mentions {
@@ -1376,6 +1380,10 @@ mod tests {
         assert_eq!(world.step("a deletion not sent"), n - 1);
         world.at("c1").reactions[0].failed = true;
         assert_eq!(world.step("a reaction not sent"), n - 1);
+        world.at("c1").reaction_error = Some("not allowed in this room".into());
+        assert_eq!(world.step("why a reaction was not sent"), n - 1);
+        world.at("a1").waits.edit = true;
+        assert_eq!(world.step("an edit that waits"), n - 1);
         world.at("y1").state = SendState::Sending;
         assert_eq!(world.step("sending again"), n - 1);
         world.at("y1").held = true;

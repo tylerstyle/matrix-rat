@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod changes;
 mod memo;
 mod notes;
 mod receipts;
@@ -22,7 +24,9 @@ use crate::dates::Dates;
 use crate::highlight::Syntax;
 use crate::images::{EMOTE_CELLS, ImageStore, Slot};
 use crate::matrix::{EmoteCatalog, is_valid_mxc};
-use crate::model::{Message, MsgKind, Room, RoomKind, SendState, Shield, ThreadSummary};
+use crate::model::{
+    ChangesWaiting, Message, MsgKind, Room, RoomKind, SendState, Shield, ThreadSummary,
+};
 use crate::previews::{Preview, PreviewStore};
 use crate::rich::{self, Format, Rich, Segment};
 use crate::text::{line_width, truncate, width, wrap};
@@ -274,6 +278,11 @@ fn marker(message: &Message, repeated_shield: bool) -> Vec<(String, Role)> {
     if let Some(why) = &message.delete_error {
         parts.push((not_sent("deletion", why), Role::Error));
     }
+    if let Some(why) = &message.reaction_error {
+        parts.push((not_sent("reaction", why), Role::Error));
+    }
+    let waiting = message.waits.labels();
+    parts.extend(waiting.map(|label| (label.to_owned(), Role::Muted)));
     parts
 }
 
@@ -298,13 +307,16 @@ fn push_marker(
 ///
 /// When any part carries [`Role::Error`] (e.g. `"✕ not sent: …"` or a failed edit/delete
 /// reason), the marker wraps onto further rows at `body_width` so the full failure reason
-/// stays readable on narrow screens. Non-error badges stay on one truncated row.
+/// stays readable on narrow screens. So it does when a change of ours waits. Other badges stay
+/// on one truncated row.
 fn marker_lines(
     parts: Vec<(String, Role)>,
     body_width: usize,
     style: impl Fn(Role) -> Style,
 ) -> Vec<Line<'static>> {
-    if !parts.iter().any(|(_, role)| *role == Role::Error) {
+    let to_be_read =
+        |(part, role): &(String, Role)| *role == Role::Error || ChangesWaiting::is_label(part);
+    if !parts.iter().any(to_be_read) {
         let mut own = vec![Span::raw(INDENT)];
         let mut left = body_width;
         for (n, (part, role)) in parts.into_iter().enumerate() {

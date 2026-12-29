@@ -161,6 +161,7 @@ fn delivery(message: &Message) -> Vec<String> {
     if let Some(why) = &message.delete_error {
         lines.push(not_sent("Deletion", why));
     }
+    let refused = message.reactions.iter().filter(|r| r.failed).count();
     for reaction in message.reactions.iter().filter(|r| r.failed) {
         // The key is text the user chose; a custom emoji's is an address.
         let key = if reaction.key.trim_start().starts_with("mxc://") {
@@ -168,8 +169,14 @@ fn delivery(message: &Message) -> Vec<String> {
         } else {
             crate::text::truncate(&sanitize_line(&reaction.key), 20)
         };
-        lines.push(format!("Reaction {key}: not sent"));
+        // (Of several, only the first one's reason is known.)
+        let why = message.reaction_error.as_deref().filter(|_| refused == 1);
+        lines.push(not_sent(
+            &format!("Reaction {key}"),
+            why.unwrap_or_default(),
+        ));
     }
+    lines.extend(message.waits.labels().map(str::to_owned));
     if message.held {
         lines.push("Waiting for a failed change before it".to_owned());
     }

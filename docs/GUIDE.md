@@ -288,7 +288,8 @@ send after it in that room waits.**
 `Del` on a file that is still on its way cancels it. Only while matrix-rat is reading it do you have to wait
 until that is done.
 
-An edit, a deletion or a reaction can fail in the same way, also on somebody else's message.
+An edit, a deletion or a reaction can fail in the same way, also on somebody else's message. While one waits behind
+something with a `✕`, it says so (`◌ deletion waiting`): you see it already, the others do not.
 
 If your session ends for good while messages wait, because you signed it out from another device, say, they
 are not sent. After the next login with the same account, each text is a draft in its room or thread again.

@@ -3975,10 +3975,15 @@ async fn prepare_messages(
 /// again or discarded. Done on the whole list after [`Reuse`](super::convert::Reuse):
 /// whether a message is held depends on other items, and a message `Reuse` hands back
 /// unchanged must still follow them. Only what is loaded is seen.
+///
+/// The same goes for our changes to messages: those on their way wait only if something failed.
 fn mark_held(messages: &mut [crate::model::Message]) {
     let blocked = messages.iter().any(crate::model::Message::failed_any);
     for message in messages {
         message.held = blocked && message.own && message.state == crate::model::SendState::Sending;
+        if !blocked {
+            message.waits = crate::model::ChangesWaiting::default();
+        }
     }
 }
 
