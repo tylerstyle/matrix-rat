@@ -5,6 +5,7 @@
 //! `paste_picture.rs`, dropped files are in `attach.rs`.
 
 use super::focused::{Focused, LineTarget, Target};
+use super::kinds::TextKind;
 use crate::action::Pane;
 use crate::app::App;
 use crate::app::fs_query::{DropFileTarget, FsQuery, FsQueryKind, PendingDropFile};
@@ -28,6 +29,10 @@ pub(in crate::app) struct PasteTarget {
     pub(super) modal: Option<std::mem::Discriminant<Modal>>,
     pub(super) target: Target,
     pub(super) label: &'static str,
+    pub(super) kind: TextKind,
+    /// The page of the keys' window. The passphrase of an export and that of an import have the
+    /// same place there and the same name.
+    pub(super) keys_page: Option<std::mem::Discriminant<KeysStage>>,
     pub(super) room_id: Option<String>,
     pub(super) thread_open: bool,
 }
@@ -39,6 +44,8 @@ impl std::fmt::Debug for PasteTarget {
             .field("has_modal", &self.modal.is_some())
             .field("target", &self.target)
             .field("label", &self.label)
+            .field("kind", &self.kind)
+            .field("keys_page", &self.keys_page)
             .field("has_room", &self.room_id.is_some())
             .field("thread_open", &self.thread_open)
             .finish()
@@ -46,17 +53,13 @@ impl std::fmt::Debug for PasteTarget {
 }
 
 impl PasteTarget {
-    pub(in crate::app) fn is_composer(&self) -> bool {
-        matches!(self.target, Target::Composer { .. })
-    }
-
-    /// Whether a paste of `text` puts nothing there: blank text only means something in a
-    /// message.
+    /// Whether a paste of `text` puts nothing there. Blank text only means something in a message,
+    /// and in a password: that may be made of spaces ([`App::paste_into_line`]).
     pub(in crate::app) fn pastes_nothing(&self, text: &str) -> bool {
-        if self.is_composer() {
-            text.is_empty()
-        } else {
-            text.trim().is_empty()
+        match self.kind {
+            TextKind::Composer => text.is_empty(),
+            TextKind::RECOVERY_KEY | TextKind::Line(_) => text.trim().is_empty(),
+            TextKind::Secret { .. } => text.split(['\n', '\r']).all(str::is_empty),
         }
     }
 
@@ -79,7 +82,12 @@ impl App {
     /// reads (`OsRequest::ReadClipboard`).
     pub(in crate::app) fn current_paste_target(&self) -> Option<PasteTarget> {
         let (target, label) = self.field_in_focus()?;
+        let kind = self.text_focus()?.kind();
         let modal = self.modal.as_ref().map(std::mem::discriminant);
+        let keys_page = match &self.modal {
+            Some(Modal::Keys(popup)) => Some(std::mem::discriminant(&popup.stage)),
+            _ => None,
+        };
         let (room_id, thread_open) = if matches!(target, Target::Composer { .. }) {
             (self.room_id(), self.thread_open())
         } else {
@@ -89,6 +97,8 @@ impl App {
             modal,
             target,
             label,
+            kind,
+            keys_page,
             room_id,
             thread_open,
         })

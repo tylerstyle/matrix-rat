@@ -152,6 +152,22 @@ fn an_empty_first_line_is_no_secret_however_it_is_pasted() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A password may be made of spaces, a recovery key not.
+#[test]
+fn a_password_of_spaces_is_pasted_the_same_by_the_terminal_and_by_the_buttons() {
+    let mut wrong = Vec::new();
+    into_secrets(
+        |_| "\r\n   \n",
+        |what, case, there, _| {
+            let given = if case.kind == RECOVERY { "" } else { "   " };
+            if there.as_deref() != Some(given) {
+                wrong.push((what.to_owned(), there));
+            }
+        },
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A paste that puts nothing in says nothing new: the reason why the last try failed
 /// stays.
 #[test]
@@ -421,7 +437,7 @@ fn a_secret_for_a_field_that_waits_goes_nowhere() {
 /// password goes into no other field, and is not told.
 #[test]
 fn a_secret_that_comes_late_goes_into_no_other_field() {
-    let mut wrong = Vec::new();
+    let (mut wrong, mut same) = (Vec::new(), 0);
     for asked in lines().filter(|case| matches!(case.kind, TextKind::Secret { .. })) {
         for (at, now) in cases().into_iter().enumerate() {
             let (mut app, _commands) = demo();
@@ -436,9 +452,8 @@ fn a_secret_that_comes_late_goes_into_no_other_field() {
             };
             app.modal = None;
             (now.setup)(&mut app);
-            // (The same field, or the passphrase of the other file of keys.)
             if app.current_paste_target() == wanted {
-                assert!(matches!(now.kind, TextKind::Secret { .. }), "{}", now.label);
+                same += 1;
                 continue;
             }
             app.on_clipboard_paste(*id, LATE.to_owned());
@@ -448,5 +463,7 @@ fn a_secret_that_comes_late_goes_into_no_other_field() {
             }
         }
     }
+    let secrets = |case: &Case| matches!(case.kind, TextKind::Secret { .. });
+    assert_eq!(same, lines().filter(secrets).count(), "each is only itself");
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
