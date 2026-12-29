@@ -216,6 +216,12 @@ impl Read {
         self.people == other.people && self.by_the_sdk == other.by_the_sdk
     }
 
+    /// Whether the store can tell no more of the room as it is `now` than this has. (With the list
+    /// of members there may be more of them than were known without.)
+    fn is_all(&self, now: &Self) -> bool {
+        self.stands(now) && (self.whole || !now.whole)
+    }
+
     /// What is shown of the room now, but for the person in the list of direct chats.
     fn shows(&self) -> Known {
         let known = self.known.clone();
@@ -287,6 +293,8 @@ pub(super) struct Names {
     /// The rooms whose name is to be read when there is a place, in the order of the list. (Each
     /// is read as it is by then.)
     waiting: VecDeque<Room>,
+    /// The rooms that were read since [`Self::go_on`].
+    ended: Vec<OwnedRoomId>,
     reading: rt::JoinSet<(OwnedRoomId, Option<Read>)>,
 }
 
@@ -336,9 +344,7 @@ impl Names {
             let unsure =
                 |read: &Read| read.failed || (read.known.is_none() && now.whole) || bots(room) > 0;
             let again = told.contains(id) || (news && read.as_ref().is_some_and(unsure));
-            // (With the list of members there may be more of them than were known without.)
-            let done = |read: &Read| read.whole || !now.whole;
-            let wanted = again || !read.as_ref().is_some_and(done);
+            let wanted = again || !read.as_ref().is_some_and(|read| read.is_all(&now));
             if let Some(mut read) = read {
                 read.whole &= now.whole;
                 self.read.insert(id.to_owned(), read);
@@ -358,6 +364,16 @@ impl Names {
     /// Has the next names read, without a look at the other rooms: those that [`Self::told`]
     /// says, and what waits since [`Self::look`]. To be called when a name was read.
     pub fn go_on(&mut self, client: &Client, left: &LeftRooms) {
+        for id in std::mem::take(&mut self.ended) {
+            // Its members can have come while it was read, or others: then it is read again.
+            let Some(room) = client.get_room(&id) else {
+                continue;
+            };
+            let read = self.read.get(&id);
+            if Read::begun(&room).is_some_and(|now| !read.is_some_and(|read| read.is_all(&now))) {
+                self.again.insert(id);
+            }
+        }
         for id in std::mem::take(&mut self.again) {
             if self.asked.contains_key(&id) {
                 // What is being read can be older than that: it is read again afterwards.
@@ -415,6 +431,7 @@ impl Names {
             let before = self.read.get(&id).filter(|before| before.stands(&read));
             let before = before.map_or_else(|| Known::by_the_sdk(&read.by_the_sdk), Read::shows);
             found = before != read.shows();
+            self.ended.push(id.clone());
             self.read.insert(id, read);
         }
         // Whoever ended without an answer does not say for which room: that is known once
@@ -1190,6 +1207,29 @@ mod tests {
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The list of members comes while a name is read without it. What was read is old then, and
+    /// it is read again, also if nothing else changes any more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_is_read_again_when_the_members_came_while_it_was_read() {
+        let (_server, client) = two_rooms().await;
+        let chat = room(&client, CHAT);
+        let left = LeftRooms::default();
+        let mut names = Names::default();
+        let before = Read::begun(&chat).unwrap();
+        let id = chat.room_id().to_owned();
+        names.asked.insert(id.clone(), before.clone());
+        names.reading.spawn(async move { (id, Some(before)) });
+        chat.sync_members().await.unwrap();
+        names.look(std::iter::once(&*chat), true);
+        assert!(!reads(&mut names).await);
+        names.go_on(&client, &left);
+        assert!(reads(&mut names).await);
+        assert_eq!(names.of(&chat), "Bob Rat");
+        // Once is enough.
+        names.go_on(&client, &left);
+        assert!(names.asked.is_empty());
     }
 
     /// The whole worker again. While many rooms come in, the rooms are looked at when the list is
