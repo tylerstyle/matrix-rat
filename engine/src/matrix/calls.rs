@@ -21,7 +21,7 @@ use matrix_sdk::{Client, Room, RoomState};
 use tokio::sync::watch;
 
 use super::MatrixEvent;
-use super::answer::{Missed, answer_within};
+use super::answer::{Listener as _, Missed, answer_within};
 use super::direct::Door;
 use super::left::{LeftRooms, NoRoom, room_here};
 use super::notify::is_ignored;
@@ -390,13 +390,11 @@ impl Calls {
     pub(super) fn decline_call(&mut self, room_id: String, event_id: String) {
         while self.tasks.try_join_next().is_some() {}
         let room = room_here(&self.client, &self.left, &room_id);
+        if room.as_ref().is_err_and(|no| *no == NoRoom::NotAnId) {
+            return self.not_declined(room_id, event_id, no_call_there(NoRoom::NotAnId));
+        }
         let Ok(eid) = EventId::parse(&event_id) else {
-            let _ = self.events.send(MatrixEvent::CallDeclineResult {
-                room_id,
-                event_id,
-                result: Err("invalid event id".to_owned()),
-            });
-            return;
+            return self.not_declined(room_id, event_id, "invalid event id");
         };
         let stale = {
             let mut slot = lock(&self.active_decline);
@@ -407,16 +405,10 @@ impl Calls {
             }
         };
         drop_decline_watch(stale);
+        // Only now: the call is over here also where the account left the room meanwhile.
         let room = match room {
             Ok(room) => room,
-            Err(no) => {
-                let _ = self.events.send(MatrixEvent::CallDeclineResult {
-                    room_id,
-                    event_id,
-                    result: Err(no_call_there(no).to_owned()),
-                });
-                return;
-            }
+            Err(no) => return self.not_declined(room_id, event_id, no_call_there(no)),
         };
         let events = self.events.clone();
         let door = self.door.clone();
@@ -449,6 +441,15 @@ impl Calls {
             },
             async move { work.await.map_err(|()| "could not decline call") },
         ));
+    }
+
+    /// Tells `why` a call was not even tried to be declined.
+    fn not_declined(&self, room_id: String, event_id: String, why: &str) {
+        self.events.tell(MatrixEvent::CallDeclineResult {
+            room_id,
+            event_id,
+            result: Err(why.to_owned()),
+        });
     }
 
     pub(super) fn open_call_link(&mut self, room_id: String) {
@@ -512,6 +513,55 @@ mod tests {
 
     use super::*;
     use crate::matrix::{MatrixCmd, MatrixEvent};
+
+    /// The room is looked at before the call. What is no room at all says nothing of a call, so
+    /// this device goes on listening for whether it is declined elsewhere; a room that the account
+    /// left by now ends that.
+    #[tokio::test]
+    async fn a_call_declined_where_there_is_no_room_is_still_listened_for() {
+        use crate::matrix::spaces::fake;
+
+        const ROOM: &str = "!room:localhost";
+        let rooms = serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } });
+        let server = fake::Server::start(rooms).await;
+        let client = fake::client(&server).await;
+        let room = client.get_room(ROOM.try_into().unwrap()).unwrap();
+        let (events, mut said) = crate::matrix::matrix_event_channel();
+        let (_nobody, ignored) = watch::channel(IgnoredSet::default());
+        let settings = client.notification_settings().await;
+        let mut calls = Calls::new(
+            client,
+            events,
+            ignored,
+            LeftRooms::default(),
+            true,
+            settings,
+        );
+        let event_id = EventId::parse("$ring").unwrap();
+        let (guard, _declines) = room.subscribe_to_call_decline_events(&event_id);
+        let abort = rt::spawn(std::future::pending::<()>()).abort_handle();
+        *lock(&calls.active_decline) = Some(ActiveDeclineWatch {
+            event_id,
+            guard,
+            abort,
+        });
+        for (room, event, why, listens) in [
+            ("no room", "no event", "invalid room id", true),
+            ("no room", "$ring", "invalid room id", true),
+            (ROOM, "no event", "invalid event id", true),
+            ("!left:localhost", "$ring", "room is not joined", false),
+        ] {
+            calls.decline_call(room.to_owned(), event.to_owned());
+            match said.recv().await {
+                Some(MatrixEvent::CallDeclineResult { result, .. }) => {
+                    assert_eq!(result, Err(why.to_owned()), "{room} {event}");
+                }
+                other => panic!("{other:?}"),
+            }
+            let still = lock(&calls.active_decline).is_some();
+            assert_eq!(still, listens, "{room} {event}");
+        }
+    }
 
     #[test]
     fn rtc_notification_freshness_respects_skew_fallback_and_lifetime_cap() {
