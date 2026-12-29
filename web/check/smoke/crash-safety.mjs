@@ -100,8 +100,14 @@ export async function browserCrashSafety() {
           crashLoop: sessionStorage.getItem('mr.crash_loop') || '',
         };
       })()`);
-      await sleep(250);
-      const afterLocks = await tabA.eval(`navigator.locks.query().then((s) => (s.held || []).map((l) => l.name).sort())`);
+      // The browser gives the locks back a moment after the crash, later on a busy machine.
+      const crashedAt = Date.now();
+      let afterLocks = [];
+      await until(async () => {
+        afterLocks = await tabA.eval(`navigator.locks.query().then((s) => (s.held || []).map((l) => l.name).sort())`);
+        return !afterLocks.includes("mr.page") && !afterLocks.includes("mr.worker");
+      }, 5000);
+      const locksTook = Date.now() - crashedAt;
       // Second tab in the same browser context takes over immediately without hanging on mr.worker.
       const t0 = Date.now();
       tabB = await Page.open("crash-trap-b", pageUrl, 1280, 800, "dark", tabA.browserContextId);
@@ -120,7 +126,7 @@ export async function browserCrashSafety() {
         trapRes.secretDetached && trapRes.videoGone &&
         trapRes.resetHiddenNoSession && /^[0-9]+$/.test(trapRes.crashLoop) &&
         tabBStarted && tabBElapsed < 15000,
-        `before=${JSON.stringify(beforeLocks)}, after=${JSON.stringify(afterLocks)}, detached=${trapRes.audioDetached}, audio=${trapRes.audioPlayingBefore}->${trapRes.audioPausedAfter}, overlay=${trapRes.overlayShown}, storedMatch=${trapRes.stored === trapRes.noteText}, noCanary=${noCanary}, fieldGone=${trapRes.fieldGone}, sec=${trapRes.hadSecretBefore}/${JSON.stringify(trapRes.secretVal)}/detached=${trapRes.secretDetached}, videoGone=${trapRes.videoGone}, resetHidden=${trapRes.resetHiddenNoSession}, loop=${JSON.stringify(trapRes.crashLoop)}, tabB=${tabBStarted} (${tabBElapsed}ms)`);
+        `before=${JSON.stringify(beforeLocks)}, after=${JSON.stringify(afterLocks)} (${locksTook} ms), detached=${trapRes.audioDetached}, audio=${trapRes.audioPlayingBefore}->${trapRes.audioPausedAfter}, overlay=${trapRes.overlayShown}, storedMatch=${trapRes.stored === trapRes.noteText}, noCanary=${noCanary}, fieldGone=${trapRes.fieldGone}, sec=${trapRes.hadSecretBefore}/${JSON.stringify(trapRes.secretVal)}/detached=${trapRes.secretDetached}, videoGone=${trapRes.videoGone}, resetHidden=${trapRes.resetHiddenNoSession}, loop=${JSON.stringify(trapRes.crashLoop)}, tabB=${tabBStarted} (${tabBElapsed}ms)`);
     } finally {
       if (tabB) await tabB.close().catch(() => {});
       await tabA.close().catch(() => {});

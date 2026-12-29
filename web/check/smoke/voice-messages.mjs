@@ -1,7 +1,7 @@
 // Sound: playing voice and audio messages, and recording a voice message. The browser runs with a
 // made-up microphone (see smoke.sh).
 
-import { noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
+import { noted, ok, sessionUrl, sleep, until } from "./driver/run.mjs";
 import { waitEvent } from "./driver/devtools.mjs";
 import { WATCH_BLOB_URLS } from "./driver/watches.mjs";
 import { demoUrl, Page } from "./driver/page.mjs";
@@ -268,13 +268,18 @@ export async function playback() {
     await playPage.key("ArrowRight", "ArrowRight", 39);
     await playPage.key("ArrowRight", "ArrowRight", 39);
     const endState = await waitAudio(playPage, (s) => s.ended >= 1 && !s.src, 12000);
-    await sleep(300);
-    const endLine = await statusLine(playPage);
-    const endRow = await voiceRow(playPage);
+    let endLine = "";
+    let endRow = null;
+    let cleared = null;
+    await until(async () => {
+      endLine = await statusLine(playPage);
+      endRow = await voiceRow(playPage);
+      cleared = await audioState(playPage);
+      return endRow.idle && !barItem(endLine) && cleared.title === null && cleared.playback === "none";
+    }, 5000);
     ok("playback: at its end the app resets (the ▶ mark again, no playback item in the bar), the element lets its source go and the Blob URL is revoked",
       endState?.ended >= 1 && !endState?.src && endState?.oggRevoked === 1 && endRow.idle && !barItem(endLine),
       `ended=${endState?.ended} src=${endState?.src} revoked=${endState?.oggRevoked}/${endState?.oggMade} row=${JSON.stringify(endRow)} bar=${endLine.trim()}`);
-    const cleared = await audioState(playPage);
     ok("playback: the lock screen is cleared once it ended", cleared.title === null && cleared.playback === "none",
       `title=${cleared.title} state=${cleared.playback}`);
 

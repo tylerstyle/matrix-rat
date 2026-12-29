@@ -1,7 +1,11 @@
 // Emoji in the demo: the picker, big emoji in the messages, a phone's sheet.
 
-import { ok, sleep } from "./driver/run.mjs";
+import { ok, sleep, until } from "./driver/run.mjs";
 import { demoUrl, GRID, Page } from "./driver/page.mjs";
+
+// Whether the emoji window goes away. One that stays open is false.
+const emojiCloses = (page) =>
+  until(() => page.eval("document.getElementById('emoji-overlay')?.hidden === true"), 5000);
 
 // Desktop 1920x1080 emoji picker size cap + single-layer #backdrop dim
 // overlay (zero per-cell Modifier::DIM churn across background grid cells, zero steady-
@@ -139,7 +143,7 @@ export async function emojiPicker() {
     })`);
     await deskEmoji.key("Enter", "Enter", 13, 0, "\r");
     await sleep(120);
-    const closedByCancel = await deskEmoji.eval(`document.getElementById('emoji-overlay')?.hidden === true`);
+    const closedByCancel = await emojiCloses(deskEmoji);
     const afterCancelText = await deskEmoji.text();
     ok("S3 emoji-overlay: Enter on Cancel in React mode closes without sending a reaction",
       cancelInfo.label === "Cancel" && cancelInfo.activeId === "emoji-close" && closedByCancel && afterCancelText === beforeCancelText,
@@ -157,14 +161,13 @@ export async function emojiPicker() {
       return !!p && !p.hidden && p.querySelectorAll('[data-qr-slot]').length === 7;
     })()`);
     await deskEmoji.eval(`document.querySelector('#quick-react-pill [data-qr-slot="0"]')?.click()`);
-    await sleep(120);
-    const menuQrClosed = await deskEmoji.eval(`(() => {
+    const menuQrClosed = await until(() => deskEmoji.eval(`(() => {
       const p = document.getElementById('quick-react-pill');
       return !p || p.hidden;
-    })()`);
-    const reactedText = await deskEmoji.text();
+    })()`), 5000);
+    const reacted = await deskEmoji.waitText("👍", 5000);
     ok("quick-react pill: context menu floats pill above menu and clicking slot reacts and closes",
-      menuQrOk && menuQrClosed && reactedText.includes("👍"),
+      menuQrOk && menuQrClosed && reacted,
       `menuQrOk=${menuQrOk}, closed=${menuQrClosed}`);
 
     // 3. Desktop native #emoji-overlay: auto-focus search, flat search filter, restore
@@ -432,7 +435,7 @@ export async function emojiPicker() {
       await deskEmoji.key("Enter", "Enter", 13, 0, "\r");
       await sleep(120);
     }
-    const tileClosed = await deskEmoji.eval(`document.getElementById('emoji-overlay')?.hidden === true`);
+    const tileClosed = await emojiCloses(deskEmoji);
     const afterTileDraft = await draftBodyNow();
     ok("S3 emoji-overlay: tiles use tabindex=-1 and ArrowRight moves focus + selection so Enter picks the highlighted tile",
       tileSetup.allTabNeg && tileSetup.ok
@@ -466,8 +469,11 @@ export async function emojiPicker() {
     })()`);
     await deskEmoji.click(dimX, dimY);
     const palClosedByBackdropClick = await deskEmoji.waitGone("Command palette", 5000);
-    await sleep(100);
-    const palClosedBd = await backdropState();
+    let palClosedBd = null;
+    await until(async () => {
+      palClosedBd = await backdropState();
+      return palClosedBd?.hidden === true;
+    }, 5000);
 
     await deskEmoji.key("F3", "F3", 114);
     const lightOn = await deskEmoji.waitText("rat-light", 5000);
@@ -678,8 +684,7 @@ export async function emojiSheet() {
     await sleep(150);
     scrolledTab.scrollTop = await phoneEmoji.eval(`document.getElementById('emoji-scroll')?.scrollTop ?? -1`);
     await phoneEmoji.eval(`document.getElementById('emoji-close')?.click()`);
-    await sleep(120);
-    const closedByDone = await phoneEmoji.eval(`document.getElementById('emoji-overlay').hidden === true`);
+    const closedByDone = await emojiCloses(phoneEmoji);
     await phoneEmoji.key("e", "KeyE", 69, 1);
     await sleep(150);
     const reopenState = await phoneEmoji.eval(`(() => {
@@ -717,8 +722,7 @@ export async function emojiSheet() {
       };
     })()`);
     await phoneEmoji.eval(`document.getElementById('emoji-close')?.click()`);
-    await sleep(120);
-    const closedAgain = await phoneEmoji.eval(`document.getElementById('emoji-overlay').hidden === true`);
+    const closedAgain = await emojiCloses(phoneEmoji);
     ok("phone emoji sheet: opens unfocused (.mr-ep-sheet), portrait tabs fit, disables grid selection, scales in landscape, compose tap stays open, Done closes, reopen resets scrollTop, touch hover gated",
       openState.open && openState.sheet && !openState.searchFocused
         && openState.cellUserSelect === "none"
