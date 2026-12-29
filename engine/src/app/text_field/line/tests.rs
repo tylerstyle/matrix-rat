@@ -1,0 +1,71 @@
+use crate::app::fs_query::PendingKeysStat;
+use crate::app::inventory::{extra_sweep_fixtures, fixtures};
+use crate::app::text_field::focused::Focused;
+use crate::app::text_field::tests::cases::{cases, lines};
+use crate::app::text_field::tests::{demo, edit};
+use crate::devices::KeysStage;
+use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+use crate::modal::Modal;
+use crate::platform::Platform;
+
+/// What tells of the fields (`focused_text`) and what finds them (`line_mut`) are two lists of
+/// the same windows. In every window they speak of the same field, and a secret is one in both.
+#[test]
+fn the_field_that_is_told_is_the_one_that_is_changed() {
+    let mut told = 0;
+    let windows = fixtures().into_iter().chain(extra_sweep_fixtures());
+    let windows = windows
+        .map(|window| (window.name, window.setup))
+        .chain(cases().into_iter().map(|case| (case.label, case.setup)));
+    for (name, setup) in windows {
+        for platform in [Platform::Terminal, Platform::Browser] {
+            let (mut app, _commands) = demo();
+            app.set_platform(platform);
+            setup(&mut app);
+            told += usize::from(matches!(app.focused_text(), Some(Focused::Line { .. })));
+            assert_eq!(app.lost_line(), None, "{name}, {platform:?}");
+        }
+    }
+    assert!(told > 2 * cases().len(), "only {told} fields were seen");
+}
+
+/// While the file with the keys is looked at, neither its name nor its passphrase changes: the
+/// answer would be about another file. No key does it, so nothing else does.
+#[test]
+fn nothing_is_put_in_while_the_key_file_is_looked_at() {
+    let looking = || {
+        Some(PendingKeysStat {
+            id: 1,
+            started_at: crate::time::Instant::now(),
+            modal_gen: 0,
+            path: "keys.txt".into(),
+        })
+    };
+    let mut looked = 0;
+    for case in lines() {
+        let (mut app, _commands) = demo();
+        (case.setup)(&mut app);
+        let Some(Modal::Keys(popup)) = &app.modal else {
+            continue;
+        };
+        match popup.stage {
+            KeysStage::Export(_) => app.fs_queries.export_stat = looking(),
+            KeysStage::Import(_) => app.fs_queries.import_stat = looking(),
+            _ => continue,
+        }
+        looked += 1;
+        let what = case.label;
+        assert!(app.text_focus().is_none(), "{what}: a phone is offered it");
+        edit(&mut app, "by a phone", 0);
+        app.on_event(InputEvent::Paste("pasted".to_owned()));
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('7'),
+            KeyModifiers::NONE,
+        )));
+        app.fs_queries.export_stat = None;
+        app.fs_queries.import_stat = None;
+        let field = app.text_focus().expect(what);
+        assert_eq!(field.text(), case.text, "{what}");
+    }
+    assert_eq!(looked, 5);
+}

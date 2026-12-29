@@ -252,19 +252,24 @@ impl Digits {
     pub fn edit(&mut self, edit: impl FnOnce(&mut LineEdit) -> EditOutcome) -> EditOutcome {
         let outcome = edit(&mut self.field);
         if outcome.changed() {
-            self.error = None;
-            let kept: String = self
-                .field
-                .as_str()
-                .chars()
-                .filter(char::is_ascii_digit)
-                .take(Self::COUNT)
-                .collect();
-            if kept != self.field.as_str() {
-                self.field.set(kept);
-            }
+            self.changed();
         }
         outcome
+    }
+
+    /// Another text is in the field: only digits stay, and no more than two.
+    pub fn changed(&mut self) {
+        self.error = None;
+        let kept: String = self
+            .field
+            .as_str()
+            .chars()
+            .filter(char::is_ascii_digit)
+            .take(Self::COUNT)
+            .collect();
+        if kept != self.field.as_str() {
+            self.field.set(kept);
+        }
     }
 
     /// The number typed, once both digits are there.

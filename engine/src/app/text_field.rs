@@ -9,6 +9,7 @@ mod edit;
 mod focused;
 mod key_bar;
 mod kinds;
+mod line;
 mod paste;
 
 use focused::Focused;

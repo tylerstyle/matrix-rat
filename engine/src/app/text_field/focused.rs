@@ -600,7 +600,9 @@ impl App {
                 SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => None,
             },
             Modal::Keys(popup) => match &popup.stage {
-                KeysStage::Export(form) if form.request.is_none() => {
+                KeysStage::Export(form)
+                    if form.request.is_none() && self.fs_queries.export_stat.is_none() =>
+                {
                     let slot = form.focus;
                     let field = form.field(slot)?;
                     match slot {
@@ -623,7 +625,9 @@ impl App {
                         ),
                     }
                 }
-                KeysStage::Import(form) if form.request.is_none() => {
+                KeysStage::Import(form)
+                    if form.request.is_none() && self.fs_queries.import_stat.is_none() =>
+                {
                     let slot = form.focus;
                     let field = form.field(slot)?;
                     match slot {

@@ -154,13 +154,13 @@ fn login_edit_line_clears_error_when_text_changes() {
     app.modal = Some(Modal::Login(form));
     let target = LineTarget::Input(InputTarget::Login(0));
     // Editing to the existing value ("matrix.org") does not change the field.
-    let _ = app.edit_line(target, "matrix.org", 10);
+    let _ = app.edit_line(target, |field| field.set_text("matrix.org", 10));
     assert!(matches!(
         &app.modal,
         Some(Modal::Login(form)) if form.error.as_deref() == Some("Bad homeserver")
     ));
     // Changing the text clears the stale attempt error.
-    let _ = app.edit_line(target, "example.org", 11);
+    let _ = app.edit_line(target, |field| field.set_text("example.org", 11));
     match &app.modal {
         Some(Modal::Login(form)) => assert_eq!(form.error, None),
         other => panic!("expected login modal: {other:?}"),
@@ -170,7 +170,7 @@ fn login_edit_line_clears_error_when_text_changes() {
     app.modal = Some(Modal::Login(crate::modal::LoginForm::new(Some(
         "Session ended".to_owned(),
     ))));
-    let _ = app.edit_line(target, "example.org", 11);
+    let _ = app.edit_line(target, |field| field.set_text("example.org", 11));
     assert!(matches!(
         &app.modal,
         Some(Modal::Login(form)) if form.error.as_deref() == Some("Session ended")
@@ -179,7 +179,7 @@ fn login_edit_line_clears_error_when_text_changes() {
         crate::matrix::Hold::Keyring,
         "Keyring locked".to_owned(),
     )));
-    let _ = app.edit_line(target, "example.org", 11);
+    let _ = app.edit_line(target, |field| field.set_text("example.org", 11));
     assert!(matches!(
         &app.modal,
         Some(Modal::Login(form)) if form.error.as_deref() == Some("Keyring locked")

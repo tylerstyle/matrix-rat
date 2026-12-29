@@ -881,6 +881,26 @@ pub(in crate::app::text_field) fn cases() -> Vec<Case> {
         Case {
             setup: |app| {
                 let mut form = ImportForm::new();
+                form.path.set("old.txt");
+                form.focus = 0;
+                form.error = Some("no such file".into());
+                app.modal = keys(KeysStage::Import(form));
+            },
+            kind: IDENT,
+            label: "File",
+            text: "old.txt",
+            cursor: 7,
+            submit: "Next",
+            enter: EnterHint::Next,
+            typed: "keys.txt",
+            hook: Some(|app| {
+                matches!(&app.modal, Some(Modal::Keys(p))
+                    if matches!(&p.stage, KeysStage::Import(f) if f.error.is_none()))
+            }),
+        },
+        Case {
+            setup: |app| {
+                let mut form = ImportForm::new();
                 form.focus = 1;
                 form.error = Some("wrong".into());
                 app.modal = keys(KeysStage::Import(form));
@@ -895,6 +915,32 @@ pub(in crate::app::text_field) fn cases() -> Vec<Case> {
             hook: Some(|app| {
                 matches!(&app.modal, Some(Modal::Keys(p))
                     if matches!(&p.stage, KeysStage::Import(f) if f.error.is_none()))
+            }),
+        },
+        Case {
+            setup: |app| {
+                let key = crate::matrix::RecoveryKey::new("EsTx Test Key1".to_owned());
+                let mut shown = crate::recovery::ShownKey::new(key, false, false);
+                shown.save = Some(crate::recovery::SaveForm {
+                    path: LineEdit::from("key.txt"),
+                    focus: 0,
+                    request: None,
+                    error: Some("exists".into()),
+                });
+                app.modal = keys(KeysStage::Key(shown));
+            },
+            kind: IDENT,
+            label: "File",
+            text: "key.txt",
+            cursor: 7,
+            submit: "Save",
+            enter: EnterHint::Go,
+            typed: "key-2.txt",
+            hook: Some(|app| {
+                matches!(&app.modal, Some(Modal::Keys(p)) if matches!(
+                    &p.stage,
+                    KeysStage::Key(k) if k.save.as_ref().is_some_and(|save| save.error.is_none())
+                ))
             }),
         },
         Case {
@@ -1177,4 +1223,10 @@ pub(in crate::app::text_field) fn cases() -> Vec<Case> {
             }),
         },
     ]
+}
+
+/// The fields of the windows and the room list's filter: all but the message box, which is the
+/// first of the cases.
+pub(in crate::app::text_field) fn lines() -> impl Iterator<Item = Case> {
+    cases().into_iter().skip(1)
 }

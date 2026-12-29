@@ -29,6 +29,8 @@
 //! 11. A new recovery key can be read whole where its window has the rows for it and for a
 //!     button (two, where they do not fit beside each other); in a lower one it says that it
 //!     is cut.
+//! 12. The text field that has the keys, as it is told to a phone, is the one that a key, a
+//!     paste and a click change ([`App::lost_line`]).
 //!
 //! `STEPS=1` in the environment prints each step of a run as it is taken, and the frame in
 //! which a rule was broken or the last one, for a case the fuzzer found. All of it is the demo's and this
@@ -190,6 +192,7 @@ pub(crate) enum Rule {
     PaletteOpens,
     QuestionShown,
     KeyShown,
+    OneField,
 }
 
 /// A rule that did not hold.
@@ -302,6 +305,7 @@ pub(crate) fn check(data: &[u8]) {
         Rule::PaletteOpens => panic!("the palette did not open: {at}"),
         Rule::QuestionShown => panic!("a question is open and cannot be read: {at}"),
         Rule::KeyShown => panic!("a recovery key is cut: {at}"),
+        Rule::OneField => panic!("the field with the keys is not the one that changes: {at}"),
     }
 }
 
@@ -632,6 +636,10 @@ impl<'a> Run<'a> {
             return Ok(());
         }
         self.draw();
+        if let Some(target) = self.app.lost_line() {
+            let otherwise = "another field is changed, or none".to_owned();
+            self.broken(Rule::OneField, format!("{target:?}"), otherwise)?;
+        }
         self.rules()
     }
 
