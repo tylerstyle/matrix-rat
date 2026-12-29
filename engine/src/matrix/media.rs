@@ -42,7 +42,8 @@ use crate::rt::{self, JoinSet};
 /// Downloads running at the same time.
 const PARALLEL: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(60);
-const AVATAR_TIMEOUT: Duration = Duration::from_secs(20);
+/// For a picture of a room or person, or a custom emoji.
+const SMALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// A save into a folder goes on as long as data comes ([`Progress`]), up to
 /// [`files::SAVE_MAX`]: this is only a last bound, for a server that keeps sending
 /// forever. A day: 4 GB in it takes no more than 0.4 Mbit/s.
@@ -433,47 +434,24 @@ impl Media {
     /// `<img>` / `createImageBitmap`, never by Rust pixel decoders in wasm). `url` is its
     /// `mxc://` address.
     pub fn fetch_avatar(&self, url: String) {
-        let id = (format!("avatar {url}"), false);
-        let client = self.client.clone();
-        // Their own, smaller budget: slow room pictures must not hold up the pictures
-        // in the open chat.
-        let slots = self.avatar_slots.clone();
-        let of = url.clone();
-        #[cfg(not(target_family = "wasm"))]
-        let (event, work) = {
-            let event = move |result| MatrixEvent::Avatar { url, result };
-            let work = async move {
-                let slot = slots.acquire_owned().await.map_err(|_| FAILED.to_owned())?;
-                let decode_deadline = std::time::Instant::now().checked_add(AVATAR_TIMEOUT);
-                let loading = load_avatar(&client, &of, decode_deadline, slot);
-                let loaded = rt::timeout(AVATAR_TIMEOUT, loading).await;
-                loaded.unwrap_or_else(|_| Err(FAILED.to_owned()))
-            };
-            (event, work)
+        self.fetch_small(Small::Avatar, url);
+    }
+
+    /// Fetches a picture that is known by its address alone.
+    fn fetch_small(&self, small: Small, url: String) {
+        let (label, slots) = match small {
+            Small::Avatar => ("media::avatar", &self.avatar_slots),
+            Small::Emote => ("media::emote", &self.emote_slots),
         };
-        #[cfg(target_family = "wasm")]
-        let (event, work) = {
-            let event = move |loaded: Result<BrowserAvatarPayload, String>| match loaded {
-                Ok(payload) => MatrixEvent::AvatarBytes {
-                    url,
-                    bytes: payload.bytes,
-                    mime: payload.mime,
-                    original: payload.original,
-                },
-                Err(reason) => MatrixEvent::Avatar {
-                    url,
-                    result: Err(reason),
-                },
-            };
-            let work = async move {
-                let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
-                let loading = load_avatar_browser(&client, &of);
-                let loaded = rt::timeout(AVATAR_TIMEOUT, loading).await;
-                loaded.unwrap_or_else(|_| Err(FAILED.to_owned()))
-            };
-            (event, work)
+        let id = (format!("{label} {url}"), false);
+        let (client, slots, of) = (self.client.clone(), slots.clone(), url.clone());
+        let work = async move {
+            let slot = slots.acquire_owned().await.map_err(|_| FAILED.to_owned())?;
+            let loaded = rt::timeout(SMALL_TIMEOUT, load_small(&client, small, &of, slot)).await;
+            loaded.unwrap_or_else(|_| Err(FAILED.to_owned()))
         };
-        self.once("media::avatar", id, event, Err(FAILED.to_owned()), work);
+        let event = move |loaded| small.event(url, loaded);
+        self.once(label, id, event, Err(FAILED.to_owned()), work);
     }
 
     /// Fetches the whole file of a picture that moves and prepares its frames; the outcome
@@ -573,47 +551,7 @@ impl Media {
             });
             return;
         }
-        let id = (format!("emote {url}"), false);
-        let client = self.client.clone();
-        // Their own budget, like room pictures: a screen of new emoji must not hold up
-        // the pictures in the chat or the room list.
-        let slots = self.emote_slots.clone();
-        let of = url.clone();
-        #[cfg(not(target_family = "wasm"))]
-        let (event, work) = {
-            let event = move |result| MatrixEvent::EmotePicture { url, result };
-            let work = async move {
-                let slot = slots.acquire_owned().await.map_err(|_| FAILED.to_owned())?;
-                let decode_deadline = std::time::Instant::now().checked_add(AVATAR_TIMEOUT);
-                let loading = load_emote(&client, &of, decode_deadline, slot);
-                let loaded = rt::timeout(AVATAR_TIMEOUT, loading).await;
-                loaded.unwrap_or_else(|_| Err(FAILED.to_owned()))
-            };
-            (event, work)
-        };
-        #[cfg(target_family = "wasm")]
-        let (event, work) = {
-            let event = move |loaded: Result<BrowserAvatarPayload, String>| match loaded {
-                Ok(payload) => MatrixEvent::EmoteBytes {
-                    url,
-                    bytes: payload.bytes,
-                    mime: payload.mime,
-                    original: payload.original,
-                },
-                Err(reason) => MatrixEvent::EmotePicture {
-                    url,
-                    result: Err(reason),
-                },
-            };
-            let work = async move {
-                let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
-                let loading = load_emote_browser(&client, &of);
-                let loaded = rt::timeout(AVATAR_TIMEOUT, loading).await;
-                loaded.unwrap_or_else(|_| Err(FAILED.to_owned()))
-            };
-            (event, work)
-        };
-        self.once("media::emote", id, event, Err(FAILED.to_owned()), work);
+        self.fetch_small(Small::Emote, url);
     }
 
     /// Downloads a file (decrypting it if needed) and either writes it into a folder
@@ -1654,106 +1592,149 @@ async fn load_browser_anim(
     })
 }
 
-/// Header-verified compressed avatar bytes for browser-native `<img>` / `createImageBitmap`
-/// rendering (zero Rust pixel decoding in wasm).
+/// A small picture that is known by its address alone, and shown wherever that stands.
+#[derive(Clone, Copy)]
+enum Small {
+    /// Of a room or a person: cut to a square.
+    Avatar,
+    /// A custom emoji: scaled rather than cut, so a wide one stays whole.
+    Emote,
+}
+
+/// What is made of a small picture: natively its pixels.
+#[cfg(not(target_family = "wasm"))]
+type SmallPicture = Decoded;
+/// In the browser its file, which the browser decodes itself, in an `<img>` or by
+/// `createImageBitmap`: only its beginning was looked at here.
+#[cfg(target_family = "wasm")]
+type SmallPicture = BrowserSmall;
+
 #[cfg(any(target_family = "wasm", test))]
-struct BrowserAvatarPayload {
+struct BrowserSmall {
     bytes: Vec<u8>,
     mime: &'static str,
     original: (u32, u32),
 }
 
+impl Small {
+    fn thumbnail(self) -> Thumb {
+        match self {
+            Self::Avatar => Thumb::crop(AVATAR_PIXELS),
+            Self::Emote => Thumb::scale(EMOTE_PIXELS),
+        }
+    }
+
+    /// The most bytes one may have, its thumbnail as well as its file.
+    fn limit(self) -> u64 {
+        match self {
+            Self::Avatar => AVATAR_DOWNLOAD,
+            Self::Emote => EMOTE_DOWNLOAD,
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn decode(self, bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Decoded, String> {
+        match self {
+            Self::Avatar => images::decode_avatar_within(bytes, deadline),
+            Self::Emote => images::decode_within(bytes, EMOTE_PIXELS, deadline),
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn event(self, url: String, result: Result<SmallPicture, String>) -> MatrixEvent {
+        match self {
+            Self::Avatar => MatrixEvent::Avatar { url, result },
+            Self::Emote => MatrixEvent::EmotePicture { url, result },
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn event(self, url: String, result: Result<SmallPicture, String>) -> MatrixEvent {
+        match (self, result) {
+            (
+                Self::Avatar,
+                Ok(BrowserSmall {
+                    bytes,
+                    mime,
+                    original,
+                }),
+            ) => MatrixEvent::AvatarBytes {
+                url,
+                bytes,
+                mime,
+                original,
+            },
+            (
+                Self::Emote,
+                Ok(BrowserSmall {
+                    bytes,
+                    mime,
+                    original,
+                }),
+            ) => MatrixEvent::EmoteBytes {
+                url,
+                bytes,
+                mime,
+                original,
+            },
+            (Self::Avatar, Err(reason)) => MatrixEvent::Avatar {
+                url,
+                result: Err(reason),
+            },
+            (Self::Emote, Err(reason)) => MatrixEvent::EmotePicture {
+                url,
+                result: Err(reason),
+            },
+        }
+    }
+}
+
+/// The bytes of a small picture: a thumbnail of the server's, or the file itself where the
+/// server has none.
+async fn download_small(client: &Client, small: Small, url: &str) -> Result<Vec<u8>, String> {
+    let source = MediaSource::Plain(<&MxcUri>::from(url).to_owned());
+    let got = match get(client, &source, Some(small.thumbnail()), small.limit()).await {
+        Err(Refused::Failed | Refused::Busy) => get(client, &source, None, small.limit()).await,
+        // (A thumbnail over the limit means the file is too: no second try.)
+        got => got,
+    };
+    got.map_err(|refused| refused.reason())
+}
+
+/// Keeps `slot` until it is decoded, also if nobody waits any more.
+#[cfg(not(target_family = "wasm"))]
+async fn load_small(
+    client: &Client,
+    small: Small,
+    url: &str,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) -> Result<SmallPicture, String> {
+    let deadline = std::time::Instant::now().checked_add(SMALL_TIMEOUT);
+    let bytes = download_small(client, small, url).await?;
+    spawn_blocking_holding_slot(slot, move || small.decode(&bytes, deadline))
+        .await
+        .map_err(|_| FAILED.to_owned())?
+}
+
+#[cfg(target_family = "wasm")]
+async fn load_small(
+    client: &Client,
+    small: Small,
+    url: &str,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+) -> Result<SmallPicture, String> {
+    checked_small(download_small(client, small, url).await?)
+}
+
+/// Reads the beginning of a small picture and nothing more of it.
 #[cfg(any(target_family = "wasm", test))]
-fn validate_browser_avatar(bytes: Vec<u8>) -> Result<BrowserAvatarPayload, String> {
+fn checked_small(bytes: Vec<u8>) -> Result<BrowserSmall, String> {
     let header = images::check_browser_avatar_header(&bytes)?;
-    Ok(BrowserAvatarPayload {
+    Ok(BrowserSmall {
         bytes,
         mime: header.mime,
         original: header.oriented_dimensions,
     })
-}
-
-/// Downloads a square avatar thumbnail (or the file itself where the server has none)
-/// under [`AVATAR_DOWNLOAD`].
-async fn download_avatar_bytes(client: &Client, url: &str) -> Result<Vec<u8>, String> {
-    let source = MediaSource::Plain(<&MxcUri>::from(url).to_owned());
-    let thumb = Some(Thumb::crop(AVATAR_PIXELS));
-    match get(client, &source, thumb, AVATAR_DOWNLOAD).await {
-        Ok(bytes) => Ok(bytes),
-        // A thumbnail over the limit means the file is too: no second try.
-        Err(refused @ (Refused::TooLarge(_) | Refused::LargerThanDeclared { .. })) => {
-            Err(refused.reason())
-        }
-        Err(Refused::Failed | Refused::Busy) => get(client, &source, None, AVATAR_DOWNLOAD)
-            .await
-            .map_err(|refused| refused.reason()),
-    }
-}
-
-/// A square thumbnail from the server; the file itself where the server has none.
-#[cfg(not(target_family = "wasm"))]
-async fn load_avatar(
-    client: &Client,
-    url: &str,
-    decode_deadline: Option<std::time::Instant>,
-    slot: tokio::sync::OwnedSemaphorePermit,
-) -> Result<Decoded, String> {
-    let bytes = download_avatar_bytes(client, url).await?;
-    spawn_blocking_holding_slot(slot, move || {
-        images::decode_avatar_within(&bytes, decode_deadline)
-    })
-    .await
-    .map_err(|_| FAILED.to_owned())?
-}
-
-/// Browser avatar fetch: verifies only the image header (`imagesize`, no Rust pixel decode)
-/// so the browser decodes the compressed bytes natively off wasm linear memory.
-#[cfg(target_family = "wasm")]
-async fn load_avatar_browser(client: &Client, url: &str) -> Result<BrowserAvatarPayload, String> {
-    let bytes = download_avatar_bytes(client, url).await?;
-    validate_browser_avatar(bytes)
-}
-
-/// Downloads a custom emoji thumbnail (scaled rather than cropped so a wide one stays
-/// whole), falling back to the file itself under [`EMOTE_DOWNLOAD`] where the server has
-/// none.
-async fn download_emote_bytes(client: &Client, url: &str) -> Result<Vec<u8>, String> {
-    let source = MediaSource::Plain(<&MxcUri>::from(url).to_owned());
-    let thumb = Some(Thumb::scale(EMOTE_PIXELS));
-    match get(client, &source, thumb, EMOTE_DOWNLOAD).await {
-        Ok(bytes) => Ok(bytes),
-        Err(refused @ (Refused::TooLarge(_) | Refused::LargerThanDeclared { .. })) => {
-            Err(refused.reason())
-        }
-        Err(Refused::Failed | Refused::Busy) => get(client, &source, None, EMOTE_DOWNLOAD)
-            .await
-            .map_err(|refused| refused.reason()),
-    }
-}
-
-/// A custom emoji: a thumbnail from the server, scaled rather than cut so a wide one
-/// stays whole; the file itself (under the same limit) where the server has none.
-#[cfg(not(target_family = "wasm"))]
-async fn load_emote(
-    client: &Client,
-    url: &str,
-    decode_deadline: Option<std::time::Instant>,
-    slot: tokio::sync::OwnedSemaphorePermit,
-) -> Result<Decoded, String> {
-    let bytes = download_emote_bytes(client, url).await?;
-    spawn_blocking_holding_slot(slot, move || {
-        images::decode_within(&bytes, EMOTE_PIXELS, decode_deadline)
-    })
-    .await
-    .map_err(|_| FAILED.to_owned())?
-}
-
-/// Browser custom emoji fetch: verifies only the image header (`imagesize`, no Rust pixel
-/// decode) so the browser decodes compressed bytes natively off wasm linear memory.
-#[cfg(target_family = "wasm")]
-async fn load_emote_browser(client: &Client, url: &str) -> Result<BrowserAvatarPayload, String> {
-    let bytes = download_emote_bytes(client, url).await?;
-    validate_browser_avatar(bytes)
 }
 
 /// Why a download was given up.
@@ -5373,7 +5354,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_browser_avatar_checks_header_without_decoding_pixels() {
+    fn a_small_picture_of_the_browser_is_checked_by_its_beginning() {
         // Minimal valid 96×96 PNG header (IHDR only, truncated before IDAT — a full pixel
         // decoder would fail, proving only header validation runs for browser avatars).
         let mut hdr = Vec::new();
@@ -5385,22 +5366,22 @@ mod tests {
         hdr.extend_from_slice(&[8, 6, 0, 0, 0]);
         hdr.extend_from_slice(&[0; 4]);
 
-        let ok = validate_browser_avatar(hdr.clone()).expect("header-only PNG accepted");
+        let ok = checked_small(hdr.clone()).expect("header-only PNG accepted");
         assert_eq!(ok.mime, "image/png");
         assert_eq!(ok.original, (96, 96));
         assert_eq!(ok.bytes, hdr);
 
         // Non-image junk and decompression-bomb headers (e.g. 7000×7000 PNG = 49 MP,
         // `images H1`) are rejected at the header before any browser decode runs.
-        assert!(validate_browser_avatar(b"not an image".to_vec()).is_err());
+        assert!(checked_small(b"not an image".to_vec()).is_err());
         let mut bomb = hdr.clone();
         bomb[16..20].copy_from_slice(&7_000u32.to_be_bytes());
         bomb[20..24].copy_from_slice(&7_000u32.to_be_bytes());
-        assert!(validate_browser_avatar(bomb).is_err());
+        assert!(checked_small(bomb).is_err());
         let mut huge = hdr;
         huge[16..20].copy_from_slice(&20_000u32.to_be_bytes());
         huge[20..24].copy_from_slice(&20_000u32.to_be_bytes());
-        assert!(validate_browser_avatar(huge).is_err());
+        assert!(checked_small(huge).is_err());
     }
 
     #[cfg(not(target_family = "wasm"))]
