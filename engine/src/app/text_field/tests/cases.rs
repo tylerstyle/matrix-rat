@@ -478,6 +478,23 @@ pub(in crate::app::text_field) fn cases() -> Vec<Case> {
             typed: "@bob",
             hook: Some(|app| app.user_search_gen > 0),
         },
+        // The first message, written while the chat is being made.
+        Case {
+            setup: |app| {
+                let popup = new_popup(app, NewStage::Direct);
+                popup.user.set("@bob:example.org");
+                popup.message.set("Hello");
+                popup.busy = Some("Starting the chat…");
+            },
+            kind: TextKind::Composer,
+            label: "Message",
+            text: "Hello",
+            cursor: 5,
+            submit: "Send",
+            enter: EnterHint::Send,
+            typed: "Hello Bob",
+            hook: None,
+        },
         // With a person picked from the search, Enter takes that person.
         Case {
             setup: |app| picked_person(new_popup(app, NewStage::Direct)),
