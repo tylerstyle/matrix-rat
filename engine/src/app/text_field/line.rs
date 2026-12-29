@@ -9,7 +9,8 @@ use super::focused::LineTarget;
 use super::{TextKind, focused::Focused};
 use crate::app::{App, thread_list};
 use crate::devices::{KeysStage, SessionStage};
-use crate::lineedit::{EditOutcome, LineEdit};
+use crate::input::{KeyCode, KeyModifiers};
+use crate::lineedit::{EditKeys, EditOutcome, LineEdit};
 use crate::manage::{InfoRow, NewPopup, RoomSetting, SettingSubview, Stage as NewStage};
 use crate::modal::{Modal, ReportForm};
 use crate::people::OwnProfilePopup;
@@ -40,6 +41,17 @@ impl App {
             self.line_changed(target);
         }
         outcome
+    }
+
+    /// A key for the field `target`, with every chord that edits a line. (A window that keeps some
+    /// of these for itself calls [`Self::edit_line`].)
+    pub(in crate::app) fn type_in(
+        &mut self,
+        target: impl Into<LineTarget>,
+        code: KeyCode,
+        mods: KeyModifiers,
+    ) -> EditOutcome {
+        self.edit_line(target, |field| field.handle_key(code, mods, EditKeys::FULL))
     }
 
     /// The field `target`, while it takes text. `None` when its window or its page is not open,

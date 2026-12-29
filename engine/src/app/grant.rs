@@ -5,11 +5,11 @@ use super::App;
 use crate::devices::{Click, SessionStage};
 use crate::grant::{Grant, Modules, Refusal, Step, may_try_again};
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::EditKeys;
 use crate::matrix::{
     DeviceTrust, DevicesCmd, GrantEnd, GrantStep, GrantSupport, Identity, MatrixCmd,
 };
 use crate::modal::Modal;
+use crate::ui::hit::InputTarget;
 use crate::verify::Standing;
 
 /// The buttons under the approval address, in their order.
@@ -222,10 +222,8 @@ impl App {
             return;
         };
         let armed = grant.armed();
-        if let Some(digits) = grant.digits_mut()
-            && code != KeyCode::Enter
-        {
-            digits.edit(|field| field.handle_key(code, mods, EditKeys::FULL));
+        if grant.digits().is_some() && code != KeyCode::Enter {
+            self.type_in(InputTarget::Devices(0), code, mods);
             return;
         }
         let new_code = match &grant.step {

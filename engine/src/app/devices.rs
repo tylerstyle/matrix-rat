@@ -7,13 +7,14 @@ use crate::devices::{
     check_passphrase, key_file_path, label, no_recovery_key_reason, wants_recovery_key,
 };
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::{EditKeys, LineEdit};
+use crate::lineedit::LineEdit;
 use crate::matrix::{
     DeviceTrust, DevicesCmd, DevicesEvent, MatrixCmd, Retried, SessionTrust, SignOutOutcome,
     VerifyCmd,
 };
 use crate::modal::{Modal, RecoveryForm};
 use crate::model::{ItemRef, MsgKind};
+use crate::ui::hit::InputTarget;
 use crate::verify::{Standing, VerifyPopup, keys_missing};
 
 /// A pasted recovery key as its field, which has one line, takes it. Copied from where it
@@ -359,9 +360,7 @@ impl App {
                     _ if rename.request.is_some() => None,
                     KeyCode::Enter => Some(Click::Confirm),
                     _ => {
-                        if rename.name.handle_key(code, mods, EditKeys::FULL).changed() {
-                            rename.error = None;
-                        }
+                        self.type_in(InputTarget::Devices(0), code, mods);
                         None
                     }
                 }
@@ -375,11 +374,7 @@ impl App {
                     _ if sign_out.request.is_some() => None,
                     KeyCode::Enter if sign_out.typing() => Some(Click::Confirm),
                     _ if sign_out.typing() => {
-                        if let Some(password) = &mut sign_out.password
-                            && password.handle_key(code, mods, EditKeys::FULL).changed()
-                        {
-                            sign_out.error = None;
-                        }
+                        self.type_in(InputTarget::Devices(0), code, mods);
                         None
                     }
                     KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
@@ -833,27 +828,7 @@ impl App {
             KeyCode::Enter => Some(Click::Confirm),
             _ => {
                 let slot = *focus;
-                let typed = |field: Option<&mut LineEdit>| {
-                    field
-                        .is_some_and(|field| field.handle_key(code, mods, EditKeys::FULL).changed())
-                };
-                #[warn(clippy::wildcard_enum_match_arm)]
-                match &mut popup.stage {
-                    KeysStage::Export(form) => {
-                        if typed(form.field_mut(slot)) {
-                            form.error = None;
-                        }
-                    }
-                    KeysStage::Import(form) => {
-                        if typed(form.field_mut(slot)) {
-                            form.error = None;
-                        }
-                    }
-                    KeysStage::Status
-                    | KeysStage::SetUp(_)
-                    | KeysStage::Key(_)
-                    | KeysStage::Catch(_) => {}
-                }
+                self.type_in(InputTarget::Devices(slot), code, mods);
                 None
             }
         };
