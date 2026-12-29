@@ -116,6 +116,9 @@ mod video_poster_dom;
 mod voice_dom;
 
 #[cfg(test)]
+mod held;
+
+#[cfg(test)]
 mod ratzilla_tests {
     use ratzilla::ratatui::{
         buffer::Cell,

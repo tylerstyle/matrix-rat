@@ -113,20 +113,7 @@ impl Shell {
             app.set_browser_animation_limit(bitmaps::browser_anim_file_limit(coarse));
             before != bar_visible
         });
-        let evicted = if let Ok(mut store) = self.bitmaps.try_borrow_mut() {
-            let evicted = store.set_anim_limits(coarse);
-            if !evicted.is_empty()
-                && let Ok(mut pictures) = self.pictures.try_borrow_mut()
-            {
-                pictures.release_anim_ids(&evicted, &mut store);
-            }
-            evicted
-        } else {
-            Vec::new()
-        };
-        if !evicted.is_empty() {
-            self.run(Work::BrowserAnimEvicted(evicted));
-        }
+        self.change_anims(|store| store.set_anim_limits(coarse));
         let was_overlay = self.field.is_overlay();
         let field_layout_changed = self
             .field

@@ -146,5 +146,5 @@ export function throwaway(prefix) {
       await api("POST", "logout/all", auth.access_token, {}).catch(() => {});
     }
   };
-  return { mark, pass, api, need, register, login, loginOnPhone, inPage, close };
+  return { mark, pass, origin: homeserver, api, need, register, login, loginOnPhone, inPage, close };
 }

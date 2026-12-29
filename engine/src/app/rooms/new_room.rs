@@ -544,11 +544,11 @@ impl App {
         }
     }
 
-    pub fn dir_search_debounce_deadline(&self) -> Option<Instant> {
+    pub(in crate::app) fn dir_search_deadline(&self) -> Option<Instant> {
         search_debounce_deadline(self.dir_search_debounce)
     }
 
-    pub fn tick_dir_search(&mut self) {
+    pub(in crate::app) fn tick_dir_search(&mut self) {
         if take_due_search_debounce(&mut self.dir_search_debounce) {
             self.dispatch_armed_dir_search();
         }
