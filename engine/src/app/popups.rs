@@ -1,7 +1,7 @@
 //! The one window over the chat (`Modal`): opening it, closing it by a step back, and which window
-//! a key goes to. What each window does with the key stands in the file of its subject; what
-//! they hold is in `modal.rs`, and they are drawn in `ui/modal.rs`. With them stands the short
-//! wait before a search that is typed there is asked of the server.
+//! a key goes to. What each window does with the key stands in the file of its subject; what they
+//! hold is in `modal.rs` and `modal/`, and they are drawn in `ui/modal.rs`. With them stands the
+//! short wait before a search that is typed there is asked of the server.
 
 use std::time::Duration;
 
