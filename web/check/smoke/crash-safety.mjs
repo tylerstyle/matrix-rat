@@ -1,7 +1,7 @@
 // What a tab that crashed, froze or stopped lets go of: microphone and sound, its locks, its syncs,
 // so that the next tab can start. And how a session gets out of a damaged cache.
 
-import { consoleLines, info, noted, ok, pageUrl, sessionUrl, sleep } from "./driver/run.mjs";
+import { consoleLines, info, noted, ok, pageUrl, sessionUrl, sleep, until } from "./driver/run.mjs";
 import { demoUrl, Page } from "./driver/page.mjs";
 import { afterLogin, isSyncedScreen, logInOn } from "./driver/login.mjs";
 import { createRoom, sendMessage } from "./driver/server.mjs";
@@ -879,6 +879,25 @@ export async function browserCrashSafety() {
         return set.apply(this, arguments);
       };
     })()`;
+    // `tab` goes to an empty page: what its exit left in the storage, as `other` sees it. Under
+    // load the page that goes may hear of it well after `navigate` is back, so this waits for the
+    // keys to go; one that stays is in the answer. The word in smoke.gate goes first: an earlier
+    // stop has left one there as well.
+    const exitOf = async (tab, other) => {
+      await other.eval("localStorage.removeItem('smoke.gate')");
+      await tab.navigate("about:blank");
+      const from = Date.now();
+      let keys = null;
+      const gone = await until(async () => {
+        keys = await other.eval(`(() => ({
+          owner: localStorage.getItem('mr.tab_owner'),
+          bus: localStorage.getItem('mr.tab_bus'),
+          gate: localStorage.getItem('smoke.gate'),
+        }))()`);
+        return keys.owner === null && keys.bus === null && keys.gate !== null;
+      }, 5000);
+      return { ...keys, took: `${gone ? "gone" : "not gone"} after ${Date.now() - from} ms` };
+    };
     const noLockA = await Page.open("crash-nolocks-a", "", 1280, 800);
     let noLockB = null;
     let over = null;
@@ -905,13 +924,7 @@ export async function browserCrashSafety() {
         "Tab A stopped via BroadcastChannel steal", 15000);
       const tabBReady = await noLockB.waitText("Log in to Matrix", 30000);
       // A normal page exit (`pagehide`) removes mr.tab_owner and mr.tab_bus!
-      await noLockB.navigate("about:blank");
-      await sleep(200);
-      const keysAfterExit = await noLockA.eval(`(() => ({
-        owner: localStorage.getItem('mr.tab_owner'),
-        bus: localStorage.getItem('mr.tab_bus'),
-        gate: localStorage.getItem('smoke.gate'),
-      }))()`);
+      const keysAfterExit = await exitOf(noLockB, noLockA);
       ok("browser-crash-safety: A1-8/L1/Nit5 navigator.locks=undefined keeps one-tab warning, heartbeats mr.tab_owner, hands off cleanly, and cleans keys on exit once nothing new is written",
         tabAReady && fallbackLogsAfter > fallbackLogsBefore &&
         tabAState.barNote === "Open matrix-rat in one tab only" &&
@@ -933,10 +946,11 @@ export async function browserCrashSafety() {
       await noLockB.newDocument(() => noLockB.cmd("Page.reload"));
       const tabBAsks = await noLockB.waitOverlay((o) => o.shown && o.button !== null, "Use here after a reload by hand", 15000);
       const tabAStays = !(await noLockA.overlay()).shown;
-      await noLockA.navigate("about:blank");
+      // Tab B starts next, and would ask as long as the entry of tab A is there.
+      const exitOfA = await exitOf(noLockA, noLockB);
       ok("browser-crash-safety: without Web Locks, one tap on the stopped tab's Reload takes the session back, and a reload by hand asks",
         tabBRunsAgain && tabABack && !!tabBStopped?.shown && tabBAsks?.button === "Use here" && tabAStays,
-        `B ran=${tabBRunsAgain}, A back=${tabABack}, B stopped=${!!tabBStopped?.shown}, B asks=${tabBAsks?.button ?? "nothing"}, A stays=${tabAStays}`);
+        `B ran=${tabBRunsAgain}, A back=${tabABack}, B stopped=${!!tabBStopped?.shown}, B asks=${tabBAsks?.button ?? "nothing"}, A stays=${tabAStays}, A's entry ${exitOfA.took}`);
 
       // Fallback heartbeat ownership check: if another tab's entry appears in mr.tab_owner
       // (even a STALE one from a successor tab that was itself suspended), the next heartbeat
