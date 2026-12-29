@@ -1,0 +1,144 @@
+//! The part of the page that is in sight, which a phone's keyboard and a zoom make smaller: the app
+//! follows it, so that nothing of it lies under the keyboard. The rules, without a browser, are in
+//! `crate::viewport`.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use web_sys::VisualViewport;
+
+use super::on;
+use crate::{dom, viewport};
+
+/// `window.visualViewport` and the pin last written for it (`--vv-*`), in one place for
+/// its listeners ([`install_viewport`]) and for the checks without an event: the shell's
+/// beat and the settle checks after the text field's blur (iOS standalone web apps
+/// sometimes end a keyboard's dismissal without a last `visualViewport` `resize`).
+pub(crate) struct ViewportWatch {
+    viewport: VisualViewport,
+    pins: Cell<viewport::PinTracker>,
+    keyboard: Cell<viewport::KeyboardTracker>,
+    kbd_open: Cell<bool>,
+    push_back: Cell<viewport::PushBack>,
+}
+
+impl ViewportWatch {
+    /// Current visual-viewport metrics.
+    pub(super) fn metrics(&self) -> viewport::VisualViewportMetrics {
+        dom::visual_viewport_metrics(&self.viewport)
+    }
+
+    /// Takes `next` as written and says what changed since the pin written last.
+    pub(super) fn update(&self, next: Option<viewport::ViewportPin>) -> viewport::PinChange {
+        let mut pins = self.pins.get();
+        let change = pins.update(next);
+        self.pins.set(pins);
+        change
+    }
+
+    /// Updates `body.mr-kbd-open` only when the soft-keyboard-open boolean changes, and
+    /// scrolls the page back where the browser pushed it up for nothing
+    /// ([`viewport::KeyboardTracker::pushed_up`]); its `scroll` and `resize` bring the pin.
+    fn sync_kbd_open(&self, metrics: viewport::VisualViewportMetrics) -> bool {
+        let sample = dom::keyboard_sample(metrics);
+        let mut keyboard = self.keyboard.get();
+        let open = keyboard.update(sample);
+        self.keyboard.set(keyboard);
+        let mut push_back = self.push_back.get();
+        let scroll_back = push_back.take(keyboard.pushed_up(sample));
+        self.push_back.set(push_back);
+        if scroll_back {
+            dom::reset_page_scroll();
+        }
+        if self.kbd_open.replace(open) == open {
+            return false;
+        }
+        dom::set_kbd_open(open);
+        true
+    }
+
+    /// Reads the visual viewport and does what its `resize`/`scroll` listener does when
+    /// something changed since the pin written last (the pin, and `resize` on `window` for
+    /// a new size); while nothing changed, nothing is written.
+    pub(crate) fn recheck(&self) -> viewport::PinChange {
+        let metrics = self.metrics();
+        let next = viewport::viewport_pin(metrics);
+        let change = self.update(next);
+        let kbd_changed = self.sync_kbd_open(metrics);
+        match change {
+            viewport::PinChange::Unchanged => {
+                if kbd_changed {
+                    dom::dispatch_resize();
+                }
+            }
+            viewport::PinChange::Moved => {
+                dom::apply_viewport_pin(next);
+                if kbd_changed {
+                    dom::dispatch_resize();
+                }
+            }
+            viewport::PinChange::Resized => {
+                dom::apply_viewport_pin(next);
+                dom::dispatch_resize();
+            }
+        }
+        change
+    }
+}
+
+/// Tracks `window.visualViewport` so `body` (and therefore `#term` and `#field`)
+/// follows mobile soft keyboards while keeping full layout size during pinch-zoom
+/// (docs/developers/WEB-PHASE-2.md §3). Gives the [`ViewportWatch`] its listeners share, for the
+/// checks without an event; `None` in a browser without a visual viewport.
+///
+/// Installed BEFORE `DomBackend::new_by_id("term")` so:
+/// 1. the initial `--vv-*` CSS custom properties are in place before ratzilla's first
+///    measurement;
+/// 2. our `window` `resize` sync runs BEFORE ratzilla's own `resize` listener, so
+///    ratzilla measures `#term` at the updated viewport size in one pass;
+/// 3. `visualViewport` `resize`/`scroll` events that change width, height, or zoom state
+///    without a browser `window` `resize` (iOS soft keyboard) dispatch `resize` on
+///    `window` so ratzilla re-measures `#term`.
+pub(crate) fn install_viewport() -> Result<Option<Rc<ViewportWatch>>, &'static str> {
+    let window = dom::window().ok_or("no window")?;
+    let Some(viewport) = window.visual_viewport() else {
+        return Ok(None);
+    };
+    let initial_metrics = dom::visual_viewport_metrics(&viewport);
+    let initial = viewport::viewport_pin(initial_metrics);
+    dom::apply_viewport_pin(initial);
+    let mut keyboard = viewport::KeyboardTracker::default();
+    let initial_kbd = keyboard.update(dom::keyboard_sample(initial_metrics));
+    if initial_kbd {
+        dom::set_kbd_open(true);
+    }
+    let watch = Rc::new(ViewportWatch {
+        viewport: viewport.clone(),
+        pins: Cell::new(viewport::PinTracker::new(initial)),
+        keyboard: Cell::new(keyboard),
+        kbd_open: Cell::new(initial_kbd),
+        push_back: Cell::new(viewport::PushBack::default()),
+    });
+
+    on(&window, "resize", {
+        let watch = watch.clone();
+        move |_| {
+            let metrics = watch.metrics();
+            let next = viewport::viewport_pin(metrics);
+            if watch.update(next) != viewport::PinChange::Unchanged {
+                dom::apply_viewport_pin(next);
+            }
+            let _ = watch.sync_kbd_open(metrics);
+        }
+    })?;
+
+    for kind in ["resize", "scroll"] {
+        on(&viewport, kind, {
+            let watch = watch.clone();
+            move |_| {
+                let _ = watch.recheck();
+            }
+        })?;
+    }
+    Ok(Some(watch))
+}
