@@ -43,6 +43,8 @@ to you when it cannot go.
   in.
 - **What waits in a room is shown in the order you wrote it,** also after a restart or a reload of the page. Until now
   a text could stand above the photo it was waiting for.
+- **A deletion, an edit or a reaction that waits behind something that failed** says so. Until now a message looked
+  deleted while the others could still read it. And a reaction that was refused says why.
 - **Drafts that the terminal app had to write to a file** because it could not reach its store are kept when another
   account uses the same profile. Until now they were written over.
 

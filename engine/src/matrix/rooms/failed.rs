@@ -22,7 +22,7 @@ use crate::matrix::left::LeftRooms;
 use crate::matrix::outbox::{BROKEN, ByHand, Input, Keeper, People};
 use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent};
-use crate::model::{ItemRef, Message, MsgKind, SendState};
+use crate::model::{ChangesWaiting, ItemRef, Message, MsgKind, SendState};
 
 const ROOM: &str = "!failed:localhost";
 /// A message of ours, and one of bob's, on the server from the start.
@@ -500,6 +500,8 @@ async fn a_refused_reaction_is_taken_back_by_toggling_it() {
     let bobs = message_of(&messages, BOBS).unwrap();
     assert!(bobs.reactions[0].own);
     assert!(bobs.failed_any());
+    let why = bobs.reaction_error.as_deref();
+    assert_eq!(why, Some("not allowed in this room"));
     assert_eq!(stage.sent(Refused::Reaction), 1);
 
     stage.handle(toggle()).await;
@@ -564,6 +566,63 @@ async fn a_reaction_is_not_taken_back_while_nothing_may_go_out() {
         .await;
     stage.until_sent(Refused::Deletion).await;
     assert_eq!(stage.sent(Refused::Deletion), 1);
+}
+
+/// Behind a reaction the server refuses, our deletion and our edit wait: they are shown, and said to
+/// wait, for the others see nothing of them yet. Once the reaction is taken back they go out, and
+/// nothing is said any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_and_an_edit_behind_a_refused_reaction_are_said_to_wait() {
+    let mut stage = Stage::new(Refused::Reaction, 403).await;
+    stage.react_to_bobs().await;
+    let refused = |messages: &[Message]| {
+        message_of(messages, BOBS).is_some_and(|bobs| bobs.reaction_error.is_some())
+    };
+    stage.until(refused).await;
+
+    stage.edit_mine("changed").await;
+    let waits = |messages: &[Message]| message_of(messages, MINE).map(|mine| mine.waits);
+    let edit = |messages: &[Message]| waits(messages).is_some_and(|waits| waits.edit);
+    let messages = stage.until(edit).await;
+    assert_eq!(message_of(&messages, MINE).unwrap().body, "changed");
+
+    stage.delete(ItemRef::Event(MINE.to_owned())).await;
+    let deletion = |messages: &[Message]| waits(messages).is_some_and(|waits| waits.deletion);
+    let messages = stage.until(deletion).await;
+    let mine = message_of(&messages, MINE).unwrap();
+    assert_eq!(mine.kind, MsgKind::Redacted);
+    assert_eq!(
+        stage.sent(Refused::Deletion),
+        0,
+        "nothing goes out behind it"
+    );
+
+    stage.react_to_bobs().await;
+    let none = |messages: &[Message]| waits(messages) == Some(ChangesWaiting::default());
+    stage.until(none).await;
+    stage.until_sent(Refused::Deletion).await;
+}
+
+/// A change that is only on its way is not said to wait: most are gone in a moment. It is as soon as
+/// something in the room has failed.
+#[test]
+fn a_change_waits_only_behind_something_that_failed() {
+    let deletion = ChangesWaiting {
+        deletion: true,
+        ..ChangesWaiting::default()
+    };
+    let mine = Message {
+        waits: deletion,
+        ..Message::default()
+    };
+    let mut messages = [Message::default(), mine];
+    let mut behind = messages.clone();
+    super::mark_held(&mut messages);
+    assert_eq!(messages[1].waits, ChangesWaiting::default());
+
+    behind[0].edit_error = Some("not allowed in this room".into());
+    super::mark_held(&mut behind);
+    assert_eq!(behind[1].waits, deletion);
 }
 
 /// A reaction that failed for now (503, here on bob's message) stops the room's queue,

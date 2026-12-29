@@ -980,6 +980,8 @@ pub(in crate::matrix) fn whole(message: &Message) -> String {
         send_lost,
         edit_error,
         delete_error,
+        reaction_error,
+        waits,
         held,
         shield,
         mentions,
@@ -1119,7 +1121,7 @@ pub(in crate::matrix) fn whole(message: &Message) -> String {
          reply {reply_to:?} {reply_sender:?} {reply_event:?}; subject {subject:?}; reactions {reactions:?}; image {image:?}; \
          file {file:?}; thread {thread:?}; poll {poll:?}; upload {upload:?}; \
          send error {send_error:?} {send_lost}; edit error {edit_error:?}; delete error {delete_error:?}; \
-         held {held}; shield {shield:?}; mentions {mentions:?}; \
+         reaction error {reaction_error:?}; waits {waits:?}; held {held}; shield {shield:?}; mentions {mentions:?}; \
          read by {readers:?} {total}; utd {utd:?}; deleted {deleted:?}; continues {continues}; \
          local {local:?}"
     )
