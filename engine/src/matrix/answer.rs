@@ -16,6 +16,11 @@
 //! For work that says more than one thing, and says it itself, there is [`watch`]; for a result
 //! that goes on to be used here, [`caught`] and [`caught_within`].
 //!
+//! A limit or a catch stands around the work alone, never around what is still to be put in order
+//! once it is done: the server is asked for how it is now, something is cleared away. If that got
+//! stuck within the same limit, something the server has done would be told as failed. It has a
+//! limit and a catch of its own, outside of the other, with [`afterwards`].
+//!
 //! In the browser a panic ends the whole program, which says so itself (see [`crate::crash`]):
 //! there only the limit does something.
 
@@ -144,6 +149,16 @@ pub(super) fn caught_within<R>(
             None => missed(Missed::Panicked),
         }
     }
+}
+
+/// Does `step`, which follows work that is done, and has no say in what is told of that: a panic,
+/// or more time than `limit`, only gets a line in the log.
+pub(super) fn afterwards(
+    label: &'static str,
+    limit: Duration,
+    step: impl Future<Output = ()>,
+) -> impl Future<Output = ()> {
+    caught_within(label, limit, |_| (), step)
 }
 
 /// What `work` returns, or `None` if it panicked. It is dropped by then.

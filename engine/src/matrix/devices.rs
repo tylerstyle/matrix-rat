@@ -39,12 +39,13 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zeroize::Zeroizing;
 
-use super::answer::{self, Listener as _, Missed, answer, caught, caught_within};
+use super::answer::{self, Listener as _, afterwards, answer, caught};
 use super::crypto_handle::CryptoHandle;
 use super::dehydrated::{BeforeNewKey, CatchCmd, CatchOutcome, Catcher, Catching, Fetching, Rest};
 use super::grant::{self, GrantEnd, GrantStep, GrantSupport};
+use super::recovery::new_key::{self, Made, Which};
 use super::recovery::{self, RecoveryKey, RecoveryOutcome};
-use super::requests::{self, MANY_REQUESTS};
+use super::requests;
 use super::{MatrixEvent, WorkerOptions};
 use crate::rt::{self, AbortHandle, JoinHandle, JoinSet};
 
@@ -580,13 +581,7 @@ impl Devices {
                         if outcome == SignOutOutcome::Done {
                             // The crypto store forgets the device when the keys are
                             // fetched again.
-                            if let Some(user) = client.user_id() {
-                                let _ = rt::timeout(
-                                    budget,
-                                    client.encryption().request_user_identity(user),
-                                )
-                                .await;
-                            }
+                            own_keys_again(&client, budget).await;
                         }
                         outcome
                     },
@@ -638,31 +633,15 @@ impl Devices {
             }
             DevicesCmd::SetUpRecovery { request, password } => {
                 let catcher = self.catcher.clone();
-                self.new_key(
-                    request,
-                    "Setting up recovery failed unexpectedly.",
-                    "recovery was set up",
-                    async move {
-                        let outcome = recovery::set_up(&client, password).await;
-                        let rest = match (&outcome, catcher) {
-                            (RecoveryOutcome::Done { .. }, Some(catcher)) => {
-                                let after = async move { Some(catcher.after_set_up().await) };
-                                caught("devices::after_set_up", None, after).await
-                            }
-                            _ => None,
-                        };
-                        (outcome, rest)
-                    },
-                );
+                self.new_key(request, async move {
+                    set_up_recovery(&client, catcher.as_ref(), password).await
+                });
             }
             DevicesCmd::ResetRecoveryKey { request, may_lose } => {
                 let catcher = self.catcher.clone();
-                self.new_key(
-                    request,
-                    "Resetting the recovery key failed unexpectedly.",
-                    "a new recovery key was made",
-                    async move { new_recovery_key(&client, catcher.as_ref(), may_lose).await },
-                );
+                self.new_key(request, async move {
+                    new_recovery_key(&client, catcher.as_ref(), may_lose).await
+                });
             }
             DevicesCmd::Catch { request, command } => {
                 let catcher = self.catcher.clone();
@@ -730,13 +709,7 @@ impl Devices {
                         if end == GrantStep::Done {
                             tracing::info!("a device was added with a QR code");
                             // So that the list shows the new device's keys.
-                            if let Some(user) = client.user_id() {
-                                let _ = rt::timeout(
-                                    budget,
-                                    client.encryption().request_user_identity(user),
-                                )
-                                .await;
-                            }
+                            own_keys_again(&client, budget).await;
                         }
                         end
                     },
@@ -834,28 +807,17 @@ impl Devices {
     /// messages caught while the account is logged out comes after that: nobody waits for it,
     /// and a panic there answers nothing a second time, over the key on the screen.
     ///
-    /// Cut off by the time, it leaves what closing the app in the middle leaves: a key that nobody
-    /// has is marked before it is made, and the next start offers a new one
-    /// ([`recovery::key_unconfirmed`]).
+    /// The limits and the catches are inside of `making`, where they cannot come between the user
+    /// and a key that is made already ([`recovery::new_key`]): none belongs here.
     fn new_key(
         &mut self,
         request: u64,
-        panicked: &'static str,
-        done: &'static str,
-        making: impl Future<Output = (RecoveryOutcome, Option<Rest>)> + SendOutsideWasm + 'static,
+        making: impl Future<Output = Made<Rest>> + SendOutsideWasm + 'static,
     ) {
-        let missed = move |missed| {
-            let why = match missed {
-                Missed::Panicked => panicked.to_owned(),
-                Missed::Late => requests::unsure(done),
-            };
-            (RecoveryOutcome::Failed(why), None)
-        };
-        let making = caught_within("devices::new_recovery_key", MANY_REQUESTS, missed, making);
         let (events, refresh) = (self.events.clone(), self.refresh.clone());
         let catcher = self.catcher.clone();
         self.tasks.spawn(async move {
-            let (outcome, rest) = making.await;
+            let (outcome, rest) = making.await.told();
             events.tell(MatrixEvent::Devices(DevicesEvent::Recovery {
                 request,
                 outcome,
@@ -902,43 +864,73 @@ impl Drop for Devices {
     }
 }
 
+/// Fetches the keys of the account's devices, one of which has gone or come. That it has is told
+/// whatever becomes of this.
+async fn own_keys_again(client: &Client, budget: Duration) {
+    let fetching = async {
+        if let Some(user) = client.user_id() {
+            let _ = client.encryption().request_user_identity(user).await;
+        }
+    };
+    afterwards("devices::own_keys_again", budget, fetching).await;
+}
+
 const CATCH_FAILED: &str = "Something went wrong on this device.";
+
+/// Sets up key backup and recovery, and has what an earlier recovery left of the messages caught
+/// while the account is logged out cleared away once the user has the key.
+pub(super) async fn set_up_recovery(
+    client: &Client,
+    catcher: Option<&Catcher>,
+    password: Option<Zeroizing<String>>,
+) -> Made<Rest> {
+    let before = recovery::ready_to_set_up(client, password);
+    new_key::make(client, Which::First, before, |_, ()| async move {
+        let rest = match catcher {
+            Some(catcher) => Some(catcher.after_set_up().await),
+            None => None,
+        };
+        (true, rest)
+    })
+    .await
+}
 
 /// Makes a new recovery key, with what it means for the messages caught while the account
 /// is logged out: the secret that opens them goes under the new key and off the old one.
-/// Where this device cannot open them, they are only given up if `may_lose` says so. With
-/// the outcome comes what is left to do once the user has it.
+/// Where this device cannot open them, they are only given up if `may_lose` says so.
 pub(super) async fn new_recovery_key(
     client: &Client,
     catcher: Option<&Catcher>,
     may_lose: bool,
-) -> (RecoveryOutcome, Option<Rest>) {
-    let Some(catcher) = catcher else {
-        return (recovery::reset_key(client).await, None);
+) -> Made<Rest> {
+    let before = async {
+        let caught = match catcher {
+            Some(catcher) => catcher.before_new_key().await,
+            None => Ok(BeforeNewKey::Off),
+        };
+        let caught = match caught {
+            Ok(BeforeNewKey::Lose { holds: true }) if !may_lose => {
+                return Err(RecoveryOutcome::LosesCaught);
+            }
+            Ok(caught) => caught,
+            Err(failed) => return Err(RecoveryOutcome::Failed(failed.to_owned())),
+        };
+        recovery::ready_for_another(client).await?;
+        Ok(caught)
     };
-    let before = match catcher.before_new_key().await {
-        Ok(BeforeNewKey::Lose { holds: true }) if !may_lose => {
-            return (RecoveryOutcome::LosesCaught, None);
+    new_key::make(client, Which::Another, before, |key, caught| async move {
+        let Some(catcher) = catcher else {
+            return (true, None);
+        };
+        let (done, rest) = catcher.after_new_key(&key, caught).await;
+        if !done {
+            tracing::warn!(
+                "the secret of the stored device is not under the new recovery key alone"
+            );
         }
-        Ok(before) => before,
-        Err(failed) => return (RecoveryOutcome::Failed(failed.to_owned()), None),
-    };
-    let outcome = recovery::reset_key(client).await;
-    let RecoveryOutcome::Done { key, old_key_left } = outcome else {
-        return (outcome, None);
-    };
-    // A panic there leaves the old key in place, and must not take the new one from the user,
-    // which is made already.
-    let relocked = catcher.after_new_key(&key, before);
-    let (done, rest) = caught("devices::after_new_key", (false, None), relocked).await;
-    if !done {
-        tracing::warn!("the secret of the stored device is not under the new recovery key alone");
-    }
-    let outcome = RecoveryOutcome::Done {
-        key,
-        old_key_left: old_key_left || !done,
-    };
-    (outcome, rest)
+        (done, rest)
+    })
+    .await
 }
 
 /// Sends the list of sessions and the state of the backup, now and whenever they may
@@ -2654,6 +2646,10 @@ mod tests {
         }
     }
 
+    async fn nothing_after<B>(_: RecoveryKey, _: B) -> (bool, Option<Rest>) {
+        (true, None)
+    }
+
     /// The browser gives no request up by itself, and the window with the key says "please wait"
     /// and nothing else.
     #[tokio::test]
@@ -2661,14 +2657,17 @@ mod tests {
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let mut devices = Devices::new(offline().await, tx);
         tokio::time::pause();
-        devices.new_key(9, "It went wrong.", "it was made", std::future::pending());
+        devices.new_key(9, async {
+            let never = std::future::pending::<Result<(), _>>();
+            new_key::make(&offline().await, Which::First, never, nothing_after).await
+        });
         let told = tokio::time::timeout(Duration::from_secs(3_600), rx.recv()).await;
         assert!(matches!(
             told.expect("not answered"),
             Some(MatrixEvent::Devices(DevicesEvent::Recovery {
                 request: 9,
                 outcome: RecoveryOutcome::Failed(why),
-            })) if why == "It is not known whether it was made: the server did not answer in time"
+            })) if why == "Could not set up recovery: the server did not answer in time"
         ));
     }
 
@@ -2678,15 +2677,14 @@ mod tests {
     async fn making_a_recovery_key_is_answered_once() {
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let mut devices = Devices::new(offline().await, tx);
-        let key = RecoveryKey::new("EsTx".to_owned());
-        let made = RecoveryOutcome::Done {
-            key,
-            old_key_left: false,
-        };
-        devices.new_key(9, "It went wrong.", "it was made", async { (made, None) });
+        devices.new_key(9, async {
+            let stops = std::future::ready(Err::<(), _>(RecoveryOutcome::LosesCaught));
+            new_key::make(&offline().await, Which::First, stops, nothing_after).await
+        });
         while devices.tasks.join_next().await.is_some() {}
-        devices.new_key(10, "It went wrong.", "it was made", async {
-            panic!("a secret key")
+        devices.new_key(10, async {
+            let panics = async { panic!("a secret key") };
+            new_key::make(&offline().await, Which::First, panics, nothing_after::<()>).await
         });
         while devices.tasks.join_next().await.is_some() {}
         let told: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
@@ -2695,13 +2693,13 @@ mod tests {
             [
                 MatrixEvent::Devices(DevicesEvent::Recovery {
                     request: 9,
-                    outcome: RecoveryOutcome::Done { .. },
+                    outcome: RecoveryOutcome::LosesCaught,
                 }),
                 MatrixEvent::Devices(DevicesEvent::Recovery {
                     request: 10,
                     outcome: RecoveryOutcome::Failed(why),
                 }),
-            ] if why == "It went wrong."
+            ] if why == "Setting up recovery failed unexpectedly."
         ));
     }
 }

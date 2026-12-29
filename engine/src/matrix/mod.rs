@@ -2308,8 +2308,9 @@ impl Worker {
                         let then = devices.after_recovery(key.clone());
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
-                            let unlocking = async move { recovery::unlock(&client, &key).await };
-                            if recovery::told(events.clone(), unlocking).await {
+                            let unlocking = recovery::unlock(&client, &key);
+                            let looking = recovery::recovered(&client);
+                            if recovery::told(events.clone(), unlocking, looking).await {
                                 recovery::fetch_caught(events, then).await;
                             }
                         });

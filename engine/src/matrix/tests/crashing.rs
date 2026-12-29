@@ -337,10 +337,9 @@ async fn run_session_does_not_emit_logged_in_when_setup_fails() {
 #[tokio::test]
 async fn a_recovery_that_panics_is_answered_and_nothing_is_fetched_after_it() {
     let (tx, mut rx) = crate::matrix::matrix_event_channel();
-    let recovered = recovery::told(tx.clone(), async {
-        panic!("synthetic recover panic");
-    })
-    .await;
+    let looked = |found| std::future::ready(found);
+    let panics = async { panic!("synthetic recover panic") };
+    let recovered = recovery::told(tx.clone(), panics, looked(Recovered::All)).await;
     assert!(matches!(
         rx.try_recv(),
         Ok(MatrixEvent::RecoverResult(Err(_)))
@@ -348,14 +347,18 @@ async fn a_recovery_that_panics_is_answered_and_nothing_is_fetched_after_it() {
     assert!(!recovered, "nothing is fetched after it");
     // Fetching what was caught while logged out follows a key that was accepted, and
     // only that; its own panic is told as well.
-    for (result, goes_on) in [
-        (Ok(Recovered::All), true),
-        (Ok(Recovered::NotTheMainKey), true),
-        (Err("no".to_owned()), false),
+    for (unlocked, found) in [
+        (Ok(()), Recovered::All),
+        (Ok(()), Recovered::NotTheMainKey),
+        (Err("no".to_owned()), Recovered::All),
     ] {
-        let recovered = recovery::told(tx.clone(), async { result }).await;
-        assert_eq!(recovered, goes_on);
-        assert!(matches!(rx.try_recv(), Ok(MatrixEvent::RecoverResult(_))));
+        let wanted = unlocked.clone().map(|()| found);
+        let recovered = recovery::told(tx.clone(), async { unlocked }, looked(found)).await;
+        assert_eq!(recovered, wanted.is_ok());
+        let Ok(MatrixEvent::RecoverResult(result)) = rx.try_recv() else {
+            panic!("not told");
+        };
+        assert_eq!(result, wanted);
     }
     recovery::fetch_caught(tx, async {
         panic!("synthetic fetching panic");
@@ -374,7 +377,8 @@ async fn a_recovery_that_panics_is_answered_and_nothing_is_fetched_after_it() {
 #[tokio::test(start_paused = true)]
 async fn a_recovery_that_the_server_never_answers_is_given_up() {
     let (tx, mut rx) = crate::matrix::matrix_event_channel();
-    let unlocking = recovery::told(tx, std::future::pending());
+    let looking = std::future::ready(Recovered::All);
+    let unlocking = recovery::told(tx, std::future::pending(), looking);
     let recovered = tokio::time::timeout(Duration::from_secs(3_600), unlocking).await;
     assert!(!recovered.expect("not answered"));
     assert!(matches!(
@@ -382,6 +386,25 @@ async fn a_recovery_that_the_server_never_answers_is_given_up() {
         Ok(MatrixEvent::RecoverResult(Err(why)))
             if why == "Could not unlock your history: the server did not answer in time"
     ));
+}
+
+/// The server took the key: that this device could not be signed in time, or that looking at it
+/// went wrong, does not make "wrong key" of it, and what was caught while logged out is fetched.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_key_that_was_accepted_stays_accepted_whatever_becomes_of_the_look_after_it() {
+    let looks: [futures::future::LocalBoxFuture<'_, Recovered>; 2] = [
+        Box::pin(std::future::pending()),
+        Box::pin(async { panic!("synthetic look panic") }),
+    ];
+    for looking in looks {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        assert!(recovery::told(tx, async { Ok(()) }, looking).await);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::RecoverResult(Ok(Recovered::All)))
+        ));
+        assert!(rx.try_recv().is_err(), "told once");
+    }
 }
 
 /// Verifies that a genuine panic unwind drops `SyncStopGuard` and stops `SyncService`
