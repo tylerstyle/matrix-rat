@@ -1315,7 +1315,8 @@ pub(super) fn viewer_step(code: KeyCode, mods: KeyModifiers) -> Option<bool> {
 mod tests {
     use super::*;
     use crate::images::testing::{decoded, kitty, remote_image};
-    use crate::model::{ImageInfo, MediaKind, RoomKind};
+    use crate::matrix::{RoomCategory, RoomSummary};
+    use crate::model::{ImageInfo, ItemRef, MediaKind, RoomKind};
     use crate::ui;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;

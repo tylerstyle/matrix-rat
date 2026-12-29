@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 
 use super::*;
+use crate::model::ItemRef;
 
 /// Where the messages of a list are, by what tells them apart.
 struct Places<'a> {
@@ -146,6 +147,7 @@ mod tests {
     use super::super::*;
     use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use crate::matrix::{DetachedTimeline, MatrixHandle, RoomCategory, RoomSummary};
+    use crate::model::ItemRef;
     use crate::ui;
 
     struct Seat {
