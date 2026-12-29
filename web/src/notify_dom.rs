@@ -324,8 +324,12 @@ pub(crate) fn deliver(shell: &Rc<Shell>, ready: ReadyNotices) {
     if service_worker::supported() && !service_worker::registration_failed() {
         // First visit while `sw.js` is installing: wait for `navigator.serviceWorker.ready`
         // (bounded to 10 s) so Android Chrome shows the notification instead of dropping it.
+        // (Not known only while the shell changes them: then none is shown, for one that was taken
+        // away could not be told.)
+        let Some(cleared) = shell.notifications_cleared() else {
+            return;
+        };
         let weak = Rc::downgrade(shell);
-        let cleared = shell.notifications_cleared();
         wasm_bindgen_futures::spawn_local(async move {
             let registration = service_worker::wait_ready(WORKER_READY_TIMEOUT).await;
             let Some(shell) = weak.upgrade() else {
@@ -334,7 +338,7 @@ pub(crate) fn deliver(shell: &Rc<Shell>, ready: ReadyNotices) {
             // Nor if all notifications were taken away meanwhile, for nobody is logged in here
             // any more (`page::nobody_logged_in`): whoever sits here now is not to read it. A
             // login that only has to be confirmed with its password goes on, and so does this.
-            if shell.stopped() || shell.notifications_cleared() != cleared {
+            if shell.stopped() || shell.notifications_cleared() != Some(cleared) {
                 return;
             }
             let permission = dom::notification_permission();
