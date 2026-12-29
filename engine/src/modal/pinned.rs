@@ -1,5 +1,7 @@
-//! The window with the pinned messages of the open room: the list, and which of them is
+//! The window with the pinned messages of a room: the list, and which of them is
 //! highlighted.
+//!
+//! Pinning, unpinning and going to one of them is in `app/moderation.rs`.
 
 use crate::lists::Place;
 use crate::rowguard::RowGuard;

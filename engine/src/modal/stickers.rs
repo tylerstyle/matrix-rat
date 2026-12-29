@@ -1,5 +1,7 @@
 //! The window to pick a sticker in: those of the account's and the room's packs, and the search in
 //! them.
+//!
+//! Opening it and sending the sticker is in `app/emotes.rs`.
 
 use crate::lineedit::LineEdit;
 use crate::lists::Place;

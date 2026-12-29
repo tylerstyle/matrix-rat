@@ -2,7 +2,7 @@
 //! of a message to the homeserver, and the question for a reason before a message is deleted or a
 //! person is removed, banned or let back in.
 //!
-//! What they send is in `app/moderation.rs`.
+//! What the first two do is in `app/safety.rs`, the third in `app/moderation.rs`.
 
 use crate::lineedit::LineEdit;
 use crate::lists::Place;
