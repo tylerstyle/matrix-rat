@@ -4,7 +4,7 @@
 use qrcode::bits::Bits;
 use qrcode::{EcLevel, QrCode, Version};
 
-use crate::lineedit::{EditOutcome, LineEdit};
+use crate::lineedit::LineEdit;
 use crate::matrix::{GrantEnd, GrantSupport};
 use crate::time::Instant;
 
@@ -248,23 +248,19 @@ impl Digits {
         }
     }
 
-    /// Changes the field with `edit`; only digits stay, and no more than two.
-    pub fn edit(&mut self, edit: impl FnOnce(&mut LineEdit) -> EditOutcome) -> EditOutcome {
-        let outcome = edit(&mut self.field);
-        if outcome.changed() {
-            self.error = None;
-            let kept: String = self
-                .field
-                .as_str()
-                .chars()
-                .filter(char::is_ascii_digit)
-                .take(Self::COUNT)
-                .collect();
-            if kept != self.field.as_str() {
-                self.field.set(kept);
-            }
+    /// Another text is in the field: only digits stay, and no more than two.
+    pub fn changed(&mut self) {
+        self.error = None;
+        let kept: String = self
+            .field
+            .as_str()
+            .chars()
+            .filter(char::is_ascii_digit)
+            .take(Self::COUNT)
+            .collect();
+        if kept != self.field.as_str() {
+            self.field.set(kept);
         }
-        outcome
     }
 
     /// The number typed, once both digits are there.

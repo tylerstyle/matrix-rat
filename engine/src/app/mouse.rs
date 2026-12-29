@@ -6,7 +6,8 @@
 use super::App;
 use crate::action::{Action, Pane};
 use crate::input::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use crate::modal::{Modal, ReportForm, Setting};
+use crate::manage::SettingSubview;
+use crate::modal::{Modal, Setting};
 use crate::ui::hit::{Button, HitId, InputTarget};
 use crate::ui::{SIDEBAR_MIN, max_sidebar};
 
@@ -623,213 +624,27 @@ impl App {
     /// A click on a text field: its value (`rel_col` is the column in it, where the caret
     /// goes) or its label (`None`: the field is focused, the caret stays).
     fn click_input(&mut self, target: InputTarget, rel_col: Option<usize>) {
-        match target {
-            InputTarget::Devices(slot) => self.click_devices_field(slot, rel_col),
-            InputTarget::Keyword => self.click_keywords_input(rel_col),
-            InputTarget::Reminder => self.click_saved_input(rel_col),
-            InputTarget::Login(slot) => {
-                self.move_login_focus(|form| form.focus_slot(slot));
-                if let Some(Modal::Login(form)) = &mut self.modal
-                    && form.busy.is_none()
-                    && let Some(field) = form.field_at_mut(slot)
-                {
-                    field.place_at(rel_col, slot == 2);
-                }
-            }
-            InputTarget::Recovery => {
-                if let Some(Modal::Recovery(form)) = &mut self.modal
-                    && !form.busy
-                {
-                    form.key.place_at(rel_col, false);
-                }
-            }
-            InputTarget::DownloadDir => {
-                if let Some(Modal::Settings(menu)) = &mut self.modal
-                    && let Some(text) = &mut menu.editing
-                {
-                    text.place_at(rel_col, false);
-                }
-            }
-            InputTarget::EmojiQuery => {
-                if let Some(Modal::Emoji(picker)) = &mut self.modal {
-                    picker.query.place_at(rel_col, false);
-                    picker.goal = None;
-                }
-            }
-            InputTarget::PaletteQuery => {
-                if let Some(Modal::Palette(palette)) = &mut self.modal {
-                    palette.query.place_at(rel_col, false);
-                }
-            }
-            InputTarget::SearchQuery => {
-                if let Some(Modal::Search(bar)) = &mut self.modal {
-                    bar.query.place_at(rel_col, false);
-                }
-            }
-            InputTarget::GlobalSearchQuery => {
-                if let Some(Modal::GlobalSearch(search)) = &mut self.modal {
-                    search.query.place_at(rel_col, false);
-                }
-            }
-            InputTarget::NewField(slot) => {
-                if let Some(Modal::New(popup)) = &mut self.modal
-                    && (popup.busy.is_none() || slot == crate::manage::NewPopup::MESSAGE)
-                {
-                    if slot < popup.slots() {
-                        popup.focus = slot;
-                    }
-                    if let Some(field) = popup.field_at_mut(slot) {
-                        field.place_at(rel_col, false);
-                    }
-                }
-            }
-            InputTarget::InfoEdit(row) => {
-                if let Some(Modal::RoomInfo(popup)) = &mut self.modal
-                    && popup.busy.is_none()
-                    && let Some((typed_in, text)) = popup.on_top.field_mut()
-                    && typed_in == row
-                {
-                    text.place_at(rel_col, false);
-                }
-            }
-            InputTarget::InfoFilter => {
-                if let Some(Modal::RoomInfo(popup)) = &mut self.modal
-                    && popup.busy.is_none()
-                    && popup.on_top.leaves_the_rows()
-                {
-                    popup.filter.place_at(rel_col, false);
-                    popup.clear_subprompts();
-                    self.asking.withdraw();
-                    // Keep the Members filter header in view if the viewport shrinks
-                    // (e.g. a phone soft keyboard opening after tapping the filter).
-                    if !matches!(popup.current(), Some(crate::manage::InfoRow::Member(_)))
-                        && let Some(first) = popup
-                            .rows()
-                            .into_iter()
-                            .find(|r| matches!(r, crate::manage::InfoRow::Member(_)))
-                    {
-                        popup.select(first);
-                    }
-                }
-            }
-            InputTarget::BanReason => match &mut self.modal {
-                Some(Modal::RoomInfo(popup)) => {
-                    if let Some(prompt) = popup.on_top.reason_mut() {
-                        prompt.reason.place_at(rel_col, false);
-                    }
-                }
-                Some(Modal::UserInfo(popup)) => {
-                    if let Some(prompt) = popup.on_top.reason_mut() {
-                        prompt.reason.place_at(rel_col, false);
-                    }
-                }
-                _ => {}
-            },
-            InputTarget::VerifyPassword => {
-                if let Some(Modal::Verify(popup)) = &mut self.modal
-                    && popup.has_field(&self.verify)
-                    && let Some(password) = &mut popup.password
-                {
-                    popup.field_focused = true;
-                    popup.focus = None;
-                    password.place_at(rel_col, true);
-                }
-            }
-            InputTarget::IgnoredFilter => {
-                if let Some(Modal::IgnoredUsers(popup)) = &mut self.modal {
-                    popup.filter.place_at(rel_col, false);
-                }
-            }
-            InputTarget::StickerFilter => {
-                if let Some(Modal::Stickers(picker)) = &mut self.modal {
-                    picker.filter.place_at(rel_col, false);
-                }
-            }
-            InputTarget::ThreadsFilter => self.click_threads_filter(rel_col),
-            InputTarget::ReportReason => {
-                if let Some(Modal::Report(form)) = &mut self.modal {
-                    form.focus = ReportForm::REASON;
-                    form.reason.place_at(rel_col, false);
-                }
-            }
-            InputTarget::PollQuestion => {
-                if let Some(Modal::PollForm(form)) = &mut self.modal {
-                    form.focus = 0;
-                    form.question.place_at(rel_col, false);
-                }
-            }
-            InputTarget::PollAnswer(i) => {
-                if let Some(Modal::PollForm(form)) = &mut self.modal
-                    && i < form.answers.len()
-                {
-                    form.focus = 1 + i;
-                    form.answers[i].place_at(rel_col, false);
-                }
-            }
-            InputTarget::ReasonConfirm => {
-                if let Some(Modal::ReasonConfirm(popup)) = &mut self.modal {
-                    popup.focus_reason();
-                    popup.reason.place_at(rel_col, false);
-                }
-            }
-            InputTarget::OwnProfileName => {
-                if let Some(Modal::OwnProfile(popup)) = &mut self.modal
-                    && popup.busy.is_none()
-                {
-                    popup.set_focus(crate::people::OwnProfilePopup::NAME_INPUT);
-                    popup.display_name.place_at(rel_col, false);
-                }
-            }
-            InputTarget::OwnProfileAvatar => {
-                if let Some(Modal::OwnProfile(popup)) = &mut self.modal
-                    && popup.busy.is_none()
-                {
-                    popup.set_focus(crate::people::OwnProfilePopup::AVATAR_PATH);
-                    popup.avatar_path.place_at(rel_col, false);
-                    // In the browser the field is the file picker's.
-                    if self.platform.is_browser() {
-                        self.pick_files(true, false);
-                    }
-                }
-            }
-            InputTarget::RoomSettingEncrypt => {
-                if let Some(Modal::RoomInfo(info)) = &mut self.modal
-                    && info.busy.is_none()
-                    && let Some(crate::manage::SettingSubview::EncryptConfirm {
-                        confirm,
-                        focus,
-                        ..
-                    }) = info.on_top.page_mut()
-                {
-                    *focus = 0;
-                    confirm.place_at(rel_col, false);
-                }
-            }
-            InputTarget::RoomSettingAvatar => {
-                if let Some(Modal::RoomInfo(info)) = &mut self.modal
-                    && info.busy.is_none()
-                    && let Some(crate::manage::SettingSubview::Picture { path, focus, .. }) =
-                        info.on_top.page_mut()
-                {
-                    *focus = 0;
-                    path.place_at(rel_col, false);
-                    // In the browser the field is the file picker's.
-                    if self.platform.is_browser() {
-                        self.pick_files(true, false);
-                    }
-                }
-            }
-            InputTarget::RoomSettingAlias => {
-                if let Some(Modal::RoomInfo(info)) = &mut self.modal
-                    && info.busy.is_none()
-                    && let Some(crate::manage::SettingSubview::Addresses { input, focus, .. }) =
-                        info.on_top.page_mut()
-                {
-                    *focus = 0;
-                    input.place_at(rel_col, false);
-                }
-            }
+        if self.is_picked_with_the_mouse(target) {
+            self.focus_line(target);
+            return self.pick_files(true, false);
         }
+        self.click_line(target, rel_col);
+    }
+
+    /// Whether `target` is where the browser shows which picture was picked. It is no field to
+    /// type into there: a click on it opens the page's file picker, unless the window waits.
+    fn is_picked_with_the_mouse(&self, target: InputTarget) -> bool {
+        self.platform.is_browser()
+            && match (target, &self.modal) {
+                (InputTarget::OwnProfileAvatar, Some(Modal::OwnProfile(form))) => {
+                    form.busy.is_none()
+                }
+                (InputTarget::RoomSettingAvatar, Some(Modal::RoomInfo(info))) => {
+                    info.busy.is_none()
+                        && matches!(info.on_top.page(), Some(SettingSubview::Picture { .. }))
+                }
+                _ => false,
+            }
     }
 }
 

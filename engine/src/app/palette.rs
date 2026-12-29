@@ -4,13 +4,14 @@ use super::App;
 use crate::action::table::About;
 use crate::action::{Action, Pane};
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::{EditKeys, LineEdit};
+use crate::lineedit::LineEdit;
 use crate::modal::{Modal, Setting, SettingKind, SettingsMenu};
 use crate::model::{MsgKind, RoomKind};
 use crate::palette::{
     MessageCaps, Palette, PaletteContext, PaletteMessageTarget, Pick, RoomItem, SpaceItem, Target,
 };
 use crate::theme::Theme;
+use crate::ui::hit::InputTarget;
 
 impl App {
     /// Opens the command palette populated with actions, rooms, settings, and themes.
@@ -279,13 +280,7 @@ impl App {
                 self.run_palette_at(selected);
             }
             _ => {
-                if palette
-                    .query
-                    .handle_key(code, mods, EditKeys::FULL)
-                    .changed()
-                {
-                    palette.on_query_changed();
-                }
+                self.type_in(InputTarget::PaletteQuery, code, mods);
             }
         }
     }
