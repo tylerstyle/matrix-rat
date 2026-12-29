@@ -9,8 +9,15 @@ use crate::matrix::{LaneStep as Step, Waiting};
 use crate::text::sanitize_line;
 
 /// By the room's id: what the worker said last.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Default, PartialEq)]
 pub(crate) struct SendsWait(HashMap<String, Waiting>);
+
+/// How many rooms, and none of them by its id.
+impl std::fmt::Debug for SendsWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SendsWait({})", self.0.len())
+    }
+}
 
 impl SendsWait {
     pub(super) fn clear(&mut self) {
@@ -19,10 +26,17 @@ impl SendsWait {
 }
 
 /// In words that fit where there is room, and in few.
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub(crate) struct Said {
     pub(crate) wide: String,
     pub(crate) narrow: String,
+}
+
+/// Not the words: a file can be named in them.
+impl std::fmt::Debug for Said {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Said").finish_non_exhaustive()
+    }
 }
 
 fn step_words(step: &Step) -> String {
@@ -106,6 +120,22 @@ mod tests {
     fn waits(app: &mut App, waiting: Option<Waiting>) {
         let room_id = app.open_room_id().unwrap().to_owned();
         app.on_matrix(MatrixEvent::SendsWait { room_id, waiting });
+    }
+
+    #[test]
+    fn debug_output_names_no_room_and_no_file() {
+        let mut waits = SendsWait::default();
+        let waiting = reading(&[(Some(THREAD), 2)], Some(THREAD));
+        waits.0.insert("!secret:example.org".to_owned(), waiting);
+        let said = Said {
+            wide: "2 messages wait: reading holiday.jpg".to_owned(),
+            narrow: "2 wait: reading holiday.jpg".to_owned(),
+        };
+        let output = format!("{waits:?} {said:?}");
+        for private in ["secret", "example", "holiday", THREAD] {
+            assert!(!output.contains(private), "{output}");
+        }
+        assert!(output.contains("SendsWait(1)"), "{output}");
     }
 
     /// It takes no line of its own: nothing on the screen moves as it comes and goes.

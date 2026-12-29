@@ -273,8 +273,8 @@ most: matrix-rat asks who is in the room, and with which devices, so that new on
 could go out but nothing new comes in, they wait ten seconds, once for each outage.
 
 When you return to matrix-rat, everything that failed for now is tried again at once. If the connection comes back
-by itself, a message that had failed before the outage may wait for up to a minute from then. `Enter` on it tries
-at once.
+by itself, a message that had failed before the outage may wait for up to a minute from when it failed. `Enter` on it
+tries at once.
 
 In a room you are not in any more nothing is sent, and matrix-rat says so when you try again, react or delete
 something there. If you were removed, or left the room in another app, what still waited goes out once you are in it
@@ -285,8 +285,8 @@ On a `✕`, press `Enter` to try again or `Del` to throw it away. `Del` puts the
 the message box, but not a file, a sticker, a poll or an edit. **Until you have dealt with it, what you
 send after it in that room waits.**
 
-`Del` on a file that is still on its way cancels it. Only while matrix-rat is reading it from your disk do
-you have to wait until that is done.
+`Del` on a file that is still on its way cancels it. Only while matrix-rat is reading it do you have to wait
+until that is done.
 
 An edit, a deletion or a reaction can fail in the same way, also on somebody else's message.
 
