@@ -1,5 +1,6 @@
 use super::*;
-use crate::model::{Attachment, ImageInfo, ImageSource, Reader, ThreadSummary};
+use crate::model::{Attachment, ImageInfo, ImageSource, ReadBy, Reader, Room, ThreadSummary};
+use crate::platform::Platform;
 
 fn keys() -> Keymap {
     Keymap::from_preset(crate::keymap::Preset::Default)

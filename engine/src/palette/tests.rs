@@ -1,5 +1,11 @@
+use super::actions::{action_enabled, action_meta};
 use super::*;
-use crate::action::Dir;
+use crate::action::{Dir, Pane};
+use crate::app::ComposeMode;
+use crate::keymap;
+use crate::modal::Setting;
+use crate::model::SpaceUnread;
+use crate::platform::Platform;
 
 #[test]
 fn what_a_pick_is_about_is_safe_to_show() {
