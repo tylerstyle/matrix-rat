@@ -194,7 +194,7 @@ pub(super) async fn logged_in_as(user: &str, device: &str) -> Client {
     client
 }
 
-/// Ends `active` as the worker ends a session ([`close`]), and makes sure the files
+/// Ends `active` as the worker ends a session ([`super::close`]), and makes sure the files
 /// of its stores are closed: the SDK closes them on the blocking threads after the
 /// client is gone, and its own tasks may hold the client longer, so a store moved,
 /// damaged or deleted after a bare `drop` can still be written to (`open_in`).

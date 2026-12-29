@@ -85,8 +85,8 @@ fn move_named_aside(disk: &OnDisk, paths: &Paths, names: Vec<String>) -> Option<
             Ok(()) => aside.moved.push(name),
             // A journal that its connection deleted as it closed, after the list was
             // made: written into its database, nothing of it is left to move. Where
-            // what is open cannot be told ([`open_in`], off Linux), the move does not
-            // wait for that.
+            // what is open cannot be told ([`super::closing::open_in`], off Linux), the move
+            // does not wait for that.
             Err(err)
                 if err.kind() == std::io::ErrorKind::NotFound
                     && !CACHE_DBS.contains(&name.as_str()) => {}

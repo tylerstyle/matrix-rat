@@ -97,7 +97,7 @@ async fn a_store_that_does_not_open_leaves_none_of_the_others_half_opened() {
 }
 
 /// The stores that opened beside one that did not are closed before the open fails
-/// ([`close_opened`]): each writes its journal into its database then, on every
+/// ([`super::close_opened`]): each writes its journal into its database then, on every
 /// system, not only once its last connection goes on the blocking threads. The SDK
 /// logs a line for each store it closes.
 #[tokio::test]
@@ -159,8 +159,8 @@ async fn sqlite_store_config_caps_pool_and_opens_offline_client() {
 }
 
 /// A client on the stores of `paths` as matrix-rat 1.8 and main before
-/// [`CryptoHandle`] built it: the crypto store handed over as it was opened, with
-/// nothing kept of it.
+/// [`crate::matrix::crypto_handle::CryptoHandle`] built it: the crypto store handed over as it
+/// was opened, with nothing kept of it.
 async fn offline_client_of_before(paths: &Paths, passphrase: &str) -> Client {
     let config = sqlite_store_config(paths, passphrase);
     let stores = matrix_sdk::config::StoreConfig::new(
@@ -211,10 +211,10 @@ async fn identity_key(client: &Client) -> String {
     client.encryption().ed25519_key().await.unwrap()
 }
 
-/// The crypto store is shared with a weak hold now ([`CryptoHandle`]): the same
-/// files, opened the same way, in both directions. And the key of the device that
-/// catches messages while logged out lies in the SDK's own slot, where the SDK
-/// finds it.
+/// The crypto store is shared with a weak hold now
+/// ([`crate::matrix::crypto_handle::CryptoHandle`]): the same files, opened the same way, in
+/// both directions. And the key of the device that catches messages while logged out lies in the
+/// SDK's own slot, where the SDK finds it.
 #[tokio::test]
 async fn a_profile_opens_the_same_with_the_crypto_store_shared_and_as_it_was_before() {
     use matrix_sdk_base::crypto::store::types::{Changes, DehydratedDeviceKey};

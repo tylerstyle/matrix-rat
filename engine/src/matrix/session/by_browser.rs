@@ -79,7 +79,7 @@ pub(super) const NAMED_MOST: Duration = if cfg!(test) {
 };
 
 /// The login of `client` at `at`, up to its tokens. The page to approve it on is told to
-/// the app, which opens it, only if it is one to open ([`super::grant::approval_address`]).
+/// the app, which opens it, only if it is one to open ([`crate::matrix::grant::approval_address`]).
 /// A login again, for `reauth`, ends well only with tokens of that very device (or of
 /// another account, which [`finish_reauth_tracked`] refuses); a first one with any but those
 /// of a device that the server says is another than the one asked for.
@@ -200,7 +200,7 @@ pub(super) fn got_another_device(client: &Client, named: Option<&str>) -> bool {
 
 /// How long the logout of a login by the browser waits for what the SDK asks the server on
 /// its own right after it: well within what an app that closes has for the logout
-/// ([`super::saving::LOGOUT_CLOSING`]).
+/// ([`crate::matrix::saving::LOGOUT_CLOSING`]).
 const LOOKS_MOST: Duration = Duration::from_millis(500);
 
 /// Logs the login by the browser of `client` out again: what became of it, `None`

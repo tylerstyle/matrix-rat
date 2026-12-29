@@ -61,7 +61,7 @@ const STORES_NOT_OPENED: &str = "could not open the local stores";
 /// starts from its local stores even when offline.
 ///
 /// `back_pagination`: with the SDK's back-pagination queue (see
-/// [`WorkerOptions::back_pagination`]), which cannot be added later.
+/// [`crate::matrix::WorkerOptions::back_pagination`]), which cannot be added later.
 #[cfg(test)]
 pub(in crate::matrix) async fn offline_client(
     paths: &Paths,
@@ -104,7 +104,7 @@ pub(super) struct Opening<'a> {
     pub(super) search_dir: Option<PathBuf>,
     pub(super) homeserver: &'a str,
     pub(super) passphrase: &'a str,
-    /// See [`WorkerOptions::back_pagination`].
+    /// See [`crate::matrix::WorkerOptions::back_pagination`].
     pub(super) back_pagination: bool,
     /// What sends its requests, where the address alone does not say it ([`https_only`]).
     pub(super) http: Option<reqwest::Client>,
@@ -124,7 +124,7 @@ pub(super) struct Opening<'a> {
 /// a database one of them had begun to open on the blocking threads is then opened
 /// after all, a moment later and by nothing that is waited for. Whatever follows a
 /// failed open (the caches set aside, [`open_store`]) waits for the store's files to
-/// be closed ([`open_in`]), which only sees a database once it is open. Those that
+/// be closed ([`super::closing::open_in`]), which only sees a database once it is open. Those that
 /// opened are closed before a failed open returns ([`close_opened`]).
 ///
 /// The crypto store goes to the client whole, as the builder would make it; what comes
@@ -243,7 +243,7 @@ pub(in crate::matrix) async fn test_profile(
     (paths, client, crypto)
 }
 
-/// Ends the session of [`test_profile`] as [`close`] does: whether no store stayed open.
+/// Ends the session of [`test_profile`] as [`super::close`] does: whether no store stayed open.
 #[cfg(test)]
 pub(in crate::matrix) async fn test_profile_closes(client: Client, paths: &Paths) -> bool {
     close_stores(client, &paths.store_dir()).await
@@ -332,7 +332,7 @@ pub(super) async fn open_store(
             Err(err) => err,
         };
     // What the first try opened closes after it failed; the caches move once it has
-    // ([`open_in`]).
+    // ([`super::closing::open_in`]).
     if !until_closed(&paths.store_dir()).await {
         tracing::warn!(
             why = %crate::logsafe::kind_any(&err),

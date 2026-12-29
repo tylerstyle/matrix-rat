@@ -24,7 +24,7 @@ use crate::paths::Paths;
 /// `kept_profile`: the profile part of the name of the keyring entry the session had,
 /// where it is not the profile's own (a store set aside by a login of the same device
 /// and moved back by hand), as the restore or the soft logout found it
-/// ([`RestoreOutcome::NeedReauth`]): it is kept, so that the store goes on opening.
+/// ([`super::RestoreOutcome::NeedReauth`]): it is kept, so that the store goes on opening.
 #[expect(
     clippy::too_many_arguments,
     reason = "preserves reauth session metadata and tracks the newly built SQLite Client"

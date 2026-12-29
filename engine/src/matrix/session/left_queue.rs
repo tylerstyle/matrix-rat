@@ -19,7 +19,7 @@ pub(in crate::matrix) struct LeftQueue {
     pub name: String,
     /// Its session ended in this build, not in an older one.
     pub ended_here: bool,
-    /// See [`Saved::gives_drafts`].
+    /// See [`super::saved::Saved::gives_drafts`].
     pub gives_drafts: bool,
     /// What waited in it was taken by a build that knew nothing of its drafts (1.9.4, say, which
     /// was started in between): these are still to come.

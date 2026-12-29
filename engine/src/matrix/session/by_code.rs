@@ -288,7 +288,7 @@ fn revoking(client: reqwest::ClientBuilder) -> reqwest::Result<reqwest::Client> 
 
 /// What the account service is told of this app. The device code is what this login uses;
 /// the browser is what renews it once the server ended the session softly
-/// ([`reauth_browser_tracked`]), as the same registered app, and some services register
+/// ([`super::reauth_browser_tracked`]), as the same registered app, and some services register
 /// none without an address to come back to.
 fn metadata() -> Result<Raw<ClientMetadata>> {
     app_metadata(vec![

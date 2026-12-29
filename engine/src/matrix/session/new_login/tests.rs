@@ -8,8 +8,8 @@ use crate::matrix::session::tests::{
 };
 
 /// A login whose session cannot be saved (a folder where its file goes) stops with
-/// its stores closed ([`let_go`]): the SDK's own tasks still hold the client then
-/// (its encryption setup asks the server), and the logout the login screen offers
+/// its stores closed ([`super::super::closing::let_go`]): the SDK's own tasks still hold the
+/// client then (its encryption setup asks the server), and the logout the login screen offers
 /// deletes the stores at once.
 #[tokio::test]
 async fn a_login_that_cannot_save_its_session_leaves_its_stores_closed() {

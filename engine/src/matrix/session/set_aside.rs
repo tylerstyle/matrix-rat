@@ -46,7 +46,8 @@ fn free_aside(_: &OnDisk, paths: &Paths) -> Option<std::path::PathBuf> {
 }
 
 /// The stores set aside at earlier logins, as data folders of their own: a store there
-/// opens with [`offline_client`] and the passphrase its session file holds (or names).
+/// opens with [`super::stores::offline_client`] and the passphrase its session file holds (or
+/// names).
 pub(super) fn set_aside_paths(_: &OnDisk, paths: &Paths) -> Vec<Paths> {
     (1..=crate::storage::ASIDE_MOST)
         .map(|n| aside_dir(paths, n))
@@ -315,7 +316,7 @@ pub(super) fn own_set_asides(disk: &OnDisk, paths: &Paths, user_id: &str) -> Vec
 }
 
 /// How many stores set aside at earlier logins are of the account `user_id`: a logout
-/// deletes them with the session ([`clear`]), and its confirmation says so.
+/// deletes them with the session ([`super::clear`]), and its confirmation says so.
 pub async fn own_earlier_stores(paths: &Paths, user_id: &str) -> usize {
     // Up to `ASIDE_MOST` small files are read.
     let files = paths.clone();

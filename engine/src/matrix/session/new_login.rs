@@ -123,7 +123,7 @@ pub(super) struct Place<'a, K: KeyringBackend> {
 impl<'a, K: KeyringBackend> Place<'a, K> {
     /// Makes the place ready for a login of `target`: the passphrase of its stores is
     /// kept, and that of the store it sets aside. `passphrase`: of stores that were made
-    /// for this login already ([`by_code`]); without, a new one. An error leaves
+    /// for this login already ([`super::by_code`]); without, a new one. An error leaves
     /// everything as it was. `saving` begins with the first change; up to there this only
     /// looks.
     pub(super) async fn take(
@@ -134,9 +134,10 @@ impl<'a, K: KeyringBackend> Place<'a, K> {
         keyring: &'a K,
         saving: &Saving,
     ) -> Result<Self> {
-        // The store of the session before is closed before anything changes ([`open_in`]):
-        // the end of that session closed it ([`close`]); whatever still holds it open would
-        // delete the journal of the new store made in its place.
+        // The store of the session before is closed before anything changes
+        // ([`super::closing::open_in`]): the end of that session closed it ([`super::close`]);
+        // whatever still holds it open would delete the journal of the new store made in its
+        // place.
         if !until_closed(&paths.store_dir()).await {
             bail!(STORE_STILL_OPEN);
         }
@@ -289,7 +290,7 @@ impl<'a, K: KeyringBackend> Place<'a, K> {
     }
 
     /// Sets the old store aside, with its session file. `prepared`: the folder of stores
-    /// that were made for this login ([`by_code`]), all closed, which takes the store's
+    /// that were made for this login ([`super::by_code`]), all closed, which takes the store's
     /// name then. After an error the place is given back; the old store is where it was,
     /// unless it was `prepared` that could not be moved: then it stays set aside, whole.
     pub(super) async fn move_in(&self, prepared: Option<&Path>) -> Result<()> {

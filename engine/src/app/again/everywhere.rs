@@ -284,8 +284,8 @@ fn a_question_is_open_only_where_it_can_be_read() {
 
 /// Typing narrows the list, or goes on with an address or a keyword: that is something else than
 /// an answer, also when the same is there again. (For "New chat" and the login:
-/// `whatever_else_is_done_takes_the_question_back` in [`super::begun`], and
-/// [`whatever_turns_to_the_form_takes_the_question_of_the_login_back`].)
+/// `whatever_else_is_done_takes_the_question_back` in [`crate::app::begun`], and
+/// `whatever_turns_to_the_form_takes_the_question_of_the_login_back` in `login.rs`.)
 #[test]
 fn typing_takes_a_question_beside_a_field_back() {
     let letter = InputEvent::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));

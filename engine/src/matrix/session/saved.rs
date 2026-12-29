@@ -37,12 +37,12 @@ pub(super) struct Saved {
     pub(super) auth: SavedAuth,
     /// Only in the session file of a store set aside whose keyring entry a new login of
     /// the same account and device took over: the profile part of the name of the entry
-    /// that holds its passphrase now ([`aside_keyring_profile`]).
+    /// that holds its passphrase now ([`super::set_aside::aside_keyring_profile`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) keyring_profile: Option<String>,
     /// Whether what waited in the send queue came back in a later session
-    /// ([`mark_queue_taken`]). `false` from the end of a session on, none where an older build
-    /// ended it.
+    /// ([`super::mark_queue_taken`]). `false` from the end of a session on, none where an older
+    /// build ended it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) queue_taken: Option<bool>,
     /// The drafts in the store come back in a later session too: this build saw the session
@@ -51,7 +51,7 @@ pub(super) struct Saved {
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) gives_drafts: bool,
     /// When it was set aside, in milliseconds since 1970: later than any other here
-    /// ([`date_aside`]). None if an older build did it.
+    /// ([`super::set_aside::date_aside`]). None if an older build did it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) set_aside_at: Option<u64>,
 }
@@ -82,8 +82,8 @@ pub(super) enum SavedAuth {
     /// The server ended the session for good: the tokens are gone, but the file stays
     /// with the store, as the passphrase it holds (or the keyring entry it names, which
     /// stays too) is the only way to open the store again. The next login sets both
-    /// aside together ([`move_aside_store`]). A kind of its own, so that an older build
-    /// takes the file for damaged rather than for a soft logout of a device that no
+    /// aside together ([`super::set_aside::move_aside_store`]). A kind of its own, so that an
+    /// older build takes the file for damaged rather than for a soft logout of a device that no
     /// longer exists.
     Ended {
         target: ReauthTarget,

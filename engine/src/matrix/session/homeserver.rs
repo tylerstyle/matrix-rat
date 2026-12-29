@@ -19,7 +19,7 @@ pub(super) fn https_only(homeserver: &str) -> bool {
 /// What sends the requests of a client; with `https_only` it sends none over plain http,
 /// wherever the server or one of its answers leads. Otherwise the settings are those the
 /// SDK gives its own (matrix-sdk 0.21, `HttpSettings::make_client`; the time for one
-/// request is that of [`super::requests`]' policies, which leave it at the SDK's).
+/// request is that of [`crate::matrix::requests`]' policies, which leave it at the SDK's).
 pub(in crate::matrix) fn http_client(https_only: bool) -> reqwest::ClientBuilder {
     let client = reqwest::Client::builder()
         .user_agent("matrix-rust-sdk")
