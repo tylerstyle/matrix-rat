@@ -529,6 +529,11 @@ impl Timelines {
         self.pending_open_event_gen = None;
     }
 
+    /// Whether a room or thread that the user wants to see is still being opened.
+    pub(super) fn is_opening(&self) -> bool {
+        self.pending_open_room.is_some()
+    }
+
     fn cancel_open_room(&mut self) {
         if let Some(task) = self.room_opener.take() {
             task.abort();
@@ -7791,8 +7796,10 @@ pub(super) mod tests {
             })
             .await;
         assert!(timelines.room_opener.is_some());
+        assert!(timelines.is_opening());
         timelines.settle_open().await;
         assert!(timelines.room_opener.is_none());
+        assert!(!timelines.is_opening());
         assert!(
             timelines
                 .active

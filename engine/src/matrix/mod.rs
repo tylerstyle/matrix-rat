@@ -35,6 +35,7 @@ mod grant;
 mod home;
 mod identity;
 mod invite;
+mod invited;
 #[cfg(not(target_family = "wasm"))]
 mod keyring;
 mod keywords;
@@ -234,6 +235,11 @@ const LATEST_ROOMS: usize = 500;
 /// several at once, and each summary reads every room: made per change, a phone's page
 /// had them back to back. The first list after a start goes at once.
 const ROOMS_SETTLE: std::time::Duration = std::time::Duration::from_millis(30);
+/// So long at most the summary of the room list waits while rooms are being opened. The
+/// session's loop makes the one and shows the other, and with many rooms, or while the store is
+/// busy, a summary takes a phone's page a good part of a second: made first, the messages that
+/// are ready would wait for it.
+const ROOM_GOES_FIRST: std::time::Duration = std::time::Duration::from_millis(300);
 /// Only restart a `Running` sync on `NudgeSync` if no sync response landed for this long.
 const SYNC_NUDGE_STALE: Duration = Duration::from_secs(10);
 /// The same for [`MatrixCmd::NudgeSyncAfterFocus`]: longer than a long poll of a quiet
@@ -4493,7 +4499,7 @@ impl Worker {
                 let stall_at = Some(last_sync_response + self.options.sync_stall);
                 let retry_due = rt::until(retry_at);
                 let silence_due = rt::until(silence_at);
-                let rooms_now = rt::until(rooms_due.at);
+                let rooms_now = rt::until(rooms_due.beside(timelines.is_opening()));
                 let stall_due = rt::until(stall_at);
                 // (While the sync fails nobody waits for the second.)
                 let silence_at = silence_at.filter(|_| !retry.down());
@@ -6451,6 +6457,18 @@ impl RoomsDue {
         true
     }
 
+    /// When the summary is made while a room `is_opening`, or while none is. The room goes first, but
+    /// however many are opened one after the other, the summary is late by no more than
+    /// [`ROOM_GOES_FIRST`].
+    fn beside(&self, is_opening: bool) -> Option<crate::time::Instant> {
+        let waits = if is_opening {
+            ROOM_GOES_FIRST
+        } else {
+            std::time::Duration::ZERO
+        };
+        self.at.map(|at| at + waits)
+    }
+
     /// The summary is made now: nothing waits for it.
     fn made(&mut self) {
         self.at = None;
@@ -7385,6 +7403,7 @@ async fn summarize_rooms(
     own_members: &notify::OwnMembers,
 ) -> Vec<RoomSummary> {
     let mut summaries = Vec::with_capacity(rooms.len());
+    let mut invitations = invited::read(rooms.iter().map(|room| &**room)).await;
     for room in rooms {
         // Left in this session and brought back by a late answer: not a room of ours.
         if left.hides(room) {
@@ -7397,13 +7416,20 @@ async fn summarize_rooms(
         }
         let invited = room.state() == RoomState::Invited;
         let knocked = room.state() == RoomState::Knocked;
-        if invited
-            && let Ok(invite) = room.invite_details().await
-            && safety::is_ignored_in(ignored, &invite.inviter_id)
-        {
+        let mut invitation = invitations.remove(room.room_id()).filter(|_| invited);
+        if invited && invitation.is_none() {
+            // It came while the others were read.
+            invitation = invited::read_one(room).await;
+        }
+        let from = invitation.as_ref().map(|invitation| &invitation.by);
+        if from.is_some_and(|inviter| safety::is_ignored_in(ignored, inviter)) {
             continue;
         }
-        let direct = room.is_direct().await.unwrap_or(false);
+        let direct = match invited {
+            true => invitation.is_some_and(|invitation| invitation.direct),
+            // (Known without a look into the store.)
+            false => room.is_direct().await.unwrap_or(false),
+        };
         let muted = manage::notification_mode(notify_settings, room).await
             == Some(RoomNotificationMode::Mute);
         let category = if invited {
@@ -10349,6 +10375,22 @@ mod tests {
         // The next change waits anew.
         due.soon(start + ms(200));
         assert_eq!(due.at, Some(start + ms(200) + ROOMS_SETTLE));
+    }
+
+    /// While a room is being opened its messages go first: the summary of the list waits for them,
+    /// but not for long, whatever changes meanwhile, and not once the room is there.
+    #[test]
+    fn the_list_waits_a_moment_for_a_room_that_is_being_opened() {
+        let ms = std::time::Duration::from_millis;
+        let start = crate::time::Instant::now();
+        let mut due = RoomsDue::default();
+        assert_eq!(due.beside(true), None, "nothing to be made");
+        due.soon(start);
+        assert_eq!(due.beside(false), Some(start + ROOMS_SETTLE));
+        let latest = Some(start + ROOMS_SETTLE + ROOM_GOES_FIRST);
+        assert_eq!(due.beside(true), latest);
+        due.soon(start + ms(200));
+        assert_eq!(due.beside(true), latest, "put off again");
     }
 
     #[tokio::test(flavor = "multi_thread")]
