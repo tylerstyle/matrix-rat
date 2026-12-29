@@ -77,7 +77,7 @@ impl Update {
         } else if width(self.long) > room && max_rows <= 1 {
             vec![truncate(self.short, room)]
         } else {
-            wrap_two_lines(self.long, room, max_rows)
+            wrap_two_lines(self.long, room, max_rows).0
         }
     }
 

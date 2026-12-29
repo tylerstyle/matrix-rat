@@ -35,27 +35,26 @@ pub(super) fn inner_width(full: usize) -> usize {
     full.saturating_sub(usize::from(full >= 3) * 2).max(1)
 }
 
-/// Wraps `text` into at most `max_rows` (1 or 2) lines fitting inside `inner_w`.
-pub(super) fn wrap_two_lines(text: &str, inner_w: usize, max_rows: u16) -> Vec<String> {
-    let max_lines = usize::from(max_rows.clamp(1, 2));
-    if max_lines == 1 {
-        return vec![truncate(text, inner_w)];
+/// Wraps `text` into at most `max_rows` (1 or 2) lines fitting inside `inner_w`, and says
+/// whether all of it is there.
+pub(super) fn wrap_two_lines(text: &str, inner_w: usize, max_rows: u16) -> (Vec<String>, bool) {
+    if max_rows <= 1 {
+        return (vec![truncate(text, inner_w)], width(text) <= inner_w);
     }
-    let wrapped = wrap(text, inner_w);
-    if wrapped.len() <= 1 {
-        return vec![wrapped.into_iter().next().unwrap_or_default()];
+    let mut lines = wrap(text, inner_w);
+    if lines.len() <= 1 {
+        return (lines, true);
     }
-    let line0 = wrapped[0].clone();
-    let rest = wrapped[1..].join(" ");
-    let line1 = truncate(&rest, inner_w);
-    vec![line0, line1]
+    let rest = lines.split_off(1).join(" ");
+    lines.push(truncate(&rest, inner_w));
+    (lines, width(&rest) <= inner_w)
 }
 
 /// What waits for an answer, alone: it comes before all else there is to say, and a click on
 /// any of its words opens it.
 pub(super) fn wrap_waiting(notice: StatusNotice, line_width: u16, max_rows: u16) -> Wrapped {
     let text = format!("{} {}", notice.mark, notice.short);
-    let lines = wrap_two_lines(&text, inner_width(usize::from(line_width)), max_rows);
+    let (lines, _) = wrap_two_lines(&text, inner_width(usize::from(line_width)), max_rows);
     let hits = lines
         .iter()
         .enumerate()
@@ -85,11 +84,14 @@ pub(super) fn wrap_items(items: Vec<Item>, line_width: u16, max_rows: u16) -> Wr
 }
 
 /// Puts `pieces` onto at most `max_rows` (1 or 2) rows, each whole where a row has room for
-/// it, and says whether all of them are there in full. A click on one of them never counts
-/// for the one beside it, nor for words that do nothing, as "offline".
+/// it, and says whether all of them are there in full. One that is wider than a row is cut,
+/// so that the next one has the second row; only alone it goes on there itself. A click on
+/// one of them never counts for the one beside it, nor for words that do nothing, as
+/// "offline".
 pub(super) fn wrap_pieces(pieces: &[Piece], line_width: u16, max_rows: u16) -> (Wrapped, bool) {
     let room = inner_width(usize::from(line_width));
     let max_lines = usize::from(max_rows.clamp(1, 2));
+    let alone = pieces.iter().filter(|piece| piece.width() > 0).count() == 1;
     let mut lines = vec![String::new()];
     let mut hits = Vec::new();
     let mut whole = true;
@@ -113,15 +115,8 @@ pub(super) fn wrap_pieces(pieces: &[Piece], line_width: u16, max_rows: u16) -> (
             whole = false;
             continue;
         }
-        // Only one that begins a row goes on in the next.
-        let rows = if col == 0 {
-            max_lines + 1 - lines.len()
-        } else {
-            1
-        };
-        let parts = wrap_two_lines(&text, left, rows as u16);
-        // Wrapped, it is without the blank where the rows part.
-        whole &= letters(&parts.concat()) == letters(&text);
+        let (parts, all) = wrap_two_lines(&text, left, if alone { max_rows } else { 1 });
+        whole &= all;
         for (at, words) in parts.into_iter().enumerate() {
             if at > 0 {
                 lines.push(String::new());
@@ -149,11 +144,6 @@ pub(super) fn wrap_pieces(pieces: &[Piece], line_width: u16, max_rows: u16) -> (
         hits,
     };
     (wrapped, whole)
-}
-
-/// `text` without its blanks.
-fn letters(text: &str) -> String {
-    text.split_whitespace().collect()
 }
 
 pub(super) fn draw_wrapped(frame: &mut Frame, app: &mut App, area: Rect, notice: &Wrapped) {
