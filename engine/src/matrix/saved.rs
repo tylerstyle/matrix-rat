@@ -11,8 +11,8 @@ use matrix_sdk::Room;
 use tokio::sync::Semaphore;
 
 use super::MatrixEvent;
+use super::answer::caught_within;
 use super::moderation::{self, EventSummary, PinnedCache, SummaryKind};
-use crate::rt;
 use crate::saved::{SavedDetails, SavedText};
 
 /// The most messages looked up for one request; the list asks for what it shows.
@@ -133,12 +133,14 @@ where
         }
         Place::Unknown => return details,
     };
+    // Each message by itself: one that panics costs the others nothing.
     let loading = load(room, details.event_id.clone());
-    let Ok(EventSummary::Found {
+    let gone = |_| EventSummary::Unavailable;
+    let EventSummary::Found {
         sender,
         sender_id,
         kind,
-    }) = rt::timeout(wait, loading).await
+    } = caught_within("saved::fetch", wait, gone, loading).await
     else {
         return details;
     };
@@ -237,6 +239,14 @@ mod tests {
         // Not known (yet), or only invited to: that may change.
         let unknown = one("!r".into(), "$e".into(), Place::Unknown, WAIT, never_asked).await;
         assert_eq!(unknown.text, SavedText::Unavailable);
+    }
+
+    /// The other messages of the request are looked up at the same time, in the same task.
+    #[tokio::test]
+    async fn a_message_that_panics_while_it_loads_is_not_to_be_had() {
+        let load = |(), _: String| async { panic!("a secret message") };
+        let gone = one("!r".into(), "$e".into(), Place::Joined(()), WAIT, load).await;
+        assert_eq!(gone.text, SavedText::Unavailable);
     }
 
     #[tokio::test]
