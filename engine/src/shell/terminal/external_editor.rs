@@ -216,7 +216,9 @@ mod tests {
                     && let Ok(pid) = text.trim().parse::<libc::pid_t>()
                 {
                     if stopped {
-                        assert!(crate::audio::becomes(pid, |state| state == Some('T')).await);
+                        assert!(
+                            crate::child::testing::becomes(pid, |state| state == Some('T')).await
+                        );
                     }
                     let _ = number.set((pid, crate::time::Instant::now()));
                     return signal;
@@ -248,7 +250,7 @@ mod tests {
         assert!(asked_to_end);
         assert_eq!(outcome, Outcome::Text("saved".to_owned()));
         assert!(took < Duration::from_secs(10), "{took:?}");
-        assert!(crate::audio::becomes(pid, |state| state.is_none()).await);
+        assert!(crate::child::testing::becomes(pid, |state| state.is_none()).await);
     }
 
     /// A6-10: an editor that does not end when told to is killed after the grace, so
@@ -262,7 +264,7 @@ mod tests {
         assert!(asked_to_end);
         assert_eq!(outcome, Outcome::Failed(Failure::Exit));
         assert!(took >= grace && took < Duration::from_secs(10), "{took:?}");
-        assert!(crate::audio::becomes(pid, |state| state.is_none()).await);
+        assert!(crate::child::testing::becomes(pid, |state| state.is_none()).await);
     }
 
     /// Review L3: an editor that was stopped (suspended from within) is woken when
@@ -279,7 +281,7 @@ mod tests {
         assert!(asked_to_end);
         assert_eq!(outcome, Outcome::Text("saved".to_owned()));
         assert!(took < grace, "{took:?}");
-        assert!(crate::audio::becomes(pid, |state| state.is_none()).await);
+        assert!(crate::child::testing::becomes(pid, |state| state.is_none()).await);
     }
 
     /// Review L3: an editor that ended (or never started) is not looked for again and

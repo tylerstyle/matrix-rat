@@ -2,7 +2,7 @@
 // that were made one over the other, and what every open tab does when the login ends.
 
 import {
-  consoleLines, homeserver, info, noted, oauthHomeserver, ok, pageUrl, sessionUrl, sleep,
+  consoleLines, homeserver, info, noted, oauthHomeserver, ok, pageUrl, sessionUrl, sleep, until,
 } from "./driver/run.mjs";
 import { evalInWorker, send } from "./driver/devtools.mjs";
 import { expectedFailures } from "./driver/network.mjs";
@@ -13,6 +13,7 @@ import {
 import { ask, createRoom, ENCRYPTED, newestEvents, sendMessage, upload } from "./driver/server.mjs";
 import { leaveAndLogOut, logInAtServer, newAccount } from "./driver/accounts.mjs";
 import { openRoomOn } from "./driver/chat.mjs";
+import { lateNotice } from "./late-notice.mjs";
 
 // --- OAuth by redirect against a real account service --------------------------------
 // With SMOKE_OAUTH_HOMESERVER: check/oauth-servers.sh's Synapse, which delegates its logins
@@ -409,6 +410,11 @@ export async function oldLogins() {
 // logout, or the server's end of it), and only then. A page whose own session ends goes on
 // as it is, and holds nothing of the chat behind its login screen.
 export async function sessionEnd() {
+  await everyTabEnds();
+  await lateNotice();
+}
+
+async function everyTabEnds() {
   const inOldDocument = "window.__endOld === 1";
   // The three a login may have left: a room's, a reminder's, one without a tag.
   const showNotifications = (page) => page.eval(`(async () => {
@@ -707,7 +713,7 @@ export async function sessionEnd() {
     // What this page makes of pictures and lets go of again, for the end of the login below.
     await tabB.cmd("Page.addScriptToEvaluateOnNewDocument", {
       source: `(() => {
-        const held = window.__endHeld = { bitmaps: new Set(), urls: new Set() };
+        const held = window.__endHeld = { bitmaps: new Set(), urls: new Map() };
         const make = window.createImageBitmap;
         window.createImageBitmap = async function () {
           const bitmap = await make.apply(this, arguments);
@@ -720,9 +726,9 @@ export async function sessionEnd() {
           return close.apply(this, arguments);
         };
         const [create, revoke] = [URL.createObjectURL, URL.revokeObjectURL];
-        URL.createObjectURL = function () {
+        URL.createObjectURL = function (object) {
           const url = create.apply(this, arguments);
-          held.urls.add(url);
+          held.urls.set(url, object.type);
           return url;
         };
         URL.revokeObjectURL = function (url) {
@@ -764,7 +770,9 @@ export async function sessionEnd() {
         picker: document.getElementById("emoji-scroll").children.length,
         open: ["emoji-overlay", "quick-react-pill", "backdrop", "video-overlay"].filter((id) => !hidden(id)),
         bitmaps: window.__endHeld.bitmaps.size,
-        urls: window.__endHeld.urls.size,
+        urls: [...window.__endHeld.urls.values()].filter((type) => type !== "audio/wav").length,
+        // The clip of silence that readies the video element at a tap: it stays for the next login.
+        silent: [...window.__endHeld.urls.values()].filter((type) => type === "audio/wav").length,
       };
     })()`);
     const picture = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATklEQVR42u3PMQ0AAAgDsEmb/wtJSOAmaVIDzbSvRUBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEDgsuHaATwYqCyFAAAAAElFTkSuQmCC", "base64");
@@ -789,6 +797,23 @@ export async function sessionEnd() {
       before = await holds();
     }
     const savedInB = before.urls > urlsAtFirst;
+    // And a video, whose window (with the file's name) was open and is closed again. It need
+    // not play for that.
+    await sendMessage(laterToken, roomId, {
+      msgtype: "m.video", body: `${marker}.webm`, url, info: { mimetype: "video/webm", size: picture.length },
+    });
+    const videoName = () => tabB.eval("document.getElementById('video-title').textContent");
+    await tabB.waitText(`${marker}.webm`, 15000);
+    await tabB.key("End", "End", 35);
+    await tabB.key("o", "KeyO", 79, 0, "o");
+    const namedInB = await until(async () => (await videoName()).includes(marker), 10000);
+    await tabB.key("Escape", "Escape", 27);
+    const closedInB = await until(async () => !(await holds()).open.includes("video-overlay"), 5000);
+    const nameLeft = await videoName();
+    const NAME_GONE = "session-end: the window of a video that is closed keeps no name of its file";
+    ok(NAME_GONE,
+      !!namedInB && !!closedInB && nameLeft === "",
+      JSON.stringify({ namedInB: !!namedInB, closedInB: !!closedInB, left: nameLeft.length }));
     await tabB.key("3", "Digit3", 51, 1);
     await sleep(100);
     if (!(await tabB.text()).includes(draft)) await tabB.type(draft);
@@ -800,8 +825,7 @@ export async function sessionEnd() {
       before = await holds();
     }
     // (Whatever the app asks for just then is refused, with the sync.)
-    const TAKEN_LATER = "session-end: a tab that saw a logout and was logged in to again keeps its unsent draft at a later takeover";
-    expectedFailures.push({ under: "/_matrix/client/", status: 401, after: TAKEN_LATER });
+    expectedFailures.push({ under: "/_matrix/client/", status: 401, after: NAME_GONE });
     await ask("POST", "logout", laterToken, {});
     await tabB.waitFor((t) => t.includes("Log in to Matrix") || t.includes("Re-authenticate session"), "the login's end", 60000);
     // (The login form has a backdrop of its own.)
@@ -813,7 +837,7 @@ export async function sessionEnd() {
     }
     const asksAgain = (await tabB.text()).includes("Re-authenticate session");
     if (asksAgain) {
-      expectedFailures.push({ path: "/_matrix/client/v3/refresh", status: 403, after: TAKEN_LATER });
+      expectedFailures.push({ path: "/_matrix/client/v3/refresh", status: 403, after: NAME_GONE });
       const soft = await tabB.eval("(({ soft_logout: soft, tokens }) => ({ soft, tokens: !!tokens }))(JSON.parse(localStorage.getItem('mr.session')))");
       await sleep(3000);
       const [stillC, overlayC, leftC] = [await tabC.eval(inOldDocument), await tabC.overlay(), await tabC.eval(left)];
@@ -841,7 +865,7 @@ export async function sessionEnd() {
       openInB && savedInB && typedInB && before.text && before.layers > 0 && before.bitmaps > 0 && before.picker > 0 &&
         before.open.includes("emoji-overlay") &&
         !after.text && !after.draft && after.layers === 0 && after.picker === 0 && !opened(after) &&
-        after.bitmaps === 0 && after.urls === 0,
+        after.bitmaps === 0 && after.urls === 0 && after.silent <= 1,
       JSON.stringify({ openInB, savedInB, typedInB, before, after }));
     // A page that is loaded with a room to open again and finds nobody logged in forgets that
     // room. When it loaded itself again stays, or it could do that without end.

@@ -273,7 +273,7 @@ impl App {
             is_searching: picker.is_searching(),
             selected: picker.selected,
             rev: picker.browse_rev(),
-            emote_rev: self.images.emote_rev,
+            emote_rev: self.images.emote_rev(),
             picks: picker.picks(),
             picker,
             composer: &self.composer,

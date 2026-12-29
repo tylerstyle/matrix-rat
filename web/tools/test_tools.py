@@ -1207,11 +1207,11 @@ def _is_test_only_cfg(attrs: str) -> bool:
     return False
 
 
-def _test_only_modules_in(ui_dir: Path) -> tuple[set[Path], set[Path]]:
-    """Finds `.rs` files and module directories under `ui_dir` whose parent declares them only for tests/fuzzing."""
+def _test_only_modules_in(paths: list[Path]) -> tuple[set[Path], set[Path]]:
+    """Finds the `.rs` files and module directories that one of `paths` declares only for tests/fuzzing."""
     skip_files: set[Path] = set()
     skip_dirs: set[Path] = set()
-    for path in sorted(ui_dir.rglob("*.rs")):
+    for path in paths:
         src = path.read_text(encoding="utf-8")
         inline_tests = _INLINE_TESTS_RE.search(src)
         if inline_tests:
@@ -1228,22 +1228,26 @@ def _test_only_modules_in(ui_dir: Path) -> tuple[set[Path], set[Path]]:
 
 
 def _ui_production_files(ui_dir: Path, extra_files: tuple[Path, ...] = ()) -> list[Path]:
-    """Takes every `*.rs` below `ui_dir` and excludes only test/fuzz modules (and their sub-trees).
+    """Takes every `*.rs` below `ui_dir`, and `extra_files` with every one in the folder of each
+    (`modal.rs` and `modal/`), and excludes only test/fuzz modules (and their sub-trees).
 
     Walking all files and subtracting test modules fails loudly on a missed rule (a test glyph
     shows up as missing from the font) rather than silently checking fewer production files.
     """
-    skip_files, skip_dirs = _test_only_modules_in(ui_dir)
-    paths = [
+    paths = sorted(ui_dir.rglob("*.rs"))
+    for extra in extra_files:
+        paths += [extra, *sorted(extra.with_suffix("").rglob("*.rs"))]
+    skip_files, skip_dirs = _test_only_modules_in(paths)
+    return [
         p
-        for p in sorted(ui_dir.rglob("*.rs"))
+        for p in paths
         if p not in skip_files and not any(parent in skip_dirs for parent in p.parents)
     ]
-    return paths + list(extra_files)
 
 
 def scan_ui_non_ascii_glyphs(ui_dir: Path, extra_files: tuple[Path, ...] = ()) -> set[str]:
-    """Scans non-test UI string/char literals across `ui_dir` (all sub-folders) and `extra_files`."""
+    """Scans non-test UI string/char literals across `ui_dir` (all sub-folders) and `extra_files`
+    (with their folders)."""
     glyphs: set[str] = set()
     for path in _ui_production_files(ui_dir, extra_files):
         src = path.read_text(encoding="utf-8")
@@ -1372,6 +1376,27 @@ class BundledFontGlyphTests(unittest.TestCase):
 
             glyphs = scan_ui_non_ascii_glyphs(ui_dir)
             self.assertEqual(glyphs, {"┊", "◈", "◇", "◉", "◎"})
+
+    def test_ui_glyph_scan_takes_a_file_beside_ui_with_its_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            src = Path(td_str)
+            (src / "ui").mkdir()
+            (src / "modal" / "login").mkdir(parents=True)
+            (src / "modal.rs").write_text(
+                'mod login;\nconst HEAD: &str = "◈";\n#[cfg(test)]\npub(crate) mod tests;\n',
+                encoding="utf-8",
+            )
+            (src / "modal" / "tests.rs").write_text('const NOPE: &str = "☢";\n', encoding="utf-8")
+            (src / "modal" / "login.rs").write_text(
+                'const BUTTON: &str = "◇";\n#[cfg(test)]\nmod tests;\n', encoding="utf-8"
+            )
+            (src / "modal" / "login" / "tests.rs").write_text(
+                'const NOPE: &str = "☣";\n', encoding="utf-8"
+            )
+            (src / "keybar.rs").write_text('const KEY: &str = "◎";\n', encoding="utf-8")
+
+            glyphs = scan_ui_non_ascii_glyphs(src / "ui", (src / "modal.rs", src / "keybar.rs"))
+            self.assertEqual(glyphs, {"◈", "◇", "◎"})
 
     def test_bundled_fonts_cover_ui_glyphs(self) -> None:
         fonts_dir = REPO_ROOT / "web" / "assets" / "fonts"

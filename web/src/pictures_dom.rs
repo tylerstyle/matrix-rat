@@ -13,14 +13,14 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use matrix_rat_engine::engine::App;
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
-    CanvasRenderingContext2d, Element, Event, HtmlCanvasElement, HtmlElement, HtmlImageElement, Url,
+    CanvasRenderingContext2d, Element, HtmlCanvasElement, HtmlElement, HtmlImageElement, Url,
 };
 
 use crate::bitmaps::BitmapStore;
 use crate::dom;
+use crate::listener::Listener;
 use crate::pictures::{
     self, AnimContext, BackingScale, PictureBandRects, PictureCanvasKey, PictureGeometry,
     PictureHost, PictureSlotOps, PictureSlots, ViewerTransform,
@@ -61,8 +61,8 @@ struct AnimSlot {
     blob_url: Rc<RefCell<Option<String>>>,
     backing: Rc<RefCell<Option<HtmlCanvasElement>>>,
     backing_still_id: Cell<u64>,
-    on_load: Option<Closure<dyn FnMut(Event)>>,
-    on_error: Option<Closure<dyn FnMut(Event)>>,
+    on_load: Option<Listener>,
+    on_error: Option<Listener>,
     geom: PictureGeometry,
 }
 
@@ -95,16 +95,8 @@ impl AnimSlot {
     }
 
     fn teardown(&mut self) {
-        if let Some(cb) = self.on_load.take() {
-            let _ = self
-                .img
-                .remove_event_listener_with_callback("load", cb.as_ref().unchecked_ref());
-        }
-        if let Some(cb) = self.on_error.take() {
-            let _ = self
-                .img
-                .remove_event_listener_with_callback("error", cb.as_ref().unchecked_ref());
-        }
+        self.on_load = None;
+        self.on_error = None;
         if let Some(url) = self.blob_url.borrow_mut().take() {
             let _ = self.img.remove_attribute("src");
             let _ = Url::revoke_object_url(&url);
@@ -409,22 +401,20 @@ fn create_anim_slot(
     let on_load = {
         let root = root.clone();
         let backing = Rc::clone(&backing);
-        let cb = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
+        Listener::new(&img, "load", move |_| {
             let _ = root.class_list().remove_1("mr-picture-anim-loading");
             if let Some(canvas) = backing.borrow_mut().take() {
                 destroy_canvas(canvas);
             }
-        });
-        img.add_event_listener_with_callback("load", cb.as_ref().unchecked_ref())
-            .ok()
-            .map(|()| cb)
+        })
+        .ok()
     };
     let on_error = {
         let root = root.clone();
         let img_el = img.clone();
         let blob_url = Rc::clone(&blob_url);
         let handler = on_anim_error.cloned();
-        let cb = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
+        Listener::new(&img, "error", move |_| {
             let _ = img_el.remove_attribute("src");
             if let Some(old_url) = blob_url.borrow_mut().take() {
                 let _ = Url::revoke_object_url(&old_url);
@@ -433,19 +423,13 @@ fn create_anim_slot(
             if let Some(handler) = &handler {
                 handler(anim_id);
             }
-        });
-        img.add_event_listener_with_callback("error", cb.as_ref().unchecked_ref())
-            .ok()
-            .map(|()| cb)
+        })
+        .ok()
     };
 
     if root.append_child(&img).is_err() {
-        if let Some(cb) = on_load {
-            let _ = img.remove_event_listener_with_callback("load", cb.as_ref().unchecked_ref());
-        }
-        if let Some(cb) = on_error {
-            let _ = img.remove_event_listener_with_callback("error", cb.as_ref().unchecked_ref());
-        }
+        drop(on_load);
+        drop(on_error);
         if let Some(old_url) = blob_url.borrow_mut().take() {
             let _ = Url::revoke_object_url(&old_url);
         }
@@ -462,12 +446,8 @@ fn create_anim_slot(
         backing_still_id.set(0);
     }
     if container.append_child(&root).is_err() {
-        if let Some(cb) = on_load {
-            let _ = img.remove_event_listener_with_callback("load", cb.as_ref().unchecked_ref());
-        }
-        if let Some(cb) = on_error {
-            let _ = img.remove_event_listener_with_callback("error", cb.as_ref().unchecked_ref());
-        }
+        drop(on_load);
+        drop(on_error);
         if let Some(old_url) = blob_url.borrow_mut().take() {
             let _ = Url::revoke_object_url(&old_url);
         }

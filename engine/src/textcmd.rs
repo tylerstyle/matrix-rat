@@ -3,28 +3,20 @@
 //!
 //! A run is one or more programs, one after the other (a converter, then the program
 //! that reads its result); the text is what the last one wrote to its standard output.
-//! Each is started without a shell, in a process group of its own, with nothing of the
-//! terminal: what it reads is what we feed it (or nothing), its errors go nowhere. It
-//! has a time limit and its output a size limit, and it never outlives the app: it is
-//! killed, with everything it started, when the app cancels the run, when the app's end
-//! of the channel goes, when the task is dropped, and by the kernel when the app dies
-//! any other way (`PR_SET_PDEATHSIG`). This is the manner of `audio::play`.
+//! Each has a time limit and its output a size limit; it stops with the app and never
+//! outlives it, and what it reads is what we feed it (or nothing). All of that is the
+//! same for every program the app starts ([`crate::child`]).
 //!
 //! What is fed and what comes back is a message's text: none of it is ever logged, and
 //! the types that hold it print none of it.
 //!
-//! The types of a run are here; starting and watching the programs, and finding a
-//! setting's program on `PATH`, are in [`process`].
+//! The types of a run are here; running the programs is in [`process`].
 
 #[cfg(not(target_family = "wasm"))]
 mod process;
 
-#[cfg(any(not(target_family = "wasm"), test))]
-use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fmt;
-#[cfg(any(not(target_family = "wasm"), test))]
-use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -33,7 +25,7 @@ use tokio::sync::oneshot;
 use crate::audio::TempAudio;
 
 #[cfg(not(target_family = "wasm"))]
-pub use process::{parse, run};
+pub use process::run;
 
 /// The most that is kept of what a program writes: far more than a message's text.
 pub const MAX_OUTPUT: usize = 64 * 1024;
@@ -143,28 +135,10 @@ pub struct Done {
     pub result: Result<Output, Failure>,
 }
 
-/// Why a setting is no command to run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(not(target_family = "wasm"), test))]
-pub enum BadCommand {
-    /// It could not be split into words (a quote left open), or is no command at all.
-    Unreadable,
-    /// The program it names is not there, or cannot be run.
-    Missing,
-}
-
-/// `~/x` as a path in `home`; anything else as it is.
-#[cfg(any(not(target_family = "wasm"), test))]
-pub fn expand_home(text: &str, home: Option<&OsStr>) -> PathBuf {
-    match (text.strip_prefix("~/"), home) {
-        (Some(rest), Some(home)) => Path::new(home).join(rest),
-        _ => PathBuf::from(text),
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::child::testing::notes_its_number;
     use std::os::unix::fs::PermissionsExt;
 
     pub(crate) const LONG: Duration = Duration::from_secs(60);
@@ -198,10 +172,8 @@ pub(crate) mod tests {
         /// no test can find it busy being written): it notes its process number in
         /// this folder, then does `body`.
         pub fn script(&self, name: &str, body: &str) -> Command {
-            let at = self.0.display();
-            let script = format!(
-                "echo $$ > '{at}/{name}.new' && mv '{at}/{name}.new' '{at}/{name}.pid'\n{body}\n"
-            );
+            let noted = notes_its_number(&self.0.join(format!("{name}.pid")));
+            let script = format!("{noted}\n{body}\n");
             let file = self.file(&format!("{name}.sh"), &script, 0o644);
             Command {
                 program: PathBuf::from("/bin/sh"),

@@ -6,7 +6,8 @@ Browser shell around `matrix-rat-engine`, compiled to `wasm32-unknown-unknown` w
 - **Wasm clippy** (part of `scripts/check.sh`):
   `CLIPPY_CONF_DIR=scripts/wasm32 cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings`
   (`scripts/wasm32/clippy.toml` is the workspace's clippy.toml plus a ban on `std::time::Instant::now`,
-  `SystemTime::now` and both types' `elapsed`, which panic in the browser; use `crate::time`).
+  `SystemTime::now` and both types' `elapsed`, which panic in the browser (use `crate::time`), and on
+  `addEventListener` outside `web/src/listener.rs`).
 - **Pure native tests** (`rlib` crate type; DOM code is gated behind `cfg(target_family = "wasm")`):
   `cargo test -p matrix-rat-web`
 - **Build tool & pin checks**: `scripts/check.sh` runs the tools' tests (`scripts/test-tools.sh`; of this folder `web/tools/test_tools.py`, `test_check_modules.py` and `test_absent_words.py`: a word that a check wants to be absent has to stand somewhere else too); `.forgejo/workflows/release.yml` runs `python3 -I -B web/tools/check_versions.py` against the shell's pinned versions.
@@ -43,4 +44,7 @@ Browser shell around `matrix-rat-engine`, compiled to `wasm32-unknown-unknown` w
   - Release media elements, object URLs, canvases, and listeners on every exit path.
   - Lock-screen / Media Session metadata never exposes sender names, rooms, or file names (only generic `"Voice message"` / `"Audio"` / `"Video"` by `"matrix-rat"`).
   - Voice `getUserMedia` passes call-processing flags as plain `false` booleans (never `{ exact: false }`), encoding Opus at 64 kbit/s.
+- **Listeners**: added with `listener::on`, `on_active` (not passive) or, if it is taken off again, `Listener`, which log one that
+  the browser refuses. `listen::install` calls its parts in an order that matters (it says why); a new listener that is there from
+  the start goes into the list in `web/check/smoke/listeners.mjs` too (the part `listeners`), which finds one that is there twice.
 - **Trunk watch-ignore**: Every entry in `web/Trunk.toml` `[watch].ignore` must exist in a fresh checkout (`trunk 0.21` refuses to start otherwise).

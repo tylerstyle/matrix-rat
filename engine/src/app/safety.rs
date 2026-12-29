@@ -316,11 +316,11 @@ impl super::App {
         }
     }
 
-    pub fn user_search_debounce_deadline(&self) -> Option<Instant> {
+    pub(super) fn user_search_deadline(&self) -> Option<Instant> {
         search_debounce_deadline(self.user_search_debounce)
     }
 
-    pub fn tick_user_search(&mut self) {
+    pub(super) fn tick_user_search(&mut self) {
         if !take_due_search_debounce(&mut self.user_search_debounce) {
             return;
         }

@@ -3,6 +3,7 @@
 import { consoleLines, ok, sleep } from "./driver/run.mjs";
 import { startAgain } from "./driver/login.mjs";
 import { switchToRoom } from "./driver/chat.mjs";
+import { notificationThrows, WORKER_INSTALLING } from "./driver/installing.mjs";
 
 export async function noticesWithoutWorker({ page, tag1, loungeId, secondId, bobSend }) {
   await showsOnceWorkerIsReady({ page, tag1, loungeId, bobSend });
@@ -25,44 +26,11 @@ async function startedWith(page, script, what, check) {
   }
 }
 
-// `new Notification` throws, as Chrome's does on Android. `counter` counts the tries.
-const notificationThrows = (counter, words) => `
-      window.${counter} = 0;
-      function ThrowingNotification() {
-        window.${counter}++;
-        throw new TypeError("${words}");
-      }
-      ThrowingNotification.permission = "granted";
-      ThrowingNotification.requestPermission = () => Promise.resolve("granted");
-      window.Notification = ThrowingNotification;`;
-
 // WorkerPending path (Android Chrome first visit while sw.js is installing):
 // waits on navigator.serviceWorker.ready and delivers through showNotification instead of
 // dropping or falling back to throwing new Notification.
 async function showsOnceWorkerIsReady({ page, tag1, loungeId, bobSend }) {
-  await startedWith(page, `(() => {
-    window.__pendingShown = [];
-    let resolveReady = null;
-    const readyPromise = new Promise((r) => { resolveReady = r; });
-    const installingReg = Object.create(ServiceWorkerRegistration.prototype);
-    Object.defineProperty(installingReg, "active", { configurable: true, get: () => null });
-    Object.defineProperty(installingReg, "installing", { configurable: true, get: () => null });
-    Object.defineProperty(installingReg, "waiting", { configurable: true, get: () => null });
-    installingReg.update = () => Promise.resolve();
-    installingReg.addEventListener = () => {};
-    const activeReg = Object.create(ServiceWorkerRegistration.prototype);
-    Object.defineProperty(activeReg, "active", { configurable: true, get: () => ({ state: "activated" }) });
-    activeReg.showNotification = (title, options) => {
-      window.__pendingShown.push({ title, options });
-      return Promise.resolve();
-    };
-    activeReg.getNotifications = () => Promise.resolve([]);
-    window.__resolveSwReady = () => { if (resolveReady) resolveReady(activeReg); return true; };
-    Object.defineProperty(ServiceWorkerContainer.prototype, "controller", { configurable: true, get: () => null });
-    Object.defineProperty(ServiceWorkerContainer.prototype, "ready", { configurable: true, get: () => readyPromise });
-    ServiceWorkerContainer.prototype.register = () => Promise.resolve(installingReg);
-    ${notificationThrows("__pendingThrows", "Illegal constructor")}
-  })();`, "synced with pending serviceWorker.ready", async () => {
+  await startedWith(page, WORKER_INSTALLING, "synced with pending serviceWorker.ready", async () => {
     const pendingMsg = "arrived while worker installing";
     await bobSend(loungeId, pendingMsg);
     // Give sync time to deliver the event to notify_dom while ready is still pending.

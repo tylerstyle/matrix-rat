@@ -419,7 +419,7 @@ fn every_action_has_a_way_without_esc_ctrl_or_alt() {
 }
 
 /// Two people of the open room whose identity changed, one of them verified before.
-fn changed_people() -> Vec<crate::identity::ChangedPerson> {
+pub(super) fn changed_people() -> Vec<crate::identity::ChangedPerson> {
     use crate::identity::{ChangedPerson, Warning};
     vec![
         ChangedPerson::new(

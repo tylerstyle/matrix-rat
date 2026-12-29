@@ -6,7 +6,7 @@ import { consoleLines, homeserver, info, noted, ok, pageUrl, sessionUrl, sleep }
 import { expectedFailures } from "./driver/network.mjs";
 import { eventListeners, send } from "./driver/devtools.mjs";
 import { demoUrl, Page } from "./driver/page.mjs";
-import { afterLogin, isSyncedScreen, logInOn } from "./driver/login.mjs";
+import { afterStart, isSyncedScreen, logInOn } from "./driver/login.mjs";
 import { leaveAndLogOut } from "./driver/accounts.mjs";
 import { stoppedItsSyncs, stopWhileSyncing, syncWords, WATCH_SYNCS } from "./driver/syncs.mjs";
 
@@ -444,7 +444,7 @@ export async function crashNote() {
       await live.eval(`localStorage.setItem('mr.crash_note', ${JSON.stringify(sampleNote)})`);
       await live.navigate(sessionUrl);
       const syncedAfter = await live.waitFor((t) => isSyncedScreen(t), "crash-note session reload", 60000) &&
-        (await afterLogin(live, "bob"));
+        (await afterStart(live, "bob"));
       const pillShown = await live.waitFor((t) => t.includes("Last run crashed") && t.includes("View"),
         "crash pill after reload", 10000);
 

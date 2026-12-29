@@ -34,9 +34,10 @@ events, without a screen. A new event has to be placed there, too.
 
 ## One way in
 
-Whatever a user can do is an `Action` (`action.rs`). A key, a click, an entry of a menu or of the
-palette all lead to the same action, and `App::perform` carries it out. So a second way to do something
-never gets code of its own, and has the same questions and the same check of rights.
+Whatever a user can do is an `Action` (`action.rs`), and what is true of it at any time is in its row in
+`action/table.rs`. A key, a click, an entry of a menu or of the palette all lead to the same action, and
+`App::perform` carries it out. So a second way to do something never gets code of its own, and has the
+same questions and the same check of rights.
 
 - **Keys** come from the keymap (`keymap.rs`), and so from the user's `[keys]`. Fixed are only the keys
   inside a window (moving in its list, answering, typing, `Esc`), those of the picture viewer and the
@@ -53,7 +54,7 @@ never gets code of its own, and has the same questions and the same check of rig
 ## A key press becomes a sent message
 
 1. **The shell hears it.** `shell/terminal.rs` reads the terminal's events; in the browser the listeners
-   in `web/src/listen.rs` hand theirs to `web/src/shell.rs`. Both make an `InputEvent` (`input.rs`) of
+   in `web/src/listen/` hand theirs to `web/src/shell.rs`. Both make an `InputEvent` (`input.rs`) of
    it and call `App::on_event`.
 2. **The app finds out who gets the key:** the open window first, then a video or a picture, then the
    pane with the focus. There the keymap turns the key into an `Action`. In the message box a character
@@ -61,7 +62,7 @@ never gets code of its own, and has the same questions and the same check of rig
 3. **Enter is `Action::Send`.** The app looks for a slash command, a poll and files that wait. What is
    left is text, and `format.rs` makes a message of its Markdown and mentions.
 4. **The app sends `MatrixCmd::Send`** with a number for this message. The text stays stored as a draft
-   until the worker says that it is safe (`app/drafts.rs`).
+   until the worker says that it is safe (`app/drafts/sends.rs`).
 5. **The worker looks up whose command it is.** `matrix/home.rs` names the part that handles each
    command. This one belongs to the open rooms (`Timelines` in `matrix/rooms.rs`), which hand it to
    `matrix/rooms/sending.rs`.
@@ -88,7 +89,8 @@ comes back the way that everything comes.
 3. **It sends `MatrixEvent::Timeline`** with the whole list and the generation of the open room. The
    room list goes the same way, as `MatrixEvent::Rooms`.
 4. **The channel keeps only the newest** of such lists (`matrix/channel.rs`, `shell/held_events.rs`).
-   Answers to requests are all kept, in their order.
+   Answers to requests are all kept, in their order. The shell gives the app some of them in one go,
+   then the screen and the user have their turn (`shell/event_batch.rs`).
 5. **`App::on_matrix` takes it in.** A timeline of a room that is no longer open is dropped. If
    something changed, the app is marked as dirty.
 6. **The shell draws a frame** when the app is dirty: `ui::draw` (`ui/mod.rs`), the messages in
@@ -105,12 +107,14 @@ write the rule a second time next to your code.
 |---|---|
 | The end of a session in the app | `App::reset_session`. It names every field of `App`, so a new one does not compile until you say what becomes of it. `app/fresh.rs` compares the result with a new app. |
 | Its end in the worker | `matrix/ended.rs`, and `matrix/waited.rs` for what still waited to be sent |
+| Its end in the browser's page, and what a page that stops lets go of | `Shell::let_go_of_session` in `web/src/shell/session.rs`. It names every field of `Shell`. `web/src/held.rs` finds what the page holds outside of it. |
 | Whether a room may send now | `matrix/outbox/`. Only its `gate.rs` turns a send queue on. Tell the `Outbox` what happened, not what to do. |
 | The order in a room | `matrix/lanes.rs` |
 | What goes to the server past the queue (forwarding, the end of a poll, an agent's message) | the `Door` in `matrix/direct.rs` |
 | Whether a room is encrypted, asked before something goes there | `matrix/direct/encrypted.rs` |
 | Loading who is in a room | `Door::load_members` in `matrix/direct/members.rs` |
 | Which page may write the browser's stores | the write fence, `matrix/fence.rs`. Which tab has the session is settled in `web/src/lock.rs`. |
+| Adding a listener to the browser's page | `web/src/listener.rs`, which logs one that the browser did not take. `web/src/listen.rs` says in which order they come, and `web/check/smoke/listeners.mjs` lists them all. |
 | Which rooms go when one is left | `matrix/manage/leaving.rs` |
 | Levels and permissions of a room | `matrix/levels.rs` |
 | What may be done to a person in a room | `person.rs` |

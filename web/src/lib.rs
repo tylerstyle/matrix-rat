@@ -87,9 +87,13 @@ mod jumbo_dom;
 #[cfg(target_family = "wasm")]
 mod listen;
 #[cfg(target_family = "wasm")]
+mod listener;
+#[cfg(target_family = "wasm")]
 mod lock;
 #[cfg(target_family = "wasm")]
 mod notify_dom;
+#[cfg(target_family = "wasm")]
+mod over_grid;
 #[cfg(target_family = "wasm")]
 mod picture_small_dom;
 #[cfg(target_family = "wasm")]
@@ -110,6 +114,9 @@ mod video_dom;
 mod video_poster_dom;
 #[cfg(target_family = "wasm")]
 mod voice_dom;
+
+#[cfg(test)]
+mod held;
 
 #[cfg(test)]
 mod ratzilla_tests {

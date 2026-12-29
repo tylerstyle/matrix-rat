@@ -22,7 +22,8 @@ cargo clippy --workspace --all-targets -- -D warnings  # clippy.toml: no blockin
 # (docs/developers/WEB-PHASE-2.md): their libraries only, the command line is the terminal's.
 # nixpkgs' rustc has the browser's standard library, and clippy needs no linker.
 # `-D warnings` after `--` leaves RUSTFLAGS alone so dependencies are not rebuilt.
-# Its clippy.toml (scripts/wasm32/) adds the ban on std's clocks, which panic there.
+# Its clippy.toml (scripts/wasm32/) adds the ban on std's clocks, which panic there, and that on
+# adding a listener of the page anywhere but in web/src/listener.rs.
 CLIPPY_CONF_DIR="$PWD/scripts/wasm32" \
   cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings
 # What is in no build of the app, so that a change does not stop it from compiling unseen: the

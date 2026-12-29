@@ -75,11 +75,14 @@ export async function putAwayOffers(page, wait = 20000) {
 }
 // What each test account's starts offered, as last seen: "" for nothing.
 export const offersSeen = new Map();
-// After a fresh login of `account`: waits for its offer, unless the account was seen to
-// offer nothing at an earlier login of this run. Whether the screen is free.
+// After a fresh login of `account` (its password was just typed; for another tab or a reload
+// see `afterStart`): waits for its offer, unless the account was seen to offer nothing at an
+// earlier login of this run. Whether the screen is free.
 export async function afterLogin(page, account, wait = 20000) {
   const { offer, free } = await putAwayOffers(page, offersSeen.get(account) === "" ? 0 : wait);
-  offersSeen.set(account, offer ?? "");
+  // One start without it does not take back that the account is offered something: the next
+  // login would not wait, and the window would come over what the check types.
+  if (offer || !offersSeen.get(account)) offersSeen.set(account, offer ?? "");
   return free;
 }
 // After another start of the app with the stores of a login (a reload, "Use here", a

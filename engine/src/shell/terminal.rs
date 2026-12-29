@@ -53,6 +53,7 @@ use crate::config::Config;
 use crate::matrix::{self, MatrixEvent};
 use crate::paths::Paths;
 use crate::rt::{self, MissedTickBehavior};
+use crate::shell::event_batch::{BatchLimits, EventBatch, WorkerStop};
 use crate::time::Instant;
 use crate::ui;
 
@@ -169,10 +170,16 @@ impl<W: Write> Write for FrameWriter<W> {
 const STDOUT_BUF_BYTES: usize = 64 * 1024;
 /// Maximum queued input events drained per loop turn before drawing.
 const DRAIN_MAX_INPUT: usize = 64;
-/// Maximum queued `MatrixEvent`s drained per loop turn before drawing.
-const DRAIN_MAX_MATRIX: usize = 64;
-/// Time cap on one non-blocking event-drain pass so continuous bursts still paint frames.
-const DRAIN_BUDGET: Duration = Duration::from_millis(4);
+/// How much of the worker's news the app gets per loop turn before drawing, so that bursts
+/// still paint frames.
+const MATRIX_BATCH: BatchLimits = BatchLimits {
+    taken: 64,
+    given: 64,
+    time: Duration::from_millis(4),
+    // What the terminal is to let go of when a session ends the app asks of it, after it has
+    // heard of the end.
+    sessions_alone: false,
+};
 /// Short yield before drawing the next progressive image-encode batch (native
 /// `NATIVE_ENCODE_PER_FRAME` budget), keeping input responsive without waiting 250 ms.
 const PROGRESSIVE_DRAW_WAIT: Duration = Duration::from_millis(8);
@@ -805,79 +812,35 @@ mod input {
     }
 }
 
-/// Why `drain_matrix_events` stopped early so the shell can run crash or fence handling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkerDrainStop {
-    Continue,
-    Crashed,
-    NeedsRestart,
-}
-
-/// Drains and applies a coalesced batch of Matrix events from `events` (and any `$EDITOR`-
-/// held events) with a single-pass `HeldEvents` deduplication within [`DRAIN_BUDGET`].
-///
-/// Stops immediately on [`MatrixEvent::WorkerCrashed`] or [`MatrixEvent::WorkerNeedsRestart`]
-/// so the shell can run its bounded restart or manual-restart handler.
+/// Gives the app the worker's news in one go, as much as `limits` allow: `first`, what waits
+/// in `held`, and what is ready in the channel. If the worker has stopped, how: the shell then
+/// runs its bounded restart, or says that matrix-rat must be started again.
 fn drain_matrix_events(
     first: MatrixEvent,
     held: &mut external_editor::HeldEvents,
     events: Option<&mut crate::matrix::MatrixEventRx>,
     app: &mut App,
-) -> WorkerDrainStop {
-    drain_matrix_events_with(first, held, events, app, DRAIN_MAX_MATRIX, DRAIN_BUDGET)
-}
-
-fn drain_matrix_events_with(
-    first: MatrixEvent,
-    held: &mut external_editor::HeldEvents,
-    events: Option<&mut crate::matrix::MatrixEventRx>,
-    app: &mut App,
-    max_events: usize,
-    budget: Duration,
-) -> WorkerDrainStop {
-    if matches!(first, MatrixEvent::WorkerCrashed) {
-        return WorkerDrainStop::Crashed;
-    }
-    if matches!(first, MatrixEvent::WorkerNeedsRestart) {
-        return WorkerDrainStop::NeedsRestart;
-    }
-    let started = Instant::now();
-    let mut applied = 0usize;
+    limits: BatchLimits,
+) -> Option<WorkerStop> {
+    // Made here, so that what the channel takes counts too.
+    let mut batch = EventBatch::begin(limits, |event| {
+        app.on_matrix(event);
+        app.should_quit()
+    });
     if held.is_empty() {
-        // `first` came straight from `events`: push it so any newer snapshot already
-        // queued in `events` replaces it before `app.on_matrix` runs.
+        // `first` came straight from the channel: a newer snapshot that is ready there takes
+        // its place before the app sees it.
         held.push(first);
     } else {
-        // `first` was popped from the front of older `$EDITOR`-held events: apply it in
-        // order before draining newer channel events behind the remaining held queue.
-        app.on_matrix(first);
-        applied = 1;
+        // `first` was the oldest of those that waited (the last go left them, or `$EDITOR` had
+        // the terminal): the app gets it before newer ones are put behind the rest.
+        batch.give(first);
     }
-    if let Some(rx) = events {
-        for _ in 0..max_events {
-            match rx.try_recv() {
-                Ok(event) => held.push(event),
-                Err(_) => break,
-            }
-        }
+    if let Some(events) = events {
+        held.take_from(events, limits.taken);
     }
-    while applied < max_events {
-        if app.should_quit() || started.elapsed() >= budget {
-            break;
-        }
-        let Some(event) = held.pop() else {
-            break;
-        };
-        if matches!(event, MatrixEvent::WorkerCrashed) {
-            return WorkerDrainStop::Crashed;
-        }
-        if matches!(event, MatrixEvent::WorkerNeedsRestart) {
-            return WorkerDrainStop::NeedsRestart;
-        }
-        app.on_matrix(event);
-        applied += 1;
-    }
-    WorkerDrainStop::Continue
+    batch.give_held(held);
+    batch.end()
 }
 
 /// Sliding-window restart budget for unexpected Matrix worker exits (`A4-1`): at most 3
@@ -1712,15 +1675,11 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 // The terminal frees its copies of the pictures now, in case we are
                 // never resumed; they are sent again when drawn.
                 flush_images(&mut app, terminal.backend_mut());
-                // A video being converted is not given up: its ffmpeg (a process group
-                // of its own, too) stops with us and goes on when we are back. So do
-                // the programs run for a message (transcribing, translating) and the
-                // summary command, whose time waits meanwhile.
-                crate::transcode::hold(true);
-                crate::audio::hold_programs(true);
+                // Every other program (converting a video, transcribing, a summary) is not
+                // given up: it stops with us and goes on when we are back.
+                crate::child::hold_programs(true);
                 let suspended = suspend(&mut terminal);
-                crate::audio::hold_programs(false);
-                crate::transcode::hold(false);
+                crate::child::hold_programs(false);
                 suspended?;
                 app.terminal_is_back();
                 app.mark_dirty();
@@ -1791,19 +1750,14 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 }
             }
             if let Some(request) = app.take_paste_request() {
-                // Off the UI thread: the tool may take its time (up to its limit), and the
-                // picture is decoded to check it. Messages and keys are handled meanwhile.
-                // The picture goes into the profile's private folder, swept at start and
-                // at the end.
+                // Messages and keys are handled meanwhile: the tool may take its time (up to
+                // its limit). The picture goes into the profile's private folder, swept at
+                // start and at the end.
                 let dir = paths.compose_dir();
                 let back = pasted.clone();
                 rt::spawn(async move {
                     let id = request.id;
-                    let result = tokio::task::spawn_blocking(move || {
-                        crate::clipboard::paste(&request, &dir, crate::clipboard::run_tool)
-                    })
-                    .await
-                    .unwrap_or(Err(crate::clipboard::Failure::Failed));
+                    let result = crate::clipboard::paste(request, dir).await;
                     // Nobody to take it only once the app has ended: then the picture's
                     // file is removed as the answer is dropped.
                     let _ = back.send(crate::clipboard::Done { id, result });
@@ -1812,7 +1766,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
             if let Some(mut request) = app.take_audio_start() {
                 name_socket(&mut request, &paths.audio_dir());
                 // A task on the async threads, which live as long as the app: the player is
-                // started from there (see `audio::play`).
+                // started from there (see `child::group`).
                 let id = request.id;
                 let news = player_news.clone();
                 let news_fail = player_news.clone();
@@ -1963,12 +1917,13 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                         &mut worker.held,
                         worker.events.as_mut(),
                         &mut app,
+                        MATRIX_BATCH,
                     ) {
-                        WorkerDrainStop::Continue => {}
-                        WorkerDrainStop::Crashed => {
+                        None => {}
+                        Some(WorkerStop::Crashed) => {
                             worker.on_crash(paths, &mut app, Instant::now());
                         }
-                        WorkerDrainStop::NeedsRestart => {
+                        Some(WorkerStop::NeedsRestart) => {
                             worker.on_needs_restart(&mut app);
                         }
                     },
@@ -2010,9 +1965,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                     fs_runner.promote_expired();
                     app.tick_fs_queries();
                 }
-                _ = rt::until(app.search_debounce_deadline()) => app.tick_global_search(),
-                _ = rt::until(app.user_search_debounce_deadline()) => app.tick_user_search(),
-                _ = rt::until(app.dir_search_debounce_deadline()) => app.tick_dir_search(),
+                _ = rt::until(app.search_deadline()) => app.tick_searches(),
                 _ = tick.tick() => app.on_tick(),
                 _ = tokio::signal::ctrl_c() => app.quit(),
                 _ = sigterm.recv() => app.quit(),
@@ -2022,9 +1975,6 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         Ok::<(), anyhow::Error>(())
     })
     .await;
-    // A clipboard tool (or ffmpeg asked what it can do) that still runs, on a blocking
-    // thread the runtime would wait for at its end, is killed now.
-    crate::clipboard::stop_tools();
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(panic) => {
@@ -2217,7 +2167,7 @@ mod tests {
         // SAFETY: a plain system call; the program runs for a second.
         assert_eq!(unsafe { libc::getpgid(pid) }, pid);
         assert!(
-            crate::audio::becomes(pid, |state| state.is_none()).await,
+            crate::child::testing::becomes(pid, |state| state.is_none()).await,
             "it was waited for"
         );
         assert_eq!(super::open_with("/nonexistent/opener", "x"), None);
@@ -3178,6 +3128,13 @@ mod tests {
             detached: None,
         };
 
+        let limits = |most| super::BatchLimits {
+            taken: most,
+            given: most,
+            time: Duration::from_secs(1),
+            ..super::MATRIX_BATCH
+        };
+
         // 1. With no older held events, `first` is coalesced with a newer snapshot of the
         //    same generation already waiting in the channel before `on_matrix` runs.
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
@@ -3189,13 +3146,12 @@ mod tests {
             names: vec!["ann".into()],
         })
         .unwrap();
-        super::drain_matrix_events_with(
+        super::drain_matrix_events(
             timeline("1", "stale"),
             &mut held,
             Some(&mut rx),
             &mut app,
-            8,
-            Duration::from_secs(1),
+            limits(8),
         );
         assert_eq!(app.rooms[0].messages.len(), 1);
         assert_eq!(app.rooms[0].messages[0].body, "fresh");
@@ -3216,28 +3172,14 @@ mod tests {
 
         let rev_mid = app.timeline_rev;
         let first = held.pop().unwrap();
-        super::drain_matrix_events_with(
-            first,
-            &mut held,
-            Some(&mut rx),
-            &mut app,
-            1,
-            Duration::from_secs(1),
-        );
+        super::drain_matrix_events(first, &mut held, Some(&mut rx), &mut app, limits(1));
         assert_eq!(app.sync, Some(SyncStatus::Offline));
         assert_eq!(app.rooms[0].messages[0].body, "fresh");
         assert_eq!(app.timeline_rev, rev_mid);
         assert!(!held.is_empty());
 
         let second = held.pop().unwrap();
-        super::drain_matrix_events_with(
-            second,
-            &mut held,
-            Some(&mut rx),
-            &mut app,
-            8,
-            Duration::from_secs(1),
-        );
+        super::drain_matrix_events(second, &mut held, Some(&mut rx), &mut app, limits(8));
         assert_eq!(app.rooms[0].messages[0].body, "newer-chan");
         assert_eq!(app.timeline_rev, rev_mid + 1);
         assert_eq!(app.rooms[0].typing.as_deref(), Some("bob"));
@@ -3404,8 +3346,9 @@ mod tests {
                 &mut held,
                 Some(&mut rx),
                 &mut app,
+                super::MATRIX_BATCH,
             ),
-            super::WorkerDrainStop::Crashed
+            Some(super::WorkerStop::Crashed)
         );
 
         // Direct WorkerNeedsRestart returns NeedsRestart immediately.
@@ -3415,8 +3358,9 @@ mod tests {
                 &mut held,
                 Some(&mut rx),
                 &mut app,
+                super::MATRIX_BATCH,
             ),
-            super::WorkerDrainStop::NeedsRestart
+            Some(super::WorkerStop::NeedsRestart)
         );
 
         // Queued WorkerCrashed behind another event applies earlier events then returns Crashed.
@@ -3427,8 +3371,9 @@ mod tests {
                 &mut held,
                 Some(&mut rx),
                 &mut app,
+                super::MATRIX_BATCH,
             ),
-            super::WorkerDrainStop::Crashed
+            Some(super::WorkerStop::Crashed)
         );
         assert_eq!(app.sync, Some(crate::matrix::SyncStatus::Offline));
     }
@@ -3933,15 +3878,17 @@ mod tests {
             .unwrap()
             .try_recv()
             .expect("the first event");
-        let stop = super::drain_matrix_events_with(
+        let stop = super::drain_matrix_events(
             first,
             &mut worker.held,
             worker.events.as_mut(),
             &mut app,
-            super::DRAIN_MAX_MATRIX,
-            Duration::from_secs(5),
+            super::BatchLimits {
+                time: Duration::from_secs(5),
+                ..super::MATRIX_BATCH
+            },
         );
-        assert!(matches!(stop, super::WorkerDrainStop::Crashed));
+        assert_eq!(stop, Some(super::WorkerStop::Crashed));
         worker.on_crash(&paths, &mut app, Instant::now());
 
         assert_eq!(app.composer.text(), "first\n\nsecond");

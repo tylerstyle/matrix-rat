@@ -228,13 +228,13 @@ fn the_fuzz_folders_and_the_targets_agree() {
     }
 }
 
-/// C2-2: an ordered list's numbers overflowed u32 (rich.rs).
+/// C2-2: an ordered list's numbers overflowed u32 (`rich/builder.rs`).
 #[test]
 fn an_ordered_list_that_starts_at_the_largest_number_counts_on() {
     replay_case("rich_html", "ol-start-u32-max");
 }
 
-/// C2-1: each `geo:` candidate was scanned to the end of the body (rich.rs).
+/// C2-1: each `geo:` candidate was scanned to the end of the body (`rich/plain.rs`).
 #[test]
 fn a_body_of_64k_geo_candidates_is_read_in_time() {
     replay_case("rich_plain", "geo-semicolons-64k");
@@ -328,7 +328,7 @@ fn a_background_colour_with_e_acute_is_refused() {
     replay_case("osc11", "hash-a-e-acute");
 }
 
-/// manage.rs: checked_room sliced `é` inside the é.
+/// manage/address.rs: checked_room sliced `é` inside the é.
 #[test]
 fn a_room_id_that_starts_with_e_acute_is_refused() {
     replay_case("addresses", "e-acute");

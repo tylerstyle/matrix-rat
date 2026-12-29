@@ -3,7 +3,7 @@
 
 import { consoleLines, info, noted, ok, pageUrl, sessionUrl, sleep, until } from "./driver/run.mjs";
 import { demoUrl, Page } from "./driver/page.mjs";
-import { afterLogin, isSyncedScreen, logInOn } from "./driver/login.mjs";
+import { afterStart, isSyncedScreen, logInOn } from "./driver/login.mjs";
 import { createRoom, sendMessage } from "./driver/server.mjs";
 import { leaveAndLogOut } from "./driver/accounts.mjs";
 import { openRoomOn } from "./driver/chat.mjs";
@@ -452,7 +452,7 @@ export async function browserCrashSafety() {
       const blockedStarted = await blockedTab.waitFor((t) => isSyncedScreen(t), "the start after the blocked reset", 30000);
       const blockedMs = Date.now() - blockedFrom;
       const blockedScreen = await blockedTab.text();
-      await afterLogin(blockedTab, "bob");
+      await afterStart(blockedTab, "bob");
       const skippedLogsAfter = consoleLines.filter((l) => l.includes("message cache reset skipped")).length;
       const reqLogsAfterWait = consoleLines.filter((l) => l.includes("message cache reset as requested")).length;
       ok("browser-crash-safety: M2 blocked event-cache reset while another tab holds IDB abandons within bound, reports couldn't reset, and continues startup",
@@ -489,7 +489,7 @@ export async function browserCrashSafety() {
         const unsupStarted = await noLocksResetTab.waitFor((t) => isSyncedScreen(t), "no-locks reset normal start", 30000);
         const unsupElapsed = Date.now() - unsupStart;
         const unsupScreen = await noLocksResetTab.text();
-        await afterLogin(noLocksResetTab, "bob");
+        await afterStart(noLocksResetTab, "bob");
         const unsupDeleteCalls = await noLocksResetTab.eval("window.__crashNoLocksDeleteCalls || 0");
         const unsupLogsAfter = consoleLines.filter((l) => l.includes("message cache reset skipped: Web Locks unavailable")).length;
         ok("browser-crash-safety: cache reset without Web Locks skips deleteDatabase, says it cannot be done in this browser, and starts cleanly",
@@ -549,7 +549,7 @@ export async function browserCrashSafety() {
         await lateGrantTab.navigate(sessionUrl);
         const lateStarted = await lateGrantTab.waitFor((t) => isSyncedScreen(t), "late idb grant normal start", 30000);
         const lateScreen = await lateGrantTab.text();
-        await afterLogin(lateGrantTab, "bob");
+        await afterStart(lateGrantTab, "bob");
         let lateGrant = null;
         for (let i = 0; i < 40; i++) {
           lateGrant = await lateGrantTab.eval("window.__crashLateGrant");
@@ -572,7 +572,7 @@ export async function browserCrashSafety() {
       // Open a fresh sole tab (`blockedTab`) for the crash loop, the reset button and the freeze.
       blockedTab = await Page.open("crash-cache-sole", sessionUrl, 1280, 800, "dark", live.browserContextId);
       await blockedTab.waitFor((t) => isSyncedScreen(t), "sole tab synced for cache reset", 60000);
-      await afterLogin(blockedTab, "bob");
+      await afterStart(blockedTab, "bob");
 
       // Spy on IDBFactory.prototype.deleteDatabase on future reloads of `blockedTab` so we
       // verify `{store}::event_cache` is genuinely deleted (absent from databases() right on
@@ -609,7 +609,7 @@ export async function browserCrashSafety() {
       })()`);
       await blockedTab.navigate(sessionUrl);
       const syncedAfterLoop = await blockedTab.waitFor((t) => isSyncedScreen(t), "the session after rapid crash-loop reset", 60000) &&
-        (await afterLogin(blockedTab, "bob"));
+        (await afterStart(blockedTab, "bob"));
       const sawMarkerAfterLoop = await openKnownRoom(blockedTab, knownRoomName, knownMessage);
       const afterLoop = await blockedTab.eval(`(async () => ({
         rec: JSON.parse(localStorage.getItem('mr.session')),
@@ -663,7 +663,7 @@ export async function browserCrashSafety() {
       }
       const syncedAfterBtn = resetReloaded &&
         (await blockedTab.waitFor((t) => isSyncedScreen(t), "the session after #overlay-reset-cache click", 60000)) &&
-        (await afterLogin(blockedTab, "bob"));
+        (await afterStart(blockedTab, "bob"));
       const sawMarkerAfterBtn = await openKnownRoom(blockedTab, knownRoomName, knownMessage);
       const afterBtn = await blockedTab.eval(`(() => ({
         rec: JSON.parse(localStorage.getItem('mr.session')),
@@ -715,7 +715,7 @@ export async function browserCrashSafety() {
         await sleep(50);
       }
       const tabBSynced = await tabB.waitFor((t) => isSyncedScreen(t), "Tab B synced while Tab A frozen", 60000) &&
-        (await afterLogin(tabB, "bob"));
+        (await afterStart(tabB, "bob"));
 
       // Simulate Tab B saving newly rotated tokens to mr.session and snapshot exact raw string.
       const originalSessionRaw = await tabB.eval("localStorage.getItem('mr.session')");

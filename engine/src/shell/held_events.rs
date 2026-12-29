@@ -1,10 +1,11 @@
 //! Snapshot-coalescing queue of [`MatrixEvent`]s shared by the terminal shell (while an
 //! external editor or event-loop drain holds events) and the browser shell (when draining
-//! bursts without starving animation frames).
+//! bursts without starving animation frames). How many of them the app then gets in one go is
+//! in [`super::event_batch`].
 
 use std::collections::VecDeque;
 
-use crate::matrix::MatrixEvent;
+use crate::matrix::{MatrixEvent, MatrixEventRx};
 
 /// Queued [`MatrixEvent`]s waiting to be handed to the app in arrival order, with
 /// snapshot events deduplicated per session.
@@ -205,6 +206,16 @@ impl HeldEvents {
     /// Queues `event`, coalescing snapshots per session segment.
     pub fn push(&mut self, event: MatrixEvent) {
         drop(self.push_returning_replaced(event));
+    }
+
+    /// Queues what is ready in the channel, `most` events of it at most.
+    pub fn take_from(&mut self, events: &mut MatrixEventRx, most: usize) {
+        for _ in 0..most {
+            let Ok(event) = events.try_recv() else {
+                return;
+            };
+            self.push(event);
+        }
     }
 
     /// Queues `event`, returning any replaced or moot earlier snapshot events so callers

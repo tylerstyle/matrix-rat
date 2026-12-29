@@ -12,7 +12,6 @@ use matrix_rat_engine::engine::{
     ColorScheme, CursorHint, Instant, NotificationPermission, PageColors, StorageEstimate,
     sleep_until,
 };
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
@@ -21,6 +20,7 @@ use web_sys::{
     Window,
 };
 
+use crate::listener::{Listener, on};
 use crate::page;
 use crate::viewport::{self, KeyboardSample, ViewportPin, VisualViewportMetrics};
 
@@ -107,7 +107,7 @@ fn hide_overlay_crash_note() {
     set_text("overlay-copy", "Copy note");
 }
 
-type OverlayButtonSlot = RefCell<Option<(Element, Closure<dyn FnMut(JsValue)>)>>;
+type OverlayButtonSlot = RefCell<Option<Listener>>;
 
 thread_local! {
     static OVERLAY_BUTTON_HANDLER: OverlayButtonSlot = const { RefCell::new(None) };
@@ -131,11 +131,8 @@ pub(crate) fn hide_splash() {
 fn clear_overlay_button_handlers() {
     for slot in [&OVERLAY_BUTTON_HANDLER, &OVERLAY_SECONDARY_HANDLER] {
         slot.with(|cell| {
-            if let Ok(mut cell) = cell.try_borrow_mut()
-                && let Some((el, handler)) = cell.take()
-            {
-                let _ = el
-                    .remove_event_listener_with_callback("click", handler.as_ref().unchecked_ref());
+            if let Ok(mut cell) = cell.try_borrow_mut() {
+                *cell = None;
             }
         });
     }
@@ -259,13 +256,12 @@ pub(crate) fn page_text_selected() -> bool {
 }
 
 /// Focuses `el` with `{ preventScroll: true }` (falling back to plain `focus()`) so tall
-/// landscape phone overlays do not scroll "matrix-rat stopped." off the top (`#21`).
-pub(crate) fn focus_no_scroll(el: &HtmlElement) {
+/// landscape phone overlays do not scroll "matrix-rat stopped." off the top (`#21`). Says whether
+/// the browser took one of the two.
+pub(crate) fn focus_no_scroll(el: &HtmlElement) -> bool {
     let opts = FocusOptions::new();
     opts.set_prevent_scroll(true);
-    if el.focus_with_options(&opts).is_err() {
-        let _ = el.focus();
-    }
+    el.focus_with_options(&opts).is_ok() || el.focus().is_ok()
 }
 
 fn call_crash_overlay(method: &str, arg: Option<&JsValue>) -> Option<JsValue> {
@@ -546,7 +542,7 @@ fn attach_overlay_button(
     let button = element(id)?;
     button.set_text_content(Some(label));
     let mut chosen = Some(chosen);
-    let handler = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
+    let listener = Listener::new(&button, "click", move |_| {
         clear_overlay_button_handlers();
         for btn_id in ["overlay-button", "overlay-secondary"] {
             if let Some(btn) = element(btn_id) {
@@ -557,17 +553,14 @@ fn attach_overlay_button(
             cb();
         }
     });
-    if button
-        .add_event_listener_with_callback("click", handler.as_ref().unchecked_ref())
-        .is_err()
-    {
+    let Ok(listener) = listener else {
         log_kind("the overlay's button could not be made");
         return None;
-    }
+    };
     let _ = button.remove_attribute("hidden");
     slot.with(|cell| {
         if let Ok(mut cell) = cell.try_borrow_mut() {
-            *cell = Some((button.clone(), handler));
+            *cell = Some(listener);
         }
     });
     Some(button)
@@ -632,7 +625,7 @@ pub(crate) fn reload_when_shown_again() {
     let Some(window) = window() else {
         return;
     };
-    let handler = Closure::<dyn FnMut(Event)>::new(|event: Event| {
+    let _ = on(&window, "pageshow", |event| {
         if event
             .dyn_ref::<PageTransitionEvent>()
             .is_some_and(PageTransitionEvent::persisted)
@@ -642,13 +635,6 @@ pub(crate) fn reload_when_shown_again() {
             reload();
         }
     });
-    if window
-        .add_event_listener_with_callback("pageshow", handler.as_ref().unchecked_ref())
-        .is_err()
-    {
-        log_kind("a listener could not be added");
-    }
-    handler.forget();
 }
 
 /// The tab's title.
@@ -1353,8 +1339,7 @@ pub(crate) fn has_close_watcher() -> bool {
 /// `"close"`).
 pub(crate) struct ActiveCloseWatcher {
     watcher: Object,
-    target: EventTarget,
-    on_close: Closure<dyn FnMut(Event)>,
+    on_close: Option<Listener>,
 }
 
 impl ActiveCloseWatcher {
@@ -1369,18 +1354,13 @@ impl ActiveCloseWatcher {
         let instance = Reflect::construct(&ctor, &Array::new()).ok()?;
         let watcher: Object = instance.dyn_into().ok()?;
         let target: EventTarget = watcher.clone().dyn_into().ok()?;
-        let closure = Closure::<dyn FnMut(Event)>::new(move |_| on_close());
-        if target
-            .add_event_listener_with_callback("close", closure.as_ref().unchecked_ref())
-            .is_err()
-        {
+        let Ok(on_close) = Listener::new(&target, "close", move |_| on_close()) else {
             Self::call_destroy(&watcher);
             return None;
-        }
+        };
         Some(Self {
             watcher,
-            target,
-            on_close: closure,
+            on_close: Some(on_close),
         })
     }
 
@@ -1395,9 +1375,7 @@ impl ActiveCloseWatcher {
 
 impl Drop for ActiveCloseWatcher {
     fn drop(&mut self) {
-        let _ = self
-            .target
-            .remove_event_listener_with_callback("close", self.on_close.as_ref().unchecked_ref());
+        self.on_close = None;
         Self::call_destroy(&self.watcher);
     }
 }
@@ -1684,27 +1662,19 @@ async fn wait_for_document_focus(window: &Window, document: &Document, timeout: 
             }
         }
     };
-    let on_focus = {
+    let look = {
         let doc = document.clone();
         let finish = finish.clone();
-        Closure::<dyn FnMut(Event)>::new(move |_| {
+        move |_| {
             if document_focused(&doc) {
                 finish(true);
             }
-        })
+        }
     };
-    let on_vis = {
-        let doc = document.clone();
-        let finish = finish.clone();
-        Closure::<dyn FnMut(Event)>::new(move |_| {
-            if document_focused(&doc) {
-                finish(true);
-            }
-        })
-    };
-    let _ = window.add_event_listener_with_callback("focus", on_focus.as_ref().unchecked_ref());
-    let _ = document
-        .add_event_listener_with_callback("visibilitychange", on_vis.as_ref().unchecked_ref());
+    let listeners = [
+        Listener::new(window, "focus", look.clone()),
+        Listener::new(document, "visibilitychange", look),
+    ];
     if document_focused(document) {
         finish(true);
     } else {
@@ -1720,9 +1690,7 @@ async fn wait_for_document_focus(window: &Window, document: &Document, timeout: 
         .ok()
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let _ = window.remove_event_listener_with_callback("focus", on_focus.as_ref().unchecked_ref());
-    let _ = document
-        .remove_event_listener_with_callback("visibilitychange", on_vis.as_ref().unchecked_ref());
+    drop(listeners);
     result || document_focused(document)
 }
 
@@ -1763,33 +1731,27 @@ pub(crate) fn read_clipboard(
         return;
     };
     let lost_focus = Rc::new(Cell::new(!document_focused(&document)));
-    let on_blur = {
-        let lost_focus = lost_focus.clone();
-        Closure::<dyn FnMut(Event)>::new(move |_| lost_focus.set(true))
-    };
-    let on_vis = {
-        let lost_focus = lost_focus.clone();
-        let doc = document.clone();
-        Closure::<dyn FnMut(Event)>::new(move |_| {
-            if !document_focused(&doc) {
-                lost_focus.set(true);
+    let listeners = [
+        Listener::new(&window, "blur", {
+            let lost_focus = lost_focus.clone();
+            move |_| lost_focus.set(true)
+        }),
+        Listener::new(&document, "visibilitychange", {
+            let lost_focus = lost_focus.clone();
+            let doc = document.clone();
+            move |_| {
+                if !document_focused(&doc) {
+                    lost_focus.set(true);
+                }
             }
-        })
-    };
-    let _ = window.add_event_listener_with_callback("blur", on_blur.as_ref().unchecked_ref());
-    let _ = document
-        .add_event_listener_with_callback("visibilitychange", on_vis.as_ref().unchecked_ref());
+        }),
+    ];
     match read.call0(&clipboard) {
         Ok(promise) => {
             let promise = Promise::resolve(&promise);
             wasm_bindgen_futures::spawn_local(async move {
                 let first = JsFuture::from(promise).await;
-                let _ = window
-                    .remove_event_listener_with_callback("blur", on_blur.as_ref().unchecked_ref());
-                let _ = document.remove_event_listener_with_callback(
-                    "visibilitychange",
-                    on_vis.as_ref().unchecked_ref(),
-                );
+                drop(listeners);
                 match first {
                     Ok(value) => {
                         if let Some(text) = value.as_string() {
@@ -1847,12 +1809,7 @@ pub(crate) fn read_clipboard(
             });
         }
         Err(_) => {
-            let _ = window
-                .remove_event_listener_with_callback("blur", on_blur.as_ref().unchecked_ref());
-            let _ = document.remove_event_listener_with_callback(
-                "visibilitychange",
-                on_vis.as_ref().unchecked_ref(),
-            );
+            drop(listeners);
             log_kind("the browser refused to paste");
             on_failed();
         }
