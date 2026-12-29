@@ -161,7 +161,26 @@ impl Person {
     /// Accepts the invitation and reads what was written before it.
     async fn reads_the_past(&self, room_id: &RoomId) -> bool {
         accept(&self.client, room_id).await;
-        reads(&opened(&self.client, room_id).await, OLD).await
+        let timeline = opened(&self.client, room_id).await;
+        if reads(&timeline, OLD).await {
+            return true;
+        }
+        let waits = self
+            .client
+            .get_pending_key_bundle_details_for_room(room_id)
+            .await;
+        eprintln!(
+            "the past stays shut: {} locked, {} readable, {} items; the keys are {}",
+            locked(&timeline).await,
+            readable(&timeline).await.len(),
+            timeline.items().await.len(),
+            match waits {
+                Ok(Some(_)) => "still waited for",
+                Ok(None) => "taken in, or not wanted",
+                Err(_) => "not known of",
+            },
+        );
+        false
     }
 
     async fn leaves(self) {
