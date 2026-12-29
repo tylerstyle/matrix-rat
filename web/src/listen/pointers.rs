@@ -273,7 +273,8 @@ impl Pointers {
         }
     }
 
-    /// Nothing is held any more, by no pointer (the window has lost the focus, or is hidden).
+    /// Lets everything go: once the window has lost the focus or is hidden, the browser does not say
+    /// any more when a button comes up or a finger leaves.
     pub(super) fn release_all(&self) {
         self.shell.cancel_glide();
         self.held.set(None);

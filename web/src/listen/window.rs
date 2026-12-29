@@ -103,7 +103,7 @@ fn is_persisted(event: &Event) -> bool {
         .is_some_and(PageTransitionEvent::persisted)
 }
 
-/// Neither a finger nor a key is ours any more: the browser does not say when they are let go.
+/// The app is told, and nothing stays held, neither by a pointer nor on the key bar.
 fn focus_lost(shell: &Rc<Shell>, pointers: &Pointers) {
     pointers.release_all();
     let _ = shell.clear_latched();
