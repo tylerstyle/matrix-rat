@@ -181,8 +181,8 @@ pub(crate) struct NotifyDom {
     on_close: Option<Closure<dyn FnMut(JsValue)>>,
     fallback_by_tag: HashMap<String, JsValue>,
     fallback_untagged: VecDeque<JsValue>,
-    /// How often they were all taken away. One that has waited since before the last time
-    /// ([`deliver`]) is of a login that is over.
+    /// How often they were all taken away: nobody was logged in any more, or the page stopped.
+    /// One that has waited since before the last time ([`deliver`]) is of a login that is over.
     cleared: u64,
 }
 
@@ -336,7 +336,9 @@ pub(crate) fn deliver(shell: &Rc<Shell>, ready: ReadyNotices) {
             let Some(shell) = weak.upgrade() else {
                 return;
             };
-            // Nor if the login has ended meanwhile: whoever sits here now is not to read it.
+            // Nor if all notifications were taken away meanwhile, for nobody is logged in here
+            // any more (`page::nobody_logged_in`): whoever sits here now is not to read it. A
+            // login that only has to be confirmed with its password goes on, and so does this.
             if shell.stopped() || shell.notifications_cleared() != cleared {
                 return;
             }

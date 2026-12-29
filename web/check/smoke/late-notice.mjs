@@ -1,13 +1,51 @@
-// A notification that still waits for the service worker as its login ends: it is of a chat that
-// nobody here is logged in to any more, and stays away. That it waits, and is shown once the
-// worker is ready, is in session-notifications.mjs.
+// A notification that still waits for the service worker as its login ends. If nobody is logged in
+// here any more, it stays away: whoever sits here now is not to read it. If the login only has to
+// be confirmed with its password, it is the same login that goes on: it is shown, as those stay
+// that are on the screen already. (That one waits at all, and is shown once the worker is ready,
+// is in session-notifications.mjs.)
 
 import { noted, ok, sleep, until } from "./driver/run.mjs";
 import { send } from "./driver/devtools.mjs";
 import { throwaway } from "./driver/accounts.mjs";
 import { WORKER_INSTALLING } from "./driver/installing.mjs";
 import { afterLogin, isSyncedScreen } from "./driver/login.mjs";
-import { expectedFailures } from "./driver/network.mjs";
+
+// `__endLogin(soft)`: from here on the server refuses whatever the page asks for as somebody who
+// is logged in, also what is under way, and says how that login ended. The page is told so by its
+// own `fetch`, because the servers differ: Tuwunel refuses the refresh of a device that is gone
+// with a 403, from which the app cannot tell that it is gone.
+const SERVER_ENDS_LOGIN = `(() => {
+  let [end, over] = [null, false];
+  const ended = new Promise((done) => { end = done; });
+  window.__endLogin = (soft) => {
+    over = true;
+    end(soft);
+  };
+  const asked = window.fetch;
+  window.fetch = function (input, init) {
+    const url = typeof input === "string" ? input : input.url;
+    const headers = new Headers((init && init.headers) || (input && input.headers) || {});
+    if (!headers.has("authorization") && !url.endsWith("/v3/refresh")) return asked.apply(this, arguments);
+    const refused = ended.then((soft) => {
+      const body = { errcode: "M_UNKNOWN_TOKEN", error: "ended", soft_logout: soft };
+      const answer = new Response(JSON.stringify(body), { status: 401, headers: { "Content-Type": "application/json" } });
+      Object.defineProperty(answer, "url", { value: url });
+      return answer;
+    });
+    return over ? refused : Promise.race([refused, asked.apply(this, arguments)]);
+  };
+})()`;
+
+const ENDS = [
+  {
+    says: "session-end: a notification that still waited as its login ended is not shown",
+    soft: false, screen: "Log in to Matrix", shown: false,
+  },
+  {
+    says: "session-end: a notification that still waited as its login was to be confirmed again is shown",
+    soft: true, screen: "Re-authenticate session", shown: true,
+  },
+];
 
 export async function lateNotice() {
   const its = throwaway("ln");
@@ -22,44 +60,41 @@ export async function lateNotice() {
       noted.named("room", made.json.room_id);
       its.need(`${name}, joined`, await its.api("POST", `join/${rooms.at(-1)}`, reads.access_token, {}));
     }
-    await its.inPage("late-notice", async (page) => {
-      await send("Browser.grantPermissions", {
-        permissions: ["notifications"], origin: its.origin, browserContextId: page.browserContextId,
-      });
-      await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: WORKER_INSTALLING });
-      await its.login(page, reads);
-      const synced = (await page.waitFor((t) => isSyncedScreen(t), "the login", 60000)) &&
-        (await afterLogin(page, reads.username)) && (await page.waitText("Late Two", 30000));
-      const record = await page.eval("JSON.parse(localStorage.getItem('mr.session'))");
-      noted.kept(record);
-      // (A message of an app's start is old news.)
-      await sleep(2000);
-      const watched = () => page.eval(
-        "({ asked: window.__readyAsked, shown: window.__pendingShown.length, tried: window.__pendingThrows })");
-      const before = await watched();
-      const began = Date.now();
-      for (const [n, room] of rooms.entries()) {
-        its.need("a message", await its.api("PUT", `rooms/${room}/send/m.room.message/late${n}`, writes.access_token,
-          { msgtype: "m.text", body: "for a login that ends" }));
-      }
-      const waits = await until(async () => (await watched()).asked > before.asked, 6000);
-      const waiting = await watched();
-      const WAITS = "session-end: a message's notification waits while the service worker is installed";
-      ok(WAITS, synced && !!waits && waiting.shown === 0 && waiting.tried === 0,
-        JSON.stringify({ synced, before, waiting }));
-      // The server ends the login. (Whatever the app asks for just then is refused.)
-      expectedFailures.push({ under: "/_matrix/client/", status: 401, after: WAITS });
-      await its.api("POST", "logout", record.tokens.access, {});
-      const over = await page.waitText("Log in to Matrix", 20000);
-      const took = Date.now() - began;
-      await page.eval("window.__resolveSwReady()");
-      await sleep(1500);
-      const after = await watched();
-      // (It waits for ten seconds: a slower end would say nothing here.)
-      ok("session-end: a notification that still waited as its login ended is not shown",
-        over && took < 9500 && after.shown === 0 && after.tried === 0,
-        JSON.stringify({ over, took, after }));
-    }, [1280, 800]);
+    for (const { says, soft, screen, shown } of ENDS) {
+      await its.inPage(`late-notice-${soft ? "soft" : "over"}`, async (page) => {
+        await send("Browser.grantPermissions", {
+          permissions: ["notifications"], origin: its.origin, browserContextId: page.browserContextId,
+        });
+        await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: WORKER_INSTALLING });
+        await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: SERVER_ENDS_LOGIN });
+        await its.login(page, reads);
+        const synced = (await page.waitFor((t) => isSyncedScreen(t), "the login", 60000)) &&
+          (await afterLogin(page, reads.username)) && (await page.waitText("Late Two", 30000));
+        noted.kept(await page.eval("JSON.parse(localStorage.getItem('mr.session'))"));
+        // (A message of an app's start is old news.)
+        await sleep(2000);
+        const watched = () => page.eval(
+          "({ asked: window.__readyAsked, shown: window.__pendingShown.length, tried: window.__pendingThrows })");
+        const before = await watched();
+        const began = Date.now();
+        for (const [n, room] of rooms.entries()) {
+          its.need("a message", await its.api("PUT", `rooms/${room}/send/m.room.message/late_${soft}_${n}`,
+            writes.access_token, { msgtype: "m.text", body: "for a login that ends" }));
+        }
+        const waits = await until(async () => (await watched()).asked > before.asked, 6000);
+        const waiting = await watched();
+        await page.eval(`window.__endLogin(${soft})`);
+        const over = await page.waitText(screen, 20000);
+        const took = Date.now() - began;
+        await page.eval("window.__resolveSwReady()");
+        await sleep(1500);
+        const after = await watched();
+        // (It waits for ten seconds: a slower end would say nothing here.)
+        ok(says, synced && !!waits && waiting.shown === 0 && waiting.tried === 0 && over && took < 9500 &&
+          (after.shown > 0) === shown && after.tried === 0,
+          JSON.stringify({ synced, before, waiting, over, took, after }));
+      }, [1280, 800]);
+    }
   } catch (error) {
     ok("session-end: the check of a late notification came to its end", false, error.message);
   } finally {
