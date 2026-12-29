@@ -55,7 +55,7 @@ use crate::matrix::{
 };
 use crate::menu::Run;
 use crate::modal::{LoginForm, Modal, Setting, SettingKind};
-use crate::model::Room;
+use crate::model::{ItemRef, Room};
 use crate::platform::Platform;
 use crate::saved::{LoadProblem, SavedState};
 use crate::storage::MemStorage;
@@ -806,7 +806,8 @@ const BEGUN: &[Begun] = &[
         stage.app.perform(Action::Send);
         let send = stage.app.attach.last_send();
         let refused = Err("The server said no".to_owned());
-        for (at, result) in [Ok(()), refused].into_iter().enumerate() {
+        let went = Ok(ItemRef::Transaction("notes".to_owned()));
+        for (at, result) in [went, refused].into_iter().enumerate() {
             stage.hear(MatrixEvent::FileOfSend { send, at, result });
         }
     }),

@@ -25,6 +25,7 @@ use crate::files::Source;
 use crate::format::Outgoing;
 use crate::images::BlurHash;
 use crate::logsafe;
+use crate::model::ItemRef;
 use crate::picture_metadata::Metadata;
 use crate::rt::{self, JoinSet};
 use crate::text::{sanitize_line, truncate};
@@ -560,14 +561,15 @@ impl Batch {
     }
 
     /// Puts a file into the send queue, with what belongs to the first of them, if it is that:
-    /// or says why it cannot be sent. `None` if the session stops, or the room was left.
+    /// or says why it cannot be sent. What it is in the timeline then, until the server has it.
+    /// `None` if the session stops, or the room was left.
     async fn file(
         &mut self,
         turn: &mut Turn,
         timeline: &Timeline,
         answer: &mut Answer,
         (told, source, mime, config): Ready,
-    ) -> Option<Result<(), String>> {
+    ) -> Option<Result<ItemRef, String>> {
         // Only ever with the first file, also if that cannot be sent.
         let (caption, mentions) = self.sent.caption.take().map(caption_content).unzip();
         let reply_to = self.sent.reply_to.take();
@@ -598,10 +600,13 @@ impl Batch {
         let queue = timeline.room().send_queue();
         let queued = queue.send_attachment(filename, mime, bytes, config);
         let queued = turn.write(timeline.room(), answer, queued).await?;
-        Some(queued.map(drop).map_err(|err| {
-            tracing::warn!(why = %logsafe::kind(&err), "could not queue a file for sending");
-            cannot(err.to_string())
-        }))
+        Some(match queued {
+            Ok(message) => Ok(ItemRef::Transaction(message.transaction_id().to_string())),
+            Err(err) => {
+                tracing::warn!(why = %logsafe::kind(&err), "could not queue a file for sending");
+                Err(cannot(err.to_string()))
+            }
+        })
     }
 
     /// Reads the file at `n` and makes it ready, off the worker's loop; or why it cannot be sent.
@@ -924,7 +929,7 @@ mod tests {
 
     use super::super::{MatrixCmd, spawn};
     use super::*;
-    use crate::model::{ImageSource, ItemRef, SendState};
+    use crate::model::{ImageSource, SendState};
     use crate::paths::Paths;
 
     /// The note of a file that waited its turn, whose forget was cut short as it reached

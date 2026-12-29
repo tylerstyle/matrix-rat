@@ -167,8 +167,8 @@ impl Sent {
         };
 
         let (mut app, mut asked) = app_in(ROOM);
-        // As many as the app takes for being read: it shows the files of what is sent after them.
-        // (The worker does not hear of these.)
+        // As many as the app takes for being read: it has the files of what is sent after them
+        // noted as waiting. (The worker does not hear of these.)
         for n in 0..4 {
             let file = scratch.file(&format!("other-{n}.txt"), b"other");
             app.on_event(InputEvent::Paste(file.display().to_string()));
@@ -184,6 +184,7 @@ impl Sent {
             .for_each(|c| press(&mut app, KeyCode::Char(c)));
         press(&mut app, KeyCode::Enter);
         assert!(app.composer.is_empty() && app.attachments().is_empty());
+        app.a_second_passes();
         let mut send = None;
         while let Ok(command) = asked.try_recv() {
             if let MatrixCmd::SendFiles { send: number, .. } = &command {
@@ -222,7 +223,7 @@ impl Sent {
     fn app_hears(&mut self, event: MatrixEvent) {
         match &event {
             MatrixEvent::FileOfSend { at, result, .. } => {
-                assert_eq!(*result, Ok(()));
+                assert!(result.is_ok());
                 self.went.push(*at);
             }
             MatrixEvent::FilesSent(_)
@@ -248,6 +249,18 @@ impl Sent {
             let event = next.await.expect("it goes on").expect("the lanes go on");
             self.app_hears(event);
         }
+        self.are_in_the_chat().await;
+    }
+
+    /// Until the chat has each message that went, in the place of its stand-in.
+    async fn are_in_the_chat(&mut self) {
+        let went =
+            |message: &crate::model::Message| message.local.is_some() && message.item.is_some();
+        while self.app.messages().iter().any(went) {
+            let next = tokio::time::timeout(Duration::from_secs(20), self.stage.events.recv());
+            let event = next.await.expect("it is there").expect("the lanes go on");
+            self.app_hears(event);
+        }
     }
 
     /// Until the app knows that `n` messages wait in the room.
@@ -259,11 +272,13 @@ impl Sent {
         }
     }
 
-    /// The files that the app shows as on their way, as they are shown.
+    /// The files that the app shows as on their way, as they are shown, without the four that the
+    /// worker does not know of.
     fn shown(&self) -> Vec<&str> {
         let messages = self.app.messages().iter();
         let on_way = messages.filter(|message| message.local.is_some());
-        on_way.map(|message| message.body.as_str()).collect()
+        let shown = on_way.map(|message| message.body.as_str());
+        shown.filter(|body| !body.contains("other-")).collect()
     }
 
     /// Del on the file `name`, which the app shows; the worker hears of it, and the app of that.
@@ -385,6 +400,7 @@ async fn taken_out(what: &str, at: usize, when: When, then: Then) {
             sent.stage.timelines.handle_in_session(says(THEN)).await;
             sent.stage.timelines.lanes.empty().await;
             sent.hears();
+            sent.are_in_the_chat().await;
             expected = went.iter().chain(&left).copied().collect();
             assert_eq!(sent.went, expected, "{what}");
             assert_eq!(attached(&sent.app), [""; 0], "{what}");
@@ -496,6 +512,35 @@ async fn a_file_that_is_taken_out_never_goes_and_the_others_do() {
             }
         }
     }
+}
+
+/// From the moment a file is shown until the server has it: whatever the app hears, and in
+/// whatever order, it is in the chat, and in the end it is there once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_shown_stays_in_the_chat() {
+    let (mut sent, _) = Sent::new(false, false).await;
+    let times = |sent: &Sent| {
+        let messages = sent.app.messages();
+        FILES.map(|name| messages.iter().filter(|m| m.body.contains(name)).count())
+    };
+    assert_eq!(times(&sent), [1; 3]);
+    assert_eq!(sent.shown().len(), 3);
+    sent.reads.let_go(&FILES);
+    let on_way = |sent: &Sent| {
+        let sending = crate::model::SendState::Sending;
+        let mut messages = sent.app.messages().iter();
+        messages.any(|m| m.state == sending && !m.body.contains("other-"))
+    };
+    while sent.ended.is_none() || on_way(&sent) {
+        let next = tokio::time::timeout(Duration::from_secs(20), sent.stage.events.recv());
+        let event = next.await.expect("it goes on").expect("the lanes go on");
+        sent.app_hears(event);
+        let times = times(&sent);
+        assert!(!times.contains(&0), "{times:?}");
+    }
+    assert_eq!(times(&sent), [1; 3]);
+    assert!(sent.shown().is_empty());
+    assert_eq!(sent.went, [0, 1, 2]);
 }
 
 /// One after the other, in each order: the caption is back in the composer, and what is written

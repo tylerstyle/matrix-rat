@@ -243,8 +243,9 @@ goes nowhere until you pause for two seconds or click. That way it does not end 
 ### When a message does not go out
 
 What you send in a room goes out in the order you sent it, whatever it is: a text behind a picture waits until
-the picture is read. Other rooms do not wait for it. If something takes longer than a second before it is in the
-chat, the lower edge of the message box says so, and why: `2 messages wait: reading holiday.jpg`.
+the picture is read. Other rooms do not wait for it. If something takes longer than a second before it goes out,
+the lower edge of the message box says so, and why: `2 messages wait: reading holiday.jpg`. A file is shown in the
+chat by then, with `◌ sending` behind it.
 
 It does not wait forever. A file that cannot be read any further for 15 seconds, or takes more than 30 seconds to
 be made ready after that, is given back to you. So is an answer or a change if the message it is about does not
@@ -384,6 +385,9 @@ The files wait above the message box. Add a caption if you like, then press `Ent
 
 You can go on writing at once: what you send next goes out after the files, in the
 [order you sent it](#when-a-message-does-not-go-out).
+
+A file that takes longer than a second stands in the chat with `◌ sending`. `Del` on it takes it back, except
+[while it is being read](#when-a-message-does-not-go-out).
 
 A file can be as large as your server allows, and up to 100 MiB in the browser. If you close the
 browser page during a large upload, you have to attach the file again. The caption is kept, and the next start

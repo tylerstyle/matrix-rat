@@ -23,8 +23,8 @@ use crate::upload::{self, Chosen, Source};
 pub(crate) const BROWSER_MAX_PENDING_BYTES: u64 = 32 * 1024 * 1024;
 
 /// How many files the worker reads from this machine's disk at a time
-/// (`user_fs::MAX_WORKER_USER_FS`, for memory and threads). The files of a further send are
-/// shown as on their way until they are read.
+/// (`user_fs::MAX_WORKER_USER_FS`, for memory and threads). Those of a further send wait, and are
+/// noted: the next start tells of them if the app ends before they are read.
 const SENDS_READ: usize = 4;
 #[cfg(not(target_family = "wasm"))]
 const _: () = assert!(SENDS_READ == crate::user_fs::MAX_WORKER_USER_FS);
@@ -1095,7 +1095,6 @@ impl App {
         if files.is_empty() {
             return false;
         }
-        let room_id = room.id.clone();
         if room.is_pending() {
             let hint = room.kind.pending_hint();
             self.show_toast(hint);
@@ -1180,7 +1179,7 @@ impl App {
                     return true;
                 }
             }
-            self.deliver_attachments(room_id, scope, files, text, caption, reply_to);
+            self.deliver_attachments(scope, files, text, caption, reply_to);
             return true;
         }
         if let Some(pending) = &self.fs_queries.pending_send {
@@ -1194,7 +1193,6 @@ impl App {
         self.fs_queries.pending_send = Some(super::fs_query::PendingSendAttachments {
             id,
             started_at: crate::time::Instant::now(),
-            room_id,
             scope,
             files,
             text,
@@ -1288,7 +1286,6 @@ impl App {
             }
         }
         self.deliver_attachments(
-            pending.room_id,
             pending.scope,
             pending.files,
             pending.text,
@@ -1300,7 +1297,6 @@ impl App {
 
     fn deliver_attachments(
         &mut self,
-        room_id: String,
         scope: Scope,
         files: Vec<Chosen>,
         text: String,
@@ -1399,32 +1395,18 @@ impl App {
                         handed_text,
                     );
                     // One behind a big upload waits for that. One with files on the disk that
-                    // the worker is not going to read at once is shown until it does.
+                    // the worker is not going to read at once waits there.
                     let behind = on_disk(&group) && self.attach.read_from_disk() >= SENDS_READ;
-                    if last_upload.is_some() || behind {
-                        self.defer_small_send(
-                            last_upload,
-                            send_id,
-                            &scope,
-                            group,
-                            outgoing,
-                            cap,
-                            rep,
-                        );
-                    } else {
-                        self.send_matrix(MatrixCmd::SendFiles {
-                            send: send_id,
-                            room_id: room_id.clone(),
-                            files: outgoing,
-                            caption: cap,
-                            reply_to: rep,
-                            metadata: self.picture_metadata(),
-                            noted: Vec::new(),
-                        });
-                        self.attach
-                            .handed
-                            .insert(send_id, Handed::new(scope.clone(), group));
-                    }
+                    self.defer_small_send(
+                        last_upload,
+                        last_upload.is_some() || behind,
+                        send_id,
+                        &scope,
+                        group,
+                        outgoing,
+                        cap,
+                        rep,
+                    );
                 }
             }
             self.pump_big_uploads();
@@ -1507,10 +1489,13 @@ impl App {
             self.on_big_upload_send_finished(item.send_id);
             return;
         }
-        // Still noted as waiting until the send queue holds them, or the worker refuses
-        // them (it forgets each note then): a page closed while they are read and
+        // Those that waited are still noted until the send queue holds them, or the worker
+        // refuses them (it forgets each note then): a page closed while they are read and
         // encrypted has them told at the next start.
-        let noted = self.big_uploads.noted_until_answered(&item);
+        let noted = match item.noted {
+            true => self.big_uploads.noted_until_answered(&item),
+            false => Vec::new(),
+        };
         self.big_uploads.show_as_read(&item);
         let mut files = Vec::with_capacity(item.files.len());
         let mut outgoing = Vec::with_capacity(item.files.len());
@@ -1547,7 +1532,12 @@ impl App {
     /// attached there since, whose caption stays its own; the text there is left alone. The
     /// caption it was sent with went with the first file. One line names the first that was
     /// refused, with the reason, and counts the others.
-    pub(super) fn on_file_of_send(&mut self, send: u64, at: usize, result: Result<(), String>) {
+    pub(super) fn on_file_of_send(
+        &mut self,
+        send: u64,
+        at: usize,
+        result: Result<ItemRef, String>,
+    ) {
         // An answer from before a logout, or a restart that gave the files back.
         let Some(handed) = self.attach.handed.get_mut(&send) else {
             return;
@@ -1557,12 +1547,15 @@ impl App {
         };
         handed.from = handed.from.max(at.saturating_add(1));
         let scope = handed.scope.clone();
+        let shown = self
+            .big_uploads
+            .read_file_of(send, at, result.as_ref().ok());
         let refused = result.err().map(|reason| {
             let (count, first) = handed.refused.get_or_insert((0, reason));
             *count += 1;
             (*count, first.clone())
         });
-        if self.big_uploads.read_file_of(send, at) {
+        if shown {
             self.show_big_uploads();
         }
         let Some((count, first)) = refused else {
@@ -1889,6 +1882,7 @@ mod tests {
     use crate::input::{InputEvent, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
     use crate::matrix::{MatrixEvent, MatrixHandle};
     use crate::model::Room;
+    use crate::time::given::GivenClock;
     use crate::upload::tests::Scratch;
 
     fn key(code: KeyCode) -> InputEvent {
@@ -3005,8 +2999,49 @@ mod tests {
         app.on_matrix(MatrixEvent::FileOfSend {
             send,
             at,
-            result: refused.map_or(Ok(()), |reason| Err(reason.to_owned())),
+            result: match refused {
+                None => Ok(number(send, at)),
+                Some(reason) => Err(reason.to_owned()),
+            },
         });
+    }
+
+    /// What the file at `at` of `send` is in the timeline once it is in the send queue.
+    fn number(send: u64, at: usize) -> ItemRef {
+        ItemRef::Transaction(format!("{send}-{at}"))
+    }
+
+    /// The conversation has the messages it had, and `ours`: each with its number and its text.
+    fn now_has(app: &mut App, ours: &[(ItemRef, &str)]) {
+        let ours = ours.iter().map(|(item, body)| Message {
+            id: format!("{body} is here"),
+            item: Some(item.clone()),
+            body: (*body).to_owned(),
+            own: true,
+            state: crate::model::SendState::Sending,
+            ..Message::default()
+        });
+        let mut messages = vec![remote("one", "first"), remote("two", "second")];
+        messages.extend(ours);
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: app.room_id().unwrap(),
+            generation: app.generation,
+            messages,
+            reached_start: true,
+            detached: None,
+        });
+    }
+
+    /// Time passes, and the app has its beat.
+    fn passes(app: &mut App, clock: &GivenClock, millis: u64) {
+        clock.pass(std::time::Duration::from_millis(millis));
+        app.on_tick();
+    }
+
+    /// The texts of the messages behind the first two.
+    fn behind(app: &App) -> Vec<&str> {
+        let messages = app.messages().iter().skip(2);
+        messages.map(|message| message.body.as_str()).collect()
     }
 
     fn names(app: &App) -> Vec<&str> {
@@ -3482,17 +3517,16 @@ mod tests {
     }
 
     /// The worker gets a send at once also while it reads as many files as it can: what is
-    /// written after it must not overtake it. The files of such a one are shown until each is
-    /// in the send queue, and are noted as on their way before the worker hears of the send.
+    /// written after it must not overtake it. The files of such a one are noted as on their way
+    /// before the worker hears of the send.
     #[test]
-    fn a_fifth_send_is_handed_over_at_once_and_shown_until_it_is_read() {
+    fn a_fifth_send_is_handed_over_at_once_and_noted() {
         let scratch = Scratch::new("app-fifth-send");
         let (mut app, mut commands) = connected();
         for n in 1..=4 {
             send_files(&mut app, &scratch, &[&format!("clip-{n}.bin")], "");
         }
         assert_eq!(sent(&mut commands).len(), 4);
-        assert!(stand_ins(&app).is_empty());
         let fifth = send_files(&mut app, &scratch, &["one.txt", "two.txt"], "both");
         type_text(&mut app, "after it");
         app.on_event(key(KeyCode::Enter));
@@ -3517,24 +3551,225 @@ mod tests {
             })
             .collect();
         assert_eq!(order, ["noted", "files", "text"]);
-        // Being read now, each is shown until it is in the send queue.
         assert!(app.composer.is_empty() && names(&app).is_empty());
-        let label = |app: &App| -> Vec<String> {
-            stand_ins(app).into_iter().map(|(_, label)| label).collect()
-        };
-        assert_eq!(label(&app), ["◌ sending", "◌ sending"]);
-        let shown = screen(&mut app, 80, 24);
-        assert!(shown.contains("◌ sending"), "{shown}");
-        told_of(&mut app, fifth, 0, None);
-        assert_eq!(
-            stand_ins(&app),
-            [("📎 two.txt · 5 B".to_owned(), "◌ sending".to_owned())]
-        );
-        told_of(&mut app, fifth, 1, Some("two.txt does not exist"));
-        assert!(stand_ins(&app).is_empty());
-        assert_eq!(names(&app), ["two.txt"]);
         app.on_matrix(MatrixEvent::FilesSent(fifth));
         assert!(sent(&mut commands).is_empty());
+    }
+
+    /// A small picture is in the chat before anybody misses it. What takes longer than a second
+    /// is shown, from the first send on: each file until the conversation has the message itself,
+    /// so that it is there once at every moment. A refused one goes back to the composer.
+    #[test]
+    fn a_file_is_shown_as_on_its_way_once_that_takes_longer_than_a_second() {
+        let scratch = Scratch::new("app-long-files");
+        let clock = GivenClock::start();
+        let (mut app, _commands) = connected();
+        let files = ["one.txt", "two.txt", "three.txt"];
+        let send = send_files(&mut app, &scratch, &files, "all of them");
+        for millis in [0, 500, 400] {
+            passes(&mut app, &clock, millis);
+            assert!(behind(&app).is_empty());
+        }
+        assert!(!screen(&mut app, 80, 24).contains("◌ sending"));
+        passes(&mut app, &clock, 200);
+        let shown = [
+            "📎 one.txt · 5 B\nall of them",
+            "📎 two.txt · 5 B",
+            "📎 three.txt · 5 B",
+        ];
+        assert_eq!(behind(&app), shown);
+        assert!(
+            stand_ins(&app)
+                .iter()
+                .all(|(_, label)| label == "◌ sending")
+        );
+        let on_screen = screen(&mut app, 80, 24);
+        assert!(on_screen.contains("◌ sending"), "{on_screen}");
+        // It stays there until the conversation has the message, and the selection goes on to that.
+        app.timeline.selected = Some(2);
+        told_of(&mut app, send, 0, None);
+        assert_eq!(behind(&app), shown);
+        now_has(&mut app, &[]);
+        assert_eq!(behind(&app), shown);
+        let one = (number(send, 0), "one.txt");
+        now_has(&mut app, std::slice::from_ref(&one));
+        assert_eq!(behind(&app), ["one.txt", shown[1], shown[2]]);
+        assert_eq!(app.timeline.selected, Some(2));
+        // The list may be first.
+        now_has(&mut app, &[one.clone(), (number(send, 1), "two.txt")]);
+        told_of(&mut app, send, 1, None);
+        assert_eq!(behind(&app), ["one.txt", "two.txt", shown[2]]);
+        told_of(&mut app, send, 2, Some("three.txt does not exist"));
+        assert_eq!(behind(&app), ["one.txt", "two.txt"]);
+        assert_eq!(names(&app), ["three.txt"]);
+        app.on_matrix(MatrixEvent::FilesSent(send));
+        assert_eq!(behind(&app), ["one.txt", "two.txt"]);
+        assert!(!app.big_uploads.shows_deferred());
+    }
+
+    /// Nothing flickers: what is in the send queue within the second never has a stand-in, also
+    /// while others of the same send are still read.
+    #[test]
+    fn a_file_that_goes_within_a_second_has_no_stand_in() {
+        let scratch = Scratch::new("app-quick-files");
+        let clock = GivenClock::start();
+        let (mut app, _commands) = connected();
+        let quick = send_files(&mut app, &scratch, &["quick.txt"], "");
+        let send = send_files(&mut app, &scratch, &["one.txt", "two.txt"], "");
+        passes(&mut app, &clock, 900);
+        told_of(&mut app, quick, 0, None);
+        app.on_matrix(MatrixEvent::FilesSent(quick));
+        told_of(&mut app, send, 0, None);
+        passes(&mut app, &clock, 200);
+        assert_eq!(behind(&app), ["📎 two.txt · 5 B"]);
+        // Nobody would hear of what is in a send any more.
+        app.on_matrix(MatrixEvent::FilesSent(send));
+        assert!(behind(&app).is_empty());
+    }
+
+    /// The whole send is answered right behind its last file, before the conversation has the
+    /// message: the stand-in waits for that all the same, but not for ever.
+    #[test]
+    fn the_last_stand_in_of_a_send_stays_until_the_message_is_there() {
+        let scratch = Scratch::new("app-last-stand-in");
+        let clock = GivenClock::start();
+        let (mut app, _commands) = connected();
+        for comes in [true, false] {
+            let send = send_files(&mut app, &scratch, &["one.txt"], "");
+            passes(&mut app, &clock, 1_100);
+            told_of(&mut app, send, 0, None);
+            app.on_matrix(MatrixEvent::FilesSent(send));
+            passes(&mut app, &clock, 250);
+            assert_eq!(behind(&app), ["📎 one.txt · 5 B"]);
+            if comes {
+                now_has(&mut app, &[(number(send, 0), "one.txt")]);
+                assert_eq!(behind(&app), ["one.txt"]);
+                now_has(&mut app, &[]);
+            } else {
+                passes(&mut app, &clock, 2_000);
+            }
+            assert!(behind(&app).is_empty());
+        }
+    }
+
+    /// The server has the message before the conversation shows it: it has the server's number by
+    /// then, and takes the place of the stand-in that is longest in the queue.
+    #[test]
+    fn a_message_that_is_sent_already_takes_its_stand_ins_place() {
+        let scratch = Scratch::new("app-sent-already");
+        let clock = GivenClock::start();
+        let (mut app, _commands) = connected();
+        let send = send_files(&mut app, &scratch, &["one.txt", "two.txt"], "");
+        passes(&mut app, &clock, 1_100);
+        told_of(&mut app, send, 0, None);
+        told_of(&mut app, send, 1, None);
+        let shown = ["📎 one.txt · 5 B", "📎 two.txt · 5 B"];
+        // What somebody else wrote is not it.
+        let list = |app: &mut App, own: bool| {
+            let mut messages = vec![remote("one", "first"), remote("two", "second")];
+            messages.push(Message {
+                own,
+                ..remote("three", "one.txt")
+            });
+            app.on_matrix(MatrixEvent::Timeline {
+                room_id: app.room_id().unwrap(),
+                generation: app.generation,
+                messages,
+                reached_start: true,
+                detached: None,
+            });
+        };
+        list(&mut app, false);
+        assert_eq!(behind(&app), ["one.txt", shown[0], shown[1]]);
+        now_has(&mut app, &[]);
+        list(&mut app, true);
+        assert_eq!(behind(&app), ["one.txt", shown[1]]);
+        // The same message again is no other one.
+        list(&mut app, true);
+        assert_eq!(behind(&app), ["one.txt", shown[1]]);
+    }
+
+    /// What is written after a file is in the conversation after it, as it goes out.
+    #[test]
+    fn a_text_written_after_a_file_stands_below_it() {
+        let scratch = Scratch::new("app-text-below");
+        let clock = GivenClock::start();
+        let (mut app, mut commands) = connected();
+        let send = send_files(&mut app, &scratch, &["one.txt"], "");
+        type_text(&mut app, "after it");
+        app.on_event(key(KeyCode::Enter));
+        let order: Vec<&str> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                MatrixCmd::SendFiles { .. } => Some("file"),
+                MatrixCmd::Send { .. } => Some("text"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["file", "text"]);
+        passes(&mut app, &clock, 1_100);
+        assert_eq!(behind(&app), ["📎 one.txt · 5 B"]);
+        told_of(&mut app, send, 0, None);
+        let text = (ItemRef::Transaction("text".to_owned()), "after it");
+        now_has(&mut app, &[(number(send, 0), "one.txt"), text]);
+        assert_eq!(behind(&app), ["one.txt", "after it"]);
+    }
+
+    /// The second goes on while another conversation is open, and what is on its way is shown
+    /// only where it goes.
+    #[test]
+    fn a_file_on_its_way_is_shown_in_its_own_conversation() {
+        let scratch = Scratch::new("app-other-room");
+        let clock = GivenClock::start();
+        let (mut app, mut commands) = connected();
+        let of_room = send_files(&mut app, &scratch, &["room.txt"], "");
+        app.open_thread(0);
+        let of_thread = send_files(&mut app, &scratch, &["thread.txt"], "");
+        assert_eq!(sent(&mut commands).len(), 2);
+        app.close_thread();
+        app.open_room(1);
+        passes(&mut app, &clock, 1_100);
+        assert!(stand_ins(&app).is_empty());
+        app.open_room(0);
+        let shown = |app: &App| -> Vec<String> {
+            stand_ins(app).into_iter().map(|(body, _)| body).collect()
+        };
+        assert_eq!(shown(&app), ["📎 room.txt · 5 B"]);
+        app.open_thread(0);
+        assert_eq!(shown(&app), ["📎 thread.txt · 5 B"]);
+        // Each goes where it is open or not.
+        told_of(&mut app, of_room, 0, Some("room.txt does not exist"));
+        assert_eq!(shown(&app), ["📎 thread.txt · 5 B"]);
+        told_of(&mut app, of_thread, 0, Some("thread.txt does not exist"));
+        assert!(shown(&app).is_empty());
+        app.close_thread();
+        assert!(shown(&app).is_empty());
+    }
+
+    /// A file can be taken back from the first send on, for as long as the worker has not begun
+    /// with it.
+    #[test]
+    fn a_file_of_the_first_send_is_taken_back() {
+        let scratch = Scratch::new("app-first-taken-back");
+        for taken in [true, false] {
+            let clock = GivenClock::start();
+            let (mut app, mut commands) = connected();
+            let send = send_files(&mut app, &scratch, &["one.txt"], "a caption");
+            passes(&mut app, &clock, 1_100);
+            assert_eq!(deletes(&mut app, &mut commands, 0), [(send, 0)]);
+            app.on_matrix(MatrixEvent::FileTakenOut { send, at: 0, taken });
+            let (said, caption) = if taken {
+                let said = "one.txt: upload cancelled, nothing was sent: \
+                            the text is back in the composer";
+                (said, "a caption")
+            } else {
+                let said = "This file is being read; it can be cancelled after that";
+                (said, "")
+            };
+            assert_eq!(toast(&app), said);
+            assert_eq!(app.composer.text(), caption);
+            assert_eq!(behind(&app).len(), usize::from(!taken));
+            assert_eq!(app.attach.handed.contains_key(&send), !taken);
+        }
     }
 
     /// Del on the stand-in at `at` of those shown: what the worker is asked to take out.
@@ -3568,8 +3803,10 @@ mod tests {
         let files = ["one.txt", "two.txt", "three.txt"];
         let send = send_files(&mut app, &scratch, &files, "all\nof them");
         assert_eq!(sent(&mut commands).len(), 5);
+        app.a_second_passes();
         let shown = |app: &App| -> Vec<String> {
-            stand_ins(app).into_iter().map(|(body, _)| body).collect()
+            let shown = stand_ins(app).into_iter().map(|(body, _)| body);
+            shown.filter(|body| !body.contains("clip-")).collect()
         };
         let all = shown(&app);
         assert_eq!(all.len(), 3);
@@ -3590,8 +3827,8 @@ mod tests {
             let send = app.attach.last_send();
             app.on_matrix(MatrixEvent::FileTakenOut { send, at, taken });
         };
-        // It is read by now.
-        assert_eq!(deletes(&mut app, &mut commands, 0), [(send, 0)]);
+        // It is read by now. (Before it are those of the first four.)
+        assert_eq!(deletes(&mut app, &mut commands, 4), [(send, 0)]);
         assert_eq!(shown(&app), all, "the worker has not answered yet");
         taken_out(&mut app, 0, false);
         assert_eq!(shown(&app), all);
@@ -3602,7 +3839,7 @@ mod tests {
         // It was not, and the caption goes with the next.
         app.toast = None;
         for _ in 0..2 {
-            assert_eq!(deletes(&mut app, &mut commands, 0), [(send, 0)]);
+            assert_eq!(deletes(&mut app, &mut commands, 4), [(send, 0)]);
         }
         taken_out(&mut app, 0, true);
         let said = "one.txt: upload cancelled, nothing was sent";
@@ -3613,13 +3850,14 @@ mod tests {
         assert_eq!(shown(&app), left);
         assert!(app.composer.is_empty());
         // One that went by the time the worker hears of it.
-        assert_eq!(deletes(&mut app, &mut commands, 0), [(send, 1)]);
+        assert_eq!(deletes(&mut app, &mut commands, 4), [(send, 1)]);
         told_of(&mut app, send, 1, None);
+        now_has(&mut app, &[(number(send, 1), "two.txt")]);
         app.toast = None;
         taken_out(&mut app, 1, false);
         assert!(app.toast.is_none());
         // The caption went with it.
-        assert_eq!(deletes(&mut app, &mut commands, 0), [(send, 2)]);
+        assert_eq!(deletes(&mut app, &mut commands, 4), [(send, 2)]);
         taken_out(&mut app, 2, true);
         assert!(shown(&app).is_empty() && app.composer.is_empty());
         app.on_matrix(MatrixEvent::FilesSent(send));
@@ -3679,12 +3917,13 @@ mod tests {
             send_files(&mut app, &scratch, &[&format!("{n}.txt")], "");
         }
         let fifth = send_files(&mut app, &scratch, &["5.txt"], "the fifth");
-        assert_eq!(stand_ins(&app).len(), 1);
+        app.a_second_passes();
+        assert_eq!(stand_ins(&app).len(), 5);
         app.on_matrix(MatrixEvent::FilesNotSent {
             send: fifth,
             reason: "5.txt does not exist".to_owned(),
         });
-        assert!(stand_ins(&app).is_empty());
+        assert_eq!(stand_ins(&app).len(), 4);
         assert_eq!(names(&app), ["5.txt"]);
         assert_eq!(app.composer.text(), "the fifth");
     }
@@ -3723,6 +3962,8 @@ mod tests {
             send_files(&mut app, &scratch, &[&format!("{n}.txt")], "");
         }
         send_files(&mut app, &scratch, &["5.txt"], "the fifth");
+        app.a_second_passes();
+        assert_eq!(stand_ins(&app).len(), 5);
         app.on_worker_crashed(true);
         assert_eq!(names(&app).len(), 5);
         assert_eq!(app.composer.text(), "the fifth");
@@ -3759,11 +4000,13 @@ mod tests {
         }
         app.open_room(0);
         send_files(&mut app, &scratch, &["alpha.txt"], "");
+        app.a_second_passes();
         assert_eq!(stand_ins(&app).len(), 1);
         app.open_room(1);
         send_files(&mut app, &scratch, &["beta.txt"], "");
+        app.a_second_passes();
         app.forget_big_uploads("!a");
-        assert_eq!(stand_ins(&app).len(), 1);
+        assert_eq!(stand_ins(&app).len(), 5);
         app.open_room(0);
         app.show_big_uploads();
         assert!(stand_ins(&app).is_empty());
@@ -3792,7 +4035,7 @@ mod tests {
         assert!(app.attach.back.is_some());
         check(&app);
         app.on_matrix(MatrixEvent::FilesSent(first));
-        assert!(format!("{:?}", app.big_uploads).contains("read_now: 2"));
+        assert!(format!("{:?}", app.big_uploads).contains("read_now: 5"));
         check(&app);
         app.return_handed_files_on_restart();
         assert!(format!("{:?}", app.big_uploads).contains("not_lost: 2"));
