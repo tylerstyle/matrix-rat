@@ -1895,6 +1895,14 @@ pub struct RowCache {
     anchor: Option<Anchor>,
 }
 
+impl RowCache {
+    /// Whether code in it was left without its colours for now (see
+    /// [`crate::highlight::colour`]).
+    pub(crate) fn wants_colours(&self) -> bool {
+        self.memo.is_cut_short()
+    }
+}
+
 /// Hand-written: the rows are the room's messages, the key names the room, and the
 /// wanted ones are addresses from messages; how many there are is shown.
 impl std::fmt::Debug for RowCache {

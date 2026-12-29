@@ -89,6 +89,13 @@ pub(super) struct Memo {
     kept: usize,
 }
 
+impl Memo {
+    /// Whether the colouring of some message's code was cut short.
+    pub(super) fn is_cut_short(&self) -> bool {
+        self.laid.iter().any(|laid| laid.cut_short)
+    }
+}
+
 /// Hand-written: the room's id stays out of logs.
 impl fmt::Debug for Memo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

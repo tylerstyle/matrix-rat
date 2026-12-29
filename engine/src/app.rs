@@ -7,6 +7,7 @@ mod begun;
 mod big_upload;
 mod catching;
 mod code;
+mod code_colours;
 pub mod collect;
 mod commands;
 mod complete;
@@ -2520,14 +2521,6 @@ impl App {
     /// lazy syntax pack was not yet installed (cleared on read).
     pub fn take_want_syntaxes(&self) -> bool {
         crate::highlight::take_want_syntaxes()
-    }
-
-    /// Called by the browser shell after installing the lazy syntax pack: bumps the
-    /// timeline revision so `cut_short` code-block messages re-lay out with colours while
-    /// non-code messages reuse their memoised rows.
-    pub fn on_syntaxes_loaded(&mut self) {
-        self.timeline_rev = self.timeline_rev.wrapping_add(1);
-        self.dirty = true;
     }
 
     /// Whether the whole screen is to be drawn afresh, not only what changed, cleared
@@ -10342,6 +10335,7 @@ impl App {
         self.edits_tick();
         self.first_room_tick();
         self.settle_unread_line();
+        self.code_colours_tick();
         let over = self.toast.as_ref().is_some_and(|(text, since)| {
             let long = self.toast_truncated || crate::text::width(text) > TOAST_SHORT;
             since.elapsed() >= if long { TOAST_LONG_TIME } else { TOAST_TIME }
