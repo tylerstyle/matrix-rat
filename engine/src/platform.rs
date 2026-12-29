@@ -5,9 +5,9 @@
 //! settings the browser cannot carry out and adjusts the wording of those it handles
 //! differently.
 //!
-//! The lists of hidden actions and settings live in this one module so the palette,
-//! the help, the menus, the key-bindings editor, the settings menu and the inventory
-//! tests all share a single source of truth.
+//! The lists of hidden actions live in this one module so the palette, the help, the menus,
+//! the key-bindings editor and the inventory tests all share a single source of truth. Which
+//! app has a setting stands beside its name in `modal/settings.rs` ([`Apps`]).
 
 use crate::action::Action;
 use crate::modal::Setting;
@@ -44,6 +44,26 @@ impl Platform {
     }
 }
 
+/// Which of the two apps has something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Apps {
+    Both,
+    /// It needs what a browser does not have: programs, files, a search index.
+    OnlyTerminal,
+    /// It is about the page or the phone, and means nothing in a terminal.
+    OnlyBrowser,
+}
+
+impl Apps {
+    fn include(self, platform: Platform) -> bool {
+        match self {
+            Self::Both => true,
+            Self::OnlyTerminal => !platform.is_browser(),
+            Self::OnlyBrowser => platform.is_browser(),
+        }
+    }
+}
+
 /// Why room key export and import are greyed out in the browser
 /// (`docs/developers/WEB-PHASE-2.md` §4).
 pub const BROWSER_KEYS_UNAVAILABLE: &str =
@@ -67,35 +87,6 @@ pub(crate) const BROWSER_HIDDEN_ACTIONS: [Action; 13] = [
     Action::CatchUp,
     Action::SearchEverywhere,
     Action::OpenExternal,
-];
-
-/// The 11 settings rows hidden on [`Platform::Browser`] (`docs/developers/WEB-PHASE-2.md` §3).
-/// Kept in one place so the settings menu, the command palette and the tests share
-/// the same list.
-pub(crate) const BROWSER_HIDDEN_SETTINGS: [Setting; 11] = [
-    Setting::Mouse,
-    Setting::SearchHistory,
-    Setting::DownloadDir,
-    Setting::AudioPlayer,
-    Setting::AudioRecorder,
-    Setting::TranscribeCommand,
-    Setting::TranscribeModel,
-    Setting::TranslateCommand,
-    Setting::TranslateLanguage,
-    Setting::KeepNotes,
-    Setting::SummaryCommand,
-];
-
-/// The settings rows only the browser offers (`docs/developers/WEB-PHASE-3.md`, "Enter on phones",
-/// "Text size by pinching", "Record voice messages", `Connection`, "Notifications when
-/// closed"): absent from the terminal's settings menu, palette and help; a value of one
-/// in a native configuration file is read and ignored there.
-pub(crate) const BROWSER_ONLY_SETTINGS: [Setting; 5] = [
-    Setting::PhoneEnter,
-    Setting::TextSize,
-    Setting::RecordVoice,
-    Setting::Connection,
-    Setting::PushWhenClosed,
 ];
 
 /// The 1 action offered only on [`Platform::Browser`] (service worker update reload).
@@ -163,10 +154,7 @@ impl Action {
 impl Setting {
     /// Whether this setting row is offered on `platform`.
     pub fn available_on(self, platform: Platform) -> bool {
-        match platform {
-            Platform::Terminal => !BROWSER_ONLY_SETTINGS.contains(&self),
-            Platform::Browser => !BROWSER_HIDDEN_SETTINGS.contains(&self),
-        }
+        self.apps().include(platform)
     }
 }
 
@@ -223,42 +211,6 @@ mod tests {
             assert!(!action.available_on(Platform::Browser));
         }
 
-        assert_eq!(BROWSER_HIDDEN_SETTINGS.len(), 11);
-        for (i, setting) in BROWSER_HIDDEN_SETTINGS.iter().enumerate() {
-            assert!(
-                !BROWSER_HIDDEN_SETTINGS[..i].contains(setting),
-                "duplicate hidden setting: {setting:?}"
-            );
-            assert!(
-                Setting::ALL.contains(setting),
-                "hidden setting missing from Setting::ALL: {setting:?}"
-            );
-            assert!(setting.available_on(Platform::Terminal));
-            assert!(!setting.available_on(Platform::Browser));
-            assert!(Action::Setting(*setting).available_on(Platform::Terminal));
-            assert!(!Action::Setting(*setting).available_on(Platform::Browser));
-        }
-
-        assert_eq!(BROWSER_ONLY_SETTINGS.len(), 5);
-        for (i, setting) in BROWSER_ONLY_SETTINGS.iter().enumerate() {
-            assert!(
-                !BROWSER_ONLY_SETTINGS[..i].contains(setting),
-                "duplicate browser-only setting: {setting:?}"
-            );
-            assert!(
-                Setting::ALL.contains(setting),
-                "browser-only setting missing from Setting::ALL: {setting:?}"
-            );
-            assert!(
-                !BROWSER_HIDDEN_SETTINGS.contains(setting),
-                "browser-only and hidden lists overlap: {setting:?}"
-            );
-            assert!(!setting.available_on(Platform::Terminal));
-            assert!(setting.available_on(Platform::Browser));
-            assert!(!Action::Setting(*setting).available_on(Platform::Terminal));
-            assert!(Action::Setting(*setting).available_on(Platform::Browser));
-        }
-
         assert_eq!(BROWSER_ONLY_ACTIONS.len(), 1);
         for (i, action) in BROWSER_ONLY_ACTIONS.iter().enumerate() {
             assert!(
@@ -271,6 +223,22 @@ mod tests {
             );
             assert!(!action.available_on(Platform::Terminal));
             assert!(action.available_on(Platform::Browser));
+        }
+    }
+    #[test]
+    fn a_setting_is_in_the_apps_that_its_row_names() {
+        for setting in Setting::ALL {
+            let (terminal, browser) = match setting.apps() {
+                Apps::Both => (true, true),
+                Apps::OnlyTerminal => (true, false),
+                Apps::OnlyBrowser => (false, true),
+            };
+            for (platform, there) in [(Platform::Terminal, terminal), (Platform::Browser, browser)]
+            {
+                assert_eq!(setting.available_on(platform), there, "{setting:?}");
+                let action = Action::Setting(setting);
+                assert_eq!(action.available_on(platform), there, "{setting:?}");
+            }
         }
     }
 }
