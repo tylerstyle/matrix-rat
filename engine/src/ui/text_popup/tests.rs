@@ -11,6 +11,17 @@ use crate::ui::pills::Pill;
 /// The inside of the window on a screen of this size, with a head and 12 lines, of which
 /// `scrolled` are above it. Its first row is the title's.
 fn drawn(width: u16, height: u16, scrolled: usize, buttons: bool) -> (Vec<String>, App) {
+    drawn_under(vec![Line::from("head")], width, height, scrolled, buttons)
+}
+
+/// The same under another head.
+fn drawn_under(
+    head: Vec<Line<'static>>,
+    width: u16,
+    height: u16,
+    scrolled: usize,
+    buttons: bool,
+) -> (Vec<String>, App) {
     let mut app = App::demo();
     let mut lines = scroll::Text {
         scroll: scrolled,
@@ -29,7 +40,7 @@ fn drawn(width: u16, height: u16, scrolled: usize, buttons: bool) -> (Vec<String
         width: 40,
         title: "Text",
         footer: "Esc close",
-        head: vec![Line::from("head")],
+        head,
         text: (1..=12).map(|n| Line::from(format!("line {n}"))).collect(),
         pills,
     };
@@ -112,4 +123,47 @@ fn a_low_window_keeps_its_buttons_and_a_line() {
     }
     let (rows, _) = drawn(18, 24, 0, true);
     assert!(rows.is_empty(), "no room for a window: {rows:?}");
+}
+
+/// How many lines there are, "4–8 of 12", is said of those that are drawn.
+#[test]
+fn a_window_shows_the_lines_that_its_title_names() {
+    for head in 0..=4 {
+        for width in [22, 26, 40, 80] {
+            for height in 6..=16 {
+                let above = vec![Line::from("head"); head];
+                let (rows, _) = drawn_under(above, width, height, 0, true);
+                let lines = rows.iter().filter(|row| row.starts_with("line ")).count();
+                assert!(lines > 0, "{head}, {width}x{height}: {rows:?}");
+                let named = format!("Text · 1–{lines} of 12");
+                assert!(
+                    lines == 12 || rows[0] == named,
+                    "{head}, {width}x{height}: {rows:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A window that has nothing but its head keeps all of its rows for it.
+#[test]
+fn a_head_alone_gives_no_row_away() {
+    let mut app = App::demo();
+    let mut terminal = Terminal::new(TestBackend::new(30, 6)).unwrap();
+    let show = TextPopup {
+        width: 30,
+        title: "Text",
+        head: vec![Line::from("one"), Line::from("two")],
+        pills: vec![Pill::new(" Cancel ", HitId::CrashNoteHide)],
+        ..TextPopup::default()
+    };
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            text_popup(frame, &mut app, area, &mut scroll::Text::default(), show);
+        })
+        .unwrap();
+    let drawn = terminal.backend().to_string();
+    assert!(drawn.contains("one") && drawn.contains("two"), "{drawn}");
+    assert!(app.hits.rect_of(HitId::CrashNoteHide).is_some());
 }

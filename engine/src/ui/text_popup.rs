@@ -58,23 +58,29 @@ pub(super) fn draw_in(
     show: TextPopup,
 ) -> Option<(Rect, Rect)> {
     let inside = rect.height.saturating_sub(2);
-    // The text keeps a row, and the buttons too.
-    let head = show.head.len();
+    // The buttons keep a row, then the text, then what stays above it.
     let least = u16::from(!show.pills.is_empty());
+    let line = usize::from(!show.text.is_empty());
+    let above = u16::try_from(show.head.len() + line).unwrap_or(u16::MAX);
     let under = show
         .under(rect.width.saturating_sub(4))
-        .min(inside.saturating_sub(1).max(least));
-    let page = usize::from(inside.saturating_sub(under))
-        .saturating_sub(head)
-        .max(1);
+        .min(inside.saturating_sub(above).max(least));
+    let rows = usize::from(inside.saturating_sub(under));
+    let head = show.head.len().min(rows.saturating_sub(line));
+    let page = (rows - head).max(1);
     let title = lines.drawn(page, show.text.len(), show.title);
     let inner = popup(frame, app, area, rect, &title, show.footer);
     if inner.width < 10 || inner.height == 0 {
         return None;
     }
-    let rows = usize::from(inner.height.saturating_sub(under));
     let text = show.text.iter().skip(lines.scroll).take(page);
-    for (line, y) in show.head.iter().chain(text).take(rows).zip(inner.y..) {
+    for (line, y) in show
+        .head
+        .iter()
+        .take(head)
+        .chain(text)
+        .zip(inner.y..inner.bottom().saturating_sub(under))
+    {
         let row = Rect::new(inner.x, y, inner.width, 1);
         crate::ui::draw_line(frame.buffer_mut(), row, line);
     }
