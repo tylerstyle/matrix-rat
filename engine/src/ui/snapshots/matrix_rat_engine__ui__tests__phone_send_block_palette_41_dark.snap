@@ -1,5 +1,5 @@
 ---
-source: engine/src/ui/mod.rs
+source: engine/src/ui/tests.rs
 expression: "render(&mut pal, 41, 23)"
 ---
 " ╭ Command palette ────────────────────╮ "

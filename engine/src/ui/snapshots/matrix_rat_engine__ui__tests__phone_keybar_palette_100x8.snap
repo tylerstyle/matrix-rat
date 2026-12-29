@@ -1,5 +1,5 @@
 ---
-source: engine/src/ui/mod.rs
+source: engine/src/ui/tests.rs
 expression: view_100x8
 ---
 "╭ 1 Rooms ──────╭ Command palette ─────────────────────────────────────────────────╮───────────────╮"
