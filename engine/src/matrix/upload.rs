@@ -56,12 +56,12 @@ const FLAT_WAVEFORM: usize = 16;
 /// in the room until it is discarded (Discard in its menu, Del). The browser holds a
 /// large file in memory only (`matrix::media_store`), and a reload loses it.
 #[cfg(target_family = "wasm")]
-const FILE_GONE: &str =
-    "the file was lost when the page reloaded. Discard this message, then attach the file again.";
+const FILE_GONE: &str = "the file was lost when the page reloaded. Discard this message, then \
+                         attach the file again. Until you discard it, what you send after it waits.";
 /// Natively the SDK's store keeps it until it is uploaded: gone only if that was emptied.
 #[cfg(not(target_family = "wasm"))]
-const FILE_GONE: &str =
-    "the file to send is gone. Discard this message, then attach the file again.";
+const FILE_GONE: &str = "the file to send is gone. Discard this message, then attach the file \
+                         again. Until you discard it, what you send after it waits.";
 
 /// What makes a file a voice message (MSC3245): how long the recording is and how
 /// loud it is along the way.
@@ -986,11 +986,10 @@ mod tests {
             matrix_sdk::Error::SendQueueWedgeError(Box::new(QueueWedgeError::MissingMediaContent));
         assert_eq!(failure_reason(&gone), FILE_GONE);
         assert!(file_gone(&gone));
-        // What works is said: discard it, then attach again.
-        assert!(
-            FILE_GONE.ends_with("Discard this message, then attach the file again."),
-            "{FILE_GONE}"
-        );
+        // What works is said, and what waits for it: discard it, then attach again.
+        let works = "Discard this message, then attach the file again. \
+                     Until you discard it, what you send after it waits.";
+        assert!(FILE_GONE.ends_with(works), "{FILE_GONE}");
         let other =
             matrix_sdk::Error::SendQueueWedgeError(Box::new(QueueWedgeError::InvalidMimeType {
                 mime_type: "x".to_owned(),

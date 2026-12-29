@@ -36,6 +36,7 @@ use crate::model::ItemRef;
 use crate::rt::{self, JoinHandle};
 use crate::time::Instant;
 
+mod as_written;
 mod polls;
 mod sending;
 pub(super) mod to_send;
@@ -3964,6 +3965,7 @@ async fn prepare_messages(
     requests.annotate(room, items, &mut messages);
     // Namesakes the SDK does not know of, among what is loaded.
     crate::model::mark_namesakes(&mut messages);
+    as_written::in_order(&mut messages, items);
     messages
 }
 
