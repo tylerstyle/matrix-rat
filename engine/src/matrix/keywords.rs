@@ -251,7 +251,7 @@ async fn change(
     let result = match caught_within("keywords::request", budget, missed, work).await {
         // By a limit of its own: the keyword is there, whatever becomes of its mark.
         Ok(()) => {
-            let missed = |_| Err(NOT_MARKED.to_owned());
+            let missed = |_| Err(MAYBE_MARKED.to_owned());
             caught_within("keywords::mark_as_mention", budget, missed, marking).await
         }
         Err(why) => Err(why),
@@ -276,6 +276,10 @@ async fn add(settings: NotificationSettings, keyword: String) -> Result<(), Stri
 const NOT_MARKED: &str = "The keyword was added, but the server did not take the part that marks \
                           it like a mention: it notifies without that. Remove it and add it again \
                           to retry.";
+
+/// The same where the server did not say whether it took that part.
+const MAYBE_MARKED: &str = "The keyword was added. It is not known whether it is marked like a \
+                            mention: if it only notifies, remove it and add it again.";
 
 /// The SDK makes a keyword's rule notify (with a sound) but not highlight. Other
 /// clients (Element on the web, for one) highlight it too, and so the user's choice
@@ -520,7 +524,7 @@ mod tests {
             else {
                 panic!("not told");
             };
-            assert!(text.starts_with("The keyword was added, but"), "{text}");
+            assert_eq!(text, MAYBE_MARKED);
             assert!(rx.try_recv().is_err(), "told once");
         }
     }
