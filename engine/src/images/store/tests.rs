@@ -1,4 +1,5 @@
 use super::*;
+use crate::images::BROWSER_FULL_PIXELS;
 use crate::images::EMOTE_CELLS;
 use crate::images::decode_avatar;
 use crate::images::testing::*;

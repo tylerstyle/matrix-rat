@@ -27,8 +27,6 @@ use ratatui_image::{FontSize, Resize};
 #[cfg(any(not(target_family = "wasm"), test))]
 use tokio::sync::mpsc::UnboundedSender;
 
-#[cfg(test)]
-use super::BROWSER_FULL_PIXELS;
 use super::blurhash::Previews;
 use super::demo::demo_still;
 use super::halfblocks::HalfblockGrid;
