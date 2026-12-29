@@ -8,6 +8,9 @@
 //!
 //! So they are put in order by the time each was handed to the send queue, which the SDK keeps
 //! with it.
+//!
+//! One that has just gone out is among them until the server has sent it back. It takes part, or a
+//! photo would jump below the text behind it for that moment.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,7 +30,8 @@ pub(super) fn in_order(messages: &mut [Message], items: &Vector<Arc<TimelineItem
     let written: HashMap<&str, MilliSecondsSinceUnixEpoch> = items
         .iter()
         .rev()
-        // (An item that is no event is a line between two days, or the mark of what is read.)
+        // (An item that is no event is a line between two days, or the mark of what is read. Both may
+        // stand among ours: once all is read, the SDK puts the mark at the very end.)
         .take_while(|item| item.as_event().is_none_or(|event| event.is_local_echo()))
         .filter_map(|item| {
             let at = item.as_event()?.local_created_at()?;
