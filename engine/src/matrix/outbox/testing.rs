@@ -1,6 +1,7 @@
 //! For the tests of whoever has to do with the [`Outbox`]: a session in the hands of the test, and an
 //! owner at work.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,12 +62,45 @@ impl Manner {
 /// queue is turned.
 pub(in crate::matrix) struct ByHand {
     gate: Arc<Gate>,
-    rules: Mutex<Rules>,
-    session: watch::Sender<Session>,
+    known: Arc<Known>,
     outbox: Outbox,
     told: Mutex<UnboundedReceiver<Told>>,
     /// Nobody reads them.
     _events: MatrixEventRx,
+}
+
+/// What the owner knows, which is here the test.
+struct Known {
+    rules: Mutex<Rules>,
+    session: watch::Sender<Session>,
+    /// The computer slept, and it has not noticed yet.
+    has_slept: AtomicBool,
+    /// It comes to nothing any more.
+    is_stuck: AtomicBool,
+    /// It breaks down over the next thing that it hears of.
+    breaks: AtomicBool,
+}
+
+impl Known {
+    fn hears(&self, input: Input) {
+        let mut rules = self.rules.lock().unwrap();
+        rules.hear(input, Instant::now());
+        tell_of_the_session(&self.session, &rules);
+    }
+
+    /// What [`Outbox::catches_up`] says.
+    fn catches_up(&self) -> Option<bool> {
+        if self.is_stuck.load(Ordering::SeqCst) {
+            return None;
+        }
+        if self.breaks.swap(false, Ordering::SeqCst) {
+            return Some(false);
+        }
+        if self.has_slept.swap(false, Ordering::SeqCst) {
+            self.hears(Input::Slept);
+        }
+        Some(true)
+    }
 }
 
 impl ByHand {
@@ -78,15 +112,23 @@ impl ByHand {
         let (session, sees) = watch::channel(rules.session().clone());
         let (tells, told) = unbounded_channel();
         let (events_tx, events) = matrix_event_channel();
+        let known = Arc::new(Known {
+            rules: Mutex::new(rules),
+            session,
+            has_slept: AtomicBool::new(false),
+            is_stuck: AtomicBool::new(false),
+            breaks: AtomicBool::new(false),
+        });
+        let catches_up = known.clone();
         let shared = Shared {
             gate: gate.clone(),
             session: sees,
             owner: Some((tells, events_tx)),
+            by_hand: Some(Arc::new(move || catches_up.catches_up())),
         };
         Self {
             gate,
-            rules: Mutex::new(rules),
-            session,
+            known,
             outbox: Outbox(Arc::new(shared)),
             told: Mutex::new(told),
             _events: events,
@@ -103,9 +145,23 @@ impl ByHand {
     }
 
     pub(in crate::matrix) fn hears(&self, input: Input) {
-        let mut rules = self.rules.lock().unwrap();
-        rules.hear(input, Instant::now());
-        tell_of_the_session(&self.session, &rules);
+        self.known.hears(input);
+    }
+
+    /// The computer slept, and nothing has happened since. The owner notices with the next thing that
+    /// it hears of.
+    pub(in crate::matrix) fn has_slept(&self) {
+        self.known.has_slept.store(true, Ordering::SeqCst);
+    }
+
+    /// The owner breaks down over the next thing that it hears of, and the next one is there at once.
+    pub(in crate::matrix) fn breaks_over_the_next_thing(&self) {
+        self.known.breaks.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the owner comes to nothing any more, however long somebody waits for it.
+    pub(in crate::matrix) fn is_stuck(&self, stuck: bool) {
+        self.known.is_stuck.store(stuck, Ordering::SeqCst);
     }
 
     /// The sync answers: at the start, or after an outage.

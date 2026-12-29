@@ -274,3 +274,35 @@ fn the_clock_alone_wakes_the_owner_only_so_often() {
     pace.turns(at(last + 51), false);
     assert_eq!(pace.slows(Some(at(last + 52))), Some(at(last + 52)));
 }
+
+/// What was told before is known by then, and nobody waits for an owner that does not come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_has_the_owner_catch_up_waits_for_the_next_one_but_not_for_none() {
+    let mut world = World::all_is_well_until_it_breaks(ONCE_A_SECOND).await;
+    let before = world.outage();
+    world.stands_still().await;
+    world.outbox.tell(Input::NoAnswer);
+    let outbox = world.outbox.clone();
+    let mut catches_up = Box::pin(outbox.catches_up());
+    let waited = tokio::time::timeout(QUIET, catches_up.as_mut()).await;
+    assert!(waited.is_err(), "it has not come to it yet");
+    assert_eq!(world.outage(), before);
+    world.goes_on();
+    assert!(catches_up.await);
+    assert_eq!(world.outage(), before + 1);
+
+    world.breaks_until(Shut::Broken).await;
+    let mut catches_up = Box::pin(outbox.catches_up());
+    let waited = tokio::time::timeout(QUIET, catches_up.as_mut()).await;
+    assert!(waited.is_err(), "there is none at the moment");
+    assert!(catches_up.await);
+    world.is_there_again().await;
+
+    world.clocks.breaks.store(true, Ordering::SeqCst);
+    assert!(!outbox.catches_up().await, "it broke down over this");
+    assert!(outbox.catches_up().await, "the next one is there");
+
+    world.keeper.loses_its_owner().await;
+    assert!(!outbox.catches_up().await);
+    assert_eq!(outbox.why_shut(), Some(Shut::BrokenForGood));
+}

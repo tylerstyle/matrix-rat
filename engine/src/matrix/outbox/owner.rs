@@ -18,7 +18,8 @@
 //!
 //! Nobody tells of that, and until a sync has answered nobody knows of it. A message that is written
 //! right after it would go to the devices that were known before. So each turn begins with a look at
-//! the clocks ([`Nap`]).
+//! the clocks ([`Nap`]). What goes past the queues begins no turn by itself, so whoever sends that has
+//! the owner catch up first ([`Told::CatchUp`]).
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -28,7 +29,7 @@ use matrix_sdk::send_queue::{RoomSendQueueUpdate, SendQueueUpdate};
 use matrix_sdk::{Client, SendOutsideWasm, SyncOutsideWasm};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::gate::{Gate, Opened, Shut};
 use super::looks::{self, AsksForPeople};
@@ -50,6 +51,8 @@ pub(super) enum Told {
     Overdue(Instant),
     /// The user is back, and wants to see it go on: what has failed is tried now, in every room.
     TryAll,
+    /// Somebody waits until this turn has told what is known of the session.
+    CatchUp(oneshot::Sender<()>),
 }
 
 /// The time, by the clock that measures and by the one on the wall.
@@ -182,6 +185,8 @@ struct Run<'a, People, Lists, List> {
     /// Whether the last turn took the fence to be up.
     fenced: bool,
     helpers: &'a mut JoinSet<Answers>,
+    /// Whoever waits for this turn ([`Told::CatchUp`]).
+    waits: Option<oneshot::Sender<()>>,
     /// The time of the last turn.
     now: Instant,
     nap: Nap,
@@ -207,6 +212,7 @@ where
             fence: owner.fence.clone(),
             fenced: false,
             helpers,
+            waits: None,
             now,
             nap: Nap::new(now, wall),
             pace: Pace::new(now),
@@ -283,6 +289,9 @@ where
         // Before anybody is asked by one of its numbers: if the owner breaks down after that, the next
         // one must know them.
         tell_of_the_session(&self.owner.session, &self.rules);
+        if let Some(waits) = self.waits.take() {
+            let _ = waits.send(());
+        }
         // Whoever has shut the gate since tells of it, and that is heard next. Nobody is to be asked
         // for a message that cannot go.
         if self.owner.gate.why_shut().is_none() {
@@ -319,6 +328,8 @@ where
             }
             // (Seen to at the beginning of the turn.)
             Told::Overdue(_) => {}
+            // (Answered at its end.)
+            Told::CatchUp(waits) => self.waits = Some(waits),
             Told::Resumed(number) => {
                 if self.owner.gate.resume(number) {
                     self.rules.hear(Input::Resumed, self.now);

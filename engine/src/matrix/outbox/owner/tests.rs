@@ -34,6 +34,8 @@ struct Clocks {
     /// It is held up there for as long as this is so, and hears nothing.
     holds: AtomicBool,
     is_held: AtomicBool,
+    /// It breaks down there, once.
+    breaks: AtomicBool,
 }
 
 impl Clocks {
@@ -46,6 +48,9 @@ impl Clocks {
             std::thread::sleep(Duration::from_millis(1));
         }
         self.is_held.store(false, Ordering::SeqCst);
+        if self.breaks.swap(false, Ordering::SeqCst) {
+            std::panic::resume_unwind(Box::new("on purpose"));
+        }
         let measured = Instant::now() + *self.measured.lock().unwrap();
         let on_the_wall = SystemTime::now() + *self.on_the_wall.lock().unwrap();
         (measured, on_the_wall)
