@@ -1054,11 +1054,6 @@ fn the_palette_lists_an_action_as_its_row_says() {
             let times = [0, 1].map(|at| times_listed(&palettes[at], spec.action));
             match spec.action.facts().palette {
                 InPalette::Listed => assert_eq!(times, [1, 1], "{name}"),
-                InPalette::WithKey => {
-                    let with_key = usize::from(keys.label_for(spec.action).is_some());
-                    assert_eq!(times, [with_key; 2], "{name}");
-                    assert!(keymap::DEFAULT.iter().all(|b| b.action != spec.action));
-                }
                 InPalette::Own => {
                     assert!(times.contains(&1), "{name}: {times:?}");
                     assert!(times.iter().all(|times| *times <= 1), "{name}: {times:?}");
@@ -1067,6 +1062,50 @@ fn the_palette_lists_an_action_as_its_row_says() {
             }
         }
     }
+}
+
+/// The entry of an action, which has to be there: its title, and whether it can be chosen.
+fn listed(ctx: &PaletteContext, action: Action) -> (String, bool) {
+    let palette = Palette::open(ctx.clone());
+    let mut entries = palette.entries.iter();
+    let entry = entries.find(|entry| entry.target == Target::Action(action));
+    let entry = entry.unwrap_or_else(|| panic!("{action:?} is not in the palette"));
+    (entry.title.clone(), entry.enabled)
+}
+
+#[test]
+fn the_previous_space_is_listed_as_the_next_one_is() {
+    let mut ctx = sample_context();
+    assert!(!listed(&ctx, Action::SpaceNext).1);
+    let previous = |able: bool| ("Previous space".to_owned(), able);
+    assert_eq!(listed(&ctx, Action::SpacePrev), previous(false));
+    ctx.spaces.push(SpaceItem {
+        index: 0,
+        id: "!work:x".to_owned(),
+        name: "Work".to_owned(),
+        unread: SpaceUnread::default(),
+        active: false,
+    });
+    assert!(listed(&ctx, Action::SpaceNext).1);
+    assert_eq!(listed(&ctx, Action::SpacePrev), previous(true));
+}
+
+#[test]
+fn making_a_transcript_or_a_translation_again_is_listed_and_greyed_where_there_is_none() {
+    let mut ctx = sample_context();
+    let mut both = |offer: NoteOffer| {
+        ctx.notes.transcribe_again = offer;
+        ctx.notes.translate_again = offer;
+        [Action::TranscribeAgain, Action::TranslateAgain].map(|action| listed(&ctx, action))
+    };
+    let named = |end: &str, able: bool| {
+        ["Transcribe again", "Translate again"].map(|name| (format!("{name}{end}"), able))
+    };
+    assert_eq!(both(NoteOffer::NotThis), named("", false));
+    assert_eq!(both(NoteOffer::Run), named("", true));
+    // Not set up: with the reason, as "Transcribe" and "Translate" themselves.
+    let why = NoteOffer::Unavailable("the program was not found");
+    assert_eq!(both(why), named(" (the program was not found)", false));
 }
 
 #[test]

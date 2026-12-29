@@ -169,9 +169,9 @@ impl NoteOffer {
 pub struct NoteCaps {
     pub transcribe: NoteOffer,
     pub translate: NoteOffer,
-    /// A finished transcript or translation is there and could be made anew.
-    pub transcribe_again: bool,
-    pub translate_again: bool,
+    /// The same for making it anew: `Run` where a finished one is there, else why not.
+    pub transcribe_again: NoteOffer,
+    pub translate_again: NoteOffer,
 }
 
 /// What can be done with spaces right now.

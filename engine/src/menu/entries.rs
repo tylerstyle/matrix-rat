@@ -215,11 +215,11 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
             items.push(Item::action(keys, label, Timeline, action));
         }
     }
-    if facts.notes.transcribe_again {
+    if facts.notes.transcribe_again.possible() {
         let again = Action::TranscribeAgain;
         items.push(Item::action(keys, "Transcribe again", Timeline, again));
     }
-    if facts.notes.translate_again {
+    if facts.notes.translate_again.possible() {
         let again = Action::TranslateAgain;
         items.push(Item::action(keys, "Translate again", Timeline, again));
     }

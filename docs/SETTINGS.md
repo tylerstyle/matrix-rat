@@ -227,8 +227,8 @@ translate_command = "trans -b -no-ansi -t {lang}"
 The settings menu shows the command, so **keep a service's key out of it**. Put the key into the environment, or into a small script
 that you name as the command.
 
-A voice message can be translated once it has a transcript. **Translate again** and **Transcribe again** in the message's menu
-make a new one.
+A voice message can be translated once it has a transcript. **Translate again** and **Transcribe again**, in the message's menu
+and in the command palette, make a new one.
 
 ### Limits, and keeping them
 
