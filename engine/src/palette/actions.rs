@@ -9,6 +9,55 @@ use crate::identity::{Offer, Warning};
 use crate::keymap;
 use std::borrow::Cow;
 
+/// Listed above already or handled dynamically below, whether a key is bound to them or not.
+pub(super) const ELSEWHERE: &[Action] = &[
+    Action::AcceptInvite,
+    Action::DeclineInvite,
+    Action::WithdrawKnock,
+    Action::CloseThread,
+    Action::EditLast,
+    // With the settings, where it says the state as well.
+    Action::StartVerification,
+    Action::ToggleUnread,
+    Action::MarkAllRead,
+    Action::CloseChat,
+    Action::PinMessage,
+    Action::ForwardMessage,
+    Action::DeleteWithReason,
+    Action::UserInfo,
+    Action::MessageDetails,
+    Action::SaveForLater,
+    Action::RemindMe,
+    Action::OpenSaved,
+    Action::CreatePoll,
+    Action::OpenStickers,
+    // Named after the space, with the spaces.
+    Action::SpaceInfo,
+    Action::Doctor,
+    Action::OpenGallery,
+    Action::ArchiveRoom,
+    Action::CatchUp,
+    Action::LeaveRoom,
+    Action::InviteUser,
+    Action::CancelCompose,
+    Action::DeclineCall,
+    Action::GoToNewRoom,
+    Action::GoToOldRoom,
+    // Named after the person, and only while someone's identity changed.
+    Action::IdentityChanges,
+    Action::AcceptIdentity,
+    Action::WithdrawVerification,
+];
+
+/// Listed without a key, too.
+pub(super) const WITHOUT_A_KEY: [Action; 5] = [
+    Action::JumpToOldest,
+    Action::SidebarTop,
+    Action::SidebarBottom,
+    Action::JumpToDate,
+    Action::SendNotice,
+];
+
 pub(super) fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
     if ctx.platform.is_browser() && ctx.update_offer {
         push_entry(
@@ -178,45 +227,7 @@ pub(super) fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         .count()
         > 1;
 
-    // Listed above already or handled dynamically below, whether a key is bound to them or not.
-    let mut seen: Vec<Action> = vec![
-        Action::AcceptInvite,
-        Action::DeclineInvite,
-        Action::WithdrawKnock,
-        Action::CloseThread,
-        Action::EditLast,
-        // With the settings, where it says the state as well.
-        Action::StartVerification,
-        Action::ToggleUnread,
-        Action::MarkAllRead,
-        Action::CloseChat,
-        Action::PinMessage,
-        Action::ForwardMessage,
-        Action::DeleteWithReason,
-        Action::UserInfo,
-        Action::MessageDetails,
-        Action::SaveForLater,
-        Action::RemindMe,
-        Action::OpenSaved,
-        Action::CreatePoll,
-        Action::OpenStickers,
-        // Named after the space, with the spaces.
-        Action::SpaceInfo,
-        Action::Doctor,
-        Action::OpenGallery,
-        Action::ArchiveRoom,
-        Action::CatchUp,
-        Action::LeaveRoom,
-        Action::InviteUser,
-        Action::CancelCompose,
-        Action::DeclineCall,
-        Action::GoToNewRoom,
-        Action::GoToOldRoom,
-        // Named after the person, and only while someone's identity changed.
-        Action::IdentityChanges,
-        Action::AcceptIdentity,
-        Action::WithdrawVerification,
-    ];
+    let mut seen: Vec<Action> = ELSEWHERE.to_vec();
     for binding in active_bindings {
         if include_keymap_action(binding.action) == ActionInclusion::Skip {
             continue;
@@ -286,13 +297,7 @@ pub(super) fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
 
     // Keep jump-to-extremes actions reachable in the palette even without the Vim preset,
     // and unbound navigation actions always reachable.
-    for action in [
-        Action::JumpToOldest,
-        Action::SidebarTop,
-        Action::SidebarBottom,
-        Action::JumpToDate,
-        Action::SendNotice,
-    ] {
+    for action in WITHOUT_A_KEY {
         if seen.contains(&action) {
             continue;
         }
@@ -699,12 +704,12 @@ fn collect_room_text_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
 }
 
 #[derive(PartialEq, Eq)]
-enum ActionInclusion {
+pub(super) enum ActionInclusion {
     Include,
     Skip,
 }
 
-fn include_keymap_action(action: Action) -> ActionInclusion {
+pub(super) fn include_keymap_action(action: Action) -> ActionInclusion {
     match action {
         // Movement, line-by-line cursor stepping, raw compose keys, room-list stepping,
         // and the palette itself do not make sense to trigger from inside the command palette.
@@ -1421,7 +1426,7 @@ fn note_title(offer: NoteOffer, kind: crate::notes::NoteKind) -> Cow<'static, st
     }
 }
 
-fn action_contextual(action: Action, ctx: &PaletteContext) -> bool {
+pub(super) fn action_contextual(action: Action, ctx: &PaletteContext) -> bool {
     if action == Action::WithdrawKnock {
         return ctx.in_knock;
     }

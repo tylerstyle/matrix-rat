@@ -1,6 +1,9 @@
 //! Everything the user can ask the app to do. Keys, mouse clicks and (later) the command
 //! palette all resolve to an `Action`, so they can never drift apart.
 
+#[cfg(test)]
+pub mod table;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Pane {
     Sidebar,

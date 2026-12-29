@@ -1389,4 +1389,24 @@ mod tests {
             }
         }
     }
+
+    /// What the list in this file said, compared with the table.
+    #[test]
+    fn the_table_says_which_actions_are_about_the_message() {
+        use crate::action::table::{About, tests::every_action};
+        for action in every_action() {
+            let is = action.facts().about == About::Message;
+            for viewer_saves in [false, true] {
+                for focus in [Pane::Sidebar, Pane::Timeline, Pane::Composer] {
+                    let was = palette_action_targets_message(action, viewer_saves, focus);
+                    let differs = match action {
+                        Action::Save | Action::OpenExternal => viewer_saves,
+                        Action::ContextMenu => focus == Pane::Timeline,
+                        _ => false,
+                    };
+                    assert_eq!(is != was, differs, "{action:?} {viewer_saves} {focus:?}");
+                }
+            }
+        }
+    }
 }
