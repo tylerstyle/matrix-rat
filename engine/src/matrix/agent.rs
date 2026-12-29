@@ -1,7 +1,13 @@
-//! The worker's side of the agent channel (`matrix-rat serve`): sending a text,
-//! reading the latest messages of a room, and watching rooms for news. What is done
-//! with one message that the caller names (its file, an edit, a reaction, the messages
-//! before it) is in [`single`], and sending a file in [`upload`].
+//! The worker's side of the agent channel (`matrix-rat serve`): here is the [`Agent`], which
+//! starts what `serve` asks for and tells how it ended. What it can be asked, and what it tells,
+//! is in [`commands`]; the work itself is by subject:
+//!
+//! - [`sending`]: a text into a room, and what every way of sending shares. [`upload`]: a file.
+//!   [`number`]: what lets a send be repeated without a second message.
+//! - [`reading`]: the latest messages of a room. [`watching`]: a room's news, for as long as
+//!   somebody listens. [`messages`]: what a client gets to see of the messages of either.
+//! - [`single`]: one message that the caller names: its file, an answer, an edit, a reaction, and
+//!   the messages before it.
 //!
 //! It keeps apart from [`super::rooms::Timelines`], which serves the one room the app
 //! has open: every read and every watched room gets a timeline of its own from the
@@ -17,7 +23,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use matrix_sdk::{Client, Room};
 use tokio::sync::watch;
 
@@ -25,7 +31,6 @@ use super::MatrixEvent;
 use super::direct::Door;
 use super::safety::IgnoredSet;
 use crate::agent::proto::{self, Page};
-use crate::agent::retry::RetryKey;
 use crate::logsafe;
 use crate::picture_metadata::Metadata;
 use crate::rt::{AbortHandle, JoinHandle, JoinSet};
@@ -110,12 +115,26 @@ impl Agent {
                 room_id,
                 text,
                 key,
-            } => self.send(request, &room_id, text, key),
+            } => {
+                let door = self.door.clone();
+                let work = self.in_room(&room_id, async move |room, _| {
+                    send_text(&door, &room, &text, key.as_ref()).await
+                });
+                self.run(request, "send", work, sent);
+            }
             AgentCmd::Read {
                 request,
                 room_id,
                 limit,
-            } => self.read(request, &room_id, limit),
+            } => {
+                let limit = limit.clamp(1, proto::READ_MAX);
+                // (The list as it is at each look: older messages may take a while to come.)
+                let ignored = self.ignored.clone();
+                let work = self.in_room(&room_id, async move |room, _| {
+                    read_latest(&room, limit, &ignored).await.map(Page::from)
+                });
+                self.run(request, "read", work, read);
+            }
             AgentCmd::Watch { room_id } => self.watch(room_id),
             AgentCmd::Unwatch { room_id } => {
                 if let Some(watcher) = self.watchers.remove(&room_id) {
@@ -130,12 +149,10 @@ impl Agent {
                 key,
             } => {
                 let door = self.door.clone();
-                let work = async move |room: Room, _| {
+                let work = self.in_room(&room_id, async move |room, _| {
                     single::reply(&door, &room, &event_id, &text, key.as_ref()).await
-                };
-                self.run(request, &room_id, "answer", work, |request, result| {
-                    AgentEvent::Sent { request, result }
                 });
+                self.run(request, "answer", work, sent);
             }
             AgentCmd::Page {
                 request,
@@ -144,12 +161,10 @@ impl Agent {
                 limit,
             } => {
                 let limit = limit.clamp(1, proto::READ_MAX);
-                let work = async move |room: Room, ignored: IgnoredSet| {
+                let work = self.in_room(&room_id, async move |room, ignored| {
                     single::page(&room, &before, limit, &ignored).await
-                };
-                self.run(request, &room_id, "page", work, |request, result| {
-                    AgentEvent::Read { request, result }
                 });
+                self.run(request, "page", work, read);
             }
             AgentCmd::Edit {
                 request,
@@ -160,13 +175,11 @@ impl Agent {
                 key,
             } => {
                 let door = self.door.clone();
-                let work = async move |room: Room, ignored: IgnoredSet| {
+                let work = self.in_room(&room_id, async move |room, ignored| {
                     let (event_id, key) = (&event_id, key.as_ref());
                     single::edit(&door, &room, event_id, &signature, &text, key, &ignored).await
-                };
-                self.run(request, &room_id, "edit", work, |request, result| {
-                    AgentEvent::Sent { request, result }
                 });
+                self.run(request, "edit", work, sent);
             }
             AgentCmd::React {
                 request,
@@ -175,10 +188,10 @@ impl Agent {
                 key,
             } => {
                 let door = self.door.clone();
-                let work = async move |room: Room, ignored: IgnoredSet| {
+                let work = self.in_room(&room_id, async move |room, ignored| {
                     single::react(&door, &room, &event_id, &key, &ignored).await
-                };
-                self.run(request, &room_id, "react", work, |request, result| {
+                });
+                self.run(request, "react", work, |request, result| {
                     AgentEvent::Reacted { request, result }
                 });
             }
@@ -187,18 +200,23 @@ impl Agent {
                 room_id,
                 event_id,
             } => {
-                let work = async move |room: Room, ignored: IgnoredSet| {
-                    single::find(&room, &event_id, &ignored).await
-                };
-                let task = self.run(request, &room_id, "find", work, |request, result| {
-                    AgentEvent::Found {
-                        request,
-                        result: result.map(Box::new),
-                    }
+                let work = self.in_room(&room_id, async move |room, ignored| {
+                    single::find(&room, &event_id, &ignored).await.map(Box::new)
+                });
+                let task = self.run(request, "find", work, |request, result| AgentEvent::Found {
+                    request,
+                    result,
                 });
                 self.files.extend(task.map(|task| (request, task)));
             }
-            AgentCmd::Fetch { request, file } => self.fetch(request, file),
+            AgentCmd::Fetch { request, file } => {
+                let client = self.client.clone();
+                let work = Ok(async move { single::fetch(&client, &file).await });
+                let task = self.run(request, "fetch", work, |request, result| {
+                    AgentEvent::Fetched { request, result }
+                });
+                self.files.extend(task.map(|task| (request, task)));
+            }
             AgentCmd::Upload {
                 request,
                 room_id,
@@ -206,11 +224,10 @@ impl Agent {
             } => {
                 let metadata = self.metadata;
                 let door = self.door.clone();
-                let work =
-                    async move |room: Room, _| upload::send(&door, &room, *file, metadata).await;
-                let task = self.run(request, &room_id, "upload", work, |request, result| {
-                    AgentEvent::Sent { request, result }
+                let work = self.in_room(&room_id, async move |room, _| {
+                    upload::send(&door, &room, *file, metadata).await
                 });
+                let task = self.run(request, "upload", work, sent);
                 self.files.extend(task.map(|task| (request, task)));
             }
             AgentCmd::GiveUp { request } => {
@@ -245,88 +262,37 @@ impl Agent {
         super::left::joined_room(&self.client, &self.left, room_id)
     }
 
-    /// The room, unless as much is running already as may run at once.
-    fn room_for_task(&self, room_id: &str) -> Result<Room> {
-        if self.tasks.len() >= MAX_TASKS {
-            bail!("too many requests at once");
-        }
-        self.room(room_id)
+    /// `work` on a room, for [`Self::run`], or why it cannot begin. Handed on are the people whose
+    /// messages are left out, as the list is now.
+    fn in_room<F>(&self, room_id: &str, work: impl FnOnce(Room, IgnoredSet) -> F) -> Result<F> {
+        let room = self.room(room_id)?;
+        Ok(work(room, self.ignored.borrow().clone()))
     }
 
-    fn send(&mut self, request: u64, room_id: &str, text: String, key: Option<RetryKey>) {
-        let room = match self.room_for_task(room_id) {
-            Ok(room) => room,
-            Err(err) => {
-                return self.emit(AgentEvent::Sent {
-                    request,
-                    result: Err(format!("{err:#}")),
-                });
-            }
-        };
-        let events = self.events.clone();
-        let door = self.door.clone();
-        self.tasks.spawn(async move {
-            let result = send_text(&door, &room, &text, key.as_ref()).await;
-            if let Err(err) = &result {
-                tracing::warn!(why = %logsafe::kind_any(err), "agent: could not send");
-            }
-            let _ = events.send(MatrixEvent::Agent(AgentEvent::Sent {
-                request,
-                result: result.map_err(|err| format!("{err:#}")),
-            }));
-        });
-    }
-
-    fn read(&mut self, request: u64, room_id: &str, limit: usize) {
-        let room = match self.room_for_task(room_id) {
-            Ok(room) => room,
-            Err(err) => {
-                return self.emit(AgentEvent::Read {
-                    request,
-                    result: Err(format!("{err:#}")),
-                });
-            }
-        };
-        let events = self.events.clone();
-        let ignored = self.ignored.clone();
-        let limit = limit.clamp(1, proto::READ_MAX);
-        self.tasks.spawn(async move {
-            let result = read_latest(&room, limit, &ignored).await;
-            if let Err(err) = &result {
-                tracing::warn!(why = %logsafe::kind_any(err), "agent: could not read");
-            }
-            let _ = events.send(MatrixEvent::Agent(AgentEvent::Read {
-                request,
-                result: result.map(Page::from).map_err(|err| format!("{err:#}")),
-            }));
-        });
-    }
-
-    /// Runs `work` on the room in a task of its own and tells how it ended as `event`
-    /// makes it. `what`: a word for the log. `None`: it did not begin, which is told
-    /// already.
-    fn run<T, W, F>(
+    /// Runs `work` in a task of its own and tells how it ended as `event` makes it: every
+    /// request that is answered goes through here. It does not begin if too much is running, or
+    /// if `work` says why it cannot; then that is told at once, and `None` comes back. `what`: a
+    /// word for the log.
+    fn run<T: Send + 'static>(
         &mut self,
         request: u64,
-        room_id: &str,
         what: &'static str,
-        work: W,
+        work: Result<impl Future<Output = Result<T>> + Send + 'static>,
         event: fn(u64, Result<T, String>) -> AgentEvent,
-    ) -> Option<AbortHandle>
-    where
-        T: Send + 'static,
-        W: FnOnce(Room, IgnoredSet) -> F,
-        F: Future<Output = Result<T>> + Send + 'static,
-    {
-        let room = match self.room_for_task(room_id) {
-            Ok(room) => room,
+    ) -> Option<AbortHandle> {
+        let work = if self.tasks.len() >= MAX_TASKS {
+            Err(anyhow!("too many requests at once"))
+        } else {
+            work
+        };
+        let work = match work {
+            Ok(work) => work,
             Err(err) => {
                 self.emit(event(request, Err(format!("{err:#}"))));
                 return None;
             }
         };
         let events = self.events.clone();
-        let work = work(room, self.ignored.borrow().clone());
         Some(self.tasks.spawn(async move {
             let result = work.await;
             if let Err(err) = &result {
@@ -335,27 +301,6 @@ impl Agent {
             let result = result.map_err(|err| format!("{err:#}"));
             let _ = events.send(MatrixEvent::Agent(event(request, result)));
         }))
-    }
-
-    fn fetch(&mut self, request: u64, file: HeldFile) {
-        if self.tasks.len() >= MAX_TASKS {
-            return self.emit(AgentEvent::Fetched {
-                request,
-                result: Err("too many requests at once".to_owned()),
-            });
-        }
-        let (client, events) = (self.client.clone(), self.events.clone());
-        let task = self.tasks.spawn(async move {
-            let result = single::fetch(&client, &file).await;
-            if let Err(err) = &result {
-                tracing::warn!(why = %logsafe::kind_any(err), "agent: could not fetch a file");
-            }
-            let _ = events.send(MatrixEvent::Agent(AgentEvent::Fetched {
-                request,
-                result: result.map_err(|err| format!("{err:#}")),
-            }));
-        });
-        self.files.insert(request, task);
     }
 
     fn watch(&mut self, room_id: String) {
@@ -385,6 +330,16 @@ impl Agent {
         );
         self.watchers.insert(room_id, watcher);
     }
+}
+
+/// How a message that was to go out ended, whatever it is.
+fn sent(request: u64, result: Result<String, String>) -> AgentEvent {
+    AgentEvent::Sent { request, result }
+}
+
+/// What was read of a room, its end or what stands before a message.
+fn read(request: u64, result: Result<Page, String>) -> AgentEvent {
+    AgentEvent::Read { request, result }
 }
 
 #[cfg(test)]
