@@ -37,12 +37,12 @@ use crate::{
 };
 use grid::{DefaultCellColors, GridBackend};
 use matrix_rat_engine::engine::{
-    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, CursorHint, EmojiCategory, FilePlace,
-    HeldEvents, InputEvent, Instant, KeyEventKind, MatrixEvent, MatrixHandle, MissedTickBehavior,
-    NotificationFailure, NotificationPermission, OsRequest, Picked, PictureKind, PlayerEvent,
-    PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices, RecordUpdate, ShellCommand,
-    StorageEstimate, SyncStatus, UpdateBanner, VideoEvent, VideoUpdate, Zeroizing, draw, interval,
-    sleep_until,
+    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, CursorHint, EmojiCategory, EventBatch,
+    FilePlace, HeldEvents, InputEvent, Instant, KeyEventKind, MatrixEvent, MatrixHandle,
+    MissedTickBehavior, NotificationFailure, NotificationPermission, OsRequest, Picked,
+    PictureKind, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
+    RecordUpdate, ShellCommand, StorageEstimate, SyncStatus, UpdateBanner, VideoEvent, VideoUpdate,
+    WorkerStop, Zeroizing, draw, interval, sleep_until,
 };
 use ratzilla::ratatui::Terminal;
 use ratzilla::ratatui::layout::Size;
@@ -582,45 +582,34 @@ impl Shell {
         let mut logged_in = false;
         let mut reconnected = false;
         let mut room_changed = false;
-        let mut worker_stop_reason: Option<&'static str> = None;
-        let effects = {
+        let (stop, effects) = {
             let mut app = self.app.borrow_mut();
-            let _ = page::apply_matrix_batch(
-                held,
-                dom::now_ms,
-                page::MATRIX_BATCH_BUDGET_MS,
-                |event| {
-                    // Defensive on wasm32 (`panic = abort` normally stops via the page hook
-                    // before any supervisor runs), kept in sync with native `WorkerCrashed`
-                    // and `WorkerNeedsRestart` (A4-4 IndexedDB drop fence timeout, `L4`).
-                    if matches!(event, MatrixEvent::WorkerCrashed) {
-                        worker_stop_reason = Some("matrix-rat stopped unexpectedly.");
-                        return true;
-                    }
-                    if matches!(event, MatrixEvent::WorkerNeedsRestart) {
-                        worker_stop_reason = Some(
-                            "Previous connection did not finish shutting down; please reload.",
-                        );
-                        return true;
-                    }
-                    if matches!(event, MatrixEvent::LoggedIn { .. }) {
-                        logged_in = true;
-                    }
-                    if matches!(event, MatrixEvent::Sync(SyncStatus::Synced)) {
-                        reconnected = true;
-                    }
-                    app.on_matrix(event);
-                    if self.note_room_changed(&app) {
-                        room_changed = true;
-                    }
-                    app.should_quit()
-                },
-            );
-            self.take_effects(&mut app)
+            let mut batch = EventBatch::begin(page::MATRIX_BATCH, |event| {
+                if matches!(event, MatrixEvent::LoggedIn { .. }) {
+                    logged_in = true;
+                }
+                if matches!(event, MatrixEvent::Sync(SyncStatus::Synced)) {
+                    reconnected = true;
+                }
+                app.on_matrix(event);
+                if self.note_room_changed(&app) {
+                    room_changed = true;
+                }
+                app.should_quit()
+            });
+            batch.give_held(held);
+            (batch.end(), self.take_effects(&mut app))
         };
-        if let Some(reason) = worker_stop_reason {
+        if let Some(stop) = stop {
             self.busy.set(false);
-            self.stop(reason);
+            self.stop(match stop {
+                // Not that a panic comes this far here: it ends the module, and the page's own
+                // hook says so.
+                WorkerStop::Crashed => "matrix-rat stopped unexpectedly.",
+                WorkerStop::NeedsRestart => {
+                    "Previous connection did not finish shutting down; please reload."
+                }
+            });
             return false;
         }
         if room_changed {
