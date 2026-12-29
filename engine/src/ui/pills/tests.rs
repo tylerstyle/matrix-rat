@@ -109,4 +109,31 @@ fn without_a_column_for_each_the_first_buttons_stay() {
             .iter()
             .all(|at| at.is_empty())
     );
+    assert!(
+        places(&[6, 6], Rect::new(0, 0, 0, 1))
+            .iter()
+            .all(|at| at.is_empty())
+    );
+}
+
+#[test]
+fn a_shorter_button_is_whole_where_the_row_has_room_for_it() {
+    for (widths, room, cut) in [
+        ([15, 8], 16, [7, 8]),
+        ([11, 9], 18, [8, 9]),
+        ([9, 11], 18, [9, 8]),
+        // One column less, and both are cut.
+        ([15, 8], 15, [7, 7]),
+    ] {
+        let placed = places(&widths, Rect::new(0, 0, room, 1));
+        let drawn: Vec<u16> = placed.iter().map(|at| at.width).collect();
+        assert_eq!(drawn, cut, "{widths:?} in {room} columns");
+        assert!(placed[1].x > placed[0].right() && placed[1].right() <= room);
+    }
+}
+
+#[test]
+fn a_button_as_wide_as_can_be_is_placed() {
+    let area = Rect::new(0, 0, u16::MAX, 1);
+    assert_eq!(places(&[u16::MAX], area), [area]);
 }

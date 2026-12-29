@@ -69,32 +69,50 @@ const GAP: u16 = 2;
 /// Where buttons of these widths stand in `area`. All of them, unless there is not even a
 /// column for each.
 fn places(widths: &[u16], area: Rect) -> Vec<Rect> {
+    let at_most = |most: u16| -> Vec<u16> {
+        let most = most.min(area.width);
+        widths.iter().map(|width| (*width).min(most)).collect()
+    };
+    let whole = flow(&at_most(area.width), GAP, area);
+    if fits(&whole, area) {
+        return whole;
+    }
     let widest = widths.iter().copied().max().unwrap_or(0).min(area.width);
-    let ways = std::iter::once((widest, GAP)).chain((1..=widest).rev().map(|most| (most, 1)));
-    let mut placed = Vec::new();
-    for (most, gap) in ways {
-        placed = flow(widths, most, gap, area);
-        if placed.last().is_none_or(|last| last.y < area.bottom()) {
-            break;
+    let mut cut = (1..=widest)
+        .rev()
+        .map(at_most)
+        .find(|cut| fits(&flow(cut, 1, area), area))
+        .unwrap_or_else(|| at_most(1));
+    // What is still free makes a shorter one whole again.
+    let mut shortest_first: Vec<usize> = (0..widths.len()).collect();
+    shortest_first.sort_by_key(|at| widths[*at]);
+    for at in shortest_first {
+        let was = std::mem::replace(&mut cut[at], widths[at].min(area.width));
+        if !fits(&flow(&cut, 1, area), area) {
+            cut[at] = was;
         }
     }
+    let mut placed = flow(&cut, 1, area);
     placed.retain(|at| at.y < area.bottom());
     placed
 }
 
-/// Buttons of these widths, but of `most` columns each at most, one after the other, on the
-/// next row where one has no room.
-fn flow(widths: &[u16], most: u16, gap: u16, area: Rect) -> Vec<Rect> {
+/// Whether buttons in these places are all inside `area`.
+fn fits(placed: &[Rect], area: Rect) -> bool {
+    placed.last().is_none_or(|last| last.y < area.bottom())
+}
+
+/// Buttons of these widths one after the other, on the next row where one has no room.
+fn flow(widths: &[u16], gap: u16, area: Rect) -> Vec<Rect> {
     let mut placed = Vec::with_capacity(widths.len());
     let (mut x, mut y) = (area.x, area.y);
-    for width in widths {
-        let width = (*width).min(most);
+    for width in widths.iter().copied() {
         if x > area.x && x.saturating_add(width) > area.right() {
             x = area.x;
             y = y.saturating_add(1);
         }
         placed.push(Rect::new(x, y, width, 1));
-        x = x.saturating_add(width + gap);
+        x = x.saturating_add(width).saturating_add(gap);
     }
     placed
 }
