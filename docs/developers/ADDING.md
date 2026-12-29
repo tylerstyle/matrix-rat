@@ -60,18 +60,20 @@ a phone.
 | `draw` in `ui/modal.rs` | who draws it |
 | `App::on_modal_key` | its keys |
 | `App::close_modal` | what `Esc` does: close it, or go one step back in it |
-| `App::on_paste` | where a pasted text goes |
 | `App::binds` | which chords it takes for itself. The browser keeps the others. |
 | `App::closes_with_the_session` | whether it goes when the session ends. What shows rooms or messages does. |
 | `App::clear_in_flight_for_restart` | what it waits for. After a restart of the worker that answer never comes, so let go of it here. |
 | `list_keys` in `app/lists.rs` | which keys move in its list |
 | `page_of` in `app/held.rs` | whether it has pages, each as good as a window of its own |
 | `enter_in` in `app/held.rs` | what Enter does. `Shows`: it only opens or shows something. `Acts`: it changes something. `Settles`: it answers a question, or sends at once what others see. This keeps an Enter that was meant for the window before from doing harm. |
-| `focused_text` in `app/text_field.rs` | which of its text fields is typed in |
+| `focused_text` in `app/text_field/focused.rs` | which of its text fields has the keys |
 
-**With a text field** it needs an `InputTarget` (`ui/hit.rs`) too. The compiler then asks in
-`App::click_input` and in `edit_line` (`app/text_field.rs`). Do not name such a window among those
-without a field in `focused_text`: it compiles, and nothing can be typed there in the browser.
+**With a text field** it needs an `InputTarget` (`ui/hit.rs`) too. The compiler then asks three things in
+`app/text_field/line.rs`: where the field is and when it takes text (`line_mut`), what follows when its
+text has changed (`line_changed`), and what brings the keys to it (`focus_line`). Pasting, clicks and a
+phone's keyboard work with that. Your key function hands the keys on with `App::type_in`. Do not name such a
+window among those without a field in `focused_text`: it compiles, and nothing can be pasted there, nor
+typed on a phone.
 
 **With a new `HitId`** it asks in `App::on_mouse` (what a click does), `App::cursor_kind_at` (the
 pointer in the browser) and `HitId::message_mut` (`ui/hit.rs`: is it a part of a message in the list).
@@ -99,7 +101,7 @@ If it lies on another one, a test asks for the pair in `is_allowed_parent_child_
 | `stands_in` in `app/question.rs`, if it asks "Press again" | the question is over before anybody can answer it. The same if its drawing does not call `App::question_is_shown`. |
 | `key_answers` in `app/held.rs`, if another key than Enter asks | the key that asks, held down, answers too |
 | `question_words` in `ui/asked.rs`, if it asks | no test sees whether the question fits into the window |
-| `cases` in the tests of `app/text_field.rs`, for a text field | no test types into it as the browser does |
+| `cases` in `app/text_field/tests/cases.rs`, for a text field whose `InputTarget` was there before | no test types, pastes or clicks into it |
 | a stored screen at 80x24 ([TESTING.md](TESTING.md#stored-screens)) | a later change can break its look |
 
 ## Add a setting
