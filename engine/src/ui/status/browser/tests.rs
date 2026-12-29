@@ -1,0 +1,163 @@
+use std::time::Duration;
+
+use super::{MIN_ACTIVITY_HIT_W, items, packed_item_hit_rects};
+use crate::action::Action;
+use crate::app::App;
+use crate::matrix::SyncStatus;
+use crate::model::{Message, Room, RoomKind, SendState};
+use crate::platform::Platform;
+use crate::theme::Role;
+use crate::ui::hit::HitId;
+
+#[test]
+fn packed_item_hit_rects_centres_single_short_item() {
+    // "@2" alone centred at 41 wide sits at columns [19, 21).
+    let rects = packed_item_hit_rects(&[(19, 2)], 0, 41);
+    let (hx, hw) = rects[0].expect("hit rect");
+    assert!(
+        hw >= MIN_ACTIVITY_HIT_W,
+        "width {hw} < {MIN_ACTIVITY_HIT_W}"
+    );
+    assert_eq!((hx, hw), (17, 6));
+    // Centred on [19, 21): 2 cells left and 2 cells right of text.
+    assert_eq!(hx + hw / 2, 20);
+    assert!(hx <= 19 && hx + hw >= 21);
+}
+
+#[test]
+fn packed_item_hit_rects_splits_gaps_without_overlap() {
+    // Two adjacent short items separated by a 2-cell gap: [16, 18) and [20, 22).
+    let rects = packed_item_hit_rects(&[(16, 2), (20, 2)], 0, 41);
+    let (x0, w0) = rects[0].unwrap();
+    let (x1, w1) = rects[1].unwrap();
+    assert_eq!((x0, w0), (14, 5));
+    assert_eq!((x1, w1), (19, 5));
+    assert!(x0 + w0 <= x1, "adjacent rects must not overlap");
+
+    // Three adjacent short items: middle item cannot exceed gap midpoints.
+    let three = packed_item_hit_rects(&[(10, 2), (14, 2), (18, 2)], 0, 41);
+    let (a0, aw0) = three[0].unwrap();
+    let (a1, aw1) = three[1].unwrap();
+    let (a2, aw2) = three[2].unwrap();
+    assert_eq!((a0, aw0), (8, 5));
+    assert_eq!((a1, aw1), (13, 4));
+    assert_eq!((a2, aw2), (17, 5));
+    assert!(a0 + aw0 <= a1 && a1 + aw1 <= a2);
+}
+
+#[test]
+fn packed_item_hit_rects_clamps_to_row_edges() {
+    // Item flush with left edge.
+    let left = packed_item_hit_rects(&[(0, 2)], 0, 41);
+    assert_eq!(left[0], Some((0, 5)));
+
+    // Item flush with right edge.
+    let right = packed_item_hit_rects(&[(39, 2)], 0, 41);
+    assert_eq!(right[0], Some((36, 5)));
+
+    // Row narrower than MIN_ACTIVITY_HIT_W clamps to the row.
+    let tiny = packed_item_hit_rects(&[(2, 2)], 2, 5);
+    assert_eq!(tiny[0], Some((2, 3)));
+
+    // Monitor left area capped before right-side buttons (row_right = 20).
+    let mon = packed_item_hit_rects(&[(1, 2), (18, 2)], 0, 20);
+    let (m0x, m0w) = mon[0].unwrap();
+    let (m1x, m1w) = mon[1].unwrap();
+    assert!(m0x == 0 && m0x + m0w <= m1x && m1x + m1w == 20);
+}
+
+#[test]
+fn phone_and_monitor_say_the_same_things_the_most_urgent_first() {
+    let mut app = App::demo();
+    app.set_platform(Platform::Browser);
+    app.sync = Some(SyncStatus::Offline);
+    let _rec_rx = app.start_test_recording(Duration::from_secs(7));
+    app.play_test_sound_in_browser(true, Duration::from_secs(12), Duration::from_secs(45));
+    let mut ops = Room::new("ops", "ops", RoomKind::Room);
+    ops.unread = 1;
+    ops.mention = true;
+    ops.mentions = 1;
+    let up = Message {
+        id: "u1".into(),
+        sender: "you".into(),
+        body: "pic.png".into(),
+        time: "10:00".into(),
+        own: true,
+        state: SendState::Sending,
+        upload: Some((40, 100)),
+        ..Message::default()
+    };
+    ops.messages.push(up);
+    app.rooms.push(ops);
+    app.bookmarks
+        .store
+        .add(crate::saved::SavedItem {
+            room_id: "rust".into(),
+            event_id: "$e1".into(),
+            thread: None,
+            saved_at: 0,
+            remind_at: Some(0),
+            done: false,
+        })
+        .unwrap();
+    app.do_not_disturb = true;
+    app.page_note = Some("note");
+    app.verify.security = Some(crate::matrix::Security {
+        identity: crate::matrix::Identity::Present,
+        device: crate::matrix::DeviceTrust::Unverified,
+        ..Default::default()
+    });
+
+    let phone_items = items(&app, false);
+    let monitor_items = items(&app, true);
+    assert_eq!(phone_items.len(), 10);
+    assert_eq!(monitor_items.len(), 10);
+    let phone_hits: Vec<Option<HitId>> = phone_items.iter().map(|i| i.hit).collect();
+    let monitor_hits: Vec<Option<HitId>> = monitor_items.iter().map(|i| i.hit).collect();
+    assert_eq!(phone_hits, monitor_hits);
+    assert_eq!(
+        phone_hits,
+        vec![
+            None,                         // connection
+            Some(HitId::StatusRecording), // recording
+            Some(HitId::StatusPlayback),  // playback
+            Some(HitId::AudioSpeed),      // playback speed
+            Some(HitId::StatusUpload),    // upload
+            Some(HitId::StatusMentions),  // mentions
+            Some(HitId::ReminderDue),     // due reminders
+            None,                         // DND
+            None,                         // page note
+            Some(HitId::Do(Action::StartVerification)),
+        ]
+    );
+
+    // Adding a validated crash note appends it in shared urgency order in both views.
+    let note = crate::crash::format_note(
+        Platform::Browser,
+        crate::crash::CrashPart::WebShell,
+        Some("1.7.0+717c556"),
+        Some("wasm32-unknown-unknown"),
+        Some("web/src/shell.rs"),
+        Some(42),
+        Some(1_797_430_925),
+    );
+    app.set_crash_note(Some(note));
+    let phone_with = items(&app, false);
+    let monitor_with = items(&app, true);
+    assert_eq!(phone_with.len(), 11);
+    assert_eq!(monitor_with.len(), 11);
+    assert_eq!(phone_with[10].hit, Some(HitId::CrashNoteView));
+    assert_eq!(monitor_with[10].hit, Some(HitId::CrashNoteView));
+
+    // A session that could not be saved takes the note's place and keeps the crash
+    // item in both views.
+    app.session_unsaved = true;
+    for items in [items(&app, false), items(&app, true)] {
+        assert_eq!(items.len(), 11);
+        assert_eq!(
+            items[8].short,
+            vec![("session not saved: trying again".to_owned(), Role::Banner)]
+        );
+        assert_eq!(items[10].hit, Some(HitId::CrashNoteView));
+    }
+}

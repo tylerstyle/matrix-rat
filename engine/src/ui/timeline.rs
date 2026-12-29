@@ -10,8 +10,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 
-use super::hit::{Button, HitId};
+use super::hit::{Button, HitId, HitMap};
 use super::jumbo;
+use super::pills::{Pill, pill_row};
 use crate::action::Action;
 use crate::action::Pane;
 use crate::app::App;
@@ -1876,134 +1877,79 @@ pub fn format_call_banner(participants: usize) -> String {
     }
 }
 
+/// The line about a call, with the button that opens it, and the one that declines it while it
+/// rings.
 fn draw_call_banner(
     frame: &mut Frame,
-    hits: &mut crate::ui::hit::HitMap,
+    hits: &mut HitMap,
     theme: &Theme,
-    banner_rect: Rect,
+    rect: Rect,
     text: &str,
     decline: bool,
 ) {
-    let open_label = " Open call ";
-    let decline_label = " Decline ";
-    let open_w = width(open_label) as u16;
-    let decline_w = if decline {
-        width(decline_label) as u16
-    } else {
-        0
-    };
-    let gap = if decline { 1 } else { 0 };
-    let buttons_w = open_w + gap + decline_w;
-
-    if banner_rect.width > buttons_w {
-        let right_pad = u16::from(banner_rect.width >= buttons_w + 3);
-        let mut right = banner_rect.right() - right_pad;
-        if decline {
-            let decline_rect = Rect::new(right - decline_w, banner_rect.y, decline_w, 1);
-            frame.render_widget(
-                Line::from(Span::styled(decline_label, theme.style(Role::Pill))),
-                decline_rect,
-            );
-            hits.add(decline_rect, HitId::Do(Action::DeclineCall));
-            right = decline_rect.x - 1;
-        }
-        let open_rect = Rect::new(right - open_w, banner_rect.y, open_w, 1);
-        let text_w = open_rect.x.saturating_sub(banner_rect.x + 1);
-        let label = truncate(text, text_w as usize);
-        frame.render_widget(
-            Line::from(Span::styled(label, theme.style(Role::Banner))),
-            Rect::new(banner_rect.x, banner_rect.y, open_rect.x - banner_rect.x, 1),
-        );
-        frame.render_widget(
-            Line::from(Span::styled(open_label, theme.style(Role::Pill))),
-            open_rect,
-        );
-        hits.add(open_rect, HitId::Do(Action::OpenCall));
-    } else {
-        let open_fit = open_w.min(banner_rect.width);
-        let open_rect = Rect::new(banner_rect.x, banner_rect.y, open_fit, 1);
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(open_label, open_fit as usize),
-                theme.style(Role::Pill),
-            )),
-            open_rect,
-        );
-        hits.add(open_rect, HitId::Do(Action::OpenCall));
-        if decline && banner_rect.width > open_fit + 1 {
-            let x = open_rect.right() + 1;
-            let rem = banner_rect.right() - x;
-            let dec_fit = decline_w.min(rem);
-            let decline_rect = Rect::new(x, banner_rect.y, dec_fit, 1);
-            frame.render_widget(
-                Line::from(Span::styled(
-                    truncate(decline_label, dec_fit as usize),
-                    theme.style(Role::Pill),
-                )),
-                decline_rect,
-            );
-            hits.add(decline_rect, HitId::Do(Action::DeclineCall));
-        }
+    let mut pills = vec![Pill::new(" Open call ", HitId::Do(Action::OpenCall))];
+    if decline {
+        pills.push(Pill::new(" Decline ", HitId::Do(Action::DeclineCall)));
     }
+    draw_banner(frame, hits, theme, rect, text, &pills, 0);
 }
 
-/// The banner over a replaced room: where it continues and, when it names a room,
-/// the button that goes there (as the call banner's, on the right; on a narrow screen
-/// first, so that it can still be clicked).
+/// The banner over a replaced room: where it continues and, when it names a room, the button
+/// that goes there.
 fn draw_replaced_banner(
     frame: &mut Frame,
-    hits: &mut crate::ui::hit::HitMap,
+    hits: &mut HitMap,
     theme: &Theme,
-    banner_rect: Rect,
+    rect: Rect,
     text: &str,
     go: bool,
 ) {
-    if !go {
+    if go {
+        let pill = Pill::new(" Go to new room ", HitId::Do(Action::GoToNewRoom));
+        // A few letters of the text, or none.
+        draw_banner(frame, hits, theme, rect, text, &[pill], 8);
+    } else {
+        let text = truncate(text, rect.width.into());
         frame.render_widget(
-            Line::from(Span::styled(
-                truncate(text, banner_rect.width as usize),
-                theme.style(Role::Banner),
-            )),
-            banner_rect,
+            Line::from(Span::styled(text, theme.style(Role::Banner))),
+            rect,
         );
+    }
+}
+
+/// A line above the messages: `text`, and `pills` at its right end; on a narrow screen, where
+/// the text would have fewer than `least` columns, the buttons alone.
+fn draw_banner(
+    frame: &mut Frame,
+    hits: &mut HitMap,
+    theme: &Theme,
+    rect: Rect,
+    text: &str,
+    pills: &[Pill],
+    least: u16,
+) {
+    let labels: usize = pills.iter().map(|pill| width(pill.label)).sum();
+    let buttons = (labels + pills.len() - 1) as u16;
+    if rect.width < buttons + least {
+        pill_row(frame, hits, theme, rect, pills);
         return;
     }
-    let go_label = " Go to new room ";
-    let go_w = width(go_label) as u16;
-    // Room for a few letters of the text besides the button, or the button alone.
-    if banner_rect.width >= go_w + 8 {
-        let right_pad = u16::from(banner_rect.width >= go_w + 11);
-        let go_rect = Rect::new(
-            banner_rect.right() - right_pad - go_w,
-            banner_rect.y,
-            go_w,
-            1,
-        );
-        let text_w = go_rect.x.saturating_sub(banner_rect.x + 1);
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(text, text_w as usize),
-                theme.style(Role::Banner),
-            )),
-            Rect::new(banner_rect.x, banner_rect.y, go_rect.x - banner_rect.x, 1),
-        );
-        frame.render_widget(
-            Line::from(Span::styled(go_label, theme.style(Role::Pill))),
-            go_rect,
-        );
-        hits.add(go_rect, HitId::Do(Action::GoToNewRoom));
-    } else {
-        let go_fit = go_w.min(banner_rect.width);
-        let go_rect = Rect::new(banner_rect.x, banner_rect.y, go_fit, 1);
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(go_label, go_fit as usize),
-                theme.style(Role::Pill),
-            )),
-            go_rect,
-        );
-        hits.add(go_rect, HitId::Do(Action::GoToNewRoom));
-    }
+    let right_pad = u16::from(rect.width >= buttons + least + 3);
+    let at = Rect {
+        x: rect.right() - right_pad - buttons,
+        width: buttons,
+        ..rect
+    };
+    let before = Rect {
+        width: at.x - rect.x,
+        ..rect
+    };
+    let text = truncate(text, before.width.saturating_sub(1).into());
+    frame.render_widget(
+        Line::from(Span::styled(text, theme.style(Role::Banner))),
+        before,
+    );
+    pill_row(frame, hits, theme, at, pills);
 }
 
 /// Builds the timeline pane title (`#room`, `@person`, or `Thread · …`), appending
@@ -2156,34 +2102,26 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
         }
     }
     if room.is_pending() {
-        let (prompt, actions): (&str, &[(&str, Action)]) = if room.kind == RoomKind::Invite {
+        let button = |label, action| Pill::new(label, HitId::Do(action));
+        let (prompt, pills) = if room.kind == RoomKind::Invite {
             (
                 " You are invited to this room.",
-                &[
-                    (" Accept ", Action::AcceptInvite),
-                    (" Decline ", Action::DeclineInvite),
+                vec![
+                    button(" Accept ", Action::AcceptInvite),
+                    button(" Decline ", Action::DeclineInvite),
                 ],
             )
         } else {
             (
                 " You asked to join this room — waiting for approval.",
-                &[(" Withdraw ", Action::WithdrawKnock)],
+                vec![button(" Withdraw ", Action::WithdrawKnock)],
             )
         };
         let line = Line::from(Span::styled(prompt, theme.style(Role::Muted)));
         crate::ui::draw_line(frame.buffer_mut(), inner, &line);
         if inner.height > 2 {
-            let mut x = inner.x + 1;
-            for &(label, action) in actions {
-                let w = (width(label) as u16).min(inner.right().saturating_sub(x));
-                let rect = Rect::new(x, inner.y + 2, w, 1);
-                frame.render_widget(
-                    Line::from(Span::styled(label, theme.style(Role::Pill))),
-                    rect,
-                );
-                app.hits.add(rect, HitId::Do(action));
-                x += w + 2;
-            }
+            let under = Rect::new(inner.x + 1, inner.y + 2, inner.width - 1, inner.height - 2);
+            pill_row(frame, &mut app.hits, theme, under, &pills);
         }
         return;
     }

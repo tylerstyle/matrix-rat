@@ -3,10 +3,11 @@
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Modifier;
-use ratatui::text::{Line, Span, Text};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
 use super::hit::{HitId, InputTarget};
+use super::text_popup::{TextPopup, draw_in, room_for_text};
 use crate::action::Action;
 use crate::app::App;
 use crate::app::question::About;
@@ -1438,14 +1439,14 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     let labels: Vec<&str> = ways.iter().map(|(label, ..)| *label).collect();
     // Those that do not fit beside the others go on the lines under them (a narrow
     // window, or "Try again" first).
-    let placed = super::devices::button_rows(&labels, inner_w);
+    let placed = super::pills::button_rows(&labels, inner_w);
     let reauth_buttons: Option<[LoginBtn; 2]> = form
         .reauth
         .as_ref()
         .map(|reauth| [login_again(reauth.kind), LOG_OUT]);
     let reauth_placed = reauth_buttons
         .as_ref()
-        .map(|btns| super::devices::button_rows(&btns.map(|(label, ..)| label), inner_w));
+        .map(|btns| super::pills::button_rows(&btns.map(|(label, ..)| label), inner_w));
     let reauth_btn_rows = reauth_placed
         .as_ref()
         .and_then(|p| p.last().map(|(row, _)| *row + 1))
@@ -3371,41 +3372,32 @@ fn reason_confirm(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reaso
 }
 
 fn toast(frame: &mut Frame, app: &mut App, area: Rect, notice: &mut ToastPopup) {
-    let text = sanitize(&notice.text);
-    let box_width = 56u16.min(area.width.saturating_sub(2)).max(20);
-    let inner_width = box_width.saturating_sub(4).max(1) as usize;
-    let lines = crate::text::wrap(&text, inner_width);
-    let desired_h = u16::try_from(lines.len())
+    let width = 56u16.min(area.width.saturating_sub(2));
+    let room = room_for_text(area, width).max(1);
+    let lines = crate::text::wrap(&sanitize(&notice.text), room.into());
+    // It has no buttons: a blank row under the words, where there is one.
+    let height = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
         .saturating_add(3)
         .max(5);
-    let Some(rect) = centered(area, box_width, desired_h) else {
+    let Some(rect) = centered(area, width, height) else {
         return;
     };
-    let page = usize::from(rect.height.saturating_sub(2)).max(1);
-    let title = notice.lines.drawn(page, lines.len(), "Notice");
-    let keys = if lines.len() > page {
+    let footer = if lines.len() > usize::from(rect.height - 2) {
         "↑↓ scroll · Esc close"
     } else {
         "Enter · Esc close"
     };
-    let inner = popup(frame, app, area, rect, &title, keys);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-    let theme = &app.theme;
-    frame.render_widget(
-        Paragraph::new(Text::from(
-            lines
-                .into_iter()
-                .skip(notice.lines.scroll)
-                .take(page)
-                .map(|line| Line::from(Span::styled(line, theme.style(Role::Text))))
-                .collect::<Vec<_>>(),
-        ))
-        .wrap(Wrap { trim: false }),
-        inner,
-    );
+    let style = app.theme.style(Role::Text);
+    let line = |words| Line::from(Span::styled(words, style));
+    let show = TextPopup {
+        width,
+        title: "Notice",
+        footer,
+        text: lines.into_iter().map(line).collect(),
+        ..TextPopup::default()
+    };
+    draw_in(frame, app, area, rect, &mut notice.lines, show);
 }
 
 #[cfg(test)]

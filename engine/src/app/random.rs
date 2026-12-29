@@ -263,9 +263,6 @@ const KNOWN: &[Known] = &{
         Known::new(FocusShown, "ReasonConfirm", "ReasonConfirmBtn(", (24, 0), "30001600000000"),
         Known::new(FocusShown, "RoomInfo", "the field ", (27, 0), "57005e000a3239"),
         Known::new(FocusShown, "RoomInfo Addresses", "the field Address", (25, 0), "6100be00"),
-        Known::new(FocusShown, "RoomInfo ListConfirm", "Do(Manage(SettingSlot(", (30, 0), "1a005e00"),
-        Known::new(FocusShown, "RoomInfo UpgradeConfirm", "Do(Manage(SettingSlot(", (30, 0), "5b005200"),
-        Known::new(FocusShown, "RoomInfo EncryptConfirm", "Do(Manage(SettingSlot(", (36, 0), "18004600000000"),
         Known::new(FocusShown, "RoomInfo Permissions", "Do(Manage(SettingSlot(", (28, 0), "5900b200000000"),
         // The label in front of a field reaches past the window it is in.
         Known::new(OnTheScreen, "Settings", "InputLabel(", (30, 0), "0e0022000ac803"),
@@ -1703,6 +1700,7 @@ mod tests {
         ("the keys of messages, their backup", &[
             "40010000170202", "3c01030005000100b709", "3d00000017020000b303",
         ]),
+        ("a button that was left out of a narrow row", &["1a005e00", "5b005200", "18004600000000"]),
         ("the own profile", &[
             "230102000a64bf", "230100000a0300160200", "230002000a0001160300",
         ]),
