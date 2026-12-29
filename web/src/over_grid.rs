@@ -10,6 +10,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{Document, Event, HtmlElement};
 
 use crate::dom;
+use crate::field_dom::is_field;
 use crate::listener::on;
 
 /// The element that covers the whole grid, with the window in its middle.
@@ -110,12 +111,7 @@ impl OverGrid {
             return;
         }
         // Never pop the soft keyboard on phones/tablets just because a window closed.
-        if dom::coarse_pointer()
-            && matches!(
-                el.id().as_str(),
-                "field-text" | "field-line" | "field-secret"
-            )
-        {
+        if dom::coarse_pointer() && is_field(&el) {
             return;
         }
         let _ = el.focus();

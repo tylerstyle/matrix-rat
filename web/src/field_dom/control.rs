@@ -6,12 +6,14 @@ use web_sys::{Element, HtmlElement, HtmlInputElement, HtmlTextAreaElement};
 
 use crate::{field, typing};
 
-/// A control of the field on a computer, whichever it is. That for a secret is written, but
-/// never read: a password manager may have put one there, and nothing wipes a copy of it.
+/// A control of the field, whichever it is.
 #[derive(Clone, Copy)]
 pub(super) enum Control<'a> {
     Area(&'a HtmlTextAreaElement),
+    /// Also the one for a secret on a phone, which holds what is typed like any other.
     Input(&'a HtmlInputElement),
+    /// The one for a secret on a computer. It is written, but never read: a password manager may
+    /// have put one there, and nothing wipes a copy of it.
     Secret(&'a HtmlInputElement),
 }
 
@@ -23,13 +25,18 @@ impl<'a> Control<'a> {
         }
     }
 
-    /// Whether `text` is what it holds; `None` where that is not to be read.
-    pub(super) fn holds(self, text: &str) -> Option<bool> {
+    /// What it holds; `None` where that is not to be read.
+    pub(super) fn value(self) -> Option<String> {
         match self {
-            Self::Area(el) => Some(el.value() == text),
-            Self::Input(el) => Some(el.value() == text),
+            Self::Area(el) => Some(el.value()),
+            Self::Input(el) => Some(el.value()),
             Self::Secret(_) => None,
         }
+    }
+
+    /// Whether `text` is what it holds; `None` where that is not to be read.
+    pub(super) fn holds(self, text: &str) -> Option<bool> {
+        self.value().map(|value| value == text)
     }
 
     /// Puts `text` there; the control for a secret is emptied.
@@ -57,20 +64,73 @@ impl<'a> Control<'a> {
         };
     }
 
-    pub(super) fn enable(self) {
-        match self {
-            Self::Area(el) => el.set_disabled(false),
-            Self::Input(el) | Self::Secret(el) => el.set_disabled(false),
+    /// Writes `text` if it holds another, and the caret only as
+    /// [`field::caret_for_value_sync`] allows (`may_set_caret`: the control has the focus and
+    /// keeps it).
+    pub(super) fn sync_value(self, text: &str, cursor: usize, may_set_caret: bool) {
+        let Some(current) = self.value() else {
+            return;
+        };
+        let same = current == text;
+        if !same {
+            self.put(text);
         }
+        // The selection of the same text is read only where the caret may move.
+        let selection = if same && may_set_caret {
+            self.selection()
+        } else {
+            None
+        };
+        if let Some(caret) =
+            field::caret_for_value_sync(may_set_caret, &current, selection.unzip(), text, cursor)
+        {
+            self.set_caret(caret);
+        }
+    }
+
+    /// Only an `<input>` has a type.
+    pub(super) fn set_type(self, input_type: &str) {
+        match self {
+            Self::Area(_) => {}
+            Self::Input(el) | Self::Secret(el) => set_type_if_changed(el, input_type),
+        }
+    }
+
+    fn set_disabled(self, disabled: bool) {
+        match self {
+            Self::Area(el) => el.set_disabled(disabled),
+            Self::Input(el) | Self::Secret(el) => el.set_disabled(disabled),
+        }
+    }
+
+    pub(super) fn enable(self) {
         let _ = self.html().remove_attribute("hidden");
+        self.set_disabled(false);
+    }
+
+    /// Empties it and takes it out of the page.
+    pub(super) fn leave(self) {
+        if self.holds("") == Some(false) {
+            self.put("");
+        }
+        self.set_disabled(true);
+        let el = self.html();
+        let _ = el.set_attribute("hidden", "");
+        if el.parent_node().is_some() {
+            el.remove();
+        }
+    }
+}
+
+pub(super) fn set_type_if_changed(el: &HtmlInputElement, input_type: &str) {
+    if el.type_() != input_type {
+        el.set_type(input_type);
     }
 }
 
 pub(super) fn neutralize_secret_el(el: &HtmlInputElement) {
     el.set_value("");
-    if el.type_() != "text" {
-        el.set_type("text");
-    }
+    set_type_if_changed(el, "text");
     for attr in [
         "placeholder",
         "aria-label",
@@ -117,60 +177,5 @@ pub(super) fn set_bool_marker_attr(el: &Element, name: &str, present: bool) {
         }
     } else if el.has_attribute(name) {
         let _ = el.remove_attribute(name);
-    }
-}
-
-/// Writes `text` into the `<textarea>` if it differs, and the caret only as
-/// [`field::caret_for_value_sync`] allows (`may_set_caret`: the control has the focus and
-/// keeps it).
-pub(super) fn sync_textarea_value(
-    el: &HtmlTextAreaElement,
-    text: &str,
-    cursor: usize,
-    may_set_caret: bool,
-) {
-    let current = el.value();
-    let same = current == text;
-    if !same {
-        el.set_value(text);
-    }
-    // The selection of the same text is read only where the caret may move.
-    let selection = if same && may_set_caret {
-        (
-            el.selection_start().ok().flatten(),
-            el.selection_end().ok().flatten(),
-        )
-    } else {
-        (None, None)
-    };
-    if let Some(pos) = field::caret_for_value_sync(may_set_caret, &current, selection, text, cursor)
-    {
-        let _ = el.set_selection_range(pos, pos);
-    }
-}
-
-/// As [`sync_textarea_value`], for an `<input>` (`#field-line` or `#field-secret`).
-pub(super) fn sync_input_value(
-    el: &HtmlInputElement,
-    text: &str,
-    cursor: usize,
-    may_set_caret: bool,
-) {
-    let current = el.value();
-    let same = current == text;
-    if !same {
-        el.set_value(text);
-    }
-    let selection = if same && may_set_caret {
-        (
-            el.selection_start().ok().flatten(),
-            el.selection_end().ok().flatten(),
-        )
-    } else {
-        (None, None)
-    };
-    if let Some(pos) = field::caret_for_value_sync(may_set_caret, &current, selection, text, cursor)
-    {
-        let _ = el.set_selection_range(pos, pos);
     }
 }

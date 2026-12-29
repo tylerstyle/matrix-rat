@@ -5,12 +5,9 @@
 use matrix_rat_engine::engine::{TextFocus, TextKind};
 
 use super::TextField;
-use super::control::{
-    set_attr_if_changed, set_bool_marker_attr, set_or_remove_attr, sync_input_value,
-    sync_textarea_value,
-};
+use super::control::{Control, set_attr_if_changed, set_bool_marker_attr, set_or_remove_attr};
 use crate::field::{
-    self, FieldElement, FieldFocusPlan, FieldTarget, GestureFocus, SyncedFieldSnapshot,
+    self, FieldAttrs, FieldFocusPlan, FieldTarget, GestureFocus, SyncedFieldSnapshot,
 };
 
 impl TextField {
@@ -127,130 +124,29 @@ impl TextField {
         // sees the new control already holding DOM focus.
         self.attach_control(attrs.element);
 
-        match attrs.element {
-            FieldElement::SecretInput | FieldElement::ShownSecretInput => {
-                self.secret_dirty.set(true);
-                let secret = self.secret_el(attrs.element);
+        let control = self.control(attrs.element);
+        if attrs.element.is_secret() {
+            self.secret_dirty.set(true);
+        }
+        dress(control, attrs, focus.label());
+        control.enable();
 
-                if secret.type_() != attrs.input_type {
-                    secret.set_type(attrs.input_type);
-                }
-                set_or_remove_attr(secret, "inputmode", attrs.input_mode);
-                set_attr_if_changed(secret, "placeholder", focus.label());
-                set_attr_if_changed(secret, "aria-label", focus.label());
-                set_attr_if_changed(secret, "enterkeyhint", attrs.enter_key_hint);
-                set_attr_if_changed(secret, "autocomplete", attrs.autocomplete);
-                set_attr_if_changed(secret, "autocapitalize", attrs.autocapitalize);
-                set_attr_if_changed(secret, "autocorrect", attrs.autocorrect);
-                set_attr_if_changed(secret, "spellcheck", attrs.spellcheck);
-                set_bool_marker_attr(secret, "data-1p-ignore", attrs.suppress_password_managers);
-                set_or_remove_attr(
-                    secret,
-                    "data-lpignore",
-                    if attrs.suppress_password_managers {
-                        "true"
-                    } else {
-                        ""
-                    },
-                );
-                set_or_remove_attr(
-                    secret,
-                    "data-bwignore",
-                    if attrs.suppress_password_managers {
-                        "true"
-                    } else {
-                        ""
-                    },
-                );
-                let _ = secret.remove_attribute("hidden");
-                secret.set_disabled(false);
-
-                let text_diverged = force_sync && secret.value() != focus.text();
-                if text_diverged {
-                    self.cancel_composition_state();
-                }
-                if !self.composing.get() || target_changed || text_diverged {
-                    self.composing.set(false);
-                    let may_set_caret = plan.may_set_caret(control_focused == Some(attrs.element));
-                    sync_input_value(secret, focus.text(), focus.cursor(), may_set_caret);
-                }
-            }
-            FieldElement::LineInput => {
-                if self.line.type_() != attrs.input_type {
-                    self.line.set_type(attrs.input_type);
-                }
-                set_or_remove_attr(&self.line, "inputmode", attrs.input_mode);
-                set_attr_if_changed(&self.line, "placeholder", focus.label());
-                set_attr_if_changed(&self.line, "aria-label", focus.label());
-                set_attr_if_changed(&self.line, "enterkeyhint", attrs.enter_key_hint);
-                set_attr_if_changed(&self.line, "autocomplete", attrs.autocomplete);
-                set_attr_if_changed(&self.line, "autocapitalize", attrs.autocapitalize);
-                set_attr_if_changed(&self.line, "autocorrect", attrs.autocorrect);
-                set_attr_if_changed(&self.line, "spellcheck", attrs.spellcheck);
-                let _ = self.line.remove_attribute("hidden");
-                self.line.set_disabled(false);
-
-                let text_diverged = force_sync && self.line.value() != focus.text();
-                if text_diverged {
-                    self.cancel_composition_state();
-                }
-                if !self.composing.get() || target_changed || text_diverged {
-                    self.composing.set(false);
-                    let may_set_caret =
-                        plan.may_set_caret(control_focused == Some(FieldElement::LineInput));
-                    sync_input_value(&self.line, focus.text(), focus.cursor(), may_set_caret);
-                }
-            }
-            FieldElement::TextArea => {
-                set_or_remove_attr(&self.textarea, "inputmode", attrs.input_mode);
-                set_attr_if_changed(&self.textarea, "placeholder", focus.label());
-                set_attr_if_changed(&self.textarea, "aria-label", focus.label());
-                set_attr_if_changed(&self.textarea, "enterkeyhint", attrs.enter_key_hint);
-                set_attr_if_changed(&self.textarea, "autocomplete", attrs.autocomplete);
-                set_attr_if_changed(&self.textarea, "autocapitalize", attrs.autocapitalize);
-                set_attr_if_changed(&self.textarea, "autocorrect", attrs.autocorrect);
-                set_attr_if_changed(&self.textarea, "spellcheck", attrs.spellcheck);
-                let _ = self.textarea.remove_attribute("hidden");
-                self.textarea.set_disabled(false);
-
-                let text_diverged = force_sync && self.textarea.value() != focus.text();
-                if text_diverged {
-                    self.cancel_composition_state();
-                }
-                if !self.composing.get() || target_changed || text_diverged {
-                    self.composing.set(false);
-                    let may_set_caret =
-                        plan.may_set_caret(control_focused == Some(FieldElement::TextArea));
-                    sync_textarea_value(
-                        &self.textarea,
-                        focus.text(),
-                        focus.cursor(),
-                        may_set_caret,
-                    );
-                }
-            }
+        let text_diverged = force_sync && control.holds(focus.text()) == Some(false);
+        if text_diverged {
+            self.cancel_composition_state();
+        }
+        if !self.composing.get() || target_changed || text_diverged {
+            self.composing.set(false);
+            let may_set_caret = plan.may_set_caret(control_focused == Some(attrs.element));
+            control.sync_value(focus.text(), focus.cursor(), may_set_caret);
         }
 
         match plan {
             FieldFocusPlan::Release => self.cancel_composition_state(),
-            FieldFocusPlan::Focus => match attrs.element {
-                FieldElement::SecretInput | FieldElement::ShownSecretInput => {
-                    let secret = self.secret_el(attrs.element);
-                    let _ = secret.focus();
-                    let pos = field::byte_to_utf16(focus.text(), focus.cursor());
-                    let _ = secret.set_selection_range(pos, pos);
-                }
-                FieldElement::LineInput => {
-                    let _ = self.line.focus();
-                    let pos = field::byte_to_utf16(focus.text(), focus.cursor());
-                    let _ = self.line.set_selection_range(pos, pos);
-                }
-                FieldElement::TextArea => {
-                    let _ = self.textarea.focus();
-                    let pos = field::byte_to_utf16(focus.text(), focus.cursor());
-                    let _ = self.textarea.set_selection_range(pos, pos);
-                }
-            },
+            FieldFocusPlan::Focus => {
+                let _ = control.html().focus();
+                control.set_caret(field::byte_to_utf16(focus.text(), focus.cursor()));
+            }
             FieldFocusPlan::Keep | FieldFocusPlan::StayClosed => {}
         }
         // Now that focus has moved to the new control (when planned), wipe/neutralize
@@ -273,5 +169,27 @@ impl TextField {
             snap.composing = self.composing.get();
             snap
         }));
+    }
+}
+
+/// Tells the browser what is typed into `control`: which keyboard it brings up, and what it may do
+/// with the text by itself.
+fn dress(control: Control<'_>, attrs: FieldAttrs, label: &str) {
+    control.set_type(attrs.input_type);
+    let el = control.html();
+    set_or_remove_attr(el, "inputmode", attrs.input_mode);
+    set_attr_if_changed(el, "placeholder", label);
+    set_attr_if_changed(el, "aria-label", label);
+    set_attr_if_changed(el, "enterkeyhint", attrs.enter_key_hint);
+    set_attr_if_changed(el, "autocomplete", attrs.autocomplete);
+    set_attr_if_changed(el, "autocapitalize", attrs.autocapitalize);
+    set_attr_if_changed(el, "autocorrect", attrs.autocorrect);
+    set_attr_if_changed(el, "spellcheck", attrs.spellcheck);
+    if attrs.element.is_secret() {
+        let ignored = attrs.suppress_password_managers;
+        set_bool_marker_attr(el, "data-1p-ignore", ignored);
+        for name in ["data-lpignore", "data-bwignore"] {
+            set_or_remove_attr(el, name, if ignored { "true" } else { "" });
+        }
     }
 }

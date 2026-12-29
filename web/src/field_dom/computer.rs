@@ -6,7 +6,7 @@ use matrix_rat_engine::engine::{TextFocus, TextKind};
 use web_sys::{Element, Event, EventTarget};
 
 use super::TextField;
-use super::control::{Control, set_attr_if_changed, set_or_remove_attr};
+use super::control::{Control, set_attr_if_changed, set_or_remove_attr, set_type_if_changed};
 use crate::dom;
 use crate::field::{self, FieldElement, FieldFocusPlan, FieldTarget};
 use crate::typing::{self, FieldPart, Holder, Typing};
@@ -107,10 +107,7 @@ impl TextField {
         let secret = self.secret_el(element);
         self.secret_dirty.set(true);
         let password = element == FieldElement::SecretInput;
-        let input_type = if password { "password" } else { "text" };
-        if secret.type_() != input_type {
-            secret.set_type(input_type);
-        }
+        set_type_if_changed(secret, if password { "password" } else { "text" });
         let attributes = typing::ATTRIBUTES.into_iter();
         for (name, value) in attributes
             .chain(typing::ATTRIBUTES_HERE_ONLY)

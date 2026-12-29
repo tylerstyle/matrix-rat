@@ -32,6 +32,14 @@ use crate::field::{
 use crate::keys::KeyDown;
 use crate::typing::{self, FieldPart, Typing};
 
+/// Whether `el` is one of the controls that text is typed into (the two for a secret have one id).
+pub(crate) fn is_field(el: &Element) -> bool {
+    matches!(
+        el.id().as_str(),
+        "field-text" | "field-line" | "field-secret"
+    )
+}
+
 /// Live DOM handles and state for the native text field (`Overlay` on phones and `Desktop` on
 /// computers by default, or visible `Bar` with `mr.text_field=always`).
 pub(crate) struct TextField {
@@ -359,12 +367,7 @@ impl TextField {
 
     /// Whether `target` is `#field-text`, `#field-line`, or `#field-secret`.
     pub(crate) fn is_field_target(&self, target: &EventTarget) -> bool {
-        target.dyn_ref::<Element>().is_some_and(|el| {
-            matches!(
-                el.id().as_str(),
-                "field-text" | "field-line" | "field-secret"
-            )
-        })
+        target.dyn_ref::<Element>().is_some_and(is_field)
     }
 
     /// Whether `#field-text`, `#field-line`, or `#field-secret` currently has DOM focus.
@@ -385,76 +388,51 @@ impl TextField {
         }
     }
 
-    /// Reads the current value and UTF-8 grapheme-boundary caret offset from whichever
-    /// field control is active. A computer's field for a secret is never read.
-    pub(crate) fn read_value_and_cursor(&self) -> Option<(String, usize)> {
+    /// The control `element`, with all of the app's text in it: a phone's, or one of a computer
+    /// that is not for a secret.
+    fn control(&self, element: FieldElement) -> Control<'_> {
+        match element {
+            FieldElement::TextArea => Control::Area(&self.textarea),
+            FieldElement::LineInput => Control::Input(&self.line),
+            FieldElement::SecretInput | FieldElement::ShownSecretInput => {
+                Control::Input(self.secret_el(element))
+            }
+        }
+    }
+
+    /// The control that is active, to read it. A computer's field for a secret is never read.
+    fn readable_control(&self) -> Option<(TextKind, Control<'_>)> {
         if !self.active() || (self.is_desktop() && self.is_for_secret()) {
             return None;
         }
         let kind = self.active_kind.get()?;
-        let (value, sel) = match kind {
-            TextKind::Secret { masked, .. } => {
-                let secret = self.secret_el(FieldElement::for_secret(masked));
-                let value = secret.value();
-                let sel = secret
-                    .selection_start()
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| field::byte_to_utf16(&value, value.len()));
-                (value, sel)
-            }
-            TextKind::Line(_) => {
-                let value = self.line.value();
-                let sel = self
-                    .line
-                    .selection_start()
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| field::byte_to_utf16(&value, value.len()));
-                (value, sel)
-            }
-            TextKind::Composer => {
-                let value = self.textarea.value();
-                let sel = self
-                    .textarea
-                    .selection_start()
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| field::byte_to_utf16(&value, value.len()));
-                (value, sel)
-            }
+        let element = match kind {
+            TextKind::Secret { masked, .. } => FieldElement::for_secret(masked),
+            TextKind::Line(_) => FieldElement::LineInput,
+            TextKind::Composer => FieldElement::TextArea,
         };
-        let cursor = field::utf16_to_byte(&value, sel);
+        Some((kind, self.control(element)))
+    }
+
+    /// Reads the current value and UTF-8 grapheme-boundary caret offset from whichever
+    /// field control is active.
+    pub(crate) fn read_value_and_cursor(&self) -> Option<(String, usize)> {
+        let (_, control) = self.readable_control()?;
+        let value = control.value()?;
+        let caret = control.selection().map_or_else(
+            || field::byte_to_utf16(&value, value.len()),
+            |(start, _)| start,
+        );
+        let cursor = field::utf16_to_byte(&value, caret);
         Some((value, cursor))
     }
 
     /// Reads the active field's kind, current value, and grapheme-aligned selection
-    /// (collapsed caret or non-empty byte range). A computer's field for a secret is never read.
+    /// (collapsed caret or non-empty byte range).
     pub(crate) fn read_selection(&self) -> Option<(TextKind, String, FieldSelection)> {
-        if !self.active() || (self.is_desktop() && self.is_for_secret()) {
-            return None;
-        }
-        let kind = self.active_kind.get()?;
-        let (value, start, end) = match kind {
-            TextKind::Secret { masked, .. } => {
-                let secret = self.secret_el(FieldElement::for_secret(masked));
-                (
-                    secret.value(),
-                    secret.selection_start().ok().flatten(),
-                    secret.selection_end().ok().flatten(),
-                )
-            }
-            TextKind::Line(_) => (
-                self.line.value(),
-                self.line.selection_start().ok().flatten(),
-                self.line.selection_end().ok().flatten(),
-            ),
-            TextKind::Composer => (
-                self.textarea.value(),
-                self.textarea.selection_start().ok().flatten(),
-                self.textarea.selection_end().ok().flatten(),
-            ),
-        };
+        let (kind, control) = self.readable_control()?;
+        let value = control.value()?;
+        let (start, end) = control.selection().unzip();
         let selection = field::field_selection_state(&value, start, end)?;
         Some((kind, value, selection))
     }
@@ -479,13 +457,8 @@ impl TextField {
     /// caret.)
     pub(crate) fn put_caret(&self, text: &str, at: usize) {
         let at = field::byte_to_utf16(text, at);
-        match self.focused_control() {
-            Some(FieldElement::TextArea) => Control::Area(&self.textarea).set_caret(at),
-            Some(FieldElement::LineInput) => Control::Input(&self.line).set_caret(at),
-            Some(secret @ (FieldElement::SecretInput | FieldElement::ShownSecretInput)) => {
-                Control::Secret(self.secret_el(secret)).set_caret(at);
-            }
-            None => {}
+        if let Some(element) = self.focused_control() {
+            self.control(element).set_caret(at);
         }
     }
 
@@ -495,13 +468,7 @@ impl TextField {
     fn attach_control(&self, next: FieldElement) {
         let plan = field::mount_transition(self.mounted.get(), Some(next));
         if let Some(active) = plan.attach {
-            let node: &Element = match active {
-                FieldElement::TextArea => self.textarea.as_ref(),
-                FieldElement::LineInput => self.line.as_ref(),
-                FieldElement::SecretInput | FieldElement::ShownSecretInput => {
-                    self.secret_el(active).as_ref()
-                }
-            };
+            let node = self.control(active).html();
             if node.parent_element().as_ref() != Some(&self.container) {
                 let _ = self.container.insert_before(node, Some(self.send.as_ref()));
             }
@@ -516,24 +483,10 @@ impl TextField {
         let plan = field::mount_transition(prev, next);
 
         if plan.detach_textarea {
-            if !self.textarea.value().is_empty() {
-                self.textarea.set_value("");
-            }
-            self.textarea.set_disabled(true);
-            let _ = self.textarea.set_attribute("hidden", "");
-            if self.textarea.parent_node().is_some() {
-                self.textarea.remove();
-            }
+            self.control(FieldElement::TextArea).leave();
         }
         if plan.detach_line {
-            if !self.line.value().is_empty() {
-                self.line.set_value("");
-            }
-            self.line.set_disabled(true);
-            let _ = self.line.set_attribute("hidden", "");
-            if self.line.parent_node().is_some() {
-                self.line.remove();
-            }
+            self.control(FieldElement::LineInput).leave();
         }
         let to_secret = next.is_some_and(FieldElement::is_secret);
         for element in [FieldElement::SecretInput, FieldElement::ShownSecretInput] {
@@ -595,12 +548,7 @@ impl TextField {
     fn blur_active(&self) {
         if let Some(el) = dom::document()
             .and_then(|doc| doc.active_element())
-            .filter(|el| {
-                matches!(
-                    el.id().as_str(),
-                    "field-text" | "field-line" | "field-secret"
-                )
-            })
+            .filter(is_field)
             && let Some(html) = el.dyn_ref::<HtmlElement>()
         {
             let _ = html.blur();
