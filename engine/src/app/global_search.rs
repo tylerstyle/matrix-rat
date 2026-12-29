@@ -539,7 +539,8 @@ impl App {
         let compose_item = self.compose_target_item();
 
         // The room is the open one now, whatever was open (or not) before.
-        self.rooms[room_index].messages = messages;
+        let before = std::mem::replace(&mut self.rooms[room_index].messages, messages);
+        self.places_follow_messages(&before, false);
         self.remap_compose_mode_by_item(compose_item.as_ref());
         self.request_custom_reaction_emotes();
         self.follow_room_emotes();

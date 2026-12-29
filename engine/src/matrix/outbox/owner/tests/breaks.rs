@@ -1,6 +1,7 @@
 //! What there is when the owner breaks down.
 
 use super::*;
+use crate::wakers::now;
 
 /// So long that a test can look at it while it is broken.
 const ONCE_A_SECOND: &[Duration] = &[Duration::from_secs(1); 3];
@@ -273,4 +274,48 @@ fn the_clock_alone_wakes_the_owner_only_so_often() {
     assert_eq!(pace.slows(Some(at(last + 51))), Some(at(last + 100)));
     pace.turns(at(last + 51), false);
     assert_eq!(pace.slows(Some(at(last + 52))), Some(at(last + 52)));
+}
+
+/// Nobody is to go by what it knew before then.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_has_the_owner_catch_up_hears_of_it_when_it_breaks_down_over_that() {
+    const AT_ONCE: &[Duration] = &[Duration::from_millis(1); 50];
+    let world = World::all_is_well_until_it_breaks(AT_ONCE).await;
+    // (It may hear of something else first and break down over that. Then the next one answers.)
+    for _ in AT_ONCE {
+        world.clocks.breaks.store(true, Ordering::SeqCst);
+        if !world.outbox.catches_up().await {
+            assert!(world.outbox.catches_up().await, "the next one is there");
+            return;
+        }
+    }
+    panic!("it did not break down over that");
+}
+
+/// What was told before is known by then, and nobody waits for an owner that does not come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_has_the_owner_catch_up_waits_for_the_next_one_but_not_for_none() {
+    let mut world = World::all_is_well_until_it_breaks(ONCE_A_SECOND).await;
+    let before = world.outage();
+    world.stands_still().await;
+    world.outbox.tell(Input::NoAnswer);
+    let outbox = world.outbox.clone();
+    let mut catches_up = Box::pin(outbox.catches_up());
+    let waited = tokio::time::timeout(QUIET, catches_up.as_mut()).await;
+    assert!(waited.is_err(), "it has not come to it yet");
+    assert_eq!(world.outage(), before);
+    world.goes_on();
+    assert!(catches_up.await);
+    assert_eq!(world.outage(), before + 1);
+
+    world.breaks_until(Shut::Broken).await;
+    let mut catches_up = Box::pin(outbox.catches_up());
+    let answer = now(catches_up.as_mut()).await;
+    assert!(answer.is_none(), "there is none at the moment");
+    assert!(catches_up.await);
+    assert_eq!(outbox.why_shut(), None, "the next one has answered");
+
+    world.keeper.loses_its_owner().await;
+    assert!(!outbox.catches_up().await);
+    assert_eq!(outbox.why_shut(), Some(Shut::BrokenForGood));
 }

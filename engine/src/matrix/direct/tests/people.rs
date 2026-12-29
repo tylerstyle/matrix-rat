@@ -182,12 +182,15 @@ async fn forward_looks_at_members_after_media_download() {
 }
 
 /// A sync that has no answers any more is as good as one that failed: nobody hears who has a new
-/// device.
+/// device. That holds from the moment on in which the app says so, also if the owner of the send queues
+/// comes to it later.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_send_asks_for_new_devices_while_the_sync_has_no_answers() {
     let stage = Stage::new("agent-silence", true, true).await;
     let options = WorkerOptions {
         sync_patience: Duration::from_secs(1),
+        // (Three times as much, and the news of this server alone would keep the owner busy all the time.)
+        owner_takes: Duration::from_millis(30),
         ..options()
     };
     let (handle, mut events) = stage.log_in_with(options, true).await;

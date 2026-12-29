@@ -11262,6 +11262,8 @@ if (sessionUrl && part("session")) {
         await sleep(100);
         await page.key("m", "KeyM", 77, 0, "m");
         const menuUp = await page.waitFor((t) => t.includes("Reply") && t.includes("Download original"), "file message menu", 5000);
+        // (Of the test's own room: what is there in place of the menu.)
+        if (!menuUp) info(`the screen without the menu of the file:\n${await page.text()}`);
         const savePt = menuUp ? await page.find("Download original", 26) : null;
         if (savePt) {
           const willBeginP = waitEvent("Browser.downloadWillBegin", () => true, 30000);
@@ -26735,6 +26737,15 @@ if (sessionUrl && part("phone-live")) {
       JSON.stringify({ alphaOpened, findOpen1, palFromBar, palClosed1, alphaStill, findOpen2, palFromCtrlP, hasFindRoom, findRoomFocus }));
 
     // --- 4. F3 + F4 + F5 + F11 + F12: Live emoji sheet over a real uploaded photo ---
+    // An emoji with a skin tone that the font has no picture for is drawn as two, the emoji and a patch
+    // of colour, and the sheet leaves it out. Which ones those are depends on the font of the machine.
+    // Sequences of several emoji are not looked at: some fonts draw those wider than one emoji.
+    const UNCOMPOSED = `
+      const pen = document.createElement('canvas').getContext('2d');
+      pen.font = '20px ' + getComputedStyle(cells[0] ?? document.body).fontFamily;
+      const single = pen.measureText('\\u{1F600}').width;
+      const uncomposed = (txt) => single > 0 && /[\\u{1F3FB}-\\u{1F3FF}]/u.test(txt) && !txt.includes('\\u{200D}')
+        && pen.measureText(txt).width > single * 1.5;`;
     info("phone-live: step 4 (F3/F4/F5/F11/F12)");
     const photoPng = makeSolidPng(64, 64, [36, 130, 224, 255]);
     const photoUp = await cs(
@@ -26779,9 +26790,10 @@ if (sessionUrl && part("phone-live")) {
         : [];
       const bdRects = bdList.length;
       const cells = ov ? [...ov.querySelectorAll('.mr-ep-cell')] : [];
+      ${UNCOMPOSED}
       const badGlyphs = cells.filter((el) => {
         const txt = (el.textContent || '').trim();
-        return !txt || /[\\u{1FAF9}\\u{1FAFA}][\\u{1F3FB}-\\u{1F3FF}]/u.test(txt);
+        return !txt || uncomposed(txt);
       }).length;
       if (!ov || ov.hidden || !ov.classList.contains('mr-ep-sheet') || !cell) return null;
       return {
@@ -26862,7 +26874,7 @@ if (sessionUrl && part("phone-live")) {
     await pollEval(() => aPage.eval("document.getElementById('emoji-overlay')?.hidden === true"), 3000, 50);
 
     // F5: Switch Skin tone via Palette (cycles Default -> Light immediately with toast),
-    // verify emoji sheet renders cleanly with zero empty or uncomposed 1FAF9/1FAFA
+    // verify emoji sheet renders cleanly with no empty and no uncomposed
     // skin-tone boxes, then restore Default via Settings (ArrowLeft).
     const skinOpened = await openPaletteAndPick(aPage, "Skin tone", "Skin tone", true);
     const skinSwitched = skinOpened && await aPage.waitText("Light", 4000);
@@ -26872,9 +26884,10 @@ if (sessionUrl && part("phone-live")) {
       if (!ov || ov.hidden) return null;
       const cells = [...ov.querySelectorAll('.mr-ep-cell')];
       if (cells.length === 0) return null;
+      ${UNCOMPOSED}
       const badGlyphs = cells.filter((el) => {
         const txt = (el.textContent || '').trim();
-        return !txt || /[\\u{1FAF9}\\u{1FAFA}][\\u{1F3FB}-\\u{1F3FF}]/u.test(txt);
+        return !txt || uncomposed(txt);
       }).length;
       const hasToned = cells.some((el) => /[\\u{1F3FB}-\\u{1F3FF}]/u.test(el.textContent || ''));
       return { total: cells.length, badGlyphs, hasToned };

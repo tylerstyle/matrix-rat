@@ -1,11 +1,15 @@
 //! What the UI shows: rooms and messages. Filled with demo data until the Matrix
 //! worker arrives (milestone M2).
 
+mod changes;
+
 use std::collections::HashMap;
 use std::fmt;
 
 use crate::images::BlurHash;
 use crate::matrix::{DeviceTrust, RecoveryStatus, Security};
+
+pub use changes::ChangesWaiting;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoomKind {
@@ -117,7 +121,7 @@ pub enum SendState {
 }
 
 /// How the Matrix side addresses a message, for replies, edits, reactions and deletion.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum ItemRef {
     Event(String),
     /// A message of ours that the server has not confirmed yet.
@@ -204,6 +208,12 @@ pub struct Message {
     pub edit_error: Option<String>,
     /// Our deletion of it could not be sent: why, in a few words.
     pub delete_error: Option<String>,
+    /// Reactions of ours to it could not be sent (those are marked in `reactions`): why the first
+    /// of them, in a few words.
+    pub reaction_error: Option<String>,
+    /// Changes of ours to it that wait behind something in the room that could not be sent (see
+    /// `prepare_messages`).
+    pub waits: ChangesWaiting,
     /// A message of ours on its way, held up behind a change that could not be sent
     /// in the same room (see `prepare_messages`).
     pub held: bool,
@@ -345,6 +355,8 @@ impl fmt::Debug for Message {
             .field("send_lost", &self.send_lost)
             .field("edit_error", &self.edit_error.is_some())
             .field("delete_error", &self.delete_error.is_some())
+            .field("reaction_error", &self.reaction_error.is_some())
+            .field("waits", &self.waits)
             .field("held", &self.held)
             .field("shield", &self.shield)
             .field("utd", &self.utd)

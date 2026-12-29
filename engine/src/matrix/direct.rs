@@ -359,17 +359,27 @@ impl Door {
         for_the_list: bool,
     ) -> Result<(), Blocked> {
         let until = Instant::now() + limit;
-        if for_the_list {
-            // A list that does not come may not take the time that the devices need.
-            let for_devices = late_devices::ANSWER.min(limit / 3);
-            tokio::select! {
-                // First: there may be no list to wait for.
-                biased;
-                why = self.stops() => return Err(why),
-                () = self.until_the_list_is_there(limit.saturating_sub(for_devices)) => {}
+        // What this waits for may not take the time that the devices need.
+        let long = limit.saturating_sub(late_devices::ANSWER.min(limit / 3));
+        let is_known = async {
+            // The computer may have slept, and this may be the first that happens since.
+            let is_up = self.0.outbox.catches_up().await;
+            if is_up && for_the_list {
+                self.until_the_list_is_there(long).await;
             }
+            is_up
+        };
+        let is_up = tokio::select! {
+            // First: there may be nothing to wait for.
+            biased;
+            why = self.stops() => return Err(why),
+            // (What takes too long is waited for no longer.)
+            known = rt::timeout(long, is_known) => known.unwrap_or(true),
+        };
+        if !is_up {
+            return Err(Blocked::NotReady);
         }
-        // (It may be over since the list came, or was not waited for at all.)
+        // (It may be over since then.)
         self.check_session()?;
         let (number, blind) = {
             let session = self.0.outbox.session();

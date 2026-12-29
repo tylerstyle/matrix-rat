@@ -44,6 +44,21 @@ async fn a_message_right_after_a_sleep_waits_for_an_answer_and_for_devices() {
     assert_eq!(world.asked(), (asked.0 + 1, asked.1 + 1));
 }
 
+/// Whoever sends past the queues asks what is known of the session, and that alone wakes nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_has_the_owner_catch_up_sees_a_sleep_that_nobody_told_of() {
+    let world = World::all_is_well().await;
+    let before = world.outage();
+    assert!(world.outbox.catches_up().await);
+    assert_eq!(world.outage(), before, "nothing has happened");
+    world.time_goes_on(Duration::ZERO, A_MINUTE);
+    assert_eq!(world.outage(), before, "nobody could know of it yet");
+    assert!(world.outbox.catches_up().await);
+    assert_eq!(world.outage(), before + 1);
+    assert!(world.outbox.catches_up().await);
+    assert_eq!(world.outage(), before + 1, "it is one sleep");
+}
+
 /// Then the sync is there again, and nobody has to wait for the next answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_that_is_the_first_thing_after_a_sleep_ends_it() {

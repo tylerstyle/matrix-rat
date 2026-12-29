@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod changes;
 mod memo;
 mod notes;
 mod receipts;
@@ -22,7 +24,9 @@ use crate::dates::Dates;
 use crate::highlight::Syntax;
 use crate::images::{EMOTE_CELLS, ImageStore, Slot};
 use crate::matrix::{EmoteCatalog, is_valid_mxc};
-use crate::model::{Message, MsgKind, Room, RoomKind, SendState, Shield, ThreadSummary};
+use crate::model::{
+    ChangesWaiting, Message, MsgKind, Room, RoomKind, SendState, Shield, ThreadSummary,
+};
 use crate::previews::{Preview, PreviewStore};
 use crate::rich::{self, Format, Rich, Segment};
 use crate::text::{line_width, truncate, width, wrap};
@@ -163,7 +167,7 @@ impl Row {
         }
         self.source = to;
         for hit in &mut self.hits {
-            hit.2 = renumber_hit(hit.2, to);
+            hit.2 = hit.2.on_message(to);
         }
     }
 }
@@ -274,6 +278,11 @@ fn marker(message: &Message, repeated_shield: bool) -> Vec<(String, Role)> {
     if let Some(why) = &message.delete_error {
         parts.push((not_sent("deletion", why), Role::Error));
     }
+    if let Some(why) = &message.reaction_error {
+        parts.push((not_sent("reaction", why), Role::Error));
+    }
+    let waiting = message.waits.labels();
+    parts.extend(waiting.map(|label| (label.to_owned(), Role::Muted)));
     parts
 }
 
@@ -298,13 +307,16 @@ fn push_marker(
 ///
 /// When any part carries [`Role::Error`] (e.g. `"✕ not sent: …"` or a failed edit/delete
 /// reason), the marker wraps onto further rows at `body_width` so the full failure reason
-/// stays readable on narrow screens. Non-error badges stay on one truncated row.
+/// stays readable on narrow screens. So it does when a change of ours waits. Other badges stay
+/// on one truncated row.
 fn marker_lines(
     parts: Vec<(String, Role)>,
     body_width: usize,
     style: impl Fn(Role) -> Style,
 ) -> Vec<Line<'static>> {
-    if !parts.iter().any(|(_, role)| *role == Role::Error) {
+    let to_be_read =
+        |(part, role): &(String, Role)| *role == Role::Error || ChangesWaiting::is_label(part);
+    if !parts.iter().any(to_be_read) {
         let mut own = vec![Span::raw(INDENT)];
         let mut left = body_width;
         for (n, (part, role)) in parts.into_iter().enumerate() {
@@ -1778,106 +1790,8 @@ impl std::fmt::Debug for RowKey {
     }
 }
 
-/// If `id` targets a message, returns the same part pointing at message index `to`.
-fn renumber_hit(id: HitId, to: usize) -> HitId {
-    match id {
-        HitId::Message(_) => HitId::Message(to),
-        HitId::Reaction(_, r) => HitId::Reaction(to, r),
-        HitId::Link(_, link) => HitId::Link(to, link),
-        HitId::Image(_) => HitId::Image(to),
-        HitId::PlayMedia(_) => HitId::PlayMedia(to),
-        HitId::PollAnswer(_, answer) => HitId::PollAnswer(to, answer),
-        HitId::Thread(_) => HitId::Thread(to),
-        HitId::CopyCode(_, block) => HitId::CopyCode(to, block),
-        HitId::ReplyQuote(_) => HitId::ReplyQuote(to),
-        HitId::Sender(_) => HitId::Sender(to),
-        HitId::NoteButton(_, kind) => HitId::NoteButton(to, kind),
-        HitId::Pane(_)
-        | HitId::Room(_)
-        | HitId::BarRoom(_)
-        | HitId::RoomFilter
-        | HitId::ComposerText
-        | HitId::Field(_)
-        | HitId::Input(_)
-        | HitId::InputLabel(_)
-        | HitId::Emoji(_)
-        | HitId::Setting(..)
-        | HitId::Splitter
-        | HitId::Button(_)
-        | HitId::Do(_)
-        | HitId::Backdrop
-        | HitId::Overlay
-        | HitId::PopupEscape
-        | HitId::Attachment(_)
-        | HitId::AttachmentPlay(_)
-        | HitId::Palette(_)
-        | HitId::GlobalSearch(_)
-        | HitId::Complete(_)
-        | HitId::Menu(_)
-        | HitId::KeybindRow(_)
-        | HitId::KeybindBtn(_)
-        | HitId::IgnoredRow(_)
-        | HitId::IgnoredUnignore(_)
-        | HitId::ReportIgnoreToggle
-        | HitId::ReportSubmit
-        | HitId::UserSearchRow(_)
-        | HitId::UserSearchInfo(_)
-        | HitId::UserInfoRow(_)
-        | HitId::UserInfoCopy
-        | HitId::UserInfoBanSubmit
-        | HitId::UserInfoRoleOption(_)
-        | HitId::OwnProfileSlot(_)
-        | HitId::PinnedRow(_)
-        | HitId::PinnedUnpin(_)
-        | HitId::ReasonConfirmBtn(_)
-        | HitId::Toast
-        | HitId::ToastDetails
-        | HitId::PollFormSlot(_)
-        | HitId::PollFormRemove(_)
-        | HitId::PollFormMaxStep(_)
-        | HitId::PollVoteAnswer(_)
-        | HitId::PollVoteBtn(_)
-        | HitId::StickerRow(_)
-        | HitId::StickerPackGlobal
-        | HitId::EmojiPackGlobal(_)
-        | HitId::EmojiCategory(_)
-        | HitId::QuickReact(_)
-        | HitId::QuickReactMore
-        | HitId::DetailsFlip
-        | HitId::DetailsCopy
-        | HitId::DoctorCopy
-        | HitId::CrashNoteView
-        | HitId::CrashNoteCopy
-        | HitId::CrashNoteHide
-        | HitId::CrashNoteClear
-        | HitId::PasteText
-        | HitId::ThreadRow(_)
-        | HitId::ThreadsMore
-        | HitId::ThreadsMine
-        | HitId::GalleryRow(_)
-        | HitId::GalleryMore
-        | HitId::ViewerStep(_)
-        | HitId::ViewerPlay
-        | HitId::Collect(_)
-        | HitId::KeywordRow(_)
-        | HitId::KeywordRemove(_)
-        | HitId::SavedRow(_)
-        | HitId::SavedRemind(_)
-        | HitId::SavedRemove(_)
-        | HitId::SavedGap
-        | HitId::ReminderChoice(_)
-        | HitId::ReminderDue
-        | HitId::StatusMentions
-        | HitId::StatusPlayback
-        | HitId::AudioSpeed
-        | HitId::StatusRecording
-        | HitId::StatusUpload
-        | HitId::UpdateReload
-        | HitId::WorkerRestart
-        | HitId::KeyBar(_)
-        | HitId::ComposerSend => id,
-    }
-}
+/// See [`RowCache::asks_for_colours`].
+pub(crate) const COLOUR_TRIES: u8 = 20;
 
 /// The laid-out rows of the open room, reused between frames while nothing that
 /// affects them has changed.
@@ -1891,8 +1805,29 @@ pub struct RowCache {
     /// What the rows of each message were laid out from: when anything changes, those
     /// of the messages that are as they were are kept.
     memo: memo::Memo,
+    /// How often the room was laid out again only for the colours of its code, since all of
+    /// it had them (see [`RowCache::asks_for_colours`]).
+    colour_tries: u8,
     /// What was at the bottom of the view when it was last drawn scrolled up.
     anchor: Option<Anchor>,
+}
+
+impl RowCache {
+    /// Whether it is worth laying the room out again for the colours of its code: some was
+    /// left without them for now (see [`crate::highlight::colour`]). Asked with the app's
+    /// `timeline_rev`, which has to rise after a yes: nothing more is asked for until the
+    /// room was drawn with it, as it may be out of sight for long. And only [`COLOUR_TRIES`]
+    /// times while some code goes without: a message can hold more blocks than are
+    /// remembered, and would never be done.
+    pub(crate) fn asks_for_colours(&mut self, rev: u64) -> bool {
+        let asks = self.key.messages == rev
+            && self.colour_tries < COLOUR_TRIES
+            && self.memo.is_cut_short();
+        if asks {
+            self.colour_tries += 1;
+        }
+        asks
+    }
 }
 
 /// Hand-written: the rows are the room's messages, the key names the room, and the
@@ -1904,6 +1839,7 @@ impl std::fmt::Debug for RowCache {
             .field("rows", &self.rows.len())
             .field("wants", &self.wants.len())
             .field("emote_wants", &self.emote_wants.len())
+            .field("colour_tries", &self.colour_tries)
             .field("memo", &self.memo)
             .field("anchor", &self.anchor)
             .finish_non_exhaustive()
@@ -2815,6 +2751,7 @@ crate::app::fresh::fields!(RowCache {
     wants,
     emote_wants,
     memo,
+    colour_tries,
     anchor,
 });
 

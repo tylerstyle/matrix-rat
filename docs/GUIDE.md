@@ -268,14 +268,28 @@ others again. A sticker, a poll or a vote does not come back. A big file in the 
 
 If you are offline, messages wait and go out once you are back, even after a restart.
 
+After an outage, a pause or a sleep the first message in an encrypted room waits a moment more, four seconds at
+most: matrix-rat asks who is in the room, and with which devices, so that new ones can read it, too. If messages
+could go out but nothing new comes in, they wait ten seconds, once for each outage.
+
+When you return to matrix-rat, everything that failed for now is tried again at once. If the connection comes back
+by itself, a message that had failed before the outage may wait for up to a minute from when it failed. `Enter` on it
+tries at once.
+
+In a room you are not in any more nothing is sent, and matrix-rat says so when you try again, react or delete
+something there. If you were removed, or left the room in another app, what still waited goes out once you are in it
+again; what has a `✕` by then stays until you press `Enter` or `Del` on it. When you leave a room in matrix-rat,
+what waited there is gone.
+
 On a `✕`, press `Enter` to try again or `Del` to throw it away. `Del` puts the text of a message back into
 the message box, but not a file, a sticker, a poll or an edit. **Until you have dealt with it, what you
 send after it in that room waits.**
 
-`Del` on a file that is still on its way cancels it. Only while matrix-rat is reading it from your disk do
-you have to wait until that is done.
+`Del` on a file that is still on its way cancels it. Only while matrix-rat is reading it do you have to wait
+until that is done.
 
-An edit, a deletion or a reaction can fail in the same way, also on somebody else's message.
+An edit, a deletion or a reaction can fail in the same way, also on somebody else's message. While one waits behind
+something with a `✕`, it says so (`◌ deletion waiting`): you see it already, the others do not.
 
 If your session ends for good while messages wait, because you signed it out from another device, say, they
 are not sent. After the next login with the same account, each text is a draft in its room or thread again.
@@ -479,6 +493,7 @@ whether they see the counts while it runs or only at the end.
 
 To vote, click an answer, or select the poll and press `o`. Vote again to change your mind. You can end your own
 poll from its menu, and edit it as long as nobody has voted. The end needs a connection, too.
+If matrix-rat does not know whether it went, end the poll again within ten minutes: it is there only once.
 
 ## Archive a room
 

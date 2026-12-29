@@ -312,6 +312,7 @@ impl App {
             start_confirmed_by_timeline: false,
             has_root_message: true,
         });
+        self.places_leave_messages();
         self.timeline_rev += 1;
         // A new generation: late updates for the room are dropped from here on.
         self.generation = self.allocate_gen();
@@ -381,6 +382,7 @@ impl App {
             start_confirmed_by_timeline: false,
             has_root_message,
         });
+        self.places_leave_messages();
         self.timeline_rev += 1;
     }
 
@@ -459,6 +461,7 @@ impl App {
                 }
             }
         }
+        self.places_leave_messages();
         self.timeline = view.room_timeline;
         if let Some(deleted) = deleted {
             // The selection stays on its message, or moves next to the gap.

@@ -24,6 +24,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 
 use super::direct::{DirectSend, Door, Try};
+use super::first_room::View;
 use super::lanes::Lanes;
 use super::outbox::Outbox;
 use super::paging::{self, PageError, Paging};
@@ -36,6 +37,7 @@ use crate::model::ItemRef;
 use crate::rt::{self, JoinHandle};
 use crate::time::Instant;
 
+mod as_written;
 mod polls;
 mod sending;
 pub(super) mod to_send;
@@ -526,6 +528,23 @@ impl Timelines {
             task.abort();
         }
         self.pending_open_event_gen = None;
+    }
+
+    /// How far the room is that the user is to see.
+    pub(super) fn view(&self) -> View {
+        if self.pending_open_room.is_some() {
+            return View::Opening;
+        }
+        let Some(active) = &self.active else {
+            return View::Nothing;
+        };
+        match &self.paginator {
+            Some((of, page)) if *of == active.generation => match page.loading() {
+                true => View::Older,
+                false => View::Filled,
+            },
+            _ => View::Open,
+        }
     }
 
     fn cancel_open_room(&mut self) {
@@ -3964,6 +3983,7 @@ async fn prepare_messages(
     requests.annotate(room, items, &mut messages);
     // Namesakes the SDK does not know of, among what is loaded.
     crate::model::mark_namesakes(&mut messages);
+    as_written::in_order(&mut messages, items);
     messages
 }
 
@@ -3973,10 +3993,15 @@ async fn prepare_messages(
 /// again or discarded. Done on the whole list after [`Reuse`](super::convert::Reuse):
 /// whether a message is held depends on other items, and a message `Reuse` hands back
 /// unchanged must still follow them. Only what is loaded is seen.
+///
+/// The same goes for our changes to messages: those on their way wait only if something failed.
 fn mark_held(messages: &mut [crate::model::Message]) {
     let blocked = messages.iter().any(crate::model::Message::failed_any);
     for message in messages {
         message.held = blocked && message.own && message.state == crate::model::SendState::Sending;
+        if !blocked {
+            message.waits = crate::model::ChangesWaiting::default();
+        }
     }
 }
 
@@ -7784,8 +7809,29 @@ pub(super) mod tests {
             })
             .await;
         assert!(timelines.room_opener.is_some());
+        assert_eq!(timelines.view(), super::View::Opening);
         timelines.settle_open().await;
         assert!(timelines.room_opener.is_none());
+        assert_eq!(timelines.view(), super::View::Open);
+        // Older messages of it are on their way, or there; a page of the view before it does not
+        // count.
+        let page = || super::Paging::spawn_with(std::future::pending(), |(): ()| {});
+        timelines.paginator = Some((2, page()));
+        assert_eq!(timelines.view(), super::View::Older);
+        timelines
+            .paginator
+            .as_ref()
+            .expect("just set")
+            .1
+            .task
+            .abort();
+        while timelines.view() == super::View::Older {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(timelines.view(), super::View::Filled);
+        timelines.paginator = Some((1, page()));
+        assert_eq!(timelines.view(), super::View::Open);
+        timelines.paginator = None;
         assert!(
             timelines
                 .active

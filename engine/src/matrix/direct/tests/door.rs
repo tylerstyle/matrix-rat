@@ -589,6 +589,64 @@ async fn what_goes_past_the_queues_waits_for_whoever_turns_them() {
     assert_eq!(now(opens).await, Some(Err(Blocked::Broken)));
 }
 
+/// The owner of the queues finds out that the computer slept as soon as it has something to do. What
+/// goes past the queues may be the first that happens, and is nothing that the owner hears of.
+#[tokio::test]
+async fn the_first_message_after_a_sleep_goes_by_nothing_from_before_it() {
+    for waits_for_the_list in [true, false] {
+        let stage = Stage::quick().await;
+        let room = stage.room(SECRET);
+        stage.session.comes_back();
+        let sends = async || {
+            let from = stage.requests();
+            let sent = if waits_for_the_list {
+                stage.door.before_direct(&room, LONG).await
+            } else {
+                stage.door.before_fast(&room, LONG).await
+            };
+            assert_eq!(sent, Ok(()));
+            stage.asked(from)
+        };
+        assert_eq!([sends().await, sends().await], [1, 0]);
+        for breaks in [false, true] {
+            stage.session.has_slept();
+            if breaks {
+                // The gate does not say so yet as whoever waits hears of it.
+                stage.session.breaks_over_the_next_thing();
+            }
+            assert_eq!([sends().await, sends().await], [1, 0]);
+        }
+    }
+}
+
+/// An owner that never comes to it holds nothing for longer than the list may, and one that breaks down
+/// meanwhile is waited for like any other.
+#[tokio::test]
+async fn an_owner_that_does_not_catch_up_holds_nothing_for_ever() {
+    let stage = Stage::quick().await;
+    let room = stage.room(SECRET);
+    stage.session.comes_back();
+    stage.session.is_stuck(true);
+    let from = stage.requests();
+    let limit = Duration::from_millis(300);
+    assert_eq!(stage.door.before_direct(&room, limit).await, Ok(()));
+    assert_eq!(stage.asked(from), 1);
+
+    let mut waits = pin!(stage.door.before_direct(&room, LONG));
+    assert!(now(waits.as_mut()).await.is_none());
+    stage.session.breaks();
+    assert!(now(waits.as_mut()).await.is_none());
+    stage.session.is_stuck(false);
+    stage.session.is_mended();
+    assert_eq!(waits.await, Ok(()));
+
+    stage.session.is_stuck(true);
+    let mut waits = pin!(stage.door.before_direct(&room, LONG));
+    assert!(now(waits.as_mut()).await.is_none());
+    stage.session.breaks_for_good();
+    assert_eq!(now(waits).await, Some(Err(Blocked::Broken)));
+}
+
 /// The session may end while the door is just about to find out for whom something is.
 #[tokio::test]
 async fn nobody_is_looked_for_once_the_session_is_over() {

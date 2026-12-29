@@ -9,8 +9,15 @@ use crate::matrix::{LaneStep as Step, Waiting};
 use crate::text::sanitize_line;
 
 /// By the room's id: what the worker said last.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Default, PartialEq)]
 pub(crate) struct SendsWait(HashMap<String, Waiting>);
+
+/// How many rooms, and none of them by its id.
+impl std::fmt::Debug for SendsWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SendsWait({})", self.0.len())
+    }
+}
 
 impl SendsWait {
     pub(super) fn clear(&mut self) {
@@ -19,23 +26,36 @@ impl SendsWait {
 }
 
 /// In words that fit where there is room, and in few.
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub(crate) struct Said {
     pub(crate) wide: String,
     pub(crate) narrow: String,
 }
 
-fn step_words(step: &Step) -> String {
-    match step {
-        Step::Opening => "opening the conversation".to_owned(),
-        Step::Loading(what) => format!("loading {what}"),
-        Step::Limit => "asking how large a file may be".to_owned(),
-        Step::Metadata => "looking at the pictures".to_owned(),
-        Step::Reading(name) => format!("reading {}", sanitize_line(name)),
-        Step::Fence => "another tab is in use".to_owned(),
-        Step::Earlier => "waiting for an earlier change".to_owned(),
-        Step::Writing => "saving it".to_owned(),
+/// Not the words: a file can be named in them.
+impl std::fmt::Debug for Said {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Said").finish_non_exhaustive()
     }
+}
+
+/// After "3 messages wait: ", and after "3 wait: " where that has no room: a phone's Send button
+/// takes some of the width, so the short words have 17 columns at most. Only a file's name is cut.
+fn step_words(step: &Step) -> (String, String) {
+    let (wide, narrow) = match step {
+        Step::Opening => ("opening the conversation", "opening the chat"),
+        Step::Loading(what) => return (format!("for {what}"), "loading a message".to_owned()),
+        Step::Limit => ("asking for the size limit", "checking the size"),
+        Step::Metadata => ("looking at the pictures", "checking pictures"),
+        Step::Reading(name) => {
+            let words = format!("reading {}", sanitize_line(name));
+            return (words.clone(), words);
+        }
+        Step::Fence => ("another tab is in use", "other tab in use"),
+        Step::Earlier => ("for an earlier message", "for an older one"),
+        Step::Writing => ("saving it", "saving it"),
+    };
+    (wide.to_owned(), narrow.to_owned())
 }
 
 impl App {
@@ -58,20 +78,21 @@ impl App {
         let here = self.threads.open_root();
         let mut all = waiting.messages.iter();
         let (_, n) = all.find(|(root, n)| root.as_deref() == here && *n > 0)?;
-        let place = match (waiting.first.as_deref(), here) {
-            (first, here) if first == here => "",
-            (None, _) => "in the room, ",
-            (Some(_), None) => "in a thread, ",
-            (Some(_), Some(_)) => "in another thread, ",
+        let (wide_step, narrow_step) = step_words(&waiting.step);
+        // What another conversation waits for has no room beside its place.
+        let (place, narrow_step) = match (waiting.first.as_deref(), here) {
+            (first, here) if first == here => ("", narrow_step),
+            (None, _) => ("in the room, ", "for the room".to_owned()),
+            (Some(_), None) => ("in a thread, ", "for a thread".to_owned()),
+            (Some(_), Some(_)) => ("in another thread, ", "for other threads".to_owned()),
         };
-        let what = format!("{place}{}", step_words(&waiting.step));
         let (wide, narrow) = match n {
             1 => ("1 message waits".to_owned(), "1 waits".to_owned()),
             n => (format!("{n} messages wait"), format!("{n} wait")),
         };
         Some(Said {
-            wide: format!("{wide}: {what}"),
-            narrow: format!("{narrow}: {what}"),
+            wide: format!("{wide}: {place}{wide_step}"),
+            narrow: format!("{narrow}: {narrow_step}"),
         })
     }
 }
@@ -106,6 +127,65 @@ mod tests {
     fn waits(app: &mut App, waiting: Option<Waiting>) {
         let room_id = app.open_room_id().unwrap().to_owned();
         app.on_matrix(MatrixEvent::SendsWait { room_id, waiting });
+    }
+
+    #[test]
+    fn debug_output_names_no_room_and_no_file() {
+        let mut waits = SendsWait::default();
+        let waiting = reading(&[(Some(THREAD), 2)], Some(THREAD));
+        waits.0.insert("!secret:example.org".to_owned(), waiting);
+        let said = Said {
+            wide: "2 messages wait: reading holiday.jpg".to_owned(),
+            narrow: "2 wait: reading holiday.jpg".to_owned(),
+        };
+        let output = format!("{waits:?} {said:?}");
+        for private in ["secret", "example", "holiday", THREAD] {
+            assert!(!output.contains(private), "{output}");
+        }
+        assert!(output.contains("SendsWait(1)"), "{output}");
+    }
+
+    /// Beside the Send button, and also in a small phone's 37 columns. Only a file's name is ever cut.
+    #[test]
+    fn each_reason_can_be_read_whole_on_a_phone() {
+        let steps = [
+            Step::Opening,
+            Step::Loading("the message you answer"),
+            Step::Limit,
+            Step::Metadata,
+            Step::Fence,
+            Step::Earlier,
+            Step::Writing,
+        ];
+        let says = |step: &Step, first: Option<&str>, here: Option<&str>, words: &str| {
+            for (width, n, in_few) in [(41, 12, "12 wait"), (37, 1, "1 waits")] {
+                let mut app = App::demo();
+                app.key_bar = true;
+                if let Some(root) = here {
+                    app.enter_thread_from_jump(root.to_owned());
+                }
+                let mut waiting = reading(&[(here, n)], first);
+                waiting.step = step.clone();
+                waits(&mut app, Some(waiting));
+                let said = app.sends_wait_here().unwrap();
+                assert_eq!(said.narrow, format!("{in_few}: {words}"));
+                let screen = drawn(&mut app, (width, 30));
+                assert!(screen.contains('➤'), "{screen}");
+                let whole = [said.wide, said.narrow].map(|words| format!(" {words} "));
+                assert!(whole.iter().any(|line| screen.contains(line)), "{screen}");
+            }
+        };
+        for step in &steps {
+            says(step, None, None, &step_words(step).1);
+        }
+        says(&Step::Limit, Some(THREAD), None, "for a thread");
+        says(&Step::Limit, None, Some(THREAD), "for the room");
+        says(
+            &Step::Limit,
+            Some("$other"),
+            Some(THREAD),
+            "for other threads",
+        );
     }
 
     /// It takes no line of its own: nothing on the screen moves as it comes and goes.

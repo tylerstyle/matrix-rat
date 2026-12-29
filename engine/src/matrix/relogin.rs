@@ -14,7 +14,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use matrix_sdk::ruma::api::client::device::delete_devices;
 use matrix_sdk::ruma::api::client::keys::{claim_keys, get_keys};
-use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
+use matrix_sdk::ruma::api::client::room::create_room::v3::{Request as CreateRoom, RoomPreset};
 use matrix_sdk::ruma::api::client::session::logout_all;
 use matrix_sdk::ruma::api::client::uiaa::{
     AuthData, MatrixUserIdentifier, Password, UserIdentifier,
@@ -245,7 +245,10 @@ impl Stage {
             },
         );
         let mut create = CreateRoom::new();
-        create.invite = vec![ann_id.clone()];
+        // (Open to all. Had ann's app heard of an invitation before she joined elsewhere, the room
+        // could look like one for half a minute more, see `still_joined`: an invitation is not
+        // opened, and nothing bob writes is shown.)
+        create.preset = Some(RoomPreset::PublicChat);
         create.initial_state = vec![
             InitialStateEvent::with_empty_state_key(
                 RoomEncryptionEventContent::with_recommended_defaults(),
@@ -316,11 +319,14 @@ impl Stage {
         }
     }
 
+    /// Ann's app has `room` as one she is in.
     async fn listed(&mut self, room: &RoomId) -> bool {
-        self.next(
-            Duration::from_secs(60),
-            |e| matches!(e, MatrixEvent::Rooms(rooms) if rooms.iter().any(|r| r.id == *room)),
-        )
+        self.next(Duration::from_secs(60), |event| {
+            let MatrixEvent::Rooms(rooms) = event else {
+                return false;
+            };
+            rooms.iter().any(|r| r.id == *room && !r.is_pending())
+        })
         .await
         .is_some()
     }

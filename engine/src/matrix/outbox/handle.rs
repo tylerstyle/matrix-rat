@@ -11,7 +11,7 @@ use matrix_sdk::{Client, SendOutsideWasm, SyncOutsideWasm};
 use matrix_sdk_ui::RoomListService;
 use matrix_sdk_ui::room_list_service::State as ListState;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::Input;
 use super::gate::{Gate, Shut};
@@ -51,6 +51,10 @@ pub(super) struct Shared {
     /// The way to the owner, and to the user once the owner is gone. `None`: there is none, and none is
     /// missed ([`Outbox::nobody`]).
     pub(super) owner: Option<(UnboundedSender<Told>, MatrixEventTx)>,
+    /// For a test that is the owner itself: what [`Outbox::catches_up`] says of it (`None`: nothing,
+    /// however long somebody waits).
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) by_hand: Option<Arc<dyn Fn() -> Option<bool> + Send + Sync>>,
 }
 
 impl Outbox {
@@ -82,6 +86,8 @@ impl Outbox {
             gate: Arc::new(gate),
             session,
             owner,
+            #[cfg(all(test, not(target_family = "wasm")))]
+            by_hand: None,
         }))
     }
 
@@ -141,6 +147,29 @@ impl Outbox {
             shut,
             session,
         }
+    }
+
+    /// Ends once the owner has taken in all that it was told until now, and has looked at the clocks.
+    /// After that [`Self::session`] knows of an outage that somebody has just told of, and of a sleep of
+    /// the computer that nobody has.
+    ///
+    /// `false`: the owner has broken down over this, or is gone, and the gate may not say so yet. What is
+    /// known of the session is out of date then. While the owner is broken this waits for the next one,
+    /// so whoever waits here has to watch the gate as well.
+    pub(in crate::matrix) async fn catches_up(&self) -> bool {
+        #[cfg(all(test, not(target_family = "wasm")))]
+        if let Some(by_hand) = &self.0.by_hand {
+            return match by_hand() {
+                Some(is_up) => is_up,
+                None => std::future::pending().await,
+            };
+        }
+        if self.0.owner.is_none() {
+            return true;
+        }
+        let (waits, is_done) = oneshot::channel();
+        self.send(Told::CatchUp(waits));
+        is_done.await.is_ok()
     }
 
     /// What is known of the session, for whoever sends something past the queues.

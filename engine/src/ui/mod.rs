@@ -54,6 +54,8 @@ pub use jumbo::JumboPlacement;
 pub(crate) use status::sync_status_label;
 #[cfg(test)]
 pub(crate) use status::timeline_open_hint;
+#[cfg(test)]
+pub(crate) use timeline::COLOUR_TRIES;
 pub use timeline::RowCache;
 
 #[cfg(any(test, feature = "fuzzing"))]

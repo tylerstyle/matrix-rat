@@ -689,6 +689,10 @@ pub(super) fn event_message(
             *is_recoverable,
         ));
     }
+    // (Whether they wait for something else, or are gone in a moment, is not known here.)
+    let on_its_way = |state| matches!(state, Some(&EventSendState::NotSentYet { .. }));
+    message.waits.edit = on_its_way(event.edit_send_state());
+    message.waits.deletion = on_its_way(event.redaction_send_state());
 
     #[expect(
         clippy::wildcard_enum_match_arm,
@@ -704,9 +708,18 @@ pub(super) fn event_message(
                 .iter()
                 .filter_map(|(key, senders)| {
                     let mut reaction = reaction(key, senders.keys(), own, ignored)?;
-                    reaction.failed = senders.get(own).is_some_and(|info| {
-                        matches!(info.send_state, Some(EventSendState::SendingFailed { .. }))
-                    });
+                    let ours = senders.get(own).and_then(|info| info.send_state.as_ref());
+                    message.waits.reaction |= on_its_way(ours);
+                    if let Some(EventSendState::SendingFailed {
+                        error,
+                        is_recoverable,
+                    }) = ours
+                    {
+                        reaction.failed = true;
+                        message.reaction_error.get_or_insert_with(|| {
+                            send_error(super::upload::failure_reason(error), *is_recoverable)
+                        });
+                    }
                     Some(reaction)
                 })
                 .collect();

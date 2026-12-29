@@ -1925,6 +1925,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
         "of the rows as they are drawn, laid out anew for the next session's room",
         &[
             "row_cache.anchor",
+            "row_cache.colour_tries",
             "row_cache.emote_wants",
             "row_cache.key.emotes",
             "row_cache.key.revealed",
