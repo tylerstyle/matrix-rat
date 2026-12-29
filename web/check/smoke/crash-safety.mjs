@@ -107,7 +107,7 @@ export async function browserCrashSafety() {
       tabB = await Page.open("crash-trap-b", pageUrl, 1280, 800, "dark", tabA.browserContextId);
       const tabBStarted = await tabB.waitText("Log in to Matrix", 15000);
       const tabBElapsed = Date.now() - t0;
-      const noCanary = !trapRes.stored.includes("CANARY_H4") &&
+      const noCanary = !trapRes.stored.includes("CANARY_") &&
         !trapRes.stored.includes("canary") &&
         !trapRes.stored.includes("evil.invalid");
       ok("browser-crash-safety: WebAssembly.RuntimeError releases locks, wipes #field-secret, pauses app's off-DOM AudioOut, and tab B starts without deadlock",
@@ -286,7 +286,7 @@ export async function browserCrashSafety() {
       })()`);
       ok("browser-crash-safety: unhandledrejection records stack-overflow without leaks and #bar-reload activates waiting SW in pure JS without dead Wasm",
         swCheck.overlayShown && swCheck.stored.includes("where: stack-overflow\n") &&
-        !swCheck.stored.includes("CANARY_H4") && !swCheck.stored.includes("evil.invalid") &&
+        !swCheck.stored.includes("CANARY_") && !swCheck.stored.includes("evil.invalid") &&
         swCheck.secretVal === "" && swCheck.fieldGone &&
         swCheck.barShown && swCheck.activated === 1 && !swCheck.deadWasmClickCalled,
         JSON.stringify(swCheck));
