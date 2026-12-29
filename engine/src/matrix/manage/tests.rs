@@ -188,6 +188,7 @@ async fn a_change_that_was_made_is_told_so_whatever_becomes_of_what_follows_it()
     for rest in [stuck, panics] {
         manager.answer_then(
             "manage::leave",
+            "manage::after_leaving",
             Limit::changes(TASK_BUDGET, "you left the room"),
             |result| ManageEvent::Opened {
                 request: 57,
@@ -1356,6 +1357,51 @@ fn refresh_signal_only_wakes_the_watched_room() {
     refresh.clear();
     bump_refresh(&refresh, "!watched:example.org");
     assert!(!rx.has_changed().unwrap());
+}
+
+/// The info does not wait for what the store says, which may take long, and the app is told.
+#[tokio::test]
+async fn the_open_info_looks_again_after_a_change_of_rights_though_they_are_never_read() {
+    use crate::matrix::spaces::fake;
+
+    const ROOM: &str = "!room:localhost";
+    let rooms = serde_json::json!({ "join": { ROOM: fake::joined(false, Vec::new()) } });
+    let server = fake::Server::start(rooms).await;
+    let client = fake::client(&server).await;
+    let room = client.get_room(ROOM.try_into().unwrap()).unwrap();
+    let (events, mut received) = crate::matrix::matrix_event_channel();
+    let refresh = Refresh::new();
+    let mut looks = refresh.watch(ROOM);
+    drop(rights_changed(&refresh, events.clone(), room.clone()));
+    assert!(looks.has_changed().unwrap());
+    assert!(received.try_recv().is_err());
+
+    let _ = looks.borrow_and_update();
+    rights_changed(&refresh, events, room).await;
+    assert!(looks.has_changed().unwrap());
+    assert!(matches!(
+        received.try_recv(),
+        Ok(MatrixEvent::RoomPower { room_id, .. }) if room_id == ROOM
+    ));
+}
+
+#[tokio::test]
+async fn a_changed_role_and_changed_permissions_have_the_open_info_look_again() {
+    use crate::matrix::spaces::fake;
+
+    let levels = serde_json::json!({ "users": { fake::ME: 100, "@bob:localhost": 0 } });
+    let server = with_levels(levels.clone(), levels).await;
+    let client = fake::client(&server).await;
+    let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+    let mut looks = manager.refresh.watch("!room:localhost");
+    let permissions = set_permissions(RoomPermissions::default(), |next| next.invite = 50);
+    for command in [set_role("@bob:localhost", 50), permissions] {
+        let name = command.name();
+        manager.handle(command);
+        assert_eq!(answered(&mut received).await, Ok(()), "{name}");
+        assert!(looks.has_changed().unwrap(), "{name}");
+        let _ = looks.borrow_and_update();
+    }
 }
 
 #[test]

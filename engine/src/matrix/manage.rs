@@ -207,6 +207,18 @@ pub(super) fn bump_refresh(refresh: &Refresh, room_id: &str) {
     refresh.bump(room_id);
 }
 
+/// Who may do what in `room` has changed. The open info is asked to look again at once, and not
+/// only when what is returned here gets its turn: that reads the store for what the user may do
+/// now, and tells the app. It may get stuck, or be given up.
+pub(super) fn rights_changed(
+    refresh: &Refresh,
+    events: crate::matrix::MatrixEventTx,
+    room: Room,
+) -> impl Future<Output = ()> + use<> {
+    bump_refresh(refresh, room.room_id().as_str());
+    async move { emit_room_power(&events, &room).await }
+}
+
 /// Asks the room watched, whichever it is, to look again.
 pub(super) fn bump_watched(refresh: &Refresh) {
     refresh.bump_watched();
@@ -306,15 +318,17 @@ impl Manager {
         E: Into<Failed>,
     {
         let work = async move { work.await.map(|done| (done, std::future::ready(()))) };
-        self.answer_then(label, limit, event, failed, work);
+        self.answer_then(label, label, limit, event, failed, work);
     }
 
     /// [`Self::answer`] for `work` that leaves something to be put in order: what it returns
     /// beside its result. That is done before the answer goes out, but what the user asked for is
-    /// done by then, and told so whatever becomes of the rest: it has the same time once more.
+    /// done by then, and told so whatever becomes of the rest: it has the same time once more, and
+    /// goes by the name `then` in the log.
     fn answer_then<T, E, Rest>(
         &mut self,
         label: &'static str,
+        then: &'static str,
         limit: Limit,
         event: impl FnOnce(Result<T, String>) -> ManageEvent + SendOutsideWasm + 'static,
         failed: &'static str,
@@ -335,7 +349,7 @@ impl Manager {
         self.start(async move {
             let result = match work.await {
                 Ok((done, rest)) => {
-                    afterwards(label, time, rest).await;
+                    afterwards(then, time, rest).await;
                     Ok(done)
                 }
                 Err(why) => Err(why),
@@ -457,6 +471,7 @@ impl Manager {
                 let person = user_id.clone();
                 self.answer_then(
                     "manage::direct_chat",
+                    "manage::know_member",
                     limit,
                     move |chat| match chat {
                         Ok(None) => ManageEvent::NoDirectChat { request, user_id },
@@ -515,6 +530,7 @@ impl Manager {
                 let leaves = room_id.clone();
                 self.answer_then(
                     "manage::leave",
+                    "manage::after_leaving",
                     Limit::changes(TASK_BUDGET, way.unsure()),
                     move |result| ManageEvent::Left {
                         room_id,
@@ -749,6 +765,7 @@ impl Manager {
                 let turns = self.level_turns.clone();
                 self.answer_then(
                     "manage::set_role",
+                    "manage::rights_changed",
                     Limit::changes(STEPS, "the role was changed"),
                     |result| step.answer(result),
                     "Could not change that member's role.",
@@ -760,11 +777,7 @@ impl Manager {
                             |_| "Could not change that member's role: that is not a user ID.",
                         )?;
                         super::levels::set_role(&room, &turns, &user, level).await?;
-                        let rest = async move {
-                            emit_room_power(&events_tx, &room).await;
-                            bump_refresh(&refresh, &room_id);
-                        };
-                        Ok::<_, Failed>(((), rest))
+                        Ok::<_, Failed>(((), rights_changed(&refresh, events_tx, room)))
                     },
                 );
             }
@@ -1069,6 +1082,7 @@ impl Manager {
                 let of = room_id.clone();
                 self.answer_then(
                     "manage::set_permissions",
+                    "manage::rights_changed",
                     Limit::changes(STEPS, "the permissions were changed"),
                     move |result| ManageEvent::Done {
                         room_id: of,
@@ -1079,11 +1093,7 @@ impl Manager {
                     async move {
                         let room = room(&client, &room_id)?;
                         super::levels::set_permissions(&room, &turns, &edit).await?;
-                        let rest = async move {
-                            emit_room_power(&events, &room).await;
-                            bump_refresh(&refresh, &room_id);
-                        };
-                        Ok::<_, Failed>(((), rest))
+                        Ok::<_, Failed>(((), rights_changed(&refresh, events, room)))
                     },
                 );
             }
@@ -1111,6 +1121,7 @@ impl Manager {
                 let (space, child) = (space_id.clone(), child_id.clone());
                 self.answer_then(
                     "manage::edit_space",
+                    "manage::link_parent",
                     super::spaces::EDITING,
                     move |result| ManageEvent::SpaceEdited {
                         request,

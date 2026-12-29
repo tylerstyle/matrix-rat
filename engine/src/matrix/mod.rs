@@ -1552,11 +1552,10 @@ impl Worker {
                 let refresh = manage_refresh.clone();
                 let spaces_poke = power_spaces_poke.clone();
                 async move {
-                    manage::emit_room_power(&events, &room).await;
-                    manage::bump_refresh(&refresh, room.room_id().as_str());
                     if room.is_space() {
                         spaces_poke.notify_one();
                     }
+                    manage::rights_changed(&refresh, events, room).await;
                 }
             },
         ));
