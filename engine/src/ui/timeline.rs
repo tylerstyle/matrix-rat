@@ -2840,6 +2840,7 @@ crate::app::fresh::fields!(RowCache {
     wants,
     emote_wants,
     memo,
+    colour_tries,
     anchor,
 });
 
