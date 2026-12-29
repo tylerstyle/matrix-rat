@@ -73,7 +73,7 @@ def not_there(text: str) -> list[str]:
     """What of "`name` in `file`" is not so. The file is named from the root, or from the folder
     of the sources that the page speaks of."""
     wrong = []
-    for name, file in NAMED.findall(text):
+    for name, file in NAMED.findall(BLOCK.sub("", text)):
         folders = ["", "engine/src", "engine/src/matrix", "web/src", "web/check"]
         found = [ROOT / folder / file for folder in folders if (ROOT / folder / file).is_file()]
         if not found:
@@ -122,6 +122,7 @@ class DocLinks(unittest.TestCase):
         self.assertEqual(not_there(there), [])
         for text in ["`in_thread` in `matrix/mod.rs`", "`home` in `matrix/nowhere.rs`"]:
             self.assertEqual(len(not_there(text)), 1, text)
+            self.assertEqual(not_there(f"```\n{text}\n```\n"), [], "an example is no claim")
 
     def test_a_broken_link_is_found(self):
         page = ROOT / "docs" / "README.md"
