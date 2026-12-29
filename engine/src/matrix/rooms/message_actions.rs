@@ -1,0 +1,277 @@
+//! What the user does to a message that is there: a reaction, deleting it, and for one that could
+//! not be sent, trying again or throwing it away.
+//!
+//! Changing the text of a message is sending, see [`super::sending`]. Pinning is in
+//! [`crate::matrix::moderation`].
+
+use anyhow::{Result, anyhow, bail};
+use matrix_sdk::Room;
+use matrix_sdk::ruma::{EventId, OwnedTransactionId};
+use matrix_sdk_ui::timeline::{
+    EventSendState, EventTimelineItem, SendTarget, Timeline, TimelineEventItemId,
+};
+
+use super::{NOT_IN_THIS_ROOM, Timelines, is_joined};
+use crate::locks::lock_or_recover;
+use crate::matrix::outbox::Outbox;
+use crate::matrix::{MatrixCmd, SdkResult};
+use crate::model::ItemRef;
+
+impl Timelines {
+    /// Reactions, deletions, and trying again or discarding what could not be sent;
+    /// called from `handle` on the heap (see there).
+    pub(super) async fn handle_change(&mut self, command: MatrixCmd) {
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "only called from handle for reactions, deletions, retries and discards"
+        )]
+        match command {
+            MatrixCmd::ToggleReaction {
+                room_id,
+                item,
+                key,
+                shortcode,
+            } => {
+                let extra = shortcode
+                    .as_deref()
+                    .and_then(crate::matrix::emotes::reaction_shortcode);
+                let timeline = match self.active_timeline(&room_id).await {
+                    Ok((timeline, _)) => timeline,
+                    Err(err) => return self.fail("Could not react", err),
+                };
+                // Taking a reaction back is not queued: it is sent at once, and on a
+                // failure the SDK puts it back. The toast says which it was.
+                let target = item_id(&item);
+                let ours = match &target {
+                    Ok(target) => our_reaction(&timeline, target, &key).await,
+                    Err(_) => None,
+                };
+                let what = match ours {
+                    Some(_) => "Could not remove the reaction",
+                    None => "Could not react",
+                };
+                let (outbox, left) = (self.outbox.clone(), self.left.clone());
+                let door = self.door.clone();
+                self.spawn(what, async move {
+                    // (It is not given up halfway: the SDK would not put it back then.)
+                    if ours == Some(false) {
+                        door.check_live(timeline.room())
+                            .map_err(|blocked| anyhow!(blocked))?;
+                    } else if ours.is_none() {
+                        would_go(timeline.room(), &left, &outbox)?;
+                    }
+                    timeline
+                        .toggle_reaction_with_extra_content(&target?, &key, extra)
+                        .await
+                        .sdk()?;
+                    if ours == Some(true) {
+                        // Taking back a reaction that failed aborts it, which only wakes
+                        // the room's queue: after a failure taken as passing it is
+                        // stopped, and what was held up behind it would wait for its pause.
+                        tried(&outbox, timeline.room());
+                    }
+                    Ok(())
+                });
+            }
+            MatrixCmd::Redact {
+                room_id,
+                item,
+                reason,
+            } => {
+                let cache = self.pinned_cache.clone();
+                let (outbox, left) = (self.outbox.clone(), self.left.clone());
+                let rid = room_id.clone();
+                let clean_reason = reason
+                    .as_deref()
+                    .map(crate::text::sanitize)
+                    .filter(|s| !crate::text::is_blank(s));
+                self.with_active_timeline(
+                    &room_id,
+                    "Could not delete",
+                    move |timeline| async move {
+                        let target = item_id(&item)?;
+                        // The deletion of what is at the server goes through the queue. (What never
+                        // went is just taken out.)
+                        if matches!(item, ItemRef::Event(_)) {
+                            would_go(timeline.room(), &left, &outbox)?;
+                        }
+                        let failed = matches!(item, ItemRef::Transaction(_))
+                            && find_event(&timeline, &target).await.is_some_and(|event| {
+                                matches!(
+                                    event.send_state(),
+                                    Some(EventSendState::SendingFailed { .. })
+                                )
+                            });
+                        timeline
+                            .redact(&target, clean_reason.as_deref())
+                            .await
+                            .sdk()?;
+                        if failed {
+                            // A message that failed with an error taken as passing left the
+                            // room's queue stopped: aborting it only wakes the queue, and what
+                            // was held up behind it would wait for its pause.
+                            tried(&outbox, timeline.room());
+                        }
+                        if let ItemRef::Event(id) = item {
+                            lock_or_recover(&cache).invalidate_room_event(&rid, &id);
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
+            }
+            MatrixCmd::Retry { room_id, item } => {
+                let (outbox, left) = (self.outbox.clone(), self.left.clone());
+                self.with_active_timeline(
+                    &room_id,
+                    "Could not retry",
+                    move |timeline| async move {
+                        let wanted = item_id(&item)?;
+                        would_go(timeline.room(), &left, &outbox)?;
+                        let mut waits = false;
+                        for target in failed_parts(&timeline, &wanted, true).await {
+                            waits |= timeline.retry_send(&wanted, target).await.sdk()?;
+                        }
+                        if !waits {
+                            bail!(NOTHING_WAITS);
+                        }
+                        // The SDK stops a room's queue after a failure it takes as
+                        // passing, such as a network error (matrix-sdk 0.21.0; not after
+                        // the others): nothing would be tried before its pause is over.
+                        tried(&outbox, timeline.room());
+                        Ok(())
+                    },
+                )
+                .await;
+            }
+            MatrixCmd::Discard { room_id, item } => {
+                let outbox = self.outbox.clone();
+                self.with_active_timeline(
+                    &room_id,
+                    "Could not discard",
+                    move |timeline| async move {
+                        let wanted = item_id(&item)?;
+                        let mut dropped = false;
+                        for target in failed_parts(&timeline, &wanted, false).await {
+                            dropped |= timeline.abort_send(&wanted, target).await.sdk()?;
+                        }
+                        if !dropped {
+                            bail!(NOTHING_WAITS);
+                        }
+                        // Aborting only wakes the room's queue: after a failure taken as
+                        // passing it is stopped, and what waits behind would wait for its pause.
+                        tried(&outbox, timeline.room());
+                        Ok(())
+                    },
+                )
+                .await;
+            }
+            command => command.has_no_arm(),
+        }
+    }
+}
+
+/// The user tried something in `room` again, or took it back: what waits there need not wait for the
+/// end of a pause any more.
+fn tried(outbox: &Outbox, room: &Room) {
+    outbox.tell(crate::matrix::outbox::Input::TryAgain(
+        room.room_id().to_owned(),
+    ));
+}
+
+/// What `Retry` and `Discard` say when what failed has gone out or gone since.
+const NOTHING_WAITS: &str = "nothing waits to be sent here any more";
+
+/// What of the item `wanted` could not be sent: the item itself (only with `message`),
+/// our edit of it, our deletion of it, our reactions to it. Empty when the item is not
+/// in the timeline.
+async fn failed_parts(
+    timeline: &Timeline,
+    wanted: &TimelineEventItemId,
+    message: bool,
+) -> Vec<SendTarget> {
+    let failed = |state: Option<&EventSendState>| {
+        matches!(state, Some(EventSendState::SendingFailed { .. }))
+    };
+    let own = timeline.room().own_user_id().to_owned();
+    let Some(event) = find_event(timeline, wanted).await else {
+        return Vec::new();
+    };
+    let mut parts = Vec::new();
+    if message && failed(event.send_state()) {
+        parts.push(SendTarget::Event);
+    }
+    if failed(event.edit_send_state()) {
+        parts.push(SendTarget::Edit);
+    }
+    if failed(event.redaction_send_state()) {
+        parts.push(SendTarget::Redaction);
+    }
+    for (key, senders) in event.reactions().iter() {
+        if senders
+            .get(&own)
+            .is_some_and(|info| failed(info.send_state.as_ref()))
+        {
+            parts.push(SendTarget::Reaction { key: key.clone() });
+        }
+    }
+    parts
+}
+
+/// Our reaction with `key` to the item `target`, as far as the timeline shows: `None`
+/// where there is none (toggling adds one), else whether it could not be sent
+/// (toggling takes it back).
+async fn our_reaction(
+    timeline: &Timeline,
+    target: &TimelineEventItemId,
+    key: &str,
+) -> Option<bool> {
+    let own = timeline.room().own_user_id().to_owned();
+    let event = find_event(timeline, target).await?;
+    let info = event.reactions().get(key)?.get(&own)?;
+    Some(matches!(
+        info.send_state,
+        Some(EventSendState::SendingFailed { .. })
+    ))
+}
+
+/// The item `id` of `timeline`, local echo or not, if it is there.
+async fn find_event(timeline: &Timeline, id: &TimelineEventItemId) -> Option<EventTimelineItem> {
+    timeline
+        .items()
+        .await
+        .iter()
+        .filter_map(|item| item.as_event())
+        .find(|event| event.identifier() == *id)
+        .cloned()
+}
+
+fn item_id(item: &ItemRef) -> Result<TimelineEventItemId> {
+    Ok(match item {
+        ItemRef::Event(id) => TimelineEventItemId::EventId(
+            EventId::parse(id).map_err(|_| anyhow!("invalid event id"))?,
+        ),
+        ItemRef::Transaction(id) => {
+            TimelineEventItemId::TransactionId(OwnedTransactionId::from(id.as_str()))
+        }
+    })
+}
+
+/// Before something is put into the send queue of `room`, or tried again there: whether it would ever
+/// go out. If not, it would wait there without a word, so the user is told why instead.
+fn would_go(
+    room: &Room,
+    left: &crate::matrix::left::LeftRooms,
+    outbox: &Outbox,
+) -> anyhow::Result<()> {
+    if !is_joined(room, left) {
+        bail!(NOT_IN_THIS_ROOM);
+    }
+    match outbox.broken_for_good() {
+        Some(why) => bail!(why),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests;
