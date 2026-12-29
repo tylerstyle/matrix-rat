@@ -8,6 +8,7 @@ use matrix_sdk_base::crypto::AttachmentEncryptor;
 
 use super::*;
 use crate::locks::lock_or_recover;
+use crate::matrix::media::decrypt_media;
 
 const LIMIT: u64 = 100_000_000;
 const IDLE: Duration = Duration::from_secs(30);
@@ -358,7 +359,7 @@ async fn a_file_passes_as_it_is_whatever_its_size_and_its_parts() {
     for length in [0, 1, PIECE - 1, PIECE, PIECE + 1, 2 * PIECE, 3 * PIECE + 17] {
         let plain = some_bytes(length);
         let (secret, file) = encrypt(&plain);
-        let whole = super::super::decrypt_media(secret.clone(), key(&file).unwrap())
+        let whole = decrypt_media(secret.clone(), key(&file).unwrap())
             .await
             .unwrap();
         for part in [977, 64 * 1024, PIECE, PIECE + 3, usize::MAX] {
