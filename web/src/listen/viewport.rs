@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use web_sys::VisualViewport;
 
-use super::on;
+use crate::listener::on;
 use crate::{dom, viewport};
 
 /// `window.visualViewport` and the pin last written for it (`--vv-*`), in one place for

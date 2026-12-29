@@ -24,14 +24,14 @@ use pointers::{
     Held, KeyBarHold, Pinch, Touch, is_touch, pointer_down, pointer_move, pointer_up, pressed,
     refresh_hover_cursor, wheel,
 };
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
-    AddEventListenerOptions, BeforeUnloadEvent, ClipboardEvent, CompositionEvent, DragEvent, Event,
-    EventTarget, InputEvent as DomInputEvent, KeyboardEvent, PageTransitionEvent, PointerEvent,
-    TouchEvent, WheelEvent,
+    BeforeUnloadEvent, ClipboardEvent, CompositionEvent, DragEvent, EventTarget,
+    InputEvent as DomInputEvent, KeyboardEvent, PageTransitionEvent, PointerEvent, TouchEvent,
+    WheelEvent,
 };
 
+use crate::listener::{on, on_active};
 use crate::pointer::{PinchZoom, TouchGesture, WheelScroll};
 use crate::shell::{Shell, Work};
 use crate::{dom, files_dom, lock, notify_dom};
@@ -39,41 +39,6 @@ use crate::{dom, files_dom, lock, notify_dom};
 pub(crate) use device::{DprWatch, MotionWatch};
 pub(crate) use viewport::{ViewportWatch, install_viewport};
 pub(crate) use window::LifecycleWatch;
-
-/// Adds `handler` as the listener of `kind` on `target`, for the page's whole life.
-fn on(
-    target: &EventTarget,
-    kind: &str,
-    handler: impl FnMut(Event) + 'static,
-) -> Result<(), &'static str> {
-    let closure = Closure::<dyn FnMut(Event)>::new(handler);
-    target
-        .add_event_listener_with_callback(kind, closure.as_ref().unchecked_ref())
-        .map_err(|_| "a listener could not be added")?;
-    closure.forget();
-    Ok(())
-}
-
-/// As [`on`], for a listener that may call `preventDefault` on an event the browser
-/// would otherwise take as passive (the wheel).
-fn on_active(
-    target: &EventTarget,
-    kind: &str,
-    handler: impl FnMut(Event) + 'static,
-) -> Result<(), &'static str> {
-    let closure = Closure::<dyn FnMut(Event)>::new(handler);
-    let options = AddEventListenerOptions::new();
-    options.set_passive(false);
-    target
-        .add_event_listener_with_callback_and_add_event_listener_options(
-            kind,
-            closure.as_ref().unchecked_ref(),
-            &options,
-        )
-        .map_err(|_| "a listener could not be added")?;
-    closure.forget();
-    Ok(())
-}
 
 pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     let window = dom::window().ok_or("no window")?;

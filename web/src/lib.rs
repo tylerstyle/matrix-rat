@@ -87,6 +87,8 @@ mod jumbo_dom;
 #[cfg(target_family = "wasm")]
 mod listen;
 #[cfg(target_family = "wasm")]
+mod listener;
+#[cfg(target_family = "wasm")]
 mod lock;
 #[cfg(target_family = "wasm")]
 mod notify_dom;

@@ -3,29 +3,21 @@
 //! user wants less motion.
 
 use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
-
-use wasm_bindgen::JsCast;
-use wasm_bindgen::closure::Closure;
-use web_sys::{AddEventListenerOptions, Event, MediaQueryList};
+use std::rc::Rc;
 
 use crate::dom;
+use crate::listener::Listener;
 use crate::pictures::DprWatchState;
 use crate::shell::{Shell, Work};
 
-struct DprListener {
-    query: MediaQueryList,
-    closure: Closure<dyn FnMut(Event)>,
-}
-
 /// Watches `matchMedia("(resolution: <dpr>dppx)")` with a one-shot `change` listener and
 /// re-arms with the new DPR whenever it changes (including when a `change` fires after an
-/// `A -> B -> A` transition), removing and dropping each old `(MediaQueryList, Closure)`
-/// pair so moving across displays or stopping the shell never leaks listeners.
+/// `A -> B -> A` transition), taking each old listener off so moving across displays or
+/// stopping the shell never leaks listeners.
 #[derive(Default)]
 pub(crate) struct DprWatch {
     state: Cell<DprWatchState>,
-    active: RefCell<Option<DprListener>>,
+    active: RefCell<Option<Listener>>,
 }
 
 impl DprWatch {
@@ -51,26 +43,17 @@ impl DprWatch {
         let Some(query) = dom::resolution_query(dpr) else {
             return;
         };
-        let options = AddEventListenerOptions::new();
-        options.set_once(true);
         let weak = Rc::downgrade(shell);
-        let closure = Closure::<dyn FnMut(Event)>::new(move |_| {
+        let listener = Listener::once(&query, "change", move |_| {
             if let Some(shell) = weak.upgrade() {
                 shell.on_dpr_media_change();
             }
         });
-        if query
-            .add_event_listener_with_callback_and_add_event_listener_options(
-                "change",
-                closure.as_ref().unchecked_ref(),
-                &options,
-            )
-            .is_ok()
-        {
+        if let Ok(listener) = listener {
             let mut state = self.state.get();
             state.mark_armed(dpr);
             self.state.set(state);
-            *self.active.borrow_mut() = Some(DprListener { query, closure });
+            *self.active.borrow_mut() = Some(listener);
         }
     }
 
@@ -78,25 +61,14 @@ impl DprWatch {
         let mut state = self.state.get();
         state.clear();
         self.state.set(state);
-        if let Some(listener) = self.active.borrow_mut().take() {
-            let _ = listener.query.remove_event_listener_with_callback(
-                "change",
-                listener.closure.as_ref().unchecked_ref(),
-            );
-        }
+        self.active.take();
     }
 }
 
-struct MotionListener {
-    query: MediaQueryList,
-    closure: Closure<dyn FnMut(Event)>,
-}
-
-/// Watches `matchMedia("(prefers-reduced-motion: reduce)")` with guaranteed cleanup in
-/// [`Self::clear`] and [`Drop`].
+/// Watches `matchMedia("(prefers-reduced-motion: reduce)")` until [`Self::clear`].
 #[derive(Default)]
 pub(crate) struct MotionWatch {
-    active: RefCell<Option<MotionListener>>,
+    active: RefCell<Option<Listener>>,
 }
 
 impl MotionWatch {
@@ -105,31 +77,17 @@ impl MotionWatch {
         let Some(query) = dom::reduced_motion_query() else {
             return Ok(());
         };
-        let weak: Weak<Shell> = Rc::downgrade(shell);
-        let closure = Closure::<dyn FnMut(Event)>::new(move |_| {
+        let weak = Rc::downgrade(shell);
+        let listener = Listener::new(&query, "change", move |_| {
             if let Some(shell) = weak.upgrade() {
                 shell.run(Work::ReducedMotion(dom::prefers_reduced_motion()));
             }
-        });
-        query
-            .add_event_listener_with_callback("change", closure.as_ref().unchecked_ref())
-            .map_err(|_| "a listener could not be added")?;
-        *self.active.borrow_mut() = Some(MotionListener { query, closure });
+        })?;
+        *self.active.borrow_mut() = Some(listener);
         Ok(())
     }
 
     pub(crate) fn clear(&self) {
-        if let Some(listener) = self.active.borrow_mut().take() {
-            let _ = listener.query.remove_event_listener_with_callback(
-                "change",
-                listener.closure.as_ref().unchecked_ref(),
-            );
-        }
-    }
-}
-
-impl Drop for MotionWatch {
-    fn drop(&mut self) {
-        self.clear();
+        self.active.take();
     }
 }
