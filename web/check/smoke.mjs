@@ -14,8 +14,9 @@
 // Below are the parts in the order they run, each a function of a file in check/smoke/. What they
 // drive the browser with is in check/smoke/driver/. SMOKE_ONLY=<part[,part...]> runs some of them.
 
-import { fixturesDir, info, oauthHomeserver, only, part, results, sessionUrl } from "./smoke/driver/run.mjs";
-import { ws } from "./smoke/driver/devtools.mjs";
+import { fixturesDir, info, oauthHomeserver, only, part, results, sessionUrl, watch } from "./smoke/driver/run.mjs";
+import { checkPathSanitizer, noteLeftRooms } from "./smoke/driver/network.mjs";
+import { connect, disconnect } from "./smoke/driver/devtools.mjs";
 import { leftovers, leftoversLive, plain } from "./smoke/start.mjs";
 import { demo } from "./smoke/demo.mjs";
 import { emojiTap, emojiWeb } from "./smoke/emoji.mjs";
@@ -41,6 +42,11 @@ import { againRuns, raceRuns, storeRace, wake, wakeAgain, wakeCount, wakeRuns } 
 import { phoneLive } from "./smoke/phone-live.mjs";
 import { firstRoom, newChat } from "./smoke/chats.mjs";
 import { wholeRun } from "./smoke/whole-run.mjs";
+
+watch("the check's start");
+noteLeftRooms();
+checkPathSanitizer();
+await connect();
 
 // Without ?demo: the login screen, and the answers of a login by the browser.
 if (part("plain")) await plain();
@@ -209,7 +215,7 @@ else if (part("held-keys")) info("the held keys check needs a session page URL: 
 // The whole run: no error on the console, no request that failed without a reason, nothing private in either.
 await wholeRun();
 
-ws.close();
+disconnect();
 const failed = results.filter((r) => !r.pass).length;
 console.log(`${results.length - failed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

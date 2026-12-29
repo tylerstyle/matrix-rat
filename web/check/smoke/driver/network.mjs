@@ -27,13 +27,15 @@ export const roomOf = (pathname) => {
   const m = /^\/_matrix\/client\/v3\/rooms\/([^/]+)\//.exec(pathname);
   return m ? decodeURIComponent(m[1]) : null;
 };
-const plainFetch = globalThis.fetch;
-globalThis.fetch = (input, init) => {
-  const pathname = new URL(typeof input === "string" || input instanceof URL ? input : input.url).pathname;
-  const room = /\/(?:leave|kick|ban)$/.test(pathname) ? roomOf(pathname) : null;
-  if (room !== null) leftRooms.add(room);
-  return plainFetch(input, init);
-};
+export function noteLeftRooms() {
+  const plainFetch = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const pathname = new URL(typeof input === "string" || input instanceof URL ? input : input.url).pathname;
+    const room = /\/(?:leave|kick|ban)$/.test(pathname) ? roomOf(pathname) : null;
+    if (room !== null) leftRooms.add(room);
+    return plainFetch(input, init);
+  };
+}
 
 // Redacts Matrix identifiers (user, room, alias, event, session, device, media IDs) from
 // browser network-error paths before they are logged or stored.
@@ -87,7 +89,7 @@ export function mediaOf(pathname) {
 // it on): only its media are asked about at the end.
 export const sessionOrigin = sessionUrl ? new URL(sessionUrl).origin : null;
 // Self-test for `sanitizeNetworkPath`: representative Matrix paths must never print IDs.
-{
+export function checkPathSanitizer() {
   const cases = [
     ["/_matrix/client/v3/join/!secretRoom:localhost", ["secretRoom", "localhost"]],
     ["/_matrix/client/v3/join/%23secretAlias%3Alocalhost", ["secretAlias", "localhost"]],

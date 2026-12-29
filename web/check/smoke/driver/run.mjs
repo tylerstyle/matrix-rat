@@ -4,7 +4,8 @@
 
 import { LookedFor } from "../../looked-for.mjs";
 
-export const [pageUrl, debugPort, shotsArg, sessionUrl] = process.argv.slice(2);
+export const [pageUrl, , , sessionUrl] = process.argv.slice(2);
+const [, debugPort, shotsArg] = process.argv.slice(2);
 export const shots = shotsArg || "";
 export const fixturesDir = process.env.SMOKE_FIXTURES || "";
 export const downloadsDir = process.env.SMOKE_DOWNLOADS || "";
@@ -51,7 +52,6 @@ export function watch(what) {
   }, 480000);
   watchdog.unref();
 }
-watch("the check's start");
 
 // SMOKE_ONLY=<part[,part...]>: one or more comma-separated parts (plain, leftovers, old-logins, demo,
 // emoji-tap, gif-browser, touch, keybar, viewport, field, kb, desktop-typing, doctor, framed, scheme, session,
