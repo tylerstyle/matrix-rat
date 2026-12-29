@@ -109,8 +109,8 @@ impl Shell {
             close_watcher_seq: _,
             close_watcher_failed: _,
             overlay_history: _,
-            // What a session's end leaves in it is the end itself; a page that has stopped
-            // does none of it (`drain`).
+            // Empty when a session ends (`run_matrix_batch`), but for what the end itself has put
+            // there: a sound that stopped. A page that has stopped empties it (`drain`).
             queue: _,
 
             // The page's own, whoever is logged in: what it is drawing and how large.
