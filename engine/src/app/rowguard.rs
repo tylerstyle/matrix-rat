@@ -6,6 +6,7 @@ use super::*;
 use crate::manage::SettingSubview;
 use crate::rowguard::{JUST_CHANGED, RowGuard};
 use crate::saved::Stage;
+use crate::ui::hit::HitId;
 
 impl App {
     /// What guards the rows of the open list, and which of them the highlight is on.
@@ -110,14 +111,16 @@ mod tests {
     };
     use crate::manage::{InfoPopup, InfoRow, OnTop, RoomSetting, SettingSubview};
     use crate::matrix::{
-        ManageCmd, ManageEvent, MatrixHandle, RoomCategory, RoomDetails, RoomImagePackInfo,
-        RoomKnockRequest, RoomSettingsPower, RoomSummary, SpaceChild, SpaceDetails,
+        ManageCmd, ManageEvent, MatrixEvent, MatrixHandle, RoomCategory, RoomDetails,
+        RoomImagePackInfo, RoomKnockRequest, RoomSettingsPower, RoomSummary, SpaceChild,
+        SpaceDetails,
     };
     use crate::model::PinnedMessage;
     use crate::rowguard::JUST_CHANGED;
     use crate::saved::SavedItem;
     use crate::time::given::GivenClock;
     use crate::ui;
+    use crate::ui::hit::HitId;
     use crate::verify::GUARD;
 
     const ROOM: &str = "!rats:example.org";
