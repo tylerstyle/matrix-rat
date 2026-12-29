@@ -1715,9 +1715,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 // Every other program (converting a video, transcribing, a summary) is not
                 // given up: it stops with us and goes on when we are back.
                 crate::child::hold_programs(true);
-                crate::audio::hold_programs(true);
                 let suspended = suspend(&mut terminal);
-                crate::audio::hold_programs(false);
                 crate::child::hold_programs(false);
                 suspended?;
                 app.terminal_is_back();

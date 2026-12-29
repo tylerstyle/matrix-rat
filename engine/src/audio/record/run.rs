@@ -14,8 +14,8 @@ use super::{
     is_ogg_opus,
 };
 use crate::audio::TempAudio;
-use crate::audio::child::Group;
 use crate::audio::recorder::Tool;
+use crate::child::Group;
 
 /// The app hears of the running time and the level this often.
 const REPORT_STEP: Duration = Duration::from_millis(250);
@@ -333,11 +333,11 @@ mod tests {
     use super::*;
     use crate::audio::record::tests::HEAD;
     use crate::audio::tests::Dir;
+    use crate::child::testing::{WAIT, ended, noted, notes_its_number, number, reaped};
     use std::ffi::OsString;
     use std::path::Path;
     use tokio::sync::mpsc::unbounded_channel;
 
-    const WAIT: Duration = Duration::from_secs(10);
     /// One second of the stand-in capture's sound: `y` and a line's end, which as a
     /// sample is 2681 of 32767, 48000 times.
     const SECOND: usize = 96_000;
@@ -345,10 +345,8 @@ mod tests {
     /// A stand-in program that is a shell script, read by `sh`: it notes its process
     /// number in `dir` as `<name>.pid`, then does `body`.
     fn tool(dir: &Dir, name: &str, body: &str) -> Tool {
-        let at = dir.0.display();
-        let script = format!(
-            "echo $$ > '{at}/{name}.new' && mv '{at}/{name}.new' '{at}/{name}.pid'\n{body}\n"
-        );
+        let noted = notes_its_number(&dir.0.join(format!("{name}.pid")));
+        let script = format!("{noted}\n{body}\n");
         let file = dir.file(&format!("{name}.sh"), &script, 0o644);
         Tool::new(PathBuf::from("/bin/sh"), vec![OsString::from(file)])
     }
@@ -434,40 +432,6 @@ mod tests {
             self.task.await.unwrap();
             (last, self.folder)
         }
-    }
-
-    /// The number in the file at `path`, if it is there now.
-    fn noted(path: &Path) -> Option<libc::pid_t> {
-        std::fs::read_to_string(path).ok()?.trim().parse().ok()
-    }
-
-    /// The number in the file at `path`, once it is there.
-    async fn number(path: &Path) -> libc::pid_t {
-        let wait = async {
-            loop {
-                if let Some(number) = noted(path) {
-                    return number;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(WAIT, wait)
-            .await
-            .expect("the program started")
-    }
-
-    /// Whether a process runs: it is there and not a zombie waiting to be reaped.
-    fn alive(pid: libc::pid_t) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-            stat.rsplit_once(')')
-                .and_then(|(_, rest)| rest.trim_start().chars().next())
-                .is_some_and(|state| !matches!(state, 'Z' | 'X'))
-        })
-    }
-
-    /// Whether no process has this number any more, not even a zombie.
-    fn reaped(pid: libc::pid_t) -> bool {
-        !Path::new(&format!("/proc/{pid}")).exists()
     }
 
     async fn both(dir: &Dir) -> (libc::pid_t, libc::pid_t) {
@@ -618,14 +582,7 @@ mod tests {
         let (first, second) = both(&dir).await;
         session.task.abort();
         assert!(session.task.await.unwrap_err().is_cancelled());
-        let gone = async {
-            while alive(first) || alive(second) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(WAIT, gone)
-            .await
-            .expect("both are gone");
+        assert!(ended(first).await && ended(second).await, "both are gone");
         assert!(kept(&session.folder).is_empty());
     }
 
@@ -789,17 +746,6 @@ mod tests {
         assert!(kept(&folder).is_empty());
     }
 
-    /// Waits until the process whose number is in `path` runs no more.
-    async fn gone(path: &Path) {
-        let pid = number(path).await;
-        let wait = async {
-            while alive(pid) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(WAIT, wait).await.expect("it is gone");
-    }
-
     #[tokio::test]
     async fn what_a_failing_encoder_started_does_not_stay_behind() {
         let dir = Dir::new("record-encoder-child");
@@ -816,7 +762,7 @@ mod tests {
         );
         let (last, _folder) = session.end().await;
         assert_eq!(failure(last), Failure::Encoder);
-        gone(&dir.0.join("left.pid")).await;
+        assert!(ended(number(&dir.0.join("left.pid")).await).await);
     }
 
     #[tokio::test]
