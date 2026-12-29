@@ -8,7 +8,7 @@ use matrix_sdk_base::crypto::AttachmentEncryptor;
 
 use super::*;
 use crate::locks::lock_or_recover;
-use crate::matrix::media::decrypt_media;
+use crate::matrix::media::decrypt::decrypt_media;
 
 const LIMIT: u64 = 100_000_000;
 const IDLE: Duration = Duration::from_secs(30);
