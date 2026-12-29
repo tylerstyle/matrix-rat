@@ -34,16 +34,14 @@ async fn commands_left_running_end_with_the_session() {
         space_service,
     );
     let (held, released) = tokio::sync::oneshot::channel::<()>();
-    manager.spawn_guarded_task(
+    manager.answer(
         "manage::test_hold",
         Limit::asks(TASK_BUDGET),
+        |result| ManageEvent::Opened { request: 1, result },
+        "unexpected",
         async move {
             let _held = held;
-            std::future::pending::<()>().await;
-        },
-        ManageEvent::Opened {
-            request: 1,
-            result: Err("unexpected".to_owned()),
+            std::future::pending::<Result<String, Failed>>().await
         },
     );
     // Opening and closing the room info view leave it running: what was started on
@@ -69,10 +67,9 @@ async fn commands_left_running_end_with_the_session() {
     assert!(outcome.is_err(), "it ended without finishing");
 }
 
-/// A panic inside a `Manager::spawn_guarded_task` delivers its fallback
-/// `ManageEvent` so modal `busy` state clears instead of spinning forever.
+/// The popup that waits for a command is told when the command panics.
 #[tokio::test]
-async fn panicking_manage_task_delivers_fallback_event() {
+async fn a_command_that_panics_is_answered_with_its_failure() {
     let client = crate::matrix::left::testing::Server::default()
         .client()
         .await;
@@ -90,16 +87,15 @@ async fn panicking_manage_task_delivers_fallback_event() {
         Arc::new(Notify::new()),
         space_service,
     );
-    manager.spawn_guarded_task(
+    manager.answer(
         "manage::join",
         Limit::changes(TASK_BUDGET, "you joined the room"),
-        async {
-            panic!("synthetic manage join panic");
-        },
-        ManageEvent::Opened {
+        |result| ManageEvent::Opened {
             request: 55,
-            result: Err("Could not join the room.".to_owned()),
+            result,
         },
+        "Could not join the room.",
+        async { panic!("a secret name") as Result<String, Failed> },
     );
     let ev = tokio::time::timeout(Duration::from_secs(2), received.recv())
         .await
@@ -109,8 +105,8 @@ async fn panicking_manage_task_delivers_fallback_event() {
         ev,
         MatrixEvent::Manage(ManageEvent::Opened {
             request: 55,
-            result: Err(_),
-        })
+            result: Err(text),
+        }) if text == "Could not join the room."
     ));
 }
 
@@ -147,14 +143,15 @@ async fn a_command_that_runs_out_of_its_budget_is_told_in_time() {
             "It is not known whether the chat was started: the server did not answer in time",
         ),
     ] {
-        manager.spawn_guarded_task(
+        manager.answer(
             "manage::direct_chat",
             limit,
-            std::future::pending(),
-            ManageEvent::Opened {
+            |result| ManageEvent::Opened {
                 request: 56,
-                result: Err("Could not open the chat.".to_owned()),
+                result,
             },
+            "Could not open the chat.",
+            std::future::pending::<Result<String, Failed>>(),
         );
         let event = tokio::time::timeout(Duration::from_secs(5), received.recv())
             .await

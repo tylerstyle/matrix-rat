@@ -24,9 +24,8 @@ use matrix_sdk::{Client, Room, RoomState};
 use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::spaces::SpaceFilter;
 
-use super::MatrixEvent;
 use super::left::LeftRooms;
-use super::manage::{Failed, Limit, ManageEvent, STEPS, TASK_BUDGET, failed};
+use super::manage::{Failed, Limit, STEPS, failed};
 use crate::rt;
 use crate::text::{sanitize, sanitize_line, truncate};
 use crate::time::Instant;
@@ -407,50 +406,11 @@ impl SpaceEdit {
     }
 }
 
-/// How long making a space, and changing what is in one, may take.
-pub(super) const CREATING: Limit = Limit::changes(TASK_BUDGET, "the space was created");
+/// How long changing what is in a space may take.
 pub(super) const EDITING: Limit = Limit::changes(STEPS, "the space was changed");
 
-/// Creates the space and tells who asked which it is, or why there is none.
-pub(super) async fn answer_create(
-    client: Client,
-    events: crate::matrix::MatrixEventTx,
-    request: u64,
-    name: String,
-    topic: Option<String>,
-    alias: Option<String>,
-) {
-    let result = create_space(&client, name, topic, alias).await;
-    let _ = events.send(MatrixEvent::Manage(ManageEvent::SpaceCreated {
-        request,
-        result: result.map_err(|err| CREATING.told(err)),
-    }));
-}
-
-/// Changes the space and tells who asked how it went. The open info of the space is
-/// not asked to look again here: the store has the change only with the next sync,
-/// whose `m.space.child` event does that.
-pub(super) async fn answer_edit(
-    client: Client,
-    left: LeftRooms,
-    events: crate::matrix::MatrixEventTx,
-    request: u64,
-    space_id: String,
-    child_id: String,
-    edit: SpaceEdit,
-) {
-    let result = edit_space(&client, &left, &space_id, &child_id, edit).await;
-    let _ = events.send(MatrixEvent::Manage(ManageEvent::SpaceEdited {
-        request,
-        space_id,
-        child_id,
-        edit,
-        result: result.map_err(|err| EDITING.told(err)),
-    }));
-}
-
 /// A space: public with an address, or by invitation. Its id, or what went wrong.
-async fn create_space(
+pub(super) async fn create_space(
     client: &Client,
     name: String,
     topic: Option<String>,
@@ -498,7 +458,7 @@ async fn until(late: Pin<&mut impl Future<Output = ()>>, extra: impl Future<Outp
 
 /// A space or room left here can look joined while it is not (see `super::left`):
 /// `left` tells those apart.
-async fn edit_space(
+pub(super) async fn edit_space(
     client: &Client,
     left: &LeftRooms,
     space_id: &str,
@@ -669,7 +629,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::matrix::{ManageCmd, MatrixCmd, MatrixEvent, RoomDetails, spawn};
+    use crate::matrix::{ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, RoomDetails, spawn};
     use crate::paths::Paths;
 
     #[test]
