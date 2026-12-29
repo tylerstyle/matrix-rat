@@ -158,7 +158,7 @@ async fn afterwards<R>(label: &'static str, missed: R, step: impl Future<Output 
 
 /// Has the SDK make a recovery key: a new secret storage key, with every secret of this device
 /// stored under it, and for the first one the key backup. Only if the server does not have it, or
-/// cannot be asked, there is none.
+/// does not say, there is none.
 async fn key_on_server(client: &Client, which: Which) -> Result<RecoveryKey, RecoveryOutcome> {
     let key = SecretStorageKey::new();
     let making = async {
@@ -184,25 +184,34 @@ async fn key_on_server(client: &Client, which: Which) -> Result<RecoveryKey, Rec
         })
     };
     let made = caught_within("recovery::make_key", MANY_REQUESTS, missed, making).await;
-    if matches!(made, Err(RecoveryOutcome::Failed(_))) && is_the_accounts(client, &key).await {
+    if !matches!(made, Err(RecoveryOutcome::Failed(_))) {
+        return made;
+    }
+    match is_the_accounts(client, &key).await {
         // The SDK names the key as the account's last of all, once every secret is under it. What
         // failed after that was only a look at what there is now.
-        tracing::warn!("the server has the new recovery key all the same");
-        return Ok(RecoveryKey::new(key.to_base58()));
+        Some(true) => {
+            tracing::warn!("the server has the new recovery key all the same");
+            Ok(RecoveryKey::new(key.to_base58()))
+        }
+        Some(false) => made,
+        // "Could not" would say more than is known.
+        None => Err(RecoveryOutcome::Failed(format!(
+            "It is not known whether {}: the server could not be asked",
+            which.done()
+        ))),
     }
-    made
 }
 
-/// Whether `key` is what the account's recovery opens with, as far as the server says so.
-async fn is_the_accounts(client: &Client, key: &SecretStorageKey) -> bool {
+/// Whether `key` is what the account's recovery opens with. `None`: the server did not say.
+async fn is_the_accounts(client: &Client, key: &SecretStorageKey) -> Option<bool> {
     let asking = async {
         let storage = client.encryption().secret_storage();
-        let named = storage.fetch_default_key_id().await.ok().flatten();
-        named
-            .and_then(|named| named.deserialize().ok())
-            .is_some_and(|named| named.key_id == key.key_id())
+        let named = storage.fetch_default_key_id().await.ok()?;
+        let named = named.and_then(|named| named.deserialize().ok());
+        Some(named.is_some_and(|named| named.key_id == key.key_id()))
     };
-    caught_within("recovery::which_key", BOTH_TRIES, |_| false, asking).await
+    caught_within("recovery::which_key", BOTH_TRIES, |_| None, asking).await
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -321,6 +330,27 @@ mod tests {
                     "{why}"
                 );
             }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The server took the key and says nothing from then on. "Could not make one" would have the
+    /// user rely on the old key, which is not the account's any more.
+    #[tokio::test]
+    async fn a_key_is_not_told_as_refused_where_the_server_does_not_say() {
+        let (_server, client) = account(|request, there| {
+            if is(request, "PUT", DEFAULT_KEY) {
+                return Some(Reply::Status(400, error("M_UNKNOWN")));
+            }
+            let asks = there && is(request, "GET", DEFAULT_KEY);
+            asks.then(|| Reply::Status(403, error("M_FORBIDDEN")))
+        })
+        .await;
+        match another(&client).await {
+            RecoveryOutcome::Failed(why) => assert_eq!(
+                why,
+                "It is not known whether a new recovery key was made: the server could not be asked"
+            ),
             other => panic!("{other:?}"),
         }
     }
