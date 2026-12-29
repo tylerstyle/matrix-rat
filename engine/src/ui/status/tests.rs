@@ -29,6 +29,10 @@ fn drawn(app: &mut App, width: u16, words: &str) -> Option<u16> {
 fn recording(platform: Platform) -> (App, tokio::sync::mpsc::UnboundedReceiver<RecordControl>) {
     let mut app = App::demo();
     app.platform = platform;
+    // In the browser this would stand beside the time, and going there ends the recording, too.
+    for room in &mut app.rooms {
+        (room.mentions, room.mention) = (0, false);
+    }
     let asked = app.start_test_recording(Duration::from_secs(7));
     (app, asked)
 }
