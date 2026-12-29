@@ -63,9 +63,9 @@ by itself.
 
 Switch on **Settings → Record voice messages** first. The browser asks for the microphone at your first recording.
 
-Start and stop with 🎤 in the message box, `Alt-M`, or `Rec` on a phone's key bar. The recording waits in the message box: listen to it
-(`Alt-L`), send it (`Enter`), or throw it away (`✕`). It stops by itself after 10 minutes, or when you switch to another tab or app. What
-was recorded until then waits in the message box.
+Start and stop with 🎤 in the message box, `Alt-M`, or `Rec` on a phone's key bar. A click on the running time at the bottom stops, too.
+The recording waits in the message box: listen to it (`Alt-L`), send it (`Enter`), or throw it away (`✕`). It stops by itself after 10
+minutes, or when you switch to another tab or app. What was recorded until then waits in the message box.
 
 ## Sending files
 

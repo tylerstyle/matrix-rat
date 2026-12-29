@@ -445,7 +445,8 @@ are not played in the app: save them with `s`, or open them in your system's pla
 ### Recording
 
 `Alt-M`, or a click on 🎤 in the message box, starts, and the same again stops. You can also hold the 🎤 down
-while you speak.
+while you speak. A click on the running time at the bottom of the screen stops, too, in the terminal if that is wider
+than 80 columns.
 
 **Nothing is sent by itself.** The recording waits above the message box. `Alt-L` plays it to you, `Enter`
 sends it, `✕` throws it away. `Esc` while you record throws it away, too.
