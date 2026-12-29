@@ -57,8 +57,12 @@ impl App {
         let mut moved = Vec::new();
         for at in self.hits.messages() {
             let now = before.get(at).and_then(|was| {
+                let by_id = same_timeline && !was.id.is_empty();
+                if !by_id && was.item.is_none() {
+                    return None;
+                }
                 let same = |message: &Message| {
-                    (same_timeline && !was.id.is_empty() && message.id == was.id)
+                    (by_id && message.id == was.id)
                         || (was.item.is_some() && message.item == was.item)
                 };
                 at.checked_add_signed(shift)
@@ -137,10 +141,11 @@ mod tests {
     use ratatui::backend::TestBackend;
     use tokio::sync::mpsc::UnboundedReceiver;
 
+    use super::super::global_search::PendingJump;
     use super::super::samples::room;
     use super::super::*;
     use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-    use crate::matrix::{MatrixHandle, RoomCategory, RoomSummary};
+    use crate::matrix::{DetachedTimeline, MatrixHandle, RoomCategory, RoomSummary};
     use crate::ui;
 
     struct Seat {
@@ -306,6 +311,55 @@ mod tests {
         assert_eq!(line(&seat.app), Some(1));
         seat.click("third");
         assert_eq!(seat.selected(), Some("third"));
+    }
+
+    /// Each timeline gives its messages ids of its own: in another one, the id of the message
+    /// that is seen may be a neighbour's. There the event tells them apart, for the room's
+    /// messages read anew and for a jump to a message.
+    #[test]
+    fn a_click_is_right_also_where_the_ids_of_the_messages_are_new() {
+        let renamed = |id: &str, message: Message| Message {
+            id: id.into(),
+            ..message
+        };
+        for jump in [false, true] {
+            let mut seat = Seat::new(vec![
+                said("1", "first"),
+                said("2", "second"),
+                said("3", "third"),
+            ]);
+            let generation = seat.app.allocate_gen();
+            if jump {
+                seat.app.pending_jump = Some(PendingJump {
+                    generation,
+                    room_id: "!Alpha".into(),
+                    event_id: "$ev3".into(),
+                    thread_root: None,
+                });
+            } else {
+                seat.app.generation = generation;
+            }
+            seat.app.on_matrix(MatrixEvent::Timeline {
+                room_id: "!Alpha".into(),
+                generation,
+                messages: vec![
+                    renamed("1", said("8", "older")),
+                    renamed("2", said("9", "old")),
+                    renamed("3", said("1", "first")),
+                    renamed("4", said("2", "second")),
+                    renamed("5", said("3", "third")),
+                ],
+                reached_start: true,
+                detached: jump.then(|| DetachedTimeline {
+                    target_event: "$ev3".into(),
+                    thread_root: None,
+                    reached_end: false,
+                }),
+            });
+            assert!(seat.app.pending_jump.is_none());
+            seat.click("second");
+            assert_eq!(seat.selected(), Some("second"), "a jump: {jump}");
+        }
     }
 
     /// Several changes before one frame: each is followed from where the one before it led.
