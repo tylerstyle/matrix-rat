@@ -118,7 +118,7 @@ async fn what_goes_with_the_first_file_goes_with_the_next_if_that_is_taken_out()
     let files = [FILES[0], FILES[1]].map(|name| bytes(name, "text/plain", b"notes").into());
     let command = sends_these(1, files.into(), Some(BOBS));
     stage.timelines.handle_in_session(command).await;
-    is_asked_for(&stage, "bobs").await;
+    is_asked_for(&stage, "bobs", 1).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(is_taken_out(&mut stage, 1, 0).await);
     fence.disarm_write_fence();
@@ -127,30 +127,40 @@ async fn what_goes_with_the_first_file_goes_with_the_next_if_that_is_taken_out()
     assert_eq!(went[0]["m.relates_to"]["m.in_reply_to"]["event_id"], BOBS);
 }
 
-/// The server was asked for a message with `id` in its number.
-async fn is_asked_for(stage: &Stage, id: &str) {
+/// The server was asked so many `times` for a message with `id` in its number.
+async fn is_asked_for(stage: &Stage, id: &str, times: usize) {
     let asks = async {
-        let is_it = |request: &fake::Request| request.path.contains(id);
-        while !stage.server.requests().iter().any(is_it) {
+        let is_it = |request: &&fake::Request| request.path.contains(id);
+        while stage.server.requests().iter().filter(is_it).count() < times {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
     in_time("the message is asked for", asks).await;
 }
 
-/// The message that is answered never comes from the server. The file is ready by then.
+/// The message that is answered never comes from the server. The file is ready by then. What is next
+/// goes on at once: another message, or the next file, which now needs what is answered.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_is_taken_out_while_the_message_that_it_answers_is_loaded() {
-    let mut stage = Stage::open().await;
-    let notes = bytes(FILES[0], "text/plain", b"notes").into();
-    let command = sends_these(1, vec![notes], Some(NEVER));
-    stage.timelines.handle_in_session(command).await;
-    stage.timelines.handle_in_session(says(THEN)).await;
-    is_asked_for(&stage, "never").await;
-    assert!(is_taken_out(&mut stage, 1, 0).await);
-    let went = stage.took_no_more_than(1);
-    let went = tokio::time::timeout(Duration::from_secs(5), went).await;
-    assert_eq!(went.expect("at once")[0]["body"], THEN);
+    for files in [1, 2] {
+        let mut stage = Stage::open().await;
+        let notes = FILES[..files].iter();
+        let notes = notes.map(|name| bytes(name, "text/plain", b"notes").into());
+        let command = sends_these(1, notes.collect(), Some(NEVER));
+        stage.timelines.handle_in_session(command).await;
+        stage.timelines.handle_in_session(says(THEN)).await;
+        is_asked_for(&stage, "never", 1).await;
+        assert!(is_taken_out(&mut stage, 1, 0).await);
+        // (The server has ten seconds for such a message.)
+        let at_once = Duration::from_secs(5);
+        if files == 1 {
+            let went = tokio::time::timeout(at_once, stage.took_no_more_than(1)).await;
+            assert_eq!(went.expect("at once")[0]["body"], THEN);
+        } else {
+            let next = is_asked_for(&stage, "never", 2);
+            tokio::time::timeout(at_once, next).await.expect("at once");
+        }
+    }
 }
 
 /// Two pictures are looked at before one of them goes, and then made ready one after the other. The
@@ -201,17 +211,9 @@ async fn first_taken_out_after(pieces: usize) -> Option<bool> {
     stage.sends(true).await;
     let left = &PICTURES[usize::from(told[0])..];
     let went = stage.took_no_more_than(left.len()).await;
-    let went: Vec<&str> = went
-        .iter()
-        .map(|sent| {
-            assert_eq!(
-                sent.get("body").unwrap() == CAPTION,
-                sent["filename"] == left[0]
-            );
-            let name = sent.get("filename").unwrap_or(&sent["body"]);
-            name.as_str().unwrap()
-        })
-        .collect();
+    let went: Vec<String> = went.iter().map(says_what).collect();
+    let mut left: Vec<String> = left.iter().map(ToString::to_string).collect();
+    left[0] = format!("{}: {CAPTION}", left[0]);
     assert_eq!(went, left, "{pieces}");
     Some(told[0])
 }
