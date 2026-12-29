@@ -7,34 +7,15 @@ use crate::devices::{
     check_passphrase, key_file_path, label, no_recovery_key_reason, wants_recovery_key,
 };
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::{EditKeys, LineEdit};
+use crate::lineedit::LineEdit;
 use crate::matrix::{
     DeviceTrust, DevicesCmd, DevicesEvent, MatrixCmd, Retried, SessionTrust, SignOutOutcome,
     VerifyCmd,
 };
 use crate::modal::{Modal, RecoveryForm};
 use crate::model::{ItemRef, MsgKind};
+use crate::ui::hit::InputTarget;
 use crate::verify::{Standing, VerifyPopup, keys_missing};
-
-/// A pasted recovery key as its field, which has one line, takes it. Copied from where it
-/// was wrapped it comes in several, and the space between its groups means nothing: they
-/// are put together. One that came on a single line stays as it is. The copy is wiped, and
-/// its buffer never grows (that would leave part of the key behind).
-fn key_on_one_line(raw: &str) -> zeroize::Zeroizing<String> {
-    let lines = || {
-        raw.split(['\n', '\r'])
-            .filter(|line| !line.trim().is_empty())
-    };
-    let wrapped = lines().nth(1).is_some();
-    let mut key = zeroize::Zeroizing::new(String::with_capacity(raw.len()));
-    for line in lines() {
-        if !key.is_empty() {
-            key.push(' ');
-        }
-        key.push_str(if wrapped { line.trim() } else { line });
-    }
-    key
-}
 
 impl App {
     /// There is an account to ask; says so if not.
@@ -359,9 +340,7 @@ impl App {
                     _ if rename.request.is_some() => None,
                     KeyCode::Enter => Some(Click::Confirm),
                     _ => {
-                        if rename.name.handle_key(code, mods, EditKeys::FULL).changed() {
-                            rename.error = None;
-                        }
+                        self.type_in(InputTarget::Devices(0), code, mods);
                         None
                     }
                 }
@@ -375,11 +354,7 @@ impl App {
                     _ if sign_out.request.is_some() => None,
                     KeyCode::Enter if sign_out.typing() => Some(Click::Confirm),
                     _ if sign_out.typing() => {
-                        if let Some(password) = &mut sign_out.password
-                            && password.handle_key(code, mods, EditKeys::FULL).changed()
-                        {
-                            sign_out.error = None;
-                        }
+                        self.type_in(InputTarget::Devices(0), code, mods);
                         None
                     }
                     KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
@@ -833,283 +808,12 @@ impl App {
             KeyCode::Enter => Some(Click::Confirm),
             _ => {
                 let slot = *focus;
-                let typed = |field: Option<&mut LineEdit>| {
-                    field
-                        .is_some_and(|field| field.handle_key(code, mods, EditKeys::FULL).changed())
-                };
-                #[warn(clippy::wildcard_enum_match_arm)]
-                match &mut popup.stage {
-                    KeysStage::Export(form) => {
-                        if typed(form.field_mut(slot)) {
-                            form.error = None;
-                        }
-                    }
-                    KeysStage::Import(form) => {
-                        if typed(form.field_mut(slot)) {
-                            form.error = None;
-                        }
-                    }
-                    KeysStage::Status
-                    | KeysStage::SetUp(_)
-                    | KeysStage::Key(_)
-                    | KeysStage::Catch(_) => {}
-                }
+                self.type_in(InputTarget::Devices(slot), code, mods);
                 None
             }
         };
         if let Some(click) = click {
             self.devices_click(click);
-        }
-    }
-
-    /// A click into one of the text fields of the two popups (`rel_col`: where in its
-    /// value; `None` on its label).
-    pub(super) fn click_devices_field(&mut self, slot: usize, rel_col: Option<usize>) {
-        if let Some(digits) = self.qr_login_mut().and_then(|qr| qr.digits_mut()) {
-            if let Some(col) = rel_col {
-                digits.field.place(col, false);
-            }
-            return;
-        }
-        match &mut self.modal {
-            Some(Modal::Sessions(popup)) => match &mut popup.stage {
-                SessionStage::Rename(rename) if rename.request.is_none() => {
-                    if let Some(col) = rel_col {
-                        rename.name.place(col, false);
-                    }
-                }
-                SessionStage::SignOut(sign_out) if sign_out.typing() => {
-                    if let Some(password) = &mut sign_out.password
-                        && let Some(col) = rel_col
-                    {
-                        password.place(col, true);
-                    }
-                }
-                SessionStage::Grant(grant) => {
-                    if let Some(digits) = grant.digits_mut()
-                        && let Some(col) = rel_col
-                    {
-                        digits.field.place(col, false);
-                    }
-                }
-                SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => {}
-            },
-            Some(Modal::Keys(popup)) => match &mut popup.stage {
-                KeysStage::Export(form)
-                    if form.request.is_none() && self.fs_queries.export_stat.is_none() =>
-                {
-                    if let Some(field) = form.field_mut(slot) {
-                        if let Some(col) = rel_col {
-                            field.place(col, slot > 0);
-                        }
-                        form.focus = slot;
-                    }
-                }
-                KeysStage::Import(form)
-                    if form.request.is_none() && self.fs_queries.import_stat.is_none() =>
-                {
-                    if let Some(field) = form.field_mut(slot) {
-                        if let Some(col) = rel_col {
-                            field.place(col, slot > 0);
-                        }
-                        form.focus = slot;
-                    }
-                }
-                KeysStage::SetUp(form) => {
-                    if let Some(password) = form.password_mut()
-                        && let Some(col) = rel_col
-                    {
-                        password.place(col, true);
-                    }
-                }
-                KeysStage::Catch(form) => {
-                    if let Some(field) = form.field_mut()
-                        && let Some(col) = rel_col
-                    {
-                        field.place(col, false);
-                    }
-                }
-                KeysStage::Key(shown) => {
-                    if let Some(save) = &mut shown.save
-                        && save.request.is_none()
-                    {
-                        if let Some(col) = rel_col {
-                            save.path.place(col, false);
-                        }
-                        save.focus = 0;
-                    }
-                }
-                KeysStage::Status | KeysStage::Export(_) | KeysStage::Import(_) => {}
-            },
-            _ => {}
-        }
-    }
-
-    /// A paste into the secret field that has the focus, if one has: a password, a
-    /// passphrase, the recovery key, in whichever popup. It goes in as it came (its
-    /// first line that is not empty, with every space; of a recovery key all lines, see
-    /// [`key_on_one_line`]), not by the way of other pastes, which trim and copy. True if
-    /// it was taken; the caller then wipes its copy of the text.
-    pub(super) fn paste_secret(&mut self, raw: &str) -> bool {
-        let mut recovery_key = false;
-        let field = match &mut self.modal {
-            Some(Modal::Login(form)) if form.busy.is_none() => {
-                form.field_mut().filter(|field| field.is_secret())
-            }
-            Some(Modal::Recovery(form)) if !form.busy => {
-                recovery_key = true;
-                Some(&mut form.key)
-            }
-            Some(Modal::Verify(popup)) if popup.field_focused && popup.has_field(&self.verify) => {
-                popup.password.as_mut()
-            }
-            Some(Modal::Sessions(popup)) => match &mut popup.stage {
-                SessionStage::SignOut(sign_out) if sign_out.typing() => sign_out.password.as_mut(),
-                SessionStage::List
-                | SessionStage::Rename(_)
-                | SessionStage::SignOut(_)
-                | SessionStage::Grant(_) => None,
-            },
-            Some(Modal::Keys(popup)) => match &mut popup.stage {
-                KeysStage::Export(form)
-                    if form.request.is_none()
-                        && self.fs_queries.export_stat.is_none()
-                        && form.focus > 0 =>
-                {
-                    let slot = form.focus;
-                    form.field_mut(slot)
-                }
-                KeysStage::Import(form)
-                    if form.request.is_none()
-                        && self.fs_queries.import_stat.is_none()
-                        && form.focus == 1 =>
-                {
-                    Some(&mut form.passphrase)
-                }
-                KeysStage::SetUp(form) => form.password_mut(),
-                KeysStage::Catch(form) => {
-                    recovery_key = true;
-                    form.field_mut()
-                }
-                KeysStage::Status
-                | KeysStage::Export(_)
-                | KeysStage::Import(_)
-                | KeysStage::Key(_) => None,
-            },
-            _ => None,
-        };
-        let Some(field) = field.filter(|field| field.is_secret()) else {
-            return false;
-        };
-        let outcome = if recovery_key {
-            field.paste(&key_on_one_line(raw))
-        } else {
-            // One copied with an empty line before it is what was meant, not nothing.
-            field.paste(raw.trim_start_matches(['\n', '\r']))
-        };
-        // What was said of the last try goes, as with typing: not where nothing was put in.
-        if outcome.changed() {
-            match &mut self.modal {
-                Some(Modal::Login(form)) => form.clear_attempt_error(),
-                Some(Modal::Sessions(popup)) => {
-                    if let SessionStage::SignOut(sign_out) = &mut popup.stage {
-                        sign_out.error = None;
-                    }
-                }
-                Some(Modal::Keys(popup)) => match &mut popup.stage {
-                    KeysStage::Export(form) => form.error = None,
-                    KeysStage::Import(form) => form.error = None,
-                    KeysStage::SetUp(form) => {
-                        if let crate::recovery::SetUpStep::Password { rejected, .. } =
-                            &mut form.step
-                        {
-                            *rejected = false;
-                        }
-                    }
-                    KeysStage::Catch(form) => form.typed(),
-                    KeysStage::Status | KeysStage::Key(_) => {}
-                },
-                _ => {}
-            }
-        }
-        self.dirty = true;
-        true
-    }
-
-    /// A paste into one of the two popups that is not a secret (those go through
-    /// [`App::paste_secret`]). A file dropped on the terminal arrives as a paste of
-    /// its path: in the import form's file field that names the key file.
-    pub(super) fn on_devices_paste(&mut self, text: &str, first_line: &str) {
-        match &mut self.modal {
-            Some(Modal::Sessions(popup)) => match &mut popup.stage {
-                SessionStage::Rename(rename) if rename.request.is_none() => {
-                    if rename.name.paste(first_line).changed() {
-                        rename.error = None;
-                    }
-                }
-                SessionStage::Grant(grant) => {
-                    if let Some(digits) = grant.digits_mut() {
-                        digits.edit(|field| field.paste(first_line));
-                    }
-                }
-                SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => {}
-            },
-            Some(Modal::Keys(popup)) => match &mut popup.stage {
-                KeysStage::Export(form)
-                    if form.request.is_none()
-                        && self.fs_queries.export_stat.is_none()
-                        && form.focus == 0 =>
-                {
-                    form.path.paste(first_line);
-                    form.error = None;
-                }
-                KeysStage::Import(form)
-                    if form.request.is_none()
-                        && self.fs_queries.import_stat.is_none()
-                        && form.focus == 0 =>
-                {
-                    if !self.platform.is_browser() && crate::upload::looks_like_dropped_paths(text)
-                    {
-                        let snapshot = form.path.as_str().to_owned();
-                        form.error = None;
-                        let id = self.fs_queries.alloc_id();
-                        self.fs_queries.drop_single_file = Some(super::fs_query::PendingDropFile {
-                            id,
-                            started_at: crate::time::Instant::now(),
-                            modal_gen: self.modal_gen,
-                            target: super::fs_query::DropFileTarget::KeysImport,
-                            focus: 0,
-                            field_snapshot: snapshot,
-                        });
-                        self.dispatch_fs_query(super::fs_query::FsQuery {
-                            id,
-                            kind: super::fs_query::FsQueryKind::DropSingleFile {
-                                target: super::fs_query::DropFileTarget::KeysImport,
-                                full_text: text.to_owned(),
-                                first_line: first_line.to_owned(),
-                            },
-                        });
-                    } else {
-                        form.path.paste(first_line);
-                        form.error = None;
-                    }
-                }
-                KeysStage::Key(shown) => {
-                    if let Some(save) = &mut shown.save
-                        && save.request.is_none()
-                        && save.focus == 0
-                    {
-                        save.path.paste(first_line);
-                        save.error = None;
-                    }
-                }
-                KeysStage::Status
-                | KeysStage::Export(_)
-                | KeysStage::Import(_)
-                | KeysStage::SetUp(_)
-                | KeysStage::Catch(_) => {}
-            },
-            _ => {}
         }
     }
 
@@ -1136,12 +840,12 @@ impl App {
             Ok(Some(file)) => {
                 form.path.set(crate::files::display(&file));
                 form.focus = 1;
+                form.error = None;
             }
             Ok(None) | Err(_) => {
-                form.path.paste(first_line);
+                self.edit_line(InputTarget::Devices(0), |field| field.paste(first_line));
             }
         }
-        form.error = None;
     }
 
     // ----- worker events --------------------------------------------------------------
