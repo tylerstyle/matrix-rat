@@ -77,7 +77,7 @@ export async function phoneLive() {
 // A login that is cancelled while the server still answers: it is logged out again, and no session
 // is saved.
 async function cancelledLogin({ aUser, phPass }) {
-  const cancelPage = await Page.open("phone-phone-cancel", null, 390, 844);
+  const cancelPage = await Page.open("phone-cancel", null, 390, 844);
   let cancelFetchEntry = null;
   let cancelReqEntry = null;
   let cancelRespEntry = null;

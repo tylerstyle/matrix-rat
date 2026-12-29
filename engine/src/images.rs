@@ -3264,9 +3264,9 @@ mod tests {
         DynamicImage::ImageRgb8(RgbImage::from_pixel(1400, 64, image::Rgb([80, 120, 200])))
             .write_to(&mut Cursor::new(&mut large_jpg), ImageFormat::Jpeg)
             .unwrap();
-        let expired = std::time::Instant::now()
+        let expired = Instant::now()
             .checked_sub(std::time::Duration::from_secs(1))
-            .unwrap_or_else(std::time::Instant::now);
+            .unwrap_or_else(Instant::now);
 
         assert!(matches!(
             decode_jpeg_scaled(
@@ -3290,9 +3290,9 @@ mod tests {
         use std::io::Read as _;
 
         let data = vec![0x42u8; DEADLINE_CHECK_STRIDE * 3];
-        let past = std::time::Instant::now()
+        let past = Instant::now()
             .checked_sub(std::time::Duration::from_secs(1))
-            .unwrap_or_else(std::time::Instant::now);
+            .unwrap_or_else(Instant::now);
         let mut expired = DeadlineCursor::new(&data, Some(past));
         let mut one = [0u8; 1];
         assert_eq!(
@@ -3300,7 +3300,7 @@ mod tests {
             std::io::ErrorKind::TimedOut
         );
 
-        let future = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let future = Instant::now() + std::time::Duration::from_secs(60);
         let mut cursor = DeadlineCursor::new(&data, Some(future));
         // First read succeeds before expiry.
         assert_eq!(cursor.read(&mut one).unwrap(), 1);
