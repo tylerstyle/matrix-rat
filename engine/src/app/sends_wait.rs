@@ -39,15 +39,16 @@ impl std::fmt::Debug for Said {
     }
 }
 
+/// After "3 messages wait: ", or "3 wait: " in a narrow window, where the whole has to fit.
 fn step_words(step: &Step) -> String {
     match step {
         Step::Opening => "opening the conversation".to_owned(),
-        Step::Loading(what) => format!("loading {what}"),
-        Step::Limit => "asking how large a file may be".to_owned(),
+        Step::Loading(what) => format!("for {what}"),
+        Step::Limit => "asking for the size limit".to_owned(),
         Step::Metadata => "looking at the pictures".to_owned(),
         Step::Reading(name) => format!("reading {}", sanitize_line(name)),
         Step::Fence => "another tab is in use".to_owned(),
-        Step::Earlier => "waiting for an earlier change".to_owned(),
+        Step::Earlier => "for an earlier message".to_owned(),
         Step::Writing => "saving it".to_owned(),
     }
 }
@@ -136,6 +137,30 @@ mod tests {
             assert!(!output.contains(private), "{output}");
         }
         assert!(output.contains("SendsWait(1)"), "{output}");
+    }
+
+    /// Only a file's name is ever cut.
+    #[test]
+    fn each_reason_can_be_read_whole_on_a_phone() {
+        let steps = [
+            Step::Opening,
+            Step::Loading("the message you answer"),
+            Step::Loading("the message you changed"),
+            Step::Limit,
+            Step::Metadata,
+            Step::Fence,
+            Step::Earlier,
+            Step::Writing,
+        ];
+        for step in steps {
+            let mut app = App::demo();
+            let words = step_words(&step);
+            let mut waiting = reading(&[(None, 12)], None);
+            waiting.step = step;
+            waits(&mut app, Some(waiting));
+            let screen = drawn(&mut app, (41, 12));
+            assert!(screen.contains(&format!(" 12 wait: {words} ")), "{screen}");
+        }
     }
 
     /// It takes no line of its own: nothing on the screen moves as it comes and goes.
