@@ -37,7 +37,8 @@ use super::thread::Threads;
 use super::{App, ComposerView, Pane, SidebarState, TimelineState};
 use crate::action::Action;
 use crate::audio::record::{RecordEvent, RecordUpdate, Recording};
-use crate::clipboard::{self, Done, Ran, Tool};
+use crate::child::Ran;
+use crate::clipboard::{self, Done, Tool};
 use crate::complete::COMMANDS;
 use crate::devices::DevicesState;
 use crate::files::{Picked, PickedFile, Source};
@@ -816,8 +817,8 @@ const BEGUN: &[Begun] = &[
         let dir = folder();
         stage.app.request_paste_with(vec![Tool::WlPaste]);
         let request = stage.app.take_paste_request().unwrap();
-        let result = clipboard::paste(&request, &dir.0, |argv, _, _| {
-            Ran::Output(match argv.contains(&"--list-types") {
+        let result = clipboard::paste_from(&request, &dir.0, |argv, _| {
+            Ran::well(match argv.contains(&"--list-types") {
                 true => b"image/png\n".to_vec(),
                 false => png(),
             })

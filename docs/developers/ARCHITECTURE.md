@@ -34,9 +34,10 @@ events, without a screen. A new event has to be placed there, too.
 
 ## One way in
 
-Whatever a user can do is an `Action` (`action.rs`). A key, a click, an entry of a menu or of the
-palette all lead to the same action, and `App::perform` carries it out. So a second way to do something
-never gets code of its own, and has the same questions and the same check of rights.
+Whatever a user can do is an `Action` (`action.rs`), and what is true of it at any time is in its row in
+`action/table.rs`. A key, a click, an entry of a menu or of the palette all lead to the same action, and
+`App::perform` carries it out. So a second way to do something never gets code of its own, and has the
+same questions and the same check of rights.
 
 - **Keys** come from the keymap (`keymap.rs`), and so from the user's `[keys]`. Fixed are only the keys
   inside a window (moving in its list, answering, typing, `Esc`), those of the picture viewer and the

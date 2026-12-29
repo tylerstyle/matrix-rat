@@ -17,23 +17,41 @@ To see every place that an example has, search for it: `grep -rn 'Modal::Keyword
 
 The example is `Action::Doctor`, which opens "What the app found here".
 
-1. `action.rs`: the variant. Say whether it goes on while its key is held, and whether it needs an open
-   chat.
-2. `keymap.rs`: a line in the table of actions with its name for the config, where it holds, and its
-   description, which the help, the key editor and the palette show. A default key is a `bind` in the
-   same file.
-3. `App::perform`: one arm that calls a function in `app/<subject>.rs`.
-4. `palette.rs`: when it is greyed, and the words it is found by. An action with a default key is listed
-   by itself; one without, like this one, needs an entry of its own there. `menu.rs`, if it belongs into
-   the menu of a message or a room.
-5. `platform.rs`, if the browser cannot do it.
-6. `docs/KEYS.md`.
+**You write:**
 
-A test asks for a way to it on a phone: `every_action_has_a_way_without_esc_ctrl_or_alt`
-(`app/inventory.rs`).
+1. `action.rs`: the variant.
+2. `action/table.rs`: its row, with its name for the config, where it holds, what it is about (the open
+   chat, the selected message, or neither), what its key does while it is held, how it gets into the
+   palette, its description, which the help, the key editor and the palette show, and the words it is
+   found by. The head of that file explains the columns. A default key is a `bind` in
+   `keymap/defaults.rs`.
+3. The function in `app/<subject>.rs` that does it.
 
-Nobody asks whether a picture or a video stays open when the command is picked in the palette above it.
-Those that leave it open are named in `keeps_viewer` (`app/palette.rs`).
+**The compiler asks:**
+
+| Where | What you decide |
+|---|---|
+| `action/table.rs` | the row. An action that no key can be bound to is named in the second half of the table. |
+| `App::carry_out` | which function does it |
+| `action_enabled` in `palette/actions.rs` | when the palette greys it |
+
+**The tests ask:**
+
+- `app/needs.rs`: whether what it does agrees with what its row says it is about. The test carries it out
+  with no chat open, with one, and with a message selected. If it does something only in a special
+  situation, add that to `SITUATIONS`.
+- `app/inventory.rs`: a way to it on a phone (`every_action_has_a_way_without_esc_ctrl_or_alt`).
+- `palette/tests.rs`: whether the palette lists it as its row says. With `Listed` it is there by itself;
+  with `Own`, like this one, it needs a line in `collect_actions` (`palette/actions.rs`).
+
+**Nobody asks:**
+
+- `menu/entries.rs`, if it belongs into the menu of a message, a room or the composer.
+- `platform.rs`, if the browser or the terminal cannot do it. Otherwise it is offered there too.
+- `keeps_viewer` in `app/palette.rs`, if a picture or a video stays open when the command is picked in
+  the palette above it.
+- Whether the row is right about a held key, if the action goes on: `app/once/tests.rs` has such tests.
+- `docs/KEYS.md`.
 
 A **slash command** is a `RoomCommand` in `app/commands.rs`: its name, its usage line and what it does.
 Add it to the completions in `complete.rs` as well; a test fails if it is missing there.
@@ -137,7 +155,7 @@ The example is `typing_notices`, `Setting::TypingNotices`.
   than the default in `EVERY_SETTING_CHANGED`.
 - `app/fresh.rs`: the field in `fields!` for `App`, which does not compile without it, and its name in
   the list `STAYS`.
-- `palette.rs`: its entry in `collect_settings`, with the words it is found by.
+- `palette/settings.rs`: its entry in `collect_settings`, with the words it is found by.
 
 **Nobody asks:**
 
@@ -180,7 +198,7 @@ Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUN
 | `shown` in `matrix/mod.rs` | what `Debug` and the logs may say of it |
 | `App::on_matrix` | which function takes it in |
 | `snapshot_of` in `shell/held_events.rs` | whether a newer one replaces it while it waits |
-| `on_event` in `agent/serve.rs` | whether `serve` cares |
+| `on_event` in `agent/serve/hub.rs` | whether `serve` cares |
 
 **The tests ask:**
 

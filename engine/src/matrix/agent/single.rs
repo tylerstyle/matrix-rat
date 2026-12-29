@@ -38,10 +38,10 @@ use super::super::collect::{self, InRoom, Said, Vouched};
 use super::super::direct::{Door, PATIENCE};
 use super::super::media::{self, Refused};
 use super::super::safety::IgnoredSet;
-use super::{
-    PAGE_TIMEOUT, READ_BUDGET, READ_PAGES, SEND_TIMEOUT, answer, content_of, may_go, number,
-    send_content, strict_doubt,
-};
+use super::messages::strict_doubt;
+use super::number;
+use super::reading::{PAGE_TIMEOUT, READ_BUDGET, READ_PAGES};
+use super::sending::{SEND_TIMEOUT, answer, content_of, may_go, send_content};
 use crate::agent::proto::{self, MediaHint, Msg, Page, Trust};
 use crate::agent::retry::RetryKey;
 use crate::model::{Message, Shield};

@@ -63,7 +63,7 @@ leaves out `engine/src/` in front of the engine's files.
 | What | Where |
 |---|---|
 | The app's state and what happens on a key or click | `app.rs`, `app/` (a file per feature) |
-| What a user can do, and its keys, menus and palette entries | `action.rs`, `keymap.rs`, `menu.rs`, `palette.rs` |
+| What a user can do, and its keys, menus and palette entries | `action.rs`, with a row for each action in `action/table.rs`; `keymap.rs`, `menu.rs`, `palette.rs` |
 | Drawing, and what a click hits | `ui/`, `ui/timeline.rs` for the messages, `ui/hit.rs` |
 | Windows and text fields | `modal.rs`, `lineedit.rs` |
 | Message text | `rich.rs` (received HTML), `format.rs` (typed Markdown), `highlight.rs` (code), `complete.rs` |
@@ -72,6 +72,7 @@ leaves out `engine/src/` in front of the engine's files.
 | Agents and scripts | `agent/` (`serve`, `mcp`, `send`, `read`, `listen`) |
 | Settings, themes | `config.rs`, `theme.rs`; `themes/` and `contrib/themes/` at the root |
 | The desktop | `notify.rs`, `portal.rs` (light and dark), `focus.rs`, `clipboard.rs`, `editor.rs` |
+| Starting a program of the user's (player, recorder, ffmpeg, a command from the settings) | `child.rs`, `child/`; whoever needs one uses it from there |
 | The terminal's side of the app | `shell/terminal.rs` |
 | Notifications of the closed browser app | `push.rs`, `matrix/push.rs`, `push/gateway/`, `web/sw.js` |
 | What differs in the browser | `platform.rs`, `rt.rs`, `keybar.rs`, `matrix/auth/` |
