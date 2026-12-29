@@ -1,12 +1,11 @@
 //! What the shell around the app calls: what it says at start (platform, start link, terminal
 //! abilities), what it takes each turn (requests, text to copy, whether to draw or to end), and
-//! how a copy, a paste or an opened link went. Keys and clicks come in elsewhere, and what
-//! the browser's page asks about pictures is in `page_pictures.rs`.
+//! how a copy or an opened link went. Keys and clicks come in elsewhere, what was pasted in
+//! `text_field/paste.rs`, and what the browser's page asks about pictures in `page_pictures.rs`.
 
 use super::App;
 use super::RoomTest;
 use super::os_request::OsRequest;
-use crate::input::InputEvent;
 #[cfg(test)]
 use crate::matrix::MatrixHandle;
 use crate::modal::Modal;
@@ -276,68 +275,6 @@ impl App {
             return None;
         }
         self.room().map(|room| room.id.as_str())
-    }
-
-    /// Delivers text returned asynchronously by `OsRequest::ReadClipboard { id }`. Matches
-    /// `id` against `pending_pastes`: an unknown/evicted/cleared `id` is wiped and dropped
-    /// silently; a matched `id` whose active text target changed shows a cancellation toast;
-    /// an empty clipboard shows an empty toast.
-    pub fn on_clipboard_paste(&mut self, id: u64, text: String) {
-        let mut text = zeroize::Zeroizing::new(text);
-        let Some(pos) = self
-            .pending_pastes
-            .iter()
-            .position(|(req_id, _)| *req_id == id)
-        else {
-            return;
-        };
-        let Some((_, expected)) = self.pending_pastes.remove(pos) else {
-            return;
-        };
-        let current = self.current_paste_target();
-        if current.as_ref() != Some(&expected) {
-            self.show_toast("Paste cancelled: another field is active");
-            self.dirty = true;
-            return;
-        }
-        if expected.pastes_nothing(&text) {
-            self.show_toast("The clipboard is empty");
-            self.dirty = true;
-            return;
-        }
-        // It is the paste that was asked for, as if the text had been there at once.
-        self.on_event(InputEvent::Paste(std::mem::take(&mut *text)));
-    }
-
-    /// The shell could not read text from the clipboard (`OsRequest::ReadClipboard { id }`
-    /// refused or unavailable on plain http). Drops silently if `id` is no longer pending.
-    pub fn on_paste_failed(&mut self, id: u64) {
-        let Some(pos) = self
-            .pending_pastes
-            .iter()
-            .position(|(req_id, _)| *req_id == id)
-        else {
-            return;
-        };
-        let _ = self.pending_pastes.remove(pos);
-        self.show_toast("Could not read clipboard");
-        self.dirty = true;
-    }
-
-    /// Clears all pending clipboard reads if a modal that asked for one has closed or
-    /// changed to a different modal.
-    pub(super) fn prune_pending_pastes(&mut self) {
-        if self.pending_pastes.is_empty() {
-            return;
-        }
-        let current_modal = self.modal.as_ref().map(std::mem::discriminant);
-        let modal_closed = self
-            .pending_pastes
-            .iter()
-            .any(|(_, target)| target.modal().is_some() && target.modal() != current_modal);
-        if modal_closed {
-            self.pending_pastes.clear();
-        }
     }
 
     /// The `mouse` setting: whether clicks go to the app.
