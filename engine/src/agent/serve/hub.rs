@@ -1,22 +1,22 @@
 //! The one place that talks to the worker: it takes the requests of all connections, hands them on,
 //! gives each answer to whoever asked, and tells the listeners the news of their rooms.
 //!
-//! What is said over the socket is in `connection.rs`, the listeners of a room are in
-//! `listeners.rs`, and which room a name means is in `rooms.rs`.
+//! What was asked and is not answered yet is in `open_requests.rs`, the listeners of a room are in
+//! `listeners.rs`, and which room a name means is in `rooms.rs`. What is said over the socket is in
+//! `connection.rs`.
 
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::Instant;
 
 use super::end::End;
-use super::handle::{
-    FindReply, HubHandle, HubRequest, MAX_TRANSFERS, ReactReply, ReadReply, Reply, Transfer, busy,
-};
+use super::handle::{HubHandle, HubRequest, MAX_TRANSFERS, Reply, busy};
 use super::listeners::{Listening, News, Watch};
+use super::open_requests::{Open, OpenRequests};
 use super::rooms::Known;
 use super::{Limits, closing};
 use crate::agent::proto::{self, Code, Refusal};
@@ -25,9 +25,6 @@ use crate::matrix::{AgentCmd, AgentEvent, MatrixCmd, MatrixEvent, MatrixHandle};
 
 /// Requests held until the account's rooms are known.
 const MAX_WAITING: usize = 64;
-
-/// Requests the worker is busy with at once.
-const MAX_PENDING: usize = 64;
 
 /// Rooms watched at once (the worker's own limit).
 const MAX_WATCHED: usize = crate::matrix::AGENT_MAX_WATCHED;
@@ -50,19 +47,8 @@ pub struct Hub {
     pub(super) rooms: Option<Vec<Known>>,
     /// Requests that came before the rooms were known, since when.
     pub(super) waiting: Vec<(Instant, HubRequest)>,
-    next_request: u64,
-    sends: HashMap<u64, Reply<String>>,
-    /// By request: the room's id, and where the answer goes.
-    reads: HashMap<u64, (String, ReadReply)>,
-    /// The same for edits (answered with the room's id), reactions, and messages looked
-    /// up for their file.
-    edits: HashMap<u64, (String, Reply<String>)>,
-    reactions: HashMap<u64, (String, ReactReply)>,
-    finds: HashMap<u64, (String, FindReply)>,
-    /// Files that are being fetched, each with the place it takes.
-    fetches: HashMap<u64, (Reply<Transfer>, OwnedSemaphorePermit)>,
-    /// Files that are being sent. The worker has the place of each.
-    uploads: HashMap<u64, Reply<String>>,
+    /// What the worker was asked and has not answered yet.
+    open: OpenRequests,
     /// What the clients' retry keys were used for, in every session since the start.
     used: Used,
     /// By room id.
@@ -77,13 +63,7 @@ impl std::fmt::Debug for Hub {
             .field("caught_up", &self.caught_up)
             .field("rooms", &self.rooms.as_ref().map(Vec::len))
             .field("waiting", &self.waiting.len())
-            .field("sends", &self.sends.len())
-            .field("reads", &self.reads.len())
-            .field("edits", &self.edits.len())
-            .field("reactions", &self.reactions.len())
-            .field("finds", &self.finds.len())
-            .field("fetches", &self.fetches.len())
-            .field("uploads", &self.uploads.len())
+            .field("open", &self.open)
             .field("watched", &self.watched.len())
             .field(
                 "listeners",
@@ -116,14 +96,7 @@ impl Hub {
             caught_up: false,
             rooms: None,
             waiting: Vec::new(),
-            next_request: 0,
-            sends: HashMap::new(),
-            reads: HashMap::new(),
-            edits: HashMap::new(),
-            reactions: HashMap::new(),
-            finds: HashMap::new(),
-            fetches: HashMap::new(),
-            uploads: HashMap::new(),
+            open: OpenRequests::default(),
             used: Used::default(),
             watched: HashMap::new(),
         };
@@ -361,7 +334,7 @@ impl Hub {
             "the connection to Matrix was started again; for a send, the message \
              may or may not have been sent",
         );
-        self.refuse_all(&lost);
+        self.open.refuse_all(&lost);
         for (room_id, watch) in &mut self.watched {
             // What the old session's watch told is no baseline for the new one: a
             // room that has none yet takes it from what the new watch tells first.
@@ -372,33 +345,11 @@ impl Hub {
         }
     }
 
-    /// Everyone who waits for an answer of the worker is told `refusal` instead.
-    fn refuse_all(&mut self, refusal: &Refusal) {
-        for (_, reply) in self.sends.drain().chain(self.uploads.drain()) {
-            let _ = reply.send(Err(refusal.clone()));
-        }
-        for (_, (_, reply)) in self.reads.drain() {
-            let _ = reply.send(Err(refusal.clone()));
-        }
-        for (_, (_, reply)) in self.edits.drain() {
-            let _ = reply.send(Err(refusal.clone()));
-        }
-        for (_, (_, reply)) in self.reactions.drain() {
-            let _ = reply.send(Err(refusal.clone()));
-        }
-        for (_, (_, reply)) in self.finds.drain() {
-            let _ = reply.send(Err(refusal.clone()));
-        }
-        for (_, (reply, _)) in self.fetches.drain() {
-            let _ = reply.send(Err(refusal.clone()));
-        }
-    }
-
     fn session_over(&mut self, refusal: &Refusal) {
         for (_, request) in self.waiting.drain(..) {
             request.refuse(refusal.clone());
         }
-        self.refuse_all(refusal);
+        self.open.refuse_all(refusal);
         for (_, watch) in self.watched.drain() {
             watch.end(refusal);
         }
@@ -406,38 +357,6 @@ impl Hub {
 
     fn on_agent(&mut self, event: AgentEvent) {
         match event {
-            AgentEvent::Sent { request, result } => {
-                let sent = self.sends.remove(&request);
-                if let Some(reply) = sent.or_else(|| self.uploads.remove(&request)) {
-                    let sent = match result {
-                        Ok(event_id) => proto::clean_id(&event_id).ok_or_else(|| {
-                            Refusal::new(
-                                Code::Failed,
-                                "the message was sent, but the server named it with an id \
-                                 that cannot be handed out",
-                            )
-                        }),
-                        Err(reason) => Err(Refusal::failed(&reason)),
-                    };
-                    let _ = reply.send(sent);
-                } else if let Some((room_id, reply)) = self.edits.remove(&request) {
-                    // The message keeps its id; that of the edit is nobody's business.
-                    let _ = reply.send(
-                        result
-                            .map(|_| room_id)
-                            .map_err(|reason| Refusal::failed(&reason)),
-                    );
-                }
-            }
-            AgentEvent::Read { request, result } => {
-                if let Some((room_id, reply)) = self.reads.remove(&request) {
-                    let _ = reply.send(
-                        result
-                            .map(|page| (room_id, page))
-                            .map_err(|reason| Refusal::failed(&reason)),
-                    );
-                }
-            }
             AgentEvent::Watched { room_id, messages } => {
                 let (caught_up, backlog) = (self.caught_up, self.limits.backlog);
                 // Not watched any more: an answer that was on its way.
@@ -465,33 +384,11 @@ impl Hub {
                     watch.end(&Refusal::failed(&reason));
                 }
             }
-            AgentEvent::Reacted { request, result } => {
-                if let Some((room_id, reply)) = self.reactions.remove(&request) {
-                    let _ = reply.send(
-                        result
-                            .map(|already| (room_id, already))
-                            .map_err(|reason| Refusal::failed(&reason)),
-                    );
-                }
-            }
-            AgentEvent::Found { request, result } => {
-                if let Some((room_id, reply)) = self.finds.remove(&request) {
-                    let _ = reply.send(
-                        result
-                            .map(|found| (room_id, found))
-                            .map_err(|reason| Refusal::failed(&reason)),
-                    );
-                }
-            }
-            AgentEvent::Fetched { request, result } => {
-                if let Some((reply, place)) = self.fetches.remove(&request) {
-                    let _ = reply.send(
-                        result
-                            .map(|bytes| Transfer { bytes, place })
-                            .map_err(|reason| Refusal::failed(&reason)),
-                    );
-                }
-            }
+            AgentEvent::Sent { request, .. }
+            | AgentEvent::Read { request, .. }
+            | AgentEvent::Reacted { request, .. }
+            | AgentEvent::Found { request, .. }
+            | AgentEvent::Fetched { request, .. } => self.open.answered(request, event),
         }
     }
 
@@ -526,41 +423,29 @@ impl Hub {
                 reply,
             } => {
                 let sent = proto::clean_outgoing(&text);
-                let checked = proto::check_text(&text)
+                let begun = proto::check_text(&text)
                     .and_then(|()| self.begin_sending(&room, key.as_ref(), ("send", &sent)));
-                match checked {
-                    Ok((room_id, request)) => {
-                        // Made into a message by the worker, off this task.
-                        self.matrix.send(MatrixCmd::Agent(AgentCmd::Send {
-                            request,
-                            room_id,
-                            text: sent,
-                            key,
-                        }));
-                        self.sends.insert(request, reply);
-                    }
-                    Err(refusal) => {
-                        let _ = reply.send(Err(refusal));
-                    }
-                }
+                self.hand_on(begun, reply, |room_id, request, reply| {
+                    // Made into a message by the worker, off this task.
+                    let command = AgentCmd::Send {
+                        request,
+                        room_id,
+                        text: sent,
+                        key,
+                    };
+                    (command, Open::Text(reply))
+                });
             }
             HubRequest::Read { room, limit, reply } => {
-                let checked = self
-                    .resolve(&room)
-                    .and_then(|room_id| Ok((room_id, self.slot()?)));
-                match checked {
-                    Ok((room_id, request)) => {
-                        self.matrix.send(MatrixCmd::Agent(AgentCmd::Read {
-                            request,
-                            room_id: room_id.clone(),
-                            limit: limit.clamp(1, proto::READ_MAX),
-                        }));
-                        self.reads.insert(request, (room_id, reply));
-                    }
-                    Err(refusal) => {
-                        let _ = reply.send(Err(refusal));
-                    }
-                }
+                let begun = self.begin(&room);
+                self.hand_on(begun, reply, |room_id, request, reply| {
+                    let command = AgentCmd::Read {
+                        request,
+                        room_id: room_id.clone(),
+                        limit: limit.clamp(1, proto::READ_MAX),
+                    };
+                    (command, Open::Read { room_id, reply })
+                });
             }
             HubRequest::Listen { room, reply } => self.listen(&room, reply),
             HubRequest::Answer {
@@ -572,43 +457,36 @@ impl Hub {
             } => {
                 let sent = proto::clean_outgoing(&text);
                 let what = ("reply", &event_id, &sent);
-                let checked = proto::check_text(&text)
+                let begun = proto::check_text(&text)
                     .and_then(|()| self.begin_sending(&room, key.as_ref(), what));
-                match checked {
-                    Ok((room_id, request)) => {
-                        self.matrix.send(MatrixCmd::Agent(AgentCmd::Reply {
-                            request,
-                            room_id,
-                            event_id,
-                            text: sent,
-                            key,
-                        }));
-                        self.sends.insert(request, reply);
-                    }
-                    Err(refusal) => {
-                        let _ = reply.send(Err(refusal));
-                    }
-                }
+                self.hand_on(begun, reply, |room_id, request, reply| {
+                    let command = AgentCmd::Reply {
+                        request,
+                        room_id,
+                        event_id,
+                        text: sent,
+                        key,
+                    };
+                    (command, Open::Text(reply))
+                });
             }
             HubRequest::Page {
                 room,
                 before,
                 limit,
                 reply,
-            } => match self.begin(&room) {
-                Ok((room_id, request)) => {
-                    self.matrix.send(MatrixCmd::Agent(AgentCmd::Page {
+            } => {
+                let begun = self.begin(&room);
+                self.hand_on(begun, reply, |room_id, request, reply| {
+                    let command = AgentCmd::Page {
                         request,
                         room_id: room_id.clone(),
                         before,
                         limit: limit.clamp(1, proto::READ_MAX),
-                    }));
-                    self.reads.insert(request, (room_id, reply));
-                }
-                Err(refusal) => {
-                    let _ = reply.send(Err(refusal));
-                }
-            },
+                    };
+                    (command, Open::Read { room_id, reply })
+                });
+            }
             HubRequest::Edit {
                 room,
                 event_id,
@@ -619,71 +497,60 @@ impl Hub {
             } => {
                 let sent = proto::clean_outgoing(&text);
                 let what = ("edit", &event_id, &sent);
-                let checked = proto::check_signed(&signature, &text)
+                let begun = proto::check_signed(&signature, &text)
                     .and_then(|()| self.begin_sending(&room, key.as_ref(), what));
-                match checked {
-                    Ok((room_id, request)) => {
-                        self.matrix.send(MatrixCmd::Agent(AgentCmd::Edit {
-                            request,
-                            room_id: room_id.clone(),
-                            event_id,
-                            signature,
-                            text: sent,
-                            key,
-                        }));
-                        self.edits.insert(request, (room_id, reply));
-                    }
-                    Err(refusal) => {
-                        let _ = reply.send(Err(refusal));
-                    }
-                }
+                self.hand_on(begun, reply, |room_id, request, reply| {
+                    let command = AgentCmd::Edit {
+                        request,
+                        room_id: room_id.clone(),
+                        event_id,
+                        signature,
+                        text: sent,
+                        key,
+                    };
+                    (command, Open::Edit { room_id, reply })
+                });
             }
             HubRequest::React {
                 room,
                 event_id,
                 key,
                 reply,
-            } => match proto::check_key(&key).and_then(|()| self.begin(&room)) {
-                Ok((room_id, request)) => {
-                    self.matrix.send(MatrixCmd::Agent(AgentCmd::React {
+            } => {
+                let begun = proto::check_key(&key).and_then(|()| self.begin(&room));
+                self.hand_on(begun, reply, |room_id, request, reply| {
+                    let command = AgentCmd::React {
                         request,
                         room_id: room_id.clone(),
                         event_id,
                         key,
-                    }));
-                    self.reactions.insert(request, (room_id, reply));
-                }
-                Err(refusal) => {
-                    let _ = reply.send(Err(refusal));
-                }
-            },
+                    };
+                    (command, Open::React { room_id, reply })
+                });
+            }
             HubRequest::Find {
                 room,
                 event_id,
                 reply,
-            } => match self.begin(&room) {
-                Ok((room_id, request)) => {
-                    self.matrix.send(MatrixCmd::Agent(AgentCmd::Find {
+            } => {
+                let begun = self.begin(&room);
+                self.hand_on(begun, reply, |room_id, request, reply| {
+                    let command = AgentCmd::Find {
                         request,
                         room_id: room_id.clone(),
                         event_id,
-                    }));
-                    self.finds.insert(request, (room_id, reply));
-                }
-                Err(refusal) => {
-                    let _ = reply.send(Err(refusal));
-                }
-            },
-            HubRequest::Fetch { file, place, reply } => match self.slot() {
-                Ok(request) => {
-                    self.matrix
-                        .send(MatrixCmd::Agent(AgentCmd::Fetch { request, file }));
-                    self.fetches.insert(request, (reply, place));
-                }
-                Err(refusal) => {
-                    let _ = reply.send(Err(refusal));
-                }
-            },
+                    };
+                    (command, Open::Find { room_id, reply })
+                });
+            }
+            // (No room: the file was found in one.)
+            HubRequest::Fetch { file, place, reply } => {
+                let begun = self.open.number().map(|request| ((), request));
+                self.hand_on(begun, reply, |(), request, reply| {
+                    let command = AgentCmd::Fetch { request, file };
+                    (command, Open::Fetch { reply, place })
+                });
+            }
             HubRequest::Room { room, reply } => {
                 let _ = reply.send(self.resolve(&room));
             }
@@ -693,19 +560,17 @@ impl Hub {
                 file,
                 mark,
                 reply,
-            } => match self.begin_sending(&room_id, file.key.as_ref(), ("upload", mark)) {
-                Ok((room_id, request)) => {
-                    self.matrix.send(MatrixCmd::Agent(AgentCmd::Upload {
+            } => {
+                let begun = self.begin_sending(&room_id, file.key.as_ref(), ("upload", mark));
+                self.hand_on(begun, reply, |room_id, request, reply| {
+                    let command = AgentCmd::Upload {
                         request,
                         room_id,
                         file,
-                    }));
-                    self.uploads.insert(request, reply);
-                }
-                Err(refusal) => {
-                    let _ = reply.send(Err(refusal));
-                }
-            },
+                    };
+                    (command, Open::Upload(reply))
+                });
+            }
             HubRequest::GivenUp => self.give_up(),
             #[cfg(test)]
             HubRequest::Unread { room_id, reply } => {
@@ -746,10 +611,30 @@ impl Hub {
         }
     }
 
+    /// Hands a request that has `begun` on to the worker, and keeps who waits for the answer;
+    /// `make` says what it is of both. One that could not begin is refused.
+    fn hand_on<A, T>(
+        &mut self,
+        begun: Result<(A, u64), Refusal>,
+        reply: Reply<T>,
+        make: impl FnOnce(A, u64, Reply<T>) -> (AgentCmd, Open),
+    ) {
+        match begun {
+            Ok((about, request)) => {
+                let (command, open) = make(about, request, reply);
+                self.matrix.send(MatrixCmd::Agent(command));
+                self.open.insert(request, open);
+            }
+            Err(refusal) => {
+                let _ = reply.send(Err(refusal));
+            }
+        }
+    }
+
     /// The id of the room that `room` names, and a number for a request about it.
     fn begin(&mut self, room: &str) -> Result<(String, u64), Refusal> {
         let room_id = self.resolve(room)?;
-        Ok((room_id, self.slot()?))
+        Ok((room_id, self.open.number()?))
     }
 
     /// [`Self::begin`] for a message: `what` goes to the worker (a text as it is after
@@ -768,22 +653,6 @@ impl Hub {
         Ok((room_id, request))
     }
 
-    /// A number for a request to the worker, unless it is busy with too many.
-    fn slot(&mut self) -> Result<u64, Refusal> {
-        let pending = self.sends.len()
-            + self.reads.len()
-            + self.edits.len()
-            + self.reactions.len()
-            + self.finds.len()
-            + self.fetches.len()
-            + self.uploads.len();
-        if pending >= MAX_PENDING {
-            return Err(busy());
-        }
-        self.next_request += 1;
-        Ok(self.next_request)
-    }
-
     /// Refuses what has waited too long, forgets who has gone away, and stops
     /// watching rooms nobody listens to.
     fn tidy(&mut self, now: Instant) {
@@ -798,10 +667,7 @@ impl Hub {
                 "the account's rooms have not arrived yet; try again in a moment",
             ));
         }
-        self.sends.retain(|_, reply| !reply.is_closed());
-        self.reads.retain(|_, (_, reply)| !reply.is_closed());
-        self.edits.retain(|_, (_, reply)| !reply.is_closed());
-        self.reactions.retain(|_, (_, reply)| !reply.is_closed());
+        self.open.forget_gone();
         self.give_up();
         let sync = self.limits.sync;
         let mut idle = Vec::new();
@@ -834,15 +700,7 @@ impl Hub {
     /// Stops what has to do with files and nobody waits for any more: the worker need
     /// not go on, and the place of a file is free again.
     fn give_up(&mut self) {
-        let finds = self.finds.extract_if(|_, (_, reply)| reply.is_closed());
-        let fetches = self.fetches.extract_if(|_, (reply, _)| reply.is_closed());
-        let uploads = self.uploads.extract_if(|_, reply| reply.is_closed());
-        let given_up: Vec<u64> = finds
-            .map(|(request, _)| request)
-            .chain(fetches.map(|(request, _)| request))
-            .chain(uploads.map(|(request, _)| request))
-            .collect();
-        for request in given_up {
+        for request in self.open.give_up() {
             self.matrix
                 .send(MatrixCmd::Agent(AgentCmd::GiveUp { request }));
         }

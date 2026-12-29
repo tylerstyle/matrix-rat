@@ -1,8 +1,8 @@
 //! `matrix-rat serve`: the Matrix worker without the screen, behind the agent socket.
 //!
-//! Three parts:
+//! Three parts, and what they share:
 //!
-//! - The **hub** ([`Hub`]) is the only one that talks to the worker. It keeps what the
+//! - The **hub** ([`Hub`], `hub.rs`) is the only one that talks to the worker. It keeps what the
 //!   worker tells (the joined rooms, whether the first sync is through), resolves room
 //!   names, hands requests on as [`AgentCmd`]s and their answers back, and passes the
 //!   news of watched rooms to the listeners. It asks the worker for nothing but these:
@@ -10,11 +10,17 @@
 //!   message), watch a room and stop watching it, change a signed message of the
 //!   account's own, add a reaction, find and fetch the file of a message, and send a
 //!   file whose bytes the client gave. It remembers what each key was used for with
-//!   which a client may repeat a send ([`Used`]).
-//! - A **connection** ([`connection`]) reads request lines and writes answers; it
-//!   knows the hub only through [`HubHandle`].
-//! - The **accept loop** ([`accept`]) lets in this user's programs, a bounded number
+//!   which a client may repeat a send ([`Used`](super::retry::Used)). What it has asked the
+//!   worker and waits for is in `open_requests.rs`, which name means which room in `rooms.rs`,
+//!   and who listens to a room in `listeners.rs`.
+//! - A **connection** ([`connection`], `connection.rs`) reads request lines and writes answers;
+//!   it knows the hub only through [`HubHandle`] (`handle.rs`, with the requests there are). A
+//!   file's bytes on their way over it are in `files.rs`.
+//! - The **accept loop** ([`accept`], here) lets in this user's programs, a bounded number
 //!   at a time.
+//!
+//! How `serve` starts and stops is here as well, and why it ended, with its exit codes, in
+//! `end.rs`.
 //!
 //! Everything waits with a limit and keeps a bounded amount: a line, a queue of
 //! requests, the messages held for a listener (one that does not read fast enough is
@@ -42,6 +48,7 @@ mod files;
 mod handle;
 mod hub;
 mod listeners;
+mod open_requests;
 mod rooms;
 
 pub use connection::connection;
