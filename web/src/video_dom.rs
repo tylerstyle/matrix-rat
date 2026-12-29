@@ -24,13 +24,14 @@ use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{Blob, EventTarget, HtmlButtonElement, HtmlElement, HtmlVideoElement, Node, Url};
 
 use crate::audio_dom::{self, SessionAct};
+use crate::over_grid::OverGrid;
 use crate::shell::{Shell, Work};
 use crate::video::{self, Event, Out};
 use crate::{dom, viewport};
 
 /// Handle to the static `#video-overlay` subtree and its one `<video>` element.
 pub(crate) struct VideoOut {
-    overlay: HtmlElement,
+    overlay: OverGrid,
     player: HtmlVideoElement,
     title: HtmlElement,
     message: HtmlElement,
@@ -50,9 +51,6 @@ pub(crate) struct VideoOut {
     shown_id: Cell<Option<u64>>,
     /// Last applied `--mr-video-bottom` CSS pixel value (rounded to 0.1 px).
     last_bottom_tenths: Cell<i32>,
-    /// True while a pointer press started directly on the `#video-overlay` backdrop, so a
-    /// drag that began inside `#video-card` and ended on the backdrop cannot close the video.
-    backdrop_down: Cell<bool>,
     /// True while `#video-overlay` or a descendant holds DOM fullscreen.
     in_fullscreen: Cell<bool>,
     /// Last observed visual-viewport pin (outer `None` before a `visualViewport` was seen).
@@ -61,9 +59,6 @@ pub(crate) struct VideoOut {
     focus_stage: Cell<Option<FocusStage>>,
     /// Whether the overlay was topmost/interactive on the previous `sync`.
     was_interactive: Cell<bool>,
-    /// Element focused before the overlay opened, restored on close (without popping the
-    /// soft keyboard on coarse-pointer devices).
-    prev_focus: RefCell<Option<HtmlElement>>,
     /// Whether the most recent plain `Tab` key inside the overlay held `Shift`, used by
     /// the `focusin` catcher to wrap escaped focus to the last visible control.
     last_shift_tab: Cell<bool>,
@@ -82,7 +77,7 @@ impl VideoOut {
     pub(crate) fn new() -> Option<Self> {
         let document = dom::document()?;
         let el = |id: &str| document.get_element_by_id(id);
-        let overlay = el("video-overlay")?.dyn_into::<HtmlElement>().ok()?;
+        let overlay = OverGrid::by_id(&document, "video-overlay")?;
         let player = el("video-player")?.dyn_into::<HtmlVideoElement>().ok()?;
         let title = el("video-title")?.dyn_into::<HtmlElement>().ok()?;
         let message = el("video-message")?.dyn_into::<HtmlElement>().ok()?;
@@ -107,12 +102,10 @@ impl VideoOut {
             silent: RefCell::new(None),
             shown_id: Cell::new(None),
             last_bottom_tenths: Cell::new(-1),
-            backdrop_down: Cell::new(false),
             in_fullscreen: Cell::new(false),
             last_pin: Cell::new(current_viewport_pin()),
             focus_stage: Cell::new(None),
             was_interactive: Cell::new(false),
-            prev_focus: RefCell::new(None),
             last_shift_tab: Cell::new(false),
             reclaiming_focus: Cell::new(false),
             last_title: RefCell::new(None),
@@ -232,7 +225,7 @@ impl VideoOut {
             if !was_open {
                 return;
             }
-            self.backdrop_down.set(false);
+            self.overlay.forget_press();
             self.last_shift_tab.set(false);
             self.focus_stage.set(None);
             self.was_interactive.set(false);
@@ -247,14 +240,14 @@ impl VideoOut {
             let _ = self.overlay.set_attribute("aria-modal", "true");
             let _ = self.overlay.remove_attribute("aria-hidden");
             let _ = self.overlay.remove_attribute("inert");
-            self.restore_prev_focus();
+            self.overlay.restore_prev_focus();
             dom::reset_page_scroll();
             return;
         };
 
         let newly_opened = self.shown_id.replace(Some(state.id)).is_none();
         if newly_opened {
-            self.capture_prev_focus();
+            self.overlay.capture_prev_focus();
         }
         self.set_title(&state.title);
         self.set_message(state.message.as_deref());
@@ -288,7 +281,7 @@ impl VideoOut {
             // Leave `in_fullscreen` set until `fullscreenchange` fires so its
             // handler runs `dom::reset_page_scroll()` and re-pins the viewport outside `draw`.
             let _ = exit_fullscreen_if_inside(&self.overlay, &self.player);
-            self.blur_if_focused_inside();
+            self.overlay.blur_if_focused_inside();
         }
 
         let bottom = if bottom_px.is_finite() && bottom_px > 0.0 {

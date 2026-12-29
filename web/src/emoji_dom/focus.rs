@@ -2,9 +2,10 @@
 //! it is closed.
 
 use wasm_bindgen::JsCast;
-use web_sys::{FocusOptions, HtmlElement, Node};
+use web_sys::{HtmlElement, Node};
 
 use super::EmojiOverlay;
+use super::listeners::number_at;
 use crate::dom;
 
 /// Deferred focus action returned from [`EmojiOverlay::sync`] so `Shell::draw` calls
@@ -24,62 +25,32 @@ impl EmojiOverlay {
         match act {
             EmojiFocusAct::None => {}
             EmojiFocusAct::FocusOverlay => {
-                let opts = FocusOptions::new();
-                opts.set_prevent_scroll(true);
-                if self.overlay.focus_with_options(&opts).is_err() {
-                    let _ = self.overlay.focus();
-                }
+                dom::focus_no_scroll(&self.overlay);
             }
             EmojiFocusAct::FocusSearch => {
-                let opts = FocusOptions::new();
-                opts.set_prevent_scroll(true);
-                if self.search.focus_with_options(&opts).is_err() {
-                    let _ = self.search.focus();
-                }
+                dom::focus_no_scroll(&self.search);
             }
             EmojiFocusAct::FocusPackToggle(sec_idx) => {
-                let selector = format!("[data-pack-section=\"{sec_idx}\"]");
-                let restored = self
-                    .scroll
-                    .query_selector(&selector)
-                    .ok()
-                    .flatten()
-                    .and_then(|el| el.dyn_into::<HtmlElement>().ok())
-                    .is_some_and(|btn| {
-                        let opts = FocusOptions::new();
-                        opts.set_prevent_scroll(true);
-                        btn.focus_with_options(&opts).is_ok() || btn.focus().is_ok()
-                    });
-                if !restored {
-                    self.apply_focus(if self.last_sheet_mode.get() {
-                        EmojiFocusAct::FocusOverlay
-                    } else {
-                        EmojiFocusAct::FocusSearch
-                    });
-                }
+                self.focus_numbered(&self.scroll, "data-pack-section", sec_idx);
             }
             EmojiFocusAct::FocusTab(cat_idx) => {
-                let selector = format!("[data-cat-idx=\"{cat_idx}\"]");
-                let restored = self
-                    .tabs
-                    .query_selector(&selector)
-                    .ok()
-                    .flatten()
-                    .and_then(|el| el.dyn_into::<HtmlElement>().ok())
-                    .is_some_and(|btn| {
-                        let opts = FocusOptions::new();
-                        opts.set_prevent_scroll(true);
-                        btn.focus_with_options(&opts).is_ok() || btn.focus().is_ok()
-                    });
-                if !restored {
-                    self.apply_focus(if self.last_sheet_mode.get() {
-                        EmojiFocusAct::FocusOverlay
-                    } else {
-                        EmojiFocusAct::FocusSearch
-                    });
-                }
+                self.focus_numbered(&self.tabs, "data-cat-idx", cat_idx);
             }
-            EmojiFocusAct::RestorePrev => self.restore_prev_focus(),
+            EmojiFocusAct::RestorePrev => self.overlay.restore_prev_focus(),
+        }
+    }
+
+    /// The button in `within` whose attribute `name` has this number, or what has the focus
+    /// otherwise if there is none any more.
+    fn focus_numbered(&self, within: &HtmlElement, name: &str, number: usize) {
+        let focused = within
+            .query_selector(&format!("[{name}=\"{number}\"]"))
+            .ok()
+            .flatten()
+            .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+            .is_some_and(|button| dom::focus_no_scroll(&button));
+        if !focused {
+            self.apply_focus(usual_focus(self.last_sheet_mode.get()));
         }
     }
 
@@ -89,72 +60,23 @@ impl EmojiOverlay {
         };
         let node: &Node = active.as_ref();
         if self.scroll.contains(Some(node)) {
-            if let Ok(Some(toggle_el)) = active.closest("[data-pack-section]")
-                && let Some(raw) = toggle_el.get_attribute("data-pack-section")
-                && let Ok(sec_idx) = raw.parse::<usize>()
-            {
-                return EmojiFocusAct::FocusPackToggle(sec_idx);
-            }
-            return if sheet {
-                EmojiFocusAct::FocusOverlay
-            } else {
-                EmojiFocusAct::FocusSearch
-            };
-        }
-        if self.tabs.contains(Some(node)) {
-            if let Ok(Some(tab_el)) = active.closest("[data-cat-idx]")
-                && let Some(raw) = tab_el.get_attribute("data-cat-idx")
-                && let Ok(cat_idx) = raw.parse::<usize>()
-            {
-                return EmojiFocusAct::FocusTab(cat_idx);
-            }
-            return if sheet {
-                EmojiFocusAct::FocusOverlay
-            } else {
-                EmojiFocusAct::FocusSearch
-            };
-        }
-        EmojiFocusAct::None
-    }
-
-    pub(super) fn capture_prev_focus(&self) {
-        let mut slot = self.prev_focus.borrow_mut();
-        if slot.is_some() {
-            return;
-        }
-        let Some(active) = dom::document().and_then(|d| d.active_element()) else {
-            return;
-        };
-        if self.overlay.contains(Some(active.as_ref())) {
-            return;
-        }
-        if let Ok(html) = active.dyn_into::<HtmlElement>() {
-            *slot = Some(html);
+            number_at(&active, "data-pack-section")
+                .map_or_else(|| usual_focus(sheet), EmojiFocusAct::FocusPackToggle)
+        } else if self.tabs.contains(Some(node)) {
+            number_at(&active, "data-cat-idx")
+                .map_or_else(|| usual_focus(sheet), EmojiFocusAct::FocusTab)
+        } else {
+            EmojiFocusAct::None
         }
     }
+}
 
-    pub(super) fn restore_prev_focus(&self) {
-        let prev = self.prev_focus.borrow_mut().take();
-        if let Some(active) = dom::document().and_then(|d| d.active_element())
-            && self.overlay.contains(Some(active.as_ref()))
-            && let Ok(html) = active.dyn_into::<HtmlElement>()
-        {
-            let _ = html.blur();
-        }
-        let Some(el) = prev else {
-            return;
-        };
-        if !el.is_connected() || el.hidden() {
-            return;
-        }
-        if dom::coarse_pointer()
-            && matches!(
-                el.id().as_str(),
-                "field-text" | "field-line" | "field-secret"
-            )
-        {
-            return;
-        }
-        let _ = el.focus();
+/// Where the keyboard goes if nothing else asks for it: into the search, but not on the phone's
+/// sheet, where that would bring up the keyboard of the phone.
+fn usual_focus(sheet: bool) -> EmojiFocusAct {
+    if sheet {
+        EmojiFocusAct::FocusOverlay
+    } else {
+        EmojiFocusAct::FocusSearch
     }
 }

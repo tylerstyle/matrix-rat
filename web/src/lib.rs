@@ -93,6 +93,8 @@ mod lock;
 #[cfg(target_family = "wasm")]
 mod notify_dom;
 #[cfg(target_family = "wasm")]
+mod over_grid;
+#[cfg(target_family = "wasm")]
 mod picture_small_dom;
 #[cfg(target_family = "wasm")]
 mod pictures_dom;

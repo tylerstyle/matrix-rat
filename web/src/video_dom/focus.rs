@@ -5,7 +5,7 @@ use wasm_bindgen::JsCast;
 use web_sys::HtmlElement;
 
 use super::VideoOut;
-use crate::{dom, video};
+use crate::video;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FocusStage {
@@ -42,52 +42,6 @@ impl VideoOut {
             let _ = nodes[index].focus();
         }
         self.reclaiming_focus.set(false);
-    }
-
-    pub(super) fn capture_prev_focus(&self) {
-        let mut slot = self.prev_focus.borrow_mut();
-        if slot.is_some() {
-            return;
-        }
-        let Some(active) = dom::document().and_then(|doc| doc.active_element()) else {
-            return;
-        };
-        if self.overlay.contains(Some(active.as_ref())) {
-            return;
-        }
-        if let Ok(html) = active.dyn_into::<HtmlElement>() {
-            *slot = Some(html);
-        }
-    }
-
-    pub(super) fn blur_if_focused_inside(&self) {
-        if let Some(active) = dom::document().and_then(|doc| doc.active_element())
-            && self.overlay.contains(Some(active.as_ref()))
-            && let Ok(html) = active.dyn_into::<HtmlElement>()
-        {
-            let _ = html.blur();
-        }
-    }
-
-    pub(super) fn restore_prev_focus(&self) {
-        let prev = self.prev_focus.borrow_mut().take();
-        self.blur_if_focused_inside();
-        let Some(el) = prev else {
-            return;
-        };
-        if !el.is_connected() || el.hidden() {
-            return;
-        }
-        // Never pop the soft keyboard on phones/tablets just because a video closed.
-        if dom::coarse_pointer()
-            && matches!(
-                el.id().as_str(),
-                "field-text" | "field-line" | "field-secret"
-            )
-        {
-            return;
-        }
-        let _ = el.focus();
     }
 
     pub(super) fn focus_for_stage(&self, stage: FocusStage) {

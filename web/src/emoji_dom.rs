@@ -30,6 +30,7 @@ use web_sys::{EventTarget, HtmlButtonElement, HtmlElement, HtmlInputElement, Nod
 use crate::avatars::AvatarUrlCache;
 use crate::dom;
 use crate::emoji::{self, PickerRenderKey, PillRenderKey};
+use crate::over_grid::OverGrid;
 
 pub(crate) use focus::EmojiFocusAct;
 
@@ -38,7 +39,7 @@ const MAX_PICKER_EMOTE_URLS: usize = 128;
 
 /// Static DOM handle for `#emoji-overlay` and `#quick-react-pill`.
 pub(crate) struct EmojiOverlay {
-    overlay: HtmlElement,
+    overlay: OverGrid,
     panel: HtmlElement,
     search: HtmlInputElement,
     close_btn: HtmlButtonElement,
@@ -52,7 +53,6 @@ pub(crate) struct EmojiOverlay {
     /// Tells a screen reader which emoji went into the message.
     said: HtmlElement,
     pill: HtmlElement,
-    backdrop_down: Cell<bool>,
     picker_open: Cell<bool>,
     pill_open: Cell<bool>,
     last_picker_key: RefCell<Option<PickerRenderKey>>,
@@ -91,16 +91,13 @@ pub(crate) struct EmojiOverlay {
     emote_urls: RefCell<AvatarUrlCache<String>>,
     /// Lazy one-time tofu filter probe (`Outer None` = not yet attempted).
     tofu: RefCell<Option<Option<TofuProbe>>>,
-    /// Element focused before `#emoji-overlay` opened, restored cleanly on close (never
-    /// popping the phone soft keyboard).
-    prev_focus: RefCell<Option<HtmlElement>>,
 }
 
 impl EmojiOverlay {
     pub(crate) fn new() -> Option<Self> {
         let document = dom::document()?;
         let el = |id: &str| document.get_element_by_id(id);
-        let overlay = el("emoji-overlay")?.dyn_into::<HtmlElement>().ok()?;
+        let overlay = OverGrid::by_id(&document, "emoji-overlay")?;
         let panel = el("emoji-panel")?.dyn_into::<HtmlElement>().ok()?;
         let search = el("emoji-search")?.dyn_into::<HtmlInputElement>().ok()?;
         let close_btn = el("emoji-close")?.dyn_into::<HtmlButtonElement>().ok()?;
@@ -125,7 +122,6 @@ impl EmojiOverlay {
             draft_after,
             said,
             pill,
-            backdrop_down: Cell::new(false),
             picker_open: Cell::new(false),
             pill_open: Cell::new(false),
             last_picker_key: RefCell::new(None),
@@ -153,7 +149,6 @@ impl EmojiOverlay {
             visible_indices: RefCell::new(Vec::new()),
             emote_urls: RefCell::new(AvatarUrlCache::new(MAX_PICKER_EMOTE_URLS)),
             tofu: RefCell::new(None),
-            prev_focus: RefCell::new(None),
         })
     }
 
@@ -196,8 +191,8 @@ impl EmojiOverlay {
         let sheet = emoji::use_sheet_layout(coarse, viewport_px.0);
         let newly_opened = !self.picker_open.replace(true);
         if newly_opened {
-            self.capture_prev_focus();
-            self.backdrop_down.set(false);
+            self.overlay.capture_prev_focus();
+            self.overlay.forget_press();
         }
 
         let next_key = PickerRenderKey {
@@ -433,7 +428,7 @@ impl EmojiOverlay {
     }
 
     fn close_dom(&self, clear_prev_focus: bool) {
-        self.backdrop_down.set(false);
+        self.overlay.forget_press();
         self.scroll.set_scroll_top(0);
         self.overlay.set_hidden(true);
         let _ = self
@@ -466,13 +461,7 @@ impl EmojiOverlay {
         self.search.set_value("");
         self.last_query_synced.borrow_mut().clear();
         if clear_prev_focus {
-            self.prev_focus.borrow_mut().take();
-            if let Some(active) = dom::document().and_then(|d| d.active_element())
-                && self.overlay.contains(Some(active.as_ref()))
-                && let Ok(html) = active.dyn_into::<HtmlElement>()
-            {
-                let _ = html.blur();
-            }
+            self.overlay.drop_focus();
         }
     }
 

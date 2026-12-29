@@ -39,8 +39,8 @@ impl VideoOut {
     /// opacity 0 via `.mr-video-hidden`) so WebKit does not reject `play()` on a
     /// `display: none` element before the next animation frame draws.
     pub(crate) fn unlock(&self) {
-        self.capture_prev_focus();
-        self.backdrop_down.set(false);
+        self.overlay.capture_prev_focus();
+        self.overlay.forget_press();
         self.last_shift_tab.set(false);
         self.out.borrow_mut().unlock();
         let _ = self.player.class_list().add_1("mr-video-hidden");

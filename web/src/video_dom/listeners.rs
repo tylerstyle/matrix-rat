@@ -3,14 +3,15 @@
 
 use std::rc::Rc;
 
-use wasm_bindgen::closure::Closure;
-use wasm_bindgen::{JsCast, JsValue};
-use web_sys::Node;
+use wasm_bindgen::JsCast;
+use web_sys::{EventTarget, Node};
 
 use super::{VideoOut, current_viewport_pin, document_fullscreen_element};
-use crate::dom;
 use crate::shell::{Shell, Work};
 use crate::video::Event;
+use crate::{dom, listener};
+
+type Handler = fn(&Rc<Shell>, &VideoOut, &web_sys::Event);
 
 impl VideoOut {
     /// Wires media events, overlay buttons, backdrop tap, and fullscreen exit cleanup.
@@ -18,6 +19,19 @@ impl VideoOut {
         let Some(out) = shell.video() else {
             return;
         };
+        // The app can do without any of these: one that is not added is in the log, the others
+        // go on.
+        let on = |target: &EventTarget, kind: &'static str, handler: Handler| {
+            let weak = Rc::downgrade(shell);
+            let _ = listener::on(target, kind, move |event| {
+                if let Some(shell) = weak.upgrade()
+                    && let Some(video) = shell.video()
+                {
+                    handler(&shell, video, &event);
+                }
+            });
+        };
+
         for (kind, event) in [
             ("loadeddata", Event::LoadedData),
             ("playing", Event::Playing),
@@ -27,199 +41,79 @@ impl VideoOut {
             ("error", Event::Error),
         ] {
             let weak = Rc::downgrade(shell);
-            let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            let _ = listener::on(&out.player, kind, move |_| {
                 if let Some(shell) = weak.upgrade() {
                     shell.on_video_event(event);
                 }
             });
-            if out
-                .player
-                .add_event_listener_with_callback(kind, closure.as_ref().unchecked_ref())
-                .is_err()
-            {
-                dom::log_kind("a video listener could not be added");
+        }
+        on(&out.close_btn, "click", |shell, _, event| {
+            event.prevent_default();
+            shell.on_video_close_click();
+        });
+        on(&out.download_btn, "click", |shell, _, event| {
+            event.prevent_default();
+            shell.run(Work::VideoDownload);
+        });
+        let weak = Rc::downgrade(shell);
+        out.overlay.on_click_beside(move || {
+            if let Some(shell) = weak.upgrade() {
+                shell.on_video_close_click();
             }
-            closure.forget();
-        }
-
-        // Close button inside overlay header.
-        {
-            let weak = Rc::downgrade(shell);
-            let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
-                ev.prevent_default();
-                if let Some(shell) = weak.upgrade() {
-                    shell.on_video_close_click();
-                }
-            });
-            let _ = out
-                .close_btn
-                .add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
-            closure.forget();
-        }
-
-        // "Download original" button inside overlay footer.
-        {
-            let weak = Rc::downgrade(shell);
-            let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
-                ev.prevent_default();
-                if let Some(shell) = weak.upgrade() {
-                    shell.run(Work::VideoDownload);
-                }
-            });
-            let _ = out
-                .download_btn
-                .add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
-            closure.forget();
-        }
-
-        // Tap/click on the dimmed backdrop outside `#video-card` closes the overlay only
-        // when both `pointerdown` and `click` targeted `#video-overlay` directly (so a drag
-        // starting inside `#video-card` and released on the backdrop never closes the clip).
-        {
-            let weak = Rc::downgrade(shell);
-            let overlay_node: JsValue = out.overlay.clone().into();
-            let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
-                let on_backdrop = ev
-                    .target()
-                    .is_some_and(|target| JsValue::from(target) == overlay_node);
-                if let Some(shell) = weak.upgrade()
-                    && let Some(video) = shell.video()
-                {
-                    video.backdrop_down.set(on_backdrop);
-                }
-            });
-            let _ = out
-                .overlay
-                .add_event_listener_with_callback("pointerdown", closure.as_ref().unchecked_ref());
-            closure.forget();
-        }
-        {
-            let weak = Rc::downgrade(shell);
-            let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-                if let Some(shell) = weak.upgrade()
-                    && let Some(video) = shell.video()
-                {
-                    video.backdrop_down.set(false);
-                }
-            });
-            let _ = out.overlay.add_event_listener_with_callback(
-                "pointercancel",
-                closure.as_ref().unchecked_ref(),
-            );
-            closure.forget();
-        }
-        {
-            let weak = Rc::downgrade(shell);
-            let overlay_node: JsValue = out.overlay.clone().into();
-            let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
-                if let Some(shell) = weak.upgrade()
-                    && let Some(video) = shell.video()
-                {
-                    let pressed_on_backdrop = video.backdrop_down.replace(false);
-                    if pressed_on_backdrop
-                        && ev
-                            .target()
-                            .is_some_and(|target| JsValue::from(target) == overlay_node)
-                    {
-                        shell.on_video_close_click();
-                    }
-                }
-            });
-            let _ = out
-                .overlay
-                .add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
-            closure.forget();
-        }
-
+        });
         // Keep `last_pin` aligned with ordinary window resizes so closing a video never
         // mistakes an already-handled resize for a viewport change.
         if let Some(window) = dom::window() {
-            let weak = Rc::downgrade(shell);
-            let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-                if let Some(shell) = weak.upgrade()
-                    && let Some(video) = shell.video()
-                {
-                    video.last_pin.set(current_viewport_pin());
-                }
+            on(&window, "resize", |_, video, _| {
+                video.last_pin.set(current_viewport_pin());
             });
-            let _ =
-                window.add_event_listener_with_callback("resize", closure.as_ref().unchecked_ref());
-            closure.forget();
         }
-
-        // iOS Safari native fullscreen video exit and standard Fullscreen API exit:
-        // restore window scroll (0, 0) and visual-viewport pin (outside `draw`), firing
-        // `resize` only when the visual viewport's size actually changed.
-        {
-            let weak = Rc::downgrade(shell);
-            let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-                dom::reset_page_scroll();
-                if let Some(shell) = weak.upgrade()
-                    && let Some(video) = shell.video()
-                {
-                    video.sync_viewport_if_changed(true);
-                }
-            });
-            let _ = out.player.add_event_listener_with_callback(
-                "webkitendfullscreen",
-                closure.as_ref().unchecked_ref(),
-            );
-            closure.forget();
-        }
+        // The end of the video's own fullscreen in iOS Safari, then that of the Fullscreen API.
+        on(&out.player, "webkitendfullscreen", |_, video, _| {
+            video.left_fullscreen();
+        });
         if let Some(document) = dom::document() {
-            let weak = Rc::downgrade(shell);
-            let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-                let Some(shell) = weak.upgrade() else {
-                    return;
-                };
-                let Some(video) = shell.video() else {
-                    return;
-                };
+            on(&document, "fullscreenchange", |_, video, _| {
                 if let Some(fs) = document_fullscreen_element() {
                     if video.overlay.contains(Some(&fs)) {
                         video.in_fullscreen.set(true);
                     }
                 } else if video.in_fullscreen.replace(false) {
-                    dom::reset_page_scroll();
-                    video.sync_viewport_if_changed(true);
+                    video.left_fullscreen();
                 }
             });
-            let _ = document.add_event_listener_with_callback(
-                "fullscreenchange",
-                closure.as_ref().unchecked_ref(),
-            );
-            closure.forget();
-
-            // Keep native Tab traversal (so `<video controls>` buttons remain reachable
-            // and fullscreen never traps focus), pulling focus back only when `focusin`
-            // lands outside the topmost modal overlay while not in fullscreen. Uses `Fn`
-            // (not `FnMut`) because `reclaim_focus()` calls `.focus()`, which dispatches
-            // a nested synchronous `focusin` on `document`.
             let weak = Rc::downgrade(shell);
-            let closure = Closure::<dyn Fn(web_sys::Event)>::new(move |event: web_sys::Event| {
-                let Some(shell) = weak.upgrade() else {
-                    return;
-                };
-                if shell.stopped()
-                    || !shell.video_interactive()
-                    || document_fullscreen_element().is_some()
+            let _ = listener::on_nested(&document, "focusin", move |event| {
+                if let Some(shell) = weak.upgrade()
+                    && let Some(video) = shell.video()
                 {
-                    return;
-                }
-                let Some(video) = shell.video() else {
-                    return;
-                };
-                let inside = event
-                    .target()
-                    .and_then(|target| target.dyn_into::<Node>().ok())
-                    .is_some_and(|node| video.overlay.contains(Some(&node)));
-                if !inside {
-                    video.reclaim_focus();
+                    keep_focus_inside(&shell, video, &event);
                 }
             });
-            let _ = document
-                .add_event_listener_with_callback("focusin", closure.as_ref().unchecked_ref());
-            closure.forget();
         }
+    }
+
+    /// Puts the page's scroll back to the start and pins the visual viewport again (outside
+    /// `draw`), with a `resize` only when the visual viewport's size actually changed.
+    fn left_fullscreen(&self) {
+        dom::reset_page_scroll();
+        self.sync_viewport_if_changed(true);
+    }
+}
+
+/// Keeps native Tab traversal (so `<video controls>` buttons remain reachable and fullscreen
+/// never traps focus), pulling focus back only when `focusin` lands outside the topmost modal
+/// overlay while not in fullscreen. `reclaim_focus` calls `.focus()`, which dispatches a nested
+/// synchronous `focusin` on `document`.
+fn keep_focus_inside(shell: &Shell, video: &VideoOut, event: &web_sys::Event) {
+    if shell.stopped() || !shell.video_interactive() || document_fullscreen_element().is_some() {
+        return;
+    }
+    let inside = event
+        .target()
+        .and_then(|target| target.dyn_into::<Node>().ok())
+        .is_some_and(|node| video.overlay.contains(Some(&node)));
+    if !inside {
+        video.reclaim_focus();
     }
 }

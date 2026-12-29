@@ -256,13 +256,12 @@ pub(crate) fn page_text_selected() -> bool {
 }
 
 /// Focuses `el` with `{ preventScroll: true }` (falling back to plain `focus()`) so tall
-/// landscape phone overlays do not scroll "matrix-rat stopped." off the top (`#21`).
-pub(crate) fn focus_no_scroll(el: &HtmlElement) {
+/// landscape phone overlays do not scroll "matrix-rat stopped." off the top (`#21`). Says whether
+/// the browser took one of the two.
+pub(crate) fn focus_no_scroll(el: &HtmlElement) -> bool {
     let opts = FocusOptions::new();
     opts.set_prevent_scroll(true);
-    if el.focus_with_options(&opts).is_err() {
-        let _ = el.focus();
-    }
+    el.focus_with_options(&opts).is_ok() || el.focus().is_ok()
 }
 
 fn call_crash_overlay(method: &str, arg: Option<&JsValue>) -> Option<JsValue> {

@@ -4,498 +4,303 @@
 use std::rc::Rc;
 
 use matrix_rat_engine::engine::{EmojiCategory, KeyEventKind};
-use wasm_bindgen::closure::Closure;
-use wasm_bindgen::{JsCast, JsValue};
-use web_sys::{Element, Event, FocusOptions, KeyboardEvent, MouseEvent, Node};
+use wasm_bindgen::JsCast;
+use web_sys::{Element, Event, EventTarget, KeyboardEvent, MouseEvent, Node};
 
 use super::EmojiOverlay;
+use crate::dom;
 use crate::emoji::{self, PickerKeyAction, PickerKeyCtx, PickerKeyTarget};
+use crate::listener;
 use crate::shell::{Shell, Work};
+
+type Handler = fn(&Rc<Shell>, &EmojiOverlay, &Event);
 
 impl EmojiOverlay {
     pub(crate) fn install(shell: &Rc<Shell>) {
         let Some(this) = shell.emoji() else {
             return;
         };
-
-        // Backdrop press+click guard matching `#video-overlay`.
-        {
+        // The app can do without any of these: one that is not added is in the log, the others
+        // go on.
+        let on = |target: &EventTarget, kind: &'static str, handler: Handler| {
             let weak = Rc::downgrade(shell);
-            let overlay_val: JsValue = this.overlay.clone().into();
-            let cb = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
-                let on_backdrop = ev
-                    .target()
-                    .is_some_and(|target| JsValue::from(target) == overlay_val);
+            let _ = listener::on(target, kind, move |event| {
                 if let Some(shell) = weak.upgrade()
                     && let Some(emoji) = shell.emoji()
                 {
-                    emoji.backdrop_down.set(on_backdrop);
+                    handler(&shell, emoji, &event);
                 }
             });
-            let _ = this
-                .overlay
-                .add_event_listener_with_callback("pointerdown", cb.as_ref().unchecked_ref());
-            cb.forget();
-        }
-        {
-            let weak = Rc::downgrade(shell);
-            let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
-                if let Some(shell) = weak.upgrade()
-                    && let Some(emoji) = shell.emoji()
-                {
-                    emoji.backdrop_down.set(false);
-                }
-            });
-            let _ = this
-                .overlay
-                .add_event_listener_with_callback("pointercancel", cb.as_ref().unchecked_ref());
-            cb.forget();
-        }
-        {
-            let weak = Rc::downgrade(shell);
-            let overlay_val: JsValue = this.overlay.clone().into();
-            let cb = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
-                if let Some(shell) = weak.upgrade()
-                    && let Some(emoji) = shell.emoji()
-                {
-                    let pressed = emoji.backdrop_down.replace(false);
-                    if pressed
-                        && ev
-                            .target()
-                            .is_some_and(|target| JsValue::from(target) == overlay_val)
-                    {
-                        shell.run(Work::EmojiClose);
-                    }
-                }
-            });
-            let _ = this
-                .overlay
-                .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
-            cb.forget();
-        }
+        };
 
-        // Prevent mousedown on buttons/tiles inside `#emoji-panel` from stealing focus
-        // away from `#emoji-search` (keeps typing working after Shift+click and clicks).
-        {
-            let search = this.search.clone();
-            let cb = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
-                let in_search = ev
-                    .target()
-                    .and_then(|t| t.dyn_into::<Node>().ok())
-                    .is_some_and(|n| search.contains(Some(&n)));
-                if !in_search {
-                    ev.prevent_default();
-                }
-            });
-            let _ = this
-                .panel
-                .add_event_listener_with_callback("mousedown", cb.as_ref().unchecked_ref());
-            cb.forget();
-        }
-
-        // Prevent pointer/wheel/touch inside panel and pill from leaking to `#term`.
+        let weak = Rc::downgrade(shell);
+        this.overlay.on_click_beside(move || {
+            if let Some(shell) = weak.upgrade() {
+                shell.run(Work::EmojiClose);
+            }
+        });
+        on(&this.panel, "mousedown", keep_focus_in_search);
+        // What happens in the window and on the pill does not reach `#term` too.
         for kind in ["pointerdown", "click", "wheel"] {
-            let panel_cb = Closure::<dyn FnMut(Event)>::new(|ev: Event| {
-                ev.stop_propagation();
-            });
-            let _ = this
-                .panel
-                .add_event_listener_with_callback(kind, panel_cb.as_ref().unchecked_ref());
-            panel_cb.forget();
-
-            let pill_cb = Closure::<dyn FnMut(Event)>::new(|ev: Event| {
-                ev.stop_propagation();
-            });
-            let _ = this
-                .pill
-                .add_event_listener_with_callback(kind, pill_cb.as_ref().unchecked_ref());
-            pill_cb.forget();
+            on(&this.panel, kind, |_, _, event| event.stop_propagation());
+            on(&this.pill, kind, |_, _, event| event.stop_propagation());
         }
+        on(&this.close_btn, "click", |shell, _, event| {
+            taken(event);
+            shell.run(Work::EmojiClose);
+        });
+        on(&this.search, "input", |shell, emoji, _| {
+            let query = emoji.search.value();
+            *emoji.last_query_synced.borrow_mut() = query.clone();
+            shell.run(Work::EmojiQuery(query));
+        });
+        on(&this.overlay, "keydown", on_key);
+        on(&this.scroll, "scroll", on_scroll);
+        on(&this.scroll, "click", on_grid_click);
+        // Hover on a computer changes only the footer's preview, never `last_selected`.
+        on(&this.scroll, "pointerover", on_hover);
+        on(&this.scroll, "pointerleave", on_hover_end);
+        on(&this.tabs, "click", on_tab_click);
+        on(&this.pill, "click", on_pill_click);
+    }
+}
 
-        // Done/Close button.
-        {
-            let weak = Rc::downgrade(shell);
-            let cb = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
-                ev.prevent_default();
-                ev.stop_propagation();
-                if let Some(shell) = weak.upgrade() {
-                    shell.run(Work::EmojiClose);
-                }
-            });
-            let _ = this
-                .close_btn
-                .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
-            cb.forget();
+/// The event was for the emoji window: the browser does nothing of its own with it, and nothing
+/// else on the page hears of it.
+fn taken(event: &Event) {
+    event.prevent_default();
+    event.stop_propagation();
+}
+
+/// The number in the attribute `name` (`data-…`) of `el` or of what it is in: which tile, tab or
+/// button that is.
+pub(super) fn number_at(el: &Element, name: &str) -> Option<usize> {
+    let holder = el.closest(&format!("[{name}]")).ok()??;
+    holder.get_attribute(name)?.parse().ok()
+}
+
+fn target_element(event: &Event) -> Option<Element> {
+    event.target()?.dyn_into().ok()
+}
+
+/// A press on a button or a tile takes the focus away from `#emoji-search` otherwise; so typing
+/// goes on after a click, also after one with Shift.
+fn keep_focus_in_search(_: &Rc<Shell>, emoji: &EmojiOverlay, event: &Event) {
+    let in_search = event
+        .target()
+        .and_then(|t| t.dyn_into::<Node>().ok())
+        .is_some_and(|n| emoji.search.contains(Some(&n)));
+    if !in_search {
+        event.prevent_default();
+    }
+}
+
+fn pick(
+    shell: &Rc<Shell>,
+    emoji: &EmojiOverlay,
+    index: usize,
+    keep_open: bool,
+    enter: Option<KeyEventKind>,
+) {
+    if let Some(rev) = emoji.last_rendered_rev.get() {
+        shell.run(Work::EmojiPick {
+            index,
+            rev,
+            keep_open,
+            enter,
+        });
+    }
+}
+
+fn key_target(emoji: &EmojiOverlay, event: &Event) -> PickerKeyTarget {
+    let Some(target) = event.target() else {
+        return PickerKeyTarget::Overlay;
+    };
+    if target
+        .dyn_ref::<Node>()
+        .is_some_and(|n| emoji.search.contains(Some(n)))
+    {
+        return PickerKeyTarget::Search;
+    }
+    let Some(el) = target.dyn_ref::<Element>() else {
+        return PickerKeyTarget::Overlay;
+    };
+    if let Some(index) = number_at(el, "data-emoji-idx") {
+        PickerKeyTarget::Tile(index)
+    } else if el.closest("button").ok().flatten().is_some() {
+        PickerKeyTarget::Button
+    } else {
+        PickerKeyTarget::Overlay
+    }
+}
+
+/// Every key inside `#emoji-overlay`, in `#emoji-search` too.
+fn on_key(shell: &Rc<Shell>, emoji: &EmojiOverlay, event: &Event) {
+    let Some(ke) = event.dyn_ref::<KeyboardEvent>() else {
+        return;
+    };
+    if ke.is_composing() || ke.key_code() == 229 {
+        ke.stop_propagation();
+        return;
+    }
+    let target = key_target(emoji, event);
+    let action = emoji::route_picker_key(
+        &ke.key(),
+        PickerKeyCtx {
+            ctrl: ke.ctrl_key(),
+            alt: ke.alt_key(),
+            meta: ke.meta_key(),
+            shift: ke.shift_key(),
+            target,
+            query_empty: emoji.search.value().is_empty(),
+            react_mode: emoji.last_react_mode.get(),
+            sheet_mode: emoji.last_sheet_mode.get(),
+        },
+    );
+    if action == PickerKeyAction::Native {
+        ke.stop_propagation();
+        return;
+    }
+    taken(event);
+    let enter = Some(if ke.repeat() {
+        KeyEventKind::Repeat
+    } else {
+        KeyEventKind::Press
+    });
+    match action {
+        PickerKeyAction::Native => {}
+        PickerKeyAction::Close => shell.run(Work::EmojiClose),
+        PickerKeyAction::PickSelected { keep_open } => {
+            if let Some(index) = emoji.last_selected.get() {
+                pick(shell, emoji, index, keep_open, enter);
+            }
         }
-
-        // Live search input.
-        {
-            let weak = Rc::downgrade(shell);
-            let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
-                let Some(shell) = weak.upgrade() else {
-                    return;
-                };
-                let Some(emoji) = shell.emoji() else {
-                    return;
-                };
-                let query = emoji.search.value();
-                *emoji.last_query_synced.borrow_mut() = query.clone();
-                shell.run(Work::EmojiQuery(query));
-            });
-            let _ = this
-                .search
-                .add_event_listener_with_callback("input", cb.as_ref().unchecked_ref());
-            cb.forget();
+        PickerKeyAction::PickIndex { index, keep_open } => {
+            pick(shell, emoji, index, keep_open, enter);
         }
-
-        // Keyboard handling inside `#emoji-overlay` (including `#emoji-search`).
-        {
-            let weak = Rc::downgrade(shell);
-            let cb = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
-                let Some(ke) = ev.dyn_ref::<KeyboardEvent>() else {
-                    return;
-                };
-                if ke.is_composing() || ke.key_code() == 229 {
-                    ke.stop_propagation();
-                    return;
-                }
-                let Some(shell) = weak.upgrade() else {
-                    return;
-                };
-                let Some(emoji) = shell.emoji() else {
-                    return;
-                };
-                let target = match ev.target() {
-                    Some(t) => {
-                        if t.dyn_ref::<Node>()
-                            .is_some_and(|n| emoji.search.contains(Some(n)))
-                        {
-                            PickerKeyTarget::Search
-                        } else if let Some(el) = t.dyn_ref::<Element>() {
-                            if let Ok(Some(cell_el)) = el.closest("[data-emoji-idx]")
-                                && let Some(raw) = cell_el.get_attribute("data-emoji-idx")
-                                && let Ok(idx) = raw.parse::<usize>()
-                            {
-                                PickerKeyTarget::Tile(idx)
-                            } else if el.closest("button").ok().flatten().is_some() {
-                                PickerKeyTarget::Button
-                            } else {
-                                PickerKeyTarget::Overlay
-                            }
-                        } else {
-                            PickerKeyTarget::Overlay
-                        }
-                    }
-                    None => PickerKeyTarget::Overlay,
-                };
-                let action = emoji::route_picker_key(
-                    &ke.key(),
-                    PickerKeyCtx {
-                        ctrl: ke.ctrl_key(),
-                        alt: ke.alt_key(),
-                        meta: ke.meta_key(),
-                        shift: ke.shift_key(),
-                        target,
-                        query_empty: emoji.search.value().is_empty(),
-                        react_mode: emoji.last_react_mode.get(),
-                        sheet_mode: emoji.last_sheet_mode.get(),
-                    },
-                );
-                let enter = Some(if ke.repeat() {
-                    KeyEventKind::Repeat
-                } else {
-                    KeyEventKind::Press
-                });
-                match action {
-                    PickerKeyAction::Close => {
-                        ke.prevent_default();
-                        ke.stop_propagation();
-                        shell.run(Work::EmojiClose);
-                    }
-                    PickerKeyAction::PickSelected { keep_open } => {
-                        ke.prevent_default();
-                        ke.stop_propagation();
-                        if let (Some(index), Some(rev)) =
-                            (emoji.last_selected.get(), emoji.last_rendered_rev.get())
-                        {
-                            shell.run(Work::EmojiPick {
-                                index,
-                                rev,
-                                keep_open,
-                                enter,
-                            });
-                        }
-                    }
-                    PickerKeyAction::PickIndex { index, keep_open } => {
-                        ke.prevent_default();
-                        ke.stop_propagation();
-                        if let Some(rev) = emoji.last_rendered_rev.get() {
-                            shell.run(Work::EmojiPick {
-                                index,
-                                rev,
-                                keep_open,
-                                enter,
-                            });
-                        }
-                    }
-                    PickerKeyAction::MoveGrid { dx, dy } => {
-                        ke.prevent_default();
-                        ke.stop_propagation();
-                        let focused_tile = match target {
-                            PickerKeyTarget::Tile(idx) => Some(idx),
-                            PickerKeyTarget::Search
-                            | PickerKeyTarget::Overlay
-                            | PickerKeyTarget::Button => None,
-                        };
-                        let next = emoji.step_visible_selection_from(
-                            focused_tile.or_else(|| emoji.last_selected.get()),
-                            dx,
-                            dy,
-                        );
-                        if let Some(next_idx) = next {
-                            emoji.apply_selection_visual(next_idx, true);
-                            if focused_tile.is_some() {
-                                let next_btn = emoji.item_buttons.borrow().get(&next_idx).cloned();
-                                if let Some(btn) = next_btn {
-                                    let opts = FocusOptions::new();
-                                    opts.set_prevent_scroll(true);
-                                    if btn.focus_with_options(&opts).is_err() {
-                                        let _ = btn.focus();
-                                    }
-                                }
-                            }
-                            shell.run(Work::EmojiSelect(next_idx));
-                        }
-                    }
-                    PickerKeyAction::StepCategory(delta) => {
-                        ke.prevent_default();
-                        ke.stop_propagation();
-                        if let Some(next_cat) = emoji.step_category(delta) {
-                            emoji.jump_to_category(next_cat);
-                            shell.run(Work::EmojiCategory(next_cat));
-                        }
-                    }
-                    PickerKeyAction::Native => {
-                        ke.stop_propagation();
-                    }
-                }
-            });
-            let _ = this
-                .overlay
-                .add_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref());
-            cb.forget();
-        }
-
-        // Scroll-spy + viewport-driven custom emoji mounting on `#emoji-scroll`.
-        {
-            let weak = Rc::downgrade(shell);
-            let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
-                let Some(shell) = weak.upgrade() else {
-                    return;
-                };
-                let Some(emoji) = shell.emoji() else {
-                    return;
-                };
-                let is_searching = emoji
-                    .last_picker_key
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|k| k.is_searching);
-                if !is_searching {
-                    let scroll_top = f64::from(emoji.scroll.scroll_top());
-                    let at_bottom = f64::from(emoji.scroll.scroll_top())
-                        + f64::from(emoji.scroll.client_height())
-                        >= f64::from(emoji.scroll.scroll_height()) - 2.0;
-                    let tops: Vec<(f64, EmojiCategory)> = emoji
-                        .section_headers
-                        .borrow()
-                        .iter()
-                        .map(|(cat, el)| (f64::from(el.offset_top()), *cat))
-                        .collect();
-                    if let Some(active_cat) =
-                        emoji::active_scroll_spy_section(&tops, scroll_top, at_bottom)
-                        && emoji.last_category.get() != Some(active_cat)
-                    {
-                        emoji.apply_active_tab(active_cat);
-                        shell.run(Work::EmojiScrollCategory(active_cat));
-                    }
-                }
-                let changed_visible = if !emoji.emote_slots.borrow().is_empty() {
-                    shell.emoji_sync_visible_emotes()
-                } else {
+        PickerKeyAction::MoveGrid { dx, dy } => {
+            let focused_tile = match target {
+                PickerKeyTarget::Tile(idx) => Some(idx),
+                PickerKeyTarget::Search | PickerKeyTarget::Overlay | PickerKeyTarget::Button => {
                     None
-                };
-                if let Some(indices) = changed_visible {
-                    shell.run(Work::EmojiVisibleEmotes(indices));
                 }
-            });
-            let _ = this
-                .scroll
-                .add_event_listener_with_callback("scroll", cb.as_ref().unchecked_ref());
-            cb.forget();
-        }
-
-        // Delegated click handler on `#emoji-scroll` (handles both emoji tiles and pack toggles).
-        {
-            let weak = Rc::downgrade(shell);
-            let cb = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
-                let Some(shell) = weak.upgrade() else {
-                    return;
-                };
-                let Some(emoji) = shell.emoji() else {
-                    return;
-                };
-                let Some(target) = ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
-                    return;
-                };
-                if let Ok(Some(toggle_el)) = target.closest("[data-pack-section]")
-                    && let Some(raw) = toggle_el.get_attribute("data-pack-section")
-                    && let Ok(sec_idx) = raw.parse::<usize>()
-                {
-                    ev.prevent_default();
-                    ev.stop_propagation();
-                    shell.run(Work::EmojiTogglePack(sec_idx));
-                    return;
-                }
-                if let Ok(Some(cell_el)) = target.closest("[data-emoji-idx]")
-                    && let Some(raw) = cell_el.get_attribute("data-emoji-idx")
-                    && let Ok(idx) = raw.parse::<usize>()
-                {
-                    ev.prevent_default();
-                    ev.stop_propagation();
-                    let shift = ev
-                        .dyn_ref::<MouseEvent>()
-                        .is_some_and(MouseEvent::shift_key);
-                    let keep_open =
-                        !emoji.last_react_mode.get() && (shift || emoji.last_sheet_mode.get());
-                    if let Some(rev) = emoji.last_rendered_rev.get() {
-                        shell.run(Work::EmojiPick {
-                            index: idx,
-                            rev,
-                            keep_open,
-                            enter: None,
-                        });
+            };
+            let next = emoji.step_visible_selection_from(
+                focused_tile.or_else(|| emoji.last_selected.get()),
+                dx,
+                dy,
+            );
+            if let Some(next_idx) = next {
+                emoji.apply_selection_visual(next_idx, true);
+                if focused_tile.is_some() {
+                    let next_btn = emoji.item_buttons.borrow().get(&next_idx).cloned();
+                    if let Some(btn) = next_btn {
+                        dom::focus_no_scroll(&btn);
                     }
                 }
-            });
-            let _ = this
-                .scroll
-                .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
-            cb.forget();
+                shell.run(Work::EmojiSelect(next_idx));
+            }
         }
+        PickerKeyAction::StepCategory(delta) => {
+            if let Some(next_cat) = emoji.step_category(delta) {
+                emoji.jump_to_category(next_cat);
+                shell.run(Work::EmojiCategory(next_cat));
+            }
+        }
+    }
+}
 
-        // Hover preview on desktop (`pointerover` / `pointerleave`) updates only the
-        // footer preview, never `last_selected`.
+/// The tab follows the section that is in sight, and custom emoji that come into sight get their
+/// pictures.
+fn on_scroll(shell: &Rc<Shell>, emoji: &EmojiOverlay, _: &Event) {
+    let is_searching = emoji
+        .last_picker_key
+        .borrow()
+        .as_ref()
+        .is_some_and(|k| k.is_searching);
+    if !is_searching {
+        let scroll_top = f64::from(emoji.scroll.scroll_top());
+        let at_bottom = scroll_top + f64::from(emoji.scroll.client_height())
+            >= f64::from(emoji.scroll.scroll_height()) - 2.0;
+        let tops: Vec<(f64, EmojiCategory)> = emoji
+            .section_headers
+            .borrow()
+            .iter()
+            .map(|(cat, el)| (f64::from(el.offset_top()), *cat))
+            .collect();
+        if let Some(active_cat) = emoji::active_scroll_spy_section(&tops, scroll_top, at_bottom)
+            && emoji.last_category.get() != Some(active_cat)
         {
-            let weak = Rc::downgrade(shell);
-            let cb = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
-                let Some(shell) = weak.upgrade() else {
-                    return;
-                };
-                let Some(emoji) = shell.emoji() else {
-                    return;
-                };
-                if emoji.last_sheet_mode.get() {
-                    return;
-                }
-                let Some(target) = ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
-                    return;
-                };
-                if let Ok(Some(cell_el)) = target.closest("[data-emoji-idx]")
-                    && let Some(raw) = cell_el.get_attribute("data-emoji-idx")
-                    && let Ok(idx) = raw.parse::<usize>()
-                {
-                    emoji.update_footer(idx);
-                }
-            });
-            let _ = this
-                .scroll
-                .add_event_listener_with_callback("pointerover", cb.as_ref().unchecked_ref());
-            cb.forget();
+            emoji.apply_active_tab(active_cat);
+            shell.run(Work::EmojiScrollCategory(active_cat));
         }
-        {
-            let weak = Rc::downgrade(shell);
-            let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
-                let Some(shell) = weak.upgrade() else {
-                    return;
-                };
-                let Some(emoji) = shell.emoji() else {
-                    return;
-                };
-                if emoji.last_sheet_mode.get() {
-                    return;
-                }
-                if let Some(sel) = emoji.last_selected.get() {
-                    emoji.update_footer(sel);
-                } else {
-                    emoji.footer.set_text_content(Some(""));
-                }
-            });
-            let _ = this
-                .scroll
-                .add_event_listener_with_callback("pointerleave", cb.as_ref().unchecked_ref());
-            cb.forget();
-        }
+    }
+    let has_emotes = !emoji.emote_slots.borrow().is_empty();
+    if has_emotes && let Some(indices) = shell.emoji_sync_visible_emotes() {
+        shell.run(Work::EmojiVisibleEmotes(indices));
+    }
+}
 
-        // Delegated click handler on `#emoji-tabs`.
-        {
-            let weak = Rc::downgrade(shell);
-            let cb = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
-                let Some(shell) = weak.upgrade() else {
-                    return;
-                };
-                let Some(emoji) = shell.emoji() else {
-                    return;
-                };
-                let Some(target) = ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
-                    return;
-                };
-                if let Ok(Some(tab_el)) = target.closest("[data-cat-idx]")
-                    && let Some(raw) = tab_el.get_attribute("data-cat-idx")
-                    && let Ok(cat_idx) = raw.parse::<usize>()
-                    && let Some(&cat) = EmojiCategory::ALL.get(cat_idx)
-                {
-                    ev.prevent_default();
-                    ev.stop_propagation();
-                    emoji.jump_to_category(cat);
-                    shell.run(Work::EmojiCategory(cat));
-                }
-            });
-            let _ = this
-                .tabs
-                .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
-            cb.forget();
-        }
+/// A click in `#emoji-scroll`: the switch of a pack, or an emoji.
+fn on_grid_click(shell: &Rc<Shell>, emoji: &EmojiOverlay, event: &Event) {
+    let Some(target) = target_element(event) else {
+        return;
+    };
+    if let Some(section) = number_at(&target, "data-pack-section") {
+        taken(event);
+        shell.run(Work::EmojiTogglePack(section));
+    } else if let Some(index) = number_at(&target, "data-emoji-idx") {
+        taken(event);
+        let shift = event
+            .dyn_ref::<MouseEvent>()
+            .is_some_and(MouseEvent::shift_key);
+        let keep_open = !emoji.last_react_mode.get() && (shift || emoji.last_sheet_mode.get());
+        pick(shell, emoji, index, keep_open, None);
+    }
+}
 
-        // Delegated click handler on `#quick-react-pill`.
-        {
-            let weak = Rc::downgrade(shell);
-            let cb = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
-                let Some(shell) = weak.upgrade() else {
-                    return;
-                };
-                let Some(target) = ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
-                    return;
-                };
-                if let Ok(Some(btn)) = target.closest("[data-qr-slot]")
-                    && let Some(raw) = btn.get_attribute("data-qr-slot")
-                    && let Ok(idx) = raw.parse::<usize>()
-                {
-                    ev.prevent_default();
-                    ev.stop_propagation();
-                    shell.run(Work::QuickReactPick(idx));
-                    return;
-                }
-                if target.closest("[data-qr-more]").ok().flatten().is_some() {
-                    ev.prevent_default();
-                    ev.stop_propagation();
-                    shell.run(Work::QuickReactMore);
-                }
-            });
-            let _ = this
-                .pill
-                .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
-            cb.forget();
-        }
+fn on_hover(_: &Rc<Shell>, emoji: &EmojiOverlay, event: &Event) {
+    if emoji.last_sheet_mode.get() {
+        return;
+    }
+    if let Some(target) = target_element(event)
+        && let Some(index) = number_at(&target, "data-emoji-idx")
+    {
+        emoji.update_footer(index);
+    }
+}
+
+fn on_hover_end(_: &Rc<Shell>, emoji: &EmojiOverlay, _: &Event) {
+    if emoji.last_sheet_mode.get() {
+        return;
+    }
+    if let Some(sel) = emoji.last_selected.get() {
+        emoji.update_footer(sel);
+    } else {
+        emoji.footer.set_text_content(Some(""));
+    }
+}
+
+fn on_tab_click(shell: &Rc<Shell>, emoji: &EmojiOverlay, event: &Event) {
+    if let Some(target) = target_element(event)
+        && let Some(index) = number_at(&target, "data-cat-idx")
+        && let Some(&cat) = EmojiCategory::ALL.get(index)
+    {
+        taken(event);
+        emoji.jump_to_category(cat);
+        shell.run(Work::EmojiCategory(cat));
+    }
+}
+
+fn on_pill_click(shell: &Rc<Shell>, _: &EmojiOverlay, event: &Event) {
+    let Some(target) = target_element(event) else {
+        return;
+    };
+    if let Some(slot) = number_at(&target, "data-qr-slot") {
+        taken(event);
+        shell.run(Work::QuickReactPick(slot));
+    } else if target.closest("[data-qr-more]").ok().flatten().is_some() {
+        taken(event);
+        shell.run(Work::QuickReactMore);
     }
 }

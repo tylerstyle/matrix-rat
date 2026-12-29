@@ -1,7 +1,7 @@
 //! Adding a listener to something on the page. This is the only file that does it, so that one the
 //! browser does not take is always said in the log (with the event's name, which is never private).
 //!
-//! [`on`] and [`on_active`] are for listeners that stay as long as the page, [`Listener`] for one
+//! [`on`] and its two kin are for listeners that stay as long as the page, [`Listener`] for one
 //! that is taken off again. What the app listens to is in `crate::listen`, and for the windows over
 //! the grid in `crate::emoji_dom` and `crate::video_dom`. `web/check/smoke/listeners.mjs` has the
 //! list of all that are there from the start, in their order, and compares it with what the browser
@@ -66,6 +66,20 @@ pub(crate) fn on_active(
     let options = AddEventListenerOptions::new();
     options.set_passive(false);
     add(target, kind, closure.as_ref(), Some(&options))?;
+    closure.forget();
+    Ok(())
+}
+
+/// As [`on`], for a listener that may set off its own event again before it returns (one that
+/// moves the focus as the focus moves). The browser then calls it inside itself, which a closure
+/// that may change what it holds (`FnMut`) does not allow.
+pub(crate) fn on_nested(
+    target: &EventTarget,
+    kind: &'static str,
+    handler: impl Fn(Event) + 'static,
+) -> Result<(), NotAdded> {
+    let closure = Closure::<dyn Fn(Event)>::new(handler);
+    add(target, kind, closure.as_ref(), None)?;
     closure.forget();
     Ok(())
 }
