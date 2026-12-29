@@ -1,6 +1,7 @@
 # For developers
 
-How to build and test matrix-rat, where things are in the code, and how a change goes in.
+matrix-rat is a Matrix client for the terminal and the browser, written in Rust. Start here if you want
+to change something. This page is enough to build it, find the place, and hand in a change.
 
 ## Build and run
 
@@ -19,50 +20,27 @@ The browser app is a package of its own and has a shell of its own:
 nix-shell web/shell.nix --run 'cd web && trunk build --release --cargo-profile web'
 ```
 
-The result is in `web/dist/`: static files, for a web server with https. No other page with scripts may share
-their origin ([why](WEB-PHASE-2.md#7-risks)).
+The result is in `web/dist/`: static files, for a web server with https. No other page with scripts may
+share their origin ([why](WEB-PHASE-2.md#7-risks)).
 
-## Test
+## Check your change
 
-```sh
-nix-shell --run scripts/check.sh
-```
-
-This is the gate that every change passes: formatting, the dependencies (`cargo deny`), clippy with
-warnings as errors, for the terminal and for wasm32, all unit tests, the tests of the build tools, and a
-build. It needs no homeserver and touches neither your keyring nor your display.
-
-**Against a homeserver.** What concerns the Matrix worker is tested against a real one, thrown away
-afterwards:
+While you work, run the tests of the file you are in. At the end run everything:
 
 ```sh
-scripts/dev-homeserver.sh             # Continuwuity on 127.0.0.1:6167; or: dev-homeserver.sh tuwunel
-scripts/dev-homeserver-clean.sh       # makes the test accounts, clears what earlier runs left
-MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
-  cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
+cargo test -p matrix-rat-engine --lib keywords       # the tests with "keywords" in their name
+nix-shell --run scripts/check.sh                     # what every change has to pass
 ```
 
-**In a browser.** `web/check/smoke.sh` drives the built page in headless Chromium, `web/check/firefox.sh`
-in Firefox, and `web/check/scenarios.sh` the worker on the browser's own storage. The commands are in
-[web/AGENTS.md](../../web/AGENTS.md).
-
-**More:**
-
-| Command | What it does |
-|---|---|
-| `cargo test write_screenshots -- --ignored` | Makes the pictures in `docs/screenshots/` anew, after a change of the looks |
-| `nix-shell fuzz/shell.nix --run 'fuzz/run.sh all 1800'` | The fuzzers, 30 minutes each ([fuzz/README.md](../../fuzz/README.md)) |
-| `scripts/typing-latency.py target/release/matrix-rat` | The time from a key to the frame, in the demo (`--help`) |
-| `scripts/measure.sh` | Memory and CPU of a running matrix-rat, from `/proc` |
-
-Screens are compared with stored snapshots (`insta`). After a change of the looks, read every changed
-`.snap` file before you accept it.
+`check.sh` needs no homeserver and touches neither your keyring nor your display. What concerns the
+Matrix worker is also tested against a real homeserver on your computer, and the browser app in real
+browsers. [TESTING.md](TESTING.md) says which tests your change needs and how to write one.
 
 ## Look into a crash
 
 The crash note holds the version and build, the system, the time and the place in the code, and no more.
-The panic's own message and the backtrace are not shown, even with `RUST_BACKTRACE=1`. To see them on your
-own machine, set both:
+The panic's own message and the backtrace are not shown, even with `RUST_BACKTRACE=1`. To see them on
+your own machine, set both:
 
 ```sh
 MATRIX_RAT_RAW_PANIC=1 RUST_BACKTRACE=1 matrix-rat
@@ -71,6 +49,10 @@ MATRIX_RAT_RAW_PANIC=1 RUST_BACKTRACE=1 matrix-rat
 **What this prints is private:** the raw message can hold message text, ids and paths. It goes to the
 terminal's error output, not into the crash note. Leave the variable unset in normal use, and read the
 output before you pass it on.
+
+What happened before the crash is in the log, in `~/.local/state/matrix-rat/<profile>/`. For more of it
+start with `MATRIX_RAT_LOG=matrix_rat=info,matrix_sdk=warn`. Lines of the SDK can hold ids: [Logs and
+crash notes](../TROUBLESHOOTING.md#logs-and-crash-notes).
 
 ## Where things are
 
@@ -96,32 +78,43 @@ leaves out `engine/src/` in front of the engine's files.
 | The page | `web/src/`, `web/index.html`, `web/sw.js`; `web/tools/` for the build, `web/check/` for the tests |
 | Patched copies of other crates | `engine/vendor/`, `web/vendor/`, each with a `PATCHES.md` |
 
-The app's state lives on the interface's thread, which never calls the SDK. The worker owns the SDK, and
-the two talk through `MatrixCmd` and `MatrixEvent`. The rules that hold everywhere are in
-[PLAN.md, section 3](PLAN.md#3-how-it-is-built). Three of them matter for every change:
+Nearly every file begins with a comment that says what it is for: read that first. To find the code
+behind something you see, search for its text: `grep -rn "Copy as text" engine/src`.
 
-- One way in: whatever a user can do is an `Action`, behind keys, mouse, menus and palette alike.
-- Nothing private in logs or debug output.
-- Whatever comes from the network is hostile: bound it, clean it, give it a time limit.
+**Built with:** `matrix-sdk`, `ratatui` on `crossterm`, `tokio`, `comrak` for Markdown,
+`syntect` for the colours of code, `nucleo-matcher` for fuzzy search, `toml_edit` for the config, so
+that comments in it survive, and `ratzilla` to draw in the browser.
+
+Three rules matter for every change. [ARCHITECTURE.md](ARCHITECTURE.md) has the others, and the reasons.
+
+- **One way in:** whatever a user can do is an `Action`, behind keys, mouse, menus and palette alike.
+- **Nothing private** in logs or debug output.
+- **Whatever comes from the network is hostile:** bound it, clean it, give it a time limit.
 
 ## How a change goes in
 
-1. A branch for one piece of work, with a test for every behaviour. A fix gets a test that fails without it.
-2. Documentation for users is part of the change: what they can do now, the keys, the settings.
-3. `scripts/check.sh` passes, and the server tests too if the worker is touched.
-4. Somebody who did not write it reviews it. In this project two AI agents do the work, and each reviews
-   the other's; findings are fixed before the merge. Every review has a row in the
-   [review log](REVIEW-LOG.md).
-5. A release goes out from a tag, which is never moved. What comes before it is in
-   [PLAN.md, section 4](PLAN.md#4-how-the-work-is-done).
+1. Make a branch for one piece of work. For something bigger open an issue first, and look into
+   [DECISIONS.md](DECISIONS.md): perhaps it was thought about already.
+2. Every behaviour has a test. A fix has one that fails without it.
+3. The pages for users are part of the change: what they can do now, the keys, the settings (`docs/`).
+4. `scripts/check.sh` passes, and the server tests too if you touched the worker.
+5. Somebody who did not write it reviews it. What they find is fixed before the merge, small things too.
+   The review gets a row in the [review log](REVIEW-LOG.md).
 
-Bug reports and wishes are welcome in the [issues on GitHub](https://github.com/tylerstyle/matrix-rat/issues).
+The home of the code is the [project's own Forgejo](https://git.tergelius.de/tylerstyle/matrix-rat).
+GitHub is a mirror, and the place for [bug reports and
+wishes](https://github.com/tylerstyle/matrix-rat/issues).
 
-## The other pages here
+## The other pages
 
-- [PLAN.md](PLAN.md): what matrix-rat is for, its releases, how it is built, decisions, what comes next,
-  known limits.
-- [WEB-PHASE-2.md](WEB-PHASE-2.md) and [WEB-PHASE-3.md](WEB-PHASE-3.md): why the browser app is made the way
-  it is.
+- [ARCHITECTURE.md](ARCHITECTURE.md): how the program fits together, and the steps to add a window, a
+  setting or a command.
+- [TESTING.md](TESTING.md): how to prove that a change works.
+- [DECISIONS.md](DECISIONS.md): why things are as they are, and what is not wanted.
+- [SDK-WORKAROUNDS.md](SDK-WORKAROUNDS.md): where the Matrix library and the homeservers need care.
+- [PLAN.md](PLAN.md): goals, releases, what comes next, known limits.
+- [WEB-PHASE-2.md](WEB-PHASE-2.md) and [WEB-PHASE-3.md](WEB-PHASE-3.md): why the browser app is made the
+  way it is.
 - [REVIEW-LOG.md](REVIEW-LOG.md): every review since the first day.
-- [AGENTS.md](../../AGENTS.md) and [web/AGENTS.md](../../web/AGENTS.md): the short rules for coding agents.
+- [AGENTS.md](../../AGENTS.md) and [web/AGENTS.md](../../web/AGENTS.md): the rules in short, for coding
+  agents. They hold for people too.
