@@ -1089,3 +1089,31 @@ fn an_action_is_found_by_the_same_words_with_a_key_of_its_own() {
         }
     }
 }
+
+/// The words beside an action in the table are there to find it by.
+#[test]
+fn every_word_of_the_table_finds_its_action() {
+    let mut wrong = Vec::new();
+    for spec in keymap::ACTIONS {
+        let facts = spec.action.facts();
+        if matches!(facts.palette, InPalette::Never | InPalette::WithKey) {
+            continue;
+        }
+        for word in facts.words {
+            let found = states_with_all_on_offer().into_iter().any(|ctx| {
+                let mut palette = Palette::open(ctx);
+                palette.set_query((*word).to_owned());
+                let mut found = palette.filtered.iter().map(|at| &palette.entries[*at]);
+                found.any(|entry| entry.target == Target::Action(spec.action))
+            });
+            if !found {
+                wrong.push(format!(
+                    "\"{word}\" does not find `{}` in the palette. Write it in the column \
+                     `words` of engine/src/action/table.rs as somebody would type it",
+                    spec.name
+                ));
+            }
+        }
+    }
+    crate::ui::rows_in_view::none(&wrong);
+}
