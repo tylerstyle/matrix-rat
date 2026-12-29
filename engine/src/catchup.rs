@@ -7,14 +7,13 @@
 //! the text goes from there is the command's business, which is why there is none
 //! until the user names one.
 //!
-//! The command is started as the audio player is (see `crate::audio::play`): without
-//! a shell, in a process group of its own, killed with everything it started when the
-//! app says stop, when its time is up, when it says too much, and when the app ends.
-//! What it answers is somebody else's text: it is bounded and cleaned before it is
-//! shown.
+//! The command is run as every program the app starts ([`crate::child`]): without a
+//! shell, killed with everything it started when the app says stop, when its time is up,
+//! when it says too much, and when the app ends. What it answers is somebody else's text:
+//! it is bounded and cleaned before it is shown.
 //!
-//! The runner is small and private to this feature on purpose; it is in [`process`],
-//! with finding the command on `PATH`. The data and the cleaning are here.
+//! Finding the command and running it is in [`process`]; the data and the cleaning are
+//! here.
 
 #[cfg(not(target_family = "wasm"))]
 mod process;

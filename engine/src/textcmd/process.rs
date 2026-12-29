@@ -1,28 +1,15 @@
-//! The programs of a run on this machine: started without a shell in a process group
-//! of their own, fed, read within their limits and killed with all they started; and a
-//! setting's program looked up on `PATH` without running it.
+//! The programs of a run on this machine, one after the other ([`child::run`]).
 
-use std::ffi::OsStr;
-use std::io;
-use std::path::PathBuf;
-use std::process::Stdio;
-
-use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
-use super::{BadCommand, Command, Done, Failure, Output, Request, Step, expand_home};
-use crate::audio::{Group, Holds, PROGRAMS, READ_GRACE, read_bounded};
+use super::{Command, Done, Failure, Output, Request, Step};
+use crate::child::{self, PROGRAMS, Program, Ran};
 
 /// Runs the programs of `request` and tells `events` how it went. Run it as a task of
-/// its own. The programs stop with the app (Ctrl-Z, `audio::hold_programs`), and that
-/// while does not count against their time.
+/// its own. The programs stop with the app (Ctrl-Z), and that while does not count
+/// against their time.
 pub async fn run(request: Request, events: UnboundedSender<Done>) {
-    run_with(request, events, &PROGRAMS).await;
-}
-
-/// [`run`], with the programs held by `holds` (a test's own).
-async fn run_with(request: Request, events: UnboundedSender<Done>, holds: &'static Holds) {
     let Request {
         id,
         steps,
@@ -31,7 +18,7 @@ async fn run_with(request: Request, events: UnboundedSender<Done>, holds: &'stat
     } = request;
     let mut result = Err(Failure::Start);
     for step in steps {
-        result = run_step(step, &mut cancel, holds).await;
+        result = run_step(step, &mut cancel).await;
         if result.is_err() {
             break;
         }
@@ -42,201 +29,58 @@ async fn run_with(request: Request, events: UnboundedSender<Done>, holds: &'stat
     let _ = events.send(Done { id, result });
 }
 
-async fn run_step(
-    step: Step,
-    cancel: &mut oneshot::Receiver<()>,
-    holds: &'static Holds,
-) -> Result<Output, Failure> {
+async fn run_step(step: Step, cancel: &mut oneshot::Receiver<()>) -> Result<Output, Failure> {
     let Step {
-        mut command,
+        command,
         time,
         max_output,
     } = step;
-    let input = command.stdin.take();
-    let mut running = Running::start(&command, input.is_some()).map_err(|err| {
-        tracing::debug!(why = %crate::logsafe::kind(&err), "could not start a program for a message");
-        Failure::Start
-    })?;
-    running.group.hold_with(holds);
-    let result = tokio::select! {
-        result = running.talk(input, max_output) => result,
-        // A while the app was stopped (and the program with it) does not count.
-        () = holds.limit(time) => Err(Failure::TimedOut),
-        // A word, or the app gone: both mean stop.
-        _ = cancel => Err(Failure::Cancelled),
+    let Command {
+        program,
+        args,
+        env,
+        stdin,
+    } = command;
+    let mut command = std::process::Command::new(program);
+    command.args(args).envs(env);
+    let program = Program {
+        command,
+        input: stdin,
+        output: Some(max_output),
     };
-    running.end().await;
-    result
-}
-
-/// A started program: a process group of its own ([`Group`]), killed with all it
-/// started when this is dropped.
-struct Running {
-    group: Group,
-}
-
-impl Running {
-    /// Starts the program: no shell, in a process group of its own (the terminal's keys
-    /// do not reach it, and it is killed with all it starts), its errors to nowhere,
-    /// and set to be killed by the kernel when this thread ends. The async threads
-    /// live as long as the app does, so in effect: when the app does.
-    fn start(command: &Command, fed: bool) -> io::Result<Self> {
-        let mut start = std::process::Command::new(&command.program);
-        start
-            .args(&command.args)
-            .envs(command.env.iter().map(|(name, value)| (name, value)))
-            .stdin(if fed { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        Ok(Self {
-            group: Group::spawn(start)?,
-        })
+    // A word, or the app gone: both mean stop.
+    let stop = async {
+        let _ = cancel.await;
+    };
+    let text = |wrote: Vec<u8>, truncated| Output {
+        text: String::from_utf8_lossy(&wrote).into_owned(),
+        truncated,
+    };
+    match child::run(program, PROGRAMS.limit(time), stop).await {
+        Ran::Ended {
+            code: Some(0),
+            wrote,
+        } => Ok(text(wrote, false)),
+        // The start of a long text is a text.
+        Ran::TooMuch(taken) => Ok(text(taken, true)),
+        Ran::NotStarted(_) => Err(Failure::Start),
+        Ran::Ended { code, .. } => Err(Failure::Exit(code)),
+        Ran::TimedOut => Err(Failure::TimedOut),
+        Ran::Stopped => Err(Failure::Cancelled),
     }
-
-    /// Feeds the program `input` and reads what it writes, both at once (a program
-    /// that writes before it has read everything must not stop us, nor we it), and
-    /// waits for its end. The end of the program counts, not the end of its output:
-    /// something it started and left behind can hold the output open for as long as
-    /// it likes, and what the program wrote is there all the same.
-    async fn talk(&mut self, input: Option<Vec<u8>>, max: usize) -> Result<Output, Failure> {
-        let pipe = self.group.take_stdin();
-        let mut stdout = self.group.take_stdout().ok_or(Failure::Start)?;
-        let mut kept = Vec::new();
-        let mut status = None;
-        let truncated = {
-            let feed = async move {
-                if let (Some(mut pipe), Some(bytes)) = (pipe, input) {
-                    // A program that does not read all of it is no error by itself:
-                    // its exit code says how it went.
-                    let _ = pipe.write_all(&bytes).await;
-                    let _ = pipe.shutdown().await;
-                }
-                // Dropped here: the program sees the end of its input.
-            };
-            let read = read_bounded(&mut stdout, &mut kept, max);
-            tokio::pin!(feed);
-            tokio::pin!(read);
-            let mut fed = false;
-            loop {
-                tokio::select! {
-                    more = &mut read => break more,
-                    () = &mut feed, if !fed => fed = true,
-                    // Waited for, what it left behind in its group is killed, so the
-                    // output ends; what is still in the pipe is read. Something that
-                    // left the group and holds the output is not waited for beyond this.
-                    ended = self.group.wait() => {
-                        status = Some(ended);
-                        break tokio::time::timeout(READ_GRACE, &mut read)
-                            .await
-                            .unwrap_or(false);
-                    }
-                }
-            }
-            // What was not fed by now never is: the pipe closes with this block.
-        };
-        let status = match status {
-            Some(status) => status,
-            None => {
-                if truncated {
-                    // It would go on writing to nobody.
-                    self.group.kill();
-                }
-                self.group.wait().await
-            }
-        };
-        let output = Output {
-            text: String::from_utf8_lossy(&kept).into_owned(),
-            truncated,
-        };
-        match status {
-            _ if truncated => Ok(output),
-            Ok(status) if status.success() => Ok(output),
-            Ok(status) => Err(Failure::Exit(status.code())),
-            Err(_) => Err(Failure::Exit(None)),
-        }
-    }
-
-    /// Makes sure nothing of the program stays: killed if it still runs, and waited
-    /// for, so that it is no zombie.
-    async fn end(&mut self) {
-        self.group.put_down().await;
-    }
-}
-
-/// A command line of the user's own from a setting: split into words as a shell would
-/// (no shell runs it), its program looked up on `path` (the `PATH` variable) without
-/// running anything, unless it names a file (`~/bin/translate`, with `home` for `~`).
-pub fn parse(
-    setting: &str,
-    path: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> Result<(PathBuf, Vec<String>), BadCommand> {
-    let words = shlex::split(setting.trim()).ok_or(BadCommand::Unreadable)?;
-    let (first, args) = words.split_first().ok_or(BadCommand::Unreadable)?;
-    let program = if first.contains('/') {
-        let named = expand_home(first, home);
-        crate::audio::is_executable(&named).then_some(named)
-    } else {
-        crate::audio::find_on_path(first, path)
-    }
-    .ok_or(BadCommand::Missing)?;
-    Ok((program, args.to_vec()))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use std::time::Duration;
 
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     use super::*;
     use crate::audio::TempAudio;
-    use crate::audio::becomes;
+    use crate::child::testing::{WAIT, alive, ended, number, reaped};
     use crate::textcmd::MAX_OUTPUT;
     use crate::textcmd::tests::{Dir, LONG, step};
-
-    const WAIT: Duration = Duration::from_secs(10);
-
-    /// The number in the file at `path`, once it is there.
-    async fn number(path: &Path) -> libc::pid_t {
-        let wait = async {
-            loop {
-                if let Ok(text) = std::fs::read_to_string(path)
-                    && let Ok(number) = text.trim().parse()
-                {
-                    return number;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(WAIT, wait)
-            .await
-            .expect("the program started")
-    }
-
-    /// Whether a process runs: it is there and not a zombie waiting to be reaped.
-    fn alive(pid: libc::pid_t) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-            stat.rsplit_once(')')
-                .and_then(|(_, rest)| rest.trim_start().chars().next())
-                .is_some_and(|state| !matches!(state, 'Z' | 'X'))
-        })
-    }
-
-    /// Whether no process has this number any more, not even a zombie.
-    fn reaped(pid: libc::pid_t) -> bool {
-        !Path::new(&format!("/proc/{pid}")).exists()
-    }
-
-    async fn stops_running(pid: libc::pid_t) -> bool {
-        let wait = async {
-            while alive(pid) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(WAIT, wait).await.is_ok()
-    }
 
     /// Starts the steps as a task: its handle, the app's end to cancel with, and where
     /// the answer comes.
@@ -303,38 +147,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn feeding_and_reading_do_not_wait_for_each_other() {
-        let dir = Dir::new("pipes");
-        let big = vec![b'x'; 4 << 20];
-        // More than a pipe holds in both directions at once.
-        let mut command = dir.script("cat", "cat");
-        command.stdin = Some(big.clone());
-        let (task, _cancel, mut done) = start(
-            vec![Step {
-                command,
-                time: LONG,
-                max_output: 8 << 20,
-            }],
-            Vec::new(),
-        );
-        let output = outcome(&mut done).await.unwrap();
-        task.await.unwrap();
-        assert_eq!(output.text.len(), big.len());
-        assert!(!output.truncated);
-
-        // A program that reads none of it and ends: its word counts.
-        let mut command = dir.script("deaf", "echo done");
-        command.stdin = Some(big.clone());
-        assert_eq!(text_of(command).await.unwrap(), "done\n");
-
-        // One that writes first and reads later is fed all the same.
-        let mut command = dir.script("late", "echo first\nsleep 0.2\nwc -c");
-        command.stdin = Some(big);
-        let text = text_of(command).await.unwrap();
-        assert!(text.starts_with("first\n") && text.trim_end().ends_with("4194304"));
-    }
-
-    #[tokio::test]
     async fn output_beyond_the_bound_is_cut_and_the_program_killed() {
         let dir = Dir::new("bound");
         let command = dir.script("yes", "exec yes 0123456789");
@@ -389,33 +201,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_program_that_leaves_something_holding_its_output_still_brings_its_text() {
-        let dir = Dir::new("left-open");
-        let child = dir.0.join("child");
-        // What it starts inherits the output and outlives it by far.
-        let body = format!("sleep 600 &\necho $! > '{}'\necho good", child.display());
-        let command = dir.script("wrapper", &body);
-        let (task, _cancel, mut done) = start(
-            vec![Step {
-                command,
-                time: Duration::from_secs(8),
-                max_output: MAX_OUTPUT,
-            }],
-            Vec::new(),
-        );
-        let started = number(&child).await;
-        assert_eq!(
-            outcome(&mut done).await,
-            Ok(Output {
-                text: "good\n".into(),
-                truncated: false
-            })
-        );
-        task.await.unwrap();
-        assert!(stops_running(started).await, "what it left behind is gone");
-    }
-
-    #[tokio::test]
     async fn the_time_limit_kills_the_program_and_what_it_started() {
         let dir = Dir::new("time");
         let child = dir.0.join("child");
@@ -434,55 +219,7 @@ mod tests {
         assert_eq!(outcome(&mut done).await, Err(Failure::TimedOut));
         task.await.unwrap();
         assert!(reaped(pid), "the program was waited for");
-        assert!(stops_running(started).await, "what it started is gone too");
-    }
-
-    /// A6-11: Ctrl-Z stops the app, and the programs run for a message with it (in a
-    /// process group of their own the terminal's stop does not reach them); the while
-    /// does not count against their time. Before, a transcription went on working
-    /// while the app was stopped, and failed as timed out on its return.
-    #[tokio::test]
-    async fn a_program_stops_with_the_app_and_its_time_waits_too() {
-        static OWN: Holds = Holds::new();
-        let dir = Dir::new("hold");
-        let child = dir.0.join("child");
-        let body = format!(
-            "sleep 1 &\necho $! > '{}'\nwait\necho transcribed",
-            child.display()
-        );
-        let (cancel, cancelled) = oneshot::channel();
-        let (events, mut done) = unbounded_channel();
-        let request = Request {
-            id: 7,
-            steps: vec![Step {
-                command: dir.script("slow", &body),
-                time: Duration::from_millis(1500),
-                max_output: MAX_OUTPUT,
-            }],
-            files: Vec::new(),
-            cancel: cancelled,
-        };
-        let task = tokio::spawn(run_with(request, events, &OWN));
-        let pid = number(&dir.0.join("slow.pid")).await;
-        let started = number(&child).await;
-        OWN.hold(true);
-        let stopped = |state| state == Some('T');
-        assert!(becomes(pid, stopped).await, "the program stopped");
-        assert!(becomes(started, stopped).await, "and what it started");
-        // Longer than its time, and than what it has to do.
-        tokio::time::sleep(Duration::from_millis(2000)).await;
-        assert!(done.try_recv().is_err(), "nothing ended meanwhile");
-        OWN.hold(false);
-        assert_eq!(
-            outcome(&mut done).await,
-            Ok(Output {
-                text: "transcribed\n".into(),
-                truncated: false
-            })
-        );
-        task.await.unwrap();
-        drop(cancel);
-        assert!(reaped(pid));
+        assert!(ended(started).await, "what it started is gone too");
     }
 
     #[tokio::test]
@@ -520,7 +257,7 @@ mod tests {
         let pid = number(&dir.0.join("left.pid")).await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert!(stops_running(pid).await);
+        assert!(ended(pid).await);
         assert!(!path.exists());
     }
 
@@ -548,47 +285,5 @@ mod tests {
         assert_eq!(outcome(&mut done).await, Err(Failure::Exit(Some(1))));
         task.await.unwrap();
         assert!(!mark.exists(), "the second was not started");
-    }
-
-    #[test]
-    fn a_setting_is_split_like_a_shell_would_and_its_program_looked_up() {
-        let bin = Dir::new("parse-bin");
-        let home = Dir::new("parse-home");
-        // Never run: a program that would leave a mark if it were.
-        let mark = bin.0.join("ran");
-        bin.file(
-            "trans",
-            &format!("#!/bin/sh\ntouch {}\n", mark.display()),
-            0o755,
-        );
-        bin.file("notrun", "", 0o644);
-        std::fs::create_dir(home.0.join("bin")).unwrap();
-        home.file("bin/my tool", "", 0o755);
-        let path = Some(bin.0.as_os_str());
-        let home_dir = Some(home.0.as_os_str());
-
-        let (program, args) = parse(" trans -b ':{lang}' 'a b' c\\ d ", path, home_dir).unwrap();
-        assert_eq!(program, bin.0.join("trans"));
-        assert_eq!(args, ["-b", ":{lang}", "a b", "c d"]);
-        let (program, args) = parse("'~/bin/my tool' -q", None, home_dir).unwrap();
-        assert_eq!(program, home.0.join("bin/my tool"));
-        assert_eq!(args, ["-q"]);
-        // What looks like shell syntax is a word.
-        let (_, args) = parse("trans ; rm -rf ~", path, home_dir).unwrap();
-        assert_eq!(args, [";", "rm", "-rf", "~"]);
-
-        assert_eq!(
-            parse("'unclosed", path, home_dir),
-            Err(BadCommand::Unreadable)
-        );
-        assert_eq!(parse("  ", path, home_dir), Err(BadCommand::Unreadable));
-        assert_eq!(parse("nosuch -x", path, home_dir), Err(BadCommand::Missing));
-        assert_eq!(parse("notrun", path, home_dir), Err(BadCommand::Missing));
-        assert_eq!(
-            parse("/no/such/tool", path, home_dir),
-            Err(BadCommand::Missing)
-        );
-        assert_eq!(parse("trans", None, home_dir), Err(BadCommand::Missing));
-        assert!(!mark.exists(), "nothing was run");
     }
 }
