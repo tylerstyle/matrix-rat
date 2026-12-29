@@ -15,6 +15,7 @@ use crate::matrix::left::LeftRooms;
 use crate::matrix::left::testing::Server;
 
 mod door;
+mod requests;
 
 pub(in crate::matrix) fn agent_of(
     client: Client,
