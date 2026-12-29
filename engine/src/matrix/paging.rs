@@ -12,6 +12,7 @@ use matrix_sdk::SendOutsideWasm;
 use matrix_sdk_ui::timeline::{Error as TimelineError, Timeline};
 
 use super::MatrixEvent;
+use super::answer::caught;
 use crate::logsafe;
 use crate::rt::{self, JoinHandle};
 use crate::time::Instant;
@@ -30,35 +31,37 @@ pub(super) struct Paging {
 }
 
 impl Paging {
-    /// Loads the page with `load`, and sends the UI the answer it gives.
+    /// Loads the page with `load`, and sends the UI the answer it gives, or `panicked`.
     pub(super) fn spawn(
         events: crate::matrix::MatrixEventTx,
+        panicked: MatrixEvent,
         load: impl Future<Output = MatrixEvent> + SendOutsideWasm + 'static,
     ) -> Self {
-        Self::spawn_with(load, move |answer| {
+        Self::spawn_with(panicked, load, move |answer| {
             let _ = events.send(answer);
         })
     }
 
-    /// Loads the page with `load` and delivers the answer through `deliver` (used by
-    /// `rooms.rs` to route `Paginated*` through the open room's forwarder so held
+    /// Loads the page with `load` and delivers the answer, or `panicked`, through `deliver`
+    /// (used by `rooms.rs` to route `Paginated*` through the open room's forwarder so held
     /// `Timeline` snapshots always flush first).
-    pub(super) fn spawn_with<T>(
+    pub(super) fn spawn_with<T: SendOutsideWasm + 'static>(
+        panicked: T,
         load: impl Future<Output = T> + SendOutsideWasm + 'static,
         deliver: impl FnOnce(T) + SendOutsideWasm + 'static,
     ) -> Self {
         let answered = Arc::new(AtomicBool::new(false));
         let done = answered.clone();
         let task = rt::spawn(async move {
-            let answer = load.await;
+            let answer = caught("paging::page", panicked, load).await;
             done.store(true, Ordering::Release);
             deliver(answer);
         });
         Self { task, answered }
     }
 
-    /// Whether the page has yet to answer. One whose task ended without answering (it
-    /// panicked) never will, and the next request is not left to wait for it.
+    /// Whether the page has yet to answer. One whose task ended without answering (it was
+    /// aborted) never will, and the next request is not left to wait for it.
     pub(super) fn loading(&self) -> bool {
         !self.answered.load(Ordering::Acquire) && !self.task.is_finished()
     }
@@ -469,7 +472,8 @@ mod tests {
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let reached_end_flag = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&reached_end_flag);
-        let paging = Paging::spawn(tx, async move {
+        let panicked = MatrixEvent::ActionFailed("not caught inside".to_owned());
+        let paging = Paging::spawn(tx, panicked, async move {
             let reached_end = forwards_with(
                 async {
                     panic!("synthetic paginate_forwards panic");
@@ -500,6 +504,29 @@ mod tests {
             "unexpected event: {event:?}"
         );
         assert!(reached_end_flag.load(Ordering::Acquire));
+        assert!(!paging.loading());
+    }
+
+    /// Not only in the SDK's own work, which is caught in there: the app says "loading" until
+    /// it hears, and asks for no other page.
+    #[tokio::test]
+    async fn a_page_that_panics_anywhere_is_answered_as_a_failed_load() {
+        use super::{MatrixEvent, Paging};
+
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let failed = MatrixEvent::PaginateFailed {
+            generation: 7,
+            newer: false,
+        };
+        let paging = Paging::spawn(tx, failed, async { panic!("a secret name") });
+        let told = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await;
+        assert!(matches!(
+            told.expect("not answered"),
+            Some(MatrixEvent::PaginateFailed {
+                generation: 7,
+                newer: false,
+            })
+        ));
         assert!(!paging.loading());
     }
 }

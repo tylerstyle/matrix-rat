@@ -9,82 +9,6 @@ use crate::format::parse_with_mentions;
 use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
 use crate::paths::Paths;
 
-/// Panics inside cache-miss room/standalone/event openers and edit-history,
-/// thread-list, and date-lookup tasks emit their failure replies instead of wedging UI
-/// loading states.
-#[tokio::test]
-async fn panicking_room_open_event_open_edit_history_threads_and_date_lookup_emit_fallbacks() {
-    let (open_tx, mut open_rx) = tokio::sync::mpsc::unbounded_channel();
-    super::run_guarded_open_room(open_tx.clone(), 42, "!a:x".to_owned(), |_, _| async {
-        panic!("synthetic room_opener panic");
-    })
-    .await;
-    assert!(matches!(
-        open_rx.try_recv(),
-        Ok(super::OpenedTimeline::LiveFailed {
-            generation: 42,
-            ref key,
-            ..
-        }) if key == "!a:x"
-    ));
-
-    super::run_guarded_standalone_build(open_tx.clone(), "!b:x".to_owned(), |_, _| async {
-        panic!("synthetic standalone_build panic");
-    })
-    .await;
-    assert!(matches!(
-        open_rx.try_recv(),
-        Ok(super::OpenedTimeline::CachedFailed { ref key, .. }) if key == "!b:x"
-    ));
-
-    super::run_guarded_open_event(open_tx, 99, |_| async {
-        panic!("synthetic event_opener panic");
-    })
-    .await;
-    assert!(matches!(
-        open_rx.try_recv(),
-        Ok(super::OpenedTimeline::Failed { generation: 99, .. })
-    ));
-
-    let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
-    super::run_guarded_edit_history(11, events_tx.clone(), || async {
-        panic!("synthetic edit_history panic");
-    })
-    .await;
-    assert!(matches!(
-        events_rx.try_recv(),
-        Ok(crate::matrix::MatrixEvent::EditHistory {
-            request: 11,
-            result: Err(_),
-        })
-    ));
-
-    super::run_guarded_date_lookup(12, "!a:x".to_owned(), events_tx.clone(), || async {
-        panic!("synthetic date_lookup panic");
-    })
-    .await;
-    assert!(matches!(
-        events_rx.try_recv(),
-        Ok(crate::matrix::MatrixEvent::DateEvent {
-            request: 12,
-            ref room_id,
-            result: Err(crate::matrix::DateJumpError::Failed),
-        }) if room_id == "!a:x"
-    ));
-
-    super::run_guarded_list_threads("!a:x".to_owned(), 13, events_tx, || async {
-        panic!("synthetic list_threads panic");
-    })
-    .await;
-    assert!(matches!(
-        events_rx.try_recv(),
-        Ok(crate::matrix::MatrixEvent::ThreadsFailed {
-            ref room_id,
-            generation: 13,
-        }) if room_id == "!a:x"
-    ));
-}
-
 /// The session's timelines, for a client of the stand-in server.
 pub(super) fn timelines_of(
     client: matrix_sdk::Client,
@@ -267,7 +191,7 @@ async fn open_room_cache_miss_runs_off_loop_and_cancels_on_close() {
     assert_eq!(timelines.view(), super::View::Open);
     // Older messages of it are on their way, or there; a page of the view before it does not
     // count.
-    let page = || super::Paging::spawn_with(std::future::pending(), |(): ()| {});
+    let page = || super::Paging::spawn_with((), std::future::pending(), |()| {});
     timelines.paginator = Some((2, page()));
     assert_eq!(timelines.view(), super::View::Older);
     timelines
@@ -2074,6 +1998,7 @@ async fn a_view_that_cannot_come_back_after_a_jump_is_told_of_a_reset() {
     let gone = "!gone:localhost";
     let earlier = super::Paging::spawn(
         timelines.events.clone(),
+        super::page_failed(1),
         std::future::pending::<MatrixEvent>(),
     );
     let earlier_ended = earlier.task.abort_handle();

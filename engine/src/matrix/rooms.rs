@@ -6,15 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use matrix_sdk::ruma::{EventId, RoomId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, RoomId};
 use matrix_sdk::{Client, Room, SendOutsideWasm};
 use matrix_sdk_ui::timeline::{
-    MsgLikeKind, RoomExt, Timeline, TimelineEventFocusThreadMode, TimelineFocus,
-    TimelineReadReceiptTracking,
+    RoomExt, Timeline, TimelineEventFocusThreadMode, TimelineFocus, TimelineReadReceiptTracking,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 
+use super::answer::{Listener as _, answer, caught};
 use super::direct::Door;
 use super::first_room::View;
 use super::lanes::Lanes;
@@ -50,16 +50,15 @@ use unread::UnreadFlags;
 #[cfg(test)]
 use {
     super::paging::{self, PageError},
-    building::{room_timeline, run_guarded_standalone_build},
-    commands::{run_guarded_edit_history, run_guarded_list_threads},
+    building::room_timeline,
     forward_changes::{
         DiffPinEvent, ForwardHooks, LIVE_PAGE_DIFF_WAIT, TIMELINE_SETTLE, TimelineDue,
         drain_ctl_on_exit, handle_forward_stream_event, next_diff_or_pin, run_forward_loop,
     },
-    jump_to_date::{DateFallbackScan, is_timestamp_unsupported_http, run_guarded_date_lookup},
+    jump_to_date::{DateFallbackScan, is_timestamp_unsupported_http},
     message_content::{poll_start_block, sticker_content},
     older_messages::{
-        PageEffectFence, forward_answer, paginate_back_with_fence, thread_page_needed,
+        PageEffectFence, forward_answer, page_failed, paginate_back_with_fence, thread_page_needed,
     },
     to_show::{mark_held, prepare_messages},
 };
@@ -1029,22 +1028,18 @@ impl Timelines {
     where
         F: Future<Output = Result<()>> + SendOutsideWasm + 'static,
     {
-        let events_ok = self.events.clone();
-        let events_panic = self.events.clone();
-        self.spawn_action(crate::reply_guard::run_or_reply_on_panic(
-            "rooms::timeline_action",
-            async move {
-                if let Err(err) = work.await {
-                    tracing::warn!(why = %logsafe::kind_any(&err), "{what}");
-                    let _ = events_ok.send(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
-                }
-            },
-            move || {
-                let _ = events_panic.send(MatrixEvent::ActionFailed(format!(
-                    "{what}: unexpected error"
-                )));
-            },
-        ));
+        let events = self.events.clone();
+        let work = async move {
+            work.await.inspect_err(|err| {
+                tracing::warn!(why = %logsafe::kind_any(err), "{what}");
+            })
+        };
+        self.spawn_action(async move {
+            let panicked = Err(anyhow!("unexpected error"));
+            if let Err(err) = caught("rooms::timeline_action", panicked, work).await {
+                events.tell(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
+            }
+        });
     }
 
     async fn open_event(
@@ -1112,113 +1107,22 @@ impl Timelines {
         }
 
         self.pending_open_event_gen = Some(generation);
-        let open_tx = self.open_tx.clone();
-        let ignored = self.ignored.clone();
-        self.event_opener = Some(rt::spawn(run_guarded_open_event(
-            open_tx,
-            generation,
-            move |open_tx| async move {
-                // Check the target event before opening a `TimelineFocus::Event` cache so an
-                // ignored, MSC4406-blocked, or missing event fails cleanly without leaving a
-                // broken `event_focused` entry behind in the SDK's `EventCache`.
-                match room.event(&parsed_event, None).await {
-                    Ok(ev) => {
-                        if let Some(sender) = ev.sender()
-                            && is_ignored_in(&ignored, &sender)
-                        {
-                            let _ = open_tx.send(OpenedTimeline::Failed {
-                                generation,
-                                reason: "That message is from an ignored user.".to_owned(),
-                            });
-                            return;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = open_tx.send(OpenedTimeline::Failed {
-                            generation,
-                            reason: friendly_jump_message(&format!("{err:#}")),
-                        });
-                        return;
-                    }
-                }
-                let thread_mode = match &thread_root {
-                    Some(_) => TimelineEventFocusThreadMode::ForceThread,
-                    None => TimelineEventFocusThreadMode::Automatic {
-                        hide_threaded_events: true,
-                    },
-                };
-                let outcome = room
-                    .timeline_builder()
-                    .with_internal_id_prefix(super::next_timeline_prefix())
-                    .with_focus(TimelineFocus::Event {
-                        target: parsed_event.clone(),
-                        num_context_events: PAGE / 2,
-                        thread_mode,
-                    })
-                    .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
-                    .build()
-                    .await;
-                let timeline = match outcome {
-                    Ok(timeline) => timeline,
-                    Err(err) => {
-                        let _ = open_tx.send(OpenedTimeline::Failed {
-                            generation,
-                            reason: friendly_jump_error(&err),
-                        });
-                        return;
-                    }
-                };
-                let items = timeline.items().await;
-                let target = items
-                    .iter()
-                    .filter_map(|item| item.as_event())
-                    .find(|event| event.event_id() == Some(&parsed_event));
-                let Some(target) = target else {
-                    let _ = open_tx.send(OpenedTimeline::Failed {
-                        generation,
-                        reason: "Message could not be found.".to_owned(),
-                    });
-                    return;
-                };
-                if is_ignored_in(&ignored, target.sender()) {
-                    let _ = open_tx.send(OpenedTimeline::Failed {
-                        generation,
-                        reason: "That message is from an ignored user.".to_owned(),
-                    });
-                    return;
-                }
-                if matches!(
-                    target.content().as_msglike().map(|c| &c.kind),
-                    Some(MsgLikeKind::Redacted)
-                ) {
-                    let _ = open_tx.send(OpenedTimeline::Failed {
-                        generation,
-                        reason: "That message was deleted.".to_owned(),
-                    });
-                    return;
-                }
-                let resolved_thread = thread_root.or_else(|| {
-                    timeline
-                        .is_threaded()
-                        .then(|| target.content().thread_root().map(|id| id.to_string()))
-                        .flatten()
-                });
-                #[cfg_attr(
-                    target_family = "wasm",
-                    expect(
-                        clippy::arc_with_non_send_sync,
-                        reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
-                    )
-                )]
-                let timeline = Arc::new(timeline);
-                let _ = open_tx.send(OpenedTimeline::Detached {
+        let opening = around_message(room, parsed_event, thread_root, self.ignored.clone());
+        self.event_opener = Some(rt::spawn(answer(
+            "rooms::open_event",
+            self.open_tx.clone(),
+            move |found| match found {
+                Ok((timeline, thread)) => OpenedTimeline::Detached {
                     room_id,
-                    thread: resolved_thread,
+                    thread,
                     generation,
                     target_event: event_id,
                     timeline,
-                });
+                },
+                Err(reason) => OpenedTimeline::Failed { generation, reason },
             },
+            Err("Could not jump to that message.".to_owned()),
+            opening,
         )));
     }
 
@@ -1533,45 +1437,71 @@ fn friendly_jump_message(msg: &str) -> String {
     }
 }
 
-/// Panic-guarded wrapper for cache-miss `room_opener`.
-async fn run_guarded_open_room<F, Fut>(
-    open_tx: UnboundedSender<OpenedTimeline>,
-    generation: u64,
-    key: String,
-    work: F,
-) where
-    F: FnOnce(UnboundedSender<OpenedTimeline>, String) -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    let tx_fail = open_tx.clone();
-    let key_fail = key.clone();
-    crate::reply_guard::run_or_reply_on_panic("rooms::open_room", work(open_tx, key), move || {
-        let _ = tx_fail.send(OpenedTimeline::LiveFailed {
-            generation,
-            key: key_fail,
-            error: anyhow!("opening the room stopped unexpectedly"),
-        });
-    })
-    .await;
-}
-
-/// Panic-guarded wrapper for `event_opener`.
-async fn run_guarded_open_event<F, Fut>(
-    open_tx: UnboundedSender<OpenedTimeline>,
-    generation: u64,
-    work: F,
-) where
-    F: FnOnce(UnboundedSender<OpenedTimeline>) -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    let tx_fail = open_tx.clone();
-    crate::reply_guard::run_or_reply_on_panic("rooms::open_event", work(open_tx), move || {
-        let _ = tx_fail.send(OpenedTimeline::Failed {
-            generation,
-            reason: "Could not jump to that message.".to_owned(),
-        });
-    })
-    .await;
+/// The messages around `target`, and the thread they are of; or why it cannot be shown.
+///
+/// The message is asked for before a timeline is opened at it: one that is not there, that the
+/// server withholds (MSC4406) or that is from an ignored user would leave a broken entry behind
+/// in the SDK's event cache.
+async fn around_message(
+    room: Room,
+    target: OwnedEventId,
+    thread_root: Option<String>,
+    ignored: watch::Receiver<IgnoredSet>,
+) -> Result<(Arc<Timeline>, Option<String>), String> {
+    const IGNORED: &str = "That message is from an ignored user.";
+    let event = room.event(&target, None).await;
+    let event = event.map_err(|err| friendly_jump_message(&format!("{err:#}")))?;
+    if event
+        .sender()
+        .is_some_and(|sender| is_ignored_in(&ignored, &sender))
+    {
+        return Err(IGNORED.to_owned());
+    }
+    let thread_mode = match &thread_root {
+        Some(_) => TimelineEventFocusThreadMode::ForceThread,
+        None => TimelineEventFocusThreadMode::Automatic {
+            hide_threaded_events: true,
+        },
+    };
+    let timeline = room
+        .timeline_builder()
+        .with_internal_id_prefix(super::next_timeline_prefix())
+        .with_focus(TimelineFocus::Event {
+            target: target.clone(),
+            num_context_events: PAGE / 2,
+            thread_mode,
+        })
+        .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
+        .build()
+        .await
+        .map_err(|err| friendly_jump_error(&err))?;
+    let items = timeline.items().await;
+    let shown = items
+        .iter()
+        .filter_map(|item| item.as_event())
+        .find(|event| event.event_id() == Some(&target))
+        .ok_or("Message could not be found.")?;
+    if is_ignored_in(&ignored, shown.sender()) {
+        return Err(IGNORED.to_owned());
+    }
+    if shown.content().is_redacted() {
+        return Err("That message was deleted.".to_owned());
+    }
+    let thread = thread_root.or_else(|| {
+        timeline
+            .is_threaded()
+            .then(|| shown.content().thread_root().map(|id| id.to_string()))
+            .flatten()
+    });
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            clippy::arc_with_non_send_sync,
+            reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
+        )
+    )]
+    let timeline = Arc::new(timeline);
+    Ok((timeline, thread))
 }
 
 #[cfg(test)]

@@ -18,23 +18,22 @@ use matrix_sdk_ui::timeline::Timeline;
 
 use super::building::{build_timeline, room_timeline};
 use super::forward_changes::deliver_after_forward_flush;
-use super::jump_to_date::{
-    DATE_LOOKUP_TIMEOUT, event_by_timestamp_messages_fallback, is_timestamp_unsupported_http,
-    run_guarded_date_lookup,
-};
+use super::jump_to_date::event_at;
 use super::message_content::{poll_start_block, sticker_content};
-use super::older_messages::{forward_answer, thread_needs_page};
+use super::older_messages::{forward_answer, page_failed, thread_needs_page};
 use super::unread::{mark_room_read, note_read, receipt_type};
 use super::{
     ActiveStream, OpenedTimeline, PAGE, PAGE_BUDGET, PendingOpenRoom, StreamKind, Timelines,
-    is_joined, polls, run_guarded_open_room,
+    is_joined, polls,
 };
 use crate::logsafe;
+use crate::matrix::answer::{Listener as _, answer, caught};
 use crate::matrix::direct::{DirectSend, Door, Try};
 use crate::matrix::paging::{self, Paging};
-use crate::matrix::{BigUploadCmd, MatrixCmd, MatrixEvent, SdkResult, drafts, threads};
+use crate::matrix::{
+    BigUploadCmd, DateJumpError, MatrixCmd, MatrixEvent, SdkResult, drafts, threads,
+};
 use crate::rt;
-use crate::time::Instant;
 
 impl Timelines {
     /// Test convenience wrapper around [`Self::handle_in_session`] that also settles any
@@ -119,37 +118,36 @@ impl Timelines {
                     generation,
                     paginate: false,
                 });
-                let open_tx = self.open_tx.clone();
                 let late_members = self.late_members.clone();
-                let fail_key = key.clone();
-                self.room_opener = Some(rt::spawn(run_guarded_open_room(
-                    open_tx,
-                    generation,
-                    fail_key,
-                    move |open_tx, fail_key| async move {
-                        match build_timeline(&room, thread.as_deref(), &late_members).await {
-                            Ok(timeline) => {
-                                let need_page = match &thread {
-                                    Some(root) => thread_needs_page(&timeline.items().await, root),
-                                    None => false,
-                                };
-                                let _ = open_tx.send(OpenedTimeline::Live {
-                                    room_id,
-                                    thread,
-                                    generation,
-                                    timeline,
-                                    need_page,
-                                });
-                            }
-                            Err(error) => {
-                                let _ = open_tx.send(OpenedTimeline::LiveFailed {
-                                    generation,
-                                    key: fail_key,
-                                    error,
-                                });
-                            }
-                        }
+                let of_thread = thread.clone();
+                let opening = async move {
+                    let of_thread = of_thread.as_deref();
+                    let timeline = build_timeline(&room, of_thread, &late_members).await?;
+                    let need_page = match of_thread {
+                        Some(root) => thread_needs_page(&timeline.items().await, root),
+                        None => false,
+                    };
+                    Ok((timeline, need_page))
+                };
+                self.room_opener = Some(rt::spawn(answer(
+                    "rooms::open_room",
+                    self.open_tx.clone(),
+                    move |opened| match opened {
+                        Ok((timeline, need_page)) => OpenedTimeline::Live {
+                            room_id,
+                            thread,
+                            generation,
+                            timeline,
+                            need_page,
+                        },
+                        Err(error) => OpenedTimeline::LiveFailed {
+                            generation,
+                            key,
+                            error,
+                        },
                     },
+                    Err(anyhow!("opening the room stopped unexpectedly")),
+                    opening,
                 )));
             }
             // No room is shown any more: nothing is forwarded, loaded or looked up
@@ -242,10 +240,7 @@ impl Timelines {
                         self.fail("Could not load older messages", err);
                         // The UI waits for an answer to every request; report failure
                         // without claiming the room's start was reached.
-                        let _ = self.events.send(MatrixEvent::PaginateFailed {
-                            generation,
-                            newer: false,
-                        });
+                        let _ = self.events.send(page_failed(generation));
                     }
                 }
             }
@@ -300,7 +295,12 @@ impl Timelines {
                 let left = self.left.clone();
                 let events = self.events.clone();
                 let ctl = self.forward_ctl.clone();
+                let failed = MatrixEvent::PaginateFailed {
+                    generation,
+                    newer: true,
+                };
                 self.forward_paginator = Some(Paging::spawn_with(
+                    failed,
                     async move {
                         let page = if is_joined(timeline.room(), &left) {
                             paging::within(PAGE_BUDGET, paging::forwards(&timeline, PAGE)).await
@@ -343,18 +343,20 @@ impl Timelines {
                         return self.fail("Could not update pinned message", err);
                     }
                 };
-                let events = self.events.clone();
                 let cache = self.pinned_cache.clone();
-                self.spawn_action(async move {
-                    match crate::matrix::moderation::pin(&room, &event_id, pinned, &cache).await {
-                        Ok(ids) => {
-                            let _ = events.send(MatrixEvent::PinnedEvents { room_id, ids });
-                        }
-                        Err(err) => {
-                            let _ = events.send(MatrixEvent::ActionFailed(err));
-                        }
-                    }
-                });
+                let pinning = async move {
+                    crate::matrix::moderation::pin(&room, &event_id, pinned, &cache).await
+                };
+                self.spawn_action(answer(
+                    "rooms::pin",
+                    self.events.clone(),
+                    move |pinned| match pinned {
+                        Ok(ids) => MatrixEvent::PinnedEvents { room_id, ids },
+                        Err(err) => MatrixEvent::ActionFailed(err),
+                    },
+                    Err("Could not update pinned message: unexpected error".to_owned()),
+                    pinning,
+                ));
             }
             MatrixCmd::FetchPinned { room_id } => {
                 let room = match self.room(&room_id) {
@@ -368,34 +370,24 @@ impl Timelines {
                         return;
                     }
                 };
-                let events = self.events.clone();
                 let cache = self.pinned_cache.clone();
                 let ignored = self.ignored.borrow().clone();
-                let events_fail = events.clone();
-                let room_id_fail = room_id.clone();
-                self.spawn_lookup(async move {
-                    crate::reply_guard::run_or_reply_on_panic(
-                        "rooms::fetch_pinned",
-                        async move {
-                            let (items, error) =
-                                crate::matrix::moderation::fetch_pinned(&room, &cache, &ignored)
-                                    .await;
-                            let _ = events.send(MatrixEvent::PinnedList {
-                                room_id,
-                                items,
-                                error,
-                            });
-                        },
-                        move || {
-                            let _ = events_fail.send(MatrixEvent::PinnedList {
-                                room_id: room_id_fail,
-                                items: Vec::new(),
-                                error: Some("Could not load pinned messages.".to_owned()),
-                            });
-                        },
-                    )
-                    .await;
-                });
+                self.spawn_lookup(answer(
+                    "rooms::fetch_pinned",
+                    self.events.clone(),
+                    move |(items, error)| MatrixEvent::PinnedList {
+                        room_id,
+                        items,
+                        error,
+                    },
+                    (
+                        Vec::new(),
+                        Some("Could not load pinned messages.".to_owned()),
+                    ),
+                    async move {
+                        crate::matrix::moderation::fetch_pinned(&room, &cache, &ignored).await
+                    },
+                ));
             }
             MatrixCmd::Saved(crate::matrix::SavedCmd::Fetch { request, items }) => {
                 use crate::matrix::saved::Place;
@@ -472,130 +464,90 @@ impl Timelines {
                 };
                 let this_try = Try::new(send, number);
                 let way = this_try.way(&self.door);
-                let (events_fail, try_fail) = (events.clone(), this_try.clone());
-                let to_room_id_fail = to_room_id.clone();
-                self.spawn_action(async move {
-                    crate::reply_guard::run_or_reply_on_panic(
-                        "rooms::forward_message",
-                        async move {
-                            let raw_name = crate::matrix::names::room_name(&to_room).await;
-                            let to_room_name = crate::text::sanitize_line(&raw_name);
-                            let result = crate::matrix::moderation::forward_message(
-                                &client,
-                                &from_room,
-                                &to_room,
-                                &event_id,
-                                budget.as_ref(),
-                                way,
-                            )
-                            .await;
-                            let result = this_try.ended(result, &events);
-                            let _ = events.send(MatrixEvent::ForwardResult {
-                                to_room_id,
-                                to_room_name,
-                                result,
-                            });
-                        },
-                        move || {
-                            let failed = Err("Could not forward that message.".into());
-                            let result = try_fail.ended(failed, &events_fail);
-                            let _ = events_fail.send(MatrixEvent::ForwardResult {
-                                to_room_id: to_room_id_fail,
-                                to_room_name: String::new(),
-                                result,
-                            });
-                        },
+                let forwarding = async move {
+                    let raw_name = crate::matrix::names::room_name(&to_room).await;
+                    let to_room_name = crate::text::sanitize_line(&raw_name);
+                    let result = crate::matrix::moderation::forward_message(
+                        &client,
+                        &from_room,
+                        &to_room,
+                        &event_id,
+                        budget.as_ref(),
+                        way,
                     )
                     .await;
+                    (to_room_name, result)
+                };
+                let panicked = Err("Could not forward that message.".into());
+                self.spawn_action(async move {
+                    let forwarded = caught(
+                        "rooms::forward_message",
+                        (String::new(), panicked),
+                        forwarding,
+                    );
+                    let (to_room_name, result) = forwarded.await;
+                    // The one end of this try, whatever happened to it.
+                    let result = this_try.ended(result, &events);
+                    events.tell(MatrixEvent::ForwardResult {
+                        to_room_id,
+                        to_room_name,
+                        result,
+                    });
                 });
             }
             MatrixCmd::RetryDecryption { room_id, event_id } => {
-                let events = self.events.clone();
+                let id = event_id.clone();
                 let timeline = self.active_timeline(&room_id).await;
-                match timeline {
-                    Ok((timeline, _)) => {
-                        let events_fail = events.clone();
-                        let room_fail = room_id.clone();
-                        let event_fail = event_id.clone();
-                        self.spawn_lookup(async move {
-                            crate::reply_guard::run_or_reply_on_panic(
-                                "rooms::retry_decryption",
-                                async move {
-                                    let result = decrypt_again(&timeline, &event_id).await;
-                                    if let Err(err) = &result {
-                                        tracing::warn!(
-                                            why = %logsafe::kind_any(err),
-                                            "could not retry decryption"
-                                        );
-                                    }
-                                    let _ = events.send(MatrixEvent::DecryptionRetried {
-                                        room_id,
-                                        event_id,
-                                        result: result.map_err(|err| format!("{err:#}")),
-                                    });
-                                },
-                                move || {
-                                    let _ = events_fail.send(MatrixEvent::DecryptionRetried {
-                                        room_id: room_fail,
-                                        event_id: event_fail,
-                                        result: Err("Could not retry decryption.".to_owned()),
-                                    });
-                                },
-                            )
-                            .await;
-                        });
-                    }
-                    Err(err) => {
-                        let _ = events.send(MatrixEvent::DecryptionRetried {
-                            room_id,
-                            event_id,
-                            result: Err(format!("{err:#}")),
-                        });
-                    }
-                }
+                let told = |result| MatrixEvent::DecryptionRetried {
+                    room_id,
+                    event_id,
+                    result,
+                };
+                let timeline = match timeline {
+                    Ok((timeline, _)) => timeline,
+                    Err(err) => return self.events.tell(told(Err(format!("{err:#}")))),
+                };
+                let again = async move {
+                    decrypt_again(&timeline, &id).await.map_err(|err| {
+                        tracing::warn!(
+                            why = %logsafe::kind_any(&err),
+                            "could not retry decryption"
+                        );
+                        format!("{err:#}")
+                    })
+                };
+                self.spawn_lookup(answer(
+                    "rooms::retry_decryption",
+                    self.events.clone(),
+                    told,
+                    Err("Could not retry decryption.".to_owned()),
+                    again,
+                ));
             }
             MatrixCmd::FetchSource {
                 request,
                 room_id,
                 item,
             } => {
-                let events = self.events.clone();
+                let told = move |result| MatrixEvent::Source { request, result };
                 let room = self.room(&room_id).ok();
                 let ignored = self.ignored.clone();
-                match self.active_timeline(&room_id).await {
-                    Ok((timeline, _)) => {
-                        let events_fail = events.clone();
-                        self.spawn_lookup(async move {
-                            crate::reply_guard::run_or_reply_on_panic(
-                                "rooms::fetch_source",
-                                async move {
-                                    let result = crate::matrix::source::fetch(
-                                        &timeline,
-                                        room.as_ref(),
-                                        &ignored,
-                                        &item,
-                                    )
-                                    .await
-                                    .map(Box::new);
-                                    let _ = events.send(MatrixEvent::Source { request, result });
-                                },
-                                move || {
-                                    let _ = events_fail.send(MatrixEvent::Source {
-                                        request,
-                                        result: Err("Could not load message source.".to_owned()),
-                                    });
-                                },
-                            )
-                            .await;
-                        });
-                    }
-                    Err(err) => {
-                        let _ = events.send(MatrixEvent::Source {
-                            request,
-                            result: Err(format!("{err:#}")),
-                        });
-                    }
-                }
+                let timeline = match self.active_timeline(&room_id).await {
+                    Ok((timeline, _)) => timeline,
+                    Err(err) => return self.events.tell(told(Err(format!("{err:#}")))),
+                };
+                let fetching = async move {
+                    let source =
+                        crate::matrix::source::fetch(&timeline, room.as_ref(), &ignored, &item);
+                    source.await.map(Box::new)
+                };
+                self.spawn_lookup(answer(
+                    "rooms::fetch_source",
+                    self.events.clone(),
+                    told,
+                    Err("Could not load message source.".to_owned()),
+                    fetching,
+                ));
             }
             MatrixCmd::FetchEditHistory {
                 request,
@@ -605,98 +557,44 @@ impl Timelines {
                 if let Some(task) = self.edit_history.take() {
                     task.abort();
                 }
-                let events = self.events.clone();
+                let told = move |result| MatrixEvent::EditHistory { request, result };
                 let room = self.room(&room_id).ok();
-                match self.active_timeline(&room_id).await {
-                    Ok((timeline, _)) => {
-                        self.edit_history = Some(rt::spawn(run_guarded_edit_history(
-                            request,
-                            events,
-                            move || async move {
-                                crate::matrix::source::fetch_edit_history(
-                                    &timeline,
-                                    room.as_ref(),
-                                    &item,
-                                )
-                                .await
-                            },
-                        )));
-                    }
-                    Err(_) => {
-                        let _ = events.send(MatrixEvent::EditHistory {
-                            request,
-                            result: Err("This room is not open".to_owned()),
-                        });
-                    }
-                }
+                let Ok((timeline, _)) = self.active_timeline(&room_id).await else {
+                    let not_open = Err("This room is not open".to_owned());
+                    return self.events.tell(told(not_open));
+                };
+                let fetching = async move {
+                    crate::matrix::source::fetch_edit_history(&timeline, room.as_ref(), &item).await
+                };
+                self.edit_history = Some(rt::spawn(answer(
+                    "rooms::edit_history",
+                    self.events.clone(),
+                    told,
+                    Err("Could not load edit history.".to_owned()),
+                    fetching,
+                )));
             }
             MatrixCmd::EventByTimestamp {
                 request,
                 room_id,
                 ts_ms,
             } => {
-                let events = self.events.clone();
-                let room = self.room(&room_id).ok();
-                let Some(room) = room.filter(|r| r.state() == matrix_sdk::RoomState::Joined) else {
-                    let _ = events.send(MatrixEvent::DateEvent {
-                        request,
-                        room_id,
-                        result: Err(crate::matrix::DateJumpError::Failed),
-                    });
-                    return;
-                };
-                let Some(ts) = matrix_sdk::ruma::UInt::new(ts_ms) else {
-                    let _ = events.send(MatrixEvent::DateEvent {
-                        request,
-                        room_id,
-                        result: Err(crate::matrix::DateJumpError::Failed),
-                    });
-                    return;
-                };
-                let client = self.client.clone();
-                let rid = room.room_id().to_owned();
-                let req =
-                    matrix_sdk::ruma::api::client::room::get_event_by_timestamp::v1::Request::since(
-                        rid,
-                        matrix_sdk::ruma::MilliSecondsSinceUnixEpoch(ts),
-                    );
-                self.spawn_lookup(run_guarded_date_lookup(
+                let joined = self.room(&room_id).ok();
+                let joined = joined.filter(|r| r.state() == matrix_sdk::RoomState::Joined);
+                let told = move |result| MatrixEvent::DateEvent {
                     request,
                     room_id,
-                    events,
-                    move || async move {
-                        use matrix_sdk::ruma::api::error::ErrorKind;
-                        let deadline = Instant::now() + DATE_LOOKUP_TIMEOUT;
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        match rt::timeout(remaining, client.send(req)).await {
-                            Ok(Ok(resp)) => Ok(resp.event_id.to_string()),
-                            Ok(Err(err)) if is_timestamp_unsupported_http(&err) => {
-                                event_by_timestamp_messages_fallback(&room, ts_ms, deadline).await
-                            }
-                            Ok(Err(err))
-                                if matches!(
-                                    err.client_api_error_kind(),
-                                    Some(ErrorKind::NotFound)
-                                ) =>
-                            {
-                                Err(crate::matrix::DateJumpError::NotFound)
-                            }
-                            Ok(Err(err)) => {
-                                tracing::warn!(
-                                    why = %logsafe::kind(&err),
-                                    "could not look up event by timestamp"
-                                );
-                                Err(crate::matrix::DateJumpError::Failed)
-                            }
-                            Err(_) => {
-                                tracing::warn!(
-                                    why = %logsafe::TIMED_OUT,
-                                    "could not look up event by timestamp"
-                                );
-                                Err(crate::matrix::DateJumpError::Failed)
-                            }
-                        }
-                    },
+                    result,
+                };
+                let (Some(room), Some(ts)) = (joined, matrix_sdk::ruma::UInt::new(ts_ms)) else {
+                    return self.events.tell(told(Err(DateJumpError::Failed)));
+                };
+                self.spawn_lookup(answer(
+                    "rooms::event_by_timestamp",
+                    self.events.clone(),
+                    told,
+                    Err(DateJumpError::Failed),
+                    event_at(self.client.clone(), room, ts),
                 ));
             }
             MatrixCmd::Typing { room_id, typing } => {
@@ -1015,11 +913,24 @@ impl Timelines {
         };
         let read = self.read_marks.clone();
         let ignored = self.ignored.borrow().clone();
-        self.thread_lister = Some(rt::spawn(run_guarded_list_threads(
-            room_id,
-            generation,
+        let listing = async move { threads::list(&room, from, mine, &read, &ignored).await };
+        self.thread_lister = Some(rt::spawn(answer(
+            "rooms::list_threads",
             events,
-            move || async move { threads::list(&room, from, mine, &read, &ignored).await },
+            move |page| match page {
+                Some((threads, next)) => MatrixEvent::Threads(threads::ThreadPage {
+                    room_id,
+                    generation,
+                    threads,
+                    next,
+                }),
+                None => MatrixEvent::ThreadsFailed {
+                    room_id,
+                    generation,
+                },
+            },
+            None,
+            listing,
         )));
     }
 
@@ -1281,71 +1192,6 @@ async fn load_room_members(room: Room, room_id: String, door: &Door) -> Option<M
         members,
         can_mention_room,
     })
-}
-
-/// Panic-guarded wrapper for `FetchEditHistory`.
-pub(super) async fn run_guarded_edit_history<F, Fut>(
-    request: u64,
-    events: crate::matrix::MatrixEventTx,
-    work: F,
-) where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<crate::matrix::EditHistory, String>>,
-{
-    let events_fail = events.clone();
-    crate::reply_guard::run_or_reply_on_panic(
-        "rooms::edit_history",
-        async move {
-            let result = work().await;
-            let _ = events.send(MatrixEvent::EditHistory { request, result });
-        },
-        move || {
-            let _ = events_fail.send(MatrixEvent::EditHistory {
-                request,
-                result: Err("Could not load edit history.".to_owned()),
-            });
-        },
-    )
-    .await;
-}
-
-/// Panic-guarded wrapper for `ListThreads`.
-pub(super) async fn run_guarded_list_threads<F, Fut>(
-    room_id: String,
-    generation: u64,
-    events: crate::matrix::MatrixEventTx,
-    work: F,
-) where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Option<(Vec<crate::model::ThreadInfo>, Option<String>)>>,
-{
-    let events_fail = events.clone();
-    let room_fail = room_id.clone();
-    crate::reply_guard::run_or_reply_on_panic(
-        "rooms::list_threads",
-        async move {
-            let event = match work().await {
-                Some((threads, next)) => MatrixEvent::Threads(threads::ThreadPage {
-                    room_id,
-                    generation,
-                    threads,
-                    next,
-                }),
-                None => MatrixEvent::ThreadsFailed {
-                    room_id,
-                    generation,
-                },
-            };
-            let _ = events.send(event);
-        },
-        move || {
-            let _ = events_fail.send(MatrixEvent::ThreadsFailed {
-                room_id: room_fail,
-                generation,
-            });
-        },
-    )
-    .await;
 }
 
 #[cfg(test)]

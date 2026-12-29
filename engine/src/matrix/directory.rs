@@ -218,28 +218,32 @@ impl DirectorySearcher {
         let left = self.left.clone();
         let filter = clean_query(&query);
 
-        self.task = Some(Paging::spawn(self.events.clone(), async move {
-            let outcome = rt::timeout(DIRECTORY_TIMEOUT, async move {
-                let mut guard = search.lock().await;
-                guard
-                    .search(filter, DIRECTORY_PAGE_SIZE, via_server)
-                    .await?;
-                let (items, _) = guard.results();
-                let rooms: Vec<PublicRoom> = items
-                    .iter()
-                    .map(|d| map_public_room(&client, &left, d))
-                    .collect();
-                Ok::<_, matrix_sdk::Error>(DirectoryPage {
-                    generation,
-                    append: false,
-                    rooms,
-                    has_more: !guard.is_at_last_page(),
+        self.task = Some(Paging::spawn(
+            self.events.clone(),
+            search_failed(generation),
+            async move {
+                let outcome = rt::timeout(DIRECTORY_TIMEOUT, async move {
+                    let mut guard = search.lock().await;
+                    guard
+                        .search(filter, DIRECTORY_PAGE_SIZE, via_server)
+                        .await?;
+                    let (items, _) = guard.results();
+                    let rooms: Vec<PublicRoom> = items
+                        .iter()
+                        .map(|d| map_public_room(&client, &left, d))
+                        .collect();
+                    Ok::<_, matrix_sdk::Error>(DirectoryPage {
+                        generation,
+                        append: false,
+                        rooms,
+                        has_more: !guard.is_at_last_page(),
+                    })
                 })
-            })
-            .await;
+                .await;
 
-            directory_answer(generation, server_label.as_deref(), outcome)
-        }));
+                directory_answer(generation, server_label.as_deref(), outcome)
+            },
+        ));
     }
 
     pub(super) fn next_page(&mut self, generation: u64) {
@@ -257,36 +261,40 @@ impl DirectorySearcher {
         let client = self.client.clone();
         let left = self.left.clone();
 
-        self.task = Some(Paging::spawn(self.events.clone(), async move {
-            let outcome = rt::timeout(DIRECTORY_TIMEOUT, async move {
-                let mut guard = search.lock().await;
-                if guard.is_at_last_page() {
-                    return Ok::<_, matrix_sdk::Error>(DirectoryPage {
+        self.task = Some(Paging::spawn(
+            self.events.clone(),
+            search_failed(generation),
+            async move {
+                let outcome = rt::timeout(DIRECTORY_TIMEOUT, async move {
+                    let mut guard = search.lock().await;
+                    if guard.is_at_last_page() {
+                        return Ok::<_, matrix_sdk::Error>(DirectoryPage {
+                            generation,
+                            append: true,
+                            rooms: Vec::new(),
+                            has_more: false,
+                        });
+                    }
+                    let before = guard.results().0.len();
+                    guard.next_page().await?;
+                    let (items, _) = guard.results();
+                    let rooms: Vec<PublicRoom> = items
+                        .iter()
+                        .skip(before)
+                        .map(|d| map_public_room(&client, &left, d))
+                        .collect();
+                    Ok(DirectoryPage {
                         generation,
                         append: true,
-                        rooms: Vec::new(),
-                        has_more: false,
-                    });
-                }
-                let before = guard.results().0.len();
-                guard.next_page().await?;
-                let (items, _) = guard.results();
-                let rooms: Vec<PublicRoom> = items
-                    .iter()
-                    .skip(before)
-                    .map(|d| map_public_room(&client, &left, d))
-                    .collect();
-                Ok(DirectoryPage {
-                    generation,
-                    append: true,
-                    rooms,
-                    has_more: !guard.is_at_last_page(),
+                        rooms,
+                        has_more: !guard.is_at_last_page(),
+                    })
                 })
-            })
-            .await;
+                .await;
 
-            directory_answer(generation, server_label.as_deref(), outcome)
-        }));
+                directory_answer(generation, server_label.as_deref(), outcome)
+            },
+        ));
     }
 
     pub(super) fn cancel(&mut self) {
@@ -326,6 +334,14 @@ fn directory_answer(
                 None => "The homeserver took too long to answer.".to_owned(),
             },
         },
+    }
+}
+
+/// Looking failed on this side, and may be tried again.
+fn search_failed(generation: u64) -> MatrixEvent {
+    MatrixEvent::DirectoryError {
+        generation,
+        message: "Something went wrong on this device.".to_owned(),
     }
 }
 

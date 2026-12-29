@@ -9,7 +9,7 @@ use std::time::Duration;
 use matrix_sdk::Room;
 
 use crate::logsafe;
-use crate::matrix::MatrixEvent;
+use crate::matrix::DateJumpError;
 use crate::rt;
 use crate::time::Instant;
 
@@ -106,13 +106,13 @@ pub(super) async fn event_by_timestamp_messages_fallback(
     room: &Room,
     ts_ms: u64,
     deadline: Instant,
-) -> std::result::Result<String, crate::matrix::DateJumpError> {
+) -> Result<String, DateJumpError> {
     let mut from: Option<String> = None;
     let mut scan = DateFallbackScan::new(ts_ms);
 
     for _page in 0..MAX_DATE_FALLBACK_PAGES {
         if room.state() != matrix_sdk::RoomState::Joined {
-            return Err(crate::matrix::DateJumpError::Failed);
+            return Err(DateJumpError::Failed);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -120,7 +120,7 @@ pub(super) async fn event_by_timestamp_messages_fallback(
                 why = %logsafe::TIMED_OUT,
                 "could not look up event by timestamp via messages fallback"
             );
-            return Err(crate::matrix::DateJumpError::Failed);
+            return Err(DateJumpError::Failed);
         }
         let mut options = matrix_sdk::room::MessagesOptions::backward();
         options.limit = matrix_sdk::ruma::UInt::from(DATE_FALLBACK_PAGE_LIMIT);
@@ -133,58 +133,51 @@ pub(super) async fn event_by_timestamp_messages_fallback(
                     why = %logsafe::kind(&err),
                     "could not look up event by timestamp via messages fallback"
                 );
-                return Err(crate::matrix::DateJumpError::Failed);
+                return Err(DateJumpError::Failed);
             }
             Err(_) => {
                 tracing::warn!(
                     why = %logsafe::TIMED_OUT,
                     "could not look up event by timestamp via messages fallback"
                 );
-                return Err(crate::matrix::DateJumpError::Failed);
+                return Err(DateJumpError::Failed);
             }
         };
 
         let all_older = scan.scan_page(resp.chunk.iter().map(|event| event.raw().json().get()));
         if all_older || resp.chunk.is_empty() || resp.end.is_none() || resp.end == from {
-            return scan.finish().ok_or(crate::matrix::DateJumpError::NotFound);
+            return scan.finish().ok_or(DateJumpError::NotFound);
         }
         from = resp.end;
     }
 
-    Err(crate::matrix::DateJumpError::Unsupported)
+    Err(DateJumpError::Unsupported)
 }
 
-/// Panic-guarded wrapper for `EventByTimestamp`.
-pub(super) async fn run_guarded_date_lookup<F, Fut>(
-    request: u64,
-    room_id: String,
-    events: crate::matrix::MatrixEventTx,
-    work: F,
-) where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = std::result::Result<String, crate::matrix::DateJumpError>>,
-{
-    let events_fail = events.clone();
-    let room_fail = room_id.clone();
-    crate::reply_guard::run_or_reply_on_panic(
-        "rooms::event_by_timestamp",
-        async move {
-            let result = work().await;
-            let _ = events.send(MatrixEvent::DateEvent {
-                request,
-                room_id,
-                result,
-            });
-        },
-        move || {
-            let _ = events_fail.send(MatrixEvent::DateEvent {
-                request,
-                room_id: room_fail,
-                result: Err(crate::matrix::DateJumpError::Failed),
-            });
-        },
-    )
-    .await;
+/// The first message at or after `ts`: as the server says, or, where it cannot, by reading back.
+pub(super) async fn event_at(
+    client: matrix_sdk::Client,
+    room: Room,
+    ts: matrix_sdk::ruma::UInt,
+) -> Result<String, DateJumpError> {
+    use matrix_sdk::ruma::api::client::room::get_event_by_timestamp::v1::Request;
+    use matrix_sdk::ruma::api::error::ErrorKind;
+    let deadline = Instant::now() + DATE_LOOKUP_TIMEOUT;
+    let at = matrix_sdk::ruma::MilliSecondsSinceUnixEpoch(ts);
+    let asking = client.send(Request::since(room.room_id().to_owned(), at));
+    let why = match rt::timeout(DATE_LOOKUP_TIMEOUT, asking).await {
+        Ok(Ok(found)) => return Ok(found.event_id.to_string()),
+        Ok(Err(err)) if is_timestamp_unsupported_http(&err) => {
+            return event_by_timestamp_messages_fallback(&room, ts.into(), deadline).await;
+        }
+        Ok(Err(err)) if matches!(err.client_api_error_kind(), Some(ErrorKind::NotFound)) => {
+            return Err(DateJumpError::NotFound);
+        }
+        Ok(Err(err)) => logsafe::kind(&err),
+        Err(_) => logsafe::TIMED_OUT,
+    };
+    tracing::warn!(%why, "could not look up event by timestamp");
+    Err(DateJumpError::Failed)
 }
 
 #[cfg(test)]
