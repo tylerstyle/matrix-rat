@@ -90,8 +90,8 @@ async fn what_waits_in_a_room_stands_in_the_order_it_was_written_in() {
     assert_eq!(waiting(&shown)[5], "now");
 }
 
-/// A photo that has gone out keeps its place above the text behind it, also for the moment in which
-/// the SDK still has it among what waits.
+/// A photo that goes out keeps its place above the text behind it. (The moment in which it is sent,
+/// but still among what waits, is too short to be caught here for certain.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_photo_that_has_gone_out_stays_above_the_text_behind_it() {
     let mut joined = fake::joined(false, vec![]);

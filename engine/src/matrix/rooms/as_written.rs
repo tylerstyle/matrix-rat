@@ -9,8 +9,8 @@
 //! So they are put in order by the time each was handed to the send queue, which the SDK keeps
 //! with it.
 //!
-//! One that has just gone out is among them until the server has sent it back. It takes part, or a
-//! photo would jump below the text behind it for that moment.
+//! One that has just gone out is among them until the SDK shows it as one from the server, mostly a
+//! few milliseconds later. It takes part, or a photo could jump below the text behind it for as long.
 
 use std::collections::HashMap;
 use std::sync::Arc;
