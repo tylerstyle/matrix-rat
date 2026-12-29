@@ -1,32 +1,197 @@
-use super::{ROOMS_SETTLE, RoomsDue};
+use std::time::Duration;
+
+use matrix_sdk::ruma::{OwnedRoomId, RoomId};
+use matrix_sdk_ui::eyeball_im::Vector;
+
+use super::{Came, FEW, LONGEST, MANY, ROOMS_SETTLE, RoomsDue};
+use crate::time::Instant;
+
+fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+fn id(n: usize) -> OwnedRoomId {
+    RoomId::parse(format!("!r{n}:localhost")).unwrap()
+}
+
+/// So many rooms changed at `now`.
+fn come(due: &mut RoomsDue, now: Instant, rooms: impl Iterator<Item = usize>) -> Came {
+    due.apply(now, Vec::new(), &mut Vector::new(), |_| {});
+    for n in rooms {
+        due.changed(&id(n));
+    }
+    due.rooms_came(now)
+}
 
 /// A sync brings several changes of the room list at once: they are summarized once
 /// together, [`ROOMS_SETTLE`] after the first, which later ones do not put off. The
 /// first rooms after a start are listed at once.
 #[test]
 fn changes_of_the_room_list_close_together_are_summarized_once() {
-    let ms = std::time::Duration::from_millis;
-    let start = crate::time::Instant::now();
+    let start = Instant::now();
     let mut due = RoomsDue::default();
     // Before the first rooms, a change waits as any does; its summary, of no rooms
     // yet, is not the first list.
     due.soon(start);
     assert_eq!(due.at, Some(start + ROOMS_SETTLE));
-    due.made();
+    assert!(!due.made(start + ROOMS_SETTLE));
     assert_eq!(due.at, None);
     due.soon(start + ms(40));
     // The first rooms: at once, also with a change waiting, and nothing waits after it.
-    assert!(due.rooms_came(start + ms(45)));
-    due.made();
+    assert_eq!(come(&mut due, start + ms(45), 0..20), Came::First);
+    due.made(start + ms(45));
     assert_eq!(due.at, None);
     // Then rooms, a count, someone ignored: one summary for them all.
-    assert!(!due.rooms_came(start + ms(100)));
+    assert_eq!(come(&mut due, start + ms(100), 0..1), Came::Look);
     due.soon(start + ms(110));
-    assert!(!due.rooms_came(start + ms(125)));
+    assert_eq!(come(&mut due, start + ms(125), 0..20), Came::Look);
     assert_eq!(due.at, Some(start + ms(100) + ROOMS_SETTLE));
-    due.made();
+    due.made(start + ms(130));
     assert_eq!(due.at, None);
     // The next change waits anew.
     due.soon(start + ms(200));
     assert_eq!(due.at, Some(start + ms(200) + ROOMS_SETTLE));
+}
+
+/// An account that comes in: `rooms` of them, so many each time and one time after the other,
+/// `every` so often. The lists that are made, each as the time since the start and the number of
+/// rooms, how many rooms were looked at besides, and the longest that a change waited.
+fn login(
+    rooms: usize,
+    at_once: usize,
+    every: Duration,
+) -> (Vec<(Duration, usize)>, usize, Duration) {
+    let start = Instant::now();
+    let mut due = RoomsDue::default();
+    let (mut lists, mut looked, mut longest) = (Vec::new(), 0, Duration::ZERO);
+    let (mut there, mut waits) = (0, None);
+    let mut next = start;
+    while there < rooms || due.at.is_some() {
+        let now = match due.at {
+            Some(at) if there >= rooms || at <= next => {
+                looked += if due.made(at) { there } else { 0 };
+                lists.push((at - start, there));
+                longest = longest.max(waits.take().map_or(Duration::ZERO, |since| at - since));
+                continue;
+            }
+            _ => next,
+        };
+        let more = (there + at_once).min(rooms);
+        waits.get_or_insert(now);
+        match come(&mut due, now, there..more) {
+            Came::First => {
+                due.made(now);
+                lists.push((now - start, more));
+                waits = None;
+                looked += more;
+            }
+            Came::Look => looked += more,
+            Came::Later => {}
+        }
+        there = more;
+        next = now + every;
+    }
+    (lists, looked, longest)
+}
+
+/// What costs as much as there are rooms (a list, a look at them) is done so rarely while they
+/// come in that ten times the rooms are about ten times the work, not a hundred times.
+#[test]
+fn ten_times_the_rooms_are_about_ten_times_the_work() {
+    let work = |rooms| {
+        // As in a browser's first login: a hundred batches a second.
+        let (lists, looked, longest) = login(rooms, 40, ms(10));
+        assert_eq!(lists.last().unwrap().1, rooms, "the last list has them all");
+        assert!(longest <= LONGEST, "{longest:?}");
+        lists.iter().map(|(_, rooms)| rooms).sum::<usize>() + looked
+    };
+    let (small, big) = (work(1_000), work(10_000));
+    assert!(small <= 10 * 1_000, "{small} of 1000");
+    assert!(big <= 15 * small, "{small} of 1000, {big} of 10000");
+}
+
+/// The first room shows at once and those after it soon; then the pause grows to its longest.
+#[test]
+fn the_pause_between_two_lists_grows_while_many_rooms_come_in() {
+    let (lists, _, _) = login(20_000, 40, ms(10));
+    let at: Vec<_> = lists.iter().map(|(at, _)| at.as_millis()).collect();
+    assert_eq!(at[..3], [0, 40, 100], "at first as ever");
+    let pauses: Vec<_> = at.windows(2).map(|two| two[1] - two[0]).collect();
+    // (The last one has what is left.)
+    let pauses = &pauses[..pauses.len() - 1];
+    assert!(pauses.is_sorted(), "{pauses:?}");
+    assert_eq!(*pauses.last().unwrap(), LONGEST.as_millis());
+}
+
+/// An account of fifty rooms has its list as soon as if there was no pause, however much
+/// changes there; and one of many rooms in which little changes at a time has it, too.
+#[test]
+fn the_pause_does_not_grow_in_a_small_account_nor_in_a_big_one_that_is_only_running() {
+    let start = Instant::now();
+    let mut due = RoomsDue::default();
+    assert_eq!(come(&mut due, start, 0..50), Came::First);
+    due.made(start);
+    for turn in 1..100 {
+        let now = start + turn * ms(35);
+        assert_eq!(come(&mut due, now, 0..50), Came::Look);
+        assert_eq!(due.at, Some(now + ROOMS_SETTLE));
+        due.made(now + ROOMS_SETTLE);
+    }
+    let mut due = RoomsDue::default();
+    assert_eq!(come(&mut due, start, 0..10_000), Came::First);
+    due.made(start);
+    for turn in 1..1_000 {
+        let now = start + LONGEST + turn * ms(50);
+        // Another room each time, with its place, its preview and its name.
+        let room = turn as usize;
+        assert_eq!(
+            come(&mut due, now, room..room + 1),
+            Came::Look,
+            "turn {turn}"
+        );
+        due.soon(now + ms(5));
+        due.soon(now + ms(6));
+        assert_eq!(due.at, Some(now + ROOMS_SETTLE), "turn {turn}");
+        due.made(now + ROOMS_SETTLE);
+    }
+}
+
+/// The rooms are in, and right after that one message comes: it does not wait for the pause, nor
+/// does what comes after it.
+#[test]
+fn the_pause_is_gone_at_once_when_no_more_rooms_come_in() {
+    let start = Instant::now();
+    let mut due = RoomsDue::default();
+    assert_eq!(come(&mut due, start, 0..MANY), Came::First);
+    let mut now = start;
+    due.made(now);
+    for turn in 1..20 {
+        now += ms(1);
+        come(&mut due, now, turn * MANY..(turn + 1) * MANY);
+        now = due.at.unwrap();
+        assert!(due.made(now), "the look that was left out");
+    }
+    assert_eq!(due.pause, LONGEST);
+    let message = now + ms(5);
+    assert_eq!(come(&mut due, message, 7..8), Came::Later);
+    due.soon(message + ms(3));
+    assert_eq!(due.at, Some(message + ROOMS_SETTLE));
+    // With the look that belongs to it, and from then on all is as ever.
+    assert!(due.made(message + ROOMS_SETTLE));
+    let next = message + ms(40);
+    assert_eq!(come(&mut due, next, 0..2 * FEW), Came::Look);
+    assert_eq!(due.at, Some(next + ROOMS_SETTLE));
+}
+
+/// Nothing changed for a while after the rooms came in: then the first change is looked at at
+/// once, too.
+#[test]
+fn a_change_after_a_quiet_while_is_looked_at_at_once() {
+    for (quiet, looked_at) in [(ms(900), Came::Later), (LONGEST, Came::Look)] {
+        let start = Instant::now();
+        let mut due = RoomsDue::default();
+        come(&mut due, start, 0..1_000);
+        due.made(start);
+        assert_eq!(come(&mut due, start + quiet, 0..1), looked_at);
+    }
 }

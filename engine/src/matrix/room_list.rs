@@ -18,7 +18,7 @@ use super::{invited, left, manage, names, notify, safety, spaces};
 use crate::matrix::{RoomCategory, RoomSummary, SpaceSummary};
 use crate::rt;
 
-pub(super) use due::RoomsDue;
+pub(super) use due::{Came, RoomsDue};
 
 /// Rooms shown before the user scrolls for more. Paging arrives with the timeline work.
 const ROOM_PAGE: usize = 10_000;

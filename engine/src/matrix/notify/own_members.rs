@@ -406,6 +406,29 @@ impl OwnMembers {
         self.late_stamp.retain(|id, _| stays(id));
     }
 
+    /// The list of rooms brought `room` or took it away: what is remembered of it goes at once if
+    /// we are not in it ([`Self::forget_left`]). We can be in it again before the next walk, which
+    /// waits while many rooms come in.
+    pub fn changed(&mut self, room: &Room, left: &LeftRooms) {
+        if Self::is_in(room, left) {
+            return;
+        }
+        let id = room.room_id();
+        self.unruled.remove(id);
+        self.fine.remove(id);
+        self.tried.remove(id);
+        self.missing.remove(id);
+        self.awaited.rooms.remove(id);
+        self.checking.rooms.remove(id);
+        self.fetching.rooms.remove(id);
+        self.late_counting.rooms.remove(id);
+        self.failed_checks.remove(id);
+        self.panic_counts.remove(id);
+        self.late.remove(id);
+        self.late_cached.remove(id);
+        self.late_stamp.remove(id);
+    }
+
     /// Our membership in a room is known now: what came there before is counted and announced
     /// from now on.
     fn members_are_known(&mut self, room_id: OwnedRoomId) {

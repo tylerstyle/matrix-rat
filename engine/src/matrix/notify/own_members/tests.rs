@@ -217,6 +217,26 @@ async fn nothing_is_remembered_of_a_room_once_we_are_out_of_it() {
     }
 }
 
+/// It goes with the change of the list, not with the next walk: by then we may be in it again.
+#[tokio::test]
+async fn nothing_is_remembered_of_a_room_as_soon_as_the_list_says_that_we_are_out_of_it() {
+    let client = server_with(&["!known:localhost"]).client().await;
+    let room = client.rooms().pop().unwrap();
+    let left = LeftRooms::default();
+    let mut own = own_of(&client);
+    own.ensure(&listed(&client), &left);
+    while !own.checks.is_empty() {
+        own.finished().await;
+        own.go_on(&left);
+    }
+    own.is_unruled(room.room_id().to_owned());
+    own.changed(&room, &left);
+    assert_eq!((own.fine.len(), own.unruled.len()), (1, 1));
+    left.mark(room.room_id());
+    own.changed(&room, &left);
+    assert_nothing_is_remembered(&own);
+}
+
 /// What a task that runs for a room can answer.
 #[derive(Clone, Copy, Debug)]
 enum Answer {
@@ -588,9 +608,12 @@ async fn a_room_that_waits_is_seen_as_it_is_when_its_turn_comes() {
     };
     assert_eq!(waits(&own), ROOMS[4..7]);
     let (back, gone) = (room("!back:localhost"), room("!gone:localhost"));
-    left.mark(back.room_id());
-    left.mark(gone.room_id());
+    for room in [&back, &gone] {
+        left.mark(room.room_id());
+        own.changed(room, &left);
+    }
     left.clear(back.room_id());
+    own.changed(&back, &left);
     // The next walk is later than all of this, or before the last room came: both are right.
     worked_off(&mut own, &left).await;
     let fine = |own: &OwnMembers| {
