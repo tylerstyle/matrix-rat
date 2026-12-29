@@ -88,13 +88,16 @@ to you when it cannot go.
 - **Known:** (Continuwuity) if a session asks you to log in again, and you delete just that device from another one
   before you do, the server brings its old keys back and tells nobody. New messages then stay unreadable until you log
   out and in again.
-- **Tests:** @TESTS@
+- **Tests:** 6,208 unit tests, 189 tests against a real homeserver, all of them on Continuwuity and on
+  Tuwunel, 664 checks in a headless Chromium, 215 in Firefox on Linux, 8 scenarios of the part that
+  talks to the server in a real browser on both servers, 18 fuzz targets for 30 minutes each, and a round on an
+  Android phone.
 
 ## For packagers and server operators
 
 - `matrix-sdk` stays at `=0.21.0`, and no dependency has changed. The minimum Rust version (1.99), the content
   security policy and the supported browsers are unchanged.
-- The first visit loads @SIZE@.
+- The first visit loads 5.30 MiB (5.21 MiB with 1.9.4).
 - Small extra requests: after an outage, `/keys/query` for the people of encrypted rooms where something waits, and
   `/members` where the list of such a room is missing or out of date; a room's `m.room.create` when its permissions
   are needed before the sync has brought it; `/members` before a chat is marked as a direct one.

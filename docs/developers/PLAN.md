@@ -3,7 +3,7 @@
 This page says what matrix-rat is for, what each release brought, how it is built and worked on,
 which decisions still hold, what comes next and where its limits are. It is kept current.
 
-Last brought up to date: @DATE@, with 1.9.5 (§2); releases up to 1.9.5.
+Last brought up to date: 2026-12-29, with 1.9.5 (§2); releases up to 1.9.5.
 
 ## 1. What it is for
 
@@ -63,14 +63,14 @@ From 1.1 on the details are in the [release notes](../releases/).
 | 1.9.2 | 2026-12-26 | Size, speed, memory and fixes |
 | 1.9.3 | 2026-12-27 | Fixes, a better emoji window, and the first round of tidying up inside |
 | 1.9.4 | 2026-12-28 | Messages that waited in an ended session come back, changes no longer take back those of others, and the second round of tidying up |
-| 1.9.5 | @DATE@ | What is sent goes out in order, waits where it should, and comes back when it cannot go |
+| 1.9.5 | 2026-12-29 | What is sent goes out in order, waits where it should, and comes back when it cannot go |
 
 Each release is a tag, a release with notes, archives for x86-64 and ARM64 Linux, the browser app's
 archive with its checksums, and the packages in the NUR with a binary cache.
 
 ## 3. How it is built
 
-About @LINES@ lines of Rust with its tests (at 1.9.5), in a Cargo workspace of three packages. Which
+About 660,000 lines of Rust with its tests (at 1.9.5), in a Cargo workspace of three packages. Which
 file holds what is in the [page for developers](README.md#where-things-are).
 
 Tests that run by themselves and tests against a real homeserver:
@@ -81,9 +81,9 @@ runner, 20 of the typing measurement, 658 headless browser checks (20 more aroun
 runner, 20 of the typing measurement, 664 headless browser checks (21 more around a deliberate crash) and
 215 in Firefox, 6 scenarios of the worker in a real browser, and 18 fuzz targets run 30 minutes each before the
 release;
-@UNIT@ and @SERVER@ at 1.9.5, with @TOOLS@ tests of the browser build's tools, @RELEASE@ of the release workflow, @FUZZRUN@ of the fuzz
-runner, @TYPING@ of the typing measurement, @BROWSER@ headless browser checks (@CRASH@ more around a deliberate crash) and
-@FIREFOX@ in Firefox, @SCENARIOS@ scenarios of the worker in a real browser, and 18 fuzz targets run 30 minutes each before the
+6208 and 189 at 1.9.5, with 87 tests of the browser build's tools, 31 of the release workflow, 22 of the fuzz
+runner, 20 of the typing measurement, 664 headless browser checks (21 more around a deliberate crash) and
+215 in Firefox, 8 scenarios of the worker in a real browser, and 18 fuzz targets run 30 minutes each before the
 release;
 besides 16 measurements that are run by hand.
 
