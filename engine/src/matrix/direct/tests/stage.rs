@@ -295,11 +295,11 @@ pub(super) async fn pump_until(
     }
 }
 
+/// As the user does it, also if the room is open already: the app has opened one by itself after the
+/// login, and may still put another one in its place as long as the user has done nothing.
 pub(super) fn open_room_in_app(app: &mut App, room_id: &str) {
-    if app.open_room_id() == Some(room_id) {
-        return;
-    }
     app.perform(Action::Focus(Pane::Sidebar));
+    app.perform(Action::SidebarTop);
     for _ in 0..10 {
         app.perform(Action::SidebarOpen);
         if app.open_room_id() == Some(room_id) {
