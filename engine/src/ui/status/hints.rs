@@ -195,9 +195,8 @@ fn sidebar(hints: &mut Hints) {
 }
 
 /// Short verb for `Action::Open` on a selected timeline message (`"vote"`, `"play"`, or
-/// `"view"`). Used directly by the terminal status bar; the browser status bar
-/// (`draw_browser`) omits per-message hints, while keeping the same non-fallthrough rule
-/// so a video with a thumbnail never turns into `"view"`.
+/// `"view"`), for the terminal's line; the browser's has no hints. A video with a thumbnail
+/// never turns into `"view"`, on either of them.
 pub(crate) fn timeline_open_hint(
     app: &App,
     message: &Message,
