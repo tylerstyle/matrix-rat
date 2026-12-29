@@ -398,7 +398,9 @@ async fn a_recovery_key_that_was_accepted_stays_accepted_whatever_becomes_of_the
     ];
     for looking in looks {
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        assert!(recovery::told(tx, async { Ok(()) }, looking).await);
+        let unlocking = recovery::told(tx, async { Ok(()) }, looking);
+        let recovered = tokio::time::timeout(Duration::from_secs(3_600), unlocking).await;
+        assert_eq!(recovered, Ok(true));
         assert!(matches!(
             rx.try_recv(),
             Ok(MatrixEvent::RecoverResult(Ok(Recovered::All)))

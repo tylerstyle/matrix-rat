@@ -172,7 +172,9 @@ big two.
    task of its own (`rt::spawn`), or the loop stands still for as long as the server takes. Every
    request ends with one answer, also when it fails, panics or takes too long: start it by a function
    of `matrix/answer.rs`, which sees to that. Work that asks the server gets a limit
-   (`matrix/requests.rs` has the usual ones): the browser's SDK gives no request up by itself.
+   (`matrix/requests.rs` has the usual ones): the browser's SDK gives no request up by itself. What is
+   only put in order once the server has done it stays outside of that limit (`afterwards` in
+   `matrix/answer.rs`), or something that is done is told as failed.
 3. `app/<subject>.rs`: what the app does with the answer. Check the number that the answer quotes.
 
 Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUNDS.md).

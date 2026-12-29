@@ -688,6 +688,71 @@ async fn left_a_direct_chat(
     (account, client, told)
 }
 
+/// The user would do it a second time, or think that they are still in the room. (Each of these
+/// steps ends sooner than the time a command gets in all; here a command gets less.)
+#[tokio::test]
+async fn a_change_is_told_as_made_though_what_follows_it_is_never_answered() {
+    use crate::matrix::spaces::SpaceEdit;
+    use crate::matrix::spaces::fake::{self, Reply, Request};
+
+    type Silent = fn(&Request) -> bool;
+    let leaves: Silent = |request| request.path.ends_with("/forget");
+    let edits: Silent = |request| request.path.contains("/state/m.space.parent/");
+    let starts: Silent = |request| request.path.ends_with("/members");
+    let commands_and_silent = [
+        (
+            ManageCmd::Leave {
+                room_id: CHAT.to_owned(),
+            },
+            leaves,
+        ),
+        (
+            ManageCmd::EditSpace {
+                request: 1,
+                space_id: "!space:localhost".to_owned(),
+                child_id: CHAT.to_owned(),
+                edit: SpaceEdit::Add,
+            },
+            edits,
+        ),
+        (
+            ManageCmd::DirectChat {
+                request: 2,
+                user_id: BOB.to_owned(),
+                create: true,
+            },
+            starts,
+        ),
+    ];
+    for (command, silent) in commands_and_silent {
+        let name = command.name();
+        let rooms = serde_json::json!({ "join": {
+            CHAT: fake::joined(false, Vec::new()),
+            "!space:localhost": fake::joined(true, Vec::new()),
+        } });
+        let answer = move |request: &Request| {
+            if request.path.ends_with("/createRoom") {
+                let room = serde_json::json!({ "room_id": "!new:localhost" });
+                return Some(Reply::Json(room.to_string()));
+            }
+            silent(request).then_some(Reply::Never)
+        };
+        let server = fake::Server::answering(rooms, Box::new(answer)).await;
+        let (client, inside) = fake::own_client(&server, None).await;
+        let (manager, mut received) = commands(&client, &LeftRooms::default()).await;
+        let mut manager = manager.with_crypto(inside);
+        manager.task_budget = Duration::from_secs(10);
+        let (event, _) = unanswered(&server, &mut manager, &mut received, command, silent).await;
+        let result = match event {
+            ManageEvent::Left { result, .. } | ManageEvent::SpaceEdited { result, .. } => result,
+            ManageEvent::Opened { result, .. } => result.map(|_| ()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(result, Ok(()), "{name}");
+        manager.stop();
+    }
+}
+
 /// The direct chats that the last sync told of.
 fn behind() -> serde_json::Value {
     serde_json::json!({ "@bob:localhost": [CHAT], "@carol:localhost": ["!carol:localhost"] })

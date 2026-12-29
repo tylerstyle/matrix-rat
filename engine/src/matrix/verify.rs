@@ -6228,7 +6228,9 @@ pub(super) mod tests {
         for looking in looks {
             let (tx, mut rx) = crate::matrix::matrix_event_channel();
             let made = std::future::ready(SetUpOutcome::Done);
-            super::set_up(tx, Arc::default(), made, looking).await;
+            let setting_up = super::set_up(tx, Arc::default(), made, looking);
+            let told = tokio::time::timeout(Duration::from_secs(3_600), setting_up).await;
+            assert!(told.is_ok(), "not answered");
             assert!(matches!(
                 rx.try_recv(),
                 Ok(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Done))

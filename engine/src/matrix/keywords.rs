@@ -510,7 +510,9 @@ mod tests {
         for marking in marks {
             let (tx, mut rx) = crate::matrix::matrix_event_channel();
             let added = std::future::ready(Ok(()));
-            change(tx, Arc::default(), 79, BUDGET, added, marking).await;
+            let changing = change(tx, Arc::default(), 79, BUDGET, added, marking);
+            let told = tokio::time::timeout(Duration::from_secs(3_600), changing).await;
+            assert!(told.is_ok(), "the popup waited on");
             let Ok(MatrixEvent::Keywords(KeywordsEvent::Done {
                 request: 79,
                 result: Err(text),

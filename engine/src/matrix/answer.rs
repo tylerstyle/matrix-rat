@@ -252,6 +252,19 @@ mod tests {
         assert_eq!(all(told).await, [None]);
     }
 
+    /// Whoever waits for it goes on, with what was done before.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_that_follows_ends_whatever_becomes_of_it() {
+        let began = tokio::time::Instant::now();
+        afterwards("test", LIMIT, panicking()).await;
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        afterwards("test", LIMIT, std::future::pending()).await;
+        assert_eq!(began.elapsed(), LIMIT);
+        let done = AtomicBool::new(false);
+        afterwards("test", LIMIT, async { done.store(true, Ordering::SeqCst) }).await;
+        assert!(done.load(Ordering::SeqCst));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn work_that_panics_as_it_is_given_up_is_answered_once() {
         let (to, told) = unbounded_channel();

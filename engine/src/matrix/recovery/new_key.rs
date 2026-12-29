@@ -333,28 +333,30 @@ mod tests {
         ]
     }
 
+    /// What is told of a key that was made, and what is left to do once it is.
+    async fn told(
+        which: Which,
+        removing: impl Future<Output = bool>,
+        after: impl Future<Output = (bool, Option<u8>)>,
+    ) -> (RecoveryOutcome, Option<u8>) {
+        let key = RecoveryKey::new("EsTx".to_owned());
+        let made = with_key(key, which, removing, after);
+        let made = tokio::time::timeout(Duration::from_secs(3_600), made).await;
+        made.expect("the key is not told").told()
+    }
+
     /// The old key opens the account still, and that is said next to the new one.
     #[tokio::test(start_paused = true)]
     async fn a_key_is_told_whatever_becomes_of_the_steps_after_it() {
-        let key = || RecoveryKey::new("EsTx".to_owned());
-        let mut told = Vec::new();
+        let mut all = Vec::new();
         for removing in troubles() {
             let after = std::future::ready((true, Some(7)));
-            told.push(
-                with_key(key(), Which::Another, removing, after)
-                    .await
-                    .told(),
-            );
+            all.push(told(Which::Another, removing, after).await);
         }
         for after in troubles() {
-            let removing = std::future::ready(true);
-            told.push(
-                with_key(key(), Which::Another, removing, after)
-                    .await
-                    .told(),
-            );
+            all.push(told(Which::Another, std::future::ready(true), after).await);
         }
-        for (outcome, _) in &told {
+        for (outcome, _) in &all {
             assert!(
                 matches!(outcome, RecoveryOutcome::Done { key, old_key_left: true }
                     if key.as_str() == "EsTx"),
@@ -362,13 +364,14 @@ mod tests {
             );
         }
         // One step that went wrong does not take the next one away.
-        let rest: Vec<_> = told.into_iter().map(|(_, rest)| rest).collect();
+        let rest: Vec<_> = all.into_iter().map(|(_, rest)| rest).collect();
         assert_eq!(rest, [Some(7), Some(7), None, None]);
+    }
 
-        // Before the first key there is no old one that could open anything.
-        for after in troubles::<(bool, Option<()>)>() {
-            let removing = std::future::ready(true);
-            let (outcome, _) = with_key(key(), Which::First, removing, after).await.told();
+    #[tokio::test(start_paused = true)]
+    async fn no_old_key_is_spoken_of_next_to_the_first_one() {
+        for after in troubles() {
+            let (outcome, _) = told(Which::First, std::future::ready(true), after).await;
             assert!(matches!(
                 outcome,
                 RecoveryOutcome::Done {
