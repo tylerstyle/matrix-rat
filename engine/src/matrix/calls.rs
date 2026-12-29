@@ -545,22 +545,27 @@ mod tests {
             guard,
             abort,
         });
-        for (room, event, why, listens) in [
-            ("no room", "no event", "invalid room id", true),
-            ("no room", "$ring", "invalid room id", true),
-            (ROOM, "no event", "invalid event id", true),
-            ("!left:localhost", "$ring", "room is not joined", false),
+        let mut all = Vec::new();
+        for (room, event) in [
+            ("no room", "no event"),
+            ("no room", "$ring"),
+            (ROOM, "no event"),
+            ("!left:localhost", "$ring"),
         ] {
             calls.decline_call(room.to_owned(), event.to_owned());
-            match said.recv().await {
-                Some(MatrixEvent::CallDeclineResult { result, .. }) => {
-                    assert_eq!(result, Err(why.to_owned()), "{room} {event}");
-                }
-                other => panic!("{other:?}"),
-            }
-            let still = lock(&calls.active_decline).is_some();
-            assert_eq!(still, listens, "{room} {event}");
+            let Some(MatrixEvent::CallDeclineResult { result, .. }) = said.recv().await else {
+                panic!("not told");
+            };
+            let listens = lock(&calls.active_decline).is_some();
+            all.push((result.unwrap_err(), listens));
         }
+        let wanted = [
+            ("invalid room id", true),
+            ("invalid room id", true),
+            ("invalid event id", true),
+            ("room is not joined", false),
+        ];
+        assert_eq!(all, wanted.map(|(why, listens)| (why.to_owned(), listens)));
     }
 
     #[test]

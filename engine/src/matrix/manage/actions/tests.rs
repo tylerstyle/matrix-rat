@@ -724,6 +724,7 @@ async fn a_change_is_told_as_made_though_what_follows_it_is_never_answered() {
             starts,
         ),
     ];
+    let mut all = Vec::new();
     for (command, silent) in commands_and_silent {
         let name = command.name();
         let rooms = serde_json::json!({ "join": {
@@ -748,9 +749,10 @@ async fn a_change_is_told_as_made_though_what_follows_it_is_never_answered() {
             ManageEvent::Opened { result, .. } => result.map(|_| ()),
             other => panic!("{other:?}"),
         };
-        assert_eq!(result, Ok(()), "{name}");
+        all.extend(result.err().map(|why| (name, why)));
         manager.stop();
     }
+    assert!(all.is_empty(), "told as failed: {all:?}");
 }
 
 /// The direct chats that the last sync told of.
