@@ -54,6 +54,8 @@ use crate::matrix::{
     SyncStatus, VerifyStage, VerifyUpdate,
 };
 use crate::menu::{self, Run};
+#[cfg(test)]
+use crate::modal::tests::KINDS;
 use crate::modal::{
     EmojiPicker, IgnoredUsersPopup, LoginForm, Modal, PinnedPopup, PollFormPopup, PollVotePopup,
     ReasonConfirmPopup, RecoveryForm, ReportForm, SettingsMenu, StickerPicker, ThreadsPopup,
@@ -1159,6 +1161,18 @@ pub(super) fn fixtures() -> Vec<Fixture> {
             backdrop_ignored: false,
         },
         Fixture {
+            name: "quick reactions",
+            setup: |app| {
+                let mut messages = app.messages().iter();
+                let newest = messages.rposition(|message| !message.is_system_or_marker());
+                app.set_focus(Pane::Timeline);
+                app.timeline.selected = newest;
+                app.perform(Action::React);
+            },
+            has_esc_footer: false,
+            backdrop_ignored: false,
+        },
+        Fixture {
             name: "ignored users",
             setup: |app| {
                 app.modal = Some(Modal::IgnoredUsers(IgnoredUsersPopup::new(&[
@@ -1841,8 +1855,8 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
             // 3. Backdrop tap
             let mut app_bg = make();
             let _ = render(&mut app_bg, 100, 35);
-            let (bx, by) = if matches!(app_bg.modal, Some(Modal::Menu(_))) {
-                // Context menu closes on any click outside its overlay/items.
+            let (bx, by) = if matches!(app_bg.modal, Some(Modal::Menu(_) | Modal::QuickReact(_))) {
+                // They close on any click outside of them.
                 (99, 34)
             } else {
                 find_backdrop_cell(&app_bg, 100, 35)
@@ -1917,43 +1931,13 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
         }
     }
 
-    let all: BTreeSet<&str> = [
-        "Login",
-        "Recovery",
-        "Emoji",
-        "Settings",
-        "Verify",
-        "Palette",
-        "Search",
-        "GlobalSearch",
-        "New",
-        "RoomInfo",
-        "UserInfo",
-        "OwnProfile",
-        "Menu",
-        "Keybinds",
-        "IgnoredUsers",
-        "Report",
-        "Pinned",
-        "ReasonConfirm",
-        "Sessions",
-        "Keys",
-        "PollForm",
-        "PollVote",
-        "Stickers",
-        "Details",
-        "Threads",
-        "Keywords",
-        "Identities",
-        "Doctor",
-        "Saved",
-        "Collect",
-        "Gallery",
-        "Toast",
-        "CrashNote",
-    ]
-    .into();
-    assert_eq!(seen, all, "every Modal variant must have a fixture");
+    let mut missing = KINDS.iter().filter(|kind| !seen.contains(*kind));
+    if let Some(kind) = missing.next() {
+        panic!(
+            "add a window of the kind `Modal::{kind}` to `fixtures` in engine/src/app/inventory.rs, \
+             and one for each page it has: other tests open every window from there"
+        );
+    }
 }
 
 #[test]
@@ -2206,6 +2190,11 @@ fn every_popup_draws_non_empty_at_smallest_phone_sizes() {
                 assert!(!app.backdrop_dim().is_empty());
                 continue;
             }
+            if fixture.name == "quick reactions" {
+                // The page draws them, and the whole picker where they have no room.
+                assert!(app.browser_quick_react.is_some() || app.browser_emoji_open());
+                continue;
+            }
             let has_popup_hit = app.hits.rect_of(HitId::PopupEscape).is_some()
                 || app.hits.rect_of(HitId::Menu(0)).is_some()
                 || app
@@ -2267,12 +2256,11 @@ fn every_popup_draws_non_empty_at_smallest_phone_sizes() {
             drawn.join("\n")
         );
     }
-    assert_eq!(
-        seen_variants.len(),
-        33,
-        "expected all 33 Modal variants tested, got {}",
-        seen_variants.len()
-    );
+    let not_drawn: Vec<_> = KINDS
+        .iter()
+        .filter(|kind| !seen_variants.contains(**kind))
+        .collect();
+    assert!(not_drawn.is_empty(), "never drawn here: {not_drawn:?}");
 }
 
 const SWEEP_SIZES: [(u16, u16); 8] = [
@@ -2972,7 +2960,7 @@ fn sweep_popup_geometry_issues(
 
     let before_kb = popup_hits_slice(entries, w, h);
     let no_popup_box = fixture.name == "picture viewer"
-        || (fixture.name == "emoji picker" && platform.is_browser());
+        || (matches!(fixture.name, "emoji picker" | "quick reactions") && platform.is_browser());
     if no_popup_box {
         return issues;
     }

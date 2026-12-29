@@ -101,6 +101,8 @@ mod shell_hooks;
 mod sidebar;
 mod spaces;
 mod status;
+#[cfg(test)]
+mod stored_screens;
 mod text_field;
 mod themes;
 mod thread;
