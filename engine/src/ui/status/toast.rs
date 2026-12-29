@@ -56,18 +56,26 @@ fn wrap_toast(text: &str, open_room: bool, full: usize, max_rows: u16) -> Option
     let pill_w = pill_width(open_room);
     let pad = usize::from(full >= 3) * 2;
     let inner_w = full.saturating_sub(pad).max(1);
+    // Blanks at its end would be a row of their own, or an "…" with nothing behind it.
+    let text = text.trim_end();
     let wrapped = wrap(text, inner_w);
     let max_lines = usize::from(max_rows.clamp(1, 2));
     if max_lines == 2 && wrapped.len() <= 1 {
         let line = wrapped.into_iter().next().unwrap_or_default();
         // The pill gets the second row where it does not fit on the first.
-        let below = open_room && width(&line) + pad + pill_w > full;
+        let pill_row = if !open_room {
+            None
+        } else if width(&line) + pad + pill_w <= full {
+            Some(0)
+        } else {
+            (width(OPEN_PILL) <= full).then_some(1)
+        };
         let mut lines = vec![line];
-        if below {
+        if pill_row == Some(1) {
             lines.push(String::new());
         }
         return Some(Toast {
-            pill_row: open_room.then_some(usize::from(below)),
+            pill_row,
             lines,
             truncated: false,
         });
@@ -127,3 +135,6 @@ pub(super) fn draw_toast(frame: &mut Frame, app: &mut App, area: Rect, toast: To
         row.draw(frame);
     }
 }
+
+#[cfg(test)]
+mod tests;
