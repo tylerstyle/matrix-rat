@@ -16,7 +16,10 @@ export async function fillInLogin(page, user, password) {
   await page.key("Tab", "Tab", 9);
   await page.type(password);
   await page.key("Enter", "Enter", 13);
+  newLogin.add(page);
 }
+// The pages with a login typed into the form whose offer has not been looked after yet.
+const newLogin = new WeakSet();
 // What the page keeps of its login (`{ user, device, store, tokens, … }`), or null. All that must
 // not come out is noted, also the passphrase of its stores.
 export async function keptBy(page) {
@@ -35,7 +38,7 @@ export async function keptBy(page) {
 export async function logInOn(page, user, password, { rooms = true } = {}) {
   await fillInLogin(page, user, password);
   const loggedIn = (await page.waitFor((t) => isSyncedScreen(t, rooms), `the login on ${page.name}`, 60000)) &&
-    (await afterLogin(page, user));
+    (await afterStart(page, user));
   return { loggedIn, record: await keptBy(page) };
 }
 
@@ -53,6 +56,7 @@ const OFFERS = ["Set up recovery", "Unlock encrypted history"];
 // Waits up to `wait` ms for either offer and puts it away. What came (or null), and
 // whether the screen is free of it.
 export async function putAwayOffers(page, wait = 20000) {
+  newLogin.delete(page);
   const offered = (t) => OFFERS.find((offer) => t.includes(offer)) ?? null;
   const end = Date.now() + wait;
   let text = await page.text().catch(() => "");
@@ -75,23 +79,22 @@ export async function putAwayOffers(page, wait = 20000) {
 }
 // What each test account's starts offered, as last seen: "" for nothing.
 export const offersSeen = new Map();
-// After a fresh login of `account` (its password was just typed; for another tab or a reload
-// see `afterStart`): waits for its offer, unless the account was seen to offer nothing at an
-// earlier login of this run. Whether the screen is free.
-export async function afterLogin(page, account, wait = 20000) {
-  const { offer, free } = await putAwayOffers(page, offersSeen.get(account) === "" ? 0 : wait);
-  // One start without it does not take back that the account is offered something: the next
-  // login would not wait, and the window would come over what the check types.
-  if (offer || !offersSeen.get(account)) offersSeen.set(account, offer ?? "");
-  return free;
-}
-// After another start of the app with the stores of a login (a reload, "Use here", a
-// login again after a soft logout): waits only when the account was seen to ask for its
-// recovery key at every start; otherwise puts away what is there now. Whether the screen
-// is free.
+// After a start of the app that has synced: puts away what it offers, and says whether the screen
+// is free. How long it waits for an offer depends on the start:
+// - After a login typed into the form (`fillInLogin`) the window comes a moment later. It waits for
+//   it, unless the account was seen to be offered nothing at an earlier login of this run.
+// - A reload, another tab, "Use here" or a login again after a soft logout has the stores of a
+//   login. It waits only when the account was seen to be asked for its recovery key at every
+//   start; otherwise it puts away what is there now.
 export async function afterStart(page, account, wait = 20000) {
-  const everyStart = offersSeen.get(account) === OFFERS[1];
-  return (await putAwayOffers(page, everyStart ? wait : 0)).free;
+  const typed = newLogin.has(page);
+  const seen = offersSeen.get(account);
+  const comes = typed ? seen !== "" : seen === OFFERS[1];
+  const { offer, free } = await putAwayOffers(page, comes ? wait : 0);
+  // One login without it does not take back that the account is offered something: the next one
+  // would not wait, and the window would come over what the check types.
+  if (typed && (offer || !seen)) offersSeen.set(account, offer ?? "");
+  return free;
 }
 
 // The app starts once more in the same page. Whether the session is back and the screen free.

@@ -1709,6 +1709,63 @@ assert.throws(() => noted.secret("a-token-given-alone"), (error) => !error.messa
         )
         self.assertEqual(done.returncode, 0, msg=f"stdout={done.stdout}\nstderr={done.stderr}")
 
+    def test_only_a_login_that_was_typed_waits_for_the_window_it_brings(self) -> None:
+        # "Set up recovery" comes a moment after a new login, never after a reload or in another
+        # tab. A check that does not wait for it types into it.
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH")
+        module = (REPO_ROOT / "web" / "check" / "smoke" / "driver" / "login.mjs").as_uri()
+        harness = f"""
+import assert from "node:assert/strict";
+import {{ afterStart, fillInLogin, offersSeen, putAwayOffers }} from "{module}";
+const [SET_UP, UNLOCK] = ["Set up recovery", "Unlock encrypted history"];
+// A page that opens a window once its text was read twice; Esc closes it.
+const pageWith = (offer) => {{
+  const page = {{ name: "made up", reads: 0, closed: false }};
+  const nothing = async () => true;
+  return Object.assign(page, {{
+    text: async () => (offer && !page.closed && ++page.reads > 2 ? `${{offer}}?` : (page.reads += offer ? 0 : 1, "1 Rooms")),
+    key: async (name) => {{ if (name === "Escape") page.closed = true; }},
+    waitText: nothing, waitGone: async () => page.closed, clearField: nothing, type: nothing, eval: async () => "http://h",
+  }});
+}};
+const typed = async (offer, account) => {{
+  const page = pageWith(offer);
+  await fillInLogin(page, account, "a password");
+  assert.equal(await afterStart(page, account, 1500), true);
+  return page;
+}};
+
+assert.equal((await typed(SET_UP, "ann")).closed, true, "a login waits for its window");
+// The same account in another tab: nothing comes, nothing is waited for, and nothing is unlearnt.
+const tab = pageWith(null);
+assert.equal(await afterStart(tab, "ann", 1500), true);
+assert.equal(tab.reads, 1, "another tab does not wait");
+assert.equal(offersSeen.get("ann"), SET_UP);
+await typed(null, "ann");
+assert.equal((await typed(SET_UP, "ann")).closed, true, "one login without the window does not end the waiting");
+
+// A page waits once for each login that was typed into it.
+const again = pageWith(null);
+await fillInLogin(again, "ann", "a password");
+await putAwayOffers(again, 0);
+await afterStart(again, "ann", 1500);
+assert.equal(again.reads, 2, "a reload after the login does not wait");
+
+// An account that was offered nothing is not waited for again.
+await typed(null, "bob");
+assert.equal((await typed(null, "bob")).reads, 1, "nothing is known to come");
+// One that is asked for its recovery key is asked at every start.
+await typed(UNLOCK, "eve");
+const reload = pageWith(UNLOCK);
+await afterStart(reload, "eve", 1500);
+assert.equal(reload.closed, true, "a reload waits for the question that comes at every start");
+"""
+        done = subprocess.run(
+            [node, "--input-type=module", "-e", harness], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(done.returncode, 0, msg=f"stdout={done.stdout}\nstderr={done.stderr}")
+
     def test_every_value_noted_in_the_smoke_check_has_its_kind(self) -> None:
         check = REPO_ROOT / "web" / "check"
         module = (check / "looked-for.mjs").read_text(encoding="utf-8")

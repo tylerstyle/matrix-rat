@@ -5,7 +5,7 @@ import { info, noted, ok, sleep, until } from "./driver/run.mjs";
 import { expectedFailures, networkUrls } from "./driver/network.mjs";
 import { eventListeners, waitEvent } from "./driver/devtools.mjs";
 import { CLOSE_WATCHER_SPY } from "./driver/page.mjs";
-import { afterLogin, isSyncedScreen } from "./driver/login.mjs";
+import { afterStart, isSyncedScreen } from "./driver/login.mjs";
 import { ask, needRoom, sendMessage } from "./driver/server.mjs";
 import { need, throwaway } from "./driver/accounts.mjs";
 
@@ -134,7 +134,7 @@ export async function newChat() {
       await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CLOSE_WATCHER_SPY });
       await its.loginOnPhone(page, a);
       seen.synced = (await page.waitFor((t) => isSyncedScreen(t, true), "the new-chat login", 60000)) &&
-        (await afterLogin(page, a.username));
+        (await afterStart(page, a.username));
       await people(page, b, openDirect);
 
       eventListeners.push(createEntry);

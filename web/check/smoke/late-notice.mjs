@@ -9,7 +9,7 @@ import { send } from "./driver/devtools.mjs";
 import { need, throwaway } from "./driver/accounts.mjs";
 import { joinRoom, needRoom, sendMessage } from "./driver/server.mjs";
 import { WORKER_INSTALLING } from "./driver/installing.mjs";
-import { afterLogin, isSyncedScreen, keptBy } from "./driver/login.mjs";
+import { afterStart, isSyncedScreen, keptBy } from "./driver/login.mjs";
 
 // `__endLogin(soft)`: from here on the server refuses whatever the page asks for as somebody who
 // is logged in, also what is under way, and says how that login ended. The page is told so by its
@@ -70,7 +70,7 @@ export async function lateNotice() {
         await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: SERVER_ENDS_LOGIN });
         await its.login(page, reads);
         const synced = (await page.waitFor((t) => isSyncedScreen(t), "the login", 60000)) &&
-          (await afterLogin(page, reads.username)) && (await page.waitText("Late Two", 30000));
+          (await afterStart(page, reads.username)) && (await page.waitText("Late Two", 30000));
         await keptBy(page);
         // (A message of an app's start is old news.)
         await sleep(2000);
