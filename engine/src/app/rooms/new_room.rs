@@ -19,6 +19,7 @@ use crate::modal::Modal;
 use crate::model::RoomKind;
 use crate::text::sanitize_line;
 use crate::time::Instant;
+use crate::ui::hit::InputTarget;
 
 impl App {
     pub(super) fn open_new(&mut self, stage: Stage) {
@@ -327,11 +328,14 @@ impl App {
             return;
         };
         if popup.takes_message() {
-            if breaks_line_of_begun(&self.keymap, code, mods) {
-                popup.message.insert("\n");
-            } else {
-                popup.message.handle_key(code, mods, EditKeys::FULL);
-            }
+            let breaks = breaks_line_of_begun(&self.keymap, code, mods);
+            self.edit_line(InputTarget::NewField(NewPopup::MESSAGE), |field| {
+                if breaks {
+                    field.insert("\n")
+                } else {
+                    field.handle_key(code, mods, EditKeys::FULL)
+                }
+            });
             return;
         }
         if popup.busy.is_some() {
@@ -382,12 +386,8 @@ impl App {
                     return;
                 }
                 _ => {
-                    if let Some(field) = popup.field_mut()
-                        && field.handle_key(code, mods, EditKeys::FULL).changed()
-                    {
-                        popup.error = None;
-                        self.on_dir_search_input_changed();
-                    }
+                    let slot = popup.focus;
+                    self.type_in(InputTarget::NewField(slot), code, mods);
                     return;
                 }
             }
@@ -423,11 +423,8 @@ impl App {
                     return;
                 }
                 _ => {
-                    if let Some(field) = popup.field_mut()
-                        && field.handle_key(code, mods, EditKeys::FULL).changed()
-                    {
-                        popup.error = None;
-                    }
+                    let slot = popup.focus;
+                    self.type_in(InputTarget::NewField(slot), code, mods);
                     return;
                 }
             }
@@ -461,14 +458,8 @@ impl App {
                 popup.flip(popup.focus);
             }
             _ => {
-                if let Some(field) = popup.field_mut()
-                    && field.handle_key(code, mods, EditKeys::FULL).changed()
-                {
-                    popup.error = None;
-                    if search_stage {
-                        self.on_user_search_input_changed();
-                    }
-                }
+                let slot = popup.focus;
+                self.type_in(InputTarget::NewField(slot), code, mods);
             }
         }
     }

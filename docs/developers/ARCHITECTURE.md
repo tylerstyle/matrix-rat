@@ -120,6 +120,8 @@ write the rule a second time next to your code.
 | What may be done to a person in a room | `person.rs` |
 | "Press again to confirm" | `app/question.rs` |
 | Which keys move in a window's list | `App::list_move` in `app/lists.rs` |
+| Changing a text field, and what follows (a list is filtered, an error goes) | `App::edit_line` in `app/text_field/line.rs`. Keys, pastes, clicks and a phone's keyboard all come through it. |
+| What a paste puts into a field, passwords and recovery keys too | `App::on_paste` in `app/text_field/paste.rs` |
 | Rows that change while the user aims at one | `rowguard.rs` |
 
 `clippy.toml` refuses many calls that would go around an owner, and names the owner in the message.

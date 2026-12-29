@@ -22,6 +22,7 @@ use crate::modal::Modal;
 use crate::model::{MsgKind, RoomKind};
 use crate::person::PersonStep;
 use crate::time::Instant;
+use crate::ui::hit::InputTarget;
 use crate::way_out::WayOut;
 pub(super) use answers::TELL_LATER_MAX;
 use std::time::Duration;
@@ -271,113 +272,6 @@ impl App {
         }
     }
 
-    pub(super) fn on_manage_paste(&mut self, full_text: &str, first_line: &str) {
-        let browser = self.platform.is_browser();
-        match &mut self.modal {
-            // All of it, as into the message box.
-            Some(Modal::New(popup)) if popup.takes_message() => {
-                popup.message.paste(full_text);
-            }
-            Some(Modal::New(popup)) if popup.busy.is_none() => {
-                let search_stage = matches!(popup.stage, Stage::Direct | Stage::Invite);
-                let browse_stage = popup.stage == Stage::Browse;
-                if let Some(field) = popup.field_mut()
-                    && field.paste(first_line).changed()
-                {
-                    popup.error = None;
-                    if search_stage {
-                        self.on_user_search_input_changed();
-                    } else if browse_stage {
-                        self.on_dir_search_input_changed();
-                    }
-                }
-            }
-            Some(Modal::RoomInfo(info)) => {
-                if let Some(subview) = info.on_top.page_mut() {
-                    if info.busy.is_some() {
-                        return;
-                    }
-                    match subview {
-                        SettingSubview::EncryptConfirm {
-                            confirm,
-                            focus,
-                            error,
-                        } => {
-                            if *focus == 0 && confirm.paste(first_line).changed() {
-                                *error = None;
-                            }
-                        }
-                        // In the browser no pasted text names a file, and the field
-                        // shows the name of the picture picked: files come through
-                        // `on_files`.
-                        SettingSubview::Picture { .. } if browser => {}
-                        SettingSubview::Picture {
-                            path,
-                            focus,
-                            error,
-                            notice,
-                            ..
-                        } => {
-                            if crate::upload::looks_like_dropped_paths(full_text) {
-                                let snapshot = path.as_str().to_owned();
-                                let cur_focus = *focus;
-                                *error = None;
-                                *notice = Some("Looking…".to_owned());
-                                let id = self.fs_queries.alloc_id();
-                                self.fs_queries.drop_single_file =
-                                    Some(super::fs_query::PendingDropFile {
-                                        id,
-                                        started_at: Instant::now(),
-                                        modal_gen: self.modal_gen,
-                                        target: super::fs_query::DropFileTarget::RoomPicture,
-                                        focus: cur_focus,
-                                        field_snapshot: snapshot,
-                                    });
-                                self.dispatch_fs_query(super::fs_query::FsQuery {
-                                    id,
-                                    kind: super::fs_query::FsQueryKind::DropSingleFile {
-                                        target: super::fs_query::DropFileTarget::RoomPicture,
-                                        full_text: full_text.to_owned(),
-                                        first_line: first_line.to_owned(),
-                                    },
-                                });
-                            } else if *focus == 0 && path.paste(first_line).changed() {
-                                *error = None;
-                                *notice = None;
-                            }
-                        }
-                        SettingSubview::Addresses {
-                            input,
-                            focus,
-                            error,
-                            notice,
-                            ..
-                        } => {
-                            if *focus == 0 && input.paste(first_line).changed() {
-                                *error = None;
-                                *notice = None;
-                            }
-                        }
-                        SettingSubview::JoinRule { .. }
-                        | SettingSubview::JoinSpaces { .. }
-                        | SettingSubview::GuestAccess { .. }
-                        | SettingSubview::ListConfirm { .. }
-                        | SettingSubview::History { .. }
-                        | SettingSubview::Permissions { .. }
-                        | SettingSubview::UpgradeConfirm { .. } => {}
-                    }
-                } else if let Some(prompt) = info.on_top.reason_mut() {
-                    prompt.reason.paste(first_line);
-                } else if let Some((_, edit)) = info.on_top.field_mut() {
-                    edit.paste(first_line);
-                } else {
-                    info.apply_filter(|f| f.paste(first_line));
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// After a look around with the wheel, or in a window of a new size, the field that is
     /// open in the room info may be out of sight, and still has the keys. What is done next
     /// brings it back.
@@ -410,11 +304,11 @@ impl App {
         if info.on_top.page().is_some() {
             return self.on_setting_view_key(code, mods);
         }
-        if let Some(prompt) = info.on_top.reason_mut() {
+        if info.on_top.reason().is_some() {
             if code == KeyCode::Enter && plain {
                 self.person_reason_given();
             } else {
-                prompt.reason.handle_key(code, mods, EditKeys::FULL);
+                self.type_in(InputTarget::BanReason, code, mods);
             }
             return;
         }
@@ -424,11 +318,11 @@ impl App {
             }
             return;
         }
-        if let Some((_, edit)) = info.on_top.field_mut() {
+        if let Some((row, _)) = info.on_top.field() {
             if code == KeyCode::Enter {
                 self.submit_edit();
             } else {
-                edit.handle_key(code, mods, EditKeys::FULL);
+                self.type_in(InputTarget::InfoEdit(row), code, mods);
             }
             return;
         }
@@ -542,7 +436,9 @@ impl App {
                         ),
                     kill_to_end: true,
                 };
-                info.apply_filter(|f| f.handle_key(code, mods, keys));
+                self.edit_line(InputTarget::InfoFilter, |field| {
+                    field.handle_key(code, mods, keys)
+                });
             }
         }
     }

@@ -5,84 +5,85 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
 use super::hit::HitId;
-use super::modal::{centered, popup};
+use super::pills::{Pill, pill_row, rows_of};
+use super::text_popup::{TextPopup, room_for_text, text_popup};
 use crate::app::App;
 use crate::details::{DetailsPopup, DetailsView, Tone};
-use crate::text::{truncate, width, wrap};
+use crate::text::wrap;
 use crate::theme::{Role, Theme};
 
+/// The popup's width, where the screen has it.
+const WIDTH: u16 = 76;
 /// Room for the labels in front of the facts.
 const LABEL: usize = 10;
 
-enum Entry {
-    Text(Line<'static>),
-    /// The buttons under the facts.
-    Buttons,
-}
-
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, details: &mut DetailsPopup) {
-    let footer = match details.view {
-        DetailsView::Facts => "↑↓ scroll · v source · c copy ID · Esc close",
-        DetailsView::Source => "↑↓ scroll · v details · c copy JSON · Esc back",
+    let (title, footer, flip, copy) = match details.view {
+        DetailsView::Facts => (
+            "Message details",
+            "↑↓ scroll · v source · c copy ID · Esc close",
+            " View source ",
+            " Copy event ID ",
+        ),
+        DetailsView::Source => (
+            "Message source",
+            "↑↓ scroll · v details · c copy JSON · Esc back",
+            " Back to details ",
+            " Copy JSON ",
+        ),
     };
     let theme = app.theme.clone();
-    // Inside the border and its padding.
-    let inner_width = 76u16.min(area.width.saturating_sub(2)).saturating_sub(4) as usize;
-    let entries = match details.view {
-        DetailsView::Facts => facts(&theme, details, inner_width),
-        DetailsView::Source => source(&theme, details, inner_width),
+    let room = room_for_text(area, WIDTH);
+    let mut text = match details.view {
+        DetailsView::Facts => facts(&theme, details, room.into()),
+        DetailsView::Source => source(&theme, details, room.into()),
     };
-    // As high as what is shown needs, as far as the screen allows; the rest scrolls.
-    let height = u16::try_from(entries.len())
-        .unwrap_or(u16::MAX)
-        .saturating_add(2);
-    let Some(rect) = centered(area, 76, height.min(area.height.saturating_sub(2).max(5))) else {
+    // The buttons are the end of the text and scroll with it: the facts come first.
+    text.push(Line::default());
+    let above = text.len();
+    let buttons = above..above + usize::from(rows_of(&[flip, copy], room));
+    text.resize(buttons.end, Line::default());
+    let show = TextPopup {
+        width: WIDTH,
+        title,
+        footer,
+        text,
+        ..TextPopup::default()
+    };
+    let Some((inner, _)) = text_popup(frame, app, area, &mut details.lines, show) else {
         return;
     };
-    let page = (rect.height.saturating_sub(2) as usize).max(1);
-    let source = details.lines.drawn(page, entries.len(), "Message source");
-    let title = match details.view {
-        DetailsView::Facts => "Message details",
-        DetailsView::Source => &source,
+    // The rows of the window that are theirs.
+    let row = |line: usize| {
+        let below = line.saturating_sub(details.lines.scroll);
+        inner.y + below.min(inner.height.into()) as u16
     };
-    let inner = popup(frame, app, area, rect, title, footer);
-    if inner.width < 10 || inner.height == 0 {
-        return;
-    }
-    for (n, entry) in entries
-        .into_iter()
-        .skip(details.lines.scroll)
-        .take(inner.height as usize)
-        .enumerate()
-    {
-        let row = Rect::new(inner.x, inner.y + n as u16, inner.width, 1);
-        match entry {
-            Entry::Text(line) => crate::ui::draw_line(frame.buffer_mut(), row, &line),
-            Entry::Buttons => buttons(frame, app, &theme, details, row),
-        }
-    }
+    let (top, end) = (row(buttons.start), row(buttons.end));
+    let rows = Rect::new(inner.x, top, inner.width, end - top);
+    let pills = [
+        Pill::new(flip, HitId::DetailsFlip),
+        Pill::new(copy, HitId::DetailsCopy),
+    ];
+    pill_row(frame, &mut app.hits, &theme, rows, &pills);
 }
 
-/// The facts, each value wrapped beside its label (cached per width), then the buttons.
-fn facts(theme: &Theme, details: &mut DetailsPopup, room: usize) -> Vec<Entry> {
+/// The facts, each value wrapped beside its label (cached per width).
+fn facts(theme: &Theme, details: &mut DetailsPopup, room: usize) -> Vec<Line<'static>> {
     let value_room = room.saturating_sub(LABEL).max(8);
-    let mut out: Vec<Entry> = details
+    details
         .wrapped_facts(value_room)
         .iter()
         .map(|(label, part, tone)| {
-            Entry::Text(Line::from(vec![
+            Line::from(vec![
                 Span::styled(format!("{label:<LABEL$}"), theme.style(Role::Muted)),
                 Span::styled(part.clone(), theme.style(role(*tone))),
-            ]))
+            ])
         })
-        .collect();
-    out.push(Entry::Text(Line::default()));
-    out.push(Entry::Buttons);
-    out
+        .collect()
 }
 
 /// The source, wrapped to the width (kept between draws: it can be long).
-fn source(theme: &Theme, details: &mut DetailsPopup, room: usize) -> Vec<Entry> {
+fn source(theme: &Theme, details: &mut DetailsPopup, room: usize) -> Vec<Line<'static>> {
     let room = room.max(8);
     if details.wrapped.as_ref().is_none_or(|(at, _)| *at != room) {
         let wrapped = details
@@ -92,24 +93,18 @@ fn source(theme: &Theme, details: &mut DetailsPopup, room: usize) -> Vec<Entry> 
             .collect();
         details.wrapped = Some((room, wrapped));
     }
-    let mut out: Vec<Entry> = details
+    details
         .wrapped
         .as_ref()
         .map(|(_, lines)| {
             lines
                 .iter()
                 .map(|(line, tone)| {
-                    Entry::Text(Line::from(Span::styled(
-                        line.clone(),
-                        theme.style(role(*tone)),
-                    )))
+                    Line::from(Span::styled(line.clone(), theme.style(role(*tone))))
                 })
                 .collect()
         })
-        .unwrap_or_default();
-    out.push(Entry::Text(Line::default()));
-    out.push(Entry::Buttons);
-    out
+        .unwrap_or_default()
 }
 
 fn role(tone: Tone) -> Role {
@@ -120,27 +115,5 @@ fn role(tone: Tone) -> Role {
     }
 }
 
-/// "View source" (or back) and "Copy …", as clickable pills.
-fn buttons(frame: &mut Frame, app: &mut App, theme: &Theme, details: &DetailsPopup, row: Rect) {
-    let (flip, copy) = match details.view {
-        DetailsView::Facts => (" View source ", " Copy event ID "),
-        DetailsView::Source => (" Back to details ", " Copy JSON "),
-    };
-    let mut x = row.x;
-    for (label, hit) in [(flip, HitId::DetailsFlip), (copy, HitId::DetailsCopy)] {
-        let w = (width(label) as u16).min(row.right().saturating_sub(x));
-        if w == 0 {
-            break;
-        }
-        let rect = Rect::new(x, row.y, w, 1);
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(label, w as usize),
-                theme.style(Role::Pill),
-            )),
-            rect,
-        );
-        app.hits.add(rect, hit);
-        x = x.saturating_add(w + 2);
-    }
-}
+#[cfg(test)]
+mod tests;

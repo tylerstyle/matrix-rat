@@ -7,7 +7,6 @@ use crate::complete::MentionMark;
 use crate::files::Source;
 use crate::identity::{ChangedPerson, Warning};
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::EditKeys;
 use crate::manage::{Confirm, InfoRow, Pending};
 use crate::matrix::{
     ManageCmd, MatrixCmd, Membership, OwnProfile, OwnProfileAction, RoomMember, UserProfile,
@@ -21,6 +20,7 @@ use crate::people::{
 };
 use crate::person::PersonStep;
 use crate::text::{is_blank, sanitize_line};
+use crate::ui::hit::InputTarget;
 
 /// The display name to set from what was typed (`None` clears it), after the checks
 /// every way of setting it shares.
@@ -366,18 +366,6 @@ impl App {
         self.modal = None;
     }
 
-    pub(super) fn on_user_info_paste(&mut self, first_line: &str) {
-        let Some(Modal::UserInfo(popup)) = &mut self.modal else {
-            return;
-        };
-        if popup.busy.is_some() {
-            return;
-        }
-        if let Some(prompt) = popup.on_top.reason_mut() {
-            prompt.reason.paste(first_line);
-        }
-    }
-
     pub(super) fn scroll_user_info(&mut self, lines: isize) {
         let Some(Modal::UserInfo(popup)) = &mut self.modal else {
             return;
@@ -402,11 +390,11 @@ impl App {
         let Some(Modal::UserInfo(popup)) = &mut self.modal else {
             return;
         };
-        if let Some(prompt) = popup.on_top.reason_mut() {
+        if popup.on_top.reason().is_some() {
             if code == KeyCode::Enter && plain {
                 self.person_reason_given();
             } else {
-                prompt.reason.handle_key(code, mods, EditKeys::FULL);
+                self.type_in(InputTarget::BanReason, code, mods);
             }
             return;
         }
@@ -829,63 +817,6 @@ impl App {
         self.fs_queries.clear_avatar_and_drops();
     }
 
-    pub(super) fn on_own_profile_paste(&mut self, full_text: &str, first_line: &str) {
-        let browser = self.platform.is_browser();
-        let (focus, snapshot) = match &mut self.modal {
-            Some(Modal::OwnProfile(form)) => {
-                if form.busy.is_some() {
-                    return;
-                }
-                form.error = None;
-                form.notice = None;
-                let snapshot = match form.focus {
-                    OwnProfilePopup::NAME_INPUT => form.display_name.as_str().to_owned(),
-                    _ => form.avatar_path.as_str().to_owned(),
-                };
-                (form.focus, snapshot)
-            }
-            _ => return,
-        };
-        // In the browser no pasted text names a file, and the avatar field shows the
-        // name of the picture picked: files come through `on_files`.
-        if !browser && crate::upload::looks_like_dropped_paths(full_text) {
-            if let Some(Modal::OwnProfile(form)) = &mut self.modal {
-                form.notice = Some("Looking…".to_owned());
-            }
-            let id = self.fs_queries.alloc_id();
-            self.fs_queries.drop_single_file = Some(super::fs_query::PendingDropFile {
-                id,
-                started_at: crate::time::Instant::now(),
-                modal_gen: self.modal_gen,
-                target: super::fs_query::DropFileTarget::OwnProfile,
-                focus,
-                field_snapshot: snapshot,
-            });
-            self.dispatch_fs_query(super::fs_query::FsQuery {
-                id,
-                kind: super::fs_query::FsQueryKind::DropSingleFile {
-                    target: super::fs_query::DropFileTarget::OwnProfile,
-                    full_text: full_text.to_owned(),
-                    first_line: first_line.to_owned(),
-                },
-            });
-            return;
-        }
-        if let Some(Modal::OwnProfile(form)) = &mut self.modal {
-            match form.focus {
-                OwnProfilePopup::NAME_INPUT => {
-                    if form.display_name.paste(first_line).changed() {
-                        form.dirty_name = true;
-                    }
-                }
-                OwnProfilePopup::AVATAR_PATH if !browser => {
-                    form.avatar_path.paste(first_line);
-                }
-                _ => {}
-            }
-        }
-    }
-
     pub(super) fn finish_own_profile_drop(
         &mut self,
         focus: usize,
@@ -893,7 +824,6 @@ impl App {
         first_line: &str,
         result: Result<Option<std::path::PathBuf>, &'static str>,
     ) {
-        let browser = self.platform.is_browser();
         let Some(Modal::OwnProfile(form)) = &mut self.modal else {
             return;
         };
@@ -918,19 +848,16 @@ impl App {
                 if form.focus != focus {
                     return;
                 }
-                match form.focus {
+                let target = match form.focus {
                     OwnProfilePopup::NAME_INPUT if form.display_name.as_str() == field_snapshot => {
-                        if form.display_name.paste(first_line).changed() {
-                            form.dirty_name = true;
-                        }
+                        InputTarget::OwnProfileName
                     }
-                    OwnProfilePopup::AVATAR_PATH
-                        if !browser && form.avatar_path.as_str() == field_snapshot =>
-                    {
-                        form.avatar_path.paste(first_line);
+                    OwnProfilePopup::AVATAR_PATH if form.avatar_path.as_str() == field_snapshot => {
+                        InputTarget::OwnProfileAvatar
                     }
-                    _ => {}
-                }
+                    _ => return,
+                };
+                self.edit_line(target, |field| field.paste(first_line));
             }
         }
     }
@@ -1018,42 +945,25 @@ impl App {
                 OwnProfilePopup::REMOVE_AVATAR => self.submit_remove_avatar(),
                 _ => {}
             },
-            _ => {
-                if let Some(Modal::OwnProfile(form)) = &mut self.modal {
-                    match focus {
-                        OwnProfilePopup::NAME_INPUT => {
-                            if form
-                                .display_name
-                                .handle_key(code, mods, EditKeys::FULL)
-                                .changed()
-                            {
-                                form.dirty_name = true;
-                                form.error = None;
-                                form.notice = None;
-                            }
-                        }
-                        OwnProfilePopup::AVATAR_PATH
-                            if browser && matches!(code, KeyCode::Backspace | KeyCode::Delete) =>
-                        {
-                            form.avatar_path.clear();
-                            form.avatar_file = None;
-                            form.error = None;
-                            form.notice = None;
-                        }
-                        OwnProfilePopup::AVATAR_PATH
-                            if !browser
-                                && form
-                                    .avatar_path
-                                    .handle_key(code, mods, EditKeys::FULL)
-                                    .changed() =>
-                        {
-                            form.error = None;
-                            form.notice = None;
-                        }
-                        _ => {}
+            _ => match focus {
+                OwnProfilePopup::NAME_INPUT => {
+                    self.type_in(InputTarget::OwnProfileName, code, mods);
+                }
+                OwnProfilePopup::AVATAR_PATH if !browser => {
+                    self.type_in(InputTarget::OwnProfileAvatar, code, mods);
+                }
+                OwnProfilePopup::AVATAR_PATH
+                    if matches!(code, KeyCode::Backspace | KeyCode::Delete) =>
+                {
+                    if let Some(Modal::OwnProfile(form)) = &mut self.modal {
+                        form.avatar_path.clear();
+                        form.avatar_file = None;
+                        form.error = None;
+                        form.notice = None;
                     }
                 }
-            }
+                _ => {}
+            },
         }
     }
 
