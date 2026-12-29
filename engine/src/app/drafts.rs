@@ -55,6 +55,7 @@ mod orders;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use aside::AsideDraft;
+#[cfg(not(target_family = "wasm"))]
 use file::PENDING_DRAFTS_VERSION;
 use sends::Handed;
 use unseen::Unseen;
@@ -71,11 +72,10 @@ use crate::time::Instant;
 #[cfg(not(target_family = "wasm"))]
 pub use accounts::bring_back as bring_back_pending_drafts;
 pub(super) use aside::starts_with_slash;
-pub use file::{PendingDraft, PendingDraftsFile};
 #[cfg(not(target_family = "wasm"))]
 pub use file::{
-    PendingDraftsLoad, empty_pending_drafts_in_place, load_pending_drafts_for_user,
-    write_pending_drafts,
+    PendingDraft, PendingDraftsFile, PendingDraftsLoad, empty_pending_drafts_in_place,
+    load_pending_drafts_for_user, write_pending_drafts,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use limits::keep_left_out_drafts;

@@ -4,7 +4,9 @@
 
 use super::above;
 use super::aside::starts_with_slash;
-use super::file::{PendingDraft, PendingDraftsFile};
+use super::file::PendingDraft;
+#[cfg(not(target_family = "wasm"))]
+use super::file::PendingDraftsFile;
 use super::offline::OfflineDraft;
 use crate::app::attach::Scope;
 use crate::app::{App, ComposeMode};
