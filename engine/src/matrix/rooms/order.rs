@@ -335,7 +335,7 @@ async fn a_long_text_goes_out_before_the_short_one_written_after_it() {
     let mut stage = Stage::open().await;
     let mut overtaken = 0;
     for _ in 0..ROUNDS {
-        stage.timelines.late_members.hold_next(HELD);
+        stage.timelines.lanes.hold_next(HELD);
         overtaken += usize::from(stage.overtaken(says(&long())).await);
     }
     never(overtaken);
@@ -347,7 +347,7 @@ async fn a_short_text_goes_out_before_the_one_written_after_it() {
     let mut stage = Stage::open().await;
     let mut overtaken = 0;
     for _ in 0..ROUNDS {
-        stage.timelines.late_members.hold_next(HELD);
+        stage.timelines.lanes.hold_next(HELD);
         overtaken += usize::from(stage.overtaken(says("first this")).await);
     }
     never(overtaken);
@@ -483,10 +483,7 @@ async fn a_message_that_is_refused_begins_nothing() {
         pieces: 0,
         ..Limits::default()
     });
-    stage
-        .timelines
-        .late_members
-        .hold_next(Duration::from_secs(30));
+    stage.timelines.lanes.hold_next(Duration::from_secs(30));
     stage.timelines.handle_in_session(says("held")).await;
     stage
         .timelines
@@ -603,10 +600,7 @@ async fn a_message_that_goes_out_as_it_is_changed_is_changed_at_the_server() {
     stage.sends(false).await;
     stage.timelines.handle_in_session(says("first this")).await;
     let item = stage.waits(None).await;
-    stage
-        .timelines
-        .late_members
-        .hold_next(Duration::from_millis(600));
+    stage.timelines.lanes.hold_next(Duration::from_millis(600));
     stage.timelines.handle_in_session(changes(item)).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     stage.sends(true).await;
@@ -646,10 +640,7 @@ async fn the_app_hears_what_becomes_of_a_change_and_which_id_its_message_got() {
     stage.timelines.handle_in_session(change()).await;
     stage.took(2).await;
     // The next one behind a text that is not there yet as the session ends.
-    stage
-        .timelines
-        .late_members
-        .hold_next(Duration::from_secs(30));
+    stage.timelines.lanes.hold_next(Duration::from_secs(30));
     for command in [says(THEN), change()] {
         stage.timelines.handle_in_session(command).await;
     }
@@ -690,7 +681,7 @@ async fn a_text_written_while_the_room_opens_goes_out_before_the_next() {
     let mut overtaken = 0;
     for _ in 0..ROUNDS {
         let mut stage = Stage::new().await;
-        stage.timelines.late_members.hold_next(HELD);
+        stage.timelines.lanes.hold_next(HELD);
         stage.timelines.handle_in_session(opens()).await;
         stage.timelines.handle_in_session(says(&long())).await;
         stage.timelines.settle_open().await;

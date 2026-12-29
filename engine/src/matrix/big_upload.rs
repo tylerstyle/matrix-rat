@@ -1705,6 +1705,7 @@ mod tests {
     use matrix_sdk_base::crypto::AttachmentDecryptor;
 
     use super::*;
+    use crate::matrix::outbox::Outbox;
     use crate::movie::tests::{bx, iphone_mov};
 
     /// A big file's bytes in memory, read and gathered as the browser does it, with
@@ -2667,7 +2668,7 @@ mod tests {
                 requests.iter().filter(|r| r.path.contains(what)).count()
             };
             let (events, mut told) = crate::matrix::matrix_event_channel();
-            let lanes = Lanes::new(events.clone(), Default::default(), Default::default());
+            let lanes = Lanes::new(events.clone(), Outbox::nobody(), Default::default());
             let mut uploads = BigUploads::new(client, events);
             let file = Started {
                 upload: 1,
@@ -2753,7 +2754,7 @@ mod tests {
             _ => None,
         };
         let (events, _) = crate::matrix::matrix_event_channel();
-        let lanes = Lanes::new(events, Default::default(), Default::default());
+        let lanes = Lanes::new(events, Outbox::nobody(), Default::default());
         let on_its_way = add(&mut uploads, 1, Step::Uploading);
         let queued = add(&mut uploads, 2, Step::Queued);
         add(&mut uploads, 3, Step::Queueing { cancel: false });

@@ -6,8 +6,8 @@ use matrix_sdk::ruma::RoomId;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Answer, Lanes, Limits, Rest, Step, Turn, Waiting, Why};
-use crate::matrix::late_members::LateMembers;
 use crate::matrix::left::{LeftRooms, testing::Server};
+use crate::matrix::outbox::{BROKEN, ByHand, Outbox};
 use crate::matrix::{
     MatrixEvent, MatrixEventRx, MatrixEventTx, MatrixHandle, Unfenced,
     keep_tokens_saved_with_initial, matrix_event_channel, save_unless_fenced,
@@ -31,19 +31,17 @@ struct Stage {
 
 impl Stage {
     async fn new() -> Self {
-        Self::with(LateMembers::default()).await
+        Self::with(Outbox::nobody()).await
     }
 
     /// With a handle that raises and takes down the write fence.
     async fn behind_a_fence() -> (Self, MatrixHandle) {
         let (handle, _) = MatrixHandle::for_test();
-        let mut stage = Self::with(LateMembers::fenced_by(handle.fenced.clone())).await;
-        let unfenced = Unfenced::of(&handle.fence_is_up);
-        stage.lanes.set_unfenced(unfenced);
-        (stage, handle)
+        let outbox = Outbox::nobody_behind(handle.fence_is_up.subscribe());
+        (Self::with(outbox).await, handle)
     }
 
-    async fn with(late_members: LateMembers) -> Self {
+    async fn with(outbox: Outbox) -> Self {
         let server = Server {
             joined: vec![HERE, THERE],
             ..Server::default()
@@ -51,7 +49,7 @@ impl Stage {
         let client = server.client().await;
         let left = LeftRooms::default();
         let (events, told) = matrix_event_channel();
-        let mut lanes = Lanes::new(events.clone(), late_members, left.clone());
+        let mut lanes = Lanes::new(events.clone(), outbox, left.clone());
         lanes.set_limits(Limits {
             stop: STOP,
             pieces: 3,
@@ -332,6 +330,22 @@ async fn nothing_is_written_in_a_room_that_was_left_meanwhile() {
     go.send(()).unwrap();
     let gone = "2 you are not in this room any more";
     assert_eq!(stage.hears(2).await, ["1 sent", gone]);
+}
+
+/// Whoever turns the send queues has broken down for good, so what is put into one would lie there
+/// without a word.
+#[tokio::test]
+async fn nothing_is_taken_once_nothing_goes_any_more() {
+    let session = ByHand::quick();
+    let mut stage = Stage::with(session.outbox()).await;
+    stage.writes(1, HERE, async {});
+    assert_eq!(stage.hears(1).await, ["1 sent"]);
+    assert!(stage.lanes.refuses(id(HERE)).is_none());
+    session.breaks_for_good();
+    let refused = stage.lanes.refuses(id(HERE));
+    assert!(matches!(refused, Some(Why::Because(why)) if why == BROKEN));
+    stage.writes(2, HERE, async {});
+    assert_eq!(stage.hears(1).await, [format!("2 {BROKEN}")]);
 }
 
 /// The lanes of two rooms wait for the write fence, and so do the session's tokens.

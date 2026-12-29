@@ -12,6 +12,7 @@ use tokio::sync::{Semaphore, watch};
 
 use crate::matrix::direct::{DirectSend, Door, Try};
 use crate::matrix::late_devices::tests::room_of;
+use crate::matrix::outbox::ByHand;
 use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixEvent, matrix_event_channel};
 use crate::wakers::now;
@@ -171,8 +172,9 @@ async fn where_there_is_no_server_any_more_it_is_not_known_either() {
 async fn what_the_door_does_not_let_out_is_said_to_be_not_sent_and_keeps_its_number() {
     for second in [false, true] {
         let (server, room) = stage(|| fake::Reply::Cut, None).await;
-        let door = Door::default();
-        door.end();
+        let session = ByHand::quick();
+        session.ends();
+        let door = Door::of(&session);
         let from = server.requests().len();
         let (open, says) = tried(&room, &door, second).await;
         let why = "Could not send it: the session has ended";
@@ -188,14 +190,15 @@ async fn while_the_page_is_paused_nobody_asks_whether_a_room_is_encrypted() {
         let sent = || fake::Reply::Json(r#"{"event_id":"$sent"}"#.into());
         let (server, room) = stage(sent, None).await;
         let from = server.requests().len();
-        let door = Door::default();
-        door.pause();
+        let session = ByHand::quick();
+        session.pause();
+        let door = Door::of(&session);
         let mut trying = pin!(tried(&room, &door, false));
         let waits = tokio::time::timeout(Duration::from_millis(400), trying.as_mut()).await;
         assert!(waits.is_err(), "{waits:?}");
         assert_eq!(server.requests().len(), from, "the server was asked");
         if goes_on {
-            door.resume(1);
+            session.resume();
             assert_eq!(trying.await, (false, None));
         } else {
             tokio::time::pause();
@@ -210,10 +213,10 @@ async fn while_the_page_is_paused_nobody_asks_whether_a_room_is_encrypted() {
 
 /// Before the message goes out the server is asked whether the room is encrypted, and what it says
 /// is written down: not once the write fence is up. That nothing was sent is known then, and it is
-/// not known of a message that was on its way.
+/// not known of a message that was on its way. The same if the fence is down again at once.
 #[tokio::test]
 async fn the_write_fence_ends_a_try_wherever_it_is() {
-    for sending in [false, true] {
+    for (sending, at_once) in [(false, false), (true, false), (false, true), (true, true)] {
         let way = Arc::new(Semaphore::new(0));
         let held = (!sending).then(|| fake::Reply::Held(way.clone(), "{}".to_owned()));
         let (server, room) = stage(|| fake::Reply::Never, held).await;
@@ -234,6 +237,9 @@ async fn the_write_fence_ends_a_try_wherever_it_is() {
             () = is_there => {}
         }
         fence.send_replace(true);
+        if at_once {
+            fence.send_replace(false);
+        }
         let ended = now(trying).await.expect("it is given up at once");
         let says = match sending {
             true => "It is not known whether it was sent: another tab is in use",

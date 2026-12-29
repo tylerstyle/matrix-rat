@@ -5,16 +5,21 @@
 //!
 //! 503 is a failure the SDK takes as passing: it tries three times, then stops the
 //! room's queue and keeps the request. 403 is one it does not: the request is parked
-//! ("wedged") and blocks the room's queue, which stays on.
+//! ("wedged") and blocks the room's queue. Whoever turns the queues (`outbox`) is at work here, with
+//! a pause after a failure that no test waits for.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde_json::json;
 
+use super::NOT_IN_THIS_ROOM;
 use super::tests::{fake_client_with_cache, live_timelines_of, message_of, said, timeline_where};
 use crate::format::Outgoing;
 use crate::matrix::direct::Door;
+use crate::matrix::left::LeftRooms;
+use crate::matrix::outbox::{BROKEN, ByHand, Input, Keeper, People};
 use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent};
 use crate::model::{ItemRef, Message, MsgKind, SendState};
@@ -23,6 +28,8 @@ const ROOM: &str = "!failed:localhost";
 /// A message of ours, and one of bob's, on the server from the start.
 const MINE: &str = "$mine:localhost";
 const BOBS: &str = "$bobs:localhost";
+/// How long a failed message waits before it is tried again by itself.
+const PAUSES: &[Duration] = &[Duration::from_secs(3600)];
 
 /// What the stand-in server refuses, while it refuses.
 #[derive(Clone, Copy)]
@@ -56,6 +63,8 @@ struct Stage {
     client: matrix_sdk::Client,
     timelines: super::Timelines,
     events: crate::matrix::MatrixEventRx,
+    left: LeftRooms,
+    keeper: Keeper,
     _watches: (
         tokio::sync::watch::Sender<super::IgnoredSet>,
         tokio::sync::watch::Sender<u64>,
@@ -115,19 +124,15 @@ impl Stage {
         )
         .await;
         let client = fake_client_with_cache(&server.url).await;
-        let (mut timelines, mut events, watches) =
-            live_timelines_of(client.clone(), &crate::matrix::left::LeftRooms::default());
-        // The session loop's part.
-        let (queues, mut due) = tokio::sync::mpsc::unbounded_channel();
-        timelines = timelines.with_queues(queues);
-        tokio::spawn({
-            let client = client.clone();
-            async move {
-                while let Some(rooms) = due.recv().await {
-                    crate::matrix::send_retry::restart(&client, rooms);
-                }
-            }
-        });
+        let left = LeftRooms::default();
+        let (timelines, mut events, watches) = live_timelines_of(client.clone(), &left);
+        let people = People {
+            client: client.clone(),
+            devices: Default::default(),
+            door: Default::default(),
+        };
+        let keeper = Keeper::at_work(people, PAUSES, timelines.events.clone()).await;
+        let mut timelines = timelines.with_outbox(keeper.outbox());
         timelines
             .handle(MatrixCmd::OpenRoom {
                 room_id: ROOM.to_owned(),
@@ -143,6 +148,8 @@ impl Stage {
             client,
             timelines,
             events,
+            left,
+            keeper,
             _watches: watches,
             status,
         }
@@ -198,6 +205,25 @@ impl Stage {
         .await;
     }
 
+    async fn react_to_bobs(&mut self) {
+        self.handle(MatrixCmd::ToggleReaction {
+            room_id: ROOM.to_owned(),
+            item: ItemRef::Event(BOBS.to_owned()),
+            key: "👍".to_owned(),
+            shortcode: None,
+        })
+        .await;
+    }
+
+    async fn delete(&mut self, item: ItemRef) {
+        self.handle(MatrixCmd::Redact {
+            room_id: ROOM.to_owned(),
+            item,
+            reason: None,
+        })
+        .await;
+    }
+
     /// Whether the room's send queue is on.
     fn queue_on(&self) -> bool {
         let room_id = <&matrix_sdk::ruma::RoomId>::try_from(ROOM).unwrap();
@@ -206,6 +232,19 @@ impl Stage {
             .unwrap()
             .send_queue()
             .is_enabled()
+    }
+
+    /// The next thing that is said not to have worked.
+    async fn refusal(&mut self) -> String {
+        let refused = async {
+            loop {
+                if let MatrixEvent::ActionFailed(said) = self.events.recv().await.unwrap() {
+                    break said;
+                }
+            }
+        };
+        let refused = tokio::time::timeout(Duration::from_secs(15), refused).await;
+        refused.expect("nobody said that it does not work")
     }
 
     /// How many requests of this kind the server was sent.
@@ -221,10 +260,10 @@ impl Stage {
     async fn until_sent(&self, refused: Refused) {
         let sent = async {
             while self.sent(refused) == 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        let sent = tokio::time::timeout(std::time::Duration::from_secs(15), sent);
+        let sent = tokio::time::timeout(Duration::from_secs(15), sent);
         sent.await.expect("it is sent");
     }
 }
@@ -264,8 +303,7 @@ fn transaction(messages: &[Message], body: &str) -> ItemRef {
 
 /// An edit the server answers 503: after the SDK's three tries it has failed, the
 /// room's queue is off, and a message sent after it is held up. Discarding the edit
-/// brings the old text back, and the held message goes out with no `Retry`: the queue
-/// is turned on again after the abort.
+/// brings the old text back, and the held message goes out with no `Retry` and no pause.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_edit_that_failed_for_now_is_discarded_and_what_waited_goes_out() {
     let mut stage = Stage::new(Refused::Edit, 503).await;
@@ -295,7 +333,6 @@ async fn an_edit_that_failed_for_now_is_discarded_and_what_waited_goes_out() {
     let mine = message_of(&messages, MINE).unwrap();
     assert_eq!(mine.edit_error, None);
     assert!(!mine.edited);
-    assert!(stage.queue_on());
 }
 
 /// The same with a message of ours that failed for now in place of the edit, thrown
@@ -323,11 +360,10 @@ async fn a_message_that_failed_for_now_is_discarded_and_what_waited_goes_out() {
         .until(|messages| echo(messages, "first").is_none() && gone_out(messages, "after"))
         .await;
     assert!(messages.iter().all(|m| !m.failed_any()));
-    assert!(stage.queue_on());
 }
 
-/// A message that failed for now is sent again by `Retry` once the server takes it: the
-/// queue is turned on again after the retry.
+/// A message that failed for now is sent again by `Retry` once the server takes it, whatever is
+/// left of its pause.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_that_failed_for_now_is_sent_by_retry() {
     let mut stage = Stage::new(Refused::Message("first"), 503).await;
@@ -353,10 +389,6 @@ async fn a_refused_edit_is_sent_by_retry_and_what_waited_goes_out() {
     assert_eq!(
         message_of(&messages, MINE).unwrap().edit_error.as_deref(),
         Some("not allowed in this room")
-    );
-    assert!(
-        stage.queue_on(),
-        "a refusal leaves the queue on, and blocked"
     );
     stage.send("after").await;
     stage.until(|messages| held(messages, "after")).await;
@@ -435,9 +467,9 @@ async fn a_refused_deletion_is_kept_back_or_sent_by_retry() {
         .await;
     stage.accept();
     stage.retry(ItemRef::Event(BOBS.to_owned())).await;
-    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while stage.sent(Refused::Deletion) < 3 {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
@@ -474,7 +506,7 @@ async fn a_refused_reaction_is_taken_back_by_toggling_it() {
     stage
         .until(|messages| message_of(messages, BOBS).is_some_and(|m| m.reactions.is_empty()))
         .await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(stage.sent(Refused::Reaction), 1, "nothing sent");
     assert!(
         !stage
@@ -492,8 +524,8 @@ async fn a_refused_reaction_is_taken_back_by_toggling_it() {
 async fn a_reaction_is_not_taken_back_while_nothing_may_go_out() {
     let mut stage = Stage::new(Refused::Deletion, 0).await;
     let fence = tokio::sync::watch::Sender::new(false);
-    let door = Door::behind(&fence);
-    stage.timelines = stage.timelines.with_door(door.clone());
+    let session = ByHand::new(&fence, Duration::ZERO);
+    stage.timelines = stage.timelines.with_door(Door::of(&session));
     let toggle = || MatrixCmd::ToggleReaction {
         room_id: ROOM.to_owned(),
         item: ItemRef::Event(BOBS.to_owned()),
@@ -506,30 +538,22 @@ async fn a_reaction_is_not_taken_back_while_nothing_may_go_out() {
         .await;
     stage.until_sent(Refused::Reaction).await;
     // (The timeline hears of the answer a moment later.)
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
     for paused in [true, false] {
         if paused {
-            door.pause();
+            session.pause();
         } else {
             fence.send_replace(true);
         }
         stage.handle(toggle()).await;
-        let refused = async {
-            loop {
-                if let MatrixEvent::ActionFailed(said) = stage.events.recv().await.unwrap() {
-                    break said;
-                }
-            }
-        };
-        let refused = tokio::time::timeout(std::time::Duration::from_secs(15), refused);
-        let said = refused.await.expect("nobody said that it stays");
+        let said = stage.refusal().await;
         let why = match paused {
             true => "this tab is paused",
             false => "another tab is in use",
         };
         assert_eq!(said, format!("Could not remove the reaction: {why}"));
-        door.resume(1);
+        session.resume();
     }
     assert_eq!(stage.sent(Refused::Deletion), 0);
 
@@ -543,8 +567,8 @@ async fn a_reaction_is_not_taken_back_while_nothing_may_go_out() {
 }
 
 /// A reaction that failed for now (503, here on bob's message) stops the room's queue,
-/// and a message sent after it is held up. Taking the reaction back with its chip turns
-/// the queue on again: the held message goes out.
+/// and a message sent after it is held up. Once the reaction is taken back with its chip the held
+/// message goes out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reaction_that_failed_for_now_is_taken_back_and_what_waited_goes_out() {
     let mut stage = Stage::new(Refused::Reaction, 503).await;
@@ -574,7 +598,6 @@ async fn a_reaction_that_failed_for_now_is_taken_back_and_what_waited_goes_out()
                 && gone_out(messages, "after")
         })
         .await;
-    assert!(stage.queue_on());
 }
 
 /// A reaction refused with `400 M_DUPLICATE_ANNOTATION` (e.g. Tuwunel when another device
@@ -593,9 +616,9 @@ async fn a_duplicate_reaction_is_dropped_quietly_without_blocking_the_queue() {
         })
         .await;
     // Wait until the duplicate reaction request reached the server and was rejected.
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while stage.sent(Refused::Reaction) < 1 {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
@@ -611,7 +634,6 @@ async fn a_duplicate_reaction_is_dropped_quietly_without_blocking_the_queue() {
     let bobs = message_of(&messages, BOBS).unwrap();
     assert!(bobs.reactions.is_empty());
     assert!(!bobs.failed_any());
-    assert!(stage.queue_on());
     assert_eq!(stage.sent(Refused::Reaction), 1, "never retried");
 }
 
@@ -622,7 +644,7 @@ async fn nothing_to_retry_or_discard_is_said() {
     stage.retry(ItemRef::Event(MINE.to_owned())).await;
     stage.discard(ItemRef::Event(MINE.to_owned())).await;
     let mut toasts = Vec::new();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while toasts.len() < 2 {
             if let Some(MatrixEvent::ActionFailed(text)) = stage.events.recv().await {
                 toasts.push(text);
@@ -643,14 +665,13 @@ async fn nothing_to_retry_or_discard_is_said() {
     );
 }
 
-/// Back online: once the sync is through again after it was offline (the sync arm has
-/// the `Starter` start them then), every room's queue is on again, and a message that failed
-/// for now goes out by itself, with the one held up behind it. Called directly: the
-/// stand-in server does not speak sliding sync, so the sync's state cannot come from
-/// it, and the starter waits for the room list in vain.
+/// Back online: with the first answer of the sync a message that failed while it was down goes out by
+/// itself, with the one held up behind it, whatever is left of its pause.
 #[tokio::test(flavor = "multi_thread")]
 async fn back_online_sends_what_failed_for_now() {
     let mut stage = Stage::new(Refused::Message("first"), 503).await;
+    let outbox = stage.keeper.outbox();
+    outbox.tell(Input::NetworkGone);
     stage.send("first").await;
     stage
         .until(|messages| echo(messages, "first").is_some_and(|m| m.state == SendState::Failed))
@@ -660,19 +681,75 @@ async fn back_online_sends_what_failed_for_now() {
     assert!(!stage.queue_on());
     stage.accept();
 
-    let list = matrix_sdk_ui::RoomListService::new(stage.client.clone());
-    let starter = crate::matrix::send_retry::Starter::new(
-        stage.client.clone(),
-        Arc::new(list.await.unwrap()),
-        Default::default(),
-        Default::default(),
-        std::time::Duration::from_millis(100),
-    );
-    starter.every_queue().await;
-    assert!(stage.queue_on());
+    outbox.tell(Input::Restarts);
+    outbox.tell(Input::Began);
+    outbox.tell(Input::Answered);
     stage
         .until(|messages| gone_out(messages, "first") && gone_out(messages, "after"))
         .await;
+}
+
+/// No room is turned on that the user has left: what is tried again there, or put into its queue, would
+/// wait, and nobody would hear of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_tried_again_or_changed_in_a_room_that_was_left() {
+    let mut stage = Stage::new(Refused::Message("first"), 503).await;
+    stage.send("first").await;
+    let messages = stage
+        .until(|messages| echo(messages, "first").is_some_and(|m| m.state == SendState::Failed))
+        .await;
+    let tries = stage.sent(Refused::Message("first"));
+    stage.accept();
+    stage.left.mark(<_>::try_from(ROOM).unwrap());
+    stage.retry(transaction(&messages, "first")).await;
+    let why = NOT_IN_THIS_ROOM;
+    assert_eq!(stage.refusal().await, format!("Could not retry: {why}"));
+    stage.react_to_bobs().await;
+    assert_eq!(stage.refusal().await, format!("Could not react: {why}"));
+    stage.delete(ItemRef::Event(MINE.to_owned())).await;
+    assert_eq!(stage.refusal().await, format!("Could not delete: {why}"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(stage.sent(Refused::Message("first")), tries);
+    assert_eq!(stage.sent(Refused::Reaction), 0);
+    assert_eq!(stage.sent(Refused::Deletion), 0);
+}
+
+/// Whoever turns the queues has broken down for good, so nothing would ever go from one: that is
+/// said, and nothing is put there. What failed before can still be thrown away.
+#[tokio::test(flavor = "multi_thread")]
+async fn once_nothing_goes_any_more_a_try_a_reaction_and_a_deletion_are_refused() {
+    let mut stage = Stage::new(Refused::Message("first"), 403).await;
+    stage.send("first").await;
+    let messages = stage
+        .until(|messages| echo(messages, "first").is_some_and(|m| m.state == SendState::Failed))
+        .await;
+    let first = transaction(&messages, "first");
+    let session = ByHand::quick();
+    session.breaks_for_good();
+    stage.timelines = stage.timelines.with_outbox(session.outbox());
+    stage.retry(first.clone()).await;
+    assert_eq!(stage.refusal().await, format!("Could not retry: {BROKEN}"));
+    stage.react_to_bobs().await;
+    assert_eq!(stage.refusal().await, format!("Could not react: {BROKEN}"));
+    stage.delete(ItemRef::Event(MINE.to_owned())).await;
+    assert_eq!(stage.refusal().await, format!("Could not delete: {BROKEN}"));
+    assert_eq!(session.was_told().len(), 0);
+    stage.delete(first).await;
+    let messages = stage.until(|messages| echo(messages, "first").is_none());
+    let messages = messages.await;
+    assert!(message_of(&messages, BOBS).unwrap().reactions.is_empty());
+    // (It is told right after the message is gone from the timeline.)
+    let told = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let told = session.was_told();
+            if !told.is_empty() {
+                return told;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let told = told.await.expect("nobody was told of the deletion");
+    assert!(matches!(told[..], [Input::TryAgain(_)]), "{told:?}");
 }
 
 /// On the dev homeserver, a send fails for real the same way every time: by permission.
@@ -687,8 +764,6 @@ async fn back_online_sends_what_failed_for_now() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
 async fn failed_changes_can_be_retried_or_discarded() {
-    use std::time::Duration;
-
     use matrix_sdk::config::SyncSettings;
     use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
     use matrix_sdk::ruma::events::TimelineEventType;
@@ -1084,7 +1159,7 @@ async fn every_message_is_answered_queued_or_not_sent() {
         .await;
     let mut queued = Vec::new();
     let mut not_sent = Vec::new();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while queued.len() + not_sent.len() < 3 {
             match stage.events.recv().await {
                 Some(MatrixEvent::TextQueued(n)) => queued.push(n),
@@ -1108,9 +1183,9 @@ async fn every_message_is_answered_queued_or_not_sent() {
     stage
         .handle(send(10, ROOM, "stuck", Some("$never:localhost")))
         .await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     stage.timelines.stop().await;
-    let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let stopped = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match stage.events.recv().await {
                 Some(MatrixEvent::TextNotSent { send, reason }) => return (send, reason),
@@ -1210,7 +1285,7 @@ impl Stage {
 
     /// The next stored draft the UI is told.
     async fn told_draft(&mut self) -> String {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(MatrixEvent::Draft { text, .. }) = self.events.recv().await {
                     return text;
@@ -1276,9 +1351,9 @@ async fn a_stored_draft_that_could_not_be_read_at_first_is_told_later() {
         let failing = stage.timelines.stored_drafts.failing.clone();
         failing.store(1, SeqCst);
         stage.open(2).await;
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while failing.load(SeqCst) > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -1294,7 +1369,7 @@ async fn a_stored_draft_that_could_not_be_read_at_first_is_told_later() {
         // Told once, and never what the UI wrote itself.
         stage.write_untold("newer").await;
         stage.open(4).await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(stage.told_by_now(), Vec::<String>::new());
         let stored = crate::matrix::drafts::load(&room, None).await;
         assert_eq!(stored.expect("it can be read"), "old\n\nnewer");

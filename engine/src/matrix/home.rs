@@ -135,7 +135,7 @@ impl MatrixCmd {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -156,7 +156,7 @@ mod tests {
     /// its pattern (one command each) and a sample, which does no harm where it is sent.
     macro_rules! one_of_each {
         ($($command:pat_param => $sample:expr,)*) => {
-            fn one_of_each() -> Vec<MatrixCmd> {
+            pub(in crate::matrix) fn one_of_each() -> Vec<MatrixCmd> {
                 let _complete = |command: MatrixCmd| match command {
                     $($command => {})*
                 };

@@ -1717,8 +1717,12 @@ mod tests {
         let client = fake::impatient_client(&server, Duration::from_secs(5)).await;
         let from = client.get_room(room_id!("!from:localhost")).unwrap();
         let to = client.get_room(room_id!("!to:localhost")).unwrap();
-        let way = way();
-        way.door.end();
+        let session = super::super::outbox::ByHand::quick();
+        session.ends();
+        let way = super::Way {
+            door: super::super::direct::Door::of(&session),
+            ..way()
+        };
         let asked = server.requests().len();
         let not_sent = super::forward_message(&client, &from, &to, "$away", None, way);
         let not_sent = not_sent.await.unwrap_err();
@@ -1799,13 +1803,17 @@ mod tests {
         let server = fake::Server::answering(rooms, answer).await;
         let client = fake::waiting_client(&server).await;
         let to = client.get_room(room_id!("!to:localhost")).unwrap();
-        let way = way();
-        way.door.pause();
+        let session = super::super::outbox::ByHand::quick();
+        session.pause();
+        let way = super::Way {
+            door: super::super::direct::Door::of(&session),
+            ..way()
+        };
         let mut said = std::pin::pin!(super::encrypts(&way, &to, "forward that media"));
         let waits = tokio::time::timeout(Duration::from_millis(400), said.as_mut()).await;
         assert!(waits.is_err(), "{waits:?}");
         assert!(!server.requests().iter().any(asks));
-        way.door.resume(1);
+        session.resume();
         assert_eq!(said.await, Ok(false));
     }
 

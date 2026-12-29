@@ -12,13 +12,13 @@ use crate::action::{Action, Pane};
 use crate::app::App;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::big_upload::take_interrupted;
-use crate::matrix::late_members::LateMembers;
+use crate::matrix::outbox::Outbox;
 use crate::matrix::rooms::stopped::{Held, with_a_slow_store};
 use crate::matrix::rooms::tests::app_in;
 use crate::matrix::verify::tests::worker_paths;
 use crate::matrix::{
-    BigUploadCmd, MatrixHandle, OutgoingFile, SecretStoreMode, Unfenced, WaitingFile,
-    WorkerOptions, spawn_with, until_answers_given,
+    BigUploadCmd, MatrixHandle, OutgoingFile, SecretStoreMode, WaitingFile, WorkerOptions,
+    spawn_with, until_answers_given,
 };
 use crate::picture_metadata::Metadata;
 use crate::upload::tests::{Scratch, bytes, png};
@@ -127,8 +127,7 @@ impl Sent {
             moment: Duration::ZERO,
             ..Limits::default()
         });
-        lanes.set_late_members(LateMembers::fenced_by(fence.fenced.clone()));
-        lanes.set_unfenced(Unfenced::of(&fence.fence_is_up));
+        lanes.set_outbox(Outbox::nobody_behind(fence.fence_is_up.subscribe()));
         if behind {
             fence.arm_write_fence();
             stage.timelines.handle_in_session(says(BEFORE)).await;

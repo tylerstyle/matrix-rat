@@ -57,6 +57,7 @@ mod moderation;
 mod names;
 mod notify;
 mod on_server;
+mod outbox;
 mod own_keys;
 mod own_lists;
 mod paging;
@@ -77,7 +78,6 @@ mod saving;
 mod sdk_error;
 pub(crate) mod search;
 mod search_history;
-mod send_retry;
 #[cfg(not(target_family = "wasm"))]
 mod session;
 #[cfg(target_family = "wasm")]
@@ -249,8 +249,8 @@ const SYNC_STOP_AGAIN: Duration = Duration::from_millis(50);
 /// natively for about three minutes (the SDK gives a sync request 60 s and three tries),
 /// or twice the `retry_after` of a 429 (20 minutes for 600 s): a stall caps that wait.
 pub const SYNC_STALL: Duration = Duration::from_secs(90);
-/// How long what is to be sent waits for the room list after a start of the sync (see
-/// `send_retry::Starter`). That takes a second or two as a rule; a server that answers no
+/// How long what is to be sent waits for the sync after its start or an outage, and then for the
+/// room list (see `outbox`). That takes a second or two as a rule; a server that answers no
 /// sync may still take a message.
 const LIST_PATIENCE: Duration = Duration::from_secs(10);
 
@@ -2570,7 +2570,8 @@ impl MatrixHandle {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         #[cfg(target_family = "wasm")]
         session::set_browser_write_fenced(false);
-        self.fence_is_up.send_replace(false);
+        // Told only if it was up: whoever has something under way gives it up as the fence moves.
+        self.fence_is_up.send_if_modified(std::mem::take);
     }
 
     /// Whether this handle's write fence is currently armed.
@@ -2626,11 +2627,11 @@ pub struct WorkerOptions {
     /// How long it may before the bar says that no answer comes
     /// ([`sync_retry::PATIENCE`]; shorter in tests).
     pub sync_patience: Duration,
-    /// How long what is to be sent waits for the room list ([`LIST_PATIENCE`]; shorter in
-    /// tests).
+    /// How long what is to be sent waits for the sync and the room list ([`LIST_PATIENCE`];
+    /// shorter in tests).
     pub list_patience: Duration,
-    /// The pauses before a send queue that a passing failure stopped is started again
-    /// ([`send_retry::PAUSES`]; shorter in tests).
+    /// The pauses before a message is tried again that failed for a reason that may pass, by the
+    /// failures in a row in its room ([`outbox::PAUSES`]; shorter in tests).
     pub send_retry_pauses: &'static [Duration],
     /// The pauses before each try to get this device signed after the start, and before each
     /// question whether its keys, which the server had lost, have arrived
@@ -2642,6 +2643,9 @@ pub struct WorkerOptions {
     /// How much longer the worker takes from the start of the sync until it listens to it.
     #[cfg(test)]
     pub start_takes: Duration,
+    /// How much longer the owner of the send queues takes for each of its turns.
+    #[cfg(test)]
+    pub owner_takes: Duration,
     /// What becomes of the metadata of pictures a client of the agent channel sends: for
     /// `serve`, whose clients have no say in it (the `remove_picture_metadata` setting).
     /// The app says it with each of its files.
@@ -2662,11 +2666,13 @@ impl WorkerOptions {
             sync_stall: SYNC_STALL,
             sync_patience: sync_retry::PATIENCE,
             list_patience: LIST_PATIENCE,
-            send_retry_pauses: &send_retry::PAUSES,
+            send_retry_pauses: &outbox::PAUSES,
             sign_pauses: &recovery::SIGN_PAUSES,
             ignore_grace: safety::LOCAL_IGNORE_GRACE,
             #[cfg(test)]
             start_takes: Duration::ZERO,
+            #[cfg(test)]
+            owner_takes: Duration::ZERO,
             metadata: Metadata::Keep,
         }
     }
@@ -2685,11 +2691,13 @@ impl WorkerOptions {
             sync_stall: SYNC_STALL,
             sync_patience: sync_retry::PATIENCE,
             list_patience: LIST_PATIENCE,
-            send_retry_pauses: &send_retry::PAUSES,
+            send_retry_pauses: &outbox::PAUSES,
             sign_pauses: &recovery::SIGN_PAUSES,
             ignore_grace: safety::LOCAL_IGNORE_GRACE,
             #[cfg(test)]
             start_takes: Duration::ZERO,
+            #[cfg(test)]
+            owner_takes: Duration::ZERO,
             metadata: Metadata::Keep,
         }
     }
@@ -2810,7 +2818,8 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
     let fence_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let worker_fenced = std::sync::Arc::clone(&fenced);
     let worker_notify = std::sync::Arc::clone(&fence_notify);
-    let fence_is_up = tokio::sync::watch::Sender::new(false);
+    // (The page may have put it up before.)
+    let fence_is_up = tokio::sync::watch::Sender::new(is_browser_write_fenced_any());
     let worker_fence_is_up = fence_is_up.clone();
     let active_guard = WorkerActiveGuard::enter();
     #[cfg(not(target_family = "wasm"))]
@@ -3958,26 +3967,30 @@ impl Worker {
                 .await
                 .sdk_context("could not set up sync")?,
         );
+        // Works out which rooms may send, and turns their send queues on and off. Nobody else
+        // does. Everything that has to do with sending is told to it: see `outbox`. From here on
+        // nothing goes out, not even what waited from before, until it begins below.
+        // (On the heap: see `the_future_of_the_session_loop_stays_small`.)
+        let (patience, pauses) = (self.options.list_patience, self.options.send_retry_pauses);
+        let manner = outbox::Manner::new(patience, pauses);
+        #[cfg(all(test, not(target_family = "wasm")))]
+        let manner = manner.that_takes(self.options.owner_takes);
+        let fence_is_up = self.fence_is_up.subscribe();
+        let keeper = outbox::Keeper::new(client.clone(), fence_is_up, self.events.clone(), manner);
+        let mut keeper = Box::new(Box::pin(keeper).await);
         // When the sync was last started: a stop waits a moment after it (`stop_sync`).
-        let sync_started = SyncStarted::now();
+        let sync_started = SyncStarted::telling(keeper.outbox());
+        let mut sync_seen = outbox::SyncSeen::new(keeper.outbox(), sync_started.clone());
         // Ensures `sync.stop()` still runs if `run_session` exits early (`?`) or unwinds
         // on panic, so `SyncService`'s background tasks drop their strong `Client` clones
         // instead of becoming zombies over the SingleProcess SQLite stores.
         let mut sync_guard = SyncStopGuard::new(sync.clone(), sync_started.clone());
         let mut sync_ops = SyncOpRunner::default();
-        // What starts the send queues (`send_retry::Starter`). Beside the sync's operations:
-        // it waits for answers, which one of those may have to bring first.
-        let mut send_ops = SyncOpRunner::default();
         // When the sync is started again after it failed, what the bar says meanwhile, and
         // whether it says that no answer comes, while it runs.
         let mut retry = sync_retry::Retry::new(self.options.sync_patience);
         // Its last failure, as the app was told.
         let mut trouble: Option<SyncTrouble> = None;
-        // A room's send queue that a passing failure stopped starts again by itself;
-        // it ends with the session. It says when (`send_due`), as do the user's tries of a
-        // message that failed; this loop starts them.
-        let (send_retries, mut send_due) =
-            send_retry::SendRetry::start(client.clone(), self.options.send_retry_pauses);
         // The rooms the store has as joined before the sync brings any, to be checked
         // against the server's list once the first sync is in (a room left in an earlier
         // session can look joined, see `left`).
@@ -3998,27 +4011,22 @@ impl Worker {
         let late_members = late_members::LateMembers::new(
             std::sync::Arc::clone(&self.fenced),
             sync.room_list_service(),
-        );
+        )
+        .telling(keeper.outbox(), client);
         let late_devices =
             late_devices::LateDevices::new(active.crypto.clone(), self.fenced.clone());
         // What does not go through the send queue asks here before it goes out.
         let door = direct::Door::new(
-            Some((sync.room_list_service(), self.options.list_patience)),
+            keeper.outbox(),
             late_members.clone(),
             late_devices.clone(),
             left.clone(),
-            Unfenced::of(&self.fence_is_up),
         );
-        let send_starter = send_retry::Starter::new(
-            client.clone(),
-            sync.room_list_service(),
-            late_members.clone(),
-            late_devices,
-            self.options.list_patience,
-        );
-        // Nothing goes out before the room list is up to date: not what waited from before,
-        // nor what is written until then.
-        client.send_queue().set_enabled(false).await;
+        let people_to_ask = outbox::People {
+            client: client.clone(),
+            devices: late_devices,
+            door: door.clone(),
+        };
         // Before `sync.start()` so to-device decryption failures in the very first sync
         // response are observed and can repair a wedged 1-to-1 Olm session.
         let unwedge = unwedge::Unwedge::start(client.clone()).await;
@@ -4063,7 +4071,7 @@ impl Worker {
             waited = taken.untold;
         }
 
-        // Before the app opens a room, and before a queue goes on.
+        // Before the app opens a room, and before the owner of the send queues begins.
         Box::pin(refused_token::take_marks_off(client, &fenced)).await;
 
         // Emit `LoggedIn` only after `SyncService::build()` and `all_rooms()` both
@@ -4097,8 +4105,11 @@ impl Worker {
 
         // Before the start: with the first sync of a new login they go up.
         let keys_went_up = own_keys::went_up_before(client, &active.crypto).await;
+        // Not before what waited is taken back above: it would go out and come back as a draft, too.
+        let list = sync.room_list_service();
+        let lists = move || outbox::is_up_to_date(&list);
+        keeper.begin(client.clone(), people_to_ask, lists);
         start_sync(&sync, &sync_started).await;
-        send_ops.enqueue(send_starter.clone().every_queue());
         #[cfg(test)]
         rt::sleep(self.options.start_takes).await;
         let mut last_sync_response = crate::time::Instant::now();
@@ -4181,9 +4192,8 @@ impl Worker {
         .with_bridges(bridges.clone(), bridge_fetcher.clone())
         .with_late_members(late_members.clone())
         .with_door(door.clone())
-        .with_unfenced(Unfenced::of(&self.fence_is_up))
         .with_read_here(read_here)
-        .with_queues(send_retries.asks());
+        .with_outbox(keeper.outbox());
         // On the heap: whatever this loop holds itself is on the stack below every command it
         // handles.
         let mut timelines = Box::new(timelines);
@@ -4370,9 +4380,11 @@ impl Worker {
             let client = client.clone();
             let late_members = late_members.clone();
             crate::reply_guard::SupervisedTask::new("late_members::follow", move |set, _| {
-                let updates = initial
-                    .take()
-                    .unwrap_or_else(|| client.subscribe_to_all_room_updates());
+                let updates = initial.take().unwrap_or_else(|| {
+                    let updates = client.subscribe_to_all_room_updates();
+                    late_members.missed_some(&client);
+                    updates
+                });
                 set.spawn(late_members.clone().follow(client.clone(), updates));
             })
         };
@@ -4455,16 +4467,15 @@ impl Worker {
                 paused_commands.clear();
                 break SessionEnd::Abandoned;
             }
-            door.sync_is(retry.is_through(), retry.starts());
             // If the write fence was armed synchronously (freeze / trap / abandon),
-            // pause sync and disable the send queue before polling anything else.
+            // pause sync and hold what is to be sent before polling anything else.
             if self.is_fenced() && !sync_paused {
                 sync_paused = true;
                 invitations.pause();
-                door.pause();
-                // A start or send-queue enable still on its way would write after the fence.
+                keeper.pause();
+                retry.silence.over();
+                // A start still on its way would write after the fence.
                 sync_ops.end().await;
-                hold_queues(client, &mut send_ops).await;
                 stop_for_pause(stop_sync(&sync, &sync_started), "fence").await;
             }
             let pending_cmd = if !self.is_fenced() && !sync_paused {
@@ -4478,10 +4489,16 @@ impl Worker {
                 let mut recv_cmd: Option<Option<MatrixCmd>> = None;
                 // A room's timeline left unused for long goes (see `rooms::IDLE_TIMELINE`).
                 let timelines_idle = timelines.idle_due();
-                let retry_due = rt::until(retry.next_due());
-                let silence_due = rt::until(retry.silence.next_due());
+                let (retry_at, silence_at) = (retry.next_due(), retry.silence.next_due());
+                let stall_at = Some(last_sync_response + self.options.sync_stall);
+                let retry_due = rt::until(retry_at);
+                let silence_due = rt::until(silence_at);
                 let rooms_now = rt::until(rooms_due.at);
-                let stall_due = rt::until(Some(last_sync_response + self.options.sync_stall));
+                let stall_due = rt::until(stall_at);
+                // (While the sync fails nobody waits for the second.)
+                let silence_at = silence_at.filter(|_| !retry.down());
+                let wakes_at = [retry_at, silence_at, stall_at].into_iter().flatten().min();
+                keeper.wakes_at(wakes_at.filter(|_| !sync_paused && !self.is_fenced()));
                 tokio::select! {
                         () = wait_panic_abandon() => {
                             self.put_fence_up();
@@ -4492,9 +4509,9 @@ impl Worker {
                             if self.is_fenced() {
                                 sync_paused = true;
                                 invitations.pause();
-                                door.pause();
+                                keeper.pause();
+                                retry.silence.over();
                                 sync_ops.end().await;
-                                hold_queues(client, &mut send_ops).await;
                                 stop_for_pause(stop_sync(&sync, &sync_started), "fence").await;
                             }
                         }
@@ -4656,6 +4673,9 @@ impl Worker {
                         retry.answered(now);
                         let running = matches!(sync.state().get(), State::Running);
                         let came = running && retry.silence.answered(now);
+                        if retry.has_answered() {
+                            sync_seen.has_answered(running);
+                        }
                         if (came || first) && running && !retry.down() {
                             self.emit(MatrixEvent::Sync(SyncStatus::Synced));
                         }
@@ -4689,7 +4709,9 @@ impl Worker {
                     () = silence_due,
                         if !sync_paused && !self.is_fenced() && !retry.down() =>
                     {
+                        keeper.timer_comes(silence_at);
                         if retry.silence.noticed(crate::time::Instant::now()) {
+                            keeper.outbox().tell(outbox::Input::NoAnswer);
                             tracing::info!("the sync gets no answer");
                             self.emit(MatrixEvent::Sync(SyncStatus::NoAnswer));
                         }
@@ -4704,7 +4726,11 @@ impl Worker {
                         let now = crate::time::Instant::now();
                         last_sync_response = now;
                         let running = matches!(sync.state().get(), State::Running);
+                        if !sync_paused && !self.is_fenced() {
+                            keeper.timer_comes(stall_at);
+                        }
                         if restarts_stalled(running, sync_paused, self.is_fenced()) {
+                            keeper.outbox().tell(outbox::Input::Restarts);
                             let failed = retry.stalled(now);
                             tracing::warn!(in_a_row = failed.in_a_row, "the sync stalled");
                             if failed.went_down {
@@ -4725,21 +4751,20 @@ impl Worker {
                             sync_ops.enqueue(restart_stalled(sync.clone(), sync_started.clone()));
                         }
                     }
-                    // Rooms whose send queue a passing failure stopped are due to start
-                    // again, or the user did something there about what failed. Not while
-                    // paused or fenced: they wait here, and a resume starts every queue
-                    // anyway (a pause cancels what was queued).
-                    Some(rooms) = send_due.recv(), if !sync_paused && !self.is_fenced() => {
-                        send_ops.enqueue(send_starter.clone().queues_of(rooms));
-                    }
                     // Rooms that look invited but that the server lists as joined: marked so
                     // on the queue of sync operations, as it writes to the store. Not while
                     // paused or fenced: a pause cancels what was queued, and a resume drops
                     // what waits here, as its answer is old (`still_joined::Hold`).
                     Some(rooms) = invitations.due(), if !sync_paused && !self.is_fenced() => {
-                        sync_ops.enqueue(invitations.join_again(client.clone(), rooms));
+                        let joins = invitations.join_again(client.clone(), rooms);
+                        let (client, late_members) = (client.clone(), late_members.clone());
+                        sync_ops.enqueue(async move {
+                            joins.await;
+                            late_members.tell_where_the_user_is_again(&client);
+                        });
                     }
                     () = retry_due, if !sync_paused && !self.is_fenced() => {
+                        keeper.timer_comes(retry_at);
                         let due = retry.due(crate::time::Instant::now());
                         if due.start {
                             // A sync that runs is left as it is, and what it answered since
@@ -4765,9 +4790,8 @@ impl Worker {
                         if due.came_back {
                             tracing::info!("the sync is through again");
                             // The search history catches up on what the outage left
-                            // short, and what waited for the connection goes out.
+                            // short.
                             history.online();
-                            send_ops.enqueue(send_starter.clone().every_queue());
                             // A failure that came with this timer is the next branch's to
                             // tell (through `retry`), never as "sync error".
                             let state = sync.state().get();
@@ -4804,6 +4828,7 @@ impl Worker {
                             }
                             break SessionEnd::Expired;
                         } else if let State::Error(err) = &state {
+                            sync_seen.has_ended();
                             let why = sync_why(err);
                             let failed = retry.failed(why, crate::time::Instant::now());
                             tracing::warn!(
@@ -4881,12 +4906,14 @@ impl Worker {
                                 State::Running => {
                                     retry.observed_running();
                                     retry.silence.waits(crate::time::Instant::now());
+                                    sync_seen.runs();
                                 }
                                 // Unexpected Idle / Terminated (e.g. a timed-out nudge or
                                 // pause stop finished late, after a `start()` that was a
                                 // no-op): schedule a restart through `retry` so sync never
                                 // stays parked (`L1`).
                                 State::Idle | State::Terminated => {
+                                    sync_seen.has_ended();
                                     retry.silence.over();
                                     retry.schedule_start(
                                         crate::time::Instant::now(),
@@ -4956,10 +4983,10 @@ impl Worker {
                         if !sync_paused {
                             sync_paused = true;
                             invitations.pause();
-                            door.pause();
-                            // A start or send-queue enable still on its way would undo the pause.
+                            keeper.pause();
+                            retry.silence.over();
+                            // A start still on its way would undo the pause.
                             sync_ops.end().await;
-                            hold_queues(client, &mut send_ops).await;
                             stop_for_pause(stop_sync(&sync, &sync_started), "pause").await;
                         }
                     }
@@ -4973,29 +5000,34 @@ impl Worker {
                             // Off the loop like a nudge (`A4-8`): a stalled start must not
                             // hold up `Shutdown` or the commands buffered while paused. A
                             // fence that comes meanwhile cancels it before it stops the sync.
-                            let start =
-                                was_paused || retry.nudged() || !matches!(current, State::Running);
+                            let runs = matches!(current, State::Running);
+                            let start = was_paused || retry.nudged() || !runs;
                             if start {
                                 retry.started();
                                 last_sync_response = crate::time::Instant::now();
                             }
                             if was_paused {
-                                door.resume(retry.starts());
+                                keeper.resume();
+                            } else if !runs {
+                                // (Not `Restarts`: a start from before this may have begun, and
+                                // then the one below does not.)
+                                keeper.outbox().tell(outbox::Input::NetworkGone);
                             }
-                            let sync = sync.clone();
-                            let started = sync_started.clone();
-                            let (begun, has_begun) = tokio::sync::oneshot::channel();
-                            send_ops.enqueue(send_starter.clone().every_queue_after(has_begun));
-                            sync_ops.enqueue(async move {
-                                if start
-                                    && rt::timeout(SYNC_START_TIMEOUT, start_sync(&sync, &started))
+                            // Who comes back expects what failed to be tried now. (As for a nudge,
+                            // told last.)
+                            keeper.outbox().try_all();
+                            if start {
+                                let sync = sync.clone();
+                                let started = sync_started.clone();
+                                sync_ops.enqueue(async move {
+                                    if rt::timeout(SYNC_START_TIMEOUT, start_sync(&sync, &started))
                                         .await
                                         .is_err()
-                                {
-                                    tracing::warn!("sync.start timed out on resume");
-                                }
-                                let _ = begun.send(());
-                            });
+                                    {
+                                        tracing::warn!("sync.start timed out on resume");
+                                    }
+                                });
+                            }
                         }
                     }
                     // While fenced or paused during a freeze, buffer commands (bounded) so a
@@ -5054,7 +5086,6 @@ impl Worker {
                         // heard meanwhile, as in the loop around this; every other command
                         // goes with the session. On the heap: this loop's future is large.
                         sync_ops.cancel();
-                        send_ops.cancel();
                         let logging_out = Box::pin(async {
                             let logout_push = pusher.before_logout();
                             tokio::pin!(logout_push);
@@ -5067,9 +5098,9 @@ impl Worker {
                                 if self.is_fenced() && !sync_paused {
                                     sync_paused = true;
                                     invitations.pause();
-                                    door.pause();
+                                    keeper.pause();
+                                    retry.silence.over();
                                     sync_ops.end().await;
-                                    hold_queues(client, &mut send_ops).await;
                                     stop_for_pause(stop_sync(&sync, &sync_started), "fence").await;
                                 }
                                 // While the page is frozen nobody knows whose session it is.
@@ -5116,14 +5147,16 @@ impl Worker {
                             // loop in a single-slot cancellable task with per-step timeouts so
                             // a stalled `sync.stop()`/`start()` never blocks `Shutdown` or
                             // user commands (`A4-8`).
-                            if retry.nudged() || !matches!(current, State::Running) {
+                            let runs = matches!(current, State::Running);
+                            if retry.nudged() || !runs {
+                                if !runs {
+                                    // (Not `Restarts`, as in `ResumeSync`.)
+                                    keeper.outbox().tell(outbox::Input::NetworkGone);
+                                }
                                 retry.started();
                                 last_sync_response = crate::time::Instant::now();
                                 let sync = sync.clone();
                                 let started = sync_started.clone();
-                                let (begun, has_begun) = tokio::sync::oneshot::channel();
-                                hold_queues(client, &mut send_ops).await;
-                                send_ops.enqueue(send_starter.clone().every_queue_after(has_begun));
                                 sync_ops.enqueue(async move {
                                     if rt::timeout(SYNC_START_TIMEOUT, start_sync(&sync, &started))
                                         .await
@@ -5131,35 +5164,30 @@ impl Worker {
                                     {
                                         tracing::warn!("sync.start timed out during nudge");
                                     }
-                                    let _ = begun.send(());
                                 });
                             } else if network_back
                                 || should_restart_running_sync(last_sync_response.elapsed(), stale)
                             {
+                                keeper.outbox().tell(outbox::Input::Restarts);
                                 retry.started();
                                 last_sync_response = crate::time::Instant::now();
                                 let sync = sync.clone();
                                 let started = sync_started.clone();
-                                let (begun, has_begun) = tokio::sync::oneshot::channel();
-                                hold_queues(client, &mut send_ops).await;
-                                send_ops.enqueue(send_starter.clone().every_queue_after(has_begun));
                                 sync_ops.enqueue(async move {
                                     let wait_idle = wait_sync_not_running(&sync);
                                     run_nudge_restart(
                                         stop_sync(&sync, &started),
                                         wait_idle,
                                         start_sync(&sync, &started),
-                                        async move {
-                                            let _ = begun.send(());
-                                        },
                                         SYNC_STOP_TIMEOUT,
                                         SYNC_START_TIMEOUT,
                                     )
                                     .await;
                                 });
-                            } else {
-                                send_ops.enqueue(send_starter.clone().every_queue());
                             }
+                            // Who comes back expects what failed to be tried now. (Told last: it is not
+                            // to go before what is said above is known.)
+                            keeper.outbox().try_all();
                         }
                     }
                     // The network goes before the requests on their way fail, and in the
@@ -5167,6 +5195,7 @@ impl Worker {
                     // resume starts the sync, and that fails at once without a network.
                     Some(MatrixCmd::NetworkGone) => {
                         if !sync_paused && !self.is_fenced() {
+                            keeper.outbox().tell(outbox::Input::NetworkGone);
                             let went_down = !retry.down();
                             if retry.network_gone(crate::time::Instant::now()) {
                                 self.emit(MatrixEvent::Sync(SyncStatus::Offline));
@@ -5307,16 +5336,16 @@ impl Worker {
             }
         };
         if !matches!(end, SessionEnd::Shutdown) {
-            door.end();
+            // Nothing goes out any more, through the queues or past them.
+            Box::pin(keeper.end()).await;
         }
         sync_ops.end().await;
-        send_ops.end().await;
         spaces_summarizer.cancel();
         // On `Abandoned` (lost `mr.worker` on freeze takeover, JS trap, or panic), stop the
-        // token saver, send queue, and active sync FIRST before tearing down local state.
+        // token saver and active sync FIRST before tearing down local state (the send queues are
+        // off already).
         if matches!(end, SessionEnd::Abandoned) {
             token_saver.shutdown().await;
-            client.send_queue().set_enabled(false).await;
             let _ = rt::timeout(Duration::from_secs(2), stop_sync(&sync, &sync_started)).await;
         }
         drop(power_handler);
@@ -5358,8 +5387,8 @@ impl Worker {
             // Give files sent right before quitting a moment to reach the send queue's
             // persistent store before tearing timelines down.
             timelines.finish_uploads(upload::SHUTDOWN_WAIT).await;
-            // (Until here, for a message forwarded right before quitting.)
-            door.end();
+            // (Until here, for what was written or forwarded right before quitting.)
+            Box::pin(keeper.end()).await;
         }
         // (Nothing is stored any more: this loop did it.)
         self.ended.firsts = timelines.first_drafts();
@@ -6094,9 +6123,9 @@ type SyncOpFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Sen
 type SyncOpFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>;
 
 /// Sequential off-loop runner for `SyncService` control operations (`start`, `stop`,
-/// `expire_sessions`, `clear_caches`, send-queue re-enable). Operations chain in FIFO
-/// order so a second nudge never aborts an in-flight `stop -> start`;
-/// `cancel()` aborts immediately on `Shutdown`, `Logout`, or `Drop` (`A4-8`).
+/// `expire_sessions`, `clear_caches`). Operations chain in FIFO order so a second nudge
+/// never aborts an in-flight `stop -> start`; `cancel()` aborts immediately on `Shutdown`,
+/// `Logout`, or `Drop` (`A4-8`).
 #[derive(Default)]
 struct SyncOpRunner {
     tx: Option<tokio::sync::mpsc::Sender<SyncOpFuture>>,
@@ -6152,14 +6181,6 @@ impl Drop for SyncOpRunner {
     }
 }
 
-/// Nothing goes out until the send queues are started again, and whatever was about to start them
-/// does not. The start that is to follow comes with the sync's, once the room list is up to date
-/// (`send_retry::Starter`).
-async fn hold_queues(client: &Client, send_ops: &mut SyncOpRunner) {
-    send_ops.end().await;
-    client.send_queue().set_enabled(false).await;
-}
-
 /// Waits until `sync` leaves `State::Running` (used after a timed-out `sync.stop()` so
 /// `sync.start()` is not called while the supervisor is still `Running`).
 async fn wait_sync_not_running(sync: &SyncService) {
@@ -6175,20 +6196,18 @@ async fn wait_sync_not_running(sync: &SyncService) {
 }
 
 /// Runs a stale-sync restart (`stop` -> optional bounded wait to leave `Running` ->
-/// `start` -> `enable_send_queue`) with explicit timeouts on every step so a stalled
-/// `sync.stop()` cannot hang the worker or leave sync stuck `Idle`.
-async fn run_nudge_restart<Stop, WaitIdle, Start, Enable>(
+/// `start`) with explicit timeouts on every step so a stalled `sync.stop()` cannot hang
+/// the worker or leave sync stuck `Idle`.
+async fn run_nudge_restart<Stop, WaitIdle, Start>(
     stop: Stop,
     wait_not_running: WaitIdle,
     start: Start,
-    enable_send_queue: Enable,
     stop_timeout: Duration,
     start_timeout: Duration,
 ) where
     Stop: std::future::Future<Output = ()>,
     WaitIdle: std::future::Future<Output = ()>,
     Start: std::future::Future<Output = ()>,
-    Enable: std::future::Future<Output = ()>,
 {
     if rt::timeout(stop_timeout, stop).await.is_err() {
         tracing::warn!("sync.stop timed out during nudge");
@@ -6197,7 +6216,6 @@ async fn run_nudge_restart<Stop, WaitIdle, Start, Enable>(
     if rt::timeout(start_timeout, start).await.is_err() {
         tracing::warn!("sync.start timed out during nudge");
     }
-    let _ = rt::timeout(start_timeout, enable_send_queue).await;
 }
 
 /// Whether the session loop's watchdog starts a sync again that got no answer for long:
@@ -6443,20 +6461,53 @@ impl RoomsDue {
 /// session's loop starts the sync, and so do the tasks of [`SyncOpRunner`], so it is shared;
 /// [`start_sync`] sets it.
 #[derive(Clone)]
-struct SyncStarted(std::sync::Arc<std::sync::Mutex<crate::time::Instant>>);
+struct SyncStarted {
+    at: std::sync::Arc<std::sync::Mutex<crate::time::Instant>>,
+    /// See [`Self::times`].
+    times: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Who hears of each start, in a session.
+    outbox: Option<outbox::Outbox>,
+}
 
 impl SyncStarted {
     /// As if started now.
     fn now() -> Self {
-        Self(std::sync::Arc::new(std::sync::Mutex::new(
-            crate::time::Instant::now(),
-        )))
+        let now = crate::time::Instant::now();
+        Self {
+            at: std::sync::Arc::new(std::sync::Mutex::new(now)),
+            times: std::sync::Arc::default(),
+            outbox: None,
+        }
+    }
+
+    /// The same, and this `outbox` hears of each start.
+    fn telling(outbox: outbox::Outbox) -> Self {
+        Self {
+            outbox: Some(outbox),
+            ..Self::now()
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, crate::time::Instant> {
-        self.0
+        self.at
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A sync begins, and its first answer may come as soon as it is started: so this is told right
+    /// before that. An answer that comes before the word that it began is taken for one of the sync
+    /// before.
+    fn begins(&self) {
+        if let Some(outbox) = &self.outbox {
+            outbox.tell(outbox::Input::Restarts);
+            outbox.tell(outbox::Input::Began);
+        }
+        self.times.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many syncs have begun.
+    fn times(&self) -> u64 {
+        self.times.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Started now.
@@ -6479,6 +6530,10 @@ impl SyncStarted {
 /// Starts the sync, and notes when in `started`: every start of the worker goes through
 /// here, so that [`stop_sync`] knows how long ago the last one was.
 async fn start_sync(sync: &SyncService, started: &SyncStarted) {
+    // (One that runs is left as it is, and does not begin.)
+    if !matches!(sync.state().get(), State::Running) {
+        started.begins();
+    }
     sync.start().await;
     // The start has spawned the sync's task by now, and awaits nothing after it, so this
     // comes in the same turn: a task aborted later has noted its start all the same. A
@@ -8492,7 +8547,7 @@ mod tests {
     /// A4-8: A stalled `sync.stop()` triggered by `MatrixCmd::NudgeSync` runs in a
     /// cancellable single-slot task so `MatrixCmd::Shutdown` finishes promptly and aborts
     /// the stalled stop; without `Shutdown`, `run_nudge_restart` times out `stop` and still
-    /// runs `start` + `enable_send_queue`.
+    /// runs `start`.
     #[tokio::test]
     async fn nudge_sync_stalled_stop_does_not_block_shutdown() {
         use std::sync::Arc;
@@ -8521,7 +8576,6 @@ mod tests {
                             };
                             run_nudge_restart(
                                 stalled_stop,
-                                async {},
                                 async {},
                                 async {},
                                 SYNC_STOP_TIMEOUT,
@@ -8567,20 +8621,17 @@ mod tests {
         .expect("cancelling SyncOpRunner must abort the stalled sync.stop task");
 
         // Without Shutdown, run_nudge_restart bounds the stalled stop, waits for idle,
-        // and proceeds to start + enable_send_queue.
+        // and proceeds to start.
         let waited_idle = Arc::new(AtomicBool::new(false));
         let started_sync = Arc::new(AtomicBool::new(false));
-        let enabled_queue = Arc::new(AtomicBool::new(false));
         let w = Arc::clone(&waited_idle);
         let s = Arc::clone(&started_sync);
-        let q = Arc::clone(&enabled_queue);
         tokio::time::timeout(
             Duration::from_secs(1),
             run_nudge_restart(
                 std::future::pending::<()>(),
                 async move { w.store(true, Ordering::SeqCst) },
                 async move { s.store(true, Ordering::SeqCst) },
-                async move { q.store(true, Ordering::SeqCst) },
                 Duration::from_millis(20),
                 Duration::from_millis(50),
             ),
@@ -8589,7 +8640,6 @@ mod tests {
         .expect("run_nudge_restart must time out stalled stop");
         assert!(waited_idle.load(Ordering::SeqCst));
         assert!(started_sync.load(Ordering::SeqCst));
-        assert!(enabled_queue.load(Ordering::SeqCst));
 
         // SyncOpRunner chains operations in FIFO order rather than aborting
         // an in-flight stop -> start when a second nudge arrives.

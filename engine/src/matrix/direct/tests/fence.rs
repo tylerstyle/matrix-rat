@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use super::stage::*;
 use crate::matrix::agent::{AgentCmd, AgentEvent};
-use crate::matrix::fence::Unfenced;
 use crate::matrix::{MatrixCmd, MatrixEvent};
 
 fn is_unsure_wording(why: &str) -> bool {
@@ -148,10 +147,10 @@ async fn forward_upload_held_when_fenced_sends_nothing() {
 async fn an_abandoned_worker_puts_up_the_fence() {
     let stage = Stage::new("abandoned", false, false).await;
     let (handle, mut events) = stage.log_in(false).await;
-    let fence = Unfenced::of(&handle.fence_is_up);
+    let mut fence = handle.fence_is_up.subscribe();
     handle.send(MatrixCmd::Abandon);
-    let up = tokio::time::timeout(Duration::from_secs(10), fence.goes_up()).await;
-    assert!(up.is_ok(), "nobody was told");
+    let up = tokio::time::timeout(Duration::from_secs(10), fence.wait_for(|up| *up)).await;
+    assert!(matches!(up, Ok(Ok(_))), "nobody was told");
     assert!(handle.is_write_fenced());
     while events.recv().await.is_some() {}
 }

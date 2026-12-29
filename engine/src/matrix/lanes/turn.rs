@@ -110,9 +110,9 @@ impl Turn {
         }
     }
 
-    /// Waits until something may go into the send queue of `room`: the worker may write, the
-    /// list of members was looked at that it is encrypted for, and nobody holds the store of the
-    /// queue. `None` as in [`Self::ready`].
+    /// Waits until something may go into the send queue of `room`: the worker may write, and nobody
+    /// holds the store of the queue. `None` as in [`Self::ready`]. (For whom it is encrypted is seen
+    /// to when it goes out: `outbox`.)
     ///
     /// The deletion of a message that was on its way holds that store for as long as the server
     /// takes to answer, minutes maybe. Whoever waited for it in the middle of writing could not be
@@ -123,31 +123,27 @@ impl Turn {
         let here = self.room.clone();
         let at = |step| lanes.first(&here, |first| first.step = step);
         loop {
-            let may = |lanes: &Lanes| !lanes.late_members.is_fenced();
             // Raced only against the end of the session and against nothing being left of the piece,
             // and both drop it: a read of the store that is left half done would hold up everybody
             // else.
             self.ready(async {
                 at(Step::Fence);
-                let unfenced = lanes.unfenced.clone();
-                unfenced.while_fenced(|| !may(&lanes)).await;
-                at(Step::Members);
-                lanes.late_members.before_queueing(room).await;
-                if may(&lanes) {
-                    at(Step::Earlier);
-                    // It only reads, once it has the store. (A queue that is opened for the first
-                    // time in a session also sees to the deletions that wait in it. The timeline
-                    // has opened this one before. And what goes wrong here goes wrong with the
-                    // message, too, and is told there.)
-                    let _ = room.send_queue().subscribe().await;
-                }
+                lanes.outbox.while_fenced().await;
+                at(Step::Earlier);
+                #[cfg(test)]
+                lanes.may_be_held().await;
+                // It only reads, once it has the store. (A queue that is opened for the first
+                // time in a session also sees to the deletions that wait in it. The timeline
+                // has opened this one before. And what goes wrong here goes wrong with the
+                // message, too, and is told there.)
+                let _ = room.send_queue().subscribe().await;
             })
             .await?;
             // Nothing is waited for from here to the write.
             if *self.stopped.borrow() {
                 return None;
             }
-            if may(&lanes) {
+            if !lanes.outbox.is_fenced() {
                 return Some(());
             }
         }

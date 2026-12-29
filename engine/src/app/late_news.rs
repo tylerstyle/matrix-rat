@@ -342,7 +342,7 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
             waiting: Some(crate::matrix::Waiting {
                 messages: vec![(None, 2)],
                 first: None,
-                step: crate::matrix::LaneStep::Members,
+                step: crate::matrix::LaneStep::Earlier,
             }),
         },
         MatrixEvent::BigUpload(BigUploadUpdate {

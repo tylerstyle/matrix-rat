@@ -7,10 +7,10 @@
 //! alone the list stays as it was when it was fetched.
 //!
 //! So the member events of every sync answer are held against the store here, and where the
-//! two differ the list counts as missing again: the SDK fetches it before the next message is
-//! encrypted, and nobody asks before that. Where the server sends the members itself the two
-//! agree, and nothing is asked. A fetch also has the SDK start a new room key, so a new name
-//! or picture is no reason for one.
+//! two differ the list counts as missing again: it is fetched before the next message is
+//! encrypted (by `Door::see_to_the_members`, or else by the SDK), and nobody asks before that.
+//! Where the server sends the members itself the two agree, and nothing is asked. A fetch also has
+//! the SDK start a new room key, so a new name or picture is no reason for one.
 //!
 //! What it takes besides:
 //! - A list that was asked for before somebody came can arrive after they did, counts as
@@ -20,23 +20,28 @@
 //!   lacks. [`LateMembers::look_again`] looks once more when a list came.
 //! - That a list is missing is saved, or a restart before the next message would lose it.
 //! - What was never heard (an answer missed here, a list that was wrong before) shows in the
-//!   server's counts: [`LateMembers::look`] holds them against the store before something is
-//!   written.
+//!   server's counts: [`LateMembers::compare`] holds them against the store when a room is opened,
+//!   when an answer brings something of it, and when somebody may have been missed.
 //! - While the sync is down, nobody hears who comes. What goes out then all the same has the list
 //!   asked for first, once for each time the sync is down.
 //!
+//! When somebody may have been missed is not known here. Whoever sends says so ([`LateMembers::see_to`]):
+//! the owner of the send queues (`outbox`) before it lets a room go on, and the door (`direct`) before
+//! something goes out past them. While all is well nobody looks at a room for a message.
+//!
 //! All of it is bounded, for a server that never agrees with itself: see [`TRIES`] and
-//! [`LateMembers::look`].
+//! [`LateMembers::compare`].
 //!
 //! What stays: beyond the hundred rooms at the top of the list, the counts may be old when what
 //! waited goes out; one who came and one who went while nothing was heard do not show in them;
-//! and while a sync hangs unnoticed (a computer woken from sleep), its last answer counts as
-//! current.
+//! and until it is noticed that a sync hangs, its last answer counts as current. (That the computer
+//! slept is noticed at once.)
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(test)]
 use std::time::Duration;
 
 use matrix_sdk::deserialized_responses::{RawAnySyncOrStrippedState, TimelineEvent};
@@ -45,13 +50,14 @@ use matrix_sdk::ruma::events::{AnySyncStateEvent, StateEventType};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId};
 use matrix_sdk::sync::{JoinedRoomUpdate, RoomUpdates, State as SyncState};
-use matrix_sdk::{Client, Room, RoomMemberships, StateChanges};
+use matrix_sdk::{Client, Room, RoomMemberships, RoomState, StateChanges};
 use matrix_sdk_base::RoomInfoNotableUpdateReasons;
 use matrix_sdk_ui::RoomListService;
 use matrix_sdk_ui::room_list_service::State as ListState;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
+use super::outbox::{Input, Outbox};
 use crate::{logsafe, rt};
 
 /// The rooms at a time whose next list is looked at once more, as many as
@@ -67,7 +73,8 @@ const PEOPLE: usize = 200;
 /// on its way when they came; the next was asked for after it.
 const TRIES: u8 = 2;
 
-/// The rooms whose counts are remembered (see [`LateMembers::look`]).
+/// The rooms of which it is remembered what was looked at (see [`LateMembers::compare`] and
+/// [`LateMembers::see_to`]).
 const COMPARED: usize = 5000;
 
 /// What the server told of the members, shared by the task that follows the sync and by
@@ -81,8 +88,9 @@ pub(super) struct LateMembers {
     list: Option<Arc<RoomListService>>,
     /// Somebody was saved ([`Self::saved`]).
     news: Arc<tokio::sync::Notify>,
-    /// How long the next that looked at a room waits before it goes on into the send queue
-    /// ([`Self::hold_next`]).
+    /// Whoever turns the send queues, in a session.
+    outbox: Option<Outbox>,
+    /// How long the next that looks at a room is held up ([`Self::hold_next`]).
     #[cfg(test)]
     holds: Arc<Mutex<Option<Duration>>>,
 }
@@ -94,10 +102,14 @@ struct Known {
     /// The rooms written in, or about to be, with the server's counts (joined, invited) that
     /// the list of each was last held against.
     compared: HashMap<OwnedRoomId, Option<(u64, u64)>>,
-    /// The rooms written in since the room list went out of date.
-    in_the_dark: HashSet<OwnedRoomId>,
+    /// The rooms whose list was given up because nobody told who came, each with the highest number
+    /// by which that was asked for ([`LateMembers::see_to`]).
+    seen_to: HashMap<OwnedRoomId, u64>,
     /// Until somebody asks ([`LateMembers::saved`]).
     saved: Saved,
+    /// The rooms that the user is not in ([`LateMembers::tell_where_the_user_is_again`]). No more than
+    /// the SDK knows.
+    away: HashSet<OwnedRoomId>,
 }
 
 /// The rooms of which somebody was saved: `rooms`, at most [`ROOMS`] of them, and where that
@@ -216,19 +228,11 @@ async fn stored(room: &Room, memberships: RoomMemberships) -> Option<u64> {
     Some(people.await.ok()?.len() as u64)
 }
 
-/// Waits until the room list is up to date, for `patience` at most: the first answer after a
-/// start of the sync brings the rooms at its top, and the next (which waits for no news) a
-/// hundred of them. A stopped or failed sync takes the list out of that state.
-pub(super) async fn list_is_up_to_date(list: &RoomListService, patience: Duration) {
-    let mut state = list.state();
-    let runs = async {
-        while !matches!(state.get(), ListState::Running) {
-            if state.next().await.is_none() {
-                return;
-            }
-        }
-    };
-    let _ = rt::timeout(patience, runs).await;
+/// The rooms of `client` that the user is not in.
+fn not_joined(client: &Client) -> HashSet<OwnedRoomId> {
+    let rooms = client.rooms().into_iter();
+    let away = rooms.filter(|room| room.state() != RoomState::Joined);
+    away.map(|room| room.room_id().to_owned()).collect()
 }
 
 impl LateMembers {
@@ -239,8 +243,45 @@ impl LateMembers {
             fenced,
             list: Some(list),
             news: Arc::default(),
+            outbox: None,
             #[cfg(test)]
             holds: Arc::default(),
+        }
+    }
+
+    /// Has this `outbox` hear when news of the members were missed, and which rooms the user leaves or
+    /// is in again. Before the sync begins: its first answer may tell of one.
+    pub(super) fn telling(mut self, outbox: Outbox, client: &Client) -> Self {
+        self.known().away = not_joined(client);
+        self.outbox = Some(outbox);
+        self
+    }
+
+    fn tell(&self, input: Input) {
+        if let Some(outbox) = &self.outbox {
+            outbox.tell(input);
+        }
+    }
+
+    /// Nobody listened for a while, so who came or went meanwhile was not heard of, nor whether the
+    /// user did.
+    pub(super) fn missed_some(&self, client: &Client) {
+        self.tell(Input::MembersUnsure);
+        self.known().away = not_joined(client);
+        // (After that: now what waits is looked up in all rooms that the user is in by then.)
+        self.tell(Input::NewsLost);
+    }
+
+    /// What lies in the send queue of a room that the user is not in is left out of every look, and
+    /// nobody would look there again once they are back. To be asked whenever that may be so.
+    pub(super) fn tell_where_the_user_is_again(&self, client: &Client) {
+        let is_back = |room: &OwnedRoomId| {
+            let room = client.get_room(room);
+            room.is_some_and(|room| room.state() == RoomState::Joined)
+        };
+        let back: Vec<_> = self.known().away.extract_if(is_back).collect();
+        for room in back {
+            self.tell(Input::Changed(room));
         }
     }
 
@@ -253,11 +294,19 @@ impl LateMembers {
         }
     }
 
-    /// Has the next that is to be queued wait for `long` between its look at the room and the
-    /// send queue, where whatever is written after it could overtake it.
+    /// Holds the next that looks at a room up for `long`, before the room's list is given up
+    /// ([`Self::see_to`]).
     #[cfg(test)]
     pub(super) fn hold_next(&self, long: Duration) {
         *self.holds.lock().unwrap() = Some(long);
+    }
+
+    #[cfg(test)]
+    async fn may_be_held(&self) {
+        let held = self.holds.lock().unwrap().take();
+        if let Some(long) = held {
+            rt::sleep(long).await;
+        }
     }
 
     fn known(&self) -> MutexGuard<'_, Known> {
@@ -275,7 +324,6 @@ impl LateMembers {
         // The tasks of an earlier run ended with it.
         self.known().awaited.clear();
         let mut looking = rt::JoinSet::new();
-        let mut list = self.list.as_ref().map(|list| list.state());
         loop {
             tokio::select! {
                 news = updates.recv() => match news {
@@ -287,19 +335,22 @@ impl LateMembers {
                                 looking.spawn(self.clone().look_again(room));
                             }
                         }
+                        // (Somebody who was put out may be invited again by now.)
+                        let away = rooms.left.keys().chain(rooms.invited.keys());
+                        for room_id in away.chain(rooms.knocked.keys()) {
+                            self.known().away.insert(room_id.clone());
+                            self.tell(Input::Left(room_id.clone()));
+                        }
+                        self.tell_where_the_user_is_again(&client);
                     }
                     // Who came in the answers missed shows in the counts.
                     Err(RecvError::Lagged(_)) => {
-                        let mut known = self.known();
-                        known.compared.values_mut().for_each(|counts| *counts = None);
+                        let forgets = |counts: &mut Option<_>| *counts = None;
+                        self.known().compared.values_mut().for_each(forgets);
+                        self.missed_some(&client);
                     }
                     Err(RecvError::Closed) => return,
                 },
-                Some(state) = async { list.as_mut()?.next().await } => {
-                    if matches!(state, ListState::Running) {
-                        self.known().in_the_dark.clear();
-                    }
-                }
                 _ = looking.join_next(), if !looking.is_empty() => {}
             }
         }
@@ -548,28 +599,36 @@ impl LateMembers {
         }
     }
 
-    /// Looks at the list of `room`, for which something is encrypted now.
-    pub(super) async fn look(&self, room: &Room) {
-        self.compare(room).await;
-        self.ask_without_the_room_list(room).await;
-    }
-
-    /// Something is encrypted for `room` now. If the room list is not up to date (the sync is
-    /// down, or came to no answer in time), who came since is not known, and the room's list
-    /// counts as missing: the SDK asks for it, which may work all the same. That once, until the
-    /// room list is up to date again: each fetch has the SDK start a new room key, for everybody
-    /// in the room.
-    async fn ask_without_the_room_list(&self, room: &Room) {
+    /// Sees to it that what is encrypted next for `room` is for everybody who is in there.
+    ///
+    /// While nobody tells who comes (`blind`: the sync is down, or came to no answer in time) the
+    /// counts that are known here prove nothing. The room's list counts as missing then, and is asked
+    /// for, which may work all the same. That once for each `number`, which rises whenever somebody
+    /// may have been missed since: each fetch has the SDK start a new room key, for everybody in the
+    /// room.
+    pub(super) async fn see_to(&self, room: &Room, number: u64, blind: bool) {
+        if !blind {
+            self.compare(room).await;
+            return;
+        }
         if !may_be_encrypted(room) {
             return;
         }
+        // Noted before anything is waited for: whoever asks by the same number meanwhile must not give
+        // the list up, too, which may have been fetched by then.
         let first = {
             let mut known = self.known();
-            // (Asked while the rooms are held: they are cleared once the list is up to date, and
-            // one noted after that would be passed over the next time it is not.)
-            !self.has_list() && known.in_the_dark.insert(room.room_id().to_owned())
+            if known.seen_to.len() >= COMPARED {
+                known.seen_to.clear();
+            }
+            let seen = known.seen_to.entry(room.room_id().to_owned()).or_default();
+            let first = *seen < number;
+            *seen = number.max(*seen);
+            first
         };
         if first {
+            #[cfg(test)]
+            self.may_be_held().await;
             self.give_up_list(room).await;
         }
     }
@@ -578,37 +637,6 @@ impl LateMembers {
     fn has_list(&self) -> bool {
         let list = self.list.as_ref();
         list.is_none_or(|list| matches!(list.state().get(), ListState::Running))
-    }
-
-    /// Before something goes into the send queue of `room`. While that is held (after a start of
-    /// the sync) it does not go out yet, and is looked at once more before it does
-    /// (`send_retry::Starter`).
-    ///
-    /// A look at a big room takes a moment. That nothing written next overtakes what waits for it is
-    /// up to `lanes`.
-    pub(super) async fn before_queueing(&self, room: &Room) {
-        self.compare(room).await;
-        // (Asked after that: the queues may have been started meanwhile.)
-        if room.send_queue().is_enabled() {
-            self.ask_without_the_room_list(room).await;
-        }
-        #[cfg(test)]
-        {
-            let held = self.holds.lock().unwrap().take();
-            if let Some(long) = held {
-                rt::sleep(long).await;
-            }
-        }
-    }
-
-    /// [`Self::look`], for every room in which something waits that goes out now.
-    pub(super) async fn look_where_something_waits(&self, client: &Client) {
-        let rooms = client.state_store().load_rooms_with_unsent_requests().await;
-        for room_id in rooms.unwrap_or_default() {
-            if let Some(room) = client.get_room(&room_id) {
-                self.look(&room).await;
-            }
-        }
     }
 
     /// The list of `room` counts as missing from now on, also after a restart.

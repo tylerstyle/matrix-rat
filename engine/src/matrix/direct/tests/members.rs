@@ -13,9 +13,11 @@ use serde_json::{Value, json};
 use tokio::sync::{Semaphore, watch};
 
 use super::stage::{BOB, member_event, member_list, spawn_worker, stop};
+use crate::matrix::direct::members::AT_ONCE;
 use crate::matrix::direct::{Blocked, Door, Unsaid};
 use crate::matrix::invite::tests as inviting;
 use crate::matrix::manage::{ManageCmd, ManageEvent};
+use crate::matrix::outbox;
 use crate::matrix::rooms::tests::timeline_where;
 use crate::matrix::spaces::fake::{self, ME, Reply, Request, Server};
 use crate::matrix::verify::know_member;
@@ -120,9 +122,20 @@ impl Stage {
     /// What `loading` says when the fence goes up as the list is on its way, which comes right
     /// after.
     async fn cut_short<T>(&self, loading: impl Future<Output = T>) -> T {
+        self.while_it_moves(&[true], loading).await
+    }
+
+    /// The same when the fence is down again before `loading` has gone on.
+    async fn cut_short_in_between<T>(&self, loading: impl Future<Output = T>) -> T {
+        self.while_it_moves(&[true, false], loading).await
+    }
+
+    async fn while_it_moves<T>(&self, fence: &[bool], loading: impl Future<Output = T>) -> T {
         let cut = async {
             is_asked(&self.server, inviting::ROOM, 1, "at first").await;
-            self.fence.send_replace(true);
+            for up in fence {
+                self.fence.send_replace(*up);
+            }
             self.way.add_permits(1);
         };
         let both = async { futures::join!(loading, cut).0 };
@@ -143,6 +156,40 @@ async fn a_list_that_comes_when_the_write_fence_is_up_is_not_written_down() {
     let loaded = stage.cut_short(stage.door.load_members(&stage.room, LIMIT));
     assert!(is_fenced(&loaded.await));
     stage.knows(&[ME], false).await;
+}
+
+/// Another page has had the stores meanwhile, however short that was. Whoever needs the list asks for a
+/// new one.
+#[tokio::test]
+async fn a_list_from_before_the_write_fence_is_not_written_down_after_it_either() {
+    let stage = Stage::new().await;
+    let loaded = stage.cut_short_in_between(stage.door.load_members(&stage.room, LIMIT));
+    assert!(is_fenced(&loaded.await));
+    stage.knows(&[ME], false).await;
+    let stage = Stage::new().await;
+    let looks = stage.door.see_to_the_members(&stage.room, 1, false, LIMIT);
+    let looked = stage.cut_short_in_between(looks).await;
+    assert_eq!(looked, Err(Blocked::Fenced));
+    stage.knows(&[ME], false).await;
+
+    let has_a_new_one = async |stage: &Stage, what: &str| {
+        stage.knows(&[ME, BOB], true).await;
+        assert_eq!(asked(&stage.server, inviting::ROOM), 2, "{what}");
+    };
+    let stage = Stage::new().await;
+    let loading = stage.door.load_members_whenever(&stage.room, LIMIT);
+    assert!(stage.cut_short_in_between(loading).await.is_ok());
+    has_a_new_one(&stage, "a list that is missed").await;
+    let stage = Stage::new().await;
+    #[expect(clippy::disallowed_methods, reason = "what the SDK does by itself")]
+    let loads = async || assert!(stage.room.sync_members().await.is_ok());
+    let loading = stage.door.anew_after_the_fence(loads);
+    stage.cut_short_in_between(loading).await;
+    has_a_new_one(&stage, "a list that the SDK loads").await;
+    let stage = Stage::new().await;
+    let goes = stage.door.before_direct(&stage.room, LIMIT);
+    assert_eq!(stage.cut_short_in_between(goes).await, Ok(()));
+    has_a_new_one(&stage, "a message").await;
 }
 
 #[tokio::test]
@@ -192,6 +239,98 @@ async fn a_list_that_does_not_come_in_time_is_given_up() {
     let limit = Duration::from_millis(100);
     let loaded = tokio::time::timeout(LIMIT, stage.door.load_members(&stage.room, limit)).await;
     assert!(matches!(loaded, Ok(Err(Unsaid::Late))));
+}
+
+/// Whoever is about to send something has the list loaded, and does not leave that to the SDK, which
+/// does it as it encrypts the message and knows nothing of the fence.
+#[tokio::test]
+async fn the_list_that_a_message_needs_is_loaded_before_that_and_not_behind_the_write_fence() {
+    let stage = Stage::new().await;
+    let goes = stage.cut_short(stage.door.before_direct(&stage.room, LIMIT));
+    assert_eq!(goes.await, Err(Blocked::Fenced));
+    stage.knows(&[ME], false).await;
+    assert_eq!(asked(&stage.server, inviting::ROOM), 1);
+    stage.fence.send_replace(false);
+    let goes = stage.door.before_direct(&stage.room, LIMIT);
+    assert_eq!(goes.await, Ok(()));
+    stage.knows(&[ME, BOB], true).await;
+    assert_eq!(asked(&stage.server, inviting::ROOM), 2);
+}
+
+/// Not when the server does not answer, and not when it is asked for as many lists as may be on their
+/// way at once.
+#[tokio::test]
+async fn a_message_does_not_wait_for_ever_for_the_list() {
+    let stage = Stage::new().await;
+    let goes = async || {
+        let goes = stage
+            .door
+            .before_direct(&stage.room, Duration::from_millis(300));
+        let goes = tokio::time::timeout(LIMIT, goes).await;
+        assert_eq!(goes, Ok(Ok(())));
+        asked(&stage.server, inviting::ROOM)
+    };
+    assert_eq!(goes().await, 1);
+    let places = u32::try_from(AT_ONCE).unwrap();
+    let others = stage.door.0.lists.acquire_many(places).await.unwrap();
+    assert_eq!(goes().await, 1, "there is no place for it");
+    stage.knows(&[ME], false).await;
+    drop(others);
+    assert_eq!(goes().await, 2);
+    stage.knows(&[ME, BOB], true).await;
+}
+
+/// What was on its way does not take the place of what is asked for after the pause.
+#[tokio::test]
+async fn a_pause_ends_the_loading_of_the_lists_and_none_begins_in_it() {
+    let mut stage = Stage::new().await;
+    let session = outbox::ByHand::new(&stage.fence, Duration::ZERO);
+    let (members, devices) = Default::default();
+    stage.door = Door::new(session.outbox(), members, devices, Default::default());
+    let lists = &stage.door.0.lists;
+    let one_is_left = u32::try_from(AT_ONCE).unwrap() - 1;
+    let _others = lists.acquire_many(one_is_left).await.unwrap();
+    let looks = async || {
+        let looks = stage.door.see_to_the_members(&stage.room, 1, false, LIMIT);
+        let looks = tokio::time::timeout(LIMIT / 2, looks).await;
+        looks.expect("it ends by itself")
+    };
+    let pauses = async {
+        is_asked(&stage.server, inviting::ROOM, 1, "at first").await;
+        session.pause();
+        stage.way.add_permits(1);
+    };
+    let paused = Err(Blocked::Paused);
+    let (one, other, ()) = futures::join!(looks(), looks(), pauses);
+    assert_eq!((one, other), (paused, paused));
+    assert_eq!(looks().await, paused);
+    // Nor before it is known what the pause means for the members.
+    session.goes_on_and_nobody_heard_yet();
+    assert_eq!(looks().await, paused);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stage.knows(&[ME], false).await;
+    assert_eq!(asked(&stage.server, inviting::ROOM), 1);
+    assert_eq!(lists.available_permits(), 1);
+    // As it is known everybody is looked for by a new number.
+    let number = || session.outbox().session().borrow().list_no();
+    let before = number();
+    session.resume();
+    assert!(number() > before);
+    assert_eq!(looks().await, Ok(()));
+    stage.knows(&[ME, BOB], true).await;
+}
+
+#[tokio::test]
+async fn a_room_whose_list_is_whole_does_not_stand_in_line() {
+    let stage = Stage::new().await;
+    stage.way.add_permits(1);
+    let loaded = stage.door.load_members(&stage.room, LIMIT).await;
+    assert!(loaded.is_ok());
+    let places = u32::try_from(AT_ONCE).unwrap();
+    let _others = stage.door.0.lists.acquire_many(places).await.unwrap();
+    let looks = stage.door.see_to_the_members(&stage.room, 1, false, LIMIT);
+    let looks = tokio::time::timeout(LIMIT / 2, looks).await;
+    assert_eq!(looks, Ok(Ok(())));
 }
 
 /// Whoever writes in the new chat next asks once more who is in it.
@@ -254,6 +393,17 @@ fn loaders() -> Vec<Loader> {
             command: Some(MatrixCmd::OpenRoom {
                 room_id: ROOM.to_owned(),
                 generation: 1,
+            }),
+            room: ROOM,
+            ends: None,
+        },
+        Loader {
+            what: "a message that waits",
+            command: Some(MatrixCmd::Send {
+                send: 1,
+                room_id: ROOM.to_owned(),
+                message: crate::format::parse("hello"),
+                reply_to: None,
             }),
             room: ROOM,
             ends: None,

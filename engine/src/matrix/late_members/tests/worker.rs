@@ -15,6 +15,8 @@ use crate::matrix::{
 };
 use crate::model::{Message, SendState};
 
+mod back;
+
 /// What the server does, by turns.
 struct Turns {
     /// Bob came: its next answer tells of him.
@@ -89,8 +91,19 @@ fn app(root: &Path) -> (MatrixHandle, MatrixEventRx) {
 }
 
 fn app_with(root: &Path, list_patience: Duration) -> (MatrixHandle, MatrixEventRx) {
+    let usual = WorkerOptions::agent(SecretStoreMode::File);
+    app_that_pauses(root, list_patience, usual.send_retry_pauses)
+}
+
+/// It tries what has failed again after these `pauses`.
+fn app_that_pauses(
+    root: &Path,
+    list_patience: Duration,
+    pauses: &'static [Duration],
+) -> (MatrixHandle, MatrixEventRx) {
     let options = WorkerOptions {
         list_patience,
+        send_retry_pauses: pauses,
         ..WorkerOptions::agent(SecretStoreMode::File)
     };
     spawn_with(worker_paths(root, "late"), options)
@@ -194,14 +207,7 @@ impl Stage {
                     });
                 }
                 if request.path.ends_with("/keys/query") {
-                    // Nobody has a device. (Whoever the answer leaves out, or came while the
-                    // sync is down, has the SDK wait 5 s for one before each message.)
-                    let mut asked: Value = serde_json::from_str(&request.body).unwrap();
-                    for (_, devices) in asked["device_keys"].as_object_mut().unwrap() {
-                        *devices = json!({});
-                    }
-                    let nobody = json!({ "device_keys": asked["device_keys"] });
-                    return Some(fake::Reply::Json(nobody.to_string()));
+                    return Some(fake::nobody_has_a_device(request));
                 }
                 if request.path.contains("/event/") {
                     let old = json!({
@@ -259,7 +265,13 @@ impl Stage {
 
     /// The app with the room open and its list of members fetched, from before bob came.
     async fn with_the_room_open(&self) -> (MatrixHandle, MatrixEventRx) {
-        let (handle, mut events) = app(&self.root);
+        self.opens_the_room(app(&self.root)).await
+    }
+
+    async fn opens_the_room(
+        &self,
+        (handle, mut events): (MatrixHandle, MatrixEventRx),
+    ) -> (MatrixHandle, MatrixEventRx) {
         self.log_in(&handle, &mut events, 1).await;
         self.until("the list of members", || lists_asked_for(&self.server) == 1)
             .await;
@@ -288,7 +300,10 @@ impl Stage {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("timed out waiting for {what}");
+        panic!(
+            "timed out waiting for {what} in {:?}",
+            self.root.file_name()
+        );
     }
 
     /// Writes until no message has bob's devices asked for. The SDK asks for him beside the
@@ -506,7 +521,9 @@ async fn a_message_goes_out_without_the_room_list_after_a_while() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_written_while_the_sync_is_down_has_the_list_asked_for_once() {
     let stage = Stage::new("down", Tells::InTheTimeline).await;
-    let (handle, mut events) = stage.with_the_room_open().await;
+    // (The first waits for the sync for as long as this.)
+    let app = app_with(&stage.root, Duration::from_millis(500));
+    let (handle, mut events) = stage.opens_the_room(app).await;
     for lists in [[1, 0], [1, 0]] {
         stage.turns.down.store(true, Ordering::SeqCst);
         wait_for(&mut events, "the failure", |e| {
@@ -550,16 +567,17 @@ async fn what_is_written_while_the_sync_starts_anew_waits_for_the_room_list() {
     stop(handle, events).await;
 }
 
-/// The sync is started anew while the first start still waits for the room list: what waits to
-/// be sent gives the new one its time.
+/// What waits to be sent waits for the sync once in an outage. A network that comes and goes has the
+/// sync started anew again and again, and none of that holds the message any longer.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_start_that_waits_is_over_when_the_sync_is_started_anew() {
+async fn a_sync_that_is_started_anew_gives_no_new_wait() {
     const PATIENCE: Duration = Duration::from_secs(4);
     let stage = Stage::new("over", Tells::ByTheCountAlone).await;
     let (handle, events) = stage.with_the_room_open().await;
     stop(handle, events).await;
     stage.turns.slow.store(true, Ordering::SeqCst);
     let from = stage.server.requests().len();
+    let began = Instant::now();
     let (handle, mut events) = app_with(&stage.root, PATIENCE);
     wait_for(&mut events, "the session", |e| {
         matches!(e, MatrixEvent::LoggedIn { .. })
@@ -567,11 +585,12 @@ async fn a_start_that_waits_is_over_when_the_sync_is_started_anew() {
     .await;
     write(&handle);
     tokio::time::sleep(PATIENCE / 2).await;
+    let anew = Instant::now();
     handle.send(MatrixCmd::NetworkGone);
     handle.send(MatrixCmd::NudgeSync);
-    tokio::time::sleep(PATIENCE * 3 / 4).await;
-    assert!(!stage.server.requests()[from..].iter().any(is_message));
     assert_eq!(stage.lists_before_the_message(from).await, 1);
+    assert!(began.elapsed() >= PATIENCE, "it did not wait");
+    assert!(anew.elapsed() < PATIENCE, "it waited anew");
     stop(handle, events).await;
 }
 
@@ -632,7 +651,7 @@ async fn devices_are_asked_for_before_what_waited_in_an_outage() {
         Resumed,
         Nudged,
         ByItself,
-        /// The sync went on all the time: only the message is tried again.
+        /// The sync went on all the time, so nobody was missed: only the message is tried again.
         Tried,
     }
     let runs = [Back::Resumed, Back::Nudged, Back::ByItself, Back::Tried].map(async |back| {
@@ -668,10 +687,8 @@ async fn devices_are_asked_for_before_what_waited_in_an_outage() {
         stage.lists_before_the_message(from).await;
         let asked = stage.server.requests();
         let message = from + asked[from..].iter().position(is_message).unwrap();
-        assert!(
-            asked[from..message].iter().any(is_for_bobs_devices),
-            "{back:?}"
-        );
+        let is_asked_for = asked[from..message].iter().any(is_for_bobs_devices);
+        assert_eq!(is_asked_for, back != Back::Tried, "{back:?}");
         stop(handle, events).await;
     });
     join_all(runs).await;

@@ -389,12 +389,7 @@ impl Stage {
                     });
                 }
                 if path.ends_with("/keys/query") {
-                    let mut asked: Value = serde_json::from_str(&request.body).unwrap();
-                    for (_, devices) in asked["device_keys"].as_object_mut().unwrap() {
-                        *devices = json!({});
-                    }
-                    let nobody = json!({ "device_keys": asked["device_keys"] });
-                    return Some(fake::Reply::Json(nobody.to_string()));
+                    return Some(fake::nobody_has_a_device(request));
                 }
                 if request.method == "GET" && path.contains("/state/m.room.encryption") {
                     if path.contains(ROOM) && now.encrypted {

@@ -1,7 +1,7 @@
 //! What goes out past the send queue, and the one place where it asks before it does.
 //!
 //! What the user writes goes into the SDK's send queue, which keeps it until it has gone out, tries
-//! again, and is started and stopped as the connection comes and goes (`lanes`, `send_retry`). Some
+//! again, and is started and stopped as the connection comes and goes (`lanes`, `outbox`). Some
 //! things go to the server directly instead, because somebody waits for the answer or because the
 //! queue has no place for them: a forwarded message, the end of a poll, what an agent sends
 //! (`agent`), declining a call, the request to verify somebody in a chat, and taking a reaction
@@ -10,12 +10,14 @@
 //!
 //! - whether they may go out at all ([`Blocked`]): not once the session has ended, nor while the
 //!   page is paused or another one has its place (the write fence, see `fence`), nor into a room
-//!   that the user has left;
+//!   that the user has left. The first of these hold for the queues, too, and the door asks the same
+//!   gate as those ([`Outbox::why_shut`]);
 //! - whether it is known for whom they are encrypted. After a start or an outage somebody may have
 //!   come or gone, or logged in on a new device, and what goes out before that is heard can never
-//!   be read there. The door waits for the room list and asks for what may be missing
+//!   be read there. The door waits for the sync and the room list and asks for what may be missing
 //!   (`late_members`, `late_devices`), for a while: a message that goes out late, or not at all, is
-//!   worse than one that a new device cannot read.
+//!   worse than one that a new device cannot read. What was missed, and for how long that is waited
+//!   for, is the same for the queues, and told by their owner ([`Outbox::session`]).
 //!
 //! And they are sent through [`Door::send`], which gives them up when the fence goes up: the page
 //! that has the place now would find its stores written to by this one.
@@ -33,9 +35,9 @@
 //!   and message, so the message may go out after a pause that began during the upload.
 //! - Nor does the door look again after that upload. Who logs in on a new device meanwhile is told by
 //!   the sync, which runs then.
-//! - The devices of the people in a room are asked for once as an outage of the sync begins, once
-//!   as it ends and once after each start of the sync meanwhile ([`Session::outage`]), not for each
-//!   message.
+//! - The devices of the people in a room are asked for once as an outage of the sync begins and once
+//!   as it ends ([`Session::outage`]), not for each message. And if the server was silent when they
+//!   were asked for, here or for the queues, nobody waits for another answer in that outage.
 //! - For a reaction the door does not ask whether it has gone out yet: while nothing may go out, one
 //!   that waits in the send queue still is not taken back either.
 
@@ -46,13 +48,12 @@ use std::time::Duration;
 
 use matrix_sdk::ruma::OwnedRoomId;
 use matrix_sdk::{Room, RoomState};
-use matrix_sdk_ui::RoomListService;
-use tokio::sync::watch;
+use tokio::sync::Semaphore;
 
-use super::Unfenced;
 use super::late_devices::{self, LateDevices};
-use super::late_members::{self, LateMembers, may_be_encrypted};
+use super::late_members::{LateMembers, may_be_encrypted};
 use super::left::LeftRooms;
+use super::outbox::{self, Devices, Input, Outbox, Shut};
 use super::requests;
 use crate::rt;
 use crate::time::Instant;
@@ -82,10 +83,16 @@ pub(super) const PATIENCE: Duration =
 pub(super) enum Blocked {
     /// The session has ended.
     Over,
+    /// Nothing goes out any more before the app is started again: whoever turns the send queues has
+    /// broken down.
+    Broken,
     /// Another page has the place of this one, or is about to.
     Fenced,
     /// The page is paused, and has not gone on in time.
     Paused,
+    /// Whoever turns the send queues has not begun yet, or has just broken down, and was not there
+    /// (again) in time.
+    NotReady,
     /// The user is not in the room any more.
     NotJoined,
 }
@@ -95,8 +102,10 @@ impl fmt::Display for Blocked {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Over => "the session has ended",
+            Self::Broken => outbox::BROKEN,
             Self::Fenced => "another tab is in use",
             Self::Paused => "this tab is paused",
+            Self::NotReady => "nothing can be sent at the moment",
             Self::NotJoined => super::rooms::NOT_IN_THIS_ROOM,
         })
     }
@@ -121,47 +130,6 @@ impl GivenUp {
     }
 }
 
-/// What the session loop tells of the session.
-#[derive(Clone, Copy)]
-struct Session {
-    over: bool,
-    paused: bool,
-    /// Whether the sync has answers: see [`super::sync_retry::Retry::is_through`].
-    through: bool,
-    /// How often the sync was started again.
-    starts: u64,
-    /// Goes up as an outage of the sync begins and as it ends, after a pause, and with every start of
-    /// the sync: whatever was asked for before that may be out of date. The start of the session is
-    /// an outage, too.
-    outage: u64,
-    /// When an outage last began or ended. The room list is out of date from then on, until the
-    /// next answer or the one after it. (A start of the sync within an outage does not count here:
-    /// if the sync alone is down for hours, not every start of it may hold up messages.)
-    since: Instant,
-}
-
-impl Session {
-    fn new() -> Self {
-        Self {
-            over: false,
-            paused: false,
-            through: false,
-            starts: 0,
-            outage: 0,
-            since: Instant::now(),
-        }
-    }
-
-    fn outage_begins_or_ends(&mut self) {
-        self.outage += 1;
-        self.since = Instant::now();
-    }
-
-    fn goes_on(&self) -> bool {
-        !self.over && !self.paused
-    }
-}
-
 /// The rooms of which the server told the devices since the outage of this number.
 #[derive(Default)]
 struct Told {
@@ -174,16 +142,14 @@ struct Told {
 pub(super) struct Door(Arc<Inner>);
 
 struct Inner {
-    session: watch::Sender<Session>,
-    fence: Unfenced,
+    /// It knows whether anything may go out, and what is known of the session.
+    outbox: Outbox,
     left: LeftRooms,
-    /// The room list, and how long it is waited for once it is out of date: all that goes out
-    /// waits for the same time, so that a long outage of the sync alone does not hold up each
-    /// message in it.
-    list: Option<(Arc<RoomListService>, Duration)>,
     late_members: LateMembers,
     late_devices: LateDevices,
     devices_told: Mutex<Told>,
+    /// A place for each list of members that is loaded now ([`Door::see_to_the_members`]).
+    lists: Semaphore,
 }
 
 /// The door of a session that never pauses and knows everybody: for what is used without a
@@ -191,60 +157,42 @@ struct Inner {
 impl Default for Door {
     fn default() -> Self {
         Self::new(
-            None,
+            Outbox::nobody(),
             LateMembers::default(),
             LateDevices::default(),
             LeftRooms::default(),
-            Unfenced::never(),
         )
     }
 }
 
 impl Door {
-    /// Open, and looks at the lists of members that `late_members` knows of.
-    #[cfg(all(test, not(target_family = "wasm")))]
-    pub(super) fn that_looks_at(late_members: LateMembers) -> Self {
-        let left = LeftRooms::default();
-        Self::new(
-            None,
-            late_members,
-            LateDevices::default(),
-            left,
-            Unfenced::never(),
-        )
-    }
-
     /// Open for every room but those that were `left`.
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(super) fn knowing(left: LeftRooms) -> Self {
-        Self::new(
-            None,
-            LateMembers::default(),
-            LateDevices::default(),
-            left,
-            Unfenced::never(),
-        )
+        let (members, devices) = Default::default();
+        Self::new(Outbox::nobody(), members, devices, left)
     }
 
     /// Open as long as this `fence` is down.
     #[cfg(all(test, not(target_family = "wasm")))]
-    pub(super) fn behind(fence: &watch::Sender<bool>) -> Self {
-        Self::new(
-            None,
-            LateMembers::default(),
-            LateDevices::default(),
-            LeftRooms::default(),
-            Unfenced::of(fence),
-        )
+    pub(super) fn behind(fence: &tokio::sync::watch::Sender<bool>) -> Self {
+        let (members, devices) = Default::default();
+        let outbox = Outbox::nobody_behind(fence.subscribe());
+        Self::new(outbox, members, devices, LeftRooms::default())
     }
 
-    /// For a session with this room `list`, begun now, which is waited for so long.
+    /// Open while this session lets everything out.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn of(session: &outbox::ByHand) -> Self {
+        let (members, devices) = Default::default();
+        Self::new(session.outbox(), members, devices, LeftRooms::default())
+    }
+
     pub(super) fn new(
-        list: Option<(Arc<RoomListService>, Duration)>,
+        outbox: Outbox,
         late_members: LateMembers,
         late_devices: LateDevices,
         left: LeftRooms,
-        fence: Unfenced,
     ) -> Self {
         #[cfg_attr(
             target_family = "wasm",
@@ -254,67 +202,29 @@ impl Door {
             )
         )]
         Self(Arc::new(Inner {
-            session: watch::Sender::new(Session::new()),
-            fence,
+            outbox,
             left,
-            list,
             late_members,
             late_devices,
             devices_told: Mutex::default(),
+            lists: Semaphore::new(members::AT_ONCE),
         }))
-    }
-
-    /// Whether the sync is `through` to the server ([`super::sync_retry::Retry::is_through`]), and
-    /// how often it was started again. (Told at every turn of the session loop.)
-    pub(super) fn sync_is(&self, through: bool, starts: u64) {
-        self.0.session.send_if_modified(|session| {
-            let (changes, started) = (session.through != through, session.starts != starts);
-            (session.through, session.starts) = (through, starts);
-            if changes {
-                session.outage_begins_or_ends();
-            } else if started {
-                session.outage += 1;
-            }
-            changes || started
-        });
-    }
-
-    /// The session is paused: what asks from now on waits.
-    pub(super) fn pause(&self) {
-        self.0.session.send_modify(|session| session.paused = true);
-    }
-
-    /// The session goes on after a pause, of which nobody knows how long it was. That is an outage
-    /// as well, and begins with the start of the sync that is the last of these `starts`.
-    pub(super) fn resume(&self, starts: u64) {
-        self.0.session.send_modify(|session| {
-            session.paused = false;
-            (session.through, session.starts) = (false, starts);
-            session.outage_begins_or_ends();
-        });
-    }
-
-    /// The session has ended: nothing goes out any more.
-    pub(super) fn end(&self) {
-        self.0.session.send_modify(|session| session.over = true);
     }
 
     /// Whether something may go out in this session now.
     pub(super) fn check_session(&self) -> Result<(), Blocked> {
-        let session = *self.0.session.borrow();
-        if session.over {
-            Err(Blocked::Over)
-        } else if self.is_fenced() {
-            Err(Blocked::Fenced)
-        } else if session.paused {
-            Err(Blocked::Paused)
-        } else {
-            Ok(())
-        }
-    }
-
-    fn is_fenced(&self) -> bool {
-        self.0.late_members.is_fenced() || self.0.fence.is_up()
+        let outbox = &self.0.outbox;
+        Err(match outbox.why_shut() {
+            Some(Shut::Over) => Blocked::Over,
+            Some(Shut::BrokenForGood) => Blocked::Broken,
+            Some(Shut::Fenced) => Blocked::Fenced,
+            Some(Shut::Paused) => Blocked::Paused,
+            Some(Shut::Broken | Shut::NotBegun) => Blocked::NotReady,
+            // The pause is over, and what it means for the devices and the members is told in a
+            // moment.
+            None if outbox.session().borrow().is_paused() => Blocked::Paused,
+            None => return Ok(()),
+        })
     }
 
     /// Ends when something may go out in this session, at once or whenever that is, or says that the
@@ -323,18 +233,24 @@ impl Door {
     /// other end. A page that wakes up goes on with them before it has its place again, so they are
     /// not refused then.
     ///
-    /// It never ends once the session is over: whoever waits here is stopped with the session. And
-    /// it relies on [`Unfenced`] for the end of the fence: whoever takes down the fence of the whole
-    /// page takes down the worker's after it, which wakes those who wait.
+    /// It never ends once the session is over: whoever waits here is stopped with the session. (If
+    /// nothing will go out any more although it goes on, that is said.) And whoever takes down the
+    /// fence of the whole page has to take down the worker's after it, which wakes those who wait.
     pub(super) async fn opens(&self, room: &Room) -> Result<(), Blocked> {
-        self.check_room(room)?;
-        let mut session = self.0.session.subscribe();
-        // (An error would mean that the door is gone, which this holds.)
-        while session.wait_for(Session::goes_on).await.is_ok() && self.is_fenced() {
-            let fence = self.0.fence.clone();
-            fence.while_fenced(|| self.is_fenced()).await;
+        let mut moves = self.0.outbox.moves();
+        loop {
+            match self.check_live(room) {
+                Err(Blocked::Over) => {
+                    self.check_room(room)?;
+                    return std::future::pending().await;
+                }
+                Err(Blocked::Fenced | Blocked::Paused | Blocked::NotReady) => {
+                    self.check_room(room)?;
+                }
+                checked => return checked,
+            }
+            moves.next().await;
         }
-        self.check_room(room)
     }
 
     /// Whether something may go out in `room` now: for what is sent in the clear, or by the SDK in
@@ -356,7 +272,7 @@ impl Door {
     /// as it could not go in the end. A pause may be over by then.
     pub(super) fn check_begin(&self, room: &Room) -> Result<(), Blocked> {
         match self.check_live(room) {
-            Err(Blocked::Paused) => Ok(()),
+            Err(Blocked::Paused | Blocked::NotReady) => Ok(()),
             checked => checked,
         }
     }
@@ -387,47 +303,61 @@ impl Door {
         let mut patience = limit;
         loop {
             self.until_it_goes_on(room, &mut patience).await?;
-            if may_be_encrypted(room) {
-                self.learn_whom_it_is_for(room, limit, for_the_list).await;
-            }
-            match self.check_live(room) {
-                // It began meanwhile. What was asked before it may be old when it ends.
-                Err(Blocked::Paused) => {}
-                checked => return checked,
+            let learned = if may_be_encrypted(room) {
+                self.learn_whom_it_is_for(room, limit, for_the_list).await
+            } else {
+                Ok(())
+            };
+            match (learned, self.check_live(room)) {
+                // It began meanwhile, and may be over already. What was asked before it may be old when
+                // it ends.
+                (_, Err(Blocked::Paused | Blocked::NotReady)) | (Err(_), Ok(())) => {}
+                (_, checked) => return checked,
             }
         }
     }
 
-    /// Waits for the end of a pause, for as long as there is `patience`.
+    /// Waits for the end of a pause, for as long as there is `patience`. (Also for whoever turns the
+    /// queues: what is known of the session comes from there.)
     async fn until_it_goes_on(&self, room: &Room, patience: &mut Duration) -> Result<(), Blocked> {
-        let mut session = self.0.session.subscribe();
+        let mut moves = self.0.outbox.moves();
         loop {
-            session.mark_unchanged();
             match self.check_live(room) {
-                Err(Blocked::Paused) if !patience.is_zero() => {}
+                Err(Blocked::Paused | Blocked::NotReady) if !patience.is_zero() => {}
                 checked => return checked,
             }
             let step = PAUSE_STEP.min(*patience);
             tokio::select! {
-                _ = session.changed() => {}
-                () = self.0.fence.clone().goes_up() => {}
+                () = moves.next() => {}
                 () = rt::sleep(step) => *patience = patience.saturating_sub(step),
             }
         }
     }
 
-    /// Ends when nothing may go out any more in this session, or for now.
-    async fn stops(&self) {
-        let mut session = self.0.session.subscribe();
-        tokio::select! {
-            _ = session.wait_for(|session| !session.goes_on()) => {}
-            () = self.0.fence.clone().goes_up() => {}
+    /// Ends when nothing may go out any more in this session, or for now, and says why. Also if that
+    /// is over again by the time that anybody looks: what was under way is old then.
+    async fn stops(&self) -> Blocked {
+        let mut moves = self.0.outbox.moves();
+        if let Err(why) = self.check_session() {
+            return why;
         }
+        let was_fenced = moves.shuts().await;
+        let is_over = if was_fenced {
+            Blocked::Fenced
+        } else {
+            Blocked::Paused
+        };
+        self.check_session().err().unwrap_or(is_over)
     }
 
     /// Finds out who is in `room` and with which devices, as far as it can be known within
-    /// `limit`.
-    async fn learn_whom_it_is_for(&self, room: &Room, limit: Duration, for_the_list: bool) {
+    /// `limit`. Says why if that was cut short.
+    async fn learn_whom_it_is_for(
+        &self,
+        room: &Room,
+        limit: Duration,
+        for_the_list: bool,
+    ) -> Result<(), Blocked> {
         let until = Instant::now() + limit;
         if for_the_list {
             // A list that does not come may not take the time that the devices need.
@@ -435,41 +365,75 @@ impl Door {
             tokio::select! {
                 // First: there may be no list to wait for.
                 biased;
-                () = self.stops() => return,
+                why = self.stops() => return Err(why),
                 () = self.until_the_list_is_there(limit.saturating_sub(for_devices)) => {}
             }
         }
-        self.0.late_members.look(room).await;
-        if self.check_session().is_ok() {
-            self.ask_for_devices(room, until).await;
-        }
+        // (It may be over since the list came, or was not waited for at all.)
+        self.check_session()?;
+        let (number, blind) = {
+            let session = self.0.outbox.session();
+            let session = session.borrow();
+            (session.list_no(), session.is_blind())
+        };
+        // Both at once, as for the queues.
+        let for_members = late_devices::ANSWER.min(until.saturating_duration_since(Instant::now()));
+        let (looked, ()) = futures::join!(
+            self.see_to_the_members(room, number, blind, for_members),
+            self.ask_for_devices(room, until),
+        );
+        looked
     }
 
-    /// Waits until the room list is up to date, for `long` at most.
+    /// Waits until it is known again who is in which room, for as long as the queues wait for that
+    /// and for `long` at most.
     async fn until_the_list_is_there(&self, long: Duration) {
-        if let Some((list, patience)) = &self.0.list {
-            let until = self.0.session.borrow().since + *patience;
-            let left = until.saturating_duration_since(Instant::now());
-            if !left.is_zero() {
-                late_members::list_is_up_to_date(list, left.min(long)).await;
+        let mut session = self.0.outbox.session();
+        let began = Instant::now();
+        loop {
+            let now = Instant::now();
+            let until = session.borrow_and_update().waits_for_the_list(now, began);
+            let Some(until) = until.map(|until| until.min(began + long)) else {
+                return;
+            };
+            if until <= now {
+                return;
+            }
+            tokio::select! {
+                changed = session.changed() => if changed.is_err() {
+                    // Nobody will say so. (Nothing goes out any more then either.)
+                    return;
+                },
+                () = rt::until(Some(until)) => {}
             }
         }
     }
 
     /// Asks for the devices of the people in `room`, until `until` at the latest, unless the
     /// server told of them in this outage already. (Without an answer they are asked for again
-    /// before the next message.)
+    /// before the next message. But if the server was silent, nobody waits for it any more.)
     async fn ask_for_devices(&self, room: &Room, until: Instant) {
-        let outage = self.0.session.borrow().outage;
-        if self.with_told(outage, |rooms| rooms.contains(room.room_id())) {
+        let session = self.0.outbox.session();
+        let (outage, is_waited_for) = {
+            let session = session.borrow();
+            (session.outage(), session.waits_for_devices())
+        };
+        if !is_waited_for || self.with_told(outage, |rooms| rooms.contains(room.room_id())) {
             return;
         }
-        if self.0.late_devices.ask_room(room, until).await {
+        let id = room.room_id().to_owned();
+        match self.0.late_devices.ask_room(room, until).await {
             // (An answer to a question of before says nothing of the outage that began, or ended,
             // meanwhile.)
-            if self.0.session.borrow().outage == outage {
-                self.with_told(outage, |rooms| rooms.insert(room.room_id().to_owned()));
+            Devices::Known if session.borrow().outage() == outage => {
+                self.with_told(outage, |rooms| rooms.insert(id));
             }
+            Devices::Silent => self.0.outbox.tell(Input::Devices {
+                number: outage,
+                rooms: vec![id],
+                answer: Devices::Silent,
+            }),
+            Devices::Known | Devices::LeftOut | Devices::NoNetwork => {}
         }
     }
 
@@ -496,7 +460,7 @@ impl Door {
         tokio::select! {
             // The fence first: what comes back after it went up is no longer to be written down.
             biased;
-            () = self.0.fence.clone().goes_up() => Err(GivenUp::Fenced),
+            () = self.0.outbox.until_fenced() => Err(GivenUp::Fenced),
             sent = rt::timeout(limit, sending) => sent.map_err(|_| GivenUp::TimedOut),
         }
     }

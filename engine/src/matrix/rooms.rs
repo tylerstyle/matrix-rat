@@ -25,6 +25,7 @@ use tokio::sync::{oneshot, watch};
 
 use super::direct::{DirectSend, Door, Try};
 use super::lanes::Lanes;
+use super::outbox::Outbox;
 use super::paging::{self, PageError, Paging};
 use super::safety::{IgnoredSet, is_ignored_in};
 use super::{BigUploadCmd, DetachedTimeline, MatrixCmd, MatrixEvent, SdkResult, drafts, threads};
@@ -292,8 +293,8 @@ pub struct Timelines {
     went_listens: rt::JoinHandle<()>,
     /// How far the user has read, for what is announced late.
     read_here: super::notify::ReadHere,
-    /// Has a room's send queue started once more, by the session loop.
-    queues: super::send_retry::Asks,
+    /// Whoever turns the send queues.
+    outbox: Outbox,
     /// Polls that were ended here.
     ended_polls: polls::Ended,
 }
@@ -309,7 +310,8 @@ impl Timelines {
     ) -> Self {
         let (open_tx, open_rx) = unbounded_channel();
         let late_members = super::late_members::LateMembers::default();
-        let lanes = Lanes::new(events.clone(), late_members.clone(), left.clone());
+        let outbox = Outbox::nobody();
+        let lanes = Lanes::new(events.clone(), outbox.clone(), left.clone());
         let (went, went_listens) = to_send::Went::listen(&client, events.clone());
         Self {
             media: super::media::Media::new(client.clone(), events.clone()),
@@ -358,8 +360,7 @@ impl Timelines {
             late_members,
             door: Door::default(),
             read_here: Default::default(),
-            // (Nobody listens before `with_queues`.)
-            queues: unbounded_channel().0,
+            outbox,
             ended_polls: polls::Ended::default(),
             events,
         }
@@ -389,7 +390,6 @@ impl Timelines {
         mut self,
         late_members: super::late_members::LateMembers,
     ) -> Self {
-        self.lanes.set_late_members(late_members.clone());
         self.late_members = late_members;
         self
     }
@@ -399,13 +399,9 @@ impl Timelines {
         self
     }
 
-    pub(super) fn with_unfenced(mut self, unfenced: super::Unfenced) -> Self {
-        self.lanes.set_unfenced(unfenced);
-        self
-    }
-
-    pub(super) fn with_queues(mut self, queues: super::send_retry::Asks) -> Self {
-        self.queues = queues;
+    pub(super) fn with_outbox(mut self, outbox: Outbox) -> Self {
+        self.lanes.set_outbox(outbox.clone());
+        self.outbox = outbox;
         self
     }
 
@@ -1141,10 +1137,6 @@ impl Timelines {
         ));
     }
 
-    /// Whatever is written in an open room goes through here or [`Self::with_active_timeline`],
-    /// but for files (`upload`, `big_upload`), which take a while to be ready: the room's list of
-    /// members is looked at right before (`late_members`).
-    ///
     /// Looks up the room's live timeline (parking behind any in-flight build for the same
     /// view or spawning one shared off-loop build on cache miss so SQLite contention never
     /// blocks the worker loop).
@@ -1154,13 +1146,11 @@ impl Timelines {
         Fut: Future<Output = Result<()>> + SendOutsideWasm + 'static,
     {
         let key = threads::key(room_id, self.thread.as_deref());
-        let late_members = self.late_members.clone();
         if let Some(timeline) = self.cached(&key) {
-            self.spawn(what, after_a_look(late_members, timeline, work));
+            self.spawn(what, work(timeline));
             return;
         }
-        let work: PendingTimelineWork =
-            Box::new(move |timeline| Box::pin(after_a_look(late_members, timeline, work)));
+        let work: PendingTimelineWork = Box::new(move |timeline| Box::pin(work(timeline)));
         self.park(room_id, key, Parked::Action { what, work });
     }
 
@@ -1247,8 +1237,7 @@ impl Timelines {
         Fut: Future<Output = Result<()>> + SendOutsideWasm + 'static,
     {
         if let Some(timeline) = self.shown_detached(room_id) {
-            let late_members = self.late_members.clone();
-            self.spawn(what, after_a_look(late_members, timeline, work));
+            self.spawn(what, work(timeline));
             return;
         }
         self.with_timeline(room_id, what, work).await;
@@ -2722,13 +2711,15 @@ impl Timelines {
                     Some(_) => "Could not remove the reaction",
                     None => "Could not react",
                 };
-                let queues = self.queues.clone();
+                let (outbox, left) = (self.outbox.clone(), self.left.clone());
                 let door = self.door.clone();
                 self.spawn(what, async move {
                     // (It is not given up halfway: the SDK would not put it back then.)
                     if ours == Some(false) {
                         door.check_live(timeline.room())
                             .map_err(|blocked| anyhow!(blocked))?;
+                    } else if ours.is_none() {
+                        would_go(timeline.room(), &left, &outbox)?;
                     }
                     timeline
                         .toggle_reaction_with_extra_content(&target?, &key, extra)
@@ -2737,8 +2728,8 @@ impl Timelines {
                     if ours == Some(true) {
                         // Taking back a reaction that failed aborts it, which only wakes
                         // the room's queue: after a failure taken as passing it is
-                        // stopped, and what was held up behind it would wait for ever.
-                        start_queue(&queues, &timeline);
+                        // stopped, and what was held up behind it would wait for its pause.
+                        tried(&outbox, timeline.room());
                     }
                     Ok(())
                 });
@@ -2749,7 +2740,7 @@ impl Timelines {
                 reason,
             } => {
                 let cache = self.pinned_cache.clone();
-                let queues = self.queues.clone();
+                let (outbox, left) = (self.outbox.clone(), self.left.clone());
                 let rid = room_id.clone();
                 let clean_reason = reason
                     .as_deref()
@@ -2760,6 +2751,11 @@ impl Timelines {
                     "Could not delete",
                     move |timeline| async move {
                         let target = item_id(&item)?;
+                        // The deletion of what is at the server goes through the queue. (What never
+                        // went is just taken out.)
+                        if matches!(item, ItemRef::Event(_)) {
+                            would_go(timeline.room(), &left, &outbox)?;
+                        }
                         let failed = matches!(item, ItemRef::Transaction(_))
                             && find_event(&timeline, &target).await.is_some_and(|event| {
                                 matches!(
@@ -2774,8 +2770,8 @@ impl Timelines {
                         if failed {
                             // A message that failed with an error taken as passing left the
                             // room's queue stopped: aborting it only wakes the queue, and what
-                            // was held up behind it would wait for ever.
-                            start_queue(&queues, &timeline);
+                            // was held up behind it would wait for its pause.
+                            tried(&outbox, timeline.room());
                         }
                         if let ItemRef::Event(id) = item {
                             lock_or_recover(&cache).invalidate_room_event(&rid, &id);
@@ -2786,30 +2782,31 @@ impl Timelines {
                 .await;
             }
             MatrixCmd::Retry { room_id, item } => {
-                let queues = self.queues.clone();
+                let (outbox, left) = (self.outbox.clone(), self.left.clone());
                 self.with_active_timeline(
                     &room_id,
                     "Could not retry",
                     move |timeline| async move {
                         let wanted = item_id(&item)?;
-                        let mut tried = false;
+                        would_go(timeline.room(), &left, &outbox)?;
+                        let mut waits = false;
                         for target in failed_parts(&timeline, &wanted, true).await {
-                            tried |= timeline.retry_send(&wanted, target).await.sdk()?;
+                            waits |= timeline.retry_send(&wanted, target).await.sdk()?;
                         }
-                        if !tried {
+                        if !waits {
                             bail!(NOTHING_WAITS);
                         }
                         // The SDK stops a room's queue after a failure it takes as
                         // passing, such as a network error (matrix-sdk 0.21.0; not after
-                        // the others); nothing would be tried again without this.
-                        start_queue(&queues, &timeline);
+                        // the others): nothing would be tried before its pause is over.
+                        tried(&outbox, timeline.room());
                         Ok(())
                     },
                 )
                 .await;
             }
             MatrixCmd::Discard { room_id, item } => {
-                let queues = self.queues.clone();
+                let outbox = self.outbox.clone();
                 self.with_active_timeline(
                     &room_id,
                     "Could not discard",
@@ -2823,8 +2820,8 @@ impl Timelines {
                             bail!(NOTHING_WAITS);
                         }
                         // Aborting only wakes the room's queue: after a failure taken as
-                        // passing it is stopped, and what waits behind would stay there.
-                        start_queue(&queues, &timeline);
+                        // passing it is stopped, and what waits behind would wait for its pause.
+                        tried(&outbox, timeline.room());
                         Ok(())
                     },
                 )
@@ -3042,24 +3039,10 @@ async fn decrypt_again(timeline: &Timeline, event_id: &str) -> Result<super::Ret
     Ok(Retried::StillLocked)
 }
 
-/// `work`, once the list of members was looked at that what it writes is encrypted for.
-async fn after_a_look<Fut>(
-    late_members: super::late_members::LateMembers,
-    timeline: Arc<Timeline>,
-    work: impl FnOnce(Arc<Timeline>) -> Fut,
-) -> Result<()>
-where
-    Fut: Future<Output = Result<()>>,
-{
-    late_members.before_queueing(timeline.room()).await;
-    work(timeline).await
-}
-
-/// Has the send queue of the timeline's room started by the session loop, after something in
-/// it was tried again or taken back: not while the session is paused, nor before the room list
-/// is up to date (see `send_retry::Starter`).
-fn start_queue(queues: &super::send_retry::Asks, timeline: &Timeline) {
-    let _ = queues.send(vec![timeline.room().room_id().to_owned()]);
+/// The user tried something in `room` again, or took it back: what waits there need not wait for the
+/// end of a pause any more.
+fn tried(outbox: &Outbox, room: &Room) {
+    outbox.tell(super::outbox::Input::TryAgain(room.room_id().to_owned()));
 }
 
 /// Why nothing is sent in a room that was left, or that we are not in yet.
@@ -3429,6 +3412,18 @@ fn receipt_type(public: bool) -> ReceiptType {
 /// already marked left here while a stale sync catches up).
 pub(super) fn is_joined(room: &Room, left: &super::left::LeftRooms) -> bool {
     room.state() == matrix_sdk::RoomState::Joined && !left.gone(room)
+}
+
+/// Before something is put into the send queue of `room`, or tried again there: whether it would ever
+/// go out. If not, it would wait there without a word, so the user is told why instead.
+fn would_go(room: &Room, left: &super::left::LeftRooms, outbox: &Outbox) -> anyhow::Result<()> {
+    if !is_joined(room, left) {
+        bail!(NOT_IN_THIS_ROOM);
+    }
+    match outbox.broken_for_good() {
+        Some(why) => bail!(why),
+        None => Ok(()),
+    }
 }
 
 /// Remembers that what `timeline` shows, of a room or its thread `root`, was read here: the
@@ -9610,7 +9605,7 @@ pub(super) mod tests {
 
     /// A message of the stand-in server's rooms: `sender` said `body` in `room`;
     /// `thread`: as a reply in the thread that starts at that event.
-    pub(super) fn said(
+    pub(in crate::matrix) fn said(
         room: &str,
         id: &str,
         sender: &str,

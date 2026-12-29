@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::{UserId, room_id, user_id};
+use matrix_sdk_base::RoomInfo;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
@@ -13,8 +14,8 @@ use super::*;
 use crate::matrix::agent::{Agent, AgentCmd, AgentEvent};
 use crate::matrix::calls::Calls;
 use crate::matrix::direct::Door;
-use crate::matrix::fence::Unfenced;
 use crate::matrix::left::testing::BOB;
+use crate::matrix::outbox;
 use crate::matrix::rooms::tests::{
     fake_client_with_cache, in_memory, live_timelines_of, timeline_where,
 };
@@ -22,6 +23,7 @@ use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent};
 use crate::time::Instant;
 
+mod queues;
 mod server;
 mod worker;
 
@@ -103,6 +105,9 @@ async fn stage(
             if request.path.ends_with("/members") {
                 return Some(lists(asked.fetch_add(1, Ordering::SeqCst)));
             }
+            if request.path.ends_with("/keys/query") {
+                return Some(fake::nobody_has_a_device(request));
+            }
             if request.method == "PUT" && request.path.contains("/send/") {
                 let sent = json!({ "event_id": "$sent:localhost" });
                 return Some(fake::Reply::Json(sent.to_string()));
@@ -146,6 +151,12 @@ async fn stage(
     about_to_send(&room).await;
     assert_eq!(lists_asked_for(&server), 1);
     (server, room, LateMembers::default())
+}
+
+/// For an owner of the send queues that has the members looked at as `late` remembers them.
+fn door_with(late: &LateMembers) -> Door {
+    let (devices, left) = Default::default();
+    Door::new(outbox::Outbox::nobody(), late.clone(), devices, left)
 }
 
 /// What the SDK does with the members before it encrypts a message.
@@ -460,8 +471,8 @@ async fn an_answer_worked_in_late_is_put_right_by_the_next() {
     assert!(late.known().awaited.is_empty());
 }
 
-/// The counts changed and nobody heard, as after a missed answer: whatever is written in the room
-/// that is open has them looked at first.
+/// The counts changed in an answer that was missed: whatever is written in the room after that has them
+/// looked at first.
 #[tokio::test(flavor = "multi_thread")]
 async fn whatever_is_written_in_an_open_room_goes_to_who_came_unheard() {
     let (server, room, late) =
@@ -469,7 +480,16 @@ async fn whatever_is_written_in_an_open_room_goes_to_who_came_unheard() {
     let client = room.client();
     let (timelines, mut events, _watches) =
         live_timelines_of(client.clone(), &crate::matrix::left::LeftRooms::default());
-    let mut timelines = timelines.with_late_members(late);
+    let people = outbox::People {
+        client: client.clone(),
+        devices: Default::default(),
+        door: door_with(&late),
+    };
+    let (nobody, _) = crate::matrix::matrix_event_channel();
+    let keeper = outbox::Keeper::at_work(people, &[], nobody).await;
+    let session = keeper.outbox().session();
+    let late = late.telling(keeper.outbox(), &client);
+    let mut timelines = timelines.with_late_members(late.clone());
     timelines
         .handle(MatrixCmd::OpenRoom {
             room_id: ROOM.to_owned(),
@@ -505,6 +525,11 @@ async fn whatever_is_written_in_an_open_room_goes_to_who_came_unheard() {
     .enumerate()
     {
         client.sync_once(SyncSettings::default()).await.unwrap();
+        let before = session.borrow().list_no();
+        late.missed_some(&client);
+        while session.borrow().list_no() == before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         timelines.handle(command).await;
         let sent = || {
             let asked = server.requests();
@@ -522,20 +547,19 @@ async fn whatever_is_written_in_an_open_room_goes_to_who_came_unheard() {
     }
 }
 
-/// The end of a poll does not wait in the send queue, and the queue may be held while the sync is
+/// The end of a poll does not wait in the send queue, and the room may be off while the sync is
 /// down: the list is asked for all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_end_of_a_poll_asks_for_the_list_while_the_queue_is_held() {
-    let (server, room, mut late) =
+    let (server, room, late) =
         stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
-    // One that is never started.
-    let rooms = RoomListService::new(room.client()).await.unwrap();
-    late.list = Some(Arc::new(rooms));
     let (timelines, mut events, _watches) =
         live_timelines_of(room.client(), &crate::matrix::left::LeftRooms::default());
-    let mut timelines = timelines
-        .with_late_members(late.clone())
-        .with_door(Door::that_looks_at(late.clone()));
+    // (No sync ever answers in it.)
+    let session = outbox::ByHand::quick();
+    let (outbox, devices) = (session.outbox(), Default::default());
+    let door = Door::new(outbox, late.clone(), devices, Default::default());
+    let mut timelines = timelines.with_late_members(late).with_door(door);
     timelines
         .handle(MatrixCmd::OpenRoom {
             room_id: ROOM.to_owned(),
@@ -543,8 +567,6 @@ async fn the_end_of_a_poll_asks_for_the_list_while_the_queue_is_held() {
         })
         .await;
     timeline_where(&mut events, ROOM, 1, |_| true).await;
-    // The room was opened while the room list was up to date.
-    late.known().in_the_dark.clear();
     about_to_send(&room).await;
     let asked_before = lists_asked_for(&server);
     room.send_queue().set_enabled(false);
@@ -592,11 +614,12 @@ async fn a_call_is_not_declined_while_nothing_may_go_out() {
     let (server, room, _late) =
         stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
     for paused in [false, true] {
-        let door = Door::behind(&tokio::sync::watch::Sender::new(!paused));
+        let fence = tokio::sync::watch::Sender::new(!paused);
+        let session = outbox::ByHand::new(&fence, Duration::ZERO);
         if paused {
-            door.pause();
+            session.pause();
         }
-        let (mut calls, mut said) = calls_through(&room, door).await;
+        let (mut calls, mut said) = calls_through(&room, Door::of(&session)).await;
         let (began, from) = (Instant::now(), server.requests().len());
         calls.decline_call(ROOM.to_owned(), "$ring".to_owned());
         match said.recv().await {
@@ -617,19 +640,13 @@ async fn a_call_is_not_declined_while_nothing_may_go_out() {
 /// does not wait for the room list, but has the list of members asked for.
 #[tokio::test]
 async fn a_call_is_declined_at_once_and_the_list_asked_for_while_the_room_list_is_not_there() {
-    let (server, room, mut late) =
+    let (server, room, late) =
         stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
-    // One that is never started, and would be waited for longer than a decline may take.
-    let rooms = Arc::new(RoomListService::new(room.client()).await.unwrap());
-    let hour = Duration::from_secs(60 * 60);
-    late.list = Some(rooms.clone());
-    let door = Door::new(
-        Some((rooms, hour)),
-        late,
-        Default::default(),
-        Default::default(),
-        Unfenced::never(),
-    );
+    // The sync never answers, and would be waited for longer than a decline may take.
+    let fence = tokio::sync::watch::Sender::new(false);
+    let session = outbox::ByHand::new(&fence, Duration::from_secs(60 * 60));
+    let (outbox, devices) = (session.outbox(), Default::default());
+    let door = Door::new(outbox, late, devices, Default::default());
     let (mut calls, mut said) = calls_through(&room, door).await;
     calls.decline_call(ROOM.to_owned(), "$ring".to_owned());
     match said.recv().await {
@@ -673,6 +690,39 @@ async fn a_reaction_goes_out_in_the_clear_and_asks_for_no_list() {
     assert_eq!(lists_asked_for(&server), 1);
 }
 
+/// Each fetch has the SDK give everybody a new key, so one that brings nothing new is to be avoided.
+#[tokio::test]
+async fn while_nobody_tells_who_comes_the_list_is_given_up_once_for_each_number() {
+    let only_us = |_| fake::Reply::Json(list(&[(fake::ME, "join")]));
+    let (_server, room, late) = stage(true, 1, only_us).await;
+    // The counts agree with the list, so with the sync there is nothing to do.
+    late.see_to(&room, 1, false).await;
+    assert!(room.are_members_synced());
+    for (number, is_new) in [(1, true), (1, false), (3, true), (2, false), (3, false)] {
+        late.see_to(&room, number, true).await;
+        assert_eq!(!room.are_members_synced(), is_new, "{number}");
+        about_to_send(&room).await;
+    }
+    // The next one asks while the first is still at it.
+    late.hold_next(Duration::from_millis(50));
+    let mut first = std::pin::pin!(late.see_to(&room, 4, true));
+    assert!(crate::wakers::now(first.as_mut()).await.is_none());
+    late.see_to(&room, 4, true).await;
+    assert!(room.are_members_synced(), "it was seen to already");
+    first.await;
+    assert!(!room.are_members_synced());
+
+    let (_server, plain, late) = stage(false, 1, only_us).await;
+    plain
+        .update_room_info(|mut info| {
+            info.mark_encryption_state_synced();
+            (info, RoomInfoNotableUpdateReasons::empty())
+        })
+        .await;
+    late.see_to(&plain, 1, true).await;
+    assert!(plain.are_members_synced(), "nobody is given a key there");
+}
+
 /// The sync is down, and the list was missing before that already. The one that is fetched then
 /// has bob, of whom the counts do not know yet: it is not held against them.
 #[tokio::test]
@@ -687,7 +737,8 @@ async fn a_list_fetched_while_the_sync_is_down_is_not_held_against_older_counts(
     late.list = Some(Arc::new(rooms));
     room.mark_members_missing();
     for _ in 0..3 {
-        late.look(&room).await;
+        late.see_to(&room, 1, true).await;
+        late.compare(&room).await;
         about_to_send(&room).await;
         assert_eq!(lists_asked_for(&server), 2);
     }
@@ -818,4 +869,119 @@ async fn the_people_of_one_answer_are_bounded() {
     let (people, _) = late.told(&room, &answer(&[member_event(BOB, "join")], &many));
     assert_eq!(people.len(), PEOPLE);
     assert!(people.contains_key(user_id!("@bob:localhost")));
+}
+
+/// Whoever turns the send queues hears of it, and has the members of a room looked at once more. Of an
+/// answer that was heard it hears nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn that_news_of_the_members_were_missed_is_told_to_the_owner_of_the_send_queues() {
+    let (_server, room, late) =
+        stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
+    let client = room.client();
+    let (_fence, is_up) = tokio::sync::watch::channel(false);
+    let (events, _events) = crate::matrix::matrix_event_channel();
+    let manner = outbox::Manner::new(Duration::from_secs(10), &[]);
+    let mut keeper = outbox::Keeper::new(client.clone(), is_up, events, manner).await;
+    let mut session = keeper.outbox().session();
+    let people = outbox::People {
+        client: client.clone(),
+        devices: Default::default(),
+        door: door_with(&late),
+    };
+    keeper.begin(client.clone(), people, || {
+        futures::stream::pending::<bool>()
+    });
+    let within = Duration::from_secs(5);
+    // It has begun.
+    let begins = tokio::time::timeout(within, session.changed()).await;
+    assert!(matches!(begins, Ok(Ok(()))));
+
+    let (tells, updates) = broadcast::channel(1);
+    for _ in 0..2 {
+        assert!(tells.send(RoomUpdates::default()).is_ok());
+    }
+    let late = late.telling(keeper.outbox(), &client);
+    let following = tokio::spawn(late.follow(client, updates));
+    let hears = tokio::time::timeout(within, session.changed()).await;
+    assert!(matches!(hears, Ok(Ok(()))));
+    // (Not before the one that was left is heard, or that would be missed as well.)
+    let is_heard = async {
+        while !tells.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let is_heard = tokio::time::timeout(within, is_heard).await;
+    is_heard.expect("the follower has stopped");
+    assert!(tells.send(RoomUpdates::default()).is_ok());
+    drop(tells);
+    // (It ends when all of them were heard.)
+    following.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!session.has_changed().unwrap());
+    keeper.end().await;
+}
+
+/// What waits in a room that the user is not in is left out of every look at the queues. So their owner
+/// hears when they are in it again, however that comes about.
+#[tokio::test]
+async fn the_owner_of_the_send_queues_hears_when_the_user_is_in_a_room_again() {
+    let only_us = |_| fake::Reply::Json(list(&[(fake::ME, "join")]));
+    let (_server, room, late) = stage(true, 1, only_us).await;
+    let client = room.client();
+    let session = outbox::ByHand::quick();
+    let becomes = async |state: fn(&mut RoomInfo)| {
+        room.update_room_info(|mut info| {
+            state(&mut info);
+            (info, RoomInfoNotableUpdateReasons::empty())
+        })
+        .await;
+    };
+    let told = async |count: usize| {
+        let mut told = Vec::new();
+        let hears = async {
+            while told.len() < count {
+                told.extend(session.was_told().iter().map(|input| format!("{input:?}")));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let hears = tokio::time::timeout(Duration::from_secs(5), hears).await;
+        assert!(hears.is_ok(), "only {told:?}");
+        told
+    };
+
+    // They left it in an earlier session, and the first answer of this one has them in there again.
+    becomes(RoomInfo::mark_as_left).await;
+    let late = late.telling(session.outbox(), &client);
+    let (tells, updates) = broadcast::channel(1);
+    let following = tokio::spawn(late.clone().follow(client.clone(), updates));
+    becomes(RoomInfo::mark_as_joined).await;
+    assert!(tells.send(RoomUpdates::default()).is_ok());
+    assert_eq!(told(1).await, ["Changed"]);
+
+    // An answer from before makes them look invited, and the app puts that right by itself.
+    becomes(RoomInfo::mark_as_invited).await;
+    let mut invited = RoomUpdates::default();
+    let id = room.room_id().to_owned();
+    invited.invited.insert(id, Default::default());
+    assert!(tells.send(invited).is_ok());
+    assert_eq!(told(1).await, ["Left"]);
+    late.tell_where_the_user_is_again(&client);
+    assert_eq!(session.was_told().len(), 0, "not yet");
+    becomes(RoomInfo::mark_as_joined).await;
+    late.tell_where_the_user_is_again(&client);
+    assert_eq!(told(1).await, ["Changed"]);
+    late.tell_where_the_user_is_again(&client);
+    assert_eq!(session.was_told().len(), 0, "that is known");
+
+    // Whatever was missed: all rooms are looked at once more, and those they are not in watched.
+    becomes(RoomInfo::mark_as_left).await;
+    for _ in 0..2 {
+        assert!(tells.send(RoomUpdates::default()).is_ok());
+    }
+    assert_eq!(told(2).await, ["MembersUnsure", "NewsLost"]);
+    becomes(RoomInfo::mark_as_joined).await;
+    assert!(tells.send(RoomUpdates::default()).is_ok());
+    assert_eq!(told(1).await, ["Changed"]);
+    drop(tells);
+    following.await.unwrap();
 }

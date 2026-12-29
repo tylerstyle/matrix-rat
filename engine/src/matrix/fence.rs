@@ -5,9 +5,9 @@
 //! the stores are its own again ([`super::MatrixHandle::disarm_write_fence`]). In the terminal the
 //! stores have a lock of their own, and the fence stays down.
 //!
-//! Whoever is about to write asks whether it is up. Here is how those hear of it who wait: for its
-//! end, to make up for what they could not write, or for its beginning, to give up what they have
-//! under way.
+//! Whoever is about to write asks whether it is up. Here is how those hear of its end who have to
+//! make up for what they could not write. (What is sent waits for its end, and is given up when it
+//! goes up, by the same word: `outbox::Outbox`.)
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -31,11 +31,6 @@ impl Unfenced {
         Self(up.subscribe())
     }
 
-    /// Whether the fence is up.
-    pub(super) fn is_up(&self) -> bool {
-        *self.0.borrow()
-    }
-
     /// Ends when the fence has come down since this last ended, and is not up again already.
     pub(super) async fn again(&mut self) {
         loop {
@@ -49,24 +44,8 @@ impl Unfenced {
         }
     }
 
-    /// Ends when the fence is up: at once if it is already.
-    pub(super) async fn goes_up(mut self) {
-        if self.0.wait_for(|up| *up).await.is_err() {
-            // Nobody is left who could put it up.
-            std::future::pending::<()>().await;
-        }
-    }
-
-    /// Ends when `fenced` says that the fence is not up, maybe at once.
-    pub(super) async fn while_fenced(mut self, fenced: impl Fn() -> bool) {
-        // How often it came down until now says nothing about the next time.
-        self.0.borrow_and_update();
-        while fenced() {
-            self.again().await;
-        }
-    }
-
     /// Of a fence that nobody moves.
+    #[cfg(test)]
     pub(super) fn never() -> Self {
         Self(watch::channel(false).1)
     }
@@ -97,6 +76,7 @@ mod tests {
             assert!(heard.is_ok(), "somebody was not told");
         }
         // Busy as it came down.
+        handle.arm_write_fence();
         handle.disarm_write_fence();
         for waits in &mut all {
             let heard = tokio::time::timeout(Duration::from_secs(5), waits.again()).await;
@@ -124,33 +104,5 @@ mod tests {
         assert!(now(pin!(waits.again())).await.is_none(), "it is up again");
         handle.disarm_write_fence();
         assert!(now(pin!(waits.again())).await.is_some());
-    }
-
-    /// The worker puts it up as well, when it is abandoned.
-    #[tokio::test]
-    async fn whoever_puts_the_fence_up_wakes_those_who_wait_for_that() {
-        let (fenced, is_up) = (AtomicBool::new(false), watch::Sender::new(false));
-        let waits = Unfenced::of(&is_up);
-        let mut waits = pin!(waits.goes_up());
-        assert!(now(waits.as_mut()).await.is_none());
-        put_up(&fenced, &is_up);
-        assert!(now(waits).await.is_some());
-        assert!(fenced.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn whoever_has_to_give_up_hears_that_the_fence_goes_up_and_also_that_it_is() {
-        let (handle, _commands) = MatrixHandle::for_test();
-        let waits = Unfenced::of(&handle.fence_is_up);
-        let mut before = pin!(waits.clone().goes_up());
-        assert!(now(before.as_mut()).await.is_none(), "it is down");
-        handle.arm_write_fence();
-        assert!(now(before.as_mut()).await.is_some());
-        // Only began to wait as it was up already.
-        assert!(now(pin!(waits.clone().goes_up())).await.is_some());
-        // Up and down again meanwhile: a sending that begins now has nothing to fear.
-        handle.disarm_write_fence();
-        assert!(now(pin!(waits.goes_up())).await.is_none());
-        assert!(now(pin!(Unfenced::never().goes_up())).await.is_none());
     }
 }

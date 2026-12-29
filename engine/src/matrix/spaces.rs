@@ -1648,6 +1648,17 @@ pub(super) mod fake {
 
     pub const UPLOADS: &str = r#"{"m.upload.size":50000000}"#;
 
+    /// Nobody has a device of those whom the server is asked for. (Whoever such an answer leaves out,
+    /// as the usual one does, has the SDK wait 5 s for one before each message, if he came while no
+    /// sync was running.)
+    pub fn nobody_has_a_device(request: &Request) -> Reply {
+        let mut asked: Value = serde_json::from_str(&request.body).unwrap();
+        for (_, devices) in asked["device_keys"].as_object_mut().unwrap() {
+            *devices = json!({});
+        }
+        Reply::Json(json!({ "device_keys": asked["device_keys"] }).to_string())
+    }
+
     /// What a homeserver says that has nothing to tell.
     fn usual(request: &Request, sync: &str) -> String {
         let path = request.path.as_str();
