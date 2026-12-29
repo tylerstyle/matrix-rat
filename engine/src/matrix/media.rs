@@ -6457,6 +6457,65 @@ mod tests {
         );
     }
 
+    /// What is asked for a picture before its own file, in this order. Whoever answers first is
+    /// taken, so the order says how much a picture costs, and whom it is asked of.
+    #[test]
+    fn a_picture_is_asked_for_in_the_order_that_costs_least() {
+        use matrix_sdk::ruma::events::room::EncryptedFile;
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        let mut plain = std::io::Cursor::new(b"x".to_vec());
+        let mut encryptor = AttachmentEncryptor::new(&mut plain);
+        std::io::copy(&mut encryptor, &mut std::io::sink()).unwrap();
+        let keys = encryptor.finish();
+        let file = |name: &str, encrypted: bool| {
+            let uri = matrix_sdk::ruma::OwnedMxcUri::from(format!("mxc://example.org/{name}"));
+            if !encrypted {
+                return MediaSource::Plain(uri);
+            }
+            let (info, hashes) = (keys.encryption_info.clone(), keys.hashes.clone());
+            MediaSource::Encrypted(Box::new(EncryptedFile::new(uri, info, hashes)))
+        };
+        let asked = |encrypted, thumbnail: Option<Option<u64>>, size, full, browser| {
+            let media = MediaRef {
+                full: file("full", encrypted),
+                thumbnail: thumbnail.map(|size| (file("thumb", encrypted), size)),
+            };
+            before_the_file(&media, Some(size), full, browser, None, browser)
+                .iter()
+                .map(|step| match (step.from_full, step.thumbnail) {
+                    (true, _) => "file",
+                    (false, None) => "sender",
+                    (false, Some(_)) => "server",
+                })
+                .collect::<Vec<_>>()
+        };
+        let (own, none) = (Some(Some(10_000)), None);
+        let (small, large) = (SMALL_FILE, SMALL_FILE + 1);
+        let (inline, viewer) = (false, true);
+
+        // The terminal: a small file is the picture for the viewer too.
+        let terminal = |encrypted, thumb, size, full| asked(encrypted, thumb, size, full, false);
+        let all = ["file", "sender", "server"];
+        assert_eq!(terminal(false, own, small, inline), all);
+        assert_eq!(terminal(false, own, large, inline), all[1..]);
+        assert_eq!(terminal(false, none, large, inline), ["server"]);
+        assert_eq!(terminal(true, own, large, inline), ["sender"]);
+        assert!(terminal(true, none, large, inline).is_empty());
+        assert!(terminal(false, own, small, viewer).is_empty());
+
+        // The browser: the server's preview is of a size we ask for, the sender's of any.
+        let browser = |encrypted, thumb, full| asked(encrypted, thumb, small, full, true);
+        for full in [inline, viewer] {
+            assert_eq!(browser(false, own, full), ["server", "sender"]);
+            assert_eq!(browser(false, none, full), ["server"]);
+            assert_eq!(browser(true, own, full), ["sender"]);
+            assert!(browser(true, none, full).is_empty());
+        }
+        let too_large = Some(Some(MAX_DOWNLOAD + 1));
+        assert_eq!(browser(false, too_large, inline), ["server"]);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn browser_viewer_fetches_encrypted_sender_thumbnail_first_and_falls_back_when_absent() {
         use matrix_sdk::ruma::events::room::EncryptedFile;
