@@ -172,7 +172,7 @@ Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUN
 | `shown` in `matrix/mod.rs` | what `Debug` and the logs may say of it |
 | `App::on_matrix` | which function takes it in |
 | `snapshot_of` in `shell/held_events.rs` | whether a newer one replaces it while it waits |
-| `on_event` in `agent/serve.rs` | whether `serve` cares |
+| `on_event` in `agent/serve/hub.rs` | whether `serve` cares |
 
 **The tests ask:**
 
