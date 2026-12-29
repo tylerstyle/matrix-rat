@@ -90,35 +90,35 @@ const REFUSE = `(() => {
   };
 })();`;
 
+const WANTED = LISTENERS.trim().split("\n").flatMap((line) => {
+  const [whose, kinds] = line.split(/: (?=[^:]*$)/);
+  return kinds.split(" ").map((kind) => `${whose}: ${kind}`);
+});
+
 export async function listeners() {
-  const all = await listenersOfThePage([WATCH]);
-  const wanted = LISTENERS.trim().split("\n").flatMap((line) => {
-    const [whose, kinds] = line.split(/: (?=[^:]*$)/);
-    return kinds.split(" ").map((kind) => `${whose}: ${kind}`);
-  });
-  // The app adds its own in one go: nothing of the page's start and nothing that comes later
-  // (pictures, the service worker) is among them.
-  const added = all.slice(all.indexOf(wanted[0]), all.lastIndexOf(wanted.at(-1)) + 1);
-  const at = Array.from({ length: Math.max(added.length, wanted.length) }, (_, i) => i)
-    .find((i) => added[i] !== wanted[i]);
+  const added = await listenersOfTheApp([WATCH]);
+  const at = Array.from({ length: Math.max(added.length, WANTED.length) }, (_, i) => i)
+    .find((i) => added[i] !== WANTED[i]);
   ok("every listener of the app is added once, with its options and in its order", at === undefined,
-    at === undefined ? `${added.length}` : `number ${at + 1} is ${added[at] ?? "none"}, wanted ${wanted[at] ?? "none"}; all: ${added.join(", ")}`);
+    at === undefined ? `${added.length}` : `number ${at + 1} is ${added[at] ?? "none"}, wanted ${WANTED[at] ?? "none"}; all: ${added.join(", ")}`);
 
   const said = () => consoleLines.filter((line) => line.includes("matrix-rat: a listener could not be added: pointerover")).length;
   const before = said();
-  const others = await listenersOfThePage([REFUSE, WATCH]);
-  ok("a listener that the browser refuses is named in the log, and the others are added",
-    said() === before + 1 && others.join() === all.join(),
-    `said ${said() - before} times, ${others.length} of ${all.length} asked for`);
+  const asked = await listenersOfTheApp([REFUSE, WATCH]);
+  ok("a listener that the browser refuses is named in the log, and the app goes on to the others",
+    said() === before + 1 && asked.join() === added.join(),
+    `said ${said() - before} times, ${asked.length} of ${added.length} asked for`);
 }
 
-// All listeners that are added until the demo is on the screen, with `scripts` run before its own.
-async function listenersOfThePage(scripts) {
+// What the app adds as it starts in the demo, with `scripts` run before its own.
+async function listenersOfTheApp(scripts) {
   const page = await Page.open("listeners", null, 1280, 800);
   for (const source of scripts) await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source });
   await page.navigate(demoUrl);
   await page.waitText("Rooms");
   const all = await page.eval("window.__mrListeners");
   await page.close();
-  return all;
+  // The app adds its own in one go: nothing of the page's start and nothing that comes later
+  // (pictures, the service worker) is among them.
+  return all.slice(all.indexOf(WANTED[0]), all.lastIndexOf(WANTED.at(-1)) + 1);
 }
