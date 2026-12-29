@@ -90,7 +90,6 @@ struct Sent {
     reads: Arc<Reads>,
     /// The one place where the files are read.
     place: OwnSlots,
-    send: u64,
     /// The places of those that went, as the app was told.
     went: Vec<usize>,
     /// How the whole message ended, once the app was told: whether all of it was sent.
@@ -192,18 +191,15 @@ impl Sent {
         press(&mut app, KeyCode::Enter);
         assert!(app.composer.is_empty() && app.attachments().is_empty());
         app.a_second_passes();
-        let mut send = None;
+        let mut is_sent = false;
         while let Ok(command) = asked.try_recv() {
-            if let MatrixCmd::SendFiles { send: number, .. } = &command {
-                send = Some(*number);
-            }
-            if matches!(
-                command,
-                MatrixCmd::SendFiles { .. } | MatrixCmd::BigUpload(_)
-            ) {
+            let has_files = matches!(command, MatrixCmd::SendFiles { .. });
+            is_sent |= has_files;
+            if has_files || matches!(command, MatrixCmd::BigUpload(_)) {
                 stage.timelines.handle_in_session(command).await;
             }
         }
+        assert!(is_sent, "the worker gets it");
         let sent = Self {
             stage,
             app,
@@ -211,7 +207,6 @@ impl Sent {
             fence,
             reads,
             place,
-            send: send.expect("the worker gets it"),
             went: Vec::new(),
             ended: None,
             waiting: 0,
