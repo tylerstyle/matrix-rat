@@ -6,8 +6,8 @@ import { GRID, Page } from "./driver/page.mjs";
 import { afterStart, isSyncedScreen } from "./driver/login.mjs";
 import { switchToRoom } from "./driver/chat.mjs";
 import {
-  activateOnly, clickActionLog, fireSwNoticeClick, installClickSpy, installShowSpy, swWindowOrder,
-  waitShown,
+  activateOnly, clickActionLog, fireSwNoticeClick, installClickSpy, installShowSpy, showNotice,
+  swWindowOrder, waitShown,
 } from "./driver/notices.mjs";
 import {
   clickThenUseHere, clickWhileOwnerStarts, clickWhileTwoStart, clickWithReadyOwnerBehind,
@@ -349,19 +349,7 @@ async function clickWithSlowOwner({ page, demoTab, elsewhereTab, staleUseHereTab
     return true;
   })()`);
   try {
-    await evalInWorker(
-      page.browserContextId,
-      homeserver,
-      `(async () => {
-        await self.registration.showNotification("matrix-rat", {
-          body: "late owner click check",
-          tag: ${JSON.stringify(tag1)},
-          renotify: true,
-          data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
-        });
-        return true;
-      })()`,
-    );
+    await showNotice(page, tag1, loungeId, "late owner click check");
     const lateClick = await fireSwNoticeClick(page);
     await activateOnly(elsewhereTab, [page, demoTab, elsewhereTab, staleUseHereTab]);
     const lateOwnerOpened =
@@ -435,15 +423,10 @@ async function clickWithoutOwner({ page, demoTab, staleUseHereTab, tag1, loungeI
         };
         const existing = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
         self.__owStaleId = existing.find((c) => c.url === self.registration.scope)?.id ?? null;
-        await self.registration.showNotification("Test Lounge", {
-          body: "openWindow path",
-          tag: ${JSON.stringify(tag1)},
-          renotify: true,
-          data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
-        });
         return true;
       })()`,
     );
+    await showNotice(page, tag1, loungeId, "openWindow path");
     const clickPromise = fireSwNoticeClick(page);
     const pollEnd = Date.now() + 6000;
     while (Date.now() < pollEnd) {

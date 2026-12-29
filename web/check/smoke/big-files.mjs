@@ -7,14 +7,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { downloadsDir, info, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { send, waitEvent } from "./driver/devtools.mjs";
-import { Page } from "./driver/page.mjs";
+import { wasmBytes, WATCH_WASM } from "./driver/watches.mjs";
+import { keepDownloads, Page } from "./driver/page.mjs";
 import { afterStart, isSyncedScreen, logInOn, putAwayOffers } from "./driver/login.mjs";
 import { createRoom, ENCRYPTED, joinRoom, sendMessage, upload } from "./driver/server.mjs";
 import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
 import { attachFiles, openRoomOn } from "./driver/chat.mjs";
 import { recordClip } from "./driver/clips.mjs";
 import { encrypted } from "./driver/encrypted-file.mjs";
-import { WATCH_WASM, wasmBytes } from "./driver/watches.mjs";
 
 const mb = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
 // The most memory a page's process has taken so far (its peak resident size, of the
@@ -521,12 +521,7 @@ export async function bigUpload() {
     let saved = null;
     let completed = null;
     if (shown && downloadsDir) {
-      await send("Browser.setDownloadBehavior", {
-        behavior: "allow",
-        browserContextId: alicePage.browserContextId,
-        downloadPath: downloadsDir,
-        eventsEnabled: true,
-      });
+      await keepDownloads(alicePage);
       const at = await alicePage.find(NAME, 26);
       if (at) {
         await alicePage.click(at[0], at[1]);
@@ -695,12 +690,7 @@ export async function downloadMemory() {
       (await page.waitText(names.dressed, 30000));
     ok("download-memory: the files are in the room", posted && opened, `posted=${posted} opened=${opened}`);
     if (downloadsDir) {
-      await send("Browser.setDownloadBehavior", {
-        behavior: "allow",
-        browserContextId: page.browserContextId,
-        downloadPath: downloadsDir,
-        eventsEnabled: true,
-      });
+      await keepDownloads(page);
     } else {
       info("download-memory: no SMOKE_DOWNLOADS folder: what is saved is not compared");
     }

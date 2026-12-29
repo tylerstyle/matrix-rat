@@ -6,14 +6,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { downloadsDir, ok, sessionUrl, sleep } from "./driver/run.mjs";
-import { send, waitEvent } from "./driver/devtools.mjs";
-import { demoUrl, fits, GRID, Page } from "./driver/page.mjs";
+import { waitEvent } from "./driver/devtools.mjs";
+import { demoUrl, fits, GRID, keepDownloads, Page } from "./driver/page.mjs";
 import { afterStart, isSyncedScreen, logInOn } from "./driver/login.mjs";
 import { ask, createRoom, sendMessage, upload } from "./driver/server.mjs";
 import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
 import { switchToRoom } from "./driver/chat.mjs";
-import { uploadEncrypted } from "./driver/encrypted-file.mjs";
 import { borderedPng, gif, gifFrameHead, png, pngAround } from "./driver/images.mjs";
+import { uploadEncrypted } from "./driver/encrypted-file.mjs";
 
 // --- Animated pictures in the browser (GIF overlay, settings, viewer, reduced motion) ---
 
@@ -626,14 +626,7 @@ export async function decode() {
       `opened=${openedPlainGif} inline=${JSON.stringify(plainInlineAnims)} viewer=${JSON.stringify(plainViewerAnims)}`);
 
     // Decode EXIF Room: 240x80 JPEG + Rotate90 renders as 80x240 portrait <canvas> (top red, bottom blue) + viewer canvas + Download original + tap-to-close.
-    if (downloadsDir) {
-      await send("Browser.setDownloadBehavior", {
-        behavior: "allow",
-        browserContextId: decPage.browserContextId,
-        downloadPath: downloadsDir,
-        eventsEnabled: true,
-      });
-    }
+    await keepDownloads(decPage);
     const openedExif = await openRoom("Decode EXIF Room");
     let exifReady = false;
     let exifSnap = null;
@@ -1051,14 +1044,7 @@ export async function decode() {
       `walked=${!!galStepsWalked} top=${!!galTopNewest} leftVid=${!!galLeftVideo} oldest=${galLeftOldest} rightVid=${galRightVideo} swipe=${galSwipeOlder}/${galSwipeNewer} esc=${!!galEscToList}`);
 
     // Decode Refusal Room: 30000x30000 PNG, 30000x30000 JPEG, and corrupt bytes are refused cleanly and Save works.
-    if (downloadsDir) {
-      await send("Browser.setDownloadBehavior", {
-        behavior: "allow",
-        browserContextId: decPage.browserContextId,
-        downloadPath: downloadsDir,
-        eventsEnabled: true,
-      });
-    }
+    await keepDownloads(decPage);
     const openedRefuse = await openRoom("Decode Refusal Room");
     const bombPngRefused = await decPage.waitText("bomb.png — too large to show here", 15000);
     const bombJpgRefused = await decPage.waitText("bomb.jpg — too large to show here", 15000);

@@ -35,6 +35,18 @@ export async function waitShown(page, count = 1, timeout = 25000) {
   return page.eval("window.__shown ?? []");
 }
 
+// Shows the notification that the app shows for a message in a room, without a message.
+export const showNotice = (page, tag, roomId, body) =>
+  evalInWorker(page.browserContextId, homeserver, `(async () => {
+    await self.registration.showNotification("Test Lounge", {
+      body: ${JSON.stringify(body)},
+      tag: ${JSON.stringify(tag)},
+      renotify: true,
+      data: { kind: "notice", room_id: ${JSON.stringify(roomId)}, event_id: null, thread: null },
+    });
+    return true;
+  })()`);
+
 // What each click on a notification did, over the whole part.
 export const clickActionLog = [];
 
@@ -72,7 +84,7 @@ export async function fireSwNoticeClick(page) {
         return origOpen.apply(this, arguments);
       };
       try {
-          dispatchAt = performance.now();
+        dispatchAt = performance.now();
         self.dispatchEvent(ev);
         await Promise.all(waited);
       } finally {

@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { downloadsDir, homeserver, info, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { send, waitEvent } from "./driver/devtools.mjs";
-import { fits, Page, sizeNote } from "./driver/page.mjs";
+import { fits, keepDownloads, Page, sizeNote } from "./driver/page.mjs";
 import { isSyncedScreen, logInOn, logOut, startAgain } from "./driver/login.mjs";
 import { ask, createRoom, joinRoom, leaveForGood, newestEvents, sendMessage, upload } from "./driver/server.mjs";
 import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
@@ -89,12 +89,7 @@ export async function sessionRooms(page) {
     // Real file download (replaces smoke-download): bob uploads a small binary file and posts
     // it; alice opens the message's context menu -> Save; CDP captures exact name and bytes.
     if (downloadsDir && chatRoom && bobToken) {
-      await send("Browser.setDownloadBehavior", {
-        behavior: "allow",
-        browserContextId: page.browserContextId,
-        downloadPath: downloadsDir,
-        eventsEnabled: true,
-      });
+      await keepDownloads(page);
       await page.eval(`(() => {
         window.__dl = { created: [], revoked: [], timers: [], expectTimer: false };
         window.__dlOrig = {

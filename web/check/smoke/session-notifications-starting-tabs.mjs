@@ -1,9 +1,9 @@
 // A click on a notification while one of several tabs is still starting.
 
-import { homeserver, ok, sessionUrl, sleep } from "./driver/run.mjs";
-import { evalInWorker } from "./driver/devtools.mjs";
-import { Page } from "./driver/page.mjs";
-import { activateOnly, fireSwNoticeClick, openHeldTab, probeByRole, swWindowOrder } from "./driver/notices.mjs";
+import { ok, sleep } from "./driver/run.mjs";
+import {
+  activateOnly, fireSwNoticeClick, openHeldTab, probeByRole, showNotice, swWindowOrder,
+} from "./driver/notices.mjs";
 
 // Starting owner held before attach_shell: open a fresh session
 // tab and hold its first `mr.page` lock request (after start.rs installs the early
@@ -13,87 +13,13 @@ import { activateOnly, fireSwNoticeClick, openHeldTab, probeByRole, swWindowOrde
 export async function clickWhileOwnerStarts({ page, demoTab, staleUseHereTab, tag1, loungeId }) {
   let startingTab = null;
   try {
-    startingTab = await Page.open("notify-starting", null, 1280, 800, "dark", page.context, false);
-    await startingTab.cmd("Page.addScriptToEvaluateOnNewDocument", {
-      source: `(() => {
-        window.__swNoticeClicks = 0;
-        window.__smokeRole = "starting";
-        if (navigator.serviceWorker) {
-          navigator.serviceWorker.addEventListener("message", (ev) => {
-            if (ev.data && ev.data.type === "notice-click") window.__swNoticeClicks++;
-            if (ev.data && ev.data.type === "smoke-whoami" && ev.ports && ev.ports[0]) {
-              ev.ports[0].postMessage("starting");
-            }
-          });
-        }
-        window.__holdingStartupLock = false;
-        let releaseGate = null;
-        const gate = new Promise((resolve) => { releaseGate = resolve; });
-        window.__releaseStartupLock = () => { if (releaseGate) releaseGate(); };
-        if (typeof LockManager !== "undefined" && LockManager.prototype && LockManager.prototype.request) {
-          const orig = LockManager.prototype.request;
-          let heldOnce = false;
-          LockManager.prototype.request = function (name) {
-            if (!heldOnce && name === "mr.page") {
-              heldOnce = true;
-              window.__holdingStartupLock = true;
-              const selfLocks = this;
-              const args = arguments;
-              return gate.then(() => orig.apply(selfLocks, args));
-            }
-            return orig.apply(this, arguments);
-          };
-        }
-      })()`,
-    });
-    await startingTab.navigate(sessionUrl);
-    const holdEnd = Date.now() + 15000;
-    let heldBeforeAttach = false;
-    while (Date.now() < holdEnd && !heldBeforeAttach) {
-      heldBeforeAttach = (await startingTab.eval("window.__holdingStartupLock === true").catch(() => false)) === true;
-      if (!heldBeforeAttach) await sleep(50);
-    }
-    // Verify the starting tab answers `{ owns: false, ready: false, pending: true }`.
-    const probeWhileStarting = await evalInWorker(
-      page.browserContextId,
-      homeserver,
-      `(async () => {
-        const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-        for (const c of list) {
-          const role = await new Promise((resolve) => {
-            const ch = new MessageChannel();
-            const t = setTimeout(() => resolve(null), 500);
-            ch.port1.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
-            try { c.postMessage({ type: "smoke-whoami" }, [ch.port2]); }
-            catch { clearTimeout(t); resolve(null); }
-          });
-          if (role === "starting") {
-            return await new Promise((resolve) => {
-              const ch = new MessageChannel();
-              const t = setTimeout(() => resolve({ timedOut: true }), 1000);
-              ch.port1.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
-              c.postMessage({ type: "notice-probe" }, [ch.port2]);
-            });
-          }
-        }
-        return null;
-      })()`,
-    );
+    const opened = await openHeldTab(page, "notify-starting", "starting");
+    startingTab = opened.tab;
+    // The starting tab answers `{ owns: false, ready: false, pending: true }`.
+    const probeWhileStarting = await probeByRole(page, "starting");
     await staleUseHereTab.eval("window.__swNoticeClicks = 0");
     await activateOnly(staleUseHereTab, [page, demoTab, staleUseHereTab, startingTab]);
-    await evalInWorker(
-      page.browserContextId,
-      homeserver,
-      `(async () => {
-        await self.registration.showNotification("Test Lounge", {
-          body: "starting owner pending check",
-          tag: ${JSON.stringify(tag1)},
-          renotify: true,
-          data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
-        });
-        return true;
-      })()`,
-    );
+    await showNotice(page, tag1, loungeId, "starting owner pending check");
     const startingClickPromise = fireSwNoticeClick(page);
     // Hold past PROBE_TIMEOUT_MS so sw.js must wait through `pending: true` without
     // calling `openWindow()` or dropping the click.
@@ -112,7 +38,7 @@ export async function clickWhileOwnerStarts({ page, demoTab, staleUseHereTab, ta
     const staleClicksDuringStart = await staleUseHereTab.eval("window.__swNoticeClicks");
     ok(
       "notificationclick while owner is still starting (before attach_shell) waits on pending without openWindow and delivers once ready",
-      heldBeforeAttach &&
+      opened.held &&
         probeWhileStarting?.owns === false &&
         probeWhileStarting?.pending === true &&
         startingClick?.remaining === 0 &&
@@ -121,7 +47,7 @@ export async function clickWhileOwnerStarts({ page, demoTab, staleUseHereTab, ta
         startingOpenedRoom &&
         startingClicks === 1 &&
         staleClicksDuringStart === 0,
-      `held=${heldBeforeAttach}, probe=${JSON.stringify(probeWhileStarting)}, actions(focus=${startingClick?.focusCalls},open=${startingClick?.openWindowCalls}), opened=${startingOpenedRoom}, clicks(starting=${startingClicks},stale=${staleClicksDuringStart})`,
+      `held=${opened.held}, probe=${JSON.stringify(probeWhileStarting)}, actions(focus=${startingClick?.focusCalls},open=${startingClick?.openWindowCalls}), opened=${startingOpenedRoom}, clicks(starting=${startingClicks},stale=${staleClicksDuringStart})`,
     );
   } finally {
     if (startingTab) await startingTab.close().catch(() => {});
@@ -156,19 +82,7 @@ export async function clickWhileTwoStart({ page, demoTab, staleUseHereTab, tag1,
       winnerProbe0?.pending === true &&
       loserProbe0?.pending === true;
 
-    await evalInWorker(
-      page.browserContextId,
-      homeserver,
-      `(async () => {
-        await self.registration.showNotification("Test Lounge", {
-          body: "two pending tabs race check",
-          tag: ${JSON.stringify(tag1)},
-          renotify: true,
-          data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
-        });
-        return true;
-      })()`,
-    );
+    await showNotice(page, tag1, loungeId, "two pending tabs race check");
     const raceClickPromise = fireSwNoticeClick(page);
     // Let sw.js finish its first probe round and spend its single focus() on raceLoserTab.
     await sleep(300);
@@ -246,19 +160,7 @@ export async function clickThenUseHere({ page, demoTab, staleUseHereTab, tag1, l
       twProbe0?.pending === true &&
       tlProbe0?.pending === true;
 
-    await evalInWorker(
-      page.browserContextId,
-      homeserver,
-      `(async () => {
-        await self.registration.showNotification("Test Lounge", {
-          body: "loser Use-here takeover while winner restores",
-          tag: ${JSON.stringify(tag1)},
-          renotify: true,
-          data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
-        });
-        return true;
-      })()`,
-    );
+    await showNotice(page, tag1, loungeId, "loser Use-here takeover while winner restores");
     const takeoverClickPromise = fireSwNoticeClick(page);
     // Let sw.js run initial probe and spend its single focus() on takeoverLoserTab.
     await sleep(300);
@@ -355,19 +257,7 @@ export async function clickWithReadyOwnerBehind({ page, demoTab, staleUseHereTab
     await stuckPendingTab.eval("window.__swProbeCount = 0");
     await bgOwnerTab.eval("window.__bgReadyReplies = 0");
 
-    await evalInWorker(
-      page.browserContextId,
-      homeserver,
-      `(async () => {
-        await self.registration.showNotification("Test Lounge", {
-          body: "background ready owner while focused tab stays pending",
-          tag: ${JSON.stringify(tag1)},
-          renotify: true,
-          data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
-        });
-        return true;
-      })()`,
-    );
+    await showNotice(page, tag1, loungeId, "background ready owner while focused tab stays pending");
     const bgClickPromise = fireSwNoticeClick(page);
     // Wait until sw.js finishes its initial probe (1) + focusClient + first Branch 4 round (2).
     const probeWaitEnd = Date.now() + 5000;
@@ -442,19 +332,7 @@ export async function clickWithSilentTab({ page, demoTab, staleUseHereTab, tag1,
     await frozenProbeTab.eval("window.__swProbeCount = 0; window.__mutedProbeCount = 0;");
     await fastOwnerTab.eval("window.__bgReadyReplies = 0; window.__firstReadyReplyAt = null; window.__firstClickAt = null;");
 
-    await evalInWorker(
-      page.browserContextId,
-      homeserver,
-      `(async () => {
-        await self.registration.showNotification("Test Lounge", {
-          body: "ready owner not delayed by frozen tab probe timeout",
-          tag: ${JSON.stringify(tag1)},
-          renotify: true,
-          data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
-        });
-        return true;
-      })()`,
-    );
+    await showNotice(page, tag1, loungeId, "ready owner not delayed by frozen tab probe timeout");
     const fastClickPromise = fireSwNoticeClick(page);
     // Wait until sw.js finishes initial probe (1) + focusClient + enters Branch 4 (2).
     const frWaitEnd = Date.now() + 5000;
@@ -546,19 +424,7 @@ export async function clickWithRestoringOwner({ page, demoTab, staleUseHereTab, 
     await firstRoundFrozenTab.eval("window.__mutedProbeCount = 0; window.__muteNoticeProbes = true;");
     await firstRoundOwnerTab.eval("window.__swNoticeClicks = 0;");
 
-    await evalInWorker(
-      page.browserContextId,
-      homeserver,
-      `(async () => {
-        await self.registration.showNotification("Test Lounge", {
-          body: "first round early focus despite frozen tab",
-          tag: ${JSON.stringify(tag1)},
-          renotify: true,
-          data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
-        });
-        return true;
-      })()`,
-    );
+    await showNotice(page, tag1, loungeId, "first round early focus despite frozen tab");
     const r1ClickPromise = fireSwNoticeClick(page);
     // Wait 250 ms (< PROBE_TIMEOUT_MS 1000 ms) so focus() must already have fired on the
     // restoring owner before ready becomes true.

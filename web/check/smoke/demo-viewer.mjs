@@ -3,6 +3,33 @@
 import { ok, sleep } from "./driver/run.mjs";
 import { CLOSE_WATCHER_SPY, demoUrl, fits, GRID, Page } from "./driver/page.mjs";
 
+// Where the first half block of a picture stands.
+const inlinePicture = (page) => page.eval(`(() => {
+  const g = ${GRID}; if (!g) return null;
+  for (const row of g.children) {
+    for (const s of row.children) {
+      if (s.textContent === '▀' || s.textContent === '▄') {
+        const r = s.getBoundingClientRect();
+        return [r.left + r.width / 2, r.top + r.height / 2];
+      }
+    }
+  }
+  return null;
+})()`);
+
+// Where the key bar's ☰ stands.
+const menuKey = (page) => page.eval(`(() => {
+  const g = ${GRID}; if (!g) return null;
+  for (const row of g.children) {
+    const line = [...row.children].map((s) => s.textContent || " ").join("");
+    if (!line.includes("Esc") || !line.includes("☰")) continue;
+    const i = line.indexOf("☰");
+    const r = row.children[i].getBoundingClientRect();
+    return [r.left + r.width / 2, r.top + r.height / 2];
+  }
+  return null;
+})()`);
+
 // Half-block pictures in #design: timeline thumbnail and full-screen viewer.
 export async function pictureViewer({ page, g }) {
   const designAt = await page.find(" design", 0, 25);
@@ -82,31 +109,10 @@ export async function pictureViewer({ page, g }) {
     if (desPt) await phoneViewer.tap(desPt[0], desPt[1], 71);
     await phoneViewer.waitFor((t) => t.split("\n").slice(0, 2).join("\n").includes("#design"), "phone #design opened", 5000);
     // Tap the inline half-block picture in #design to open the viewer.
-    const picPt = await phoneViewer.eval(`(() => {
-      const g = ${GRID}; if (!g) return null;
-      for (const row of g.children) {
-        for (const s of row.children) {
-          if (s.textContent === '▀' || s.textContent === '▄') {
-            const r = s.getBoundingClientRect();
-            return [r.left + r.width / 2, r.top + r.height / 2];
-          }
-        }
-      }
-      return null;
-    })()`);
+    const picPt = await inlinePicture(phoneViewer);
     if (picPt) await phoneViewer.tap(picPt[0], picPt[1], 72);
     const pViewerOpen = await phoneViewer.waitText("palette.png", 5000);
-    const menuKeyPt = await phoneViewer.eval(`(() => {
-      const g = ${GRID}; if (!g) return null;
-      for (const row of g.children) {
-        const line = [...row.children].map((s) => s.textContent || " ").join("");
-        if (!line.includes("Esc") || !line.includes("☰")) continue;
-        const i = line.indexOf("☰");
-        const r = row.children[i].getBoundingClientRect();
-        return [r.left + r.width / 2, r.top + r.height / 2];
-      }
-      return null;
-    })()`);
+    const menuKeyPt = await menuKey(phoneViewer);
     if (menuKeyPt) await phoneViewer.tap(menuKeyPt[0], menuKeyPt[1], 73);
     const pPalOpen = await phoneViewer.waitText("Command palette", 5000);
     await phoneViewer.key("Escape", "Escape", 27);
@@ -220,31 +226,10 @@ export async function pictureViewer({ page, g }) {
     const fbDesign = await phoneFallback.find("design");
     if (fbDesign) await phoneFallback.tap(fbDesign[0], fbDesign[1], 77);
     await phoneFallback.waitFor((t) => t.split("\n").slice(0, 2).join("\n").includes("#design"), "fallback #design opened", 5000);
-    const fbPic = await phoneFallback.eval(`(() => {
-      const g = ${GRID}; if (!g) return null;
-      for (const row of g.children) {
-        for (const s of row.children) {
-          if (s.textContent === '▀' || s.textContent === '▄') {
-            const r = s.getBoundingClientRect();
-            return [r.left + r.width / 2, r.top + r.height / 2];
-          }
-        }
-      }
-      return null;
-    })()`);
+    const fbPic = await inlinePicture(phoneFallback);
     if (fbPic) await phoneFallback.tap(fbPic[0], fbPic[1], 78);
     const fbViewerOpen = await phoneFallback.waitText("palette.png", 5000);
-    const fbMenu = await phoneFallback.eval(`(() => {
-      const g = ${GRID}; if (!g) return null;
-      for (const row of g.children) {
-        const line = [...row.children].map((s) => s.textContent || " ").join("");
-        if (!line.includes("Esc") || !line.includes("☰")) continue;
-        const i = line.indexOf("☰");
-        const r = row.children[i].getBoundingClientRect();
-        return [r.left + r.width / 2, r.top + r.height / 2];
-      }
-      return null;
-    })()`);
+    const fbMenu = await menuKey(phoneFallback);
     const fbUrlBefore = await phoneFallback.eval("location.href");
     if (fbMenu) await phoneFallback.tap(fbMenu[0], fbMenu[1], 79);
     const fbPalOpen = await phoneFallback.waitText("Command palette", 5000);
