@@ -115,12 +115,15 @@ impl Holds {
 
     /// From now on, a program held here may take `time` in all.
     pub fn limit(&'static self, time: Duration) -> Limit {
+        let state = self.state();
+        // Under the lock: were the app back between the two, a while after `from` would
+        // count as one before it.
         let from = Instant::now();
         Limit {
             holds: self,
             time,
             from,
-            stopped: self.state().stopped_until(from),
+            stopped: state.stopped_until(from),
         }
     }
 
@@ -228,6 +231,8 @@ impl Stall {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::child::testing::becomes;
 
     const SECOND: Duration = Duration::from_secs(1);
 
@@ -295,6 +300,35 @@ mod tests {
         let mut stall = stall;
         stall.renew();
         assert!(stall.last >= last);
+    }
+
+    /// The app comes back just as a time is given: the time starts after that, and not
+    /// before with the stop counted as over. (Threads have numbers of their own on Linux.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_time_given_as_the_app_comes_back_starts_after_that() {
+        static OWN: Holds = Holds::new();
+        OWN.hold(true);
+        let mut state = OWN.state();
+        let (tell, told) = std::sync::mpsc::channel();
+        let given = std::thread::spawn(move || {
+            // SAFETY: a plain system call.
+            tell.send(unsafe { libc::gettid() }).unwrap();
+            OWN.limit(60 * SECOND)
+        });
+        // It waits for the state, which is held here.
+        let thread = told.recv().unwrap();
+        let waits = becomes(thread, |state| state == Some('S'));
+        assert!(tokio::runtime::Runtime::new().unwrap().block_on(waits));
+        // As `hold(false)` does.
+        let back = Instant::now();
+        state.before += back.saturating_duration_since(state.since.take().unwrap());
+        state.back = Some(back);
+        drop(state);
+        let limit = given.join().unwrap();
+        assert!(limit.from >= back);
+        let state = OWN.state();
+        assert_eq!(limit.left(&state, limit.from + 10 * SECOND), 50 * SECOND);
     }
 
     /// The waits themselves: neither ends while the app is stopped, however long past its

@@ -88,8 +88,8 @@ impl Ran {
 }
 
 /// Runs `program` until it ends, writes too much, `limit` is over or `stop` ends,
-/// whichever comes first. It stops with the app (Ctrl-Z), held by what `limit` is of, and
-/// that while does not count.
+/// whichever comes first; if `stop` has ended already, it is not started. It stops with
+/// the app (Ctrl-Z), held by what `limit` is of, and that while does not count.
 ///
 /// The end of the program counts, not the end of its output: something it started and
 /// left behind can hold the output open for as long as it likes, and what the program
@@ -102,6 +102,10 @@ pub(crate) async fn run(program: Program, limit: Limit, stop: impl Future<Output
         input,
         output,
     } = program;
+    let mut stop = std::pin::pin!(stop);
+    if crate::wakers::now(stop.as_mut()).await.is_some() {
+        return Ran::Stopped;
+    }
     let piped_if = |wanted| {
         if wanted {
             Stdio::piped()
@@ -122,7 +126,7 @@ pub(crate) async fn run(program: Program, limit: Limit, stop: impl Future<Output
     };
     let ran = tokio::select! {
         biased;
-        () = stop => Ran::Stopped,
+        () = &mut stop => Ran::Stopped,
         ran = talk(&mut group, input, output) => ran,
         () = limit.over() => Ran::TimedOut,
     };
@@ -394,6 +398,18 @@ mod tests {
             let limit = PROGRAMS.limit(Duration::from_millis(200));
             assert_eq!(run(hangs, limit, pending()).await, Ran::TimedOut);
         }
+    }
+
+    /// One that cannot be started shows it: were it tried, that would be the answer.
+    #[tokio::test]
+    async fn a_program_told_to_stop_beforehand_is_not_started() {
+        let program = Program {
+            command: std::process::Command::new("/nonexistent/tool"),
+            input: None,
+            output: None,
+        };
+        let stop = std::future::ready(());
+        assert_eq!(run(program, PROGRAMS.limit(LONG), stop).await, Ran::Stopped);
     }
 
     #[tokio::test]

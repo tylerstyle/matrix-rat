@@ -1,6 +1,6 @@
 //! What a job does with a stand-in for ffmpeg, and with the real one on a machine that has it.
 
-use std::future::{Ready, ready};
+use std::future::{Ready, pending, ready};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 
 use super::*;
 use crate::child::testing::{WAIT, alive, becomes, ended, notes_its_number, number, reaped};
+use crate::child::{self, Program};
 use crate::movie::Hdr;
 use crate::movie::tests::iphone_mov;
 use crate::upload::tests::Scratch;
@@ -488,6 +489,52 @@ async fn one_video_is_looked_at_at_a_time() {
     ));
     first.await.unwrap();
     assert_eq!(OWN.looks.available_permits(), 1);
+}
+
+/// The job stops at once and does not wait for the answer, and the next one may look.
+#[tokio::test]
+async fn a_job_told_to_stop_while_ffmpeg_is_asked_gives_its_turn_to_look_back() {
+    static OWN: Jobs = Jobs::new(STALL, &PROGRAMS);
+    let scratch = Scratch::new("transcode-stop-asking");
+    let dir = scratch.0.join("run");
+    let hevc = scratch.file("IMG_0042.MOV", &iphone_mov(b"hvc1", true));
+    let pid_file = scratch.0.join("asked.pid");
+    for told_to_stop in [true, false] {
+        let _ = fs::remove_file(&pid_file);
+        // Asked, it does not answer.
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("{}\nexec sleep 600", notes_its_number(&pid_file)));
+        let asks = || async move {
+            let program = Program {
+                command,
+                input: None,
+                output: Some(100),
+            };
+            child::run(program, PROGRAMS.limit(Duration::from_secs(600)), pending()).await;
+            Err(Found::NoFfmpeg)
+        };
+        let (news, mut answers) = unbounded_channel();
+        let (request, stop) = asked(1, hevc.clone(), "IMG_0042.mp4");
+        let task = tokio::spawn(run_with(request, dir.clone(), news, &OWN, asks));
+        let pid = number(&pid_file).await;
+        assert_eq!(OWN.looks.available_permits(), 0);
+        // Sent to, or dropped with the chip: the same.
+        if told_to_stop {
+            stop.send(()).unwrap();
+        } else {
+            drop(stop);
+        }
+        assert!(matches!(
+            events(&mut answers, 1).await[..],
+            [Event::Stopped]
+        ));
+        task.await.unwrap();
+        assert_eq!(OWN.looks.available_permits(), 1);
+        assert!(ended(pid).await, "what was asked is killed");
+        assert!(folders(&dir).is_empty());
+    }
 }
 
 #[tokio::test]
