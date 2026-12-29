@@ -759,56 +759,19 @@ async fn save_to_dir(
         }
         Refused::Busy | Refused::Failed => FAILED_DOWNLOAD.to_owned(),
     };
-    let uri = match source {
-        MediaSource::Plain(uri) => uri,
-        MediaSource::Encrypted(file) => &file.url,
-    };
-    if is_verified_media_cache_uri(uri) {
-        return Err(FAILED_DOWNLOAD.to_owned());
-    }
-    let local = is_local_send_queue_uri(uri);
-    let cache_request = if local || matches!(source, MediaSource::Plain(_)) {
-        Some(MediaRequestParameters {
-            source: source.clone(),
-            format: MediaFormat::File,
-        })
-    } else if let MediaSource::Encrypted(file) = source {
-        verified_media_cache_request(file)
-    } else {
-        None
-    };
-    if let Some(request) = &cache_request {
-        let kept = match client.media_store().lock().await {
-            Ok(store) => store.get_media_content(request).await.ok().flatten(),
-            Err(_) => None,
-        };
-        if let Some(bytes) = kept {
-            if bytes.len() as u64 > limit {
-                return Err(too_large(Some(bytes.len() as u64)));
-            }
-            return tokio::task::spawn_blocking(move || files::write_new(&dir, &name, &bytes))
-                .await
-                .map_err(|_| FAILED_WRITE.to_owned())?
-                .map_err(|err| format!("{err}"));
-        }
-    }
-    if local {
-        return Err(FAILED_DOWNLOAD.to_owned());
-    }
-    let url = media_url(client, uri, None, true).map_err(refused)?;
-    let response = match open_get(client, url, true, limit, idle)
+    let (kept, _) = from_store(client, source, None, limit)
         .await
-        .map_err(refused)?
-    {
-        Some(response) => response,
-        None => {
-            let url = media_url(client, uri, None, false).map_err(refused)?;
-            open_get(client, url, false, limit, idle)
-                .await
-                .map_err(refused)?
-                .ok_or_else(|| FAILED_DOWNLOAD.to_owned())?
-        }
-    };
+        .map_err(refused)?;
+    if let Some(bytes) = kept {
+        return tokio::task::spawn_blocking(move || files::write_new(&dir, &name, &bytes))
+            .await
+            .map_err(|_| FAILED_WRITE.to_owned())?
+            .map_err(|err| format!("{err}"));
+    }
+    let open = |url, authenticated| open_get(client, url, authenticated, limit, idle);
+    let response = at_either_address(client, address(source), None, open)
+        .await
+        .map_err(refused)?;
     let info = match source {
         MediaSource::Plain(_) => None,
         MediaSource::Encrypted(file) => Some(MediaEncryptionInfo::from((**file).clone())),
@@ -2441,6 +2404,28 @@ fn address(source: &MediaSource) -> &MxcUri {
     }
 }
 
+/// What `ask` gets at the address of `uri` (or of its thumbnail) on the homeserver: at the one
+/// that wants our access token, and where the server does not know that (`None`), as an older
+/// one does not, at the one that needs none. `ask` is given the address and whether it wants the
+/// token.
+async fn at_either_address<T, F>(
+    client: &Client,
+    uri: &MxcUri,
+    thumbnail: Option<Thumb>,
+    ask: impl Fn(Url, bool) -> F,
+) -> Result<T, Refused>
+where
+    F: Future<Output = Result<Option<T>, Refused>>,
+{
+    for authenticated in [true, false] {
+        let url = media_url(client, uri, thumbnail, authenticated)?;
+        if let Some(got) = ask(url, authenticated).await? {
+            return Ok(got);
+        }
+    }
+    Err(Refused::Failed)
+}
+
 /// What the SDK's store has of `source` (of at most `limit` bytes), if anything, and the
 /// name it is kept there by. Refused where it is not to be asked for on the server either.
 async fn from_store(
@@ -2515,18 +2500,9 @@ async fn get_within(
     if let Some(bytes) = kept {
         return Ok(bytes);
     }
-
-    let uri = address(source);
-    let url = media_url(client, uri, thumbnail, true)?;
-    let bytes = match bounded_get_idle(client, url, true, limit, size_hint, idle).await? {
-        Some(bytes) => bytes,
-        None => {
-            let url = media_url(client, uri, thumbnail, false)?;
-            bounded_get_idle(client, url, false, limit, size_hint, idle)
-                .await?
-                .ok_or(Refused::Failed)?
-        }
-    };
+    let download =
+        |url, authenticated| bounded_get_idle(client, url, authenticated, limit, size_hint, idle);
+    let bytes = at_either_address(client, address(source), thumbnail, download).await?;
     let bytes = match source {
         MediaSource::Plain(_) => bytes,
         // As large as the encrypted file; the hash is checked at the end.
@@ -2597,17 +2573,8 @@ async fn get_outside(
     if let (Some(bytes), _) = from_store(client, source, None, limit).await? {
         return Ok(Downloaded::Kept(bytes));
     }
-    let uri = address(source);
-    let url = media_url(client, uri, None, true)?;
-    let answer = match open_get(client, url, true, limit, idle).await? {
-        Some(answer) => answer,
-        None => {
-            let url = media_url(client, uri, None, false)?;
-            open_get(client, url, false, limit, idle)
-                .await?
-                .ok_or(Refused::Failed)?
-        }
-    };
+    let open = |url, authenticated| open_get(client, url, authenticated, limit, idle);
+    let answer = at_either_address(client, address(source), None, open).await?;
     #[cfg(target_family = "wasm")]
     let (incoming, outside) = (pieces::Answered::new(answer), pieces::Blobs::new());
     #[cfg(not(target_family = "wasm"))]
@@ -2634,16 +2601,9 @@ pub(super) async fn fetch_encrypted(
     if is_local_send_queue_uri(&file.url) || is_verified_media_cache_uri(&file.url) {
         return Err(Refused::Failed);
     }
-    let url = media_url(client, &file.url, None, true)?;
-    let bytes = match bounded_get_idle(client, url, true, limit, None, IDLE).await? {
-        Some(bytes) => bytes,
-        None => {
-            let url = media_url(client, &file.url, None, false)?;
-            bounded_get_idle(client, url, false, limit, None, IDLE)
-                .await?
-                .ok_or(Refused::Failed)?
-        }
-    };
+    let download =
+        |url, authenticated| bounded_get_idle(client, url, authenticated, limit, None, IDLE);
+    let bytes = at_either_address(client, &file.url, None, download).await?;
     decrypt_media(bytes, MediaEncryptionInfo::from(file.clone())).await
 }
 
