@@ -46,14 +46,14 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use super::answer::{Listener as _, Missed, answer_within, caught};
+use super::answer::{Listener as _, Missed, afterwards, caught, caught_within};
 use super::crypto_handle::CryptoHandle;
 use super::direct::{Door, Unsaid};
 use super::on_server::{self, NoState};
 use super::own_keys::{self, OwnKeys};
 use super::own_lists::{DirectChats, NotChanged};
 use super::recovery::{NotPublished, publish};
-use super::requests::{self, MANY_REQUESTS};
+use super::requests::{self, BOTH_TRIES, MANY_REQUESTS};
 use super::{MatrixEvent, RecoveryStatus, Secret, recovery_status};
 use crate::logsafe::Why;
 use crate::rt::{self, JoinHandle, JoinSet};
@@ -1200,9 +1200,10 @@ impl Verifier {
                 let client = self.client.clone();
                 let events = self.events.clone();
                 let refresh = self.refresh.clone();
-                self.spawn(set_up(events, refresh, async move {
-                    set_up_cross_signing(&client, password).await
-                }));
+                self.spawn(async move {
+                    let making = own_identity_there(&client, password);
+                    set_up(events, refresh, making, refresh_own_keys(&client)).await;
+                });
             }
         }
     }
@@ -1354,12 +1355,14 @@ impl Verifier {
     }
 }
 
-/// Does `work`, setting up the account's identity, and tells what came of it. The status is
-/// looked at again in every case.
+/// Does `making`, which sees to it that the server has an identity of the account, and tells what
+/// came of it. Once it is there, `looking` fetches it before: the app looks at how things stand
+/// when it is told. The status is looked at again in every case.
 async fn set_up(
     events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
-    work: impl Future<Output = SetUpOutcome>,
+    making: impl Future<Output = SetUpOutcome>,
+    looking: impl Future<Output = ()>,
 ) {
     let missed = |missed| {
         SetUpOutcome::Failed(match missed {
@@ -1367,8 +1370,11 @@ async fn set_up(
             Missed::Late => requests::unsure("encryption was set up"),
         })
     };
-    let event = MatrixEvent::CrossSigningSetUp;
-    answer_within("verify::set_up", MANY_REQUESTS, events, event, missed, work).await;
+    let outcome = caught_within("verify::set_up", MANY_REQUESTS, missed, making).await;
+    if matches!(outcome, SetUpOutcome::Done) {
+        afterwards("verify::own_keys_again", BOTH_TRIES, looking).await;
+    }
+    events.tell(MatrixEvent::CrossSigningSetUp(outcome));
     refresh.notify_one();
 }
 
@@ -1421,13 +1427,25 @@ impl Drop for Verifier {
     }
 }
 
-/// Creates the account's cross-signing identity unless it has one ([`publish`]). Servers that
-/// follow MSC3967 allow the first upload without a password; others ask for it, or for an
-/// approval on the account's web page.
+/// Sets encryption up as [`VerifyCmd::SetUp`] does.
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(super) async fn set_up_cross_signing(
     client: &Client,
     password: Option<Secret>,
 ) -> SetUpOutcome {
+    let (events, mut told) = crate::matrix::matrix_event_channel();
+    let making = own_identity_there(client, password);
+    set_up(events, Arc::default(), making, refresh_own_keys(client)).await;
+    match told.try_recv() {
+        Ok(MatrixEvent::CrossSigningSetUp(outcome)) => outcome,
+        other => panic!("not told: {other:?}"),
+    }
+}
+
+/// Creates the account's cross-signing identity unless it has one ([`publish`]). Servers that
+/// follow MSC3967 allow the first upload without a password; others ask for it, or for an
+/// approval on the account's web page.
+async fn own_identity_there(client: &Client, password: Option<Secret>) -> SetUpOutcome {
     let failed =
         |err: matrix_sdk::Error| SetUpOutcome::Failed(could_not("set up encryption", &err));
     let Some(user_id) = client.user_id() else {
@@ -1441,20 +1459,14 @@ pub(super) async fn set_up_cross_signing(
     let asked = match there {
         Ok(None) => false,
         Ok(Some(OnServer::Nothing)) => true,
-        Ok(Some(OnServer::Ours)) => {
-            refresh_own_keys(client).await;
-            return SetUpOutcome::Done;
-        }
+        Ok(Some(OnServer::Ours)) => return SetUpOutcome::Done,
         Ok(Some(OnServer::Another)) => {
             return SetUpOutcome::Failed(SET_UP_ELSEWHERE.to_owned());
         }
         Err(err) => return failed(err),
     };
     match publish(client, user_id, password, asked).await {
-        Ok(()) => {
-            refresh_own_keys(client).await;
-            SetUpOutcome::Done
-        }
+        Ok(()) => SetUpOutcome::Done,
         Err(NotPublished::NeedsPassword { rejected }) => SetUpOutcome::NeedsPassword { rejected },
         Err(NotPublished::Web { url }) => SetUpOutcome::Web { url },
         Err(NotPublished::Failed(err)) => failed(err),
@@ -6194,7 +6206,8 @@ pub(super) mod tests {
     #[tokio::test(start_paused = true)]
     async fn setting_encryption_up_is_given_up_when_the_server_never_answers() {
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        let setting_up = super::set_up(tx, Arc::default(), std::future::pending());
+        let looking = std::future::ready(());
+        let setting_up = super::set_up(tx, Arc::default(), std::future::pending(), looking);
         tokio::time::timeout(Duration::from_secs(3_600), setting_up)
             .await
             .expect("not answered");
@@ -6203,6 +6216,25 @@ pub(super) mod tests {
             Ok(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Failed(why)))
                 if why.starts_with("It is not known whether encryption was set up")
         ));
+    }
+
+    /// The server has the identity by then: "could not" would be wrong.
+    #[tokio::test(start_paused = true)]
+    async fn encryption_that_was_set_up_is_told_as_done_whatever_becomes_of_the_look_after_it() {
+        let looks: [futures::future::LocalBoxFuture<'_, ()>; 2] = [
+            Box::pin(std::future::pending()),
+            Box::pin(async { panic!("a secret key") }),
+        ];
+        for looking in looks {
+            let (tx, mut rx) = crate::matrix::matrix_event_channel();
+            let made = std::future::ready(SetUpOutcome::Done);
+            super::set_up(tx, Arc::default(), made, looking).await;
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Done))
+            ));
+            assert!(rx.try_recv().is_err(), "told once");
+        }
     }
 
     /// What follows the last stage (waiting for the signing keys) says nothing of the
@@ -6231,10 +6263,9 @@ pub(super) mod tests {
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        super::set_up(tx, Arc::clone(&refresh), async {
-            panic!("synthetic verify set_up panic");
-        })
-        .await;
+        let making = async { panic!("synthetic verify set_up panic") };
+        let looking = std::future::ready(());
+        super::set_up(tx, Arc::clone(&refresh), making, looking).await;
 
         assert!(matches!(
             rx.try_recv(),

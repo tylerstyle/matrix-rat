@@ -21,6 +21,7 @@ use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId};
 use matrix_sdk::{Client, Room, RoomState};
 
+use super::answer::caught_within;
 use super::convert::day_label;
 use super::direct::{NotSent, Unsaid, Way};
 use super::manage;
@@ -141,12 +142,13 @@ pub(super) async fn pin(
     lock_or_recover(cache).invalidate_room_event(room.room_id().as_str(), event_id);
     let existing = match room.pinned_event_ids() {
         Some(ids) => ids,
-        None => rt::timeout(requests::STEP, room.load_pinned_events())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
-            .unwrap_or_default(),
+        // (What the change makes of the list is worked out below, also without it.)
+        None => {
+            let loading = async { room.load_pinned_events().await.ok().flatten() };
+            caught_within("moderation::pinned_now", requests::STEP, |_| None, loading)
+                .await
+                .unwrap_or_default()
+        }
     };
     let mut ids: Vec<String> = existing.into_iter().map(|id| id.to_string()).collect();
     if pinned {

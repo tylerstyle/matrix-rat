@@ -1,8 +1,8 @@
 use super::{
-    direct_chat, join, levels_or_why, notification_mode, noting_time, suggested_version, via_names,
+    Chat, direct_chat, join, levels_or_why, notification_mode, noting_time, suggested_version,
+    via_names,
 };
 use crate::matrix::MatrixEvent;
-use crate::matrix::direct::Door;
 use crate::matrix::left::LeftRooms;
 use crate::matrix::left::testing::{BOB, Server};
 use crate::matrix::manage::tests::{commands, is_answer, next_manage, told, unanswered};
@@ -359,18 +359,22 @@ async fn a_chat_left_here_is_not_taken_for_the_chat_with_that_person() {
     }
     .client()
     .await;
-    let (left, door) = (LeftRooms::default(), Door::default());
-    assert_eq!(
-        direct_chat(&client, &left, &door, &DirectChats::default(), BOB, false).await,
-        Ok(Some(chat.to_string()))
-    );
+    let left = LeftRooms::default();
+    assert_eq!(chat_with_bob(&client, &left).await, Some(chat.to_string()));
     // Left, and looking joined still: there is no chat with Bob (and one would be
     // made, were it asked for).
     left.mark(chat);
-    assert_eq!(
-        direct_chat(&client, &left, &door, &DirectChats::default(), BOB, false).await,
-        Ok(None)
-    );
+    assert_eq!(chat_with_bob(&client, &left).await, None);
+}
+
+/// The direct chat with Bob that is there.
+async fn chat_with_bob(client: &Client, left: &LeftRooms) -> Option<String> {
+    let direct = DirectChats::default();
+    match direct_chat(client, left, &direct, BOB, false).await {
+        Ok(Some(Chat::There(id))) => Some(id),
+        Ok(None) => None,
+        other => panic!("{other:?}"),
+    }
 }
 
 /// The server tells of a new chat before the other person is invited, and the members
@@ -403,11 +407,16 @@ async fn the_first_message_in_a_new_chat_can_be_read_there() {
     // The room is there already, with Alice alone in it.
     room.sync_members().await.unwrap();
     assert!(room.are_members_synced());
-    let (left, door) = (LeftRooms::default(), Door::default());
-    assert_eq!(
-        direct_chat(&client, &left, &door, &DirectChats::default(), BOB, true).await,
-        Ok(Some(inviting::ROOM.to_owned()))
-    );
+    let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+    manager.handle(ManageCmd::DirectChat {
+        request: 1,
+        user_id: BOB.to_owned(),
+        create: true,
+    });
+    match next_manage(&mut received).await {
+        ManageEvent::Opened { result, .. } => assert_eq!(result, Ok(inviting::ROOM.to_owned())),
+        other => panic!("{other:?}"),
+    }
     inviting::say(&room, "hello Bob").await;
     assert_eq!(inviting::count(&server, inviting::is_to_device), 1);
 }
@@ -421,12 +430,9 @@ async fn an_invitation_to_a_chat_left_before_is_the_chat_with_that_person() {
     }
     .client()
     .await;
-    let (left, door) = (LeftRooms::default(), Door::default());
+    let left = LeftRooms::default();
     left.mark(chat);
-    assert_eq!(
-        direct_chat(&client, &left, &door, &DirectChats::default(), BOB, false).await,
-        Ok(Some(chat.to_string()))
-    );
+    assert_eq!(chat_with_bob(&client, &left).await, Some(chat.to_string()));
 }
 
 const CHAT: &str = "!chat:localhost";

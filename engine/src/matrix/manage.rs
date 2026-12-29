@@ -9,7 +9,9 @@ mod watching;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod while_fenced;
 
-use super::answer::{self, Listener as _, Missed, answer, answer_within};
+use super::answer::{
+    self, Listener as _, Missed, afterwards, answer, answer_within, caught_within,
+};
 use super::crypto_handle::CryptoHandle;
 use super::direct::{Door, Unsaid};
 use super::directory::map_room_state;
@@ -22,8 +24,8 @@ use crate::rt::{self, JoinHandle};
 use crate::text::{sanitize, sanitize_line, truncate};
 use crate::way_out::WayOut;
 use actions::{
-    create, direct_chat, follow_tombstone, leave, parse_local_alias, parse_room_aliases,
-    set_notify, upgrade, with_member,
+    Chat, after_leaving, create, direct_chat, follow_tombstone, leave, parse_local_alias,
+    parse_room_aliases, set_notify, upgrade, with_member,
 };
 pub(super) use actions::{join, notification_mode};
 pub use commands::{Change, ManageCmd, ManageEvent};
@@ -292,7 +294,7 @@ impl Manager {
     /// Does `work` in a task of its own, and tells what came of it. After a panic that is
     /// `failed`, and when the `limit` is over the same with the reason: the popup waiting for it
     /// would wait for ever on a request the browser never gives up.
-    fn answer<T, E: Into<Failed>>(
+    fn answer<T, E>(
         &mut self,
         label: &'static str,
         limit: Limit,
@@ -301,20 +303,45 @@ impl Manager {
         work: impl Future<Output = Result<T, E>> + SendOutsideWasm + 'static,
     ) where
         T: SendOutsideWasm + 'static,
+        E: Into<Failed>,
     {
+        let work = async move { work.await.map(|done| (done, std::future::ready(()))) };
+        self.answer_then(label, limit, event, failed, work);
+    }
+
+    /// [`Self::answer`] for `work` that leaves something to be put in order: what it returns
+    /// beside its result. That is done before the answer goes out, but what the user asked for is
+    /// done by then, and told so whatever becomes of the rest: it has the same time once more.
+    fn answer_then<T, E, Rest>(
+        &mut self,
+        label: &'static str,
+        limit: Limit,
+        event: impl FnOnce(Result<T, String>) -> ManageEvent + SendOutsideWasm + 'static,
+        failed: &'static str,
+        work: impl Future<Output = Result<(T, Rest), E>> + SendOutsideWasm + 'static,
+    ) where
+        T: SendOutsideWasm + 'static,
+        E: Into<Failed>,
+        Rest: Future<Output = ()> + SendOutsideWasm + 'static,
+    {
+        let time = limit.time.min(self.task_budget);
         let missed = move |missed| match missed {
             Missed::Panicked => Err(failed.to_owned()),
             Missed::Late => Err(limit.too_slow(failed)),
         };
         let work = async move { work.await.map_err(|err| limit.told(err.into())) };
-        self.start(answer_within(
-            label,
-            limit.time.min(self.task_budget),
-            self.events.clone(),
-            |result| MatrixEvent::Manage(event(result)),
-            missed,
-            work,
-        ));
+        let work = caught_within(label, time, missed, work);
+        let events = self.events.clone();
+        self.start(async move {
+            let result = match work.await {
+                Ok((done, rest)) => {
+                    afterwards(label, time, rest).await;
+                    Ok(done)
+                }
+                Err(why) => Err(why),
+            };
+            events.tell(MatrixEvent::Manage(event(result)));
+        });
     }
 
     /// [`Self::answer`] for a change to a room's settings. `work` gets the room's id.
@@ -428,7 +455,7 @@ impl Manager {
                     Limit::asks(TASK_BUDGET)
                 };
                 let person = user_id.clone();
-                self.answer(
+                self.answer_then(
                     "manage::direct_chat",
                     limit,
                     move |chat| match chat {
@@ -444,7 +471,20 @@ impl Manager {
                     },
                     "Could not open the direct chat.",
                     async move {
-                        direct_chat(&client, &left, &door, &direct, &person, create).await
+                        let chat = direct_chat(&client, &left, &direct, &person, create).await?;
+                        let (id, new) = match chat {
+                            Some(Chat::New(room, person)) => {
+                                (Some(room.room_id().to_string()), Some((room, person)))
+                            }
+                            Some(Chat::There(id)) => (Some(id), None),
+                            None => (None, None),
+                        };
+                        let rest = async move {
+                            if let Some((room, person)) = new {
+                                super::verify::know_member(&room, &person, &door).await;
+                            }
+                        };
+                        Ok::<_, Failed>((id, rest))
                     },
                 );
             }
@@ -473,7 +513,7 @@ impl Manager {
                 let there = there.and_then(|room_id| client.get_room(&room_id));
                 let way = WayOut::from(map_room_state(there.map(|room| room.state())));
                 let leaves = room_id.clone();
-                self.answer(
+                self.answer_then(
                     "manage::leave",
                     Limit::changes(TASK_BUDGET, way.unsure()),
                     move |result| ManageEvent::Left {
@@ -482,7 +522,13 @@ impl Manager {
                         result,
                     },
                     way.broke_off(),
-                    async move { leave(&client, &direct, &leaving, &leaves, way).await },
+                    async move {
+                        let left = leave(&client, &leaving, &leaves, way).await?;
+                        let rest = async move {
+                            after_leaving(&client, &direct, &leaving, left).await;
+                        };
+                        Ok::<_, Failed>(((), rest))
+                    },
                 );
             }
             ManageCmd::Preview {
@@ -701,7 +747,7 @@ impl Manager {
                 let events_tx = self.events.clone();
                 let step = PersonStep::new(request, room_id.clone(), Change::SetRole);
                 let turns = self.level_turns.clone();
-                self.answer(
+                self.answer_then(
                     "manage::set_role",
                     Limit::changes(STEPS, "the role was changed"),
                     |result| step.answer(result),
@@ -714,9 +760,11 @@ impl Manager {
                             |_| "Could not change that member's role: that is not a user ID.",
                         )?;
                         super::levels::set_role(&room, &turns, &user, level).await?;
-                        emit_room_power(&events_tx, &room).await;
-                        bump_refresh(&refresh, &room_id);
-                        Ok::<_, Failed>(())
+                        let rest = async move {
+                            emit_room_power(&events_tx, &room).await;
+                            bump_refresh(&refresh, &room_id);
+                        };
+                        Ok::<_, Failed>(((), rest))
                     },
                 );
             }
@@ -1018,18 +1066,24 @@ impl Manager {
                 let events = self.events.clone();
                 let refresh = self.refresh.clone();
                 let turns = self.level_turns.clone();
-                self.change(
+                let of = room_id.clone();
+                self.answer_then(
                     "manage::set_permissions",
-                    room_id,
-                    Change::Permissions,
                     Limit::changes(STEPS, "the permissions were changed"),
+                    move |result| ManageEvent::Done {
+                        room_id: of,
+                        change: Change::Permissions,
+                        result,
+                    },
                     "Could not update room permissions.",
-                    |client, room_id| async move {
+                    async move {
                         let room = room(&client, &room_id)?;
                         super::levels::set_permissions(&room, &turns, &edit).await?;
-                        emit_room_power(&events, &room).await;
-                        bump_refresh(&refresh, &room_id);
-                        Ok(())
+                        let rest = async move {
+                            emit_room_power(&events, &room).await;
+                            bump_refresh(&refresh, &room_id);
+                        };
+                        Ok::<_, Failed>(((), rest))
                     },
                 );
             }
@@ -1055,7 +1109,7 @@ impl Manager {
             } => {
                 let left = self.left.clone();
                 let (space, child) = (space_id.clone(), child_id.clone());
-                self.answer(
+                self.answer_then(
                     "manage::edit_space",
                     super::spaces::EDITING,
                     move |result| ManageEvent::SpaceEdited {
@@ -1069,7 +1123,15 @@ impl Manager {
                     // The open info of the space is not asked to look again here: the store has
                     // the change only with the next sync, whose `m.space.child` event does that.
                     async move {
-                        super::spaces::edit_space(&client, &left, &space, &child, edit).await
+                        let edited =
+                            super::spaces::edit_space(&client, &left, &space, &child, edit);
+                        let link = edited.await?;
+                        let rest = async move {
+                            if let Some(link) = link {
+                                super::spaces::link_parent(link).await;
+                            }
+                        };
+                        Ok::<_, Failed>(((), rest))
                     },
                 );
             }

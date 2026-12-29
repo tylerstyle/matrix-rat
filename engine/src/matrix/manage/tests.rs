@@ -174,6 +174,42 @@ async fn a_command_that_runs_out_of_its_budget_is_told_in_time() {
     );
 }
 
+/// The change is made by then, and the user would do it a second time.
+#[tokio::test]
+async fn a_change_that_was_made_is_told_so_whatever_becomes_of_what_follows_it() {
+    let client = crate::matrix::left::testing::Server::default()
+        .client()
+        .await;
+    let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+    manager.task_budget = Duration::from_millis(200);
+    let stuck: futures::future::BoxFuture<'static, ()> = Box::pin(std::future::pending());
+    let panics: futures::future::BoxFuture<'static, ()> =
+        Box::pin(async { panic!("a secret name") });
+    for rest in [stuck, panics] {
+        manager.answer_then(
+            "manage::leave",
+            Limit::changes(TASK_BUDGET, "you left the room"),
+            |result| ManageEvent::Opened {
+                request: 57,
+                result,
+            },
+            "Could not leave the room.",
+            async move { Ok::<_, Failed>(("!left:localhost".to_owned(), rest)) },
+        );
+        let event = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .expect("the popup would wait for ever");
+        assert!(matches!(
+            event,
+            Some(MatrixEvent::Manage(ManageEvent::Opened {
+                request: 57,
+                result: Ok(_)
+            }))
+        ));
+    }
+    assert!(received.try_recv().is_err(), "told once");
+}
+
 /// The room commands of a session with `client`, and what they answer.
 pub(super) async fn commands(
     client: &Client,
