@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use super::NOT_IN_THIS_ROOM;
 use super::tests::{fake_client_with_cache, live_timelines_of, message_of, said, timeline_where};
 use crate::format::Outgoing;
 use crate::matrix::direct::Door;
@@ -200,6 +201,25 @@ impl Stage {
         self.handle(MatrixCmd::Discard {
             room_id: ROOM.to_owned(),
             item,
+        })
+        .await;
+    }
+
+    async fn react_to_bobs(&mut self) {
+        self.handle(MatrixCmd::ToggleReaction {
+            room_id: ROOM.to_owned(),
+            item: ItemRef::Event(BOBS.to_owned()),
+            key: "👍".to_owned(),
+            shortcode: None,
+        })
+        .await;
+    }
+
+    async fn delete(&mut self, item: ItemRef) {
+        self.handle(MatrixCmd::Redact {
+            room_id: ROOM.to_owned(),
+            item,
+            reason: None,
         })
         .await;
     }
@@ -669,10 +689,10 @@ async fn back_online_sends_what_failed_for_now() {
         .await;
 }
 
-/// No room is turned on that the user has left: a message that is tried again there would wait, and
-/// nobody would hear of it.
+/// No room is turned on that the user has left: what is tried again there, or put into its queue, would
+/// wait, and nobody would hear of it.
 #[tokio::test(flavor = "multi_thread")]
-async fn nothing_is_tried_again_in_a_room_that_was_left() {
+async fn nothing_is_tried_again_or_changed_in_a_room_that_was_left() {
     let mut stage = Stage::new(Refused::Message("first"), 503).await;
     stage.send("first").await;
     let messages = stage
@@ -682,10 +702,16 @@ async fn nothing_is_tried_again_in_a_room_that_was_left() {
     stage.accept();
     stage.left.mark(<_>::try_from(ROOM).unwrap());
     stage.retry(transaction(&messages, "first")).await;
-    let why = "Could not retry: you are not in this room any more";
-    assert_eq!(stage.refusal().await, why);
+    let why = NOT_IN_THIS_ROOM;
+    assert_eq!(stage.refusal().await, format!("Could not retry: {why}"));
+    stage.react_to_bobs().await;
+    assert_eq!(stage.refusal().await, format!("Could not react: {why}"));
+    stage.delete(ItemRef::Event(MINE.to_owned())).await;
+    assert_eq!(stage.refusal().await, format!("Could not delete: {why}"));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(stage.sent(Refused::Message("first")), tries);
+    assert_eq!(stage.sent(Refused::Reaction), 0);
+    assert_eq!(stage.sent(Refused::Deletion), 0);
 }
 
 /// Whoever turns the queues has broken down for good, so nothing would ever go from one: that is
@@ -703,31 +729,27 @@ async fn once_nothing_goes_any_more_a_try_a_reaction_and_a_deletion_are_refused(
     stage.timelines = stage.timelines.with_outbox(session.outbox());
     stage.retry(first.clone()).await;
     assert_eq!(stage.refusal().await, format!("Could not retry: {BROKEN}"));
-    let react = MatrixCmd::ToggleReaction {
-        room_id: ROOM.to_owned(),
-        item: ItemRef::Event(BOBS.to_owned()),
-        key: "👍".to_owned(),
-        shortcode: None,
-    };
-    stage.handle(react).await;
+    stage.react_to_bobs().await;
     assert_eq!(stage.refusal().await, format!("Could not react: {BROKEN}"));
-    let delete = |item| MatrixCmd::Redact {
-        room_id: ROOM.to_owned(),
-        item,
-        reason: None,
-    };
-    stage.handle(delete(ItemRef::Event(MINE.to_owned()))).await;
+    stage.delete(ItemRef::Event(MINE.to_owned())).await;
     assert_eq!(stage.refusal().await, format!("Could not delete: {BROKEN}"));
-    stage.handle(delete(first)).await;
+    assert_eq!(session.was_told().len(), 0);
+    stage.delete(first).await;
     let messages = stage.until(|messages| echo(messages, "first").is_none());
     let messages = messages.await;
     assert!(message_of(&messages, BOBS).unwrap().reactions.is_empty());
-    assert!(
-        session
-            .was_told()
-            .iter()
-            .all(|input| matches!(input, Input::TryAgain(_)))
-    );
+    // (It is told right after the message is gone from the timeline.)
+    let told = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let told = session.was_told();
+            if !told.is_empty() {
+                return told;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let told = told.await.expect("nobody was told of the deletion");
+    assert!(matches!(told[..], [Input::TryAgain(_)]), "{told:?}");
 }
 
 /// On the dev homeserver, a send fails for real the same way every time: by permission.

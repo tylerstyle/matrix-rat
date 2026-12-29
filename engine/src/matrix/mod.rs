@@ -4011,7 +4011,7 @@ impl Worker {
             std::sync::Arc::clone(&self.fenced),
             sync.room_list_service(),
         )
-        .telling(keeper.outbox());
+        .telling(keeper.outbox(), client);
         let late_devices =
             late_devices::LateDevices::new(active.crypto.clone(), self.fenced.clone());
         // What does not go through the send queue asks here before it goes out.
@@ -4378,7 +4378,7 @@ impl Worker {
             crate::reply_guard::SupervisedTask::new("late_members::follow", move |set, _| {
                 let updates = initial.take().unwrap_or_else(|| {
                     let updates = client.subscribe_to_all_room_updates();
-                    late_members.missed_some();
+                    late_members.missed_some(&client);
                     updates
                 });
                 set.spawn(late_members.clone().follow(client.clone(), updates));
@@ -4752,7 +4752,12 @@ impl Worker {
                     // paused or fenced: a pause cancels what was queued, and a resume drops
                     // what waits here, as its answer is old (`still_joined::Hold`).
                     Some(rooms) = invitations.due(), if !sync_paused && !self.is_fenced() => {
-                        sync_ops.enqueue(invitations.join_again(client.clone(), rooms));
+                        let joins = invitations.join_again(client.clone(), rooms);
+                        let (client, late_members) = (client.clone(), late_members.clone());
+                        sync_ops.enqueue(async move {
+                            joins.await;
+                            late_members.tell_where_the_user_is_again(&client);
+                        });
                     }
                     () = retry_due, if !sync_paused && !self.is_fenced() => {
                         keeper.timer_comes(retry_at);
@@ -5176,8 +5181,8 @@ impl Worker {
                                     .await;
                                 });
                             }
-                            // Who comes back expects what failed to be tried now. (Told after
-                            // `Restarts`: it is not to go before that is known.)
+                            // Who comes back expects what failed to be tried now. (Told last: it is not
+                            // to go before what is said above is known.)
                             keeper.outbox().try_all();
                         }
                     }

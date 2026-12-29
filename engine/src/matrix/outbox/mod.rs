@@ -220,9 +220,10 @@ pub(super) enum Input {
     // A room
     /// Something was put into its send queue.
     Wrote(OwnedRoomId),
-    /// Something in its queue was sent, changed or taken out.
+    /// Something in its queue was sent, changed or taken out, or the user is in it again: what lies
+    /// there has to be looked up.
     Changed(OwnedRoomId),
-    /// News of the queues were missed, of any room.
+    /// News of the queues were missed, of any room, or in which rooms the user is again.
     NewsLost,
     /// A message was not sent, for a reason that may pass.
     Failed(OwnedRoomId),

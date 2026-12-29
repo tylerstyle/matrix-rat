@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::matrix::outbox::stage::{ELSEWHERE, HERE, ROOMS, Stage, THERE};
+use crate::matrix::outbox::stage::{ELSEWHERE, HERE, LEFT, ROOMS, Stage, THERE};
 
 fn id(room: &str) -> &RoomId {
     room.try_into().unwrap()
@@ -40,8 +40,11 @@ async fn a_room_goes_on_and_off_by_itself() {
     are_on(&stage, &gate, &[HERE, THERE]);
     gate.close(id(HERE));
     are_on(&stage, &gate, &[THERE]);
-    assert_eq!(gate.open(id("!nobody:localhost")), Opened::NoSuchRoom);
+    for room in ["!nobody:localhost", LEFT] {
+        assert_eq!(gate.open(id(room)), Opened::NoSuchRoom);
+    }
     are_on(&stage, &gate, &[THERE]);
+    assert!(!stage.is_on(LEFT));
 }
 
 /// Each reason by itself, and what takes it back.

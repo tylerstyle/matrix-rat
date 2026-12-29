@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use super::stage::{LONG, QUIET};
 use crate::files::Source;
@@ -25,6 +26,10 @@ use crate::picture_metadata::Metadata;
 const HERE: &str = "!here:localhost";
 const THERE: &str = "!there:localhost";
 
+/// How long a message that failed waits in some of these tests.
+const PAUSE: Duration = Duration::from_secs(2);
+static PAUSES: [Duration; 1] = [PAUSE];
+
 /// What the server does from now on.
 #[derive(Default)]
 struct Turns {
@@ -36,6 +41,11 @@ struct Turns {
     silent: AtomicBool,
     /// The user has left [`HERE`], from another client.
     left: AtomicBool,
+    /// And has joined it again.
+    back: AtomicBool,
+    /// The last answer of its sync is one from before the user joined [`HERE`]. Asked where they are, it
+    /// says so only by permission ([`Stage::says_where`]).
+    invited: AtomicBool,
     syncs: AtomicUsize,
     sent: AtomicUsize,
 }
@@ -43,6 +53,7 @@ struct Turns {
 struct Stage {
     server: fake::Server,
     turns: Arc<Turns>,
+    says_where: Arc<Semaphore>,
     root: PathBuf,
 }
 
@@ -123,6 +134,8 @@ async fn quits(handle: MatrixHandle, mut events: MatrixEventRx) -> Vec<MatrixEve
 impl Stage {
     async fn new(name: &str) -> Self {
         let turns = Arc::new(Turns::default());
+        let says_where = Arc::new(Semaphore::new(0));
+        let permits = says_where.clone();
         let now = turns.clone();
         let sync = fake::syncing(move |at| match at {
             0 => Some(json!({ HERE: room(), THERE: room() })),
@@ -131,6 +144,15 @@ impl Stage {
                 "timeline": [membership("leave")],
                 "required_state": [membership("leave")],
             } })),
+            1 if now.invited.load(Ordering::SeqCst) => {
+                now.silent.store(true, Ordering::SeqCst);
+                let state = [
+                    fake::state("m.room.create", "", json!({ "room_version": "10" })),
+                    membership("invite"),
+                ];
+                Some(json!({ HERE: { "initial": true, "invite_state": state } }))
+            }
+            2 if now.back.load(Ordering::SeqCst) => Some(json!({ HERE: room() })),
             _ => None,
         });
         let now = turns.clone();
@@ -145,6 +167,14 @@ impl Stage {
                 let none = json!({ "errcode": "M_NOT_FOUND", "error": "not found" });
                 return Some(fake::Reply::Status(404, none.to_string()));
             }
+            if request.path.ends_with("/joined_rooms") {
+                let rooms = json!({ "joined_rooms": [HERE, THERE] }).to_string();
+                return Some(if now.invited.load(Ordering::SeqCst) {
+                    fake::Reply::Held(permits.clone(), rooms)
+                } else {
+                    fake::Reply::Json(rooms)
+                });
+            }
             if fake::asks_for_the_limit(request) {
                 return Some(fake::Reply::Json(fake::UPLOADS.to_owned()));
             }
@@ -156,6 +186,11 @@ impl Stage {
                 if now.busy.load(Ordering::SeqCst) {
                     let busy = json!({ "errcode": "M_UNKNOWN", "error": "busy" });
                     return Some(fake::Reply::Status(503, busy.to_string()));
+                }
+                let is_away = now.left.load(Ordering::SeqCst) && !now.back.load(Ordering::SeqCst);
+                if is_away && request.path.contains(HERE) {
+                    let no = json!({ "errcode": "M_FORBIDDEN", "error": "not in the room" });
+                    return Some(fake::Reply::Status(403, no.to_string()));
                 }
                 let n = now.sent.fetch_add(1, Ordering::SeqCst);
                 let taken = json!({ "event_id": format!("$sent{n}:localhost") }).to_string();
@@ -173,6 +208,7 @@ impl Stage {
         Self {
             server,
             turns,
+            says_where,
             root,
         }
     }
@@ -210,6 +246,17 @@ impl Stage {
             .filter(here)
             .filter(|r| seen.insert(&r.path));
         once.map(words_of).collect()
+    }
+
+    /// How often it was tried to send something in `room`, when the try that is under way is over.
+    async fn tries(&self, room: &str) -> usize {
+        loop {
+            let tries = self.has(room).len();
+            tokio::time::sleep(PAUSE / 2).await;
+            if tries == self.has(room).len() {
+                return tries;
+            }
+        }
     }
 
     async fn until(&self, what: &str, there: impl Fn() -> bool) {
@@ -293,13 +340,13 @@ async fn an_answer_from_before_the_loop_listens_lets_the_messages_go() {
     quits(handle, events).await;
 }
 
-/// It failed for now, and is to be tried again. Somewhere else the user leaves the room meanwhile: then
-/// nothing is tried there any more, and the other rooms go on.
-#[tokio::test(flavor = "multi_thread")]
-async fn nothing_is_tried_again_in_a_room_that_the_sync_says_was_left() {
-    const PAUSE: Duration = Duration::from_secs(2);
-    static PAUSES: [Duration; 1] = [PAUSE];
-    let stage = Stage::new("left").await;
+/// A message to [`HERE`] failed for now, and is to be tried again. Somewhere else the user has left the
+/// room meanwhile, and the app has heard of it. The server takes messages again. Says how many tries
+/// there were.
+async fn a_message_waits_in_a_room_that_was_left(
+    name: &str,
+) -> (Stage, usize, MatrixHandle, MatrixEventRx) {
+    let stage = Stage::new(name).await;
     let (handle, mut events) = stage
         .is_up(WorkerOptions {
             send_retry_pauses: &PAUSES,
@@ -311,7 +358,7 @@ async fn nothing_is_tried_again_in_a_room_that_the_sync_says_was_left() {
         generation: 1,
     });
     stage.turns.busy.store(true, Ordering::SeqCst);
-    write(&handle, HERE, "never");
+    write(&handle, HERE, "waits");
     timeline_where(&mut events, HERE, 1, |messages| {
         messages.iter().any(|m| m.state == SendState::Sending)
     })
@@ -320,25 +367,77 @@ async fn nothing_is_tried_again_in_a_room_that_the_sync_says_was_left() {
         .until("the SDK's tries", || stage.has(HERE).len() >= 3)
         .await;
     stage.turns.left.store(true, Ordering::SeqCst);
-    // The answer after the one that tells of it.
-    let syncs = stage.turns.syncs.load(Ordering::SeqCst);
-    let is_heard = || stage.turns.syncs.load(Ordering::SeqCst) > syncs + 4;
-    stage.until("the word of it", is_heard).await;
+    wait_for(&mut events, "a list without the room", |event| {
+        matches!(event, MatrixEvent::Rooms(rooms) if rooms.iter().all(|room| room.id != HERE))
+    })
+    .await;
+    let tries = stage.tries(HERE).await;
     stage.turns.busy.store(false, Ordering::SeqCst);
-    let tries = stage.has(HERE).len();
+    (stage, tries, handle, events)
+}
+
+/// Nothing is tried there any more, and the other rooms go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_tried_again_in_a_room_that_the_sync_says_was_left() {
+    let (stage, tries, handle, events) = a_message_waits_in_a_room_that_was_left("left").await;
     write(&handle, THERE, "hello");
     stage
         .until("the other room", || !stage.has(THERE).is_empty())
         .await;
-    while events.try_recv().is_ok() {}
     tokio::time::sleep(PAUSE * 2).await;
     assert_eq!(stage.has(HERE).len(), tries);
-    // With one more try it would say that the message is refused, as nobody is in there.
-    while let Ok(event) = events.try_recv() {
-        if let MatrixEvent::Timeline { messages, .. } = event {
-            assert!(messages.iter().all(|m| m.state != SendState::Failed));
-        }
-    }
+    quits(handle, events).await;
+}
+
+/// Nobody writes anything there that would have the room looked at.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waits_in_a_room_that_was_left_goes_once_the_user_is_in_it_again() {
+    let (stage, tries, handle, events) = a_message_waits_in_a_room_that_was_left("back").await;
+    stage.turns.back.store(true, Ordering::SeqCst);
+    stage
+        .until("the message", || stage.has(HERE).len() > tries)
+        .await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(stage.has(HERE).len(), tries + 1);
+    assert_eq!(stage.was_told(HERE), ["waits"]);
+    quits(handle, events).await;
+}
+
+/// An answer from before the user joined makes the room look as if they were only invited. The app asks
+/// the server where they are, and puts it right by itself: no answer of the sync comes after that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waits_in_a_room_that_looked_like_an_invitation_goes_once_that_is_put_right() {
+    let stage = Stage::new("invited").await;
+    let (handle, events) = stage
+        .is_up(WorkerOptions {
+            send_retry_pauses: &PAUSES,
+            ..options()
+        })
+        .await;
+    stage.turns.busy.store(true, Ordering::SeqCst);
+    write(&handle, HERE, "waits");
+    stage
+        .until("the SDK's tries", || stage.has(HERE).len() >= 3)
+        .await;
+    let asked = || {
+        let requests = stage.server.requests();
+        let asks = |request: &&fake::Request| request.path.ends_with("/joined_rooms");
+        requests.iter().filter(asks).count()
+    };
+    let before = asked();
+    stage.turns.invited.store(true, Ordering::SeqCst);
+    stage.until("the question", || asked() > before).await;
+    let tries = stage.tries(HERE).await;
+    stage.turns.busy.store(false, Ordering::SeqCst);
+    tokio::time::sleep(PAUSE * 2).await;
+    assert_eq!(stage.has(HERE).len(), tries, "they do not seem to be there");
+    stage.says_where.add_permits(1);
+    stage
+        .until("the message", || stage.has(HERE).len() > tries)
+        .await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(stage.has(HERE).len(), tries + 1);
+    assert_eq!(stage.was_told(HERE), ["waits"]);
     quits(handle, events).await;
 }
 

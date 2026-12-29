@@ -13,7 +13,7 @@ use crate::matrix::direct::{Blocked, Door, GivenUp};
 use crate::matrix::late_devices::tests::{self as devices, nobody_has_any, room_of};
 use crate::matrix::late_members::LateMembers;
 use crate::matrix::left::LeftRooms;
-use crate::matrix::outbox::{ByHand, Input};
+use crate::matrix::outbox::{ByHand, Devices, Input};
 use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixHandle};
 use crate::time::Instant;
@@ -179,7 +179,8 @@ async fn the_door_opens_when_the_pause_is_over_and_the_fence_down() {
 }
 
 /// There is nothing to wait for any more then, and no end to it: nobody goes on with what needs a
-/// session, whether they came before the end or after it.
+/// session, whether they came before the end or after it. What becomes of the room by then is not told
+/// any more either, but it is to who comes and is not in it.
 #[tokio::test]
 async fn the_end_of_the_session_lets_nobody_through_who_waits_for_the_door_to_open() {
     for fenced in [false, true] {
@@ -195,10 +196,14 @@ async fn the_end_of_the_session_lets_nobody_through_who_waits_for_the_door_to_op
         assert!(now(before.as_mut()).await.is_none());
         stage.session.ends();
         assert!(now(before.as_mut()).await.is_none(), "fenced: {fenced}");
+        assert!(now(pin!(door.opens(&room))).await.is_none());
+        stage.left.mark(room.room_id());
         stage.session.resume();
+        stage.handle.arm_write_fence();
         stage.handle.disarm_write_fence();
         assert!(now(before).await.is_none(), "fenced: {fenced}");
-        assert!(now(pin!(door.opens(&room))).await.is_none());
+        let gone = Some(Err(Blocked::NotJoined));
+        assert_eq!(now(pin!(door.opens(&room))).await, gone);
     }
 }
 
@@ -314,8 +319,6 @@ async fn a_list_that_does_not_come_leaves_time_to_ask_for_the_devices() {
         };
         let stage = Stage::new(LONG, Box::new(move |_| answer())).await;
         let room = stage.room(SECRET);
-        // (As they are while something is written.)
-        room.send_queue().set_enabled(true);
         let (from, limit) = (stage.requests(), Duration::from_millis(1_500));
         let started = Instant::now();
         assert_eq!(stage.door.before_direct(&room, limit).await, Ok(()));
@@ -539,9 +542,11 @@ async fn nobody_is_looked_for_once_the_session_is_over() {
         stage.left.clone(),
     );
     stage.session.ends();
-    for _ in 0..30 {
-        door.learn_whom_it_is_for(&room, LONG, true).await;
-        assert!(room.are_members_synced(), "the room was looked at");
+    for for_the_list in [true, false] {
+        for _ in 0..30 {
+            door.learn_whom_it_is_for(&room, LONG, for_the_list).await;
+            assert!(room.are_members_synced(), "the room was looked at");
+        }
     }
 }
 
@@ -555,6 +560,44 @@ async fn a_question_without_an_answer_is_asked_again_before_the_next_message() {
         let from = stage.requests();
         assert_eq!(stage.door.before_direct(&room, LONG).await, Ok(()));
         assert_eq!(stage.asked(from), 1);
+    }
+}
+
+/// The queues ask the same server, and nobody waits for it a second time in that outage, whoever did
+/// before.
+#[tokio::test]
+async fn a_server_that_was_silent_is_waited_for_once_in_an_outage() {
+    let mut stage = Stage::new(Duration::ZERO, Box::new(|_| fake::Reply::Never)).await;
+    let answer = Duration::from_millis(500);
+    stage.door = Door::new(
+        stage.session.outbox(),
+        LateMembers::default(),
+        stage.devices.devices.clone().that_waits(answer),
+        stage.left.clone(),
+    );
+    let room = stage.room(SECRET);
+    let goes = async |limit| {
+        let (from, began) = (stage.requests(), Instant::now());
+        assert_eq!(stage.door.before_direct(&room, limit).await, Ok(()));
+        (stage.asked(from), began.elapsed())
+    };
+    // Who had less time than an answer may take has learned nothing about the server.
+    let (asked, _) = goes(answer / 2).await;
+    assert_eq!(asked, 1);
+    assert_eq!(stage.session.was_told().len(), 0);
+    for outage in 1..=2 {
+        let (asked, took) = goes(LONG).await;
+        assert!(asked == 1 && took >= answer, "{outage}: {asked}, {took:?}");
+        let mut told = stage.session.was_told();
+        let is_silent = |input: &Input| {
+            let answer = |answer| answer == Devices::Silent;
+            matches!(input, Input::Devices { answer: said, .. } if answer(*said))
+        };
+        assert!(told.len() == 1 && is_silent(&told[0]), "{told:?}");
+        stage.session.hears(told.remove(0));
+        let (asked, took) = goes(LONG).await;
+        assert!(asked == 0 && took < answer, "{outage}: {asked}, {took:?}");
+        stage.session.comes_back();
     }
 }
 

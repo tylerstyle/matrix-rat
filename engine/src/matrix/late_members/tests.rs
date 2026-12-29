@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::{UserId, room_id, user_id};
+use matrix_sdk_base::RoomInfo;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
@@ -481,7 +482,7 @@ async fn whatever_is_written_in_an_open_room_goes_to_who_came_unheard() {
     let (nobody, _) = crate::matrix::matrix_event_channel();
     let keeper = outbox::Keeper::at_work(people, &[], nobody).await;
     let session = keeper.outbox().session();
-    let late = late.telling(keeper.outbox());
+    let late = late.telling(keeper.outbox(), &client);
     let mut timelines = timelines.with_late_members(late.clone());
     timelines
         .handle(MatrixCmd::OpenRoom {
@@ -519,7 +520,7 @@ async fn whatever_is_written_in_an_open_room_goes_to_who_came_unheard() {
     {
         client.sync_once(SyncSettings::default()).await.unwrap();
         let before = session.borrow().list_no();
-        late.missed_some();
+        late.missed_some(&client);
         while session.borrow().list_no() == before {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -893,10 +894,18 @@ async fn that_news_of_the_members_were_missed_is_told_to_the_owner_of_the_send_q
     for _ in 0..2 {
         assert!(tells.send(RoomUpdates::default()).is_ok());
     }
-    let late = late.telling(keeper.outbox());
+    let late = late.telling(keeper.outbox(), &client);
     let following = tokio::spawn(late.follow(client, updates));
     let hears = tokio::time::timeout(within, session.changed()).await;
     assert!(matches!(hears, Ok(Ok(()))));
+    // (Not before the one that was left is heard, or that would be missed as well.)
+    let is_heard = async {
+        while !tells.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let is_heard = tokio::time::timeout(within, is_heard).await;
+    is_heard.expect("the follower has stopped");
     assert!(tells.send(RoomUpdates::default()).is_ok());
     drop(tells);
     // (It ends when all of them were heard.)
@@ -904,4 +913,69 @@ async fn that_news_of_the_members_were_missed_is_told_to_the_owner_of_the_send_q
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!session.has_changed().unwrap());
     keeper.end().await;
+}
+
+/// What waits in a room that the user is not in is left out of every look at the queues. So their owner
+/// hears when they are in it again, however that comes about.
+#[tokio::test]
+async fn the_owner_of_the_send_queues_hears_when_the_user_is_in_a_room_again() {
+    let only_us = |_| fake::Reply::Json(list(&[(fake::ME, "join")]));
+    let (_server, room, late) = stage(true, 1, only_us).await;
+    let client = room.client();
+    let session = outbox::ByHand::quick();
+    let becomes = async |state: fn(&mut RoomInfo)| {
+        room.update_room_info(|mut info| {
+            state(&mut info);
+            (info, RoomInfoNotableUpdateReasons::empty())
+        })
+        .await;
+    };
+    let told = async |count: usize| {
+        let mut told = Vec::new();
+        let hears = async {
+            while told.len() < count {
+                told.extend(session.was_told().iter().map(|input| format!("{input:?}")));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let hears = tokio::time::timeout(Duration::from_secs(5), hears).await;
+        assert!(hears.is_ok(), "only {told:?}");
+        told
+    };
+
+    // They left it in an earlier session, and the first answer of this one has them in there again.
+    becomes(RoomInfo::mark_as_left).await;
+    let late = late.telling(session.outbox(), &client);
+    let (tells, updates) = broadcast::channel(1);
+    let following = tokio::spawn(late.clone().follow(client.clone(), updates));
+    becomes(RoomInfo::mark_as_joined).await;
+    assert!(tells.send(RoomUpdates::default()).is_ok());
+    assert_eq!(told(1).await, ["Changed"]);
+
+    // An answer from before makes them look invited, and the app puts that right by itself.
+    becomes(RoomInfo::mark_as_invited).await;
+    let mut invited = RoomUpdates::default();
+    let id = room.room_id().to_owned();
+    invited.invited.insert(id, Default::default());
+    assert!(tells.send(invited).is_ok());
+    assert_eq!(told(1).await, ["Left"]);
+    late.tell_where_the_user_is_again(&client);
+    assert_eq!(session.was_told().len(), 0, "not yet");
+    becomes(RoomInfo::mark_as_joined).await;
+    late.tell_where_the_user_is_again(&client);
+    assert_eq!(told(1).await, ["Changed"]);
+    late.tell_where_the_user_is_again(&client);
+    assert_eq!(session.was_told().len(), 0, "that is known");
+
+    // Whatever was missed: all rooms are looked at once more, and those they are not in watched.
+    becomes(RoomInfo::mark_as_left).await;
+    for _ in 0..2 {
+        assert!(tells.send(RoomUpdates::default()).is_ok());
+    }
+    assert_eq!(told(2).await, ["MembersUnsure", "NewsLost"]);
+    becomes(RoomInfo::mark_as_joined).await;
+    assert!(tells.send(RoomUpdates::default()).is_ok());
+    assert_eq!(told(1).await, ["Changed"]);
+    drop(tells);
+    following.await.unwrap();
 }

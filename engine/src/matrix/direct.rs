@@ -51,7 +51,7 @@ use matrix_sdk::{Room, RoomState};
 use super::late_devices::{self, LateDevices};
 use super::late_members::{LateMembers, may_be_encrypted};
 use super::left::LeftRooms;
-use super::outbox::{self, Outbox, Shut};
+use super::outbox::{self, Devices, Input, Outbox, Shut};
 use super::requests;
 use crate::rt;
 use crate::time::Instant;
@@ -234,7 +234,11 @@ impl Door {
         let mut moves = self.0.outbox.moves();
         loop {
             match self.check_live(room) {
-                Err(Blocked::Over | Blocked::Fenced | Blocked::Paused | Blocked::NotReady) => {
+                Err(Blocked::Over) => {
+                    self.check_room(room)?;
+                    return std::future::pending().await;
+                }
+                Err(Blocked::Fenced | Blocked::Paused | Blocked::NotReady) => {
                     self.check_room(room)?;
                 }
                 checked => return checked,
@@ -343,6 +347,10 @@ impl Door {
                 () = self.until_the_list_is_there(limit.saturating_sub(for_devices)) => {}
             }
         }
+        // (It may be over since the list came, or was not waited for at all.)
+        if self.check_session().is_err() {
+            return;
+        }
         let (number, blind) = {
             let session = self.0.outbox.session();
             let session = session.borrow();
@@ -380,7 +388,7 @@ impl Door {
 
     /// Asks for the devices of the people in `room`, until `until` at the latest, unless the
     /// server told of them in this outage already. (Without an answer they are asked for again
-    /// before the next message.)
+    /// before the next message. But if the server was silent, nobody waits for it any more.)
     async fn ask_for_devices(&self, room: &Room, until: Instant) {
         let session = self.0.outbox.session();
         let (outage, is_waited_for) = {
@@ -390,12 +398,19 @@ impl Door {
         if !is_waited_for || self.with_told(outage, |rooms| rooms.contains(room.room_id())) {
             return;
         }
-        if self.0.late_devices.ask_room(room, until).await {
+        let id = room.room_id().to_owned();
+        match self.0.late_devices.ask_room(room, until).await {
             // (An answer to a question of before says nothing of the outage that began, or ended,
             // meanwhile.)
-            if session.borrow().outage() == outage {
-                self.with_told(outage, |rooms| rooms.insert(room.room_id().to_owned()));
+            Devices::Known if session.borrow().outage() == outage => {
+                self.with_told(outage, |rooms| rooms.insert(id));
             }
+            Devices::Silent => self.0.outbox.tell(Input::Devices {
+                number: outage,
+                rooms: vec![id],
+                answer: Devices::Silent,
+            }),
+            Devices::Known | Devices::LeftOut | Devices::NoNetwork => {}
         }
     }
 

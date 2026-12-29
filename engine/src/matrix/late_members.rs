@@ -50,7 +50,7 @@ use matrix_sdk::ruma::events::{AnySyncStateEvent, StateEventType};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId};
 use matrix_sdk::sync::{JoinedRoomUpdate, RoomUpdates, State as SyncState};
-use matrix_sdk::{Client, Room, RoomMemberships, StateChanges};
+use matrix_sdk::{Client, Room, RoomMemberships, RoomState, StateChanges};
 use matrix_sdk_base::RoomInfoNotableUpdateReasons;
 use matrix_sdk_ui::RoomListService;
 use matrix_sdk_ui::room_list_service::State as ListState;
@@ -107,6 +107,9 @@ struct Known {
     seen_to: HashMap<OwnedRoomId, u64>,
     /// Until somebody asks ([`LateMembers::saved`]).
     saved: Saved,
+    /// The rooms that the user is not in ([`LateMembers::tell_where_the_user_is_again`]). No more than
+    /// the SDK knows.
+    away: HashSet<OwnedRoomId>,
 }
 
 /// The rooms of which somebody was saved: `rooms`, at most [`ROOMS`] of them, and where that
@@ -225,6 +228,13 @@ async fn stored(room: &Room, memberships: RoomMemberships) -> Option<u64> {
     Some(people.await.ok()?.len() as u64)
 }
 
+/// The rooms of `client` that the user is not in.
+fn not_joined(client: &Client) -> HashSet<OwnedRoomId> {
+    let rooms = client.rooms().into_iter();
+    let away = rooms.filter(|room| room.state() != RoomState::Joined);
+    away.map(|room| room.room_id().to_owned()).collect()
+}
+
 impl LateMembers {
     /// For a session with this room `list`.
     pub(super) fn new(fenced: Arc<AtomicBool>, list: Arc<RoomListService>) -> Self {
@@ -239,8 +249,10 @@ impl LateMembers {
         }
     }
 
-    /// Has this `outbox` hear when news of the members were missed, and which rooms were left.
-    pub(super) fn telling(mut self, outbox: Outbox) -> Self {
+    /// Has this `outbox` hear when news of the members were missed, and which rooms the user leaves or
+    /// is in again. Before the sync begins: its first answer may tell of one.
+    pub(super) fn telling(mut self, outbox: Outbox, client: &Client) -> Self {
+        self.known().away = not_joined(client);
         self.outbox = Some(outbox);
         self
     }
@@ -251,9 +263,26 @@ impl LateMembers {
         }
     }
 
-    /// Nobody listened for a while, so who came or went meanwhile was not heard of.
-    pub(super) fn missed_some(&self) {
+    /// Nobody listened for a while, so who came or went meanwhile was not heard of, nor whether the
+    /// user did.
+    pub(super) fn missed_some(&self, client: &Client) {
         self.tell(Input::MembersUnsure);
+        self.known().away = not_joined(client);
+        // (After that: now what waits is looked up in all rooms that the user is in by then.)
+        self.tell(Input::NewsLost);
+    }
+
+    /// What lies in the send queue of a room that the user is not in is left out of every look, and
+    /// nobody would look there again once they are back. To be asked whenever that may be so.
+    pub(super) fn tell_where_the_user_is_again(&self, client: &Client) {
+        let is_back = |room: &OwnedRoomId| {
+            let room = client.get_room(room);
+            room.is_some_and(|room| room.state() == RoomState::Joined)
+        };
+        let back: Vec<_> = self.known().away.extract_if(is_back).collect();
+        for room in back {
+            self.tell(Input::Changed(room));
+        }
     }
 
     /// For a worker with this write fence, and no room list.
@@ -306,15 +335,19 @@ impl LateMembers {
                                 looking.spawn(self.clone().look_again(room));
                             }
                         }
-                        for room_id in rooms.left.keys() {
+                        // (Somebody who was put out may be invited again by now.)
+                        let away = rooms.left.keys().chain(rooms.invited.keys());
+                        for room_id in away.chain(rooms.knocked.keys()) {
+                            self.known().away.insert(room_id.clone());
                             self.tell(Input::Left(room_id.clone()));
                         }
+                        self.tell_where_the_user_is_again(&client);
                     }
                     // Who came in the answers missed shows in the counts.
                     Err(RecvError::Lagged(_)) => {
                         let forgets = |counts: &mut Option<_>| *counts = None;
                         self.known().compared.values_mut().for_each(forgets);
-                        self.missed_some();
+                        self.missed_some(&client);
                     }
                     Err(RecvError::Closed) => return,
                 },

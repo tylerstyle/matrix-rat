@@ -150,6 +150,24 @@ fn a_question_without_an_answer_in_an_outage_is_asked_again_after_it() {
     assert_eq!(world.asked_for_devices().len(), 1);
 }
 
+/// What goes out past the queues asks the same server, and tells of it.
+#[test]
+fn a_server_that_was_silent_when_somebody_else_asked_is_not_waited_for() {
+    let mut world = World::calm();
+    world.is_sent();
+    world.hear(Input::NetworkGone);
+    world.hear(Input::Answered);
+    world.hear(Input::Devices {
+        number: world.rules.session.outage,
+        rooms: vec![there()],
+        answer: Devices::Silent,
+    });
+    world.hear(Input::Wrote(here()));
+    assert_eq!(world.asked_for_devices(), []);
+    world.members_were_looked_at();
+    assert!(world.is_on(&here()));
+}
+
 /// One room has used up the time for its question when the user writes in another.
 #[test]
 fn a_room_is_not_forgotten_when_the_time_of_another_is_up() {

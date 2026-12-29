@@ -2699,17 +2699,15 @@ impl Timelines {
                     Some(_) => "Could not remove the reaction",
                     None => "Could not react",
                 };
-                let outbox = self.outbox.clone();
+                let (outbox, left) = (self.outbox.clone(), self.left.clone());
                 let door = self.door.clone();
                 self.spawn(what, async move {
                     // (It is not given up halfway: the SDK would not put it back then.)
                     if ours == Some(false) {
                         door.check_live(timeline.room())
                             .map_err(|blocked| anyhow!(blocked))?;
-                    } else if ours.is_none()
-                        && let Some(why) = outbox.broken_for_good()
-                    {
-                        bail!(why);
+                    } else if ours.is_none() {
+                        would_go(timeline.room(), &left, &outbox)?;
                     }
                     timeline
                         .toggle_reaction_with_extra_content(&target?, &key, extra)
@@ -2730,7 +2728,7 @@ impl Timelines {
                 reason,
             } => {
                 let cache = self.pinned_cache.clone();
-                let outbox = self.outbox.clone();
+                let (outbox, left) = (self.outbox.clone(), self.left.clone());
                 let rid = room_id.clone();
                 let clean_reason = reason
                     .as_deref()
@@ -2741,12 +2739,10 @@ impl Timelines {
                     "Could not delete",
                     move |timeline| async move {
                         let target = item_id(&item)?;
-                        // The deletion of what is at the server goes through the queue, and would
-                        // wait there without a word. (What never went is just taken out.)
-                        if matches!(item, ItemRef::Event(_))
-                            && let Some(why) = outbox.broken_for_good()
-                        {
-                            bail!(why);
+                        // The deletion of what is at the server goes through the queue. (What never
+                        // went is just taken out.)
+                        if matches!(item, ItemRef::Event(_)) {
+                            would_go(timeline.room(), &left, &outbox)?;
                         }
                         let failed = matches!(item, ItemRef::Transaction(_))
                             && find_event(&timeline, &target).await.is_some_and(|event| {
@@ -2780,13 +2776,7 @@ impl Timelines {
                     "Could not retry",
                     move |timeline| async move {
                         let wanted = item_id(&item)?;
-                        // It would wait there without a word.
-                        if !is_joined(timeline.room(), &left) {
-                            bail!(NOT_IN_THIS_ROOM);
-                        }
-                        if let Some(why) = outbox.broken_for_good() {
-                            bail!(why);
-                        }
+                        would_go(timeline.room(), &left, &outbox)?;
                         let mut waits = false;
                         for target in failed_parts(&timeline, &wanted, true).await {
                             waits |= timeline.retry_send(&wanted, target).await.sdk()?;
@@ -3404,6 +3394,18 @@ fn receipt_type(public: bool) -> ReceiptType {
 /// already marked left here while a stale sync catches up).
 pub(super) fn is_joined(room: &Room, left: &super::left::LeftRooms) -> bool {
     room.state() == matrix_sdk::RoomState::Joined && !left.gone(room)
+}
+
+/// Before something is put into the send queue of `room`, or tried again there: whether it would ever
+/// go out. If not, it would wait there without a word, so the user is told why instead.
+fn would_go(room: &Room, left: &super::left::LeftRooms, outbox: &Outbox) -> anyhow::Result<()> {
+    if !is_joined(room, left) {
+        bail!(NOT_IN_THIS_ROOM);
+    }
+    match outbox.broken_for_good() {
+        Some(why) => bail!(why),
+        None => Ok(()),
+    }
 }
 
 /// Remembers that what `timeline` shows, of a room or its thread `root`, was read here: the

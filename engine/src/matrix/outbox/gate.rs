@@ -23,9 +23,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use matrix_sdk::Client;
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use matrix_sdk::send_queue::RoomSendQueue;
+use matrix_sdk::{Client, RoomState};
 use tokio::sync::watch;
 
 pub(super) struct Gate {
@@ -81,7 +81,7 @@ pub(in crate::matrix) enum Shut {
 pub(super) enum Opened {
     Yes,
     No(Shut),
-    /// The client does not know this room any more.
+    /// The user is in no such room (any more).
     NoSuchRoom,
 }
 
@@ -177,7 +177,8 @@ impl Gate {
         let known = state
             .client
             .as_ref()
-            .and_then(|client| client.get_room(room));
+            .and_then(|client| client.get_room(room))
+            .filter(|room| room.state() == RoomState::Joined);
         let Some(known) = known else {
             return Opened::NoSuchRoom;
         };
@@ -254,7 +255,9 @@ impl Gate {
     pub(super) fn breaks_for_good(&self) -> bool {
         self.changes(|state| {
             let is_news = !state.over && state.broken != Broken::ForGood;
-            state.broken = Broken::ForGood;
+            if is_news {
+                state.broken = Broken::ForGood;
+            }
             is_news
         })
     }

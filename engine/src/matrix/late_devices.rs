@@ -53,19 +53,27 @@ impl LateDevices {
         }
     }
 
+    /// An answer may take this long.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn that_waits(self, answer: Duration) -> Self {
+        Self { answer, ..self }
+    }
+
     pub(super) fn is_fenced(&self) -> bool {
         self.fenced.load(Ordering::SeqCst) || super::is_browser_write_fenced_any()
     }
 
     /// Before something goes out in `room` past its send queue, whatever that does: asks for the
-    /// devices of the people there, until `until` at the latest. Whether the server told all of
-    /// them.
-    pub(super) async fn ask_room(&self, room: &Room, until: Instant) -> bool {
+    /// devices of the people there, until `until` at the latest.
+    pub(super) async fn ask_room(&self, room: &Room, until: Instant) -> Devices {
         let asking = self.ask_about(std::slice::from_ref(room), Some(until));
         // (What is sent goes all the same if that panics.)
         let answers = catch_unwind_future(Box::pin(asking)).await;
         let answers = answers.unwrap_or_default();
-        !answers.is_empty() && answers.iter().all(|(_, answer)| *answer == Devices::Known)
+        // (There is one for each room.)
+        answers
+            .first()
+            .map_or(Devices::LeftOut, |(_, answer)| *answer)
     }
 
     /// Asks for the devices of the people in `rooms`, for all of them at once, until [`ANSWER`] is
@@ -99,8 +107,8 @@ impl LateDevices {
         rooms: &[&Room],
         by: Option<Instant>,
     ) -> [(Vec<OwnedRoomId>, Devices); 2] {
-        let until = Instant::now() + self.answer;
-        let until = by.map_or(until, |by| by.min(until));
+        let whole = Instant::now() + self.answer;
+        let until = by.map_or(whole, |by| by.min(whole));
         let (followed, store) = (self.crypto.followed().await, client.state_store());
         let (mut in_rooms, mut left_out) = (Vec::new(), Vec::new());
         for room in rooms {
@@ -153,7 +161,13 @@ impl LateDevices {
             Ok(()) => Devices::Known,
             Err(why) => {
                 tracing::warn!(%why, "messages go out without news of all devices");
-                without_an_answer(why)
+                let answer = without_an_answer(why);
+                // Whoever asks had less time than an answer may take: that says nothing of the server.
+                if answer == Devices::Silent && until < whole {
+                    Devices::LeftOut
+                } else {
+                    answer
+                }
             }
         };
         [(asked, told), (left_out, Devices::LeftOut)]
@@ -349,16 +363,17 @@ pub(super) mod tests {
     }
 
     /// What goes out past the send queue of its room does not depend on that: the people there are
-    /// asked for whether it runs or not. Whether the server told is said, and nobody is waited for
-    /// any longer than the caller can.
+    /// asked for whether it runs or not. What came of it is said, and nobody is waited for any longer
+    /// than the caller can. That is less than an answer may take, so it does not say that the server
+    /// was silent.
     #[tokio::test]
     async fn one_room_is_asked_for_whatever_its_send_queue_does() {
         use fake::Reply;
 
         for (answer, told) in [
-            (nobody_has_any as fn() -> Reply, true),
-            (|| Reply::Status(400, "{}".to_owned()), false),
-            (|| Reply::Never, false),
+            (nobody_has_any as fn() -> Reply, Devices::Known),
+            (|| Reply::Status(400, "{}".to_owned()), Devices::LeftOut),
+            (|| Reply::Never, Devices::LeftOut),
         ] {
             let them = user_id!("@them:localhost");
             let rooms = json!({ "!r:localhost": room_of(true, &[them]) });
@@ -377,7 +392,8 @@ pub(super) mod tests {
             }
             stage.fence.store(true, Ordering::SeqCst);
             let from = stage.server.requests().len();
-            assert!(!stage.devices.ask_room(&room, Instant::now() + ANSWER).await);
+            let asked = stage.devices.ask_room(&room, Instant::now() + ANSWER);
+            assert_eq!(asked.await, Devices::LeftOut);
             assert_eq!(stage.asked(from).len(), 0, "behind the fence");
         }
     }
