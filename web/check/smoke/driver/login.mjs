@@ -2,7 +2,7 @@
 // after it and have to be put away before the next key, and the way to log out. Accounts made for
 // one part, and logins without a page, are in accounts.mjs.
 
-import { info, noted, sleep } from "./run.mjs";
+import { info, noted, sessionUrl, sleep } from "./run.mjs";
 
 // Types a login into the form, and sends it. The address is the page's own, which passes its
 // requests on to the test homeserver.
@@ -89,6 +89,12 @@ export async function afterLogin(page, account, wait = 20000) {
 export async function afterStart(page, account, wait = 20000) {
   const everyStart = offersSeen.get(account) === OFFERS[1];
   return (await putAwayOffers(page, everyStart ? wait : 0)).free;
+}
+
+// The app starts once more in the same page. Whether the session is back and the screen free.
+export async function startAgain(page, account, what, ms = 60000) {
+  await page.navigate(sessionUrl);
+  return (await page.waitFor((t) => isSyncedScreen(t), what, ms)) && (await afterStart(page, account));
 }
 
 // The Enter that opened a window counts for a moment longer (`GUARD` in `engine/src/verify.rs`,

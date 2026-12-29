@@ -1,11 +1,15 @@
 // Other ways into a session and out of it: a login on the page of an account service (OAuth), logins
 // that were made one over the other, and what every open tab does when the login ends.
 
-import { consoleLines, homeserver, info, noted, oauthHomeserver, ok, pageUrl, sessionUrl, sleep } from "./driver/run.mjs";
-import { expectedFailures } from "./driver/network.mjs";
+import {
+  consoleLines, homeserver, info, noted, oauthHomeserver, ok, pageUrl, sessionUrl, sleep,
+} from "./driver/run.mjs";
 import { evalInWorker, send } from "./driver/devtools.mjs";
+import { expectedFailures } from "./driver/network.mjs";
 import { Page } from "./driver/page.mjs";
-import { afterStart, askLogOut, isSyncedScreen, KEPT, logInOn, logOut, settingsWords } from "./driver/login.mjs";
+import {
+  afterStart, askLogOut, isSyncedScreen, KEPT, logInOn, logOut, settingsWords, startAgain,
+} from "./driver/login.mjs";
 import { ask, createRoom, ENCRYPTED, newestEvents, sendMessage, upload } from "./driver/server.mjs";
 import { leaveAndLogOut, logInAtServer, newAccount } from "./driver/accounts.mjs";
 import { openRoomOn } from "./driver/chat.mjs";
@@ -265,11 +269,6 @@ export async function oldLogins() {
     await leaveAndLogOut(logins.at(-1)?.token);
     return there;
   };
-  const startAgain = async () => {
-    await page.navigate(sessionUrl);
-    return (await page.waitFor((t) => isSyncedScreen(t), "the session after a reload", 60000)) &&
-      (await afterStart(page, user));
-  };
   const openRoom = async (text) =>
     (await openRoomOn(page, roomName)) && (!text || (await page.waitText(text, 30000)));
   // Another tab, which has one of the databases open.
@@ -313,7 +312,7 @@ export async function oldLogins() {
     // As matrix-rat 1.9.1 leaves them: without dates. They get them now.
     await changeRecords("(record) => { delete record.set_aside_at; }");
     const before = nowSecs();
-    const dated = (await startAgain()) &&
+    const dated = (await startAgain(page, user, "the session after a reload")) &&
       (await waitKeeps((now) => now.dates.A !== null && now.dates.B !== null));
     ok("old-logins: those of an older build get their dates at the first sync, and stay",
       !!dated && dated.aside === "A,B" && dated.stores === "A,B,C" && dated.noted === "" &&
@@ -328,7 +327,7 @@ export async function oldLogins() {
     // More than 30 days later: the older one's entries go once the session has synced, its
     // databases at the start after that.
     await changeRecords(`(record, login) => { record.set_aside_at -= (login === "A" ? 40 : 35) * ${DAY}; }`);
-    const later = (await startAgain()) && (await waitKeeps((now) => now.aside !== "A,B"));
+    const later = (await startAgain(page, user, "the session after a reload")) && (await waitKeeps((now) => now.aside !== "A,B"));
     const said = removedLines();
     ok("old-logins: after 30 days the older one's entries go once the session runs, and its stores are noted",
       wrote && !!later && later.running === "C" && later.aside === "B" && later.noted === "A" && later.stores === "A,B,C" &&
@@ -378,7 +377,7 @@ export async function oldLogins() {
         blocked.stores === "A,B,C" && later.ofA > 1 && blocked.ofA === 1,
       JSON.stringify({ held, anew, ...blocked, dates: undefined }));
 
-    const again = (await startAgain()) && (await keeps());
+    const again = (await startAgain(page, user, "the session after a reload")) && (await keeps());
     const reads = (await openRoom(first)) && (await say(second, 2)) && (await page.waitText(first, 5000));
     ok("old-logins: then nothing of it is left, and nothing else is gone: the session runs on and reads its encrypted messages",
       !!again && again.running === "C" && again.aside === "B" && again.noted === "" && again.stores === "B,C" &&

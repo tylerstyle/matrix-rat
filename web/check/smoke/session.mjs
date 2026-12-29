@@ -109,7 +109,7 @@ export async function session() {
   await page.navigate(sessionUrl);
   ok("back online the session syncs again", await page.waitFor(synced, "the sync after the network is back", 60000));
 
-  await sessionNotifications({ page, synced });
+  await sessionNotifications(page);
 
   // The bars of a live session: no "● synced" on bottom bar, Settings Connection shows
   // "● synced", and live @2 across 2 rooms jumps through both on phone.
@@ -660,5 +660,5 @@ export async function session() {
   ok("and the next start deleted its stores", left.length === 0, `${left.length} left`);
   await page.screenshot("11-logged-out.png");
 
-  await sessionRooms({ page, synced });
+  await sessionRooms(page);
 }

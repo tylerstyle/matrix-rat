@@ -3,13 +3,13 @@
 
 import { noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { waitEvent } from "./driver/devtools.mjs";
+import { WATCH_BLOB_URLS } from "./driver/watches.mjs";
 import { demoUrl, Page } from "./driver/page.mjs";
-import { afterStart, isSyncedScreen, logInOn, logOut } from "./driver/login.mjs";
+import { logInOn, logOut, startAgain } from "./driver/login.mjs";
 import { createRoom, download, newestEvents, sendMessage } from "./driver/server.mjs";
 import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
 import { openRoomOn } from "./driver/chat.mjs";
 import { uploadEncrypted } from "./driver/encrypted-file.mjs";
-import { WATCH_BLOB_URLS } from "./driver/watches.mjs";
 
 // --- Voice and audio messages play in the page ---------------------------------------
 // A small Ogg/Opus voice message (made here: Ogg pages of Opus silence) plays in the
@@ -282,9 +282,7 @@ export async function playback() {
     // press x (a fresh Blob on the reloaded page) — remembered speed (1.5x) still applies;
     // X cycles 1.5x -> 2x -> 1x live; a click on the bar's playback item pauses it in the
     // page (App::click_status_playback -> OsRequest::AudioControl); x again stops it.
-    await playPage.navigate(sessionUrl);
-    const speedReloaded = await playPage.waitFor((t) => isSyncedScreen(t), "reloaded session for playback speed", 30000) &&
-      (await afterStart(playPage, "bob"));
+    const speedReloaded = await startAgain(playPage, "bob", "reloaded session for playback speed", 30000);
     const speedReopened = speedReloaded && (await openRoom());
     const storedCfg = await playPage.eval(`localStorage.getItem('mr.config') || ''`);
     await playPage.key("x", "KeyX", 88);
@@ -326,9 +324,7 @@ export async function playback() {
 
     // A browser that cannot play Ogg/Opus (an iPhone before iOS 18.4): told so, nothing fetched.
     await playPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: NO_OGG });
-    await playPage.navigate(sessionUrl);
-    const resynced = await playPage.waitFor((t) => isSyncedScreen(t), "reloaded session for playback", 30000) &&
-      (await afterStart(playPage, "bob"));
+    const resynced = await startAgain(playPage, "bob", "reloaded session for playback", 30000);
     const reopened = resynced && (await openRoom());
     await playPage.key("x", "KeyX", 88);
     const toast = await playPage.waitText("This browser can't play Ogg/Opus; use Download original", 5000);

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { downloadsDir, homeserver, info, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { send, waitEvent } from "./driver/devtools.mjs";
 import { fits, Page, sizeNote } from "./driver/page.mjs";
-import { afterStart, isSyncedScreen, logInOn, logOut } from "./driver/login.mjs";
+import { isSyncedScreen, logInOn, logOut, startAgain } from "./driver/login.mjs";
 import { ask, createRoom, joinRoom, leaveForGood, newestEvents, sendMessage, upload } from "./driver/server.mjs";
 import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
 import { openRoomOn } from "./driver/chat.mjs";
@@ -17,7 +17,7 @@ import { openRoomOn } from "./driver/chat.mjs";
 // there before the login; then a message is sent with desktop keys, one comes from bob, a file is
 // saved, older messages are loaded by scrolling back, the size changes with a message selected, and
 // the logout leaves no mr.*/mrw.* key and no IndexedDB database behind.
-export async function sessionRooms({ page, synced }) {
+export async function sessionRooms(page) {
   const { access_token: bobToken = "", user_id: bobUserId = "" } =
     await logInAtServer("bob", "bobpass", "smoke live-room bob");
   const bobSays = (room, body) => sendMessage(bobToken, room, { msgtype: "m.text", body });
@@ -244,9 +244,7 @@ export async function sessionRooms({ page, synced }) {
       return true;
     })()`);
     await sleep(200);
-    await page.navigate(sessionUrl);
-    await page.waitFor(synced, "synced after visibilitychange draft flush", 60000);
-    await afterStart(page, "alice");
+    await startAgain(page, "alice", "synced after visibilitychange draft flush");
     const visRoomReopened = await openChatRoom();
     const visDraftRestored = visRoomReopened && await page.waitText(visDraft, 10000);
     ok("visibilitychange(hidden) flushes typed draft immediately (survives reload before the idle save)",
@@ -261,9 +259,7 @@ export async function sessionRooms({ page, synced }) {
     await page.waitText(phDraft, 5000);
     await page.eval(`window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: false }))`);
     await sleep(200);
-    await page.navigate(sessionUrl);
-    await page.waitFor(synced, "synced after pagehide draft flush", 60000);
-    await afterStart(page, "alice");
+    await startAgain(page, "alice", "synced after pagehide draft flush");
     const phRoomReopened = await openChatRoom();
     const phDraftRestored = phRoomReopened && await page.waitText(phDraft, 10000);
     ok("pagehide flushes typed draft immediately (survives reload before the idle save)",
@@ -277,9 +273,7 @@ export async function sessionRooms({ page, synced }) {
     await page.type(reloadSuffix);
     const reloadDraft = `${phDraft}${reloadSuffix}`;
     await page.waitText(reloadDraft, 5000);
-    await page.navigate(sessionUrl);
-    await page.waitFor(synced, "synced after a reload right after typing", 60000);
-    await afterStart(page, "alice");
+    await startAgain(page, "alice", "synced after a reload right after typing");
     const reloadRoomReopened = await openChatRoom();
     const reloadDraftRestored = reloadRoomReopened && await page.waitText(reloadDraft, 10000);
     ok("a draft typed a moment before a reload survives it (stored at beforeunload)",
@@ -290,9 +284,7 @@ export async function sessionRooms({ page, synced }) {
     const reopened = [];
     for (const name of ["Test Lounge", "Live Room Check"]) {
       const opened = await openRoomOn(page, name);
-      await page.navigate(sessionUrl);
-      await page.waitFor(synced, `synced after a reload in ${name}`, 60000);
-      await afterStart(page, "alice");
+      await startAgain(page, "alice", `synced after a reload in ${name}`);
       reopened.push(opened && await page.waitFor((t) => t.split("\n")[0].includes(name),
         `${name} open again after the reload`, 10000));
     }
