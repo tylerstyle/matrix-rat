@@ -10,15 +10,14 @@ mod toast;
 mod update;
 
 use super::hit::{Button, HitId};
-use crate::action::{Action, Dir, Pane};
+use crate::action::Action;
 use crate::app::App;
-use crate::keymap::Context;
-use crate::model::FailedChange;
-use crate::notes::NoteKind;
 use crate::text::width;
 use crate::theme::Role;
 use buttons::{button_width, draw_button, right_buttons};
+#[cfg(test)]
 pub(crate) use hints::timeline_open_hint;
+use hints::{Hint, hints};
 pub(crate) use items::sync_status_label;
 use items::{CRASH_NOTICE_SHORT, crash_notice_long, show_crash_pill, sync_label, waiting};
 use notice::{FullWidthNotice, full_width_notice, render_wrapped_notice};
@@ -246,184 +245,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     } else if let Some(hint) = app.fs_busy_hint() {
         spans.push(Span::styled(format!(" {hint} "), theme.style(Role::Banner)));
     } else if !notice_full_row {
-        use Action as A;
-        let mut hints: Vec<(String, &str, Option<Action>)> = Vec::new();
-        if super::one_pane(app, app.screen.width) && app.focus != Pane::Sidebar {
-            // The room list is hidden at this width; this is the mouse's way to it.
-            hints.push(("☰".to_owned(), "rooms", Some(A::Focus(Pane::Sidebar))));
-        }
-        let hint_key = |ctx: Context, action: A| -> Option<String> {
-            app.keymap
-                .label_in(ctx, action)
-                .or_else(|| app.keymap.label_in(Context::Global, action))
-                .map(str::to_owned)
-        };
-        let push_action = |list: &mut Vec<(String, &'static str, Option<Action>)>,
-                           ctx: Context,
-                           action: A,
-                           text: &'static str| {
-            if !action.available_with_voice(app.platform, app.browser_voice_enabled()) {
-                return;
-            }
-            if let Some(k) = hint_key(ctx, action) {
-                list.push((k, text, Some(action)));
-            }
-        };
-        match app.focus {
-            Pane::Composer => {
-                if app.playing_voice_note_here() {
-                    push_action(
-                        &mut hints,
-                        Context::Composer,
-                        A::PlayVoiceNote,
-                        "stop voice",
-                    );
-                } else if app.can_play_voice_note() && app.recording().is_none() {
-                    push_action(&mut hints, Context::Composer, A::PlayVoiceNote, "listen");
-                }
-                push_action(&mut hints, Context::Composer, A::Send, "send");
-                push_action(&mut hints, Context::Composer, A::Newline, "line break");
-                push_action(
-                    &mut hints,
-                    Context::Composer,
-                    A::SelectOlder,
-                    "select message",
-                );
-                // Has no key unless the user gave it one.
-                push_action(
-                    &mut hints,
-                    Context::Composer,
-                    A::EditLast,
-                    "edit last message",
-                );
-                push_action(&mut hints, Context::Composer, A::Attach, "attach file");
-                // Only where the machine has something to record with — or while one
-                // runs, when the key stops it.
-                if app.recording().is_some() {
-                    push_action(
-                        &mut hints,
-                        Context::Composer,
-                        A::RecordVoice,
-                        "stop recording",
-                    );
-                } else if app.recording_refused().is_none() {
-                    push_action(
-                        &mut hints,
-                        Context::Composer,
-                        A::RecordVoice,
-                        "record voice",
-                    );
-                }
-            }
-            // A big file of ours on its way: Del stops it, nothing is sent.
-            Pane::Timeline if app.selected_big_upload_running() => {
-                push_action(&mut hints, Context::Timeline, A::Delete, "cancel upload");
-                push_action(&mut hints, Context::Timeline, A::Back, "back");
-            }
-            Pane::Timeline if app.selected_failed() => {
-                // A send whose file was lost is not tried again: it can only be discarded.
-                if !app.selected_lost() {
-                    push_action(&mut hints, Context::Timeline, A::Reply, "try again");
-                }
-                // What Del throws away of a message on the server: the change that did
-                // not go out.
-                let discard = match app.selected_failed_change() {
-                    Some(FailedChange::Edit) => "discard edit",
-                    Some(FailedChange::Deletion) => "keep message",
-                    Some(FailedChange::Reaction) => "remove reaction",
-                    Some(FailedChange::Several) | None => "discard",
-                };
-                push_action(&mut hints, Context::Timeline, A::Delete, discard);
-                push_action(&mut hints, Context::Timeline, A::Back, "back");
-            }
-            Pane::Timeline => {
-                // Voice and audio played in here: `x`, and with mpv `Space` and the
-                // arrows on the message that plays (the terminal's hints: the browser's
-                // bar has none, `draw_browser`).
-                let audio = app.audio_caps();
-                if audio.selected {
-                    push_action(&mut hints, Context::Timeline, A::PlayAudio, "stop");
-                    if audio.can_pause {
-                        let pause = if audio.paused { "resume" } else { "pause" };
-                        push_action(&mut hints, Context::Timeline, A::PauseAudio, pause);
-                        let back = hint_key(Context::Timeline, A::SeekAudio(Dir::Left));
-                        let forward = hint_key(Context::Timeline, A::SeekAudio(Dir::Right));
-                        if let Some(keys) = match (back, forward) {
-                            (Some(back), Some(forward)) => Some(format!("{back}{forward}")),
-                            (one, other) => one.or(other),
-                        } {
-                            hints.push((keys, "seek", None));
-                        }
-                    }
-                    if audio.speed_refused.is_none() {
-                        push_action(&mut hints, Context::Timeline, A::PlaybackSpeed, "speed");
-                    }
-                } else if audio.can_play {
-                    push_action(&mut hints, Context::Timeline, A::PlayAudio, "play");
-                }
-                // Text under the message, where a program for it is set up.
-                let notes = app.note_caps();
-                for (offer, kind, action) in [
-                    (notes.transcribe, NoteKind::Transcript, A::Transcribe),
-                    (notes.translate, NoteKind::Translation, A::Translate),
-                ] {
-                    if offer.possible() {
-                        push_action(&mut hints, Context::Timeline, action, offer.word(kind));
-                    }
-                }
-                let in_app = audio.selected || audio.can_play;
-                // What opening the selected message does, if anything.
-                let open = app
-                    .timeline
-                    .selected
-                    .and_then(|i| app.room()?.messages.get(i))
-                    .and_then(|message| timeline_open_hint(app, message, in_app));
-                if let Some(open) = open {
-                    push_action(&mut hints, Context::Timeline, A::Open, open);
-                }
-                push_action(&mut hints, Context::Timeline, A::Reply, "reply");
-                push_action(&mut hints, Context::Timeline, A::OpenThread, "thread");
-                push_action(&mut hints, Context::Timeline, A::Edit, "edit");
-                push_action(&mut hints, Context::Timeline, A::React, "react");
-                push_action(&mut hints, Context::Timeline, A::Delete, "delete");
-                push_action(&mut hints, Context::Timeline, A::Copy, "copy");
-                push_action(&mut hints, Context::Timeline, A::Save, "save");
-                push_action(&mut hints, Context::Timeline, A::Back, "back");
-            }
-            Pane::Sidebar => {
-                let move_key = match (
-                    hint_key(Context::Sidebar, A::SidebarUp),
-                    hint_key(Context::Sidebar, A::SidebarDown),
-                ) {
-                    (Some(u), Some(d)) => format!("{u}{d}"),
-                    (Some(u), None) => u,
-                    (None, Some(d)) => d,
-                    (None, None) => String::new(),
-                };
-                if !move_key.is_empty() {
-                    hints.push((move_key, "move", None));
-                }
-                push_action(&mut hints, Context::Sidebar, A::SidebarOpen, "open");
-                hints.push(("type".to_owned(), "to filter", None));
-            }
-        }
-        if app.thread_open() {
-            // Inside a thread: no thread of a thread, and closing returns to the room.
-            hints.retain(|(_, text, _)| *text != "thread");
-            if app.focus == Pane::Composer
-                && let Some(k) = hint_key(Context::Composer, A::CloseThread)
-                    .or_else(|| hint_key(Context::Composer, A::Back))
-                    .or_else(|| app.keymap.label_for(A::CloseThread).map(str::to_owned))
-            {
-                hints.insert(0, (k, "back to room", Some(A::CloseThread)));
-            }
-        }
-        // Saving is only offered where there is something to save.
-        let can_save = app.can_save();
-        hints.retain(|(_, text, _)| *text != "save" || can_save);
         let mut col = area.x + spans.iter().map(|s| width(&s.content) as u16).sum::<u16>();
         let mut drew_hint = false;
-        for (k, text, action) in hints {
+        for Hint {
+            key: k,
+            text,
+            action,
+        } in hints(app)
+        {
             let label = format!(" {text}  ");
             let hint_width = (width(&k) + width(&label)) as u16;
             // A hint that does not fit whole is left out rather than cut off.
