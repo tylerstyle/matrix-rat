@@ -74,7 +74,7 @@ leaves out `engine/src/` in front of the engine's files.
 | Settings, themes | `config.rs`, `theme.rs`; `themes/` and `contrib/themes/` at the root |
 | The desktop | `notify.rs`, `portal.rs` (light and dark), `focus.rs`, `clipboard.rs`, `editor.rs` |
 | Starting a program of the user's (player, recorder, ffmpeg, a command from the settings) | `child.rs`, `child/`; whoever needs one uses it from there |
-| The terminal's side of the app | `shell/terminal.rs` |
+| The terminal's side of the app | `shell/terminal.rs` (the event loop), `shell/terminal/` (a file per subject) |
 | Notifications of the closed browser app | `push.rs`, `matrix/push.rs`, `push/gateway/`, `web/sw.js` |
 | What differs in the browser | `platform.rs`, `rt.rs`, `keybar.rs`, `matrix/auth/` |
 | The page | `web/src/`, `web/index.html`, `web/sw.js`; `web/tools/` for the build, `web/check/` for the tests |

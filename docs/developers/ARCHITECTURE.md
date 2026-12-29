@@ -53,9 +53,9 @@ same questions and the same check of rights.
 
 ## A key press becomes a sent message
 
-1. **The shell hears it.** `shell/terminal.rs` reads the terminal's events; in the browser the listeners
-   in `web/src/listen/` hand theirs to `web/src/shell.rs`. Both make an `InputEvent` (`input.rs`) of
-   it and call `App::on_event`.
+1. **The shell hears it.** `shell/terminal/input.rs` reads the terminal's events; in the browser the
+   listeners in `web/src/listen/` hand theirs to `web/src/shell.rs`. Both make an `InputEvent`
+   (`input.rs`) of it and call `App::on_event`.
 2. **The app finds out who gets the key:** the open window first, then a video or a picture, then the
    pane with the focus. There the keymap turns the key into an `Action`. In the message box a character
    without an action is typed into the draft (`composer.rs`).
