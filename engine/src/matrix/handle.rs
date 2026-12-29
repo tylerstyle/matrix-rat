@@ -12,6 +12,8 @@ use matrix_sdk::Client;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
+#[cfg(not(target_family = "wasm"))]
+use super::between_sessions::wait_weak_client_dropped;
 use super::terminal_or_browser::is_browser_write_fenced_any;
 use super::{SYNC_STALL, Worker, fence, outbox, recovery, safety, session, sync_retry};
 #[cfg(not(target_family = "wasm"))]
@@ -87,21 +89,9 @@ impl ActiveClientSlot {
         alive
     }
 
-    /// Waits up to `timeout` for the previous `Client` to drop, polling briefly.
-    /// Returns `true` once no strong `Client` remains, `false` if still alive.
+    /// Waits up to `timeout` until nobody holds the previous `Client` any more: whether it is so.
     pub async fn wait_until_dropped(&self, timeout: Duration) -> bool {
-        let deadline = crate::time::Instant::now() + timeout;
-        loop {
-            if !self.is_alive() {
-                return true;
-            }
-            let now = crate::time::Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let step = Duration::from_millis(25).min(deadline.saturating_duration_since(now));
-            rt::sleep(step).await;
-        }
+        wait_weak_client_dropped(|| self.is_alive(), timeout).await
     }
 }
 
