@@ -3017,43 +3017,13 @@ mod tests {
             // Which of the two confirms first.
             ("ui/verify.rs", 1),
         ];
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut found = Vec::new();
-        for folder in ["", "app", "ui"] {
-            for file in std::fs::read_dir(src.join(folder)).unwrap() {
-                let path = file.unwrap().path();
-                if path.extension().is_none_or(|end| end != "rs") {
-                    continue;
-                }
-                let name = path.strip_prefix(&src).unwrap().to_str().unwrap();
-                let name = name.replace('\\', "/");
-                // (These are tests as a whole.)
-                if [
-                    "again",
-                    "late_news",
-                    "fresh",
-                    "samples",
-                    "inventory",
-                    "random",
-                    "twice",
-                ]
-                .iter()
-                .any(|tests| name == format!("app/{tests}.rs"))
-                {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).unwrap();
-                let tests = ["mod tests {", "pub(super) mod tests {"];
-                let tests = tests.map(|begin| format!("\n#[cfg(test)]\n{begin}"));
-                let end = tests.iter().find_map(|begin| text.find(begin.as_str()));
-                let code = &text[..end.unwrap_or(text.len())];
-                let times = code.matches("DeviceTrust::Verified").count();
-                if times > 0 {
-                    found.push((name, times));
-                }
-            }
-        }
-        found.sort();
+        // (The worker, in `matrix`, is who finds it out.)
+        let found: Vec<_> = crate::sources::of_the_program()
+            .into_iter()
+            .filter(|(name, _)| !name.starts_with("matrix/"))
+            .map(|(name, code)| (name, code.matches("DeviceTrust::Verified").count()))
+            .filter(|(_, times)| *times > 0)
+            .collect();
         let mut reasons = reasons.map(|(name, times)| (name.to_owned(), times));
         reasons.sort();
         assert_eq!(found, reasons);

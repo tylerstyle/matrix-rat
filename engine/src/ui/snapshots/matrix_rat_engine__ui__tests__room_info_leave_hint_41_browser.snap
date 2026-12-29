@@ -1,5 +1,5 @@
 ---
-source: engine/src/ui/mod.rs
+source: engine/src/ui/tests.rs
 expression: "render(&mut make_room_info_app(true), 41, 23)"
 ---
 " ‹ Rooms B ² D ⁵ O ¹²                    "

@@ -93,6 +93,8 @@ mod rt;
 mod saved;
 mod scroll;
 mod shell;
+#[cfg(test)]
+mod sources;
 mod storage;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod testbus;
