@@ -1,8 +1,15 @@
 //! The user takes a file out of a send that is still on its way: one that waits for the files before
-//! it, or for its room's turn. Not one that is begun: that is read, and in the send queue soon.
+//! it or for its room's turn, that is being read or made ready, or that waits for the send queue.
+//! Not one that is being written into that: it is there in a moment, a message on its way in the
+//! timeline, and can be cancelled as one.
 //!
-//! The user's word and the reading may come at the same moment. Which was first is decided here,
-//! once ([`Files`]): either the file is out and never begun, or it is begun and stays.
+//! The user's word and the writing may come at the same moment. Which was first is decided here,
+//! once ([`Files`]): either the file is out and never written, or it is written and stays.
+//!
+//! What is done for a file that is taken out is given up at once, and the next goes on. A read, or
+//! the work on a picture, may have to run to its end all the same. Nobody waits for that, but it
+//! keeps its place until then ([`crate::user_fs`], `places.rs`): however many files are taken
+//! out, no more of them are in memory than otherwise.
 
 use std::sync::Arc;
 
@@ -24,7 +31,7 @@ pub(super) struct OnWay {
 
 impl Uploads {
     /// The user takes the file at `at` out of `send` (`MatrixCmd::TakeFileOut`), if that is still
-    /// on its way and the file is not begun. The others go on in their order.
+    /// on its way and the file is not being written. The others go on in their order.
     pub(in crate::matrix) async fn take_out(&self, send: u64, at: usize, lanes: &Lanes) {
         let mut all = self.on_way.iter();
         let on_way = all.find(|it| it.send == send && !it.files.is_over());
@@ -50,7 +57,7 @@ pub(super) struct Files(Arc<watch::Sender<Now>>);
 
 #[derive(Default)]
 struct Now {
-    /// The first that is not begun.
+    /// The first that is not dealt with, nor being written.
     next: usize,
     /// Whether each is out.
     out: Vec<bool>,
@@ -67,7 +74,8 @@ impl Files {
         })))
     }
 
-    /// Takes out the file at `at`, unless that is begun. The app is to be [told](Self::told).
+    /// Takes out the file at `at`, unless that is [begun](Self::begin). The app is to be
+    /// [told](Self::told).
     fn take_out(&self, at: usize) -> bool {
         self.0.send_if_modified(|now| {
             let taken = at >= now.next && now.out.get(at) == Some(&false);
@@ -79,7 +87,8 @@ impl Files {
         })
     }
 
-    /// The file at `at` cannot be taken out any more from here on. False if it is out.
+    /// The file at `at` is written now, or told of as one that cannot be sent, and cannot be taken
+    /// out any more. False if it is out.
     pub(super) fn begin(&self, at: usize) -> bool {
         self.0.send_if_modified(|now| {
             let stays = !now.is_out(at);

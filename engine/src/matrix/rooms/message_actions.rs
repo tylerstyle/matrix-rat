@@ -4,11 +4,14 @@
 //! Changing the text of a message is sending, see [`super::sending`]. Pinning is in
 //! [`crate::matrix::moderation`].
 
+use std::time::Duration;
+
 use anyhow::{Result, anyhow, bail};
+use futures::{StreamExt, pin_mut};
 use matrix_sdk::Room;
 use matrix_sdk::ruma::{EventId, OwnedTransactionId};
 use matrix_sdk_ui::timeline::{
-    EventSendState, EventTimelineItem, SendTarget, Timeline, TimelineEventItemId,
+    self, EventSendState, EventTimelineItem, RedactError, SendTarget, Timeline, TimelineEventItemId,
 };
 
 use super::{NOT_IN_THIS_ROOM, Timelines, is_joined};
@@ -16,6 +19,11 @@ use crate::locks::lock_or_recover;
 use crate::matrix::outbox::Outbox;
 use crate::matrix::{MatrixCmd, SdkResult};
 use crate::model::ItemRef;
+use crate::rt;
+use crate::time::Instant;
+
+/// How long a message that is in the send queue may take to be in the timeline as well.
+const THERE_WITHIN: Duration = Duration::from_secs(2);
 
 impl Timelines {
     /// Reactions, deletions, and trying again or discarding what could not be sent;
@@ -102,8 +110,7 @@ impl Timelines {
                                     Some(EventSendState::SendingFailed { .. })
                                 )
                             });
-                        timeline
-                            .redact(&target, clean_reason.as_deref())
+                        delete(&timeline, &target, clean_reason.as_deref())
                             .await
                             .sdk()?;
                         if failed {
@@ -233,6 +240,36 @@ async fn our_reaction(
         info.send_state,
         Some(EventSendState::SendingFailed { .. })
     ))
+}
+
+/// Deletes `target`. The app may know of a message in the send queue before the timeline does,
+/// which hears of it a moment later: that is waited for, as the user wants it gone.
+async fn delete(
+    timeline: &Timeline,
+    target: &TimelineEventItemId,
+    reason: Option<&str>,
+) -> Result<(), timeline::Error> {
+    let done = timeline.redact(target, reason).await;
+    let is_ours = matches!(target, TimelineEventItemId::TransactionId(_));
+    let is_missing = |done: &Result<(), timeline::Error>| {
+        is_ours
+            && matches!(
+                done,
+                Err(timeline::Error::RedactError(RedactError::ItemNotFound(_)))
+            )
+    };
+    if !is_missing(&done) {
+        return done;
+    }
+    let until = Instant::now() + THERE_WITHIN;
+    let (_, news) = timeline.subscribe().await;
+    pin_mut!(news);
+    loop {
+        let done = timeline.redact(target, reason).await;
+        if !is_missing(&done) || !matches!(rt::timeout_at(until, news.next()).await, Ok(Some(_))) {
+            return done;
+        }
+    }
 }
 
 /// The item `id` of `timeline`, local echo or not, if it is there.

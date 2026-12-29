@@ -37,6 +37,9 @@ const MAX_SENDS_OUT: usize = 16;
 const _: () = assert!(MAX_SENDS_OUT == crate::user_fs::MAX_IN_LINE);
 const TOO_MANY_SENDS: &str =
     "Too many files are waiting to be sent; your files and message are kept";
+/// Del on a file that is being written into the send queue, which takes a moment. In the queue it is
+/// a message on its way, and Del cancels it there. (A phone's two lines hold all of it.)
+const TOO_LATE_TO_TAKE_OUT: &str = "This file is just being sent; cancel it again in a moment";
 
 /// Where files wait: a room, or one thread of it (room id and what names the thread).
 /// Like drafts, they belong to the conversation they were attached in.
@@ -1558,6 +1561,9 @@ impl App {
         if shown {
             self.show_big_uploads();
         }
+        if refused.is_some() {
+            self.big_uploads.told_of(send, Some(at));
+        }
         let Some((count, first)) = refused else {
             // The caption is in the send queue with the first file that went: no draft any more,
             // though the others may take a while.
@@ -1596,6 +1602,15 @@ impl App {
 
     /// What became of Del on the file at `at` of `send`, which was with the worker.
     pub(super) fn on_file_taken_out(&mut self, send: u64, at: usize, taken: bool) {
+        let asked = self.big_uploads.answered(send, at);
+        if !taken {
+            // It is written into the send queue right now, or it just was: also if that is all
+            // there was to send, and answered. (Of a file that came back the user knows.)
+            if asked.is_some_and(|asked| self.rooms.iter().any(|room| room.id == asked)) {
+                self.show_toast(TOO_LATE_TO_TAKE_OUT);
+            }
+            return;
+        }
         // (The files of a send that is answered came back, or went.)
         let Some(handed) = self.attach.handed.get_mut(&send) else {
             return;
@@ -1606,13 +1621,6 @@ impl App {
         let Some(file) = handed.files.get_mut(at).filter(|_| !told_of) else {
             return;
         };
-        if !taken {
-            // (Unless Del came twice, and the first was in time.)
-            if tell && file.is_some() {
-                self.show_toast("This file is being read; it can be cancelled after that");
-            }
-            return;
-        }
         let Some(file) = file.take() else {
             return;
         };
@@ -1675,6 +1683,7 @@ impl App {
         if self.worker_crashing && self.attach.is_out(send) {
             return;
         }
+        self.big_uploads.told_of(send, None);
         let hand = super::drafts::Hand::Files(send);
         // Stale answers (already answered, or from before a logout) are ignored quietly
         // so they never flash an error toast over the login form.
@@ -1812,6 +1821,7 @@ impl App {
             self.sweep_attachments();
             return;
         };
+        self.big_uploads.told_of(send, None);
         self.draft_queued(super::drafts::Hand::Files(send));
         let count = handed.files.iter().flatten().count();
         // Not after a logout (the user knows), nor for a room that was left meanwhile.
@@ -3745,8 +3755,8 @@ mod tests {
         assert!(shown(&app).is_empty());
     }
 
-    /// A file can be taken back from the first send on, for as long as the worker has not begun
-    /// with it.
+    /// A file can be taken back from the first send on, until the worker writes it into the send
+    /// queue.
     #[test]
     fn a_file_of_the_first_send_is_taken_back() {
         let scratch = Scratch::new("app-first-taken-back");
@@ -3762,13 +3772,103 @@ mod tests {
                             the text is back in the composer";
                 (said, "a caption")
             } else {
-                let said = "This file is being read; it can be cancelled after that";
-                (said, "")
+                (TOO_LATE_TO_TAKE_OUT, "")
             };
             assert_eq!(toast(&app), said);
             assert_eq!(app.composer.text(), caption);
             assert_eq!(behind(&app).len(), usize::from(!taken));
             assert_eq!(app.attach.handed.contains_key(&send), !taken);
+        }
+    }
+
+    /// The user presses Del on the only file of a message as the worker has just written it into
+    /// the send queue. The word on that, and the one that all is sent, come first. The user hears
+    /// all the same that it goes, on a phone, too.
+    #[test]
+    fn a_file_that_went_as_it_was_taken_back_is_told_of() {
+        let scratch = Scratch::new("app-just-went");
+        let (mut app, mut commands) = connected();
+        let send = send_files(&mut app, &scratch, &["one.txt"], "a caption");
+        app.a_second_passes();
+        assert_eq!(deletes(&mut app, &mut commands, 0), [(send, 0)]);
+        told_of(&mut app, send, 0, None);
+        app.on_matrix(MatrixEvent::FilesSent(send));
+        assert!(app.toast.is_none());
+        let too_late = || MatrixEvent::FileTakenOut {
+            send,
+            at: 0,
+            taken: false,
+        };
+        app.on_matrix(too_late());
+        assert_eq!(toast(&app), TOO_LATE_TO_TAKE_OUT);
+        let shown = screen(&mut app, 41, 20).replace('"', " ");
+        let lines: Vec<&str> = shown.lines().collect();
+        let last = lines[lines.len() - 2..].join(" ");
+        let last = last.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(last.contains(TOO_LATE_TO_TAKE_OUT), "{last}");
+        // It is told once.
+        app.toast = None;
+        app.on_matrix(too_late());
+        assert!(app.toast.is_none());
+    }
+
+    /// In the send queue it is a message on its way, though the chat has not got that yet: Del
+    /// cancels it as one, and the caption, which went with it, is not shown with the next.
+    #[test]
+    fn a_file_that_just_went_is_cancelled_as_a_message() {
+        let scratch = Scratch::new("app-went-cancelled");
+        let (mut app, mut commands) = connected();
+        let files = ["one.txt", "two.txt"];
+        let send = send_files(&mut app, &scratch, &files, "both");
+        app.a_second_passes();
+        told_of(&mut app, send, 0, None);
+        assert_eq!(behind(&app), ["📎 one.txt · 5 B\nboth", "📎 two.txt · 5 B"]);
+        while commands.try_recv().is_ok() {}
+        app.timeline.selected = Some(app.messages().len() - 2);
+        app.perform(Action::Focus(Pane::Timeline));
+        app.perform(Action::Delete);
+        let asked: Vec<MatrixCmd> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        let is_it = |command: &MatrixCmd| {
+            matches!(command, MatrixCmd::Redact { room_id, item, .. }
+                if room_id == "!a" && *item == number(send, 0))
+        };
+        assert!(asked.iter().any(is_it));
+        let asks_the_worker =
+            |command: &MatrixCmd| matches!(command, MatrixCmd::TakeFileOut { .. });
+        assert!(!asked.iter().any(asks_the_worker));
+        assert_eq!(behind(&app), ["📎 two.txt · 5 B"]);
+        assert!(app.composer.is_empty() && app.toast.is_none());
+        // The other goes on.
+        assert_eq!(deletes(&mut app, &mut commands, 0), [(send, 1)]);
+    }
+
+    /// The user presses Del, and the file comes back into the composer by itself in the same
+    /// moment: that is what the user hears, and no more.
+    #[test]
+    fn a_file_that_comes_back_as_it_is_taken_out_is_told_of_once() {
+        let scratch = Scratch::new("app-back-as-taken");
+        for whole in [true, false] {
+            let (mut app, mut commands) = connected();
+            let files = ["one.txt", "two.txt"];
+            let send = send_files(&mut app, &scratch, &files, "both");
+            app.a_second_passes();
+            let at = usize::from(!whole);
+            assert_eq!(deletes(&mut app, &mut commands, at), [(send, at)]);
+            let reason = "it does not exist";
+            if whole {
+                app.on_matrix(MatrixEvent::FilesNotSent {
+                    send,
+                    reason: reason.to_owned(),
+                });
+            } else {
+                told_of(&mut app, send, 0, None);
+                told_of(&mut app, send, 1, Some(reason));
+            }
+            let said = toast(&app).to_owned();
+            assert!(said.contains(reason), "{said}");
+            let taken = false;
+            app.on_matrix(MatrixEvent::FileTakenOut { send, at, taken });
+            assert_eq!(toast(&app), said);
         }
     }
 
@@ -3791,8 +3891,8 @@ mod tests {
             .collect()
     }
 
-    /// Whether a file that is with the worker is read already, only the worker knows. The app asks
-    /// it, and does what it says: a file that is out is gone, one that is read stays.
+    /// Whether a file that is with the worker is being written into the send queue, only the worker
+    /// knows. The app asks it, and does what it says: a file that is out is gone, another stays.
     #[test]
     fn a_file_with_the_worker_is_taken_out_if_the_worker_says_so() {
         let scratch = Scratch::new("app-taken-out");
@@ -3827,15 +3927,12 @@ mod tests {
             let send = app.attach.last_send();
             app.on_matrix(MatrixEvent::FileTakenOut { send, at, taken });
         };
-        // It is read by now. (Before it are those of the first four.)
+        // It is being written by now. (Before it are those of the first four.)
         assert_eq!(deletes(&mut app, &mut commands, 4), [(send, 0)]);
         assert_eq!(shown(&app), all, "the worker has not answered yet");
         taken_out(&mut app, 0, false);
         assert_eq!(shown(&app), all);
-        assert_eq!(
-            toast(&app),
-            "This file is being read; it can be cancelled after that"
-        );
+        assert_eq!(toast(&app), TOO_LATE_TO_TAKE_OUT);
         // It was not, and the caption goes with the next.
         app.toast = None;
         for _ in 0..2 {
@@ -3855,7 +3952,7 @@ mod tests {
         now_has(&mut app, &[(number(send, 1), "two.txt")]);
         app.toast = None;
         taken_out(&mut app, 1, false);
-        assert!(app.toast.is_none());
+        assert_eq!(toast(&app), TOO_LATE_TO_TAKE_OUT);
         // The caption went with it.
         assert_eq!(deletes(&mut app, &mut commands, 4), [(send, 2)]);
         taken_out(&mut app, 2, true);
@@ -3886,11 +3983,13 @@ mod tests {
     fn a_file_taken_out_is_not_told_of_once_its_room_is_gone() {
         let scratch = Scratch::new("app-taken-out-gone");
         for (ended, taken) in [(false, false), (false, true), (true, false), (true, true)] {
-            let (mut app, _commands) = connected();
+            let (mut app, mut commands) = connected();
             for n in 1..=4 {
                 send_files(&mut app, &scratch, &[&format!("clip-{n}.bin")], "");
             }
             let send = send_files(&mut app, &scratch, &["one.txt"], "a caption");
+            app.a_second_passes();
+            assert_eq!(deletes(&mut app, &mut commands, 4), [(send, 0)]);
             if ended {
                 app.on_matrix(MatrixEvent::NeedLogin { reason: None });
             } else {

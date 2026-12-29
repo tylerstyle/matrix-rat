@@ -12,9 +12,9 @@
 //! gets such a send at once, so that what is written after it goes out after it. Before a file is
 //! in the queue it is read and made ready, and what was sent before it in its room goes first. If
 //! that takes longer than a second ([`SHOWN_AFTER`]) the files not there yet have stand-ins as
-//! well, which say `"◌ sending"` and can be taken back (Del) until the worker has begun with
-//! them. A small picture is there sooner, and nothing flickers. Such a stand-in stays until the
-//! conversation shows the message itself.
+//! well, which say `"◌ sending"` and can be taken back (Del), also while they are read. A small
+//! picture is there sooner, and nothing flickers. Such a stand-in stays until the conversation
+//! shows the message itself, which Del takes back as any that is on its way.
 //!
 //! Each upload is a small state machine: queued (waiting for any preceding `SendFiles` run
 //! or active upload) -> running (encrypting, then uploading) until the worker says it was
@@ -192,6 +192,13 @@ struct FileOut {
     queued: Option<Instant>,
 }
 
+/// The user has asked the worker to take out a file (Del), and it has not answered yet.
+struct Asked {
+    send: u64,
+    at: usize,
+    room_id: String,
+}
+
 /// A file that waited, and that the worker may still have noted ([`WaitingFile`]) though it is
 /// not lost: as it is noted.
 struct NotLost {
@@ -206,6 +213,9 @@ pub(crate) struct BigUploads {
     list: Vec<BigUpload>,
     deferred: Vec<DeferredSend>,
     read_now: Vec<ReadNow>,
+    /// The worker may answer that it was too late, and the user is to hear that: also if the whole
+    /// send is answered by then.
+    asked: Vec<Asked>,
     /// Known from a restart of the connection until the rooms of the next session come: what
     /// that found noted is told of before them ([`App::on_big_uploads_interrupted`]).
     not_lost: Vec<NotLost>,
@@ -239,6 +249,7 @@ impl std::fmt::Debug for BigUploads {
             .field("list", &self.list)
             .field("deferred", &self.deferred)
             .field("read_now", &self.read_now.len())
+            .field("asked", &self.asked.len())
             .field("not_lost", &self.not_lost.len())
             .field("next", &self.next)
             .field(
@@ -256,6 +267,7 @@ impl BigUploads {
             list,
             deferred,
             read_now,
+            asked,
             not_lost,
             interrupted,
             interrupted_more,
@@ -269,6 +281,7 @@ impl BigUploads {
         list.clear();
         deferred.clear();
         read_now.clear();
+        asked.clear();
         not_lost.clear();
         // Those of the session that ended, not told yet, are not the next one's.
         interrupted.clear();
@@ -324,6 +337,7 @@ impl BigUploads {
     /// never had them). Of those it had nothing is shown any more either.
     pub(super) fn take_deferred(&mut self) -> Vec<DeferredSend> {
         self.read_now.clear();
+        self.asked.clear();
         std::mem::take(&mut self.deferred)
     }
 
@@ -446,13 +460,28 @@ impl BigUploads {
         changed
     }
 
-    /// The send, and the place in it, of the file with the worker that has the stand-in `id`.
-    fn place_of(&self, id: u64) -> Option<(u64, usize)> {
+    /// The file with the worker that has the stand-in `id`, and its send.
+    fn with_the_worker(&self, id: u64) -> Option<(&ReadNow, &FileOut)> {
         let is_it = |shown: &Message| shown.local.is_some_and(|local| local.id == id);
         self.read_now.iter().find_map(|read| {
             let file = read.files.iter().find(|file| is_it(&file.message))?;
-            Some((read.send_id, file.at))
+            Some((read, file))
         })
+    }
+
+    /// The worker has answered Del on the file at `at` of `send`: the room of that, if the user was
+    /// not told of the file in another way since.
+    pub(super) fn answered(&mut self, send: u64, at: usize) -> Option<String> {
+        let mut asked = self.asked.iter();
+        let place = asked.position(|asked| (asked.send, asked.at) == (send, at))?;
+        Some(self.asked.remove(place).room_id)
+    }
+
+    /// The user is told of the files of `send` that were not sent: of all if there is no `at`.
+    /// What the worker says of Del on them is no news then.
+    pub(super) fn told_of(&mut self, send: u64, at: Option<usize>) {
+        let is_told = |asked: &Asked| asked.send == send && at.is_none_or(|at| asked.at == at);
+        self.asked.retain(|asked| !is_told(asked));
     }
 
     /// The user took out the file at `at` of `send`. The caption, if it was shown with that, goes
@@ -1251,16 +1280,33 @@ impl App {
     /// Del on the stand-in at `index`: a running upload is cancelled (its stand-in
     /// goes; the worker's answer says whether anything was sent), a waiting deferred file
     /// is removed without stalling subsequent uploads (`uploads N3`), and a failed one is
-    /// discarded. One that is with the worker goes if that has not begun to read it, which it
-    /// says ([`Self::on_file_taken_out`]). False if it is no stand-in.
+    /// discarded. One that is with the worker goes if that has not begun to write it into the send
+    /// queue, which it says ([`Self::on_file_taken_out`]). In that it is a message on its way, and
+    /// deleted as any other. False if it is no stand-in.
     pub(super) fn drop_big_upload_at(&mut self, index: usize) -> bool {
         let Some(local) = self.big_upload_at(index) else {
             return false;
         };
         if local.reading {
-            if let Some((send, at)) = self.big_uploads.place_of(local.id) {
-                self.send_matrix(MatrixCmd::TakeFileOut { send, at });
+            let Some((read, file)) = self.big_uploads.with_the_worker(local.id) else {
+                return true;
+            };
+            let (send, at, room_id) = (read.send_id, file.at, read.scope.0.clone());
+            if let Some(item) = file.message.item.clone() {
+                // (The caption went with it, and stays with it.)
+                self.big_uploads.read_file_of(send, at, None);
+                self.send_matrix(MatrixCmd::Redact {
+                    room_id,
+                    item,
+                    reason: None,
+                });
+                self.show_big_uploads();
+                return true;
             }
+            // (Once is enough if the user is impatient.)
+            self.big_uploads.told_of(send, Some(at));
+            self.big_uploads.asked.push(Asked { send, at, room_id });
+            self.send_matrix(MatrixCmd::TakeFileOut { send, at });
             return true;
         }
         if local.waiting {
@@ -1649,6 +1695,7 @@ crate::app::fresh::fields!(BigUploads {
     list,
     deferred,
     read_now,
+    asked,
     not_lost,
     next,
     next_deferred,

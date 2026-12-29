@@ -73,6 +73,7 @@ Pick, paste or drop files of up to **100 MiB** each, or less if your server take
 other, with their progress in the chat, while you go on writing.
 
 - `Del` on an upload stops it. If it had just finished, it is sent all the same, and the app says so.
+- While a picture is prepared, the page does not react for a moment. `Del` cancels it right after that.
 - A failed upload can be tried again while the page stays open. After a reload, attach the file again.
 - HEVC videos, as iPhones film them, go as they are. Not every app plays them.
 - With [Remove picture metadata](SETTINGS.md#picture-metadata) on, pictures over 20 MB are not sent.

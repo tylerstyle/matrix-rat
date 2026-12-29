@@ -33,6 +33,8 @@ use crate::upload::{self, NotReady, Prepared};
 #[cfg(not(target_family = "wasm"))]
 use crate::user_fs::UserPathError;
 
+#[cfg(not(target_family = "wasm"))]
+mod places;
 mod take_out;
 
 /// How long sending waits to learn the server's size limit before going without.
@@ -186,75 +188,6 @@ pub(super) fn prepare(
     ready(file, metadata, limit)
 }
 
-/// Why one of `files`, a picture, cannot go with its metadata removed: the first there is.
-/// Looked at before the first of several is sent, as all of them are to stay in the
-/// composer then, and not only those from that one on. So they do where the look takes too
-/// long, as making it ready would. Each is looked at again when its turn comes; what else may
-/// be wrong with one is found then.
-async fn refused_for_metadata(
-    files: &[OutgoingFile],
-    limit: Option<u64>,
-    limits: Limits,
-    begins: impl Fn() -> bool,
-) -> Option<String> {
-    // The browser has no files on a disk, and reads none past the limit.
-    #[cfg(target_family = "wasm")]
-    let _ = (limit, limits, begins);
-    for file in files {
-        #[cfg(not(target_family = "wasm"))]
-        let too_long = || Err(UserPathError::SlowDecode.of_file(&told_of(file, VOICE_TOLD)));
-        let looked = match &file.source {
-            #[cfg(not(target_family = "wasm"))]
-            Source::Path(path) => {
-                let file = path.clone();
-                let looks = crate::user_fs::run_user_path_read_in_turn(
-                    path.clone(),
-                    crate::user_fs::ReadBounds::for_upload(limits.reading, limits.decoding),
-                    &begins,
-                    move |progress| {
-                        upload::can_be_cleaned(
-                            &file,
-                            limit,
-                            || progress.opened(),
-                            |n| progress.bytes(n),
-                            || progress.decoding(),
-                        )
-                    },
-                );
-                match looks.await {
-                    Ok(looked) => looked.map_err(|why| why.told()),
-                    Err(UserPathError::SlowDecode) => too_long(),
-                    Err(_) => Ok(()),
-                }
-            }
-            #[cfg(not(target_family = "wasm"))]
-            Source::Bytes { .. } => {
-                let source = file.source.clone();
-                let looks =
-                    tokio::task::spawn_blocking(move || upload::bytes_can_be_cleaned(&source));
-                match rt::timeout(limits.decoding, looks).await {
-                    Ok(Ok(looked)) => looked.map_err(|why| why.told()),
-                    Ok(Err(_)) => Ok(()),
-                    Err(_) => too_long(),
-                }
-            }
-            // The browser has the page's thread only: the work is done in place.
-            #[cfg(target_family = "wasm")]
-            Source::Path(_) => Ok(()),
-            #[cfg(target_family = "wasm")]
-            Source::Bytes { .. } => {
-                upload::bytes_can_be_cleaned(&file.source).map_err(|why| why.told())
-            }
-            // Never among them: sent in slices (`super::big_upload`).
-            Source::Picked(_) => Ok(()),
-        };
-        if let Err(why) = looked {
-            return Some(why);
-        }
-    }
-    None
-}
-
 pub struct Uploads {
     client: Client,
     events: crate::matrix::MatrixEventTx,
@@ -268,6 +201,9 @@ pub struct Uploads {
     under_way: watch::Sender<usize>,
     /// Those sends.
     on_way: Vec<take_out::OnWay>,
+    /// Where their files that are in memory are made ready.
+    #[cfg(not(target_family = "wasm"))]
+    places: places::Places,
     /// The notes of files of sends under way that waited their turn behind a big upload:
     /// what is left of them goes when a send is stopped.
     noted: Vec<SentNotes>,
@@ -294,6 +230,8 @@ pub(super) struct Batch {
     prepare: Prepare,
     /// Which of its files the user has taken out.
     on_way: take_out::Files,
+    #[cfg(not(target_family = "wasm"))]
+    places: places::Places,
     /// How many messages it is until its end.
     pub(super) rest: Rest,
     /// Its first file that the app was not told of yet. While that is 0, nothing was sent.
@@ -351,6 +289,8 @@ impl Uploads {
             limit_task,
             under_way: watch::Sender::new(0),
             on_way: Vec::new(),
+            #[cfg(not(target_family = "wasm"))]
+            places: places::Places::new(),
             noted: Vec::new(),
         }
     }
@@ -399,6 +339,8 @@ impl Uploads {
             events: self.events.clone(),
             prepare: Arc::clone(&self.prepare),
             on_way,
+            #[cfg(not(target_family = "wasm"))]
+            places: self.places.clone(),
             rest,
             next: 0,
             _under_way: UnderWay::new(&self.under_way),
@@ -442,7 +384,8 @@ impl Batch {
     /// turn (`noted`, [`SentNotes`]) goes as the file reaches the send queue or is
     /// refused, and those left go with the answer. With [`Metadata::Remove`] none is sent
     /// if any of them is a picture whose metadata cannot be removed. A file that the user takes
-    /// out meanwhile ([`Uploads::take_out`]) is as if it had never been among them.
+    /// out before it is written there ([`Uploads::take_out`]) is as if it had never been among
+    /// them.
     pub(super) async fn run(
         mut self,
         mut turn: Turn,
@@ -493,9 +436,8 @@ impl Batch {
             let limits = turn.limits();
             turn.at(Step::Metadata);
             let looked = turn.ready(async {
-                for (n, file) in files.chunks(1).enumerate() {
-                    let begins = || !self.on_way.is_out(n);
-                    let looks = refused_for_metadata(file, limit, limits, begins);
+                for (n, file) in files.iter().enumerate() {
+                    let looks = self.refused_for_metadata(n, file, limit, limits);
                     if let Some(reason) = self.on_way.against(n, looks).await {
                         return Some(reason);
                     }
@@ -509,14 +451,11 @@ impl Batch {
         }
         for (n, file) in files.into_iter().enumerate() {
             turn.ready(self.on_way.all_told()).await?;
-            turn.at(Step::Reading(told_of(&file, VOICE_TOLD_WITHIN)));
-            let ready = self.make_ready(n, file, limit, turn.limits());
-            let ready = turn.ready(self.on_way.unless_out(n, ready)).await?;
-            // (It may have been refused before it was begun. It is dealt with all the same.)
-            let result = match ready.filter(|_| self.on_way.begin(n)) {
-                Some(Ok(ready)) => self.file(turn, &timeline, answer, ready).await?,
-                Some(Err(reason)) => Err(reason),
-                None => continue,
+            let one = self.one(n, file, limit, turn, &timeline, answer);
+            let Some(result) = one.await? else {
+                // The user has taken it out, right before it was written maybe.
+                answer.nothing_written();
+                continue;
             };
             let result = match result {
                 Err(reason) if self.next == 0 => return none_sent(answer, reason),
@@ -560,34 +499,67 @@ impl Batch {
         Some(())
     }
 
-    /// Puts a file into the send queue, with what belongs to the first of them, if it is that:
-    /// or says why it cannot be sent. What it is in the timeline then, until the server has it.
-    /// `None` if the session stops, or the room was left.
+    /// Makes the file at `n` ready and puts it into the send queue, or says why that cannot be.
+    /// `Some(None)` if the user takes it out before it is written there; `None` as in
+    /// [`Self::goes`].
+    async fn one(
+        &mut self,
+        n: usize,
+        file: OutgoingFile,
+        limit: Option<u64>,
+        turn: &mut Turn,
+        timeline: &Timeline,
+        answer: &mut Answer,
+    ) -> Option<Option<Result<ItemRef, String>>> {
+        let on_way = self.on_way.clone();
+        turn.at(Step::Reading(told_of(&file, VOICE_TOLD_WITHIN)));
+        let ready = self.make_ready(n, file, limit, turn.limits());
+        let result = match turn.ready(on_way.unless_out(n, ready)).await? {
+            Some(Ok(ready)) => {
+                let filed = self.file(n, turn, timeline, answer, ready);
+                match on_way.unless_out(n, filed).await {
+                    Some(filed) => filed?,
+                    None => None,
+                }
+            }
+            Some(Err(reason)) => Some(Err(reason)),
+            None => None,
+        };
+        // One that cannot be sent may be taken out in the same moment: it is either told of or out.
+        Some(result.filter(|result| result.is_ok() || on_way.begin(n)))
+    }
+
+    /// Puts the file at `n` into the send queue, with what belongs to the first that goes, if it is
+    /// that: or says why it cannot be sent. What it is in the timeline then, until the server has
+    /// it. `Some(None)` if the user has taken it out by the time it is to be written; `None` if the
+    /// session stops, or the room was left.
     async fn file(
         &mut self,
+        n: usize,
         turn: &mut Turn,
         timeline: &Timeline,
         answer: &mut Answer,
         (told, source, mime, config): Ready,
-    ) -> Option<Result<ItemRef, String>> {
-        // Only ever with the first file, also if that cannot be sent.
-        let (caption, mentions) = self.sent.caption.take().map(caption_content).unzip();
-        let reply_to = self.sent.reply_to.take();
+    ) -> Option<Option<Result<ItemRef, String>>> {
+        // (The first is not sent before it is in the queue: until then it may be taken out, and
+        // they go with the next. If it cannot be sent, none is.)
+        let (caption, mentions) = self.sent.caption.clone().map(caption_content).unzip();
+        let reply_to = self.sent.reply_to.as_deref();
         let thread = self.sent.thread.as_deref();
         let cannot = |why: String| {
             let told = upload::told_name(&told);
             short(&format!("Could not send {told}: {why}"))
         };
-        let relation = relation(timeline, thread, mentions.flatten(), reply_to.as_deref());
+        let relation = relation(timeline, thread, mentions.flatten(), reply_to);
         let (extra_content, mentions) = match turn.load("the message you answer", relation).await? {
             Ok(said) => said,
             Err(err) => {
                 tracing::warn!(why = %logsafe::kind_any(&err), "a file's place could not be made out");
-                return Some(Err(cannot(format!("{err:#}"))));
+                return Some(Some(Err(cannot(format!("{err:#}")))));
             }
         };
         let AttachmentSource::Data { bytes, filename } = source else {
-            return Some(Err(cannot("it was not read".to_owned())));
+            return Some(Some(Err(cannot("it was not read".to_owned()))));
         };
         let config = matrix_sdk::attachment::AttachmentConfig {
             info: config.info,
@@ -598,19 +570,97 @@ impl Batch {
             ..Default::default()
         };
         let queue = timeline.room().send_queue();
-        let queued = queue.send_attachment(filename, mime, bytes, config);
-        let queued = turn.write(timeline.room(), answer, queued).await?;
-        Some(match queued {
-            Ok(message) => Ok(ItemRef::Transaction(message.transaction_id().to_string())),
+        let on_way = &self.on_way;
+        let queued = async {
+            // The last moment in which the user can take it out. From here on it is written.
+            if !on_way.begin(n) {
+                return None;
+            }
+            Some(queue.send_attachment(filename, mime, bytes, config).await)
+        };
+        let Some(queued) = turn.write(timeline.room(), answer, queued).await? else {
+            return Some(None);
+        };
+        Some(Some(match queued {
+            Ok(message) => {
+                self.sent.caption = None;
+                self.sent.reply_to = None;
+                Ok(ItemRef::Transaction(message.transaction_id().to_string()))
+            }
             Err(err) => {
                 tracing::warn!(why = %logsafe::kind(&err), "could not queue a file for sending");
                 Err(cannot(err.to_string()))
             }
-        })
+        }))
+    }
+
+    /// Why `file`, the one at `n`, cannot go with its metadata removed, if it is a picture.
+    /// Each is looked at before the first of several is sent, as all of them are to stay in the
+    /// composer then, and not only those from that one on. So they do where the look takes too
+    /// long, as making it ready would. Each is looked at again when its turn comes; what else may
+    /// be wrong with one is found then.
+    async fn refused_for_metadata(
+        &self,
+        n: usize,
+        file: &OutgoingFile,
+        limit: Option<u64>,
+        limits: Limits,
+    ) -> Option<String> {
+        // The browser has no files on a disk, and reads none past the limit.
+        #[cfg(target_family = "wasm")]
+        let _ = (n, limit, limits);
+        #[cfg(not(target_family = "wasm"))]
+        let too_long = || Err(UserPathError::SlowDecode.of_file(&told_of(file, VOICE_TOLD)));
+        let looked = match &file.source {
+            #[cfg(not(target_family = "wasm"))]
+            Source::Path(path) => {
+                let file = path.clone();
+                let looks = crate::user_fs::run_user_path_read_in_turn(
+                    path.clone(),
+                    crate::user_fs::ReadBounds::for_upload(limits.reading, limits.decoding),
+                    || !self.on_way.is_out(n),
+                    move |progress| {
+                        upload::can_be_cleaned(
+                            &file,
+                            limit,
+                            || progress.opened(),
+                            |n| progress.bytes(n),
+                            || progress.decoding(),
+                        )
+                    },
+                );
+                match looks.await {
+                    Ok(looked) => looked.map_err(|why| why.told()),
+                    Err(UserPathError::SlowDecode) => too_long(),
+                    Err(_) => Ok(()),
+                }
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Source::Bytes { .. } => {
+                let source = file.source.clone();
+                let looks = move || upload::bytes_can_be_cleaned(&source);
+                match self.places.work(limits.decoding, looks).await {
+                    Ok(Ok(looked)) => looked.map_err(|why| why.told()),
+                    Ok(Err(_)) => Ok(()),
+                    Err(_) => too_long(),
+                }
+            }
+            // The browser has the page's thread only: the work is done in place.
+            #[cfg(target_family = "wasm")]
+            Source::Path(_) => Ok(()),
+            #[cfg(target_family = "wasm")]
+            Source::Bytes { .. } => {
+                upload::bytes_can_be_cleaned(&file.source).map_err(|why| why.told())
+            }
+            // Never among them: sent in slices (`super::big_upload`).
+            Source::Picked(_) => Ok(()),
+        };
+        looked.err()
     }
 
     /// Reads the file at `n` and makes it ready, off the worker's loop; or why it cannot be sent.
-    /// It is begun as soon as nothing else has to be waited for.
+    /// The user can take it out all the while: this is given up then ([`take_out`]), and what is
+    /// begun runs to its end without anybody.
     async fn make_ready(
         &self,
         n: usize,
@@ -618,11 +668,6 @@ impl Batch {
         limit: Option<u64>,
         limits: Limits,
     ) -> Result<Ready, String> {
-        let waits = matches!(file.source, Source::Path(_));
-        if !waits && !self.on_way.begin(n) {
-            // (It is out, and nobody hears this.)
-            return Err(String::new());
-        }
         let metadata = self.sent.metadata;
         let prepare = Arc::clone(&self.prepare);
         #[cfg(not(target_family = "wasm"))]
@@ -632,16 +677,16 @@ impl Batch {
                 Source::Path(path) => crate::user_fs::run_user_path_read_in_turn(
                     path.clone(),
                     crate::user_fs::ReadBounds::for_upload(limits.reading, limits.decoding),
-                    || self.on_way.begin(n),
+                    || !self.on_way.is_out(n),
                     move |progress| prepare(file, metadata, limit, Some(progress)),
                 )
                 .await
                 .map_err(|err| err.of_file(&name))?,
                 Source::Bytes { .. } | Source::Picked(_) => {
-                    let ready =
-                        tokio::task::spawn_blocking(move || prepare(file, metadata, limit, None));
+                    let ready = move || prepare(file, metadata, limit, None);
                     // (Nobody waits any more for what comes of it later.)
-                    rt::timeout(limits.decoding, ready)
+                    self.places
+                        .work(limits.decoding, ready)
                         .await
                         .map_err(|_| UserPathError::SlowDecode.of_file(&name))?
                         .map_err(|err| {
@@ -654,7 +699,7 @@ impl Batch {
         // The browser has the page's thread only: the work is done in place.
         #[cfg(target_family = "wasm")]
         let ready = {
-            let _ = limits;
+            let _ = (n, limits);
             prepare(file, metadata, limit, None)
         };
         ready.map_err(|why| match why {

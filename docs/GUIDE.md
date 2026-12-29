@@ -286,8 +286,8 @@ On a `✕`, press `Enter` to try again or `Del` to throw it away. `Del` puts the
 the message box, but not a file, a sticker, a poll or an edit. **Until you have dealt with it, what you
 send after it in that room waits.**
 
-`Del` on a file that is still on its way cancels it. Only while matrix-rat is reading it do you have to wait
-until that is done.
+`Del` on a file that is still on its way cancels it, also while matrix-rat reads it or prepares a picture. In the
+moment in which it is handed over for sending you are told to press it again.
 
 An edit, a deletion or a reaction can fail in the same way, also on somebody else's message. While one waits behind
 something with a `✕`, it says so (`◌ deletion waiting`): you see it already, the others do not.
@@ -386,8 +386,8 @@ The files wait above the message box. Add a caption if you like, then press `Ent
 You can go on writing at once: what you send next goes out after the files, in the
 [order you sent it](#when-a-message-does-not-go-out).
 
-A file that takes longer than a second stands in the chat with `◌ sending`. `Del` on it takes it back, except
-[while it is being read](#when-a-message-does-not-go-out).
+A file that takes longer than a second stands in the chat with `◌ sending`. `Del` on it
+[takes it back](#when-a-message-does-not-go-out).
 
 A file can be as large as your server allows, and up to 100 MiB in the browser. If you close the
 browser page during a large upload, you have to attach the file again. The caption is kept, and the next start
