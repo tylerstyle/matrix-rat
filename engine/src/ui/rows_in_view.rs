@@ -371,7 +371,7 @@ pub(crate) const LISTS: [List; 15] = [
 pub(crate) struct Seat {
     pub(crate) app: App,
     terminal: Terminal<TestBackend>,
-    _commands: UnboundedReceiver<MatrixCmd>,
+    pub(crate) commands: UnboundedReceiver<MatrixCmd>,
 }
 
 impl Seat {
@@ -418,7 +418,7 @@ impl Seat {
         let mut seat = Self {
             app,
             terminal: Terminal::new(TestBackend::new(width, HIGH)).unwrap(),
-            _commands: commands,
+            commands,
         };
         seat.look();
         seat
