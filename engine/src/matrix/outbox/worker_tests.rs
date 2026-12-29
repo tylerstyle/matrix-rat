@@ -44,8 +44,10 @@ struct Turns {
     /// And has joined it again.
     back: AtomicBool,
     /// The last answer of its sync is one from before the user joined [`HERE`]. Asked where they are, it
-    /// says so only by permission ([`Stage::says_where`]).
+    /// says so only by permission ([`Stage::may_say`]).
     invited: AtomicBool,
+    /// Asked how big a file may be, it says so only by permission, too.
+    limits: AtomicBool,
     syncs: AtomicUsize,
     sent: AtomicUsize,
 }
@@ -53,7 +55,7 @@ struct Turns {
 struct Stage {
     server: fake::Server,
     turns: Arc<Turns>,
-    says_where: Arc<Semaphore>,
+    may_say: Arc<Semaphore>,
     root: PathBuf,
 }
 
@@ -117,6 +119,25 @@ async fn is_caught_up(events: &mut MatrixEventRx) {
     .await;
 }
 
+fn sends_a_file(handle: &MatrixHandle) {
+    let file = OutgoingFile::from(Source::Bytes {
+        name: "way.txt".to_owned(),
+        mime: "text/plain".to_owned(),
+        data: b"to the left"[..].into(),
+        video: None,
+        small: None,
+    });
+    handle.send(MatrixCmd::SendFiles {
+        send: 1,
+        room_id: HERE.to_owned(),
+        files: vec![file],
+        caption: None,
+        reply_to: None,
+        metadata: Metadata::Keep,
+        noted: Vec::new(),
+    });
+}
+
 /// Until the worker has ended. What it says meanwhile.
 async fn quits(handle: MatrixHandle, mut events: MatrixEventRx) -> Vec<MatrixEvent> {
     handle.send(MatrixCmd::Shutdown);
@@ -134,8 +155,8 @@ async fn quits(handle: MatrixHandle, mut events: MatrixEventRx) -> Vec<MatrixEve
 impl Stage {
     async fn new(name: &str) -> Self {
         let turns = Arc::new(Turns::default());
-        let says_where = Arc::new(Semaphore::new(0));
-        let permits = says_where.clone();
+        let may_say = Arc::new(Semaphore::new(0));
+        let permits = may_say.clone();
         let now = turns.clone();
         let sync = fake::syncing(move |at| match at {
             0 => Some(json!({ HERE: room(), THERE: room() })),
@@ -176,7 +197,12 @@ impl Stage {
                 });
             }
             if fake::asks_for_the_limit(request) {
-                return Some(fake::Reply::Json(fake::UPLOADS.to_owned()));
+                let limit = fake::UPLOADS.to_owned();
+                return Some(if now.limits.load(Ordering::SeqCst) {
+                    fake::Reply::Held(permits.clone(), limit)
+                } else {
+                    fake::Reply::Json(limit)
+                });
             }
             if request.path.ends_with("/upload") {
                 let taken = json!({ "content_uri": "mxc://localhost/uploaded" });
@@ -208,7 +234,7 @@ impl Stage {
         Self {
             server,
             turns,
-            says_where,
+            may_say,
             root,
         }
     }
@@ -279,22 +305,7 @@ async fn a_file_sent_right_before_quitting_goes_out_once() {
         generation: 1,
     });
     timeline_where(&mut events, HERE, 1, |_| true).await;
-    let file = OutgoingFile::from(Source::Bytes {
-        name: "way.txt".to_owned(),
-        mime: "text/plain".to_owned(),
-        data: b"to the left"[..].into(),
-        video: None,
-        small: None,
-    });
-    handle.send(MatrixCmd::SendFiles {
-        send: 1,
-        room_id: HERE.to_owned(),
-        files: vec![file],
-        caption: None,
-        reply_to: None,
-        metadata: Metadata::Keep,
-        noted: Vec::new(),
-    });
+    sends_a_file(&handle);
     let said = quits(handle, events).await;
     let is_queued = |event: &MatrixEvent| matches!(event, MatrixEvent::FilesSent(1));
     assert!(
@@ -309,6 +320,37 @@ async fn a_file_sent_right_before_quitting_goes_out_once() {
     tokio::time::sleep(QUIET).await;
     assert_eq!(stage.has(HERE), ["way.txt"]);
     quits(handle, events).await;
+}
+
+/// Whoever quits waits a moment for a file that is just made ready. What was written elsewhere goes out
+/// meanwhile, and not with the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_written_right_before_quitting_goes_while_a_file_is_made_ready() {
+    let stage = Stage::new("quits").await;
+    // (The file waits for that.)
+    stage.turns.limits.store(true, Ordering::SeqCst);
+    let (handle, mut events) = stage.is_up(options()).await;
+    handle.send(MatrixCmd::OpenRoom {
+        room_id: HERE.to_owned(),
+        generation: 1,
+    });
+    timeline_where(&mut events, HERE, 1, |_| true).await;
+    sends_a_file(&handle);
+    handle.send(MatrixCmd::OpenRoom {
+        room_id: THERE.to_owned(),
+        generation: 2,
+    });
+    timeline_where(&mut events, THERE, 2, |_| true).await;
+    write(&handle, THERE, "nearly gone");
+    let goes_first = async {
+        let goes = || stage.has(THERE) == ["nearly gone"];
+        tokio::time::timeout(Duration::from_secs(4), stage.until("the message", goes))
+            .await
+            .expect("it does not go");
+        assert!(stage.has(HERE).is_empty());
+        stage.may_say.add_permits(9);
+    };
+    futures::join!(quits(handle, events), goes_first);
 }
 
 /// A big profile takes a while from the start of the sync until the loop listens to it, and the first
@@ -431,7 +473,7 @@ async fn what_waits_in_a_room_that_looked_like_an_invitation_goes_once_that_is_p
     stage.turns.busy.store(false, Ordering::SeqCst);
     tokio::time::sleep(PAUSE * 2).await;
     assert_eq!(stage.has(HERE).len(), tries, "they do not seem to be there");
-    stage.says_where.add_permits(1);
+    stage.may_say.add_permits(1);
     stage
         .until("the message", || stage.has(HERE).len() > tries)
         .await;
