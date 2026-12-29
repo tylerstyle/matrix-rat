@@ -4,15 +4,15 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
 use super::hit::HitId;
-use super::modal::{centered, popup};
+use super::pills::Pill;
+use super::text_popup::{TextPopup, room_for_text, text_popup};
 use crate::app::App;
 use crate::crash::{BROWSER_HINT, NOTE_HEADER, TERMINAL_HINT};
 use crate::modal::CrashNotePopup;
-use crate::text::{truncate, width, wrap_at_spaces};
+use crate::text::{width, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 
 /// Popup target width when the screen allows it.
@@ -26,40 +26,20 @@ const CLEAR: &str = " Clear ";
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, modal: &mut CrashNotePopup) {
     let theme = app.theme.clone();
     let browser = app.platform.is_browser();
-    let room = WIDTH.min(area.width.saturating_sub(2)).saturating_sub(4) as usize;
-    let lines = body_lines(&theme, modal, browser, room.max(8));
-    // Content lines + blank line + button row + top/bottom borders.
-    let height = u16::try_from(lines.len())
-        .unwrap_or(u16::MAX)
-        .saturating_add(4);
-    let Some(rect) = centered(
-        area,
-        WIDTH,
-        height.min(area.height.saturating_sub(2).max(5)),
-    ) else {
-        return;
+    let room = usize::from(room_for_text(area, WIDTH)).max(8);
+    let show = TextPopup {
+        width: WIDTH,
+        title: TITLE,
+        footer: FOOTER,
+        text: body_lines(&theme, modal, browser, room),
+        pills: vec![
+            Pill::new(COPY, HitId::CrashNoteCopy),
+            Pill::new(HIDE, HitId::CrashNoteHide),
+            Pill::new(CLEAR, HitId::CrashNoteClear),
+        ],
+        ..TextPopup::default()
     };
-    let page = (rect.height.saturating_sub(4) as usize).max(1);
-    let title = modal.lines.drawn(page, lines.len(), TITLE);
-    let inner = popup(frame, app, area, rect, &title, FOOTER);
-    if inner.width < 10 || inner.height == 0 {
-        return;
-    }
-    let rows = inner.height.saturating_sub(2) as usize;
-    for (n, line) in lines
-        .into_iter()
-        .skip(modal.lines.scroll)
-        .take(rows)
-        .enumerate()
-    {
-        crate::ui::draw_line(
-            frame.buffer_mut(),
-            Rect::new(inner.x, inner.y + n as u16, inner.width, 1),
-            &line,
-        );
-    }
-    let buttons_row = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
-    draw_buttons(frame, app, &theme, buttons_row);
+    text_popup(frame, app, area, &mut modal.lines, show);
 }
 
 fn body_lines(
@@ -115,50 +95,4 @@ fn body_lines(
         out.push(Line::from(Span::styled(part, theme.style(Role::Muted))));
     }
     out
-}
-
-fn draw_buttons(frame: &mut Frame, app: &mut App, theme: &Theme, row: Rect) {
-    let copy_w = (width(COPY) as u16).min(row.width);
-    let copy_rect = Rect::new(row.x, row.y, copy_w, 1);
-    frame.render_widget(
-        Line::from(Span::styled(
-            truncate(COPY, copy_w as usize),
-            theme.style(Role::Pill).add_modifier(Modifier::BOLD),
-        )),
-        copy_rect,
-    );
-    app.hits.add(copy_rect, HitId::CrashNoteCopy);
-
-    let hide_x = row.x.saturating_add(copy_w).saturating_add(2);
-    let after_copy = row.right().saturating_sub(hide_x);
-    let hide_w = if after_copy > 0 {
-        let w = (width(HIDE) as u16).min(after_copy);
-        let hide_rect = Rect::new(hide_x, row.y, w, 1);
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(HIDE, w as usize),
-                theme.style(Role::Pill),
-            )),
-            hide_rect,
-        );
-        app.hits.add(hide_rect, HitId::CrashNoteHide);
-        w
-    } else {
-        0
-    };
-
-    let clear_x = hide_x.saturating_add(hide_w).saturating_add(2);
-    let left = row.right().saturating_sub(clear_x);
-    if left > 0 {
-        let clear_w = (width(CLEAR) as u16).min(left);
-        let clear_rect = Rect::new(clear_x, row.y, clear_w, 1);
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(CLEAR, clear_w as usize),
-                theme.style(Role::Pill),
-            )),
-            clear_rect,
-        );
-        app.hits.add(clear_rect, HitId::CrashNoteClear);
-    }
 }

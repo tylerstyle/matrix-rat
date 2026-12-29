@@ -2,21 +2,33 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::{Future, poll_fn};
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Mutex;
+use std::time::Duration;
 
+use anyhow::Result;
+use matrix_sdk::Client;
 use serde_json::json;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
+use super::closing::open_in;
+use super::login_again::finish_reauth_tracked;
+use super::new_login::{Login, commit_fresh_session, commit_fresh_session_tracked};
+use super::on_disk;
+use super::restore::restore_with;
+use super::saved::{client_auth, read_saved, saved_key};
 use super::tests::{DISK, TestKeyring, at_an_earlier_start, end, logged_in, temp_paths};
-use super::*;
-use crate::matrix::keyring::KeyringError;
-use crate::matrix::saving::{Through, see_through};
+use crate::matrix::auth::RestoreOutcome;
+use crate::matrix::keyring::{KeyringBackend, KeyringError, KeyringKey, SecretStoreMode};
+use crate::matrix::saving::{Saving, Through, see_through};
 use crate::matrix::spaces::fake::{self, Reply};
 use crate::matrix::{
-    ActiveClientSlot, LoginNext, MatrixCmd, MatrixEventRx, Secret, Worker, matrix_event_channel,
+    ActiveClientSlot, LoginNext, MatrixCmd, MatrixEvent, MatrixEventRx, Secret, Worker,
+    WorkerOptions, matrix_event_channel,
 };
+use crate::paths::Paths;
 
 pub(super) const LONG: Duration = Duration::from_secs(20);
 

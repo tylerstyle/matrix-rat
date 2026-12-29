@@ -3,18 +3,23 @@
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use anyhow::{Result, anyhow};
 use serde_json::json;
 use tokio::sync::Notify;
 
 use super::https_tests::{LOGIN, TOKEN, WHOAMI, approve_page, asked, with_browser_login};
 use super::stop_tests::{LONG, beside, files, remove, worker};
 use super::tests::{at_an_earlier_start, end, temp_paths};
-use super::*;
-use crate::matrix::auth::{other_account_without_session, shown_account};
-use crate::matrix::saving::Through;
+use crate::matrix::auth::{
+    ActiveSession, ReauthKind, ReauthTarget, other_account, other_account_without_session,
+    shown_account,
+};
+use crate::matrix::saving::{NotKept, Saving, Through};
 use crate::matrix::spaces::fake::{self, Reply, Request};
-use crate::matrix::{Left, LoginNext, MatrixCmd, MatrixEventRx, Secret};
+use crate::matrix::{Left, LoginNext, MatrixCmd, MatrixEvent, MatrixEventRx, Secret};
+use crate::paths::Paths;
 
 const LOGOUT: &str = "/_matrix/client/v3/logout";
 const REVOKE: &str = "/oauth/revoke";

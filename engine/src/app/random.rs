@@ -29,6 +29,8 @@
 //! 11. A new recovery key can be read whole where its window has the rows for it and for a
 //!     button (two, where they do not fit beside each other); in a lower one it says that it
 //!     is cut.
+//! 12. The text field that has the keys, as it is told to a phone, is the one that a key, a
+//!     paste and a click change ([`App::lost_line`]).
 //!
 //! `STEPS=1` in the environment prints each step of a run as it is taken, and the frame in
 //! which a rule was broken or the last one, for a case the fuzzer found. All of it is the demo's and this
@@ -190,6 +192,7 @@ pub(crate) enum Rule {
     PaletteOpens,
     QuestionShown,
     KeyShown,
+    OneField,
 }
 
 /// A rule that did not hold.
@@ -260,9 +263,6 @@ const KNOWN: &[Known] = &{
         Known::new(FocusShown, "ReasonConfirm", "ReasonConfirmBtn(", (24, 0), "30001600000000"),
         Known::new(FocusShown, "RoomInfo", "the field ", (27, 0), "57005e000a3239"),
         Known::new(FocusShown, "RoomInfo Addresses", "the field Address", (25, 0), "6100be00"),
-        Known::new(FocusShown, "RoomInfo ListConfirm", "Do(Manage(SettingSlot(", (30, 0), "1a005e00"),
-        Known::new(FocusShown, "RoomInfo UpgradeConfirm", "Do(Manage(SettingSlot(", (30, 0), "5b005200"),
-        Known::new(FocusShown, "RoomInfo EncryptConfirm", "Do(Manage(SettingSlot(", (36, 0), "18004600000000"),
         Known::new(FocusShown, "RoomInfo Permissions", "Do(Manage(SettingSlot(", (28, 0), "5900b200000000"),
         // The label in front of a field reaches past the window it is in.
         Known::new(OnTheScreen, "Settings", "InputLabel(", (30, 0), "0e0022000ac803"),
@@ -302,6 +302,7 @@ pub(crate) fn check(data: &[u8]) {
         Rule::PaletteOpens => panic!("the palette did not open: {at}"),
         Rule::QuestionShown => panic!("a question is open and cannot be read: {at}"),
         Rule::KeyShown => panic!("a recovery key is cut: {at}"),
+        Rule::OneField => panic!("the field with the keys is not the one that changes: {at}"),
     }
 }
 
@@ -632,6 +633,10 @@ impl<'a> Run<'a> {
             return Ok(());
         }
         self.draw();
+        if let Some(target) = self.app.lost_line() {
+            let otherwise = "another field is changed, or none".to_owned();
+            self.broken(Rule::OneField, format!("{target:?}"), otherwise)?;
+        }
         self.rules()
     }
 
@@ -1695,6 +1700,7 @@ mod tests {
         ("the keys of messages, their backup", &[
             "40010000170202", "3c01030005000100b709", "3d00000017020000b303",
         ]),
+        ("a button that was left out of a narrow row", &["1a005e00", "5b005200", "18004600000000"]),
         ("the own profile", &[
             "230102000a64bf", "230100000a0300160200", "230002000a0001160300",
         ]),

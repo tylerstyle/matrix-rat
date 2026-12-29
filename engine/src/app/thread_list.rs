@@ -3,11 +3,11 @@
 
 use super::App;
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::EditKeys;
 use crate::matrix::{MatrixCmd, ThreadPage};
 use crate::modal::{Modal, ThreadsLoad, ThreadsPopup};
 use crate::model::{ItemRef, MsgKind, ThreadInfo, fit_name};
 use crate::text::first_line;
+use crate::ui::hit::InputTarget;
 
 /// Longest start of a first message, and longest name, kept for the list.
 const TEXT: usize = 200;
@@ -120,30 +120,8 @@ impl App {
             }
             // Typing narrows what is loaded; it asks the server for nothing.
             _ => {
-                if popup
-                    .filter
-                    .handle_key(code, mods, EditKeys::FULL)
-                    .changed()
-                {
-                    refilter(popup);
-                }
+                self.type_in(InputTarget::ThreadsFilter, code, mods);
             }
-        }
-    }
-
-    pub(super) fn on_threads_paste(&mut self, first_line: &str) {
-        if let Some(Modal::Threads(popup)) = &mut self.modal
-            && popup.filter.paste(first_line).changed()
-        {
-            refilter(popup);
-        }
-    }
-
-    pub(super) fn click_threads_filter(&mut self, column: Option<usize>) {
-        if let Some(Modal::Threads(popup)) = &mut self.modal
-            && let Some(column) = column
-        {
-            popup.filter.place(column, false);
         }
     }
 

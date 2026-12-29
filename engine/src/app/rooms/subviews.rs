@@ -6,7 +6,7 @@ use crate::app::question::{About, Pressed};
 use crate::app::{App, validate_avatar_source};
 use crate::files::Source;
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::{EditKeys, LineEdit};
+use crate::lineedit::LineEdit;
 use crate::manage::{
     FIELD_MAX, NO_SPACE_CHOSEN, OnTop, Pending, PermAction, RoomSetting, SettingSubview,
     address_entries, normalize_alias_input, space_choices, validate_permissions_draft,
@@ -17,6 +17,7 @@ use crate::matrix::{
 use crate::modal::Modal;
 use crate::rowguard::RowGuard;
 use crate::time::Instant;
+use crate::ui::hit::InputTarget;
 
 /// How far Page Up and Page Down go in the text of a confirmation.
 const UPGRADE_PAGE: usize = 5;
@@ -343,11 +344,7 @@ impl App {
                     self.on_setting_choice(choice);
                 }
             }
-            Some(SettingSubview::EncryptConfirm {
-                confirm,
-                focus,
-                error,
-            }) =>
+            Some(SettingSubview::EncryptConfirm { focus, .. }) =>
             {
                 #[expect(
                     clippy::wildcard_enum_match_arm,
@@ -371,10 +368,8 @@ impl App {
                             self.submit_enable_encryption();
                         }
                     }
-                    _ if *focus == 0
-                        && confirm.handle_key(code, mods, EditKeys::FULL).changed() =>
-                    {
-                        *error = None;
+                    _ if *focus == 0 => {
+                        self.type_in(InputTarget::RoomSettingEncrypt, code, mods);
                     }
                     _ => {}
                 }
@@ -488,20 +483,14 @@ impl App {
                         *error = None;
                         *notice = None;
                     }
-                    _ if browser => {}
-                    _ if *focus == 0 && path.handle_key(code, mods, EditKeys::FULL).changed() => {
-                        *error = None;
-                        *notice = None;
+                    _ if *focus == 0 => {
+                        self.type_in(InputTarget::RoomSettingAvatar, code, mods);
                     }
                     _ => {}
                 }
             }
             Some(SettingSubview::Addresses {
-                input,
-                focus,
-                selected,
-                error,
-                notice,
+                focus, selected, ..
             }) => {
                 if !can_edit_addresses {
                     return;
@@ -550,9 +539,8 @@ impl App {
                             self.delete_local_alias_at(idx);
                         }
                     }
-                    _ if *focus == 0 && input.handle_key(code, mods, EditKeys::FULL).changed() => {
-                        *error = None;
-                        *notice = None;
+                    _ if *focus == 0 => {
+                        self.type_in(InputTarget::RoomSettingAlias, code, mods);
                     }
                     _ => {}
                 }
@@ -838,13 +826,10 @@ impl App {
                 *notice = Some("Image file ready — press Enter to upload.".to_owned());
             }
             Ok(None) => {
-                if *cur_focus == 0
-                    && focus == 0
-                    && path.as_str() == field_snapshot
-                    && path.paste(first_line).changed()
-                {
-                    *error = None;
-                    *notice = None;
+                if *cur_focus == 0 && focus == 0 && path.as_str() == field_snapshot {
+                    self.edit_line(InputTarget::RoomSettingAvatar, |field| {
+                        field.paste(first_line)
+                    });
                 }
             }
             Err(msg) => {

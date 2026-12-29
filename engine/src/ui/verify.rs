@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
-use super::hit::{HitId, HitMap, InputTarget};
+use super::hit::{HitId, InputTarget};
 use super::modal::{button, centered, draw_paste_text, field, popup, row};
 use crate::action::Action;
 use crate::app::App;
@@ -106,7 +106,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
     let inner_width = WIDTH.min(area.width.saturating_sub(2)).saturating_sub(4) as usize;
     let btn_rows = |btns: &[Button]| -> u16 {
         let labels: Vec<&str> = btns.iter().map(|b| b.label()).collect();
-        super::devices::button_rows(&labels, inner_width)
+        super::pills::button_rows(&labels, inner_width)
             .last()
             .map_or(1, |(r, _)| *r + 1)
     };
@@ -152,7 +152,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
     // Inside the border, as `popup` hands it back.
     let inner_height = rect.height.saturating_sub(2);
     let labels: Vec<&str> = buttons.iter().map(|b| b.label()).collect();
-    let placed = super::devices::button_rows(&labels, inner_width);
+    let placed = super::pills::button_rows(&labels, inner_width);
     let btn_count = placed.last().map_or(1, |(r, _)| *r + 1).min(inner_height);
     let paste_rows = u16::from(show_paste && inner_height >= 5);
     let field_rows = |gap: u16| if has_field { 1 + gap } else { 0 };
@@ -663,14 +663,10 @@ pub(super) struct StatusNotice {
     pub action: Action,
 }
 
-impl StatusNotice {
-    /// Display columns of the short form (`"{mark} {short}"`).
-    pub fn short_width(self) -> usize {
-        width(self.mark) + 1 + width(self.short)
-    }
-}
-
-/// Returns the active status-line verification/encryption notice, if any.
+/// What the status line says of verification and encryption, if anything: a request waiting
+/// behind another popup, an identity of the account that this device had not verified, an
+/// unverified device, a verified one without the signing keys, or an account without
+/// cross-signing.
 pub(super) fn status_notice(state: &VerifyState, modal: &Option<Modal>) -> Option<StatusNotice> {
     let popup_open = matches!(
         modal,
@@ -746,47 +742,6 @@ pub(super) fn status_notice(state: &VerifyState, modal: &Option<Modal>) -> Optio
         short,
         action,
     })
-}
-
-/// Adds `notice` to the status line, if there is one: something to read that waits, or what
-/// [`status_notice`] says, a request waiting behind another popup, an identity of the account that this device had not verified, an
-/// unverified device, a verified one without the signing keys, or an account without
-/// cross-signing.
-/// `area` is the free part of the status line.
-pub(super) fn status_hint(
-    notice: Option<StatusNotice>,
-    theme: &Theme,
-    hits: &mut HitMap,
-    area: Rect,
-    spans: &mut Vec<Span<'static>>,
-) {
-    let Some(notice) = notice else {
-        return;
-    };
-    let start = area.x + spans.iter().map(|s| width(&s.content) as u16).sum::<u16>();
-    let mut hint = vec![
-        Span::styled(format!("{} ", notice.mark), theme.style(notice.mark_role)),
-        Span::styled(format!("{} — ", notice.text), theme.style(Role::Status)),
-        Span::styled(notice.verb.to_owned(), theme.style(Role::StatusKey)),
-    ];
-    let measure = |hint: &[Span]| hint.iter().map(|s| width(&s.content) as u16).sum::<u16>();
-    // Leave room for at least one key hint after it; otherwise say it shorter.
-    if start + measure(&hint) + 20 > area.right() {
-        hint.truncate(1);
-        hint.push(Span::styled(
-            notice.short.to_owned(),
-            theme.style(Role::StatusKey),
-        ));
-    }
-    let end = (start + measure(&hint)).min(area.right());
-    spans.extend(hint);
-    spans.push(Span::styled("  ", theme.style(Role::Status)));
-    if end > start {
-        hits.add(
-            Rect::new(start, area.y, end - start, 1),
-            HitId::Do(notice.action),
-        );
-    }
 }
 
 #[cfg(test)]

@@ -5,11 +5,11 @@ use super::App;
 use crate::catching::{CatchForm, CatchRefusal, CatchStep, Fetched, Need, catch_refusal, on_needs};
 use crate::devices::{Click, KeysStage};
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::EditKeys;
 use crate::matrix::{
     CatchCmd, CatchOutcome, Catching, DevicesCmd, Fetching, MatrixCmd, RecoveryKey,
 };
 use crate::modal::Modal;
+use crate::ui::hit::InputTarget;
 
 impl App {
     /// Why catching messages cannot be turned on from here right now, if it cannot.
@@ -208,12 +208,7 @@ impl App {
             _ if form.request.is_some() => None,
             KeyCode::Enter if form.typing() => Some(Click::Confirm),
             _ if form.typing() => {
-                let changed = form
-                    .field_mut()
-                    .is_some_and(|field| field.handle_key(code, mods, EditKeys::FULL).changed());
-                if changed {
-                    form.typed();
-                }
+                self.type_in(InputTarget::Devices(0), code, mods);
                 None
             }
             KeyCode::Tab | KeyCode::Right | KeyCode::Down => {

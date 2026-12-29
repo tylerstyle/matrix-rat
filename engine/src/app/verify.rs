@@ -2,13 +2,14 @@
 
 use super::App;
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::{EditKeys, LineEdit};
+use crate::lineedit::LineEdit;
 use crate::matrix::{
     Answer, DeviceTrust, Identity, MatrixCmd, OwnKeys, RecoveryStatus, Security, SetUpOutcome,
     VerifyCmd, VerifyStage, VerifyUpdate,
 };
 use crate::modal::{Modal, RecoveryForm};
 use crate::time::Instant;
+use crate::ui::hit::InputTarget;
 use crate::verify::{
     Approval, Button, KEYS_LOST, KEYS_SENT_AGAIN, PeopleRefusal, PopupKind, Standing, VerifyPopup,
     end_note, keys_missing, stuck,
@@ -325,9 +326,7 @@ impl App {
                 None
             }
             _ if typing => {
-                if let Some(password) = &mut popup.password {
-                    password.handle_key(code, mods, EditKeys::FULL);
-                }
+                self.type_in(InputTarget::VerifyPassword, code, mods);
                 None
             }
             _ => None,
