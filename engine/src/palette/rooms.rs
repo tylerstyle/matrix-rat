@@ -38,7 +38,7 @@ pub(super) fn collect_spaces(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             info_title.clone(),
             ctx.keymap.label_for(Action::SpaceInfo).map(str::to_owned),
             info_title,
-            &["space settings", "rooms of the space", "space members"],
+            Action::SpaceInfo.facts().words,
             true,
             0,
         );
@@ -158,7 +158,7 @@ pub(super) fn collect_room_management(ctx: &PaletteContext, out: &mut Vec<Entry>
         (
             Action::InviteUser,
             &invite_title,
-            &["add a person", "invite user", "invite to this room"],
+            Action::InviteUser.facts().words,
             action_enabled(Action::InviteUser, ctx),
         ),
         (
@@ -176,15 +176,7 @@ pub(super) fn collect_room_management(ctx: &PaletteContext, out: &mut Vec<Entry>
         (
             Action::LeaveRoom,
             &leave_title,
-            &[
-                "leave room",
-                "leave this room",
-                "leave chat",
-                "part",
-                "forget room",
-                "withdraw request",
-                "cancel request",
-            ],
+            Action::LeaveRoom.facts().words,
             ctx.target.is_some(),
         ),
     ];

@@ -1,7 +1,7 @@
 use super::defaults::{NONE, SHIFT};
 use super::*;
+use crate::action::Pane;
 use Context::{Composer, Global, Sidebar, Timeline};
-use std::collections::HashSet;
 
 pub(super) fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
     KeyEvent::new(code, mods)
@@ -62,29 +62,6 @@ fn labels_from_names_the_keys_that_work_where_the_focus_is() {
         keymap.labels_from(Context::Composer, Action::Back),
         ["Alt-Q"]
     );
-}
-
-#[test]
-fn action_table_has_unique_names_and_complete_mapping() {
-    let mut names = HashSet::new();
-    for spec in ACTIONS {
-        assert!(
-            names.insert(spec.name),
-            "duplicate action name {}",
-            spec.name
-        );
-        let round = action_spec(spec.action).expect("spec exists");
-        assert_eq!(round.name, spec.name);
-        assert_eq!(
-            action_by_name(spec.name).map(|s| s.action),
-            Some(spec.action)
-        );
-    }
-    assert_eq!(
-        action_by_name("SETTINGS").map(|s| s.action),
-        Some(Action::OpenSettings)
-    );
-    assert_eq!(action_by_name("unknown_action"), None);
 }
 
 /// Binding, unbinding or resetting an action that cannot have a key panicked

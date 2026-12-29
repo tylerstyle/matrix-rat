@@ -253,7 +253,7 @@ pub(super) fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             target: Target::Action(Action::StartVerification),
             title: "Encryption / Verify device",
             hint: ctx.setting_value(Setting::Encryption),
-            aliases: &["cross-signing", "verification", "security", "setting"],
+            aliases: Action::StartVerification.facts().words,
             enabled: true,
         },
         SettingItem {

@@ -1,6 +1,7 @@
 //! Which key does what: the presets and what the config changes in them, put together in
-//! `Keymap`, which the app asks for each key and for the label of an action's key. The table of
-//! actions that a key can be bound to stands here as well.
+//! `Keymap`, which the app asks for each key and for the label of an action's key.
+//!
+//! Which actions there are, and what they are called, is in their table, `action::table`.
 
 // Text here comes from others: it is cut with `get`, `split_once` and the like, which
 // cannot panic inside a letter, not sliced; a slice that is sure to fit says why.
@@ -8,7 +9,7 @@
 
 use std::borrow::Cow;
 
-use crate::action::{Action, Dir, Pane};
+use crate::action::Action;
 use crate::config::{Config, RawKeyConfig, RawKeyValue};
 use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 use KeyCode::Char;
@@ -18,6 +19,7 @@ mod defaults;
 mod editor;
 mod key_text;
 
+pub use crate::action::table::{ACTIONS, ActionSpec, action_by_name, action_spec};
 pub use defaults::{DEFAULT, VIM_EXTRA};
 pub use editor::{Editor, EditorButton, EditorStage, persist_overrides};
 pub use key_text::{format_config_key, format_label, from_key_event, normalize, parse_key};
@@ -97,182 +99,6 @@ impl Preset {
         let idx = Self::ALL.iter().position(|p| *p == self).unwrap_or(0) as isize;
         Self::ALL[(idx + delta).rem_euclid(len) as usize]
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ActionSpec {
-    pub action: Action,
-    pub name: &'static str,
-    pub default_context: Context,
-    pub description: &'static str,
-}
-
-macro_rules! action_table {
-    ($( Action::$variant:ident $( ( $arg:path ) )? => ($name:literal, $ctx:expr, $desc:literal) ),* $(,)?) => {
-        /// Every user-bindable action, derived once from `Action` so config names, help text,
-        /// editor rows, and documentation share a single source of truth.
-        pub const ACTIONS: &[ActionSpec] = &[
-            $(
-                ActionSpec {
-                    action: Action::$variant $( ( $arg ) )?,
-                    name: $name,
-                    default_context: $ctx,
-                    description: $desc,
-                },
-            )*
-        ];
-
-        /// Returns metadata for any key-bindable `Action`, or `None` for modal/click-only actions.
-        pub fn action_spec(action: Action) -> Option<ActionSpec> {
-            match action {
-                $(
-                    Action::$variant $( ( $arg ) )? => Some(ActionSpec {
-                        action: Action::$variant $( ( $arg ) )?,
-                        name: $name,
-                        default_context: $ctx,
-                        description: $desc,
-                    }),
-                )*
-                Action::LoginSubmit
-                | Action::LoginBrowser
-                | Action::LoginQr
-                | Action::LoginLogout
-                | Action::LoginRetry
-                | Action::RecoverySubmit
-                | Action::CloseModal
-                | Action::Verify(_)
-                | Action::Manage(_)
-                | Action::Devices(_)
-                | Action::Identity(_)
-                | Action::OpenRoom(_)
-                | Action::SelectTheme(_)
-                | Action::Setting(_)
-                | Action::SeekAudio(Dir::Up | Dir::Down)
-                | Action::ShowCrashNote
-                | Action::ReadNotice
-                | Action::RestartWorker
-                | Action::ApplyUpdate => None,
-            }
-        }
-    };
-}
-
-action_table! {
-    Action::Quit => ("quit", Context::Global, "Quit"),
-    Action::Suspend => ("suspend", Context::Global, "Suspend to the shell"),
-    Action::FocusNext => ("focus_next", Context::Global, "Next pane"),
-    Action::FocusPrev => ("focus_prev", Context::Global, "Previous pane"),
-    Action::Focus(Pane::Sidebar) => ("focus_sidebar", Context::Global, "Room list"),
-    Action::Focus(Pane::Timeline) => ("focus_timeline", Context::Global, "Messages"),
-    Action::Focus(Pane::Composer) => ("focus_composer", Context::Global, "Composer"),
-    Action::FocusDir(Dir::Left) => ("focus_left", Context::Global, "Go to the room list"),
-    Action::FocusDir(Dir::Right) => ("focus_right", Context::Global, "Go back to the chat"),
-    Action::FocusDir(Dir::Up) => ("focus_up", Context::Global, "Go to the messages"),
-    Action::FocusDir(Dir::Down) => ("focus_down", Context::Global, "Go to the composer"),
-    Action::FocusRoomFilter => ("focus_room_filter", Context::Global, "Find a room"),
-    Action::ToggleHelp => ("help", Context::Global, "This help"),
-    Action::CycleTheme => ("cycle_theme", Context::Global, "Next theme"),
-    Action::ToggleSidebar => ("toggle_sidebar", Context::Global, "Hide or show the room list"),
-    Action::Back => ("back", Context::Global, "Close, cancel or go back"),
-    Action::PageUp => ("page_up", Context::Global, "Scroll messages up"),
-    Action::PageDown => ("page_down", Context::Global, "Scroll messages down"),
-    Action::OpenEmoji => ("emoji", Context::Global, "Emoji picker"),
-    Action::Attach => ("attach", Context::Global, "Attach a file"),
-    Action::RecordVoice => ("record_voice", Context::Global, "Record a voice message"),
-    Action::Search => ("search", Context::Global, "Find in this room"),
-    Action::SearchEverywhere => ("search_all", Context::Global, "Search all rooms"),
-    Action::SpaceNext => ("space_next", Context::Global, "Next space (then all rooms)"),
-    Action::SpacePrev => ("space_prev", Context::Global, "Previous space"),
-    Action::SpaceInfo => ("space_info", Context::Global, "Space info and its rooms"),
-    Action::FilterUnread => ("filter_unread", Context::Global, "Filter: Unread only"),
-    Action::FilterPeople => ("filter_people", Context::Global, "Filter: People only"),
-    Action::RoomPrev => ("room_prev", Context::Global, "Previous room"),
-    Action::RoomNext => ("room_next", Context::Global, "Next room"),
-    Action::RoomActive => ("room_active", Context::Global, "Newest room with notifications"),
-    Action::LastRoom => ("last_room", Context::Global, "Last visited room"),
-    Action::JumpToDate => ("jump_to_date", Context::Global, "Jump to date"),
-    Action::SendNotice => ("send_notice", Context::Global, "Send a notice"),
-    Action::OpenSettings => ("settings", Context::Global, "Settings"),
-    Action::OpenPalette => ("palette", Context::Global, "Command palette"),
-    Action::NewRoom => ("new_room", Context::Global, "New chat or room…"),
-    Action::RoomInfo => ("room_info", Context::Global, "Room info and members"),
-    Action::LeaveRoom => ("leave_room", Context::Global, "Leave this room"),
-    Action::InviteUser => ("invite_user", Context::Global, "Invite someone to this room"),
-    Action::AcceptInvite => ("accept_invite", Context::Global, "Accept invitation"),
-    Action::DeclineInvite => ("decline_invite", Context::Global, "Decline invitation"),
-    Action::WithdrawKnock => ("withdraw_knock", Context::Global, "Withdraw join request"),
-    Action::StartVerification => ("start_verification", Context::Global, "Encryption / Verify device"),
-    Action::CloseThread => ("close_thread", Context::Global, "Close thread"),
-    Action::ContextMenu => ("context_menu", Context::Global, "Menu for what has the focus"),
-    Action::JumpToUnread => ("jump_to_unread", Context::Global, "Jump to first unread"),
-    Action::ToggleUnread => ("toggle_unread", Context::Global, "Mark room as read or unread"),
-    Action::MarkAllRead => ("mark_all_read", Context::Global, "Mark all rooms as read"),
-    Action::CloseChat => ("close_chat", Context::Global, "Close the chat and show the room list"),
-    Action::Doctor => ("doctor", Context::Global, "What the app found here"),
-    Action::ArchiveRoom => ("archive_room", Context::Global, "Archive this room as Markdown…"),
-    Action::CatchUp => ("catch_up", Context::Global, "Catch up: summarise what is unread"),
-    Action::DeclineCall => ("decline_call", Context::Global, "Decline call"),
-    Action::IdentityChanges => ("identity_changes", Context::Global, "People whose identity changed"),
-    Action::AcceptIdentity => ("accept_identity", Context::Global, "Accept a changed identity"),
-    Action::WithdrawVerification => ("withdraw_verification", Context::Global, "Withdraw a verification"),
-    Action::SidebarUp => ("sidebar_up", Context::Sidebar, "Previous room"),
-    Action::SidebarDown => ("sidebar_down", Context::Sidebar, "Next room"),
-    Action::SidebarTop => ("sidebar_top", Context::Sidebar, "First room"),
-    Action::SidebarBottom => ("sidebar_bottom", Context::Sidebar, "Last room"),
-    Action::SidebarOpen => ("sidebar_open", Context::Sidebar, "Open room and start typing"),
-    Action::SelectOlder => ("select_older", Context::Timeline, "Select older message"),
-    Action::SelectNewer => ("select_newer", Context::Timeline, "Newer message, then composer"),
-    Action::Reply => ("reply", Context::Timeline, "Reply to selected message"),
-    Action::Edit => ("edit", Context::Timeline, "Edit (own messages)"),
-    Action::React => ("react", Context::Timeline, "React with an emoji"),
-    Action::Delete => ("delete", Context::Timeline, "Delete message"),
-    Action::DeleteWithReason => ("delete_with_reason", Context::Timeline, "Delete with a reason…"),
-    Action::Copy => ("copy", Context::Timeline, "Copy text"),
-    Action::CopyCode => ("copy_code", Context::Timeline, "Copy code block"),
-    Action::Save => ("save", Context::Timeline, "Save file or picture"),
-    Action::Open => ("open", Context::Timeline, "Open link, picture or file"),
-    Action::OpenExternal => ("open_external", Context::Timeline, "Open in system viewer"),
-    Action::OpenCall => ("open_call", Context::Timeline, "Open call in browser"),
-    Action::GoToNewRoom => ("go_to_new_room", Context::Timeline, "Go to the new room of a replaced room"),
-    Action::GoToOldRoom => ("go_to_old_room", Context::Timeline, "Go to the old room this one replaced"),
-    Action::OpenThread => ("open_thread", Context::Timeline, "Open the message's thread"),
-    Action::JumpToReply => ("jump_to_reply", Context::Timeline, "Go to replied message"),
-    Action::PinMessage => ("pin_message", Context::Timeline, "Pin or unpin message"),
-    Action::ForwardMessage => ("forward_message", Context::Timeline, "Forward message"),
-    Action::UserInfo => ("user_info", Context::Timeline, "User info"),
-    Action::MessageDetails => ("message_details", Context::Timeline, "Message details"),
-    Action::SaveForLater => ("save_for_later", Context::Timeline, "Save message for later, or unsave"),
-    Action::RemindMe => ("remind_me", Context::Timeline, "Remind me of this message…"),
-    Action::OpenSaved => ("saved_messages", Context::Timeline, "Saved messages and reminders"),
-    Action::CreatePoll => ("create_poll", Context::Global, "Start a poll…"),
-    Action::OpenStickers => ("stickers", Context::Global, "Send a sticker…"),
-    Action::OpenPinned => ("open_pinned", Context::Timeline, "Pinned messages"),
-    Action::OpenThreads => ("threads", Context::Timeline, "Threads of this room"),
-    Action::OpenGallery => ("gallery", Context::Global, "Media and files of this room"),
-    Action::RetryDecryption => ("retry_decryption", Context::Timeline, "Try decrypting again"),
-    Action::JumpToNewest => ("jump_to_newest", Context::Timeline, "Jump to newest"),
-    Action::JumpToOldest => ("jump_to_oldest", Context::Timeline, "Jump to oldest"),
-    Action::PlayAudio => ("play_audio", Context::Timeline, "Play or stop voice and audio"),
-    Action::PauseAudio => ("pause_audio", Context::Timeline, "Pause or resume audio (mpv)"),
-    Action::SeekAudio(Dir::Left) => ("audio_back", Context::Timeline, "Audio back 5 s (mpv)"),
-    Action::SeekAudio(Dir::Right) => ("audio_forward", Context::Timeline, "Audio forward 5 s (mpv)"),
-    Action::PlaybackSpeed => ("audio_speed", Context::Timeline, "Audio playback speed"),
-    Action::Transcribe => ("transcribe", Context::Timeline, "Transcribe voice or audio"),
-    Action::TranscribeAgain => ("transcribe_again", Context::Timeline, "Transcribe again"),
-    Action::TranslateAgain => ("translate_again", Context::Timeline, "Translate again"),
-    Action::Translate => ("translate", Context::Timeline, "Translate message"),
-    Action::Send => ("send", Context::Composer, "Send"),
-    Action::Newline => ("newline", Context::Composer, "Line break"),
-    Action::CancelCompose => ("cancel_compose", Context::Composer, "Cancel reply or edit"),
-    Action::ComposeInEditor => ("compose_in_editor", Context::Composer, "Write in $EDITOR"),
-    Action::PastePicture => ("paste_picture", Context::Composer, "Paste picture from clipboard"),
-    Action::PlayVoiceNote => ("play_voice_note", Context::Composer, "Listen to waiting voice message"),
-    Action::EditLast => ("edit_last", Context::Composer, "Edit your last message"),
-}
-
-pub fn action_by_name(name: &str) -> Option<ActionSpec> {
-    let key = name.trim().to_ascii_lowercase();
-    ACTIONS.iter().copied().find(|spec| spec.name == key)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,5 +1,6 @@
-use super::actions::{action_enabled, action_meta};
+use super::actions::{action_enabled, title};
 use super::*;
+use crate::action::table::InPalette;
 use crate::action::{Dir, Pane};
 use crate::app::ComposeMode;
 use crate::input::{KeyCode, KeyModifiers};
@@ -315,14 +316,11 @@ fn a_lost_send_is_not_tried_again() {
         ..MessageCaps::default()
     };
     assert!(action_enabled(Action::Reply, &ctx));
-    assert_eq!(
-        action_meta(Action::Reply, "Reply", &ctx).0,
-        "Try sending again"
-    );
+    assert_eq!(title(Action::Reply, "Reply", &ctx), "Try sending again");
     ctx.selection.failed_retry = false;
     ctx.selection.send_lost = true;
     assert!(!action_enabled(Action::Reply, &ctx));
-    assert_eq!(action_meta(Action::Reply, "Reply", &ctx).0, "Reply");
+    assert_eq!(title(Action::Reply, "Reply", &ctx), "Reply");
     let p = Palette::open(ctx);
     assert!(
         !p.entries
@@ -1035,18 +1033,38 @@ fn times_listed(palette: &Palette, action: Action) -> usize {
         .count()
 }
 
+/// What the column of the table about the palette promises, with the default keys, with none, and
+/// with one for every action.
 #[test]
-fn no_action_is_listed_twice_whatever_has_a_key() {
-    for keys in [keymap::Keymap::default(), a_key_for_every_action()] {
-        for mut ctx in states_with_all_on_offer() {
+fn the_palette_lists_an_action_as_its_row_says() {
+    let mut no_keys = keymap::Keymap::default();
+    for spec in keymap::ACTIONS {
+        for context in keymap::Context::ALL {
+            // (The last key for quitting stays.)
+            let _ = no_keys.unbind_action(context, spec.action);
+        }
+    }
+    for keys in [keymap::Keymap::default(), no_keys, a_key_for_every_action()] {
+        let palettes = states_with_all_on_offer().map(|mut ctx| {
             ctx.keymap = keys.clone();
-            let palette = Palette::open(ctx);
-            let twice: Vec<&str> = keymap::ACTIONS
-                .iter()
-                .filter(|spec| times_listed(&palette, spec.action) > 1)
-                .map(|spec| spec.name)
-                .collect();
-            assert_eq!(twice, Vec::<&str>::new());
+            Palette::open(ctx)
+        });
+        for spec in keymap::ACTIONS {
+            let name = spec.name;
+            let times = [0, 1].map(|at| times_listed(&palettes[at], spec.action));
+            match spec.action.facts().palette {
+                InPalette::Listed => assert_eq!(times, [1, 1], "{name}"),
+                InPalette::WithKey => {
+                    let with_key = usize::from(keys.label_for(spec.action).is_some());
+                    assert_eq!(times, [with_key; 2], "{name}");
+                    assert!(keymap::DEFAULT.iter().all(|b| b.action != spec.action));
+                }
+                InPalette::Own => {
+                    assert!(times.contains(&1), "{name}: {times:?}");
+                    assert!(times.iter().all(|times| *times <= 1), "{name}: {times:?}");
+                }
+                InPalette::Never => assert_eq!(times, [0, 0], "{name}"),
+            }
         }
     }
 }
@@ -1069,88 +1087,5 @@ fn an_action_is_found_by_the_same_words_with_a_key_of_its_own() {
             let found = palette.selected_entry().map(|entry| entry.target.clone());
             assert_eq!(found, Some(Target::Action(action)), "{query}");
         }
-    }
-}
-
-/// What the lists of actions in `palette/actions.rs` said, compared with the table.
-#[test]
-fn the_table_says_of_the_palette_what_its_lists_said() {
-    use super::actions::{
-        ActionInclusion, ELSEWHERE, WITHOUT_A_KEY, action_contextual, include_keymap_action,
-    };
-    use crate::action::table::{About, InPalette, action_spec, tests::every_action};
-    let default_key = |action| keymap::DEFAULT.iter().any(|b| b.action == action);
-    for action in every_action() {
-        let facts = action.facts();
-        // The entries that the key map and the list of those without a key provide.
-        let by_key = include_keymap_action(action) == ActionInclusion::Include
-            && !ELSEWHERE.contains(&action);
-        let always = by_key && (default_key(action) || WITHOUT_A_KEY.contains(&action));
-        let was = match (action_spec(action), by_key, always) {
-            (Some(_), true, true) => "listed",
-            (Some(_), true, false) => "with a key",
-            (Some(_), false, _) => "not from here",
-            // No key can be bound to it, so the lists were never asked.
-            (None, _, _) => "not from here",
-        };
-        let is = match facts.palette {
-            InPalette::Listed => "listed",
-            InPalette::WithKey => "with a key",
-            InPalette::Own | InPalette::Never => "not from here",
-        };
-        assert_eq!(is, was, "{action:?}");
-        // Where `action_meta` had no words they stood at the entry, and so did those that were
-        // used for declining a call (the next test looks at the entries).
-        let words = action_meta(action, "", &sample_context()).1;
-        if !words.is_empty() && action != Action::DeclineCall {
-            assert_eq!(words, facts.words, "{action:?}");
-        }
-        // In the messages, those about the selected one stand at the top.
-        let mut ctx = sample_context();
-        ctx.focus = Pane::Timeline;
-        ctx.identity = None;
-        if by_key && facts.about == About::Message {
-            assert!(action_contextual(action, &ctx), "{action:?}");
-        }
-    }
-}
-
-/// The entries themselves are found by the words of their row.
-#[test]
-fn every_entry_has_the_words_of_its_row() {
-    use crate::action::table::InPalette;
-    let mut seen = Vec::new();
-    for platform in [Platform::Terminal, Platform::Browser] {
-        for keys in [keymap::Keymap::default(), a_key_for_every_action()] {
-            for mut ctx in states_with_all_on_offer() {
-                ctx.platform = platform;
-                ctx.keymap = keys.clone();
-                ctx.update_offer = true;
-                ctx.has_crash_note = true;
-                ctx.notice_waits = true;
-                ctx.worker_can_restart = true;
-                for entry in Palette::open(ctx).entries {
-                    let Target::Action(action) = entry.target else {
-                        continue;
-                    };
-                    seen.push(action);
-                    // These name what is behind them, and there are many.
-                    let many = matches!(
-                        action,
-                        Action::Setting(_) | Action::Manage(_) | Action::Devices(_)
-                    );
-                    // It says "browser" there instead of "terminal".
-                    let doctor = action == Action::Doctor && platform.is_browser();
-                    if !many && !doctor {
-                        assert_eq!(entry.aliases, action.facts().words, "{action:?}");
-                    }
-                }
-            }
-        }
-    }
-    // Everything that can stand there was looked at.
-    for spec in keymap::ACTIONS {
-        let shown = spec.action.facts().palette != InPalette::Never;
-        assert_eq!(seen.contains(&spec.action), shown, "{}", spec.name);
     }
 }

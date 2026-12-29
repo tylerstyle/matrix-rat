@@ -12,7 +12,7 @@
 
 ## Architecture & Invariants (see `docs/developers/PLAN.md` §3–4)
 - **Strict UI / worker split**: UI thread (`engine/src/app*.rs`, `ui/*.rs`) owns all state and never calls `matrix-sdk`; the tokio worker (`engine/src/matrix/*.rs`) owns the SDK. Talk only via `MatrixCmd` / `MatrixEvent` with request IDs or generations dropping stale replies. Keep worker command handlers small (spawn or box heavy work).
-- **One way in**: Keys, mouse clicks (`HitMap` in `ui/hit.rs`), menus, palette entries, and slash commands resolve to the same `Action` (`action.rs`, `keymap.rs`). Omit or grey actions the user lacks rights for, with the reason.
+- **One way in**: Keys, mouse clicks (`HitMap` in `ui/hit.rs`), menus, palette entries, and slash commands resolve to the same `Action` (`action.rs`; a new one gets a row in `action/table.rs`, whose head says what else it needs). Omit or grey actions the user lacks rights for, with the reason.
 - **Hostile network input**: Bound all counts and lengths, sanitise untrusted text for the terminal (`text.rs`), validate addresses, and keep time/size budgets on remote media and work.
 - **Popups work at 80×24**: Popups scroll and keep their hint line.
 

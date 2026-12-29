@@ -1,7 +1,8 @@
 //! Command palette integration on `App`: opening, input, execution, and tests.
 
 use super::App;
-use crate::action::Action;
+use crate::action::table::About;
+use crate::action::{Action, Pane};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::modal::{Modal, Setting, SettingKind, SettingsMenu};
@@ -543,140 +544,18 @@ enum TargetStatus {
 
 /// Whether `action`, invoked from the command palette, targets the timeline's selected
 /// message (and must therefore resolve against the message captured when the palette opened).
-fn palette_action_targets_message(
-    action: Action,
-    viewer_saves: bool,
-    focus: crate::action::Pane,
-) -> bool {
-    match action {
-        Action::Reply
-        | Action::Edit
-        | Action::React
-        | Action::Delete
-        | Action::DeleteWithReason
-        | Action::PinMessage
-        | Action::ForwardMessage
-        | Action::RetryDecryption
-        | Action::UserInfo
-        | Action::MessageDetails
-        | Action::SaveForLater
-        | Action::RemindMe
-        | Action::Copy
-        | Action::CopyCode
-        | Action::Open
-        | Action::OpenThread
-        | Action::JumpToReply
-        | Action::Transcribe
-        | Action::TranscribeAgain
-        | Action::Translate
-        | Action::TranslateAgain
-        | Action::PlayAudio => true,
-        Action::Save | Action::OpenExternal => !viewer_saves,
-        Action::ContextMenu => focus == crate::action::Pane::Timeline,
-        Action::Quit
-        | Action::Suspend
-        | Action::FocusNext
-        | Action::FocusPrev
-        | Action::Focus(_)
-        | Action::FocusDir(_)
-        | Action::FocusRoomFilter
-        | Action::ToggleHelp
-        | Action::CycleTheme
-        | Action::ToggleSidebar
-        | Action::Back
-        | Action::CloseChat
-        | Action::PageUp
-        | Action::PageDown
-        | Action::JumpToNewest
-        | Action::SidebarUp
-        | Action::SidebarDown
-        | Action::SidebarOpen
-        | Action::SelectOlder
-        | Action::SelectNewer
-        | Action::Send
-        | Action::Newline
-        | Action::CancelCompose
-        | Action::EditLast
-        | Action::ComposeInEditor
-        | Action::OpenEmoji
-        | Action::AcceptInvite
-        | Action::DeclineInvite
-        | Action::WithdrawKnock
-        | Action::LoginSubmit
-        | Action::LoginBrowser
-        | Action::LoginQr
-        | Action::LoginLogout
-        | Action::LoginRetry
-        | Action::RecoverySubmit
-        | Action::CloseModal
-        | Action::OpenSettings
-        | Action::StartVerification
-        | Action::RoomPrev
-        | Action::RoomNext
-        | Action::RoomActive
-        | Action::Search
-        | Action::SearchEverywhere
-        | Action::SpaceNext
-        | Action::SpacePrev
-        | Action::SpaceInfo
-        | Action::FilterUnread
-        | Action::FilterPeople
-        | Action::Verify(_)
-        | Action::CloseThread
-        | Action::Attach
-        | Action::RecordVoice
-        | Action::PastePicture
-        | Action::OpenPalette
-        | Action::OpenRoom(_)
-        | Action::SelectTheme(_)
-        | Action::Setting(_)
-        | Action::NewRoom
-        | Action::RoomInfo
-        | Action::LeaveRoom
-        | Action::InviteUser
-        | Action::Manage(_)
-        | Action::JumpToOldest
-        | Action::SidebarTop
-        | Action::SidebarBottom
-        | Action::JumpToUnread
-        | Action::ToggleUnread
-        | Action::MarkAllRead
-        | Action::OpenPinned
-        | Action::OpenThreads
-        | Action::OpenGallery
-        | Action::Devices(_)
-        | Action::CreatePoll
-        | Action::OpenStickers
-        | Action::PlayVoiceNote
-        | Action::PauseAudio
-        | Action::SeekAudio(_)
-        | Action::PlaybackSpeed
-        | Action::OpenSaved
-        | Action::Doctor
-        | Action::ShowCrashNote
-        | Action::ReadNotice
-        | Action::RestartWorker
-        | Action::ArchiveRoom
-        | Action::CatchUp
-        | Action::ApplyUpdate
-        | Action::OpenCall
-        | Action::DeclineCall
-        | Action::LastRoom
-        | Action::JumpToDate
-        | Action::SendNotice
-        | Action::GoToNewRoom
-        | Action::GoToOldRoom
-        | Action::IdentityChanges
-        | Action::AcceptIdentity
-        | Action::WithdrawVerification
-        | Action::Identity(_) => false,
+fn palette_action_targets_message(action: Action, viewer_saves: bool, focus: Pane) -> bool {
+    match action.facts().about {
+        // With a picture in the viewer, or a video over the chat, these two are about that.
+        About::Message => !(viewer_saves && matches!(action, Action::Save | Action::OpenExternal)),
+        // The menu is that of what has the focus.
+        About::App | About::Chat => action == Action::ContextMenu && focus == Pane::Timeline,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::action::Pane;
     use crate::app::ComposeMode;
     use crate::app::question::About;
     use crate::input::{InputEvent, MouseButton, MouseEvent, MouseEventKind};
@@ -1386,26 +1265,6 @@ mod tests {
                     "{width} {query}: the cursor's room is out of view"
                 );
                 assert!(!app.chat_closed(), "{width} {query}");
-            }
-        }
-    }
-
-    /// What the list in this file said, compared with the table.
-    #[test]
-    fn the_table_says_which_actions_are_about_the_message() {
-        use crate::action::table::{About, tests::every_action};
-        for action in every_action() {
-            let is = action.facts().about == About::Message;
-            for viewer_saves in [false, true] {
-                for focus in [Pane::Sidebar, Pane::Timeline, Pane::Composer] {
-                    let was = palette_action_targets_message(action, viewer_saves, focus);
-                    let differs = match action {
-                        Action::Save | Action::OpenExternal => viewer_saves,
-                        Action::ContextMenu => focus == Pane::Timeline,
-                        _ => false,
-                    };
-                    assert_eq!(is != was, differs, "{action:?} {viewer_saves} {focus:?}");
-                }
             }
         }
     }

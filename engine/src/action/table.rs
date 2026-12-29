@@ -384,4 +384,4 @@ pub fn action_by_name(name: &str) -> Option<ActionSpec> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
