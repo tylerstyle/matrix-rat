@@ -26,6 +26,7 @@ mod pieces;
 pub(crate) use pieces::Checked;
 
 use super::MatrixEvent;
+use super::answer::{Listener as _, answer};
 use crate::audio::{self, Fetched, TempAudio};
 use crate::files::{self, Content, HeldDownload, SaveTo, Saved};
 #[cfg(not(target_family = "wasm"))]
@@ -353,92 +354,75 @@ impl Media {
         full: bool,
         max_pixels: Option<(u32, u32)>,
     ) {
-        let id = (key, full);
+        let id = (key.clone(), full);
+        let client = self.client.clone();
+        let slots = self.slots.clone();
+        let inflight_budget = self.inflight_budget.clone();
+        #[cfg(not(target_family = "wasm"))]
+        let (event, work) = {
+            let _ = max_pixels;
+            let event = move |result| MatrixEvent::Image { key, full, result };
+            let work = async move {
+                let slot = slots.acquire_owned().await.map_err(|_| FAILED.to_owned())?;
+                load(&client, &media, size, full, inflight_budget.as_ref(), slot).await
+            };
+            (event, work)
+        };
+        #[cfg(target_family = "wasm")]
+        let (event, work) = {
+            let event = move |loaded: Result<BrowserImagePayload, String>| match loaded {
+                Ok(payload) => MatrixEvent::ImageBytes {
+                    key,
+                    full,
+                    bytes: payload.bytes,
+                    mime: payload.mime,
+                    original: payload.original,
+                    target: payload.target,
+                    moves: payload.moves,
+                    from_full: payload.from_full,
+                },
+                Err(reason) => MatrixEvent::Image {
+                    key,
+                    full,
+                    result: Err(reason),
+                },
+            };
+            let work = async move {
+                let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
+                let budget = inflight_budget.as_ref();
+                load_browser(&client, &media, size, full, max_pixels, budget).await
+            };
+            (event, work)
+        };
+        self.once("media::fetch", id, event, Err(FAILED.to_owned()), work);
+    }
+
+    /// Does `work` beside the others and tells what came of it, unless the same (`id`) is still
+    /// on its way: that one's answer will do. It may be asked for again as soon as its answer is
+    /// there, so the mark goes before that.
+    fn once<R: matrix_sdk::SendOutsideWasm + 'static>(
+        &self,
+        label: &'static str,
+        id: (String, bool),
+        event: impl FnOnce(R) -> MatrixEvent + matrix_sdk::SendOutsideWasm + 'static,
+        panicked: R,
+        work: impl Future<Output = R> + matrix_sdk::SendOutsideWasm + 'static,
+    ) {
         if !lock_or_recover(&self.busy).insert(id.clone()) {
             return;
         }
-        let client = self.client.clone();
-        let events = self.events.clone();
         let busy = self.busy.clone();
-        let slots = self.slots.clone();
-        let inflight_budget = self.inflight_budget.clone();
+        let mark = crate::reply_guard::ReplyOnDrop::new(move || {
+            lock_or_recover(&busy).remove(&id);
+        });
+        let work = async move {
+            let _mark = mark;
+            work.await
+        };
         let mut fetches = lock_or_recover(&self.fetches);
         // Forget the ones that are done.
         while fetches.try_join_next().is_some() {}
-        let key_fail = id.0.clone();
-        let full_fail = id.1;
-        let events_fail = events.clone();
-        fetches.spawn(async move {
-            crate::reply_guard::run_or_reply_on_panic(
-                "media::fetch",
-                async move {
-                    let busy_guard = crate::reply_guard::ReplyOnDrop::new({
-                        let busy = busy.clone();
-                        let id = id.clone();
-                        move || {
-                            lock_or_recover(&busy).remove(&id);
-                        }
-                    });
-                    #[cfg(not(target_family = "wasm"))]
-                    let event = {
-                        let _ = max_pixels;
-                        let result = async {
-                            let slot =
-                                slots.acquire_owned().await.map_err(|_| FAILED.to_owned())?;
-                            load(&client, &media, size, full, inflight_budget.as_ref(), slot).await
-                        }
-                        .await;
-                        drop(busy_guard);
-                        let (key, full) = id;
-                        MatrixEvent::Image { key, full, result }
-                    };
-                    #[cfg(target_family = "wasm")]
-                    let event = {
-                        let loaded = async {
-                            let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
-                            load_browser(
-                                &client,
-                                &media,
-                                size,
-                                full,
-                                max_pixels,
-                                inflight_budget.as_ref(),
-                            )
-                            .await
-                        }
-                        .await;
-                        drop(busy_guard);
-                        let (key, full) = id;
-                        match loaded {
-                            Ok(payload) => MatrixEvent::ImageBytes {
-                                key,
-                                full,
-                                bytes: payload.bytes,
-                                mime: payload.mime,
-                                original: payload.original,
-                                target: payload.target,
-                                moves: payload.moves,
-                                from_full: payload.from_full,
-                            },
-                            Err(reason) => MatrixEvent::Image {
-                                key,
-                                full,
-                                result: Err(reason),
-                            },
-                        }
-                    };
-                    let _ = events.send(event);
-                },
-                move || {
-                    let _ = events_fail.send(MatrixEvent::Image {
-                        key: key_fail,
-                        full: full_fail,
-                        result: Err(FAILED.to_owned()),
-                    });
-                },
-            )
-            .await;
-        });
+        fetches.spawn(answer(label, self.events.clone(), event, panicked, work));
     }
 }
 
@@ -450,87 +434,46 @@ impl Media {
     /// `mxc://` address.
     pub fn fetch_avatar(&self, url: String) {
         let id = (format!("avatar {url}"), false);
-        if !lock_or_recover(&self.busy).insert(id.clone()) {
-            return;
-        }
         let client = self.client.clone();
-        let events = self.events.clone();
-        let busy = self.busy.clone();
         // Their own, smaller budget: slow room pictures must not hold up the pictures
         // in the open chat.
         let slots = self.avatar_slots.clone();
-        let mut fetches = lock_or_recover(&self.fetches);
-        while fetches.try_join_next().is_some() {}
-        let url_fail = url.clone();
-        let events_fail = events.clone();
-        fetches.spawn(async move {
-            crate::reply_guard::run_or_reply_on_panic(
-                "media::avatar",
-                async move {
-                    let busy_guard = crate::reply_guard::ReplyOnDrop::new({
-                        let busy = busy.clone();
-                        let id = id.clone();
-                        move || {
-                            lock_or_recover(&busy).remove(&id);
-                        }
-                    });
-                    #[cfg(not(target_family = "wasm"))]
-                    let event = {
-                        let result = async {
-                            let slot =
-                                slots.acquire_owned().await.map_err(|_| FAILED.to_owned())?;
-                            let decode_deadline =
-                                std::time::Instant::now().checked_add(AVATAR_TIMEOUT);
-                            match rt::timeout(
-                                AVATAR_TIMEOUT,
-                                load_avatar(&client, &url, decode_deadline, slot),
-                            )
-                            .await
-                            {
-                                Ok(result) => result,
-                                Err(_) => Err(FAILED.to_owned()),
-                            }
-                        }
-                        .await;
-                        MatrixEvent::Avatar { url, result }
-                    };
-                    #[cfg(target_family = "wasm")]
-                    let event = {
-                        let loaded = async {
-                            let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
-                            match rt::timeout(AVATAR_TIMEOUT, load_avatar_browser(&client, &url))
-                                .await
-                            {
-                                Ok(result) => result,
-                                Err(_) => Err(FAILED.to_owned()),
-                            }
-                        }
-                        .await;
-                        match loaded {
-                            Ok(payload) => MatrixEvent::AvatarBytes {
-                                url,
-                                bytes: payload.bytes,
-                                mime: payload.mime,
-                                original: payload.original,
-                            },
-                            Err(reason) => MatrixEvent::Avatar {
-                                url,
-                                result: Err(reason),
-                            },
-                        }
-                    };
-                    drop(busy_guard);
-                    let _ = events.send(event);
+        let of = url.clone();
+        #[cfg(not(target_family = "wasm"))]
+        let (event, work) = {
+            let event = move |result| MatrixEvent::Avatar { url, result };
+            let work = async move {
+                let slot = slots.acquire_owned().await.map_err(|_| FAILED.to_owned())?;
+                let decode_deadline = std::time::Instant::now().checked_add(AVATAR_TIMEOUT);
+                let loading = load_avatar(&client, &of, decode_deadline, slot);
+                let loaded = rt::timeout(AVATAR_TIMEOUT, loading).await;
+                loaded.unwrap_or_else(|_| Err(FAILED.to_owned()))
+            };
+            (event, work)
+        };
+        #[cfg(target_family = "wasm")]
+        let (event, work) = {
+            let event = move |loaded: Result<BrowserAvatarPayload, String>| match loaded {
+                Ok(payload) => MatrixEvent::AvatarBytes {
+                    url,
+                    bytes: payload.bytes,
+                    mime: payload.mime,
+                    original: payload.original,
                 },
-                move || {
-                    let _ = events_fail.send(MatrixEvent::Avatar {
-                        url: url_fail,
-                        result: Err(FAILED.to_owned()),
-                    });
+                Err(reason) => MatrixEvent::Avatar {
+                    url,
+                    result: Err(reason),
                 },
-            )
-            .await;
-        });
+            };
+            let work = async move {
+                let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
+                let loading = load_avatar_browser(&client, &of);
+                let loaded = rt::timeout(AVATAR_TIMEOUT, loading).await;
+                loaded.unwrap_or_else(|_| Err(FAILED.to_owned()))
+            };
+            (event, work)
+        };
+        self.once("media::avatar", id, event, Err(FAILED.to_owned()), work);
     }
 
     /// Fetches the whole file of a picture that moves and prepares its frames; the outcome
@@ -544,47 +487,37 @@ impl Media {
         viewer: bool,
         job: images::Job,
     ) {
-        let answer = move |events: &crate::matrix::MatrixEventTx, key, result| {
-            let _ = events.send(MatrixEvent::Animation {
-                key,
-                viewer,
-                job,
-                result,
-            });
+        let event = move |result: Result<_, images::Refused>| MatrixEvent::Animation {
+            key,
+            viewer,
+            job,
+            result: result.map(Box::new),
         };
         // The browser plays by its own decoder.
         #[cfg(target_family = "wasm")]
         {
             let _ = (media, size);
-            answer(&self.events, key, Err(images::Refused::Failed));
+            self.events.tell(event(Err(images::Refused::Failed)));
         }
         #[cfg(not(target_family = "wasm"))]
         {
             let client = self.client.clone();
-            let events = self.events.clone();
             let slots = self.animation_slots.clone();
+            let work = async move {
+                let slot = slots.acquire_owned().await;
+                let slot = slot.map_err(|_| images::Refused::Failed)?;
+                load_animation(&client, &media, size, job, slot).await
+            };
+            let panicked = Err(images::Refused::Failed);
             let mut fetches = lock_or_recover(&self.fetches);
             while fetches.try_join_next().is_some() {}
-            let key_fail = key.clone();
-            let events_fail = events.clone();
-            fetches.spawn(async move {
-                crate::reply_guard::run_or_reply_on_panic(
-                    "media::animation",
-                    async move {
-                        let result = async {
-                            let slot = slots
-                                .acquire_owned()
-                                .await
-                                .map_err(|_| images::Refused::Failed)?;
-                            load_animation(&client, &media, size, job, slot).await
-                        }
-                        .await;
-                        answer(&events, key, result.map(Box::new));
-                    },
-                    move || answer(&events_fail, key_fail, Err(images::Refused::Failed)),
-                )
-                .await;
-            });
+            fetches.spawn(answer(
+                "media::animation",
+                self.events.clone(),
+                event,
+                panicked,
+                work,
+            ));
         }
     }
 
@@ -598,72 +531,32 @@ impl Media {
         size: Option<u64>,
         max_bytes: u64,
     ) {
-        let answer = move |events: &crate::matrix::MatrixEventTx, key, result| {
-            let _ = events.send(MatrixEvent::BrowserAnim { key, result });
-        };
+        let id = (format!("anim {key}"), false);
+        let event = move |result| MatrixEvent::BrowserAnim { key, result };
         #[cfg(not(target_family = "wasm"))]
         {
-            let _ = (media, size, max_bytes);
-            answer(&self.events, key, Err(images::BrowserAnimError::Invalid));
+            let _ = (id, media, size, max_bytes);
+            self.events
+                .tell(event(Err(images::BrowserAnimError::Invalid)));
         }
         #[cfg(target_family = "wasm")]
         {
             if max_bytes == 0 || size.is_some_and(|declared| declared > max_bytes) {
-                answer(&self.events, key, Err(images::BrowserAnimError::TooLarge));
-                return;
-            }
-            let id = (format!("anim {key}"), false);
-            if !lock_or_recover(&self.busy).insert(id.clone()) {
+                self.events
+                    .tell(event(Err(images::BrowserAnimError::TooLarge)));
                 return;
             }
             let client = self.client.clone();
-            let events = self.events.clone();
-            let busy = self.busy.clone();
             let anim_slots = self.anim_slots.clone();
             let inflight_budget = self.inflight_budget.clone();
-            let mut fetches = lock_or_recover(&self.fetches);
-            while fetches.try_join_next().is_some() {}
-            let key_fail = key.clone();
-            let events_fail = events.clone();
-            fetches.spawn(async move {
-                crate::reply_guard::run_or_reply_on_panic(
-                    "media::browser_anim",
-                    async move {
-                        let busy_guard = crate::reply_guard::ReplyOnDrop::new({
-                            let busy = busy.clone();
-                            let id = id.clone();
-                            move || {
-                                lock_or_recover(&busy).remove(&id);
-                            }
-                        });
-                        let result = async {
-                            let _slot = anim_slots
-                                .acquire()
-                                .await
-                                .map_err(|_| images::BrowserAnimError::Transient)?;
-                            load_browser_anim(
-                                &client,
-                                &media,
-                                size,
-                                max_bytes,
-                                inflight_budget.as_ref(),
-                            )
-                            .await
-                        }
-                        .await;
-                        drop(busy_guard);
-                        answer(&events, key, result);
-                    },
-                    move || {
-                        answer(
-                            &events_fail,
-                            key_fail,
-                            Err(images::BrowserAnimError::Transient),
-                        )
-                    },
-                )
-                .await;
-            });
+            let work = async move {
+                let slot = anim_slots.acquire().await;
+                let _slot = slot.map_err(|_| images::BrowserAnimError::Transient)?;
+                let budget = inflight_budget.as_ref();
+                load_browser_anim(&client, &media, size, max_bytes, budget).await
+            };
+            let panicked = Err(images::BrowserAnimError::Transient);
+            self.once("media::browser_anim", id, event, panicked, work);
         }
     }
 
@@ -681,87 +574,46 @@ impl Media {
             return;
         }
         let id = (format!("emote {url}"), false);
-        if !lock_or_recover(&self.busy).insert(id.clone()) {
-            return;
-        }
         let client = self.client.clone();
-        let events = self.events.clone();
-        let busy = self.busy.clone();
         // Their own budget, like room pictures: a screen of new emoji must not hold up
         // the pictures in the chat or the room list.
         let slots = self.emote_slots.clone();
-        let mut fetches = lock_or_recover(&self.fetches);
-        while fetches.try_join_next().is_some() {}
-        let url_fail = url.clone();
-        let events_fail = events.clone();
-        fetches.spawn(async move {
-            crate::reply_guard::run_or_reply_on_panic(
-                "media::emote",
-                async move {
-                    let busy_guard = crate::reply_guard::ReplyOnDrop::new({
-                        let busy = busy.clone();
-                        let id = id.clone();
-                        move || {
-                            lock_or_recover(&busy).remove(&id);
-                        }
-                    });
-                    #[cfg(not(target_family = "wasm"))]
-                    let event = {
-                        let result = async {
-                            let slot =
-                                slots.acquire_owned().await.map_err(|_| FAILED.to_owned())?;
-                            let decode_deadline =
-                                std::time::Instant::now().checked_add(AVATAR_TIMEOUT);
-                            match rt::timeout(
-                                AVATAR_TIMEOUT,
-                                load_emote(&client, &url, decode_deadline, slot),
-                            )
-                            .await
-                            {
-                                Ok(result) => result,
-                                Err(_) => Err(FAILED.to_owned()),
-                            }
-                        }
-                        .await;
-                        MatrixEvent::EmotePicture { url, result }
-                    };
-                    #[cfg(target_family = "wasm")]
-                    let event = {
-                        let loaded = async {
-                            let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
-                            match rt::timeout(AVATAR_TIMEOUT, load_emote_browser(&client, &url))
-                                .await
-                            {
-                                Ok(result) => result,
-                                Err(_) => Err(FAILED.to_owned()),
-                            }
-                        }
-                        .await;
-                        match loaded {
-                            Ok(payload) => MatrixEvent::EmoteBytes {
-                                url,
-                                bytes: payload.bytes,
-                                mime: payload.mime,
-                                original: payload.original,
-                            },
-                            Err(reason) => MatrixEvent::EmotePicture {
-                                url,
-                                result: Err(reason),
-                            },
-                        }
-                    };
-                    drop(busy_guard);
-                    let _ = events.send(event);
+        let of = url.clone();
+        #[cfg(not(target_family = "wasm"))]
+        let (event, work) = {
+            let event = move |result| MatrixEvent::EmotePicture { url, result };
+            let work = async move {
+                let slot = slots.acquire_owned().await.map_err(|_| FAILED.to_owned())?;
+                let decode_deadline = std::time::Instant::now().checked_add(AVATAR_TIMEOUT);
+                let loading = load_emote(&client, &of, decode_deadline, slot);
+                let loaded = rt::timeout(AVATAR_TIMEOUT, loading).await;
+                loaded.unwrap_or_else(|_| Err(FAILED.to_owned()))
+            };
+            (event, work)
+        };
+        #[cfg(target_family = "wasm")]
+        let (event, work) = {
+            let event = move |loaded: Result<BrowserAvatarPayload, String>| match loaded {
+                Ok(payload) => MatrixEvent::EmoteBytes {
+                    url,
+                    bytes: payload.bytes,
+                    mime: payload.mime,
+                    original: payload.original,
                 },
-                move || {
-                    let _ = events_fail.send(MatrixEvent::EmotePicture {
-                        url: url_fail,
-                        result: Err(FAILED.to_owned()),
-                    });
+                Err(reason) => MatrixEvent::EmotePicture {
+                    url,
+                    result: Err(reason),
                 },
-            )
-            .await;
-        });
+            };
+            let work = async move {
+                let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
+                let loading = load_emote_browser(&client, &of);
+                let loaded = rt::timeout(AVATAR_TIMEOUT, loading).await;
+                loaded.unwrap_or_else(|_| Err(FAILED.to_owned()))
+            };
+            (event, work)
+        };
+        self.once("media::emote", id, event, Err(FAILED.to_owned()), work);
     }
 
     /// Downloads a file (decrypting it if needed) and either writes it into a folder
@@ -885,49 +737,15 @@ impl Media {
         });
     }
 
-    /// Runs `work` under `self.busy` with a drop guard and panic catch so a panic always
-    /// clears `busy` and delivers [`MatrixEvent::FileSaved`].
+    /// Tells what came of a download, [`MatrixEvent::FileSaved`]; one at a time for a file.
     fn spawn_save_work<F>(&self, key: String, open: bool, work: F)
     where
-        F: std::future::Future<Output = Result<Saved, String>>
-            + matrix_sdk::SendOutsideWasm
-            + 'static,
+        F: Future<Output = Result<Saved, String>> + matrix_sdk::SendOutsideWasm + 'static,
     {
         let id = (format!("save {key}"), true);
-        if !lock_or_recover(&self.busy).insert(id.clone()) {
-            return;
-        }
-        let events = self.events.clone();
-        let events_fail = events.clone();
-        let busy = self.busy.clone();
-        let key_fail = key.clone();
-        let mut fetches = lock_or_recover(&self.fetches);
-        while fetches.try_join_next().is_some() {}
-        fetches.spawn(async move {
-            crate::reply_guard::run_or_reply_on_panic(
-                "media::save",
-                async move {
-                    let busy_guard = crate::reply_guard::ReplyOnDrop::new({
-                        let busy = busy.clone();
-                        let id = id.clone();
-                        move || {
-                            lock_or_recover(&busy).remove(&id);
-                        }
-                    });
-                    let result = work.await;
-                    drop(busy_guard);
-                    let _ = events.send(MatrixEvent::FileSaved { key, open, result });
-                },
-                move || {
-                    let _ = events_fail.send(MatrixEvent::FileSaved {
-                        key: key_fail,
-                        open,
-                        result: Err("the download failed".to_owned()),
-                    });
-                },
-            )
-            .await;
-        });
+        let event = move |result| MatrixEvent::FileSaved { key, open, result };
+        let panicked = Err("the download failed".to_owned());
+        self.once("media::save", id, event, panicked, work);
     }
 }
 
@@ -1290,69 +1108,41 @@ impl Media {
     /// arrives as [`MatrixEvent::AudioFetched`]; a download given up is not answered (its
     /// file, if it got that far, is removed).
     pub fn fetch_audio(&self, id: u64, file: Attachment, dir: Option<PathBuf>) {
+        const TOO_LONG: &str = "the download took too long";
         let client = self.client.clone();
-        let events = self.events.clone();
         let inflight_budget = self.inflight_budget.clone();
+        let work = async move {
+            if let Some(dir) = dir {
+                let loaded = rt::timeout(AUDIO_TIMEOUT, load_audio(&client, &file, dir)).await;
+                return loaded.map_err(|_| TOO_LONG)?.map(Fetched::File);
+            }
+            // Reject declared-oversize audio before reserving shared budget.
+            if let Some(size) = file.size.filter(|size| *size > audio::MAX_FILE) {
+                return Err(format!("too large to play here ({})", human_size_up(size)));
+            }
+            let (reserve, effective_limit) = budget_reservation(file.size, audio::MAX_FILE);
+            let reserve = reserve.saturating_add(cache_copy_allowance(true, effective_limit));
+            // Wait for shared byte budget outside the transfer timeout, bounded by
+            // `BUDGET_WAIT` (`R3-1`).
+            let budget = acquire_budget(inflight_budget.as_ref(), reserve).await;
+            let _budget = budget.map_err(|err| match err {
+                BudgetError::TimedOut => format!("{BUSY_DOWNLOAD} to finish"),
+                BudgetError::Closed => "the download failed".to_owned(),
+            })?;
+            let loading = load_audio_bytes_capped(&client, &file, effective_limit);
+            let loaded = rt::timeout(AUDIO_TIMEOUT, loading).await;
+            loaded.map_err(|_| TOO_LONG)?.map(Fetched::Bytes)
+        };
         let mut audio = lock_or_recover(&self.audio);
         audio.abort_all();
         while audio.try_join_next().is_some() {}
-        let events_fail = events.clone();
-        audio.spawn(async move {
-            crate::reply_guard::run_or_reply_on_panic(
-                "media::audio",
-                async move {
-                    let result = match dir {
-                        Some(dir) => {
-                            match rt::timeout(AUDIO_TIMEOUT, load_audio(&client, &file, dir)).await
-                            {
-                                Ok(result) => result.map(Fetched::File),
-                                Err(_) => Err("the download took too long".to_owned()),
-                            }
-                        }
-                        None => {
-                            // Reject declared-oversize audio before reserving shared budget.
-                            if let Some(size) = file.size.filter(|size| *size > audio::MAX_FILE) {
-                                Err(format!("too large to play here ({})", human_size_up(size)))
-                            } else {
-                                let (reserve, effective_limit) =
-                                    budget_reservation(file.size, audio::MAX_FILE);
-                                let reserve = reserve
-                                    .saturating_add(cache_copy_allowance(true, effective_limit));
-                                // Wait for shared byte budget outside the transfer timeout,
-                                // bounded by `BUDGET_WAIT` (`R3-1`).
-                                match acquire_budget(inflight_budget.as_ref(), reserve).await {
-                                    Err(BudgetError::TimedOut) => {
-                                        Err(format!("{BUSY_DOWNLOAD} to finish"))
-                                    }
-                                    Err(BudgetError::Closed) => {
-                                        Err("the download failed".to_owned())
-                                    }
-                                    Ok(_budget) => {
-                                        let work = load_audio_bytes_capped(
-                                            &client,
-                                            &file,
-                                            effective_limit,
-                                        );
-                                        match rt::timeout(AUDIO_TIMEOUT, work).await {
-                                            Ok(result) => result.map(Fetched::Bytes),
-                                            Err(_) => Err("the download took too long".to_owned()),
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    let _ = events.send(MatrixEvent::AudioFetched { id, result });
-                },
-                move || {
-                    let _ = events_fail.send(MatrixEvent::AudioFetched {
-                        id,
-                        result: Err("the download failed".to_owned()),
-                    });
-                },
-            )
-            .await;
-        });
+        audio.spawn(answer(
+            "media::audio",
+            self.events.clone(),
+            move |result| MatrixEvent::AudioFetched { id, result },
+            Err("the download failed".to_owned()),
+            work,
+        ));
     }
 
     /// Gives up the download of the sound to play, if one is on its way.
@@ -1365,47 +1155,35 @@ impl Media {
     /// download. Skips writing back into the SDK media store so large videos are not
     /// cloned or stored in IndexedDB.
     pub fn fetch_video(&self, id: u64, file: Attachment, max_bytes: u64) {
+        use crate::video::FetchError;
         let client = self.client.clone();
-        let events = self.events.clone();
         let inflight_budget = self.inflight_budget.clone();
+        let work = async move {
+            if file.size.is_some_and(|size| size > max_bytes) {
+                return Err(FetchError::TooLarge);
+            }
+            let (reserve, effective_limit) = budget_reservation(file.size, max_bytes);
+            // Wait for shared byte budget outside the transfer timeout, bounded by
+            // `BUDGET_WAIT` (`R3-1`).
+            let budget = acquire_budget(inflight_budget.as_ref(), reserve).await;
+            let _budget = budget.map_err(|err| match err {
+                BudgetError::TimedOut => FetchError::Busy,
+                BudgetError::Closed => FetchError::Failed,
+            })?;
+            let loading = load_video_capped(&client, &file, effective_limit, max_bytes);
+            let loaded = rt::timeout(VIDEO_TIMEOUT, loading).await;
+            loaded.unwrap_or(Err(FetchError::TimedOut))
+        };
         let mut video = lock_or_recover(&self.video);
         video.abort_all();
         while video.try_join_next().is_some() {}
-        let events_fail = events.clone();
-        video.spawn(async move {
-            crate::reply_guard::run_or_reply_on_panic(
-                "media::video",
-                async move {
-                    let result = if file.size.is_some_and(|size| size > max_bytes) {
-                        Err(crate::video::FetchError::TooLarge)
-                    } else {
-                        let (reserve, effective_limit) = budget_reservation(file.size, max_bytes);
-                        // Wait for shared byte budget outside the transfer timeout,
-                        // bounded by `BUDGET_WAIT` (`R3-1`).
-                        match acquire_budget(inflight_budget.as_ref(), reserve).await {
-                            Err(BudgetError::TimedOut) => Err(crate::video::FetchError::Busy),
-                            Err(BudgetError::Closed) => Err(crate::video::FetchError::Failed),
-                            Ok(_budget) => {
-                                let work =
-                                    load_video_capped(&client, &file, effective_limit, max_bytes);
-                                match rt::timeout(VIDEO_TIMEOUT, work).await {
-                                    Ok(result) => result,
-                                    Err(_) => Err(crate::video::FetchError::TimedOut),
-                                }
-                            }
-                        }
-                    };
-                    let _ = events.send(MatrixEvent::VideoFetched { id, result });
-                },
-                move || {
-                    let _ = events_fail.send(MatrixEvent::VideoFetched {
-                        id,
-                        result: Err(crate::video::FetchError::Failed),
-                    });
-                },
-            )
-            .await;
-        });
+        video.spawn(answer(
+            "media::video",
+            self.events.clone(),
+            move |result| MatrixEvent::VideoFetched { id, result },
+            Err(FetchError::Failed),
+            work,
+        ));
     }
 
     /// Gives up the download of the video to play, if one is on its way.
@@ -1514,32 +1292,21 @@ impl Media {
     /// [`MatrixEvent::SpeechFetched`]; a download given up is not answered.
     pub fn fetch_speech(&self, id: u64, file: Attachment, dir: PathBuf) {
         let client = self.client.clone();
-        let events = self.events.clone();
+        let work = async move {
+            let loaded = rt::timeout(AUDIO_TIMEOUT, load_audio(&client, &file, dir)).await;
+            loaded.unwrap_or_else(|_| Err("the download took too long".to_owned()))
+        };
         let mut speech = lock_or_recover(&self.speech);
         let (tasks, handles) = &mut *speech;
         while tasks.try_join_next().is_some() {}
         handles.retain(|_, handle| !handle.is_finished());
-        let events_fail = events.clone();
-        let handle = tasks.spawn(async move {
-            crate::reply_guard::run_or_reply_on_panic(
-                "media::speech",
-                async move {
-                    let result =
-                        match rt::timeout(AUDIO_TIMEOUT, load_audio(&client, &file, dir)).await {
-                            Ok(result) => result,
-                            Err(_) => Err("the download took too long".to_owned()),
-                        };
-                    let _ = events.send(MatrixEvent::SpeechFetched { id, result });
-                },
-                move || {
-                    let _ = events_fail.send(MatrixEvent::SpeechFetched {
-                        id,
-                        result: Err("the download failed".to_owned()),
-                    });
-                },
-            )
-            .await;
-        });
+        let handle = tasks.spawn(answer(
+            "media::speech",
+            self.events.clone(),
+            move |result| MatrixEvent::SpeechFetched { id, result },
+            Err("the download failed".to_owned()),
+            work,
+        ));
         handles.insert(id, handle);
     }
 
