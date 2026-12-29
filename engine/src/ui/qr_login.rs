@@ -4,7 +4,7 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 
-use super::devices::{Dialog, draw_dialog};
+use super::dialog::{Dialog, draw_dialog};
 use super::grant::{CodeWords, digits_dialog, draw_code_step};
 use crate::app::App;
 use crate::devices::Click;

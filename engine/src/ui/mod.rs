@@ -10,6 +10,7 @@ pub(crate) mod composer;
 mod crash;
 mod details;
 mod devices;
+mod dialog;
 mod doctor;
 mod gallery;
 mod global_search;

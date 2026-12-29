@@ -7,7 +7,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Clear;
 
-use super::devices::{Dialog, FieldSpec, draw_dialog};
+use super::dialog::{Dialog, FieldSpec, draw_dialog};
 use super::hit::HitId;
 use super::modal::{button, popup, row};
 use crate::action::Action;
