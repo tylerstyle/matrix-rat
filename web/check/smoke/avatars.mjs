@@ -1,94 +1,21 @@
 // The small pictures of people and rooms: that they lie exactly over their place in the grid, go
 // where a popup covers them, and can be changed.
 
-import { deflateSync } from "node:zlib";
-import { noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
+import { ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { GRID, Page } from "./driver/page.mjs";
-import { afterLogin, isSyncedScreen, logOut } from "./driver/login.mjs";
+import { logInOn, logOut } from "./driver/login.mjs";
+import { ask, createRoom, joinRoom, sendMessage, upload } from "./driver/server.mjs";
+import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
+import { borderedPng } from "./driver/images.mjs";
 
 // --- 5a-2. Browser picture avatars (Task 130): live dev homeserver ------------------
 
 export async function avatars() {
-  const homeserver = new URL(sessionUrl).origin;
-  const crcTable = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    crcTable[n] = c >>> 0;
-  }
-  const crc32 = (buf) => {
-    let c = 0xffffffff;
-    for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
-    return (c ^ 0xffffffff) >>> 0;
-  };
-  const pngChunk = (type, data) => {
-    const t = Buffer.from(type, "ascii");
-    const len = Buffer.alloc(4);
-    len.writeUInt32BE(data.length, 0);
-    const body = Buffer.concat([t, data]);
-    const crc = Buffer.alloc(4);
-    crc.writeUInt32BE(crc32(body), 0);
-    return Buffer.concat([len, body, crc]);
-  };
-  const makePng = (w, h, fill, border) => {
-    const raw = Buffer.alloc((w * 4 + 1) * h);
-    for (let y = 0; y < h; y++) {
-      const row = y * (w * 4 + 1);
-      raw[row] = 0;
-      for (let x = 0; x < w; x++) {
-        const edge = x < 8 || y < 8 || x >= w - 8 || y >= h - 8;
-        const [r, g, b, a] = edge ? border : fill;
-        const p = row + 1 + x * 4;
-        raw[p] = r; raw[p + 1] = g; raw[p + 2] = b; raw[p + 3] = a;
-      }
-    }
-    const ihdr = Buffer.alloc(13);
-    ihdr.writeUInt32BE(w, 0);
-    ihdr.writeUInt32BE(h, 4);
-    ihdr[8] = 8; ihdr[9] = 6; // 8-bit RGBA
-    return Buffer.concat([
-      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-      pngChunk("IHDR", ihdr),
-      pngChunk("IDAT", deflateSync(raw)),
-      pngChunk("IEND", Buffer.alloc(0)),
-    ]);
-  };
-  const cs = async (method, path, token, body, contentType = "application/json") => {
-    const headers = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (body !== undefined) headers["Content-Type"] = contentType;
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
-    });
-    const json = await res.json().catch(() => null);
-    return { ok: res.ok, status: res.status, json };
-  };
-  const csLogin = async (user, password) => {
-    noted.secret("password", password);
-    const r = await cs("POST", "/_matrix/client/v3/login", null, {
-      type: "m.login.password",
-      identifier: { type: "m.id.user", user },
-      password,
-      initial_device_display_name: "smoke avatars setup",
-    });
-    noted.answered(r.json);
-    return r.json;
-  };
-  const csUpload = async (token, name, bytes) => {
-    const r = await cs(
-      "POST",
-      `/_matrix/media/v3/upload?filename=${encodeURIComponent(name)}`,
-      token,
-      bytes,
-      "image/png",
-    );
-    return r.json?.content_uri ?? null;
-  };
+  // What a room is made with to have a picture from its start.
+  const pictured = (url) => ({ initial_state: [{ type: "m.room.avatar", state_key: "", content: { url } }] });
 
-  let aliceAuth = null;
-  let bobAuth = null;
+  let alice = {};
+  let bob = {};
   let prevAliceAvatar = null;
   let prevBobAvatar = null;
   let prevDirect = null;
@@ -133,62 +60,49 @@ export async function avatars() {
   })()`);
 
   try {
-    aliceAuth = await csLogin("alice", "alicepass");
-    bobAuth = await csLogin("bob", "bobpass");
-    const aliceToken = aliceAuth?.access_token;
-    const bobToken = bobAuth?.access_token;
-    const aliceId = aliceAuth?.user_id;
-    const bobId = bobAuth?.user_id;
-    if (aliceId) noted.named("user", aliceId);
-    if (bobId) noted.named("user", bobId);
+    alice = await logInAtServer("alice", "alicepass", "smoke avatars setup");
+    bob = await logInAtServer("bob", "bobpass", "smoke avatars setup");
+    const { access_token: aliceToken, user_id: aliceId } = alice;
+    const { access_token: bobToken, user_id: bobId } = bob;
 
-    prevAliceAvatar = (await cs("GET", `/_matrix/client/v3/profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken)).json?.avatar_url ?? null;
-    prevBobAvatar = (await cs("GET", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken)).json?.avatar_url ?? null;
-    const bobDisplayRes = await cs("GET", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/displayname`, bobToken);
+    prevAliceAvatar = (await ask("GET", `profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken)).json?.avatar_url ?? null;
+    prevBobAvatar = (await ask("GET", `profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken)).json?.avatar_url ?? null;
+    const bobDisplayRes = await ask("GET", `profile/${encodeURIComponent(bobId)}/displayname`, bobToken);
     const bobDisplayName = (bobDisplayRes.ok && typeof bobDisplayRes.json?.displayname === "string" && bobDisplayRes.json.displayname.trim())
       ? bobDisplayRes.json.displayname.trim()
       : "bob";
-    const prevDirectRes = await cs("GET", `/_matrix/client/v3/user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken);
+    const prevDirectRes = await ask("GET", `user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken);
     prevDirect = prevDirectRes.ok && prevDirectRes.json && !prevDirectRes.json.errcode ? prevDirectRes.json : {};
 
-    const roomPng = makePng(96, 96, [32, 104, 224, 255], [240, 200, 64, 255]);
-    const alicePng = makePng(96, 96, [224, 48, 84, 255], [248, 240, 220, 255]);
-    const bobPng = makePng(96, 96, [24, 168, 144, 255], [200, 248, 236, 255]);
-    const photoPng = makePng(120, 80, [224, 132, 48, 255], [48, 64, 128, 255]);
+    const roomPng = borderedPng(96, 96, [32, 104, 224, 255], [240, 200, 64, 255], 8);
+    const alicePng = borderedPng(96, 96, [224, 48, 84, 255], [248, 240, 220, 255], 8);
+    const bobPng = borderedPng(96, 96, [24, 168, 144, 255], [200, 248, 236, 255], 8);
+    const photoPng = borderedPng(120, 80, [224, 132, 48, 255], [48, 64, 128, 255], 8);
 
-    const roomMxc = await csUpload(bobToken, "room-avatar.png", roomPng);
-    const aliceMxc = await csUpload(aliceToken, "alice-avatar.png", alicePng);
-    const bobMxc = await csUpload(bobToken, "bob-avatar.png", bobPng);
-    const photoMxc = await csUpload(bobToken, "photo.png", photoPng);
+    const roomMxc = await upload(bobToken, "room-avatar.png", roomPng, "image/png");
+    const aliceMxc = await upload(aliceToken, "alice-avatar.png", alicePng, "image/png");
+    const bobMxc = await upload(bobToken, "bob-avatar.png", bobPng, "image/png");
+    const photoMxc = await upload(bobToken, "photo.png", photoPng, "image/png");
 
-    await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken, { avatar_url: aliceMxc });
-    await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken, { avatar_url: bobMxc });
+    await ask("PUT", `profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken, { avatar_url: aliceMxc });
+    await ask("PUT", `profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken, { avatar_url: bobMxc });
 
     // Create 20 filler rooms with roomMxc so bob's sidebar overflows vertically even on a
     // clean homeserver at 1280x800 (making scroll + clipped top/bottom halves deterministic).
     for (let i = 1; i <= 20; i++) {
-      const r = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-        name: `Scroll Filler ${String(i).padStart(2, "0")}`,
-        preset: "private_chat",
-        initial_state: [{ type: "m.room.avatar", state_key: "", content: { url: roomMxc } }],
-      });
-      if (r.json?.room_id) createdRooms.push(r.json.room_id);
+      createdRooms.push(await createRoom(bobToken, `Scroll Filler ${String(i).padStart(2, "0")}`, pictured(roomMxc)));
     }
 
     // Create a direct chat with alice so alice appears in bob's People list with her user
     // avatar, and send an unread message from alice so the DM appears in the rooms bar.
-    const dmRoom = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      is_direct: true,
-      preset: "trusted_private_chat",
-      invite: [aliceId],
-    });
-    const dmRoomId = dmRoom.json?.room_id;
+    const dmRoomId = await createRoom(bobToken, undefined,
+      { is_direct: true, preset: "trusted_private_chat", invite: [aliceId] });
     if (dmRoomId) {
       createdRooms.push(dmRoomId);
-      await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(dmRoomId)}/join`, aliceToken, {});
+      await joinRoom(aliceToken, dmRoomId);
       const nextDirect = { ...prevDirect, [aliceId]: [...(prevDirect[aliceId] ?? []), dmRoomId] };
-      await cs("PUT", `/_matrix/client/v3/user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken, nextDirect);
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(dmRoomId)}/send/m.room.message/av-dm-1`, aliceToken, {
+      await ask("PUT", `user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken, nextDirect);
+      await sendMessage(aliceToken, dmRoomId, {
         msgtype: "m.text",
         body: "unread ping for rooms bar",
       });
@@ -196,17 +110,11 @@ export async function avatars() {
 
     // Create a public room with alice so Continuwuity's user directory indexes alice (and
     // her avatar_url) for the People search + User info popup checks. Unlisted & deleted in finally.
-    const dirRoom = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Directory Room",
-      preset: "public_chat",
-      visibility: "public",
-      invite: [aliceId],
-      initial_state: [{ type: "m.room.avatar", state_key: "", content: { url: roomMxc } }],
-    });
-    if (dirRoom.json?.room_id) {
-      dirRoomId = dirRoom.json.room_id;
+    dirRoomId = await createRoom(bobToken, "Directory Room",
+      { ...pictured(roomMxc), preset: "public_chat", visibility: "public", invite: [aliceId] });
+    if (dirRoomId) {
       createdRooms.push(dirRoomId);
-      await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(dirRoomId)}/join`, aliceToken, {});
+      await joinRoom(aliceToken, dirRoomId);
     }
 
     // Create a room with a unique random alias (`#g<6 base36>:localhost`) and matching name
@@ -214,14 +122,14 @@ export async function avatars() {
     // partial-overlap check; retry once on `M_ROOM_IN_USE`.
     const randomBase36 = () => Math.random().toString(36).slice(2, 8).padEnd(6, "0");
     let l4Local = `g${randomBase36()}`;
-    let l4Room = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+    let l4Room = await ask("POST", "createRoom", bobToken, {
       name: `#${l4Local}:localhost`,
       preset: "private_chat",
       room_alias_name: l4Local,
     });
     if (l4Room.json?.errcode === "M_ROOM_IN_USE") {
       l4Local = `g${randomBase36()}`;
-      l4Room = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      l4Room = await ask("POST", "createRoom", bobToken, {
         name: `#${l4Local}:localhost`,
         preset: "private_chat",
         room_alias_name: l4Local,
@@ -234,15 +142,10 @@ export async function avatars() {
 
     // Create "Avatar Room" (as bob alone) with room avatar + one image message (for viewer
     // and Room picture popup checks; solo room so room.avatar_url() is unmistakably roomMxc).
-    const avRoom = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Avatar Room",
-      preset: "private_chat",
-      initial_state: [{ type: "m.room.avatar", state_key: "", content: { url: roomMxc } }],
-    });
-    const avRoomId = avRoom.json?.room_id;
+    const avRoomId = await createRoom(bobToken, "Avatar Room", pictured(roomMxc));
     if (avRoomId) {
       createdRooms.push(avRoomId);
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(avRoomId)}/send/m.room.message/av-photo-1`, bobToken, {
+      await sendMessage(bobToken, avRoomId, {
         msgtype: "m.image",
         body: "photo.png",
         url: photoMxc,
@@ -252,30 +155,7 @@ export async function avatars() {
 
     // Log in as bob in the browser (bob has far fewer pending invites than alice on the
     // shared dev homeserver so sync settles in a single pass).
-    await avPage.waitText("Log in to Matrix", 60000);
-    await avPage.clearField();
-    await avPage.type(homeserver);
-    await avPage.key("Tab", "Tab", 9);
-    await avPage.type("bob");
-    await avPage.key("Tab", "Tab", 9);
-    await avPage.type("bobpass");
-    await avPage.key("Enter", "Enter", 13);
-
-    // What bob's account puts over everything by itself (OFFERS) goes away first,
-    // or it covers the chat whose pictures are checked and takes the keys.
-    const syncedAv = await avPage.waitFor(
-      (t) => isSyncedScreen(t, false),
-      "synced session for avatars",
-      60000,
-    ) && (await afterLogin(avPage, "bob"));
-    const avSess = await avPage.eval(`(() => {
-      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
-      return { r, p: localStorage.getItem('mr.passphrase') };
-    })()`);
-    if (avSess?.r) {
-      noted.kept(avSess.r);
-    }
-    if (avSess?.p) noted.secret("passphrase", avSess.p);
+    const { loggedIn } = await logInOn(avPage, "bob", "bobpass");
 
     // Scroll the sidebar to People + Avatar Room (at top on a clean homeserver; scrolling
     // past pending Invites if any exist on a shared homeserver).
@@ -459,13 +339,13 @@ export async function avatars() {
     const ownAvatar = snap?.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
     const createdBlobs = await avPage.eval("window.__avBlobState.created.slice()");
     ok("avatars: room list <img> on blob: URL (rounded square) aligns within 1 px with zero avatar canvases",
-      syncedAv && bothInSidebar && snap.legacyCanvasCount === 0 && validBlobImg(roomAvatar) &&
+      loggedIn && bothInSidebar && snap.legacyCanvasCount === 0 && validBlobImg(roomAvatar) &&
         closeRect(roomAvatar.rect, snap.roomTile) && roomAvatar.px?.[2] > 180 &&
         createdBlobs.includes(roomAvatar.src) &&
         roomAvatar.borderRadius !== "0px" && roomAvatar.borderRadius !== "50%",
       roomAvatar ? `legacy=${snap.legacyCanvasCount} nat=${roomAvatar.naturalWidth}x${roomAvatar.naturalHeight} rect=${JSON.stringify(roomAvatar.rect)} tile=${JSON.stringify(snap.roomTile)} r=${roomAvatar.borderRadius} px=${roomAvatar.px} pe=${roomAvatar.imgPointerEvents} us=${roomAvatar.imgUserSelect} drag=${roomAvatar.draggable}` : `both=${bothInSidebar} count=${snap?.count ?? 0}`);
     ok("avatars: people list <img> on blob: URL (circular) aligns within 1 px",
-      syncedAv && bothInSidebar && snap.legacyCanvasCount === 0 && validBlobImg(peerAvatar) &&
+      loggedIn && bothInSidebar && snap.legacyCanvasCount === 0 && validBlobImg(peerAvatar) &&
         closeRect(peerAvatar.rect, snap.peerTile) && peerAvatar.px?.[0] > 180 &&
         createdBlobs.includes(peerAvatar.src) && peerAvatar.borderRadius === "50%",
       peerAvatar ? `nat=${peerAvatar.naturalWidth}x${peerAvatar.naturalHeight} rect=${JSON.stringify(peerAvatar.rect)} tile=${JSON.stringify(snap.peerTile)} r=${peerAvatar.borderRadius} px=${peerAvatar.px}` : `both=${bothInSidebar} count=${snap?.count ?? 0}`);
@@ -969,7 +849,7 @@ export async function avatars() {
     if (dmRoomId) {
       // Send a live DM message mentioning bob while #Avatar Room is open so dmRoom notifies
       // and appears in the one-pane rooms bar with alice's circular avatar.
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(dmRoomId)}/send/m.room.message/av-dm-live`, aliceToken, {
+      await sendMessage(aliceToken, dmRoomId, {
         msgtype: "m.text",
         body: "bob ping for rooms bar",
       });
@@ -1323,8 +1203,8 @@ export async function avatars() {
     const bigAvIds = [];
     const bigAvMxcs = [];
     for (const def of bigAvDefs) {
-      const png = makePng(600, 600, def.px, [240, 240, 48, 255]);
-      const mxc = await csUpload(bobToken, `${def.name.replace(/\s+/g, "-")}.png`, png);
+      const png = borderedPng(600, 600, def.px, [240, 240, 48, 255], 8);
+      const mxc = await upload(bobToken, `${def.name.replace(/\s+/g, "-")}.png`, png, "image/png");
       if (mxc) {
         bigAvMxcs.push({ ...def, mxc });
         bigAvIds.push(mxc.split("/").pop());
@@ -1384,13 +1264,9 @@ export async function avatars() {
       })()`);
       let roomsCreated = 0;
       for (const def of bigAvMxcs) {
-        const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-          name: def.name,
-          preset: "private_chat",
-          initial_state: [{ type: "m.room.avatar", state_key: "", content: { url: def.mxc } }],
-        });
-        if (created.json?.room_id) {
-          createdRooms.push(created.json.room_id);
+        const room = await createRoom(bobToken, def.name, pictured(def.mxc));
+        if (room) {
+          createdRooms.push(room);
           roomsCreated++;
         }
       }
@@ -1481,35 +1357,25 @@ export async function avatars() {
       backToLogin && avatarsAfterLogout === 0 && blobAudit?.ok && blobAudit.created >= 3 && blobAudit.unrevoked === 0,
       `reloaded=${avLoggedOut}, login=${backToLogin}, els=${avatarsAfterLogout}, blobs=${JSON.stringify(blobAudit)}`);
   } finally {
-    const aliceToken = aliceAuth?.access_token;
-    const bobToken = bobAuth?.access_token;
-    const aliceId = aliceAuth?.user_id;
-    const bobId = bobAuth?.user_id;
+    const { access_token: aliceToken, user_id: aliceId } = alice;
+    const { access_token: bobToken, user_id: bobId } = bob;
     // (An empty address takes a picture away; a request without one is refused.)
-    if (aliceToken && aliceId) {
-      await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken, { avatar_url: prevAliceAvatar ?? "" }).catch(() => {});
-      for (const roomId of createdRooms) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, aliceToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, aliceToken, {}).catch(() => {});
-      }
-      await cs("POST", "/_matrix/client/v3/logout", aliceToken, {}).catch(() => {});
+    if (aliceToken) {
+      await ask("PUT", `profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken, { avatar_url: prevAliceAvatar ?? "" }).catch(() => {});
+      await leaveAndLogOut(aliceToken, createdRooms);
     }
-    if (bobToken && bobId) {
-      await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken, { avatar_url: prevBobAvatar ?? "" }).catch(() => {});
+    if (bobToken) {
+      await ask("PUT", `profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken, { avatar_url: prevBobAvatar ?? "" }).catch(() => {});
       if (prevDirect) {
-        await cs("PUT", `/_matrix/client/v3/user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken, prevDirect).catch(() => {});
+        await ask("PUT", `user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken, prevDirect).catch(() => {});
       }
       if (dirRoomId) {
-        await cs("PUT", `/_matrix/client/v3/directory/list/room/${encodeURIComponent(dirRoomId)}`, bobToken, { visibility: "private" }).catch(() => {});
+        await ask("PUT", `directory/list/room/${encodeURIComponent(dirRoomId)}`, bobToken, { visibility: "private" }).catch(() => {});
       }
       if (l4Alias) {
-        await cs("DELETE", `/_matrix/client/v3/directory/room/${encodeURIComponent(l4Alias)}`, bobToken).catch(() => {});
+        await ask("DELETE", `directory/room/${encodeURIComponent(l4Alias)}`, bobToken).catch(() => {});
       }
-      for (const roomId of createdRooms) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
-      }
-      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+      await leaveAndLogOut(bobToken, createdRooms);
     }
     await avPage.close().catch(() => {});
   }

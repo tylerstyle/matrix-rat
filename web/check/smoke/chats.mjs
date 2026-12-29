@@ -6,7 +6,8 @@ import { expectedFailures, networkUrls } from "./driver/network.mjs";
 import { eventListeners, waitEvent } from "./driver/devtools.mjs";
 import { CLOSE_WATCHER_SPY } from "./driver/page.mjs";
 import { afterLogin, isSyncedScreen } from "./driver/login.mjs";
-import { throwaway } from "./driver/accounts.mjs";
+import { ask, createRoom, sendMessage } from "./driver/server.mjs";
+import { need, throwaway } from "./driver/accounts.mjs";
 
 // --- A new chat -------------------------------------------------------------------
 // What is typed while the server still makes the chat goes on in that chat's message box,
@@ -14,7 +15,7 @@ import { throwaway } from "./driver/accounts.mjs";
 // to `createRoom` is held back here; the first time it is an error.
 export async function newChat() {
   const its = throwaway("nc");
-  const { mark, api, need } = its;
+  const { mark } = its;
   const sentCount = () =>
     networkUrls.filter((url) => /\/rooms\/[^/]+\/send\/m\.room\.(message|encrypted)\//.test(url)).length;
   // The page's field that has the focus.
@@ -129,9 +130,7 @@ export async function newChat() {
     const all = (seen) => Object.values(seen).every(Boolean);
     let seen = {};
     try {
-      const lobby = need("a room", await api("POST", "createRoom", a.access_token,
-        { name: "New Chat Lobby", preset: "private_chat" })).json.room_id;
-      noted.named("room", lobby);
+      const lobby = await createRoom(a.access_token, "New Chat Lobby");
       await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CLOSE_WATCHER_SPY });
       await its.loginOnPhone(page, a);
       seen.synced = (await page.waitFor((t) => isSyncedScreen(t, true), "the new-chat login", 60000)) &&
@@ -231,7 +230,7 @@ export async function newChat() {
       const text = `Hello Bob\nare you the ${word}\n`;
       seen.inTheBox = box.id === "field-text" && box.value === text;
       seen.keyboardStayed = (await page.eval("window.__ncBlurs")) === 0;
-      const rooms = await api("GET", "joined_rooms", a.access_token);
+      const rooms = await ask("GET", "joined_rooms", a.access_token);
       roomId = (rooms.json?.joined_rooms ?? []).find((id) => id !== lobby) ?? "";
       noted.named("room", roomId);
       await sleep(1500);
@@ -363,14 +362,8 @@ export async function firstRoom() {
     const a = await its.register("a");
     // As many rooms as an answer holds, each with some messages; the last one has the newest.
     const ids = [];
-    for (let i = 0; i < 24; i++) {
-      const made = its.need(`room ${i}`, await its.api("POST", "createRoom", a.access_token,
-        { name: `Chip ${i}`, preset: "private_chat" }));
-      ids.push(made.json.room_id);
-    }
-    noted.named("room", ...ids);
-    const say = async (id, n) => its.need(`message ${n}`, await its.api("PUT",
-      `rooms/${encodeURIComponent(id)}/send/m.room.message/m${n}`, a.access_token,
+    for (let i = 0; i < 24; i++) ids.push(await createRoom(a.access_token, `Chip ${i}`));
+    const say = async (id, n) => need(`message ${n}`, await sendMessage(a.access_token, id,
       { msgtype: "m.text", body: `message ${n}, with a few more words, so that it takes two lines on a phone` }));
     for (let n = 0; n < 12; n++) await Promise.all(ids.map((id) => say(id, n)));
     await say(ids.at(-1), 99);

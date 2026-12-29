@@ -8,8 +8,10 @@ import { join } from "node:path";
 import { consoleLines, info, knownParts, noted, ok, only, sessionUrl, sleep, watch } from "./driver/run.mjs";
 import { eventListeners, waitEvent } from "./driver/devtools.mjs";
 import { Page } from "./driver/page.mjs";
-import { afterStart, isSyncedScreen } from "./driver/login.mjs";
-import { askServer, claimKey, logInOn, newAccount, useUpSpareKeys } from "./driver/accounts.mjs";
+import { afterStart, isSyncedScreen, logInOn } from "./driver/login.mjs";
+import { createRoom, ENCRYPTED, joinRoom, leaveForGood, newestEvents, sendMessage } from "./driver/server.mjs";
+import { claimKey, endAccount, leaveAndLogOut, logInAtServer, newAccount, useUpSpareKeys } from "./driver/accounts.mjs";
+import { attachFiles, openRoomOn } from "./driver/chat.mjs";
 
 // Put into a page before its own scripts, with a binding `__raceNow`: tells when the page is
 // at one of the moments of the store race (below), and stays there until it is frozen.
@@ -145,14 +147,6 @@ const wouldAsk = (page) => page.eval(`(() => {
   window.dispatchEvent(leaving);
   return leaving.defaultPrevented;
 })()`);
-async function openRoomBy(page, name) {
-  await page.key("k", "KeyK", 75, 2);
-  await page.type(name.toLowerCase());
-  if (await page.waitFor((t) => t.split("\n").slice(2).some((l) => l.slice(0, 28).includes(name)), `${name} in the list`, 30000)) {
-    await page.key("Enter", "Enter", 13);
-  }
-  return page.waitFor((t) => t.split("\n")[0].includes(name), `the room ${name}`, 15000);
-}
 // Whether `said` is in the composer, and not among the messages above it.
 const isWritten = (screen, said) => {
   const [above, below] = screen.split("3 Message");
@@ -166,9 +160,8 @@ export async function wake() {
   const user = `wake_tab_${run}`;
   const own = await newAccount(user, password);
   const sender = await newAccount(`wake_by_${run}`, password);
-  const room = (await askServer(sender.token, "POST", "createRoom", { name: "Wake", preset: "private_chat", invite: [own.id] })).json?.room_id ?? "";
-  noted.named("room", room);
-  await askServer(own.token, "POST", `join/${encodeURIComponent(room)}`, {});
+  const room = await createRoom(sender.access_token, "Wake", { invite: [own.user_id] });
+  await joinRoom(own.access_token, room);
   const tab = await Page.open("wake", null);
   const dir = mkdtempSync(join(tmpdir(), "mr-wake-"));
   writeFileSync(join(dir, "wake-notes.txt"), "notes");
@@ -179,13 +172,13 @@ export async function wake() {
     await tab.cmd("Page.addScriptToEvaluateOnNewDocument", { source: RACE });
     await tab.navigate(sessionUrl);
     const { loggedIn, record } = await logInOn(tab, user, password);
-    const opened = await openRoomBy(tab, "Wake");
-    await useUpSpareKeys(sender.token, record);
+    const opened = await openRoomOn(tab, "Wake");
+    await useUpSpareKeys(sender.access_token, record);
     let sent = 0;
     const news = async () => {
-      await claimKey(sender.token, record);
+      await claimKey(sender.access_token, record);
       sent += 1;
-      await askServer(sender.token, "PUT", `rooms/${encodeURIComponent(room)}/send/m.room.message/wake_${run}_${sent}`, { msgtype: "m.text", body: `news-${sent}` });
+      await sendMessage(sender.access_token, room, { msgtype: "m.text", body: `news-${sent}` });
     };
     // In the background as a real tab: another one of its window lies over it.
     over = await Page.open("wake-over", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800, "dark", tab.browserContextId, false);
@@ -247,11 +240,8 @@ export async function wake() {
       return tab.waitFor((t) => isSyncedScreen(t) && t.split("\n")[0].includes("Wake"), what, 30000);
     };
     const pickFile = async () => {
-      const chosen = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === tab.sessionId, 15000).catch(() => null);
-      await tab.key("a", "KeyA", 65, 1);
-      const chooser = await chosen;
-      if (chooser) await tab.cmd("DOM.setFileInputFiles", { backendNodeId: chooser.backendNodeId, files: [join(dir, "wake-notes.txt")] });
-      return !!chooser && (await tab.waitFor((t) => t.includes("wake-notes.txt") && t.includes("✕"), "the picked file", 10000));
+      return (await attachFiles(tab, [join(dir, "wake-notes.txt")])) &&
+        tab.waitFor((t) => t.includes("wake-notes.txt") && t.includes("✕"), "the picked file", 10000);
     };
     const askedBefore = await wouldAsk(tab);
 
@@ -307,7 +297,7 @@ export async function wake() {
       await tab.type("Start a direct chat");
       await tab.key("Enter", "Enter", 13);
       await tab.waitText("User ID", 10000);
-      await tab.type(`@nobody_${run}:${own.id.split(":").slice(1).join(":")}`);
+      await tab.type(`@nobody_${run}:${own.user_id.split(":").slice(1).join(":")}`);
       await tab.key("Enter", "Enter", 13);
       for (let n = 0; n < 100 && making.length === 0; n++) await sleep(100);
       await tab.type("begun for you");
@@ -414,10 +404,7 @@ export async function wake() {
     if (over) await over.close().catch(() => {});
     await tab.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
-    for (const { token } of [own, sender]) {
-      await askServer(token, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
-      await askServer(token, "POST", "logout/all", {}).catch(() => {});
-    }
+    for (const { access_token: token } of [own, sender]) await endAccount(token, [room]);
   }
 }
 
@@ -442,15 +429,7 @@ export const raceRuns = ["store-race", "store-race-ungated"].flatMap((part) => {
 });
 export async function storeRace() {
   const TRIES = 10;
-  const call = async (...asked) => (await askServer(...asked)).json;
-  const loginOf = async (user) => {
-    const answer = await call("", "POST", "login", { type: "m.login.password",
-      identifier: { type: "m.id.user", user }, password: `${user}pass`, initial_device_display_name: "smoke store-race" });
-    noted.secret("token", answer?.access_token);
-    return answer?.access_token ?? "";
-  };
-  noted.secret("password", "bobpass", "alicepass");
-  const alice = await loginOf("alice");
+  const { access_token: alice } = await logInAtServer("alice", "alicepass", "smoke store-race");
   const tabA = await Page.open("race-a", null, 1280, 800);
   const context = tabA.browserContextId;
   let reader = null;
@@ -472,17 +451,14 @@ export async function storeRace() {
     await loadA(raceRuns[0].gated);
     const { loggedIn, record } = await logInOn(tabA, "bob", "bobpass");
     bob = record.tokens.access;
-    room = (await call(bob, "POST", "createRoom", { name: "Race", preset: "private_chat" }))?.room_id ?? "";
-    noted.named("room", room);
+    room = await createRoom(bob, "Race");
     // A page of the origin that runs nothing of the app's.
     reader = await Page.open("race-reader", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800, "dark", context, false);
     await useUpSpareKeys(alice, record);
     // Something for the sync to bring, and a one-time key less on the server.
-    let sent = 0;
     const news = async () => {
       await claimKey(alice, record);
-      sent += 1;
-      await call(bob, "PUT", `rooms/${encodeURIComponent(room)}/send/m.room.message/race_${Date.now()}_${sent}`, { msgtype: "m.text", body: "news" });
+      await sendMessage(bob, room, { msgtype: "m.text", body: "news" });
     };
     await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
     await reader.cmd("Page.bringToFront");
@@ -537,11 +513,8 @@ export async function storeRace() {
     watch("store-race, the end");
     await tabA.close().catch(() => {});
     if (reader) await reader.close().catch(() => {});
-    if (room) {
-      await call(bob, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
-      await call(bob, "POST", `rooms/${encodeURIComponent(room)}/forget`, {}).catch(() => {});
-    }
-    for (const token of [bob, alice]) if (token) await call(token, "POST", "logout", {}).catch(() => {});
+    await leaveAndLogOut(bob, [room]);
+    await leaveAndLogOut(alice);
   }
 }
 
@@ -739,9 +712,8 @@ export async function wakeCount() {
     const label = ended ? `${name}-ended` : name;
     const user = `wake_${label.replaceAll("-", "_")}_${run}`;
     const own = await newAccount(user, password);
-    const room = (await askServer(sender.token, "POST", "createRoom", { name: "Wake", preset: "private_chat", invite: [own.id] })).json?.room_id ?? "";
-    noted.named("room", room);
-    await askServer(own.token, "POST", `join/${encodeURIComponent(room)}`, {});
+    const room = await createRoom(sender.access_token, "Wake", { invite: [own.user_id] });
+    await joinRoom(own.access_token, room);
     const page = await Page.open(`wake-${label}`, null, 1280, 800);
     let spacer = null;
     try {
@@ -753,12 +725,12 @@ export async function wakeCount() {
         await page.size(390, 844, true);
         await page.cmd("Emulation.setCPUThrottlingRate", { rate: 4 });
       }
-      await useUpSpareKeys(sender.token, record);
+      await useUpSpareKeys(sender.access_token, record);
       let sent = 0;
       const tell = async () => {
-        await claimKey(sender.token, record);
+        await claimKey(sender.access_token, record);
         sent += 1;
-        await askServer(sender.token, "PUT", `rooms/${encodeURIComponent(room)}/send/m.room.message/wake_${run}_${sent}`, { msgtype: "m.text", body: `news ${sent}` });
+        await sendMessage(sender.access_token, room, { msgtype: "m.text", body: `news ${sent}` });
       };
       const calm = async () => {
         for (let n = 0; n < 300; n++) {
@@ -826,8 +798,8 @@ export async function wakeCount() {
     } finally {
       if (spacer) await spacer.close().catch(() => {});
       await page.close().catch(() => {});
-      for (const { token } of [own, sender]) await askServer(token, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
-      await askServer(own.token, "POST", "logout/all", {}).catch(() => {});
+      await leaveForGood(sender.access_token, [room]);
+      await endAccount(own.access_token, [room]);
     }
   };
   // One after the other: they share the check's one watch, and the slowed phone its processor.
@@ -837,7 +809,7 @@ export async function wakeCount() {
         ok(`wake-count ${name}${ended ? "-ended" : ""}: ran to its end`, false, String(e?.message ?? e).slice(0, 80)));
     }
   }
-  await askServer(sender.token, "POST", "logout", {});
+  await leaveAndLogOut(sender.access_token);
 }
 
 // --- 12. Opt-in (SMOKE_ONLY=wake-again, wake-again-sync or wake-again-send): what a reload after a refused write keeps ---
@@ -913,10 +885,10 @@ export async function wakeAgain() {
   const friendName = `again_friend_${run}`;
   const own = await newAccount(user, password);
   const friendOwn = await newAccount(friendName, password);
-  const room = (await askServer(friendOwn.token, "POST", "createRoom", { name: "Again", preset: "private_chat", invite: [own.id],
-    initial_state: [{ type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2", rotation_period_msgs: 1 } }] })).json?.room_id ?? "";
-  noted.named("room", room);
-  await askServer(own.token, "POST", `join/${encodeURIComponent(room)}`, {});
+  const [encryption] = ENCRYPTED.initial_state;
+  const room = await createRoom(friendOwn.access_token, "Again", { invite: [own.user_id],
+    initial_state: [{ ...encryption, content: { ...encryption.content, rotation_period_msgs: 1 } }] });
+  await joinRoom(own.access_token, room);
   const page = await Page.open("again", null);
   const friend = await Page.open("again-friend", null);
   let over = null;
@@ -928,8 +900,8 @@ export async function wakeAgain() {
     await friend.navigate(sessionUrl);
     const friendIn = await logInOn(friend, friendName, password);
     // The logins of the check's own would get every key too.
-    for (const { token } of [own, friendOwn]) await askServer(token, "POST", "logout", {});
-    const ready = loggedIn && friendIn.loggedIn && (await openRoomBy(page, "Again")) && (await openRoomBy(friend, "Again"));
+    for (const { access_token: token } of [own, friendOwn]) await leaveAndLogOut(token);
+    const ready = loggedIn && friendIn.loggedIn && (await openRoomOn(page, "Again")) && (await openRoomOn(friend, "Again"));
     const by = friendIn.record.tokens.access;
     await useUpSpareKeys(by, record);
     const composer = async (of) => {
@@ -1001,10 +973,9 @@ export async function wakeAgain() {
     // How many events of this account came to the room since the last time this was asked.
     const inRoom = new Set();
     const newInRoom = async () => {
-      const { json } = await askServer(by, "GET", `rooms/${encodeURIComponent(room)}/messages?dir=b&limit=100`);
       const known = inRoom.size;
-      for (const { type, sender, event_id: id } of json?.chunk ?? []) {
-        if (type === "m.room.encrypted" && sender === own.id) inRoom.add(id);
+      for (const { type, sender, event_id: id } of await newestEvents(by, room, 100)) {
+        if (type === "m.room.encrypted" && sender === own.user_id) inRoom.add(id);
       }
       return inRoom.size - known;
     };
@@ -1110,12 +1081,8 @@ export async function wakeAgain() {
     await page.close().catch(() => {});
     await friend.close().catch(() => {});
     for (const name of [user, friendName]) {
-      const login = { type: "m.login.password", identifier: { type: "m.id.user", user: name }, password };
-      const { json } = await askServer("", "POST", "login", login).catch(() => ({ json: null }));
-      if (!json?.access_token) continue;
-      noted.secret("token", json.access_token);
-      await askServer(json.access_token, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
-      await askServer(json.access_token, "POST", "logout/all", {}).catch(() => {});
+      const { access_token: token } = await logInAtServer(name, password, "smoke wake-again's end").catch(() => ({}));
+      if (token) await endAccount(token, [room]);
     }
   }
 }

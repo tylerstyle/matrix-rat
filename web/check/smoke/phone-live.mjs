@@ -1,49 +1,31 @@
 // A phone with real accounts, three of them: login, the find bar, emoji, sessions, addresses,
 // verification. A phone in the demo is in touch.mjs, text-field.mjs and typing.mjs.
 
-import { deflateSync } from "node:zlib";
 import { info, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { expectedFailures, networkUrls } from "./driver/network.mjs";
 import { eventListeners } from "./driver/devtools.mjs";
 import { GRID, Page } from "./driver/page.mjs";
-import { isSyncedScreen, putAwayKeyPages, putAwayOffers, WINDOW_READ } from "./driver/login.mjs";
+import { fillInLogin, isSyncedScreen, KEPT, keptBy, putAwayOffers, WINDOW_READ } from "./driver/login.mjs";
+import { ask, createRoom, joinRoom, sendMessage, upload } from "./driver/server.mjs";
+import { leaveAndLogOut, logInAtServer, newAccount } from "./driver/accounts.mjs";
+import { switchToRoom } from "./driver/chat.mjs";
+import { borderedPng, gif } from "./driver/images.mjs";
+import { setUpRecoveryOn } from "./driver/recovery.mjs";
 
 // --- Phone live suite (A2.3: F1, F2, F3, F4, F5, F6, F7, F9, F11, F12, F14, F16, R2, R3, R4, R7, R8) ---
 // Omitted here: F8 (scheme), F10 (picture-metadata), F13 (field), F15 (withdrawn), R1/R5 (intended), R6 (deferred to 1.9.1).
 
 export async function phoneLive() {
-  const homeserver = new URL(sessionUrl).origin;
-  const regToken = process.env.MATRIX_RAT_TEST_REG_TOKEN || "devtoken";
   const runTag = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const aUser = `ph_a_${runTag}`;
   const bUser = `ph_b_${runTag}`;
   const cUser = `ph_c_${runTag}`;
   const phPass = `ph_${runTag}_pw9`;
   const phAliasLocal = `ph-al-${runTag}`;
-  noted.secret("password", phPass);
-  noted.named("user", aUser, bUser, cUser);
   noted.named("room", phAliasLocal);
 
   let nextTouchId = 500;
   const touchId = () => nextTouchId++;
-
-  const cs = async (method, path, token, body, contentType = "application/json") => {
-    const headers = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (body !== undefined && body !== null) headers["Content-Type"] = contentType;
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body === undefined || body === null
-        ? undefined
-        : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
-      signal: AbortSignal.timeout(15000),
-    });
-    const text = await res.text();
-    let json = null;
-    try { json = text ? JSON.parse(text) : null; } catch {}
-    return { ok: res.ok, status: res.status, json, text };
-  };
 
   const setPhoneMetrics = async (page, width, height) => {
     await page.cmd("Emulation.setTouchEmulationEnabled", {
@@ -91,206 +73,15 @@ export async function phoneLive() {
     return null;
   };
 
-  const crc32 = (buf) => {
-    let c = 0xffffffff;
-    for (const byte of buf) {
-      c ^= byte;
-      for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
-    }
-    return (c ^ 0xffffffff) >>> 0;
-  };
-  const pngChunk = (type, data) => {
-    const len = Buffer.alloc(4);
-    len.writeUInt32BE(data.length, 0);
-    const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
-    const crc = Buffer.alloc(4);
-    crc.writeUInt32BE(crc32(body), 0);
-    return Buffer.concat([len, body, crc]);
-  };
-  const makeSolidPng = (w, h, rgba) => {
-    const ihdr = Buffer.alloc(13);
-    ihdr.writeUInt32BE(w, 0);
-    ihdr.writeUInt32BE(h, 4);
-    ihdr[8] = 8; ihdr[9] = 6;
-    const raw = Buffer.alloc(h * (1 + w * 4));
-    for (let y = 0; y < h; y++) {
-      const row = y * (1 + w * 4);
-      for (let x = 0; x < w; x++) {
-        const px = row + 1 + x * 4;
-        const border = x < 4 || y < 4 || x >= w - 4 || y >= h - 4;
-        const c = border ? [240, 200, 64, 255] : rgba;
-        raw[px] = c[0]; raw[px + 1] = c[1]; raw[px + 2] = c[2]; raw[px + 3] = c[3];
-      }
-    }
-    return Buffer.concat([
-      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-      pngChunk("IHDR", ihdr),
-      pngChunk("IDAT", deflateSync(raw)),
-      pngChunk("IEND", Buffer.alloc(0)),
-    ]);
-  };
-  const makeAnimatedGif = (w, h, colors) => {
-    const hdr = Buffer.alloc(25);
-    hdr.write("GIF89a", 0, "ascii");
-    hdr.writeUInt16LE(w, 6);
-    hdr.writeUInt16LE(h, 8);
-    hdr[10] = 0x81; // global color table, 4 entries
-    for (let i = 0; i < 4; i++) {
-      const [r, g, b] = colors[i] ?? [0, 0, 0];
-      hdr[13 + i * 3] = r;
-      hdr[14 + i * 3] = g;
-      hdr[15 + i * 3] = b;
-    }
-    const parts = [hdr];
-    for (let f = 0; f < 2; f++) {
-      const gce = Buffer.from([0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00]);
-      const imgDesc = Buffer.alloc(11);
-      imgDesc[0] = 0x2c;
-      imgDesc.writeUInt16LE(w, 5);
-      imgDesc.writeUInt16LE(h, 7);
-      imgDesc[10] = 0x02;
-      let bitBuf = 0;
-      let bitCnt = 0;
-      const stream = [];
-      const emit = (code) => {
-        bitBuf |= (code & 0x7) << bitCnt;
-        bitCnt += 3;
-        while (bitCnt >= 8) {
-          stream.push(bitBuf & 0xff);
-          bitBuf >>= 8;
-          bitCnt -= 8;
-        }
-      };
-      const pix = f === 0 ? 1 : 2;
-      emit(4);
-      for (let i = 0; i < w * h; i++) {
-        emit(pix);
-        if ((i + 1) % 2 === 0) emit(4);
-      }
-      emit(5);
-      if (bitCnt > 0) stream.push(bitBuf & 0xff);
-      parts.push(gce, imgDesc);
-      for (let off = 0; off < stream.length; off += 255) {
-        const slice = stream.slice(off, off + 255);
-        parts.push(Buffer.from([slice.length]), Buffer.from(slice));
-      }
-      parts.push(Buffer.from([0x00]));
-    }
-    parts.push(Buffer.from([0x3b]));
-    return Buffer.concat(parts);
-  };
-
-  const registerAndLogin = async (user, password, deviceName) => {
-    const body = { username: user, password, inhibit_login: true };
-    let reg = await cs("POST", "/_matrix/client/v3/register", null, body);
-    if (reg.status === 401 && reg.json?.session) {
-      body.auth = { type: "m.login.registration_token", token: regToken, session: reg.json.session };
-      reg = await cs("POST", "/_matrix/client/v3/register", null, body);
-    }
-    if (!reg.ok) return null;
-    const login = await cs("POST", "/_matrix/client/v3/login", null, {
-      type: "m.login.password",
-      identifier: { type: "m.id.user", user },
-      password,
-      initial_device_display_name: deviceName,
-    });
-    const auth = login.json;
-    noted.answered(auth);
-    return auth;
-  };
-
-  const readKept = async (page) => {
-    const kept = await page.eval(`(() => {
-      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
-      return { r, p: localStorage.getItem('mr.passphrase') };
-    })()`);
-    if (kept?.r) {
-      noted.kept(kept.r);
-    }
-    if (kept?.p) noted.secret("passphrase", kept.p);
-    return kept?.r ?? null;
-  };
-
   const loginViaUi = async (page, user, password, requireRooms = true) => {
     await page.navigate(sessionUrl);
-    await page.waitText("Log in to Matrix", 60000);
-    await page.clearField();
-    await page.type(homeserver);
-    await page.key("Tab", "Tab", 9);
-    await page.type(user);
-    await page.key("Tab", "Tab", 9);
-    await page.type(password);
-    await page.key("Enter", "Enter", 13);
+    await fillInLogin(page, user, password);
     const synced = await page.waitFor((t) => isSyncedScreen(t, requireRooms), `synced session for ${page.name}`, 60000);
-    const rec = await readKept(page);
-    return { synced, rec };
-  };
-
-  const setUpRecoveryOn = async (page, password, useTouch = false) => {
-    const offered = await page.waitText("Set up recovery", 25000);
-    if (!offered) return { ok: false, key: null, why: "no Set up recovery offer" };
-    await sleep(1000);
-    await page.key("Enter", "Enter", 13);
-    const next = await page.waitFor(
-      (t) => t.includes("Your recovery key") || t.includes("account password"),
-      "UIAA password or recovery key",
-      30000,
-    );
-    if (!next) return { ok: false, key: null, why: "timed out after Set up" };
-    let t = await page.text();
-    if (t.includes("account password")) {
-      await sleep(900);
-      await page.type(password);
-      await page.key("Enter", "Enter", 13);
-      const gotKey = await page.waitText("Your recovery key", 30000);
-      if (!gotKey) return { ok: false, key: null, why: "timed out after password" };
-      t = await page.text();
-    }
-    const flat = t.replace(/[│╭╮╰╯─]/g, " ").replace(/\s+/g, " ");
-    const m = /\b(Es[1-9A-HJ-NP-Za-km-z]{2}(?:\s+[1-9A-HJ-NP-Za-km-z]{4}){11})\b/.exec(flat);
-    const key = m ? m[1] : null;
-    if (key) {
-      noted.recoveryKey(key);
-    }
-    await sleep(1300);
-    const savedBtn = await findCenter(page, "I've saved it");
-    if (savedBtn) {
-      if (useTouch) await page.tap(savedBtn[0], savedBtn[1], touchId());
-      else await page.click(savedBtn[0], savedBtn[1]);
-    } else {
-      await page.key("Tab", "Tab", 9);
-      await page.key("Tab", "Tab", 9);
-      await page.key("Enter", "Enter", 13);
-    }
-    const closedKey = await page.waitGone("Your recovery key", 10000);
-    const after = await putAwayKeyPages(page, homeserver);
-    return { ok: !!key && closedKey && after === "ok", key, why: key ? (closedKey ? after : "key dialog stayed open") : "key not parsed" };
+    return { synced, rec: await keptBy(page) };
   };
 
   const hasRoomHeader = (t, roomName) =>
     t.split("\n").slice(0, 3).some((l) => l.includes(roomName));
-
-  const openRoomOn = async (page, roomName) => {
-    await page.key("k", "KeyK", 75, 2);
-    await sleep(80);
-    await page.type(roomName.toLowerCase());
-    const listed = await page.waitFor(
-      (t) => t.split("\n").slice(1).some((l) => l.toLowerCase().includes(roomName.toLowerCase())),
-      `filtered ${roomName}`,
-      30000,
-    );
-    if (!listed) return false;
-    await page.key("Enter", "Enter", 13);
-    const opened = await page.waitFor(
-      (t) => hasRoomHeader(t, roomName),
-      `${roomName} header`,
-      15000,
-    );
-    await page.key("k", "KeyK", 75, 2);
-    await page.key("Escape", "Escape", 27);
-    await sleep(100);
-    return opened;
-  };
 
   const openPaletteAndPick = async (page, query, expectLabel, useBar = true) => {
     if (useBar) {
@@ -366,53 +157,29 @@ export async function phoneLive() {
   const R_BETA = "Phone Beta";
   const R_CLOBBY = "C Lobby";
 
-  let aTmp = null;
-  let bTmp = null;
-  let cTmp = null;
-  let spareAuth = null;
-  let alphaId = null;
-  let betaId = null;
-  let cLobbyId = null;
+  let [aTmp, bTmp, cTmp, spare] = [{}, {}, {}, {}];
+  let [alphaId, betaId, cLobbyId] = ["", "", ""];
   let aPage = null;
   let cPage = null;
   let dPage = null;
 
   try {
-    aTmp = await registerAndLogin(aUser, phPass, "smoke phone setup A");
-    bTmp = await registerAndLogin(bUser, phPass, "smoke phone setup B");
-    cTmp = await registerAndLogin(cUser, phPass, "smoke phone setup C");
+    aTmp = await newAccount(aUser, phPass, "smoke phone setup A");
+    bTmp = await newAccount(bUser, phPass, "smoke phone setup B");
+    cTmp = await newAccount(cUser, phPass, "smoke phone setup C");
 
     // Pre-create Room 2 ("Phone Beta") first, then Room 1 ("Phone Alpha") with a newer
     // message from ph_b so "Phone Alpha" sorts above "Phone Beta".
-    betaId = (await cs("POST", "/_matrix/client/v3/createRoom", aTmp?.access_token, {
-      name: R_BETA,
-      preset: "private_chat",
-    }))?.json?.room_id ?? null;
-    if (betaId) {
-      noted.named("room", betaId);
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(betaId)}/send/m.room.message/ph-b0`,
-        aTmp.access_token, { msgtype: "m.text", body: "beta ready" });
-    }
-    alphaId = (await cs("POST", "/_matrix/client/v3/createRoom", aTmp?.access_token, {
-      name: R_ALPHA,
-      preset: "private_chat",
-      invite: bTmp?.user_id ? [bTmp.user_id] : [],
-    }))?.json?.room_id ?? null;
-    if (alphaId) {
-      noted.named("room", alphaId);
-      await cs("POST", `/_matrix/client/v3/join/${encodeURIComponent(alphaId)}`, bTmp?.access_token, {});
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(alphaId)}/send/m.room.message/ph-a0`,
-        bTmp.access_token, { msgtype: "m.text", body: "alpha latest" });
-    }
-    cLobbyId = (await cs("POST", "/_matrix/client/v3/createRoom", cTmp?.access_token, {
-      name: R_CLOBBY,
-      preset: "private_chat",
-    }))?.json?.room_id ?? null;
-    if (cLobbyId) noted.named("room", cLobbyId);
+    betaId = await createRoom(aTmp.access_token, R_BETA);
+    await sendMessage(aTmp.access_token, betaId, { msgtype: "m.text", body: "beta ready" });
+    alphaId = await createRoom(aTmp.access_token, R_ALPHA, { invite: [bTmp.user_id] });
+    await joinRoom(bTmp.access_token, alphaId);
+    await sendMessage(bTmp.access_token, alphaId, { msgtype: "m.text", body: "alpha latest" });
+    cLobbyId = await createRoom(cTmp.access_token, R_CLOBBY);
 
-    const setupOk = !!(aTmp?.access_token && bTmp?.access_token && cTmp?.access_token && alphaId && betaId && cLobbyId);
+    const setupOk = !!(alphaId && betaId && cLobbyId);
     ok("phone-live setup: three throwaway accounts and isolated rooms created", setupOk,
-      `a=${!!aTmp?.access_token}, b=${!!bTmp?.access_token}, c=${!!cTmp?.access_token}, rooms=${!!alphaId}/${!!betaId}/${!!cLobbyId}`);
+      `rooms=${!!alphaId}/${!!betaId}/${!!cLobbyId}`);
 
     // --- 1. R3: Cancelled in-flight login sends automatic logout and saves no session ---
     const r3Page = await Page.open("phone-r3-cancel", null, 390, 844);
@@ -476,13 +243,7 @@ export async function phoneLive() {
       await r3Page.cmd("Fetch.enable", {
         patterns: [{ urlPattern: "*/_matrix/client/v3/login*", requestStage: "Request" }],
       });
-      await r3Page.clearField();
-      await r3Page.type(homeserver);
-      await r3Page.key("Tab", "Tab", 9);
-      await r3Page.type(aUser);
-      await r3Page.key("Tab", "Tab", 9);
-      await r3Page.type(phPass);
-      await r3Page.key("Enter", "Enter", 13);
+      await fillInLogin(r3Page, aUser, phPass);
       const captured = await pollEval(() => !!r3PausedId, 20000, 50);
       await sleep(100);
       // Cancel in-flight login with Esc.
@@ -507,19 +268,13 @@ export async function phoneLive() {
         } catch {}
       }
       await sleep(300);
-      const r3Kept = await r3Page.eval("({ s: localStorage.getItem('mr.session'), p: localStorage.getItem('mr.passphrase') })");
-      if (r3Kept?.s) {
-        try {
-          const parsed = JSON.parse(r3Kept.s);
-          noted.kept(parsed);
-        } catch {}
-      }
-      if (r3Kept?.p) noted.secret("passphrase", r3Kept.p);
+      await keptBy(r3Page);
+      const r3Saved = (await r3Page.eval(KEPT)).record;
       const r3Text = await r3Page.text();
       ok("phone-live R3: cancelling in-flight login frees form immediately, auto-logs out server session, and saves nothing",
         !!captured && !!formBack && !!sawLogout && r3LogoutStatus === 200 &&
-        r3Kept?.s === null && r3Text.includes("Log in to Matrix"),
-        `captured=${!!captured}, formBack=${!!formBack}, logoutStatus=${r3LogoutStatus}, saved=${r3Kept?.s !== null}`);
+        !r3Saved && r3Text.includes("Log in to Matrix"),
+        `captured=${!!captured}, formBack=${!!formBack}, logoutStatus=${r3LogoutStatus}, saved=${r3Saved}`);
     } finally {
       for (const entry of [r3FetchEntry, r3ReqEntry, r3RespEntry]) {
         if (!entry) continue;
@@ -537,12 +292,12 @@ export async function phoneLive() {
     await setPhoneMetrics(aPage, 390, 844);
     const aLogin = await loginViaUi(aPage, aUser, phPass, true);
     const aSyncText = await aPage.text();
-    const aRecSetup = await setUpRecoveryOn(aPage, phPass, true);
+    const aRecSetup = await setUpRecoveryOn(aPage, phPass, (x, y) => aPage.tap(x, y, touchId()));
 
     // Open "Phone Beta" (older / non-topmost), type a draft, reload while watching every
     // frame for a "No rooms yet." flash between splash and "Connecting…" (F9), and verify
     // "Phone Beta" + draft survive reload (F16).
-    const betaOpened = await openRoomOn(aPage, R_BETA);
+    const betaOpened = await switchToRoom(aPage, R_BETA);
     const draft = `ph-draft-${runTag}`;
     await focusComposer(aPage, true);
     await aPage.type(draft);
@@ -604,7 +359,7 @@ export async function phoneLive() {
     // --- 3. F2 + R4: Find bar -> Command palette (☰ & Ctrl-P) + "Find a room" focus ---
     info("phone-live: step 3 (F2/R4)");
     await aPage.cmd("Page.bringToFront");
-    const alphaOpened = await openRoomOn(aPage, R_ALPHA);
+    const alphaOpened = await switchToRoom(aPage, R_ALPHA);
     await aPage.key("f", "KeyF", 70, 2);
     const findOpen1 = await aPage.waitFor(
       (t) => t.includes(" Find ") && t.includes("⌕"),
@@ -652,22 +407,14 @@ export async function phoneLive() {
       const uncomposed = (txt) => single > 0 && /[\\u{1F3FB}-\\u{1F3FF}]/u.test(txt) && !txt.includes('\\u{200D}')
         && pen.measureText(txt).width > single * 1.5;`;
     info("phone-live: step 4 (F3/F4/F5/F11/F12)");
-    const photoPng = makeSolidPng(64, 64, [36, 130, 224, 255]);
-    const photoUp = await cs(
-      "POST", "/_matrix/media/v3/upload?filename=phone_photo.png", bTmp.access_token, photoPng, "image/png",
-    );
-    const photoMxc = photoUp.json?.content_uri ?? null;
-    if (photoMxc) noted.named("medium", photoMxc.replace(/^mxc:\/\/[^/]+\//, ""));
-    const photoSend = photoMxc ? await cs(
-      "PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(alphaId)}/send/m.room.message/ph-img1`,
-      bTmp.access_token,
-      {
-        msgtype: "m.image",
-        body: "phone_photo.png",
-        url: photoMxc,
-        info: { w: 64, h: 64, mimetype: "image/png", size: photoPng.length },
-      },
-    ) : { ok: false };
+    const photoPng = borderedPng(64, 64, [36, 130, 224, 255], [240, 200, 64, 255]);
+    const photoMxc = await upload(bTmp.access_token, "phone_photo.png", photoPng, "image/png");
+    const photoSend = photoMxc ? await sendMessage(bTmp.access_token, alphaId, {
+      msgtype: "m.image",
+      body: "phone_photo.png",
+      url: photoMxc,
+      info: { w: 64, h: 64, mimetype: "image/png", size: photoPng.length },
+    }) : { ok: false };
     const photoCanvasReady = await pollEval(() => aPage.eval(`(() => {
       return [...document.querySelectorAll('#avatars canvas.mr-picture')]
         .some((c) => !c.classList.contains('mr-picture-viewer') && !c.hidden && c.width > 0 && c.height > 0);
@@ -824,26 +571,15 @@ export async function phoneLive() {
 
     // --- 5. F6 + F7: Live big emoji beside context menu + animated GIF in viewer on phone ---
     info("phone-live: step 5 (F6/F7)");
-    const gifBuf = makeAnimatedGif(16, 16, [[0, 0, 0], [220, 48, 48], [48, 180, 220], [255, 255, 255]]);
-    const gifUp = await cs(
-      "POST", "/_matrix/media/v3/upload?filename=phone_anim.gif", bTmp.access_token, gifBuf, "image/gif",
-    );
-    const gifMxc = gifUp.json?.content_uri ?? null;
-    if (gifMxc) noted.named("medium", gifMxc.replace(/^mxc:\/\/[^/]+\//, ""));
-    const jumboSend = await cs(
-      "PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(alphaId)}/send/m.room.message/ph-j1`,
-      bTmp.access_token, { msgtype: "m.text", body: "🎉" },
-    );
-    const gifSend = gifMxc ? await cs(
-      "PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(alphaId)}/send/m.room.message/ph-g1`,
-      bTmp.access_token,
-      {
-        msgtype: "m.image",
-        body: "phone_anim.gif",
-        url: gifMxc,
-        info: { w: 16, h: 16, mimetype: "image/gif", size: gifBuf.length },
-      },
-    ) : { ok: false };
+    const gifBuf = gif(16, 16, [[0, 0, 0], [220, 48, 48], [48, 180, 220], [255, 255, 255]], [1, 2]);
+    const gifMxc = await upload(bTmp.access_token, "phone_anim.gif", gifBuf, "image/gif");
+    const jumboSend = await sendMessage(bTmp.access_token, alphaId, { msgtype: "m.text", body: "🎉" });
+    const gifSend = gifMxc ? await sendMessage(bTmp.access_token, alphaId, {
+      msgtype: "m.image",
+      body: "phone_anim.gif",
+      url: gifMxc,
+      info: { w: 16, h: 16, mimetype: "image/gif", size: gifBuf.length },
+    }) : { ok: false };
 
     const readLiveJumbo = () => aPage.eval(`(() => {
       const g = ${GRID}; if (!g) return null;
@@ -938,13 +674,7 @@ export async function phoneLive() {
 
     // --- 6. F1 + R2: Sessions popup upright (390x844) and short sideways (844x260) ---
     info("phone-live: step 6 (F1/R2)");
-    spareAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
-      type: "m.login.password",
-      identifier: { type: "m.id.user", user: aUser },
-      password: phPass,
-      initial_device_display_name: "Phone Spare",
-    }))?.json ?? null;
-    noted.answered(spareAuth);
+    spare = await logInAtServer(aUser, phPass, "Phone Spare");
 
     const sessionsOpened = await openPaletteAndPick(aPage, "Sessions", "Sessions (devices)", true);
     const spareShown = await aPage.waitText("Phone Spare", 15000);
@@ -1066,8 +796,8 @@ export async function phoneLive() {
       }, "the question before encryption is turned on", 6000);
       // An update comes under it that moves no row, and the phone is turned: a tap on a row
       // counts at once after that, though the rows are on other lines than before.
-      await cs("PUT",
-        `/_matrix/client/v3/rooms/${encodeURIComponent(alphaId)}/state/m.room.history_visibility/`,
+      await ask("PUT",
+        `rooms/${encodeURIComponent(alphaId)}/state/m.room.history_visibility/`,
         aTmp.access_token, { history_visibility: "joined" });
       await sleep(2000);
       const flatOf = (t) => t.replace(/[│╭╮╰╯─]/g, " ").replace(/\s+/g, " ");
@@ -1119,8 +849,8 @@ export async function phoneLive() {
     info("phone-live: step 8 (R7/F14/R2 verify)");
     cPage = await Page.open("phone-c-desktop", null, 1280, 800);
     const cLogin = await loginViaUi(cPage, cUser, phPass, true);
-    const cRecSetup = await setUpRecoveryOn(cPage, phPass, false);
-    const cOpenedLobby = await openRoomOn(cPage, R_CLOBBY);
+    const cRecSetup = await setUpRecoveryOn(cPage, phPass);
+    const cOpenedLobby = await switchToRoom(cPage, R_CLOBBY);
     await focusComposer(cPage, false);
     await cPage.type(`/whois ${aTmp.user_id}`);
     await cPage.key("Enter", "Enter", 13);
@@ -1396,7 +1126,7 @@ export async function phoneLive() {
       await aPage.navigate(sessionUrl);
       postVerifySync = await aPage.waitFor((t) => isSyncedScreen(t, true), "synced after verify reload", 60000);
       await putAwayOffers(aPage, 3000);
-      await openRoomOn(aPage, R_ALPHA);
+      await switchToRoom(aPage, R_ALPHA);
       await focusComposer(aPage, true);
       await aPage.type(`/whois ${cTmp.user_id}`);
       await aPage.key("Enter", "Enter", 13);
@@ -1466,18 +1196,18 @@ export async function phoneLive() {
     const KEYS_CHECK =
       "phone-live: the window for the recovery key says that the keys have come, and what is still being typed goes nowhere";
     const devicesOfC = async () => {
-      const answer = await cs("GET", "/_matrix/client/v3/devices", cTmp.access_token);
+      const answer = await ask("GET", "devices", cTmp.access_token);
       return (answer?.json?.devices ?? []).map((device) => device.device_id);
     };
     const removeDevicesOfC = async (devices) => {
       const path = "/_matrix/client/v3/delete_devices";
-      const asked = await cs("POST", path, cTmp.access_token, { devices });
+      const asked = await ask("POST", path, cTmp.access_token, { devices });
       if (asked.ok || !asked.json?.session) return asked.ok;
       const auth = {
         type: "m.login.password", identifier: { type: "m.id.user", user: cUser },
         password: phPass, session: asked.json.session,
       };
-      return (await cs("POST", path, cTmp.access_token, { devices, auth })).ok;
+      return (await ask("POST", path, cTmp.access_token, { devices, auth })).ok;
     };
     const step9 = {};
     try {
@@ -1560,7 +1290,7 @@ export async function phoneLive() {
       // device logs this one out: the login form opens, and the field is another one. Where
       // the server refuses new tokens with a 403, as Tuwunel does, the app cannot tell that
       // from a login that only has to be confirmed: the form asks for the password.
-      const ended = { room: await openRoomOn(dPage, R_CLOBBY) };
+      const ended = { room: await switchToRoom(dPage, R_CLOBBY) };
       ended.focused = await focusComposer(dPage, true);
       await insert(dPage, "meet me ");
       const compose = (text) => dPage.cmd("Input.imeSetComposition", {
@@ -1629,18 +1359,9 @@ export async function phoneLive() {
     if (dPage) await dPage.close().catch(() => {});
     if (cPage) await cPage.close().catch(() => {});
     if (aPage) await aPage.close().catch(() => {});
-    for (const [tok, rooms] of [
-      [spareAuth?.access_token, []],
-      [aTmp?.access_token, [alphaId, betaId].filter(Boolean)],
-      [bTmp?.access_token, [alphaId].filter(Boolean)],
-      [cTmp?.access_token, [cLobbyId].filter(Boolean)],
-    ]) {
-      if (!tok) continue;
-      for (const rid of rooms) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/leave`, tok, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/forget`, tok, {}).catch(() => {});
-      }
-      await cs("POST", "/_matrix/client/v3/logout", tok, {}).catch(() => {});
-    }
+    await leaveAndLogOut(spare.access_token);
+    await leaveAndLogOut(aTmp.access_token, [alphaId, betaId]);
+    await leaveAndLogOut(bTmp.access_token, [alphaId]);
+    await leaveAndLogOut(cTmp.access_token, [cLobbyId]);
   }
 }

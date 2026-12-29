@@ -15,7 +15,7 @@
 // drive the browser with is in check/smoke/driver/. SMOKE_ONLY=<part[,part...]> runs some of them.
 
 import { fixturesDir, info, oauthHomeserver, only, part, results, sessionUrl, watch } from "./smoke/driver/run.mjs";
-import { checkPathSanitizer, noteLeftRooms } from "./smoke/driver/network.mjs";
+import { checkPathSanitizer } from "./smoke/driver/network.mjs";
 import { connect, disconnect } from "./smoke/driver/devtools.mjs";
 import { leftovers, leftoversLive, plain } from "./smoke/start.mjs";
 import { demo } from "./smoke/demo.mjs";
@@ -44,7 +44,6 @@ import { firstRoom, newChat } from "./smoke/chats.mjs";
 import { wholeRun } from "./smoke/whole-run.mjs";
 
 watch("the check's start");
-noteLeftRooms();
 checkPathSanitizer();
 await connect();
 

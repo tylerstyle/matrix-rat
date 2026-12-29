@@ -2,10 +2,9 @@
 // and the listener that writes down every page's console and requests. Also the service worker,
 // asked from here (`evalInWorker`). A single page has its own file, page.mjs.
 
-import { consoleLines, DEBUG, results } from "./run.mjs";
+import { consoleLines, DEBUG, homeserver, results } from "./run.mjs";
 import {
-  leftRooms, mediaOf, networkLines, networkUrls, responses, roomOf, sanitizeNetworkPath, sessionOrigin,
-  state,
+  leftRooms, mediaOf, networkLines, networkUrls, responses, roomOf, sanitizeNetworkPath, state,
 } from "./network.mjs";
 
 let ws = null;
@@ -68,7 +67,7 @@ function heard(message) {
     if (entry.source === "network") {
       // Matrix API paths carry user, room, alias, event, session, device and media IDs: redact them.
       const shown = sanitizeNetworkPath(pathname);
-      const media = sessionOrigin && pathname && new URL(url).origin === sessionOrigin ? mediaOf(pathname) : null;
+      const media = homeserver && pathname && new URL(url).origin === homeserver ? mediaOf(pathname) : null;
       // Rooms are only compared here, at once, and never kept or printed.
       const room = roomOf(pathname);
       const left = room !== null && leftRooms.has(room);

@@ -8,7 +8,10 @@ import { fixturesDir, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { networkUrls } from "./driver/network.mjs";
 import { waitEvent } from "./driver/devtools.mjs";
 import { demoUrl, Page } from "./driver/page.mjs";
-import { afterLogin, isSyncedScreen, putAwayOffers } from "./driver/login.mjs";
+import { logInOn, putAwayOffers } from "./driver/login.mjs";
+import { createRoom, download, newestEvents } from "./driver/server.mjs";
+import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
+import { attachFiles, openRoomOn } from "./driver/chat.mjs";
 
 // --- 5a-5d. Pictures without their metadata (SMOKE_ONLY=picture-metadata) -----------
 
@@ -18,19 +21,6 @@ import { afterLogin, isSyncedScreen, putAwayOffers } from "./driver/login.mjs";
 // and not even an upload of it begins. With the setting off again, the same HEIC goes out
 // as it is. The room is not encrypted, so what the server has is what the page sent.
 export async function pictureMetadata() {
-  const homeserver = new URL(sessionUrl).origin;
-  const cs = async (method, path, token, body) => {
-    const headers = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (body !== undefined) headers["Content-Type"] = "application/json";
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const json = await res.json().catch(() => null);
-    return { ok: res.ok, status: res.status, json };
-  };
   const PHOTO = "smoke-photo.jpg";
   const HEIC = "smoke-iphone.heic";
   // The files' names are the user's: they must reach no console line.
@@ -115,57 +105,16 @@ export async function pictureMetadata() {
   ]);
 
   const dir = mkdtempSync(join(tmpdir(), "mr-picture-metadata-"));
-  let bobAuth = null;
-  let roomId = null;
+  let bobToken = "";
+  let roomId = "";
   const page = await Page.open("picture-metadata", null, 1280, 800, "dark");
   try {
-    noted.secret("password", "bobpass");
-    bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
-      type: "m.login.password",
-      identifier: { type: "m.id.user", user: "bob" },
-      password: "bobpass",
-      initial_device_display_name: "smoke picture-metadata setup",
-    })).json;
-    const bobToken = bobAuth?.access_token;
-    noted.answered(bobAuth);
-    roomId = (await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Photo Place Room",
-      preset: "private_chat",
-    })).json?.room_id;
-    if (roomId) noted.named("room", roomId);
+    bobToken = (await logInAtServer("bob", "bobpass", "smoke picture-metadata setup")).access_token;
+    roomId = await createRoom(bobToken, "Photo Place Room");
 
     await page.navigate(sessionUrl);
-    await page.waitText("Log in to Matrix", 60000);
-    await page.clearField();
-    await page.type(homeserver);
-    await page.key("Tab", "Tab", 9);
-    await page.type("bob");
-    await page.key("Tab", "Tab", 9);
-    await page.type("bobpass");
-    await page.key("Enter", "Enter", 13);
-    const synced = await page.waitFor((t) => isSyncedScreen(t), "synced session for picture-metadata", 60000) &&
-      (await afterLogin(page, "bob"));
-    const sess = await page.eval(`(() => {
-      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
-      return { r, p: localStorage.getItem('mr.passphrase') };
-    })()`);
-    if (sess?.r) {
-      noted.kept(sess.r);
-    }
-    if (sess?.p) noted.secret("passphrase", sess.p);
-    await page.key("k", "KeyK", 75, 2);
-    await page.type("photo place");
-    await page.waitFor(
-      (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("photo place")),
-      "filtered photo place room",
-      15000,
-    );
-    await page.key("Enter", "Enter", 13);
-    const opened = synced && (await page.waitFor(
-      (t) => t.split("\n")[0].includes("#Photo Place Room"),
-      "opened photo place room",
-      15000,
-    ));
+    const { loggedIn } = await logInOn(page, "bob", "bobpass");
+    const opened = loggedIn && (await openRoomOn(page, "Photo Place Room"));
 
     // The picture itself: 240x80 as it is stored, made by the browser.
     const plain = Buffer.from(await page.eval(`(async () => {
@@ -194,11 +143,8 @@ export async function pictureMetadata() {
     const scan = (jpeg) => jpeg.subarray(jpeg.indexOf(Buffer.from([0xff, 0xda])));
 
     // The messages the server has of the room, the oldest first.
-    const messages = async () => {
-      const path = `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages?dir=b&limit=50`;
-      const chunk = (await cs("GET", path, bobToken)).json?.chunk ?? [];
-      return chunk.filter((event) => event.type === "m.room.message").reverse();
-    };
+    const messages = async () =>
+      (await newestEvents(bobToken, roomId)).filter((event) => event.type === "m.room.message").reverse();
     const messageOf = async (name, timeout = 30000) => {
       const end = Date.now() + timeout;
       while (Date.now() < end) {
@@ -207,16 +153,6 @@ export async function pictureMetadata() {
         await sleep(250);
       }
       return null;
-    };
-    const download = async (uri) => {
-      const [server, id] = (uri ?? "").replace("mxc://", "").split("/");
-      if (!server || !id) return Buffer.alloc(0);
-      noted.named("medium", id);
-      const res = await fetch(
-        `${homeserver}/_matrix/client/v1/media/download/${encodeURIComponent(server)}/${encodeURIComponent(id)}`,
-        { headers: { Authorization: `Bearer ${bobToken}` } },
-      );
-      return res.ok ? Buffer.from(await res.arrayBuffer()) : Buffer.alloc(0);
     };
     // The uploads the page has asked for, of whatever kind.
     const uploads = () => networkUrls
@@ -241,12 +177,7 @@ export async function pictureMetadata() {
     const pick = async (name) => {
       // An offer that came late is put away first.
       if (!(await putAwayOffers(page, 0)).free) return false;
-      const chooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId, 15000);
-      await page.key("a", "KeyA", 65, 1);
-      const chooser = await chooserP.catch(() => null);
-      if (!chooser) return false;
-      await page.cmd("DOM.setFileInputFiles", { backendNodeId: chooser.backendNodeId, files: [join(dir, name)] });
-      return page.waitFor(waits(name), "the picked file in the composer", 30000);
+      return (await attachFiles(page, [join(dir, name)])) && page.waitFor(waits(name), "the picked file in the composer", 30000);
     };
     await page.cmd("DOM.enable");
     await page.cmd("Page.setInterceptFileChooserDialog", { enabled: true });
@@ -256,9 +187,9 @@ export async function pictureMetadata() {
     const picked = on && (await pick(PHOTO));
     if (picked) await page.key("Enter", "Enter", 13);
     const event = picked ? await messageOf(PHOTO) : null;
-    const got = await download(event?.content?.url);
+    const got = await download(bobToken, event?.content?.url);
     const about = event?.content?.info ?? {};
-    const small = about.thumbnail_url ? await download(about.thumbnail_url) : null;
+    const small = about.thumbnail_url ? await download(bobToken, about.thumbnail_url) : null;
     ok("picture-metadata: a photo reaches the server without its place, its camera and what follows the picture",
       tells(photo).length === Object.keys(told).length && got.length > 0 && tells(got).length === 0 &&
         (small === null || (small.length > 0 && tells(small).length === 0)),
@@ -304,19 +235,12 @@ export async function pictureMetadata() {
     const off = on && (await flip("off"));
     if (off && stays) await page.key("Enter", "Enter", 13);
     const asIs = off && stays ? await messageOf(HEIC) : null;
-    const same = (await download(asIs?.content?.url)).equals(heic);
+    const same = (await download(bobToken, asIs?.content?.url)).equals(heic);
     ok("picture-metadata: with the setting off again, the file that waited goes out as it is",
       off && !!asIs && same, `off=${off} sent=${!!asIs} same=${same}`);
   } finally {
     await page.close().catch(() => {});
-    const bobToken = bobAuth?.access_token;
-    if (bobToken) {
-      if (roomId) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
-      }
-      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
-    }
+    await leaveAndLogOut(bobToken, [roomId]);
     rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -385,16 +309,7 @@ export async function files() {
   // second time to verify `input.value = ""` lets the same file trigger `change` again.
   await page.key("Enter", "Enter", 13);
   await page.waitGone("✕", 5000);
-  const chooser2P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
-  await page.key("a", "KeyA", 65, 1); // Alt-A
-  const chooser2 = await chooser2P.catch(() => null);
-  if (chooser2) {
-    await page.cmd("DOM.setFileInputFiles", {
-      backendNodeId: chooser2.backendNodeId,
-      files: [helloPath],
-    });
-  }
-  const repicked = !!chooser2 && (await page.waitFor(
+  const repicked = (await attachFiles(page, [helloPath])) && (await page.waitFor(
     (t) => t.includes("hello.txt") && t.includes("✕"),
     "hello.txt re-attached",
   ));
@@ -403,18 +318,13 @@ export async function files() {
   // 6b. Cancelling the picker leaves the app and existing chips untouched, and the picker
   // opens cleanly again afterwards.
   const beforeCancel = await page.text();
-  const chooser3P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
-  await page.key("a", "KeyA", 65, 1); // Alt-A
-  const chooser3 = await chooser3P.catch(() => null);
-  if (chooser3) {
-    await page.cmd("DOM.setFileInputFiles", { backendNodeId: chooser3.backendNodeId, files: [] });
-    await page.eval("document.getElementById('file-picker').dispatchEvent(new Event('cancel'))");
-  }
+  const pickerAgain = await attachFiles(page, []);
+  if (pickerAgain) await page.eval("document.getElementById('file-picker').dispatchEvent(new Event('cancel'))");
   await sleep(300);
   const afterCancel = await page.text();
   const pickerVal = await page.eval("document.getElementById('file-picker').value");
   ok("file picker: cancel leaves the app as it was",
-    !!chooser3 && afterCancel === beforeCancel && pickerVal === "");
+    pickerAgain && afterCancel === beforeCancel && pickerVal === "");
 
   // Remove the waiting chip (Backspace in an empty composer) before testing drop/paste.
   await page.key("Backspace", "Backspace", 8);
@@ -432,16 +342,8 @@ export async function files() {
     window.__restoreReads = () => { Blob.prototype.arrayBuffer = orig; };
     return true;
   })()`);
-  const lateChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
-  await page.key("a", "KeyA", 65, 1); // Alt-A
-  const lateChooser = await lateChooserP.catch(() => null);
-  if (lateChooser) {
-    await page.cmd("DOM.setFileInputFiles", {
-      backendNodeId: lateChooser.backendNodeId,
-      files: [secondPath],
-    });
-  }
-  const readingShown = !!lateChooser && (await page.waitFor(
+  const latePicked = await attachFiles(page, [secondPath]);
+  const readingShown = latePicked && (await page.waitFor(
     (t) => t.includes("Reading"),
     "reading indicator while read is gated",
     5000,
@@ -463,7 +365,7 @@ export async function files() {
     (t) => t.includes("second.txt") && t.includes("✕"), "the chip where it was chosen", 5000,
   ));
   ok("file picker: a file that is read late waits in the room it was chosen for",
-    !!lateChooser && readingShown && wentOn && waitsThere && readingGone && notHere && lateChip,
+    latePicked && readingShown && wentOn && waitsThere && readingGone && notHere && lateChip,
     JSON.stringify({ chosenIn: chosenIn.trim().slice(0, 40), readingShown, wentOn, waitsThere, readingGone, notHere, wentBack, lateChip }));
   await page.screenshot("12b-file-read-late.png");
   const composerPt = await page.find("Message", 26);
@@ -592,16 +494,7 @@ export async function files() {
   // sends of one file since 1.6, which a refusal writes as 104 MB): named in UI as too large,
   // NEVER read (0 arrayBuffer calls).
   await page.eval("window.__reads = []");
-  const hugeChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
-  await page.key("a", "KeyA", 65, 1); // Alt-A
-  const hugeChooser = await hugeChooserP.catch(() => null);
-  if (hugeChooser) {
-    await page.cmd("DOM.setFileInputFiles", {
-      backendNodeId: hugeChooser.backendNodeId,
-      files: [hugePath],
-    });
-  }
-  const hugeToast = !!hugeChooser && (await page.waitFor(
+  const hugeToast = (await attachFiles(page, [hugePath])) && (await page.waitFor(
     (t) => t.includes("huge.bin is") && t.includes("too large to send from the browser (limit 104 MB)"),
     "huge.bin refused"));
   const hugeReads = await page.eval("window.__reads.slice()");

@@ -2,10 +2,13 @@
 // click on it opens and in which tab, and when it goes again. Those that come while the app is
 // closed are in service-worker.mjs.
 
-import { consoleLines, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
+import { consoleLines, homeserver, ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { evalInWorker, send } from "./driver/devtools.mjs";
 import { GRID, Page } from "./driver/page.mjs";
-import { afterStart, isSyncedScreen, putAwayOffers } from "./driver/login.mjs";
+import { afterStart, isSyncedScreen, keptBy } from "./driver/login.mjs";
+import { ask, createRoom, joinRoom, leaveForGood, sendMessage } from "./driver/server.mjs";
+import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
+import { switchToRoom } from "./driver/chat.mjs";
 
 // Notifications through the active service worker (step 18 part 2):
 // 1) Message in another room calls registration.showNotification with terminal title/body,
@@ -14,67 +17,26 @@ import { afterStart, isSyncedScreen, putAwayOffers } from "./driver/login.mjs";
 // 3) notification_preview = false hides sender, room and message text.
 // 4) Without an active worker: falls back to new Notification (with onclick), and when
 //    new Notification throws (Android Chrome) reports cleanly once without panicking.
-export async function sessionNotifications({ homeserver, page, read, synced }) {
-  const hsCall = async (method, path, token, body = undefined) => {
-    const headers = { "Content-Type": "application/json" };
-    if (token) headers.Authorization = `Bearer ${token}`;
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    return { ok: res.ok, status: res.status, json: await res.json().catch(() => ({})) };
-  };
-  const currentToken = (await page.eval(read)).r?.tokens?.access;
-  const bobLogin = await hsCall("POST", "/_matrix/client/v3/login", null, {
-    type: "m.login.password",
-    identifier: { type: "m.id.user", user: "bob" },
-    password: "bobpass",
-    initial_device_display_name: "smoke notify sender",
-  });
-  const bobToken = bobLogin.json?.access_token;
-  const bobUserId = bobLogin.json?.user_id;
-  noted.secret("password", "bobpass");
-  if (bobToken) noted.secret("token", bobToken);
-  let txn = 1;
-  const bobSend = (roomId, body) =>
-    hsCall(
-      "PUT",
-      `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/smoke-notify-${Date.now()}-${txn++}`,
-      bobToken,
-      { msgtype: "m.text", body },
-    );
+export async function sessionNotifications({ page, synced }) {
+  const currentToken = (await keptBy(page))?.tokens?.access;
+  const { access_token: bobToken, user_id: bobUserId } = await logInAtServer("bob", "bobpass", "smoke notify sender");
+  const bobSend = (roomId, body) => sendMessage(bobToken, roomId, { msgtype: "m.text", body });
   let loungeId = null;
-  let awayId = null;
-  let secondId = null;
+  let awayId = "";
+  let secondId = "";
   try {
-    const joined = await hsCall("GET", "/_matrix/client/v3/joined_rooms", currentToken);
+    const joined = await ask("GET", "joined_rooms", currentToken);
     for (const roomId of joined.json?.joined_rooms ?? []) {
-      const nameRes = await hsCall(
-        "GET",
-        `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state/m.room.name`,
-        currentToken,
-      );
+      const nameRes = await ask("GET", `rooms/${encodeURIComponent(roomId)}/state/m.room.name`, currentToken);
       if (nameRes.json?.name === "Test Lounge") {
         loungeId = roomId;
         break;
       }
     }
-    if (loungeId && bobToken) {
-      await hsCall("POST", `/_matrix/client/v3/join/${encodeURIComponent(loungeId)}`, bobToken, {});
-    }
-    const awayRes = await hsCall("POST", "/_matrix/client/v3/createRoom", currentToken, {
-      name: "Notice Away",
-    });
-    awayId = awayRes.json?.room_id ?? null;
-    const secondRes = await hsCall("POST", "/_matrix/client/v3/createRoom", currentToken, {
-      name: "Notice Second",
-      invite: bobUserId ? [bobUserId] : [],
-    });
-    secondId = secondRes.json?.room_id ?? null;
-    if (secondId && bobToken) {
-      await hsCall("POST", `/_matrix/client/v3/join/${encodeURIComponent(secondId)}`, bobToken, {});
-    }
+    if (loungeId && bobToken) await joinRoom(bobToken, loungeId);
+    awayId = await createRoom(currentToken, "Notice Away");
+    secondId = await createRoom(currentToken, "Notice Second", { invite: bobUserId ? [bobUserId] : [] });
+    if (secondId && bobToken) await joinRoom(bobToken, secondId);
 
     await send("Browser.grantPermissions", {
       permissions: ["notifications"],
@@ -82,28 +44,7 @@ export async function sessionNotifications({ homeserver, page, read, synced }) {
       browserContextId: page.browserContextId,
     });
 
-    const openRoomOn = async (targetPage, roomName) => {
-      // An offer of the account's that is on screen now goes first (OFFERS).
-      await putAwayOffers(targetPage, 0);
-      // Use the room filter (Ctrl-K) with a lowercase query so the filtered room sits
-      // at cursor 0 regardless of invites above joined rooms, then press Enter to open it.
-      await targetPage.key("k", "KeyK", 75, 2);
-      await targetPage.type(roomName.toLowerCase());
-      const listed = await targetPage.waitText(roomName, 30000);
-      if (listed) {
-        await targetPage.key("Enter", "Enter", 13);
-      }
-      const opened = await targetPage.waitFor(
-        (t) => t.split("\n")[0].includes(roomName),
-        `${roomName} header`,
-        15000,
-      );
-      // Clear the filter so the sidebar is back to normal.
-      await targetPage.key("k", "KeyK", 75, 2);
-      await targetPage.key("Escape", "Escape", 27);
-      return opened;
-    };
-    const openRoom = (roomName) => openRoomOn(page, roomName);
+    const openRoom = (roomName) => switchToRoom(page, roomName);
     const clickActionLog = [];
     const fireSwNoticeClick = async (extraCode = "") => {
       const res = await evalInWorker(
@@ -193,7 +134,7 @@ export async function sessionNotifications({ homeserver, page, read, synced }) {
     // Let OwnMembers finish if needed before Bob writes into Test Lounge.
     await sleep(1500);
     const bobProfile = bobUserId
-      ? await hsCall("GET", `/_matrix/client/v3/profile/${encodeURIComponent(bobUserId)}/displayname`, bobToken)
+      ? await ask("GET", `profile/${encodeURIComponent(bobUserId)}/displayname`, bobToken)
       : { json: {} };
     const bobName = bobProfile.json?.displayname || "bob";
     const msg1 = "hello from another room";
@@ -448,7 +389,7 @@ export async function sessionNotifications({ homeserver, page, read, synced }) {
         (await afterStart(elsewhereTab, "alice"));
       const takeoverSyncedAt = Date.now();
       const pageStoppedNow = !!(await page.waitOverlay((o) => o.shown, "page stopped after notify takeover"))?.shown;
-      const openedAway2 = await openRoomOn(elsewhereTab, "Notice Away");
+      const openedAway2 = await switchToRoom(elsewhereTab, "Notice Away");
       await sleep(1500);
       await page.eval("window.__swNoticeClicks = 0");
       await demoTab.eval("window.__swNoticeClicks = 0");
@@ -576,7 +517,7 @@ export async function sessionNotifications({ homeserver, page, read, synced }) {
             return { found: false, bold: false, unread: null };
           })()`)
           .catch(() => ({ found: false, bold: false, unread: null }));
-        const diagOpenedLounge = await openRoomOn(elsewhereTab, "Test Lounge").catch(() => false);
+        const diagOpenedLounge = await switchToRoom(elsewhereTab, "Test Lounge").catch(() => false);
         const msgInTimeline =
           diagOpenedLounge &&
           (await elsewhereTab.waitFor((t) => t.includes(takeoverMsg), "takeover message in timeline", 3000));
@@ -626,7 +567,7 @@ export async function sessionNotifications({ homeserver, page, read, synced }) {
         await staleUseHereTab.waitOverlay((o) => o.shown && o.button !== null, "stale Use-here overlay");
         await installClickSpy(staleUseHereTab, "stale");
         await activateOnly(elsewhereTab, [page, demoTab, elsewhereTab, staleUseHereTab]);
-        await openRoomOn(elsewhereTab, "Notice Away");
+        await switchToRoom(elsewhereTab, "Notice Away");
         await sleep(500);
         await activateOnly(staleUseHereTab, [page, demoTab, elsewhereTab, staleUseHereTab]);
         const staleHasFocus3 = await staleUseHereTab.eval("document.hasFocus()");
@@ -1794,29 +1735,9 @@ export async function sessionNotifications({ homeserver, page, read, synced }) {
     // Switch away from Notice Away and leave the unopened secondId before awayId: leaving
     // the open room first makes the app auto-open secondId just as the harness leaves and
     // forgets it out-of-band, which can race secondId's initial `/messages` (403 on Tuwunel).
-    try {
-      await page.key("k", "KeyK", 75, 2);
-      await page.type("test lounge");
-      if (await page.waitText("Test Lounge", 5000)) {
-        await page.key("Enter", "Enter", 13);
-      }
-      await page.waitFor((t) => (t.split("\n")[0] ?? "").includes("Test Lounge"), "Test Lounge before leaving notice rooms", 5000);
-      await page.key("k", "KeyK", 75, 2);
-      await page.key("Escape", "Escape", 27);
-    } catch {}
-    for (const roomId of [secondId, awayId]) {
-      if (roomId && currentToken) {
-        await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, currentToken, {}).catch(() => {});
-        await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, currentToken, {}).catch(() => {});
-      }
-    }
-    if (secondId && bobToken) {
-      await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(secondId)}/leave`, bobToken, {}).catch(() => {});
-      await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(secondId)}/forget`, bobToken, {}).catch(() => {});
-    }
-    if (bobToken) {
-      await hsCall("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
-    }
+    await switchToRoom(page, "Test Lounge").catch(() => {});
+    if (currentToken) await leaveForGood(currentToken, [secondId, awayId]);
+    await leaveAndLogOut(bobToken, [secondId]);
   }
   // Reload cleanly with service worker restored before the rest of part 5.
   await page.navigate(sessionUrl);

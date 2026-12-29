@@ -1,10 +1,11 @@
 // Typing: what Return does on a phone and what becomes of marked text there, dead keys and input
 // methods on a computer, and a key that is held down.
 
-import { noted, ok, pageUrl, sleep, until } from "./driver/run.mjs";
+import { ok, pageUrl, sleep, until } from "./driver/run.mjs";
 import { demoUrl, fits, GRID, Page, sizeNote } from "./driver/page.mjs";
 import { WINDOW_READ } from "./driver/login.mjs";
-import { throwaway } from "./driver/accounts.mjs";
+import { ask, createRoom } from "./driver/server.mjs";
+import { need, throwaway } from "./driver/accounts.mjs";
 
 // --- 2e. "Enter on phones" (D5) and OnePlus fixes (Task 178) ---
 
@@ -1544,12 +1545,9 @@ export async function heldKeys() {
   const its = throwaway("hk");
   try {
     const a = await its.register("a");
-    const made = its.need("a room", await its.api("POST", "createRoom", a.access_token,
-      { name: "Held Keys", preset: "private_chat" }));
-    const id = made.json.room_id;
-    noted.named("room", id);
+    const id = await createRoom(a.access_token, "Held Keys");
     const member = encodeURIComponent(`_${a.user_id}_${a.device_id}_m.call`);
-    its.need("a call", await its.api("PUT", `rooms/${encodeURIComponent(id)}/state/m.call.member/${member}`,
+    need("a call", await ask("PUT", `rooms/${encodeURIComponent(id)}/state/m.call.member/${member}`,
       a.access_token, {
         application: "m.call", call_id: "", scope: "m.room", device_id: a.device_id,
         created_ts: Date.now(), expires: 3600000,

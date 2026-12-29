@@ -1,15 +1,21 @@
 // Videos: the picture that stands for one when it is sent, and playing one over the app.
 
 import { execFileSync } from "node:child_process";
-import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { deflateSync } from "node:zlib";
+import { basename, join } from "node:path";
 import { noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
-import { waitEvent } from "./driver/devtools.mjs";
 import { Page } from "./driver/page.mjs";
-import { afterLogin, isSyncedScreen } from "./driver/login.mjs";
+import { logInOn } from "./driver/login.mjs";
+import { createRoom, download, newestEvents, sendMessage } from "./driver/server.mjs";
+import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
+import { attachFiles, openRoomOn } from "./driver/chat.mjs";
+import { recordClip } from "./driver/clips.mjs";
+import { uploadEncrypted } from "./driver/encrypted-file.mjs";
+import { png } from "./driver/images.mjs";
+import { WATCH_BLOB_URLS, WATCH_WASM, wasmBytes } from "./driver/watches.mjs";
+
+const isJpeg = (bytes) => bytes.length > 32 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
 
 // --- 5a-5. Video poster frame on upload (Task 199) -----------------------------------
 // A real 960x540 VP8 WebM video (recorded in headless Chromium via canvas.captureStream
@@ -18,23 +24,11 @@ import { afterLogin, isSyncedScreen } from "./driver/login.mjs";
 // A corrupt .mp4 fails open: revokes its blob: URL and uploads without poster or error.
 
 export async function videoPoster() {
-  const homeserver = new URL(sessionUrl).origin;
-  const cs = async (method, path, token, body, contentType = "application/json") => {
-    const headers = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (body !== undefined) headers["Content-Type"] = contentType;
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
-    });
-    const json = await res.json().catch(() => null);
-    return { ok: res.ok, status: res.status, json };
-  };
-  const VIDEO_WATCH = `(() => {
+  const VIDEO_WATCH = `${WATCH_WASM}
+  ${WATCH_BLOB_URLS}
+  (() => {
     const log = window.__mrVideo = {
-      created: [],
-      revoked: [],
+      ...window.__blobUrls,
       videos: [],
       fileBitmaps: 0,
       toBlobCalls: 0,
@@ -76,46 +70,12 @@ export async function videoPoster() {
       }
       return origPost.call(this, msg, transfer);
     };
-    // The wasm memories the page makes (as the send-memory part), to see what a send
-    // grows them by.
-    window.__wasmMemories = [];
-    const OrigMemory = WebAssembly.Memory;
-    function TrackedMemory(desc) {
-      const mem = new OrigMemory(desc);
-      window.__wasmMemories.push(mem);
-      return mem;
-    }
-    TrackedMemory.prototype = OrigMemory.prototype;
-    WebAssembly.Memory = TrackedMemory;
-    const keep = (res) => {
-      const inst = res && res.instance ? res.instance : res;
-      const mem = inst && inst.exports && inst.exports.memory;
-      if (mem instanceof OrigMemory && !window.__wasmMemories.includes(mem)) window.__wasmMemories.push(mem);
-      return res;
-    };
-    const origInst = WebAssembly.instantiate;
-    WebAssembly.instantiate = function () { return origInst.apply(this, arguments).then(keep); };
-    const origStreaming = WebAssembly.instantiateStreaming;
-    if (origStreaming) {
-      WebAssembly.instantiateStreaming = function () { return origStreaming.apply(this, arguments).then(keep); };
-    }
     // A picture decoded by the browser from the picked file itself (a picture's small
     // version), not from bytes the app holds.
     const origBitmap = window.createImageBitmap;
     window.createImageBitmap = function (source, ...rest) {
       if (source instanceof File) log.fileBitmaps++;
       return origBitmap.call(window, source, ...rest);
-    };
-    const create = URL.createObjectURL;
-    URL.createObjectURL = function (object) {
-      const url = create.call(URL, object);
-      log.created.push({ url, type: (object && object.type) || "" });
-      return url;
-    };
-    const revoke = URL.revokeObjectURL;
-    URL.revokeObjectURL = function (url) {
-      log.revoked.push(url);
-      return revoke.call(URL, url);
     };
     const origCreateEl = Document.prototype.createElement;
     Document.prototype.createElement = function (tag, opts) {
@@ -142,47 +102,22 @@ export async function videoPoster() {
   })()`);
 
   const posterDir = mkdtempSync(join(tmpdir(), "mr-video-poster-"));
-  let bobAuth = null;
-  let roomId = null;
+  let bobToken = "";
+  let roomId = "";
   const genPage = await Page.open("video-gen", "about:blank", 640, 480, "dark");
   const videoPage = await Page.open("video-poster", null, 1280, 800, "dark");
   try {
     // Record a real 960x540 VP8 WebM clip in headless Chromium so no external tool is needed.
-    const webmB64 = await genPage.eval(`(async () => {
-      const c = document.createElement("canvas");
-      c.width = 960;
-      c.height = 540;
-      const ctx = c.getContext("2d");
-      const paint = (i) => {
-        ctx.fillStyle = i % 2 === 0 ? "#2d6cdf" : "#e06c3a";
-        ctx.fillRect(0, 0, c.width, c.height);
+    const webmBytes = await recordClip(genPage, {
+      width: 960, height: 540, frames: 6, pause: 60,
+      paint: `(ctx, frame) => {
+        ctx.fillStyle = frame % 2 === 0 ? "#2d6cdf" : "#e06c3a";
+        ctx.fillRect(0, 0, 960, 540);
         ctx.fillStyle = "#f4f1ea";
-        ctx.fillRect(120 + i * 30, 120, 240, 240);
-      };
-      paint(0);
-      const stream = c.captureStream(15);
-      const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
-        ? "video/webm;codecs=vp8"
-        : "video/webm";
-      const rec = new MediaRecorder(stream, { mimeType: mime });
-      const chunks = [];
-      rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
-      const stopped = new Promise((resolve) => { rec.onstop = resolve; });
-      rec.start();
-      for (let i = 1; i <= 6; i++) {
-        await new Promise((r) => setTimeout(r, 60));
-        paint(i);
-      }
-      rec.stop();
-      await stopped;
-      stream.getTracks().forEach((t) => t.stop());
-      const buf = new Uint8Array(await new Blob(chunks, { type: "video/webm" }).arrayBuffer());
-      let bin = "";
-      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
-      return btoa(bin);
-    })()`);
+        ctx.fillRect(120 + frame * 30, 120, 240, 240);
+      }`,
+    });
     await genPage.close().catch(() => {});
-    const webmBytes = Buffer.from(webmB64 || "", "base64");
     const webmPath = join(posterDir, "clip.webm");
     writeFileSync(webmPath, webmBytes);
     const corruptBytes = Buffer.from("not a valid mp4 container at all");
@@ -190,52 +125,10 @@ export async function videoPoster() {
     writeFileSync(corruptPath, corruptBytes);
     // A 12 MP picture (4000x3000, RGB, no alpha): 48 MB of pixels, a small file.
     const PHOTO = [4000, 3000];
-    const makeGradientPng = (w, h, detailed = false) => {
-      const table = Array.from({ length: 256 }, (_, n) => {
-        let c = n;
-        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-        return c >>> 0;
-      });
-      const crc32 = (buf) => {
-        let c = 0xffffffff;
-        for (const b of buf) c = table[(c ^ b) & 0xff] ^ (c >>> 8);
-        return (c ^ 0xffffffff) >>> 0;
-      };
-      const chunk = (type, data) => {
-        const len = Buffer.alloc(4);
-        len.writeUInt32BE(data.length, 0);
-        const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
-        const crc = Buffer.alloc(4);
-        crc.writeUInt32BE(crc32(body), 0);
-        return Buffer.concat([len, body, crc]);
-      };
-      const raw = Buffer.alloc((w * 3 + 1) * h);
-      for (let y = 0; y < h; y++) {
-        const row = y * (w * 3 + 1);
-        for (let x = 0; x < w; x++) {
-          const p = row + 1 + x * 3;
-          if (detailed) {
-            raw[p] = (x * 7 + y * 3) & 255;
-            raw[p + 1] = (y * 11 + x * 5) & 255;
-            raw[p + 2] = (x * 13 + y * 17) & 255;
-          } else {
-            raw[p] = (x >> 4) & 255;
-            raw[p + 1] = (y >> 4) & 255;
-            raw[p + 2] = 160;
-          }
-        }
-      }
-      const ihdr = Buffer.alloc(13);
-      ihdr.writeUInt32BE(w, 0);
-      ihdr.writeUInt32BE(h, 4);
-      ihdr[8] = 8; ihdr[9] = 2;
-      return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr),
-        chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
-    };
-    const photoBytes = makeGradientPng(PHOTO[0], PHOTO[1], false);
+    const photoBytes = png(PHOTO[0], PHOTO[1], (x, y) => [x >> 4, y >> 4, 160]);
     const photoPath = join(posterDir, "photo.png");
     writeFileSync(photoPath, photoBytes);
-    const fallbackBytes = makeGradientPng(1600, 1200, true);
+    const fallbackBytes = png(1600, 1200, (x, y) => [x * 7 + y * 3, y * 11 + x * 5, x * 13 + y * 17]);
     const hungPath = join(posterDir, "hung.png");
     writeFileSync(hungPath, fallbackBytes);
     const fallbackPath = join(posterDir, "fallback.png");
@@ -245,60 +138,12 @@ export async function videoPoster() {
       `${webmBytes.length} B`);
 
     await videoPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VIDEO_WATCH });
-    noted.secret("password", "bobpass");
-    bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
-      type: "m.login.password",
-      identifier: { type: "m.id.user", user: "bob" },
-      password: "bobpass",
-      initial_device_display_name: "smoke video-poster setup",
-    })).json;
-    const bobToken = bobAuth?.access_token;
-    noted.answered(bobAuth);
-    const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Video Poster Room",
-      preset: "private_chat",
-    });
-    roomId = created.json?.room_id;
-    if (roomId) noted.named("room", roomId);
+    bobToken = (await logInAtServer("bob", "bobpass", "smoke video-poster setup")).access_token;
+    roomId = await createRoom(bobToken, "Video Poster Room");
 
     await videoPage.navigate(sessionUrl);
-    await videoPage.waitText("Log in to Matrix", 60000);
-    await videoPage.clearField();
-    await videoPage.type(homeserver);
-    await videoPage.key("Tab", "Tab", 9);
-    await videoPage.type("bob");
-    await videoPage.key("Tab", "Tab", 9);
-    await videoPage.type("bobpass");
-    await videoPage.key("Enter", "Enter", 13);
-    // What bob's account puts over everything by itself (OFFERS) goes away first,
-    // or it takes the room filter's keys.
-    const synced = await videoPage.waitFor(
-      (t) => isSyncedScreen(t),
-      "synced session for video-poster",
-      60000,
-    ) && (await afterLogin(videoPage, "bob"));
-    const sess = await videoPage.eval(`(() => {
-      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
-      return { r, p: localStorage.getItem('mr.passphrase') };
-    })()`);
-    if (sess?.r) {
-      noted.kept(sess.r);
-    }
-    if (sess?.p) noted.secret("passphrase", sess.p);
-
-    await videoPage.key("k", "KeyK", 75, 2);
-    await videoPage.type("video poster");
-    await videoPage.waitFor(
-      (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("video poster")),
-      "filtered video poster room",
-      15000,
-    );
-    await videoPage.key("Enter", "Enter", 13);
-    const opened = synced && (await videoPage.waitFor(
-      (t) => t.split("\n")[0].includes("#Video Poster Room"),
-      "opened video poster room",
-      15000,
-    ));
+    const { loggedIn } = await logInOn(videoPage, "bob", "bobpass");
+    const opened = loggedIn && (await openRoomOn(videoPage, "Video Poster Room"));
 
     await videoPage.cmd("DOM.enable");
     await videoPage.cmd("Page.setInterceptFileChooserDialog", { enabled: true });
@@ -306,12 +151,7 @@ export async function videoPoster() {
     const waitEventInRoom = async (bodyName, timeoutMs = 20000) => {
       const end = Date.now() + timeoutMs;
       while (Date.now() < end) {
-        const res = await cs(
-          "GET",
-          `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages?dir=b&limit=10`,
-          bobToken,
-        );
-        const ev = (res.json?.chunk || []).find(
+        const ev = (await newestEvents(bobToken, roomId, 10)).find(
           (e) => e.type === "m.room.message" && e.content?.body === bodyName,
         );
         if (ev) return ev;
@@ -320,21 +160,12 @@ export async function videoPoster() {
       return null;
     };
 
+    // Picks a file, and whether it waits in the composer then.
+    const attach = async (path, timeout) => opened && (await attachFiles(videoPage, [path])) &&
+      videoPage.waitFor((t) => t.includes(basename(path)) && t.includes("✕"), `${basename(path)} attached`, timeout);
+
     // 1. Real 960x540 WebM -> poster extracted, scaled to 800x450 JPEG, URL revoked, <video> dropped.
-    const chooser1P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === videoPage.sessionId);
-    await videoPage.key("a", "KeyA", 65, 1); // Alt-A
-    const chooser1 = await chooser1P.catch(() => null);
-    if (chooser1) {
-      await videoPage.cmd("DOM.setFileInputFiles", {
-        backendNodeId: chooser1.backendNodeId,
-        files: [webmPath],
-      });
-    }
-    const webmChip = opened && !!chooser1 && (await videoPage.waitFor(
-      (t) => t.includes("clip.webm") && t.includes("✕"),
-      "clip.webm attached",
-      15000,
-    ));
+    const webmChip = await attach(webmPath, 15000);
     const watchAfterWebm = await videoWatchState(videoPage);
     ok("video-poster: picking WebM extracts poster, revokes blob URL and drops detached <video>",
       webmChip && watchAfterWebm.videoUrlsCreated === 1 && watchAfterWebm.videoUrlsRevoked === 1 &&
@@ -347,50 +178,36 @@ export async function videoPoster() {
     const webmEv = roomId ? await waitEventInRoom("clip.webm", 20000) : null;
     const wInfo = webmEv?.content?.info || {};
     const tInfo = wInfo.thumbnail_info || {};
-    const thumbUrl = wInfo.thumbnail_url || "";
-    let thumbIsJpeg = false;
     let thumbHasPicture = false;
-    if (thumbUrl.startsWith("mxc://") && bobToken) {
-      const mxcParts = thumbUrl.slice("mxc://".length).split("/");
-      if (mxcParts.length === 2) {
-        noted.named("medium", mxcParts[1]);
-        const dl = await fetch(
-          `${homeserver}/_matrix/client/v1/media/download/${encodeURIComponent(mxcParts[0])}/${encodeURIComponent(mxcParts[1])}`,
-          { headers: { Authorization: `Bearer ${bobToken}` } },
-        );
-        if (dl.ok) {
-          const bytes = Buffer.from(await dl.arrayBuffer());
-          thumbIsJpeg = bytes.length > 32 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-          if (thumbIsJpeg) {
-            // Real phones sent black posters (a frame drawn before it was paintable): decode
-            // the JPEG in a blank page and require it not to be black to the eye, by the
-            // rule the app sends by (is_blank_frame: mean of each pixel's brightest channel
-            // at least 8 of 255, transparent pixels counting 0).
-            const checkPage = await Page.open("video-poster-check", "about:blank", 320, 240, "dark");
-            try {
-              thumbHasPicture = (await checkPage.eval(`(async () => {
-                const bin = atob(${JSON.stringify(bytes.toString("base64"))});
-                const buf = new Uint8Array(bin.length);
-                for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
-                const bmp = await createImageBitmap(new Blob([buf], { type: "image/jpeg" }));
-                const c = document.createElement("canvas");
-                c.width = bmp.width;
-                c.height = bmp.height;
-                const ctx = c.getContext("2d");
-                ctx.drawImage(bmp, 0, 0);
-                bmp.close();
-                const d = ctx.getImageData(0, 0, c.width, c.height).data;
-                let sum = 0;
-                for (let i = 0; i < d.length; i += 4) {
-                  if (d[i + 3] > 0) sum += Math.max(d[i], d[i + 1], d[i + 2]);
-                }
-                return d.length > 0 && sum >= 8 * (d.length / 4);
-              })()`)) === true;
-            } finally {
-              await checkPage.close().catch(() => {});
-            }
+    const thumb = await download(bobToken, wInfo.thumbnail_url);
+    const thumbIsJpeg = isJpeg(thumb);
+    if (thumbIsJpeg) {
+      // Real phones sent black posters (a frame drawn before it was paintable): decode
+      // the JPEG in a blank page and require it not to be black to the eye, by the
+      // rule the app sends by (is_blank_frame: mean of each pixel's brightest channel
+      // at least 8 of 255, transparent pixels counting 0).
+      const checkPage = await Page.open("video-poster-check", "about:blank", 320, 240, "dark");
+      try {
+        thumbHasPicture = (await checkPage.eval(`(async () => {
+          const bin = atob(${JSON.stringify(thumb.toString("base64"))});
+          const buf = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+          const bmp = await createImageBitmap(new Blob([buf], { type: "image/jpeg" }));
+          const c = document.createElement("canvas");
+          c.width = bmp.width;
+          c.height = bmp.height;
+          const ctx = c.getContext("2d");
+          ctx.drawImage(bmp, 0, 0);
+          bmp.close();
+          const d = ctx.getImageData(0, 0, c.width, c.height).data;
+          let sum = 0;
+          for (let i = 0; i < d.length; i += 4) {
+            if (d[i + 3] > 0) sum += Math.max(d[i], d[i + 1], d[i + 2]);
           }
-        }
+          return d.length > 0 && sum >= 8 * (d.length / 4);
+        })()`)) === true;
+      } finally {
+        await checkPage.close().catch(() => {});
       }
     }
     ok("video-poster: uploaded WebM m.video carries 960x540 dims and an 800x450 JPEG poster with a picture",
@@ -401,20 +218,7 @@ export async function videoPoster() {
       `msgtype=${webmEv?.content?.msgtype} dims=${wInfo.w}x${wInfo.h} thumb=${tInfo.w}x${tInfo.h} ${tInfo.mimetype} (${tInfo.size} B, jpeg=${thumbIsJpeg}, picture=${thumbHasPicture})`);
 
     // 2. Corrupt MP4 -> fails open cleanly, revokes blob URL, uploads m.video without poster.
-    const chooser2P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === videoPage.sessionId);
-    await videoPage.key("a", "KeyA", 65, 1); // Alt-A
-    const chooser2 = await chooser2P.catch(() => null);
-    if (chooser2) {
-      await videoPage.cmd("DOM.setFileInputFiles", {
-        backendNodeId: chooser2.backendNodeId,
-        files: [corruptPath],
-      });
-    }
-    const corruptChip = opened && !!chooser2 && (await videoPage.waitFor(
-      (t) => t.includes("corrupt.mp4") && t.includes("✕"),
-      "corrupt.mp4 attached",
-      10000,
-    ));
+    const corruptChip = await attach(corruptPath, 10000);
     const watchAfterCorrupt = await videoWatchState(videoPage);
     ok("video-poster: corrupt video fails open, revokes blob URL and drops detached <video>",
       corruptChip && watchAfterCorrupt.videoUrlsCreated === 2 && watchAfterCorrupt.videoUrlsRevoked === 2 &&
@@ -436,49 +240,19 @@ export async function videoPoster() {
     //    (createImageBitmap of the File), never by decoding it in wasm memory, which never
     //    shrinks (a phone's 48 MP photo would take some 150 MB there, and an iPhone reloads the
     //    page). The m.image carries the size from its header and an 800x600 JPEG.
-    const wasmMem = () => videoPage.eval(
-      "(window.__wasmMemories || []).reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0)");
     const fileBitmaps = () => videoPage.eval("window.__mrVideo ? window.__mrVideo.fileBitmaps : -1");
     const bitmapsBefore = await fileBitmaps();
-    const memBefore = await wasmMem();
-    const chooser3P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === videoPage.sessionId);
-    await videoPage.key("a", "KeyA", 65, 1); // Alt-A
-    const chooser3 = await chooser3P.catch(() => null);
-    if (chooser3) {
-      await videoPage.cmd("DOM.setFileInputFiles", {
-        backendNodeId: chooser3.backendNodeId,
-        files: [photoPath],
-      });
-    }
-    const photoChip = opened && !!chooser3 && (await videoPage.waitFor(
-      (t) => t.includes("photo.png") && t.includes("✕"),
-      "photo.png attached",
-      20000,
-    ));
+    const memBefore = await wasmBytes(videoPage);
+    const photoChip = await attach(photoPath, 20000);
     await videoPage.key("Enter", "Enter", 13);
     await videoPage.waitGone("✕", 20000);
     const photoEv = roomId ? await waitEventInRoom("photo.png", 30000) : null;
-    const memAfter = await wasmMem();
+    const memAfter = await wasmBytes(videoPage);
     const bitmapsAfter = await fileBitmaps();
     const phInfo = photoEv?.content?.info || {};
     const phThumb = phInfo.thumbnail_info || {};
-    const phThumbUrl = phInfo.thumbnail_url || "";
-    let phThumbIsJpeg = false;
-    if (phThumbUrl.startsWith("mxc://") && bobToken) {
-      const mxcParts = phThumbUrl.slice("mxc://".length).split("/");
-      if (mxcParts.length === 2) {
-        noted.named("medium", mxcParts[1]);
-        const dl = await fetch(
-          `${homeserver}/_matrix/client/v1/media/download/${encodeURIComponent(mxcParts[0])}/${encodeURIComponent(mxcParts[1])}`,
-          { headers: { Authorization: `Bearer ${bobToken}` } },
-        );
-        if (dl.ok) {
-          const bytes = Buffer.from(await dl.arrayBuffer());
-          phThumbIsJpeg = bytes.length > 32 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff &&
-            bytes.length === Number(phThumb.size);
-        }
-      }
-    }
+    const photoThumb = await download(bobToken, phInfo.thumbnail_url);
+    const phThumbIsJpeg = isJpeg(photoThumb) && photoThumb.length === Number(phThumb.size);
     const watchAfterPhoto = await videoWatchState(videoPage);
     ok("video-poster: a 12 MP picture goes with its header's size and an 800x600 JPEG the browser made from the file",
       photoChip && photoEv?.content?.msgtype === "m.image" &&
@@ -519,21 +293,8 @@ export async function videoPoster() {
     let hungElapsedMs = -1;
     let hungEv = null;
     try {
-      const chooserHungP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === videoPage.sessionId);
-      await videoPage.key("a", "KeyA", 65, 1); // Alt-A
-      const chooserHung = await chooserHungP.catch(() => null);
       const hungStart = Date.now();
-      if (chooserHung) {
-        await videoPage.cmd("DOM.setFileInputFiles", {
-          backendNodeId: chooserHung.backendNodeId,
-          files: [hungPath],
-        });
-      }
-      hungChip = opened && !!chooserHung && (await videoPage.waitFor(
-        (t) => t.includes("hung.png") && t.includes("✕"),
-        "hung.png attached",
-        10000,
-      ));
+      hungChip = await attach(hungPath, 10000);
       hungElapsedMs = Date.now() - hungStart;
       await videoPage.key("Enter", "Enter", 13);
       await videoPage.waitGone("✕", 20000);
@@ -579,20 +340,7 @@ export async function videoPoster() {
     let fbChip = false;
     let fbEv = null;
     try {
-      const chooser4P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === videoPage.sessionId);
-      await videoPage.key("a", "KeyA", 65, 1); // Alt-A
-      const chooser4 = await chooser4P.catch(() => null);
-      if (chooser4) {
-        await videoPage.cmd("DOM.setFileInputFiles", {
-          backendNodeId: chooser4.backendNodeId,
-          files: [fallbackPath],
-        });
-      }
-      fbChip = opened && !!chooser4 && (await videoPage.waitFor(
-        (t) => t.includes("fallback.png") && t.includes("✕"),
-        "fallback.png attached",
-        20000,
-      ));
+      fbChip = await attach(fallbackPath, 20000);
       await videoPage.key("Enter", "Enter", 13);
       await videoPage.waitGone("✕", 20000);
       fbEv = roomId ? await waitEventInRoom("fallback.png", 30000) : null;
@@ -618,14 +366,7 @@ export async function videoPoster() {
   } finally {
     await genPage.close().catch(() => {});
     await videoPage.close().catch(() => {});
-    const bobToken = bobAuth?.access_token;
-    if (bobToken) {
-      if (roomId) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
-      }
-      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
-    }
+    await leaveAndLogOut(bobToken, [roomId]);
     rmSync(posterDir, { recursive: true, force: true });
   }
 }
@@ -633,21 +374,6 @@ export async function videoPoster() {
 // --- 5a-6. Browser video playback overlay (Task 235) ---------------------------------
 
 export async function video() {
-  const homeserver = new URL(sessionUrl).origin;
-  const b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  const b64std = (buf) => buf.toString("base64").replace(/=+$/, "");
-  const cs = async (method, path, token, body, contentType = "application/json") => {
-    const headers = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (body !== undefined) headers["Content-Type"] = contentType;
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
-    });
-    const json = await res.json().catch(() => null);
-    return { ok: res.ok, status: res.status, json };
-  };
   const makeSilentWav = (ms = 200) => {
     const rate = 8000;
     const samples = Math.floor((rate * ms) / 1000);
@@ -667,11 +393,11 @@ export async function video() {
     buf.fill(0x80, 44);
     return buf;
   };
-  const VIDEO_PLAY_WATCH = `(() => {
+  const VIDEO_PLAY_WATCH = `${WATCH_BLOB_URLS}
+  (() => {
     const log = window.__mrVidPlay = {
+      ...window.__blobUrls,
       plays: [],
-      created: [],
-      revoked: [],
       resizes: 0,
       syntheticResize: false,
       rafCallbacks: 0,
@@ -757,17 +483,6 @@ export async function video() {
         }
       }
       return origFetch(input, init);
-    };
-    const create = URL.createObjectURL;
-    URL.createObjectURL = function (object) {
-      const url = create.call(URL, object);
-      log.created.push({ url, type: (object && object.type) || "" });
-      return url;
-    };
-    const revoke = URL.revokeObjectURL;
-    URL.revokeObjectURL = function (url) {
-      log.revoked.push(url);
-      return revoke.call(URL, url);
     };
     const play = HTMLMediaElement.prototype.play;
     HTMLMediaElement.prototype.play = function () {
@@ -912,47 +627,22 @@ export async function video() {
     return true;
   };
 
-  let bobAuth = null;
-  let roomId = null;
+  let bobToken = "";
+  let roomId = "";
   const genPage = await Page.open("vid-play-gen", "about:blank", 640, 480, "dark");
   const deskPage = await Page.open("video-desktop", null, 1280, 800, "dark");
   const phonePage = await Page.open("video-phone", null, 390, 844, "dark");
   try {
-    const webmB64 = await genPage.eval(`(async () => {
-      const c = document.createElement("canvas");
-      c.width = 320;
-      c.height = 240;
-      const ctx = c.getContext("2d");
-      const paint = (i) => {
-        ctx.fillStyle = i % 2 === 0 ? "#24476b" : "#c85a32";
-        ctx.fillRect(0, 0, c.width, c.height);
+    const webmBytes = await recordClip(genPage, {
+      width: 320, height: 240, frames: 28, pause: 100,
+      paint: `(ctx, frame) => {
+        ctx.fillStyle = frame % 2 === 0 ? "#24476b" : "#c85a32";
+        ctx.fillRect(0, 0, 320, 240);
         ctx.fillStyle = "#f4f1ea";
-        ctx.fillRect(20 + (i * 12) % 200, 60, 80, 80);
-      };
-      paint(0);
-      const stream = c.captureStream(15);
-      const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
-        ? "video/webm;codecs=vp8"
-        : "video/webm";
-      const rec = new MediaRecorder(stream, { mimeType: mime });
-      const chunks = [];
-      rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
-      const stopped = new Promise((resolve) => { rec.onstop = resolve; });
-      rec.start();
-      for (let i = 1; i <= 28; i++) {
-        await new Promise((r) => setTimeout(r, 100));
-        paint(i);
-      }
-      rec.stop();
-      await stopped;
-      stream.getTracks().forEach((t) => t.stop());
-      const buf = new Uint8Array(await new Blob(chunks, { type: "video/webm" }).arrayBuffer());
-      let bin = "";
-      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
-      return btoa(bin);
-    })()`);
+        ctx.fillRect(20 + (frame * 12) % 200, 60, 80, 80);
+      }`,
+    });
     await genPage.close().catch(() => {});
-    const webmBytes = Buffer.from(webmB64 || "", "base64");
 
     // Generate a real H.264/AAC QuickTime .mov (ftypqt  ) when ffmpeg + libx264 are present,
     // so we prove Chromium (where canPlayType("video/quicktime") === "") plays it via the
@@ -995,47 +685,12 @@ export async function video() {
       "giant.webm",
     );
 
-    noted.secret("password", "bobpass");
-    bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
-      type: "m.login.password",
-      identifier: { type: "m.id.user", user: "bob" },
-      password: "bobpass",
-      initial_device_display_name: "smoke video setup",
-    })).json;
-    const bobToken = bobAuth?.access_token;
-    noted.answered(bobAuth);
-    const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Video Play Room",
-      preset: "private_chat",
-    });
-    roomId = created.json?.room_id;
-    if (roomId) noted.named("room", roomId);
+    bobToken = (await logInAtServer("bob", "bobpass", "smoke video setup")).access_token;
+    roomId = await createRoom(bobToken, "Video Play Room");
 
-    const uploadEncryptedVideo = async (txn, filename, bytes, info) => {
-      const keyBytes = randomBytes(32);
-      const ivBytes = Buffer.concat([randomBytes(8), Buffer.alloc(8)]);
-      const cipher = createCipheriv("aes-256-ctr", keyBytes, ivBytes);
-      const ciphertext = Buffer.concat([cipher.update(bytes), cipher.final()]);
-      const up = await cs("POST", `/_matrix/media/v3/upload?filename=${encodeURIComponent(filename)}`,
-        bobToken, ciphertext, "application/octet-stream");
-      const mxc = up.json?.content_uri;
-      if (mxc) noted.named("medium", mxc.replace(/^mxc:\/\/[^/]+\//, ""));
-      noted.secret("key", b64url(keyBytes));
-      return cs("PUT",
-        `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${txn}`,
-        bobToken, {
-          msgtype: "m.video",
-          body: filename,
-          file: {
-            url: mxc,
-            key: { kty: "oct", key_ops: ["encrypt", "decrypt"], alg: "A256CTR", k: b64url(keyBytes), ext: true },
-            iv: b64std(ivBytes),
-            hashes: { sha256: b64std(createHash("sha256").update(ciphertext).digest()) },
-            v: "v2",
-          },
-          info,
-        });
-    };
+    const sendVideo = async (name, bytes, info) => sendMessage(bobToken, roomId, {
+      msgtype: "m.video", body: name, file: await uploadEncrypted(bobToken, name, bytes), info,
+    });
 
     const corruptWebm = Buffer.concat([
       Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x82, 0x84]),
@@ -1043,38 +698,38 @@ export async function video() {
     ]);
     const audioOnlyWav = makeSilentWav(250);
     const sentGood = roomId && webmBytes.length > 256
-      ? await uploadEncryptedVideo("vid-good", "demo-clip.webm", webmBytes, {
+      ? await sendVideo("demo-clip.webm", webmBytes, {
         mimetype: "video/webm", size: webmBytes.length, w: 320, h: 240,
       }) : { ok: false };
     // As a bridge sends a GIF: a video with its mark.
     const sentGif = roomId && webmBytes.length > 256
-      ? await uploadEncryptedVideo("vid-gif", "bridge-gif.webm", webmBytes, {
+      ? await sendVideo("bridge-gif.webm", webmBytes, {
         mimetype: "video/webm", size: webmBytes.length, w: 320, h: 240, "fi.mau.gif": true,
       }) : { ok: false };
     const sentMov = !movBytes ? { ok: true }
-      : (roomId ? await uploadEncryptedVideo("vid-mov", "clip.mov", movBytes, {
+      : (roomId ? await sendVideo("clip.mov", movBytes, {
         mimetype: "video/quicktime", size: movBytes.length, w: 320, h: 240,
       }) : { ok: false });
-    const sentBad = roomId ? await uploadEncryptedVideo("vid-bad", "broken.webm", corruptWebm, {
+    const sentBad = roomId ? await sendVideo("broken.webm", corruptWebm, {
       mimetype: "video/webm", size: corruptWebm.length,
     }) : { ok: false };
-    const sentAudioOnly = roomId ? await uploadEncryptedVideo("vid-zero", "no-track.bin", audioOnlyWav, {
+    const sentAudioOnly = roomId ? await sendVideo("no-track.bin", audioOnlyWav, {
       size: audioOnlyWav.length,
     }) : { ok: false };
     // 10c: upload VALID WebM bytes labelled video/x-msvideo so removing the pre-fetch refusal
     // would actually fetch and decode the clip instead of failing on sniff.
     const sentAvi = roomId && webmBytes.length > 256
-      ? await uploadEncryptedVideo("vid-avi", "legacy.avi", webmBytes, {
+      ? await sendVideo("legacy.avi", webmBytes, {
         mimetype: "video/x-msvideo", size: webmBytes.length,
       }) : { ok: false };
     const sentSlow = roomId && webmBytes.length > 256
-      ? await uploadEncryptedVideo("vid-slow", "slow-cancel.webm", webmBytes, {
+      ? await sendVideo("slow-cancel.webm", webmBytes, {
         mimetype: "video/webm", size: webmBytes.length, w: 320, h: 240,
       }) : { ok: false };
-    const sentPhoneBig = roomId ? await uploadEncryptedVideo("vid-pbig", "phone-big.webm", Buffer.from("x"), {
+    const sentPhoneBig = roomId ? await sendVideo("phone-big.webm", Buffer.from("x"), {
       mimetype: "video/webm", size: 150_000_000,
     }) : { ok: false };
-    const sentGiant = roomId ? await uploadEncryptedVideo("vid-giant", "giant.webm", Buffer.from("x"), {
+    const sentGiant = roomId ? await sendVideo("giant.webm", Buffer.from("x"), {
       mimetype: "video/webm", size: 300_000_000,
     }) : { ok: false };
     ok("video: encrypted video fixtures posted to test room",
@@ -1083,39 +738,8 @@ export async function video() {
 
     const loginAndOpen = async (page) => {
       await page.navigate(sessionUrl);
-      await page.waitText("Log in to Matrix", 60000);
-      await page.clearField();
-      await page.type(homeserver);
-      await page.key("Tab", "Tab", 9);
-      await page.type("bob");
-      await page.key("Tab", "Tab", 9);
-      await page.type("bobpass");
-      await page.key("Enter", "Enter", 13);
-      await page.waitFor((t) => isSyncedScreen(t), "synced session for video", 60000);
-      // What bob's account puts over everything by itself (OFFERS) goes away first,
-      // or it takes the room filter's keys.
-      await afterLogin(page, "bob");
-      const sess = await page.eval(`(() => {
-        let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
-        return { r, p: localStorage.getItem('mr.passphrase') };
-      })()`);
-      if (sess?.r) {
-        noted.kept(sess.r);
-      }
-      if (sess?.p) noted.secret("passphrase", sess.p);
-      await page.key("k", "KeyK", 75, 2);
-      await page.type("video play");
-      await page.waitFor(
-        (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("video play")),
-        "filtered video play room",
-        15000,
-      );
-      await page.key("Enter", "Enter", 13);
-      await page.waitFor(
-        (t) => t.split("\n").slice(0, 3).some((l) => l.includes("Video Play Room")),
-        "opened video play room",
-        15000,
-      );
+      await logInOn(page, "bob", "bobpass");
+      await openRoomOn(page, "Video Play Room");
       await page.waitText("giant.webm", 15000);
     };
 
@@ -1712,13 +1336,6 @@ export async function video() {
     await genPage.close().catch(() => {});
     await deskPage.close().catch(() => {});
     await phonePage.close().catch(() => {});
-    const bobToken = bobAuth?.access_token;
-    if (bobToken) {
-      if (roomId) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
-      }
-      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
-    }
+    await leaveAndLogOut(bobToken, [roomId]);
   }
 }

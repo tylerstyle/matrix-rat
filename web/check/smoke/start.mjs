@@ -1,10 +1,12 @@
 // The first moments of a page: the login screen, and what an earlier login, a test build or a
 // newer version of the app left in the browser. A login itself is in session.mjs and logins.mjs.
 
-import { consoleLines, noted, ok, pageUrl, sessionUrl, sleep } from "./driver/run.mjs";
+import { consoleLines, homeserver, noted, ok, pageUrl, sessionUrl, sleep } from "./driver/run.mjs";
 import { networkUrls } from "./driver/network.mjs";
 import { demoUrl, Page } from "./driver/page.mjs";
 import { KEPT, timesSaid } from "./driver/login.mjs";
+import { ask } from "./driver/server.mjs";
+import { logInAtServer } from "./driver/accounts.mjs";
 
 // --- 1. Without ?demo: the login screen; answers of a login by the browser --------
 
@@ -678,36 +680,16 @@ export async function leftovers() {
 // --- 5a. The test build's leftovers (step 19): live logout on dev homeserver --------
 
 export async function leftoversLive() {
-  const homeserver = new URL(sessionUrl).origin;
-  const loginRes = await fetch(`${homeserver}/_matrix/client/v3/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      type: "m.login.password",
-      identifier: { type: "m.id.user", user: "alice" },
-      password: "alicepass",
-      initial_device_display_name: "matrix-rat web (test build)",
-    }),
-  });
-  const loginJson = loginRes.ok ? await loginRes.json() : null;
-  const oldToken = loginJson?.access_token ?? "";
-  const oldDevice = loginJson?.device_id ?? "";
-  const oldUser = loginJson?.user_id ?? "";
+  const { access_token: oldToken = "", device_id: oldDevice = "", user_id: oldUser = "" } =
+    await logInAtServer("alice", "alicepass", "matrix-rat web (test build)");
   const oldStore = "mrw-0a1b2c3d4e5f";
   const oldPass = "deadbeef".repeat(8);
   const oldOauth = "mrw-live-oauth-secret-19";
-  if (oldToken) {
-    noted.secret("token", oldToken, oldOauth);
-    noted.secret("store", oldStore);
-    noted.secret("passphrase", oldPass);
-  }
-  if (oldDevice) noted.named("device", oldDevice);
+  noted.secret("token", oldOauth);
+  noted.secret("store", oldStore);
+  noted.secret("passphrase", oldPass);
 
-  const beforeWhoami = oldToken
-    ? await fetch(`${homeserver}/_matrix/client/v3/account/whoami`, {
-        headers: { Authorization: `Bearer ${oldToken}` },
-      })
-    : null;
+  const beforeWhoami = await ask("GET", "account/whoami", oldToken);
 
   const openDb = (name) => `new Promise((resolve, reject) => {
     const req = indexedDB.open(${JSON.stringify(name)}, 1);
@@ -755,16 +737,9 @@ export async function leftoversLive() {
     };
   })()`);
 
-  const afterWhoami = oldToken
-    ? await fetch(`${homeserver}/_matrix/client/v3/account/whoami`, {
-        headers: { Authorization: `Bearer ${oldToken}` },
-      })
-    : null;
-  const afterWhoamiJson = afterWhoami ? await afterWhoami.json().catch(() => null) : null;
-  const loggedOutOnServer =
-    beforeWhoami?.status === 200 &&
-    afterWhoami?.status === 401 &&
-    afterWhoamiJson?.errcode === "M_UNKNOWN_TOKEN";
+  const afterWhoami = await ask("GET", "account/whoami", oldToken);
+  const loggedOutOnServer = !!oldToken && beforeWhoami.status === 200 && afterWhoami.status === 401 &&
+    afterWhoami.json?.errcode === "M_UNKNOWN_TOKEN";
 
   ok("test build leftovers (live homeserver): mrw.* and mrw-* deleted and mr.* kept",
     ready &&
@@ -779,6 +754,6 @@ export async function leftoversLive() {
     `mrwDbs=${state.mrwDbs.length}, mrKeepDb=${state.hasMrKeepDb}`);
   ok("test build leftovers (live homeserver): old access_token revoked (whoami -> 401 M_UNKNOWN_TOKEN)",
     loggedOutOnServer,
-    `before=${beforeWhoami?.status ?? "-"}, after=${afterWhoami?.status ?? "-"} ${afterWhoamiJson?.errcode ?? ""}`);
+    `before=${beforeWhoami.status}, after=${afterWhoami.status} ${afterWhoami.json?.errcode ?? ""}`);
   await leftoverPage.close();
 }

@@ -4,118 +4,51 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { downloadsDir, info, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
+import { downloadsDir, homeserver, info, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { send, waitEvent } from "./driver/devtools.mjs";
 import { fits, Page, sizeNote } from "./driver/page.mjs";
-import { afterLogin, afterStart, isSyncedScreen, logOut } from "./driver/login.mjs";
+import { afterStart, isSyncedScreen, logInOn, logOut } from "./driver/login.mjs";
+import { ask, createRoom, joinRoom, leaveForGood, newestEvents, sendMessage, upload } from "./driver/server.mjs";
+import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
+import { openRoomOn } from "./driver/chat.mjs";
 
 // Step 12 live room checks (after reload/offline/reauth so Step 12 Check never sits above
 // Test Lounge in IndexedDB during the offline check): pre-seed 65 messages, log in, open
 // room, send with desktop keys, receive live from bob, Save file download + delayed revoke,
 // scroll back via server back-pagination, resize keeping selected message visible, and
 // log out cleanly leaving zero mr.*/mrw.* keys or IndexedDB databases behind.
-export async function sessionRooms({ homeserver, page, read, synced }) {
-  const cs = async (method, path, token, body = undefined, contentType = "application/json") => {
-    const headers = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (body !== undefined) headers["Content-Type"] = contentType;
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : (contentType === "application/json" ? JSON.stringify(body) : body),
-    });
-    const data = await res.json().catch(() => null);
-    return { status: res.status, ok: res.ok, data };
-  };
-  const bobLogin = await cs("POST", "/_matrix/client/v3/login", null, {
-    type: "m.login.password",
-    identifier: { type: "m.id.user", user: "bob" },
-    password: "bobpass",
-    initial_device_display_name: "step12-smoke-bob",
-  });
-  const bobToken = bobLogin.data?.access_token ?? "";
-  if (bobToken) noted.secret("token", bobToken);
-  if (bobLogin.data?.device_id) noted.named("device", bobLogin.data.device_id);
-  let step12Room = null;
+export async function sessionRooms({ page, synced }) {
+  const { access_token: bobToken = "", user_id: bobUserId = "" } =
+    await logInAtServer("bob", "bobpass", "step12-smoke-bob");
+  const bobSays = (room, body) => sendMessage(bobToken, room, { msgtype: "m.text", body });
+  let step12Room = "";
   let step12AliceToken = "";
   try {
     if (bobToken) {
-      const alicePre = await cs("POST", "/_matrix/client/v3/login", null, {
-        type: "m.login.password",
-        identifier: { type: "m.id.user", user: "alice" },
-        password: "alicepass",
-        initial_device_display_name: "step12-smoke-alice-seed",
-      });
-      const alicePreToken = alicePre.data?.access_token ?? "";
-      if (alicePreToken) noted.secret("token", alicePreToken);
-      if (alicePre.data?.device_id) noted.named("device", alicePre.data.device_id);
-      const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-        name: "Step 12 Check",
-        preset: "public_chat",
-      });
-      step12Room = created.data?.room_id ?? null;
+      const { access_token: alicePreToken = "" } = await logInAtServer("alice", "alicepass", "step12-smoke-alice-seed");
+      step12Room = await createRoom(bobToken, "Step 12 Check", { preset: "public_chat" });
       if (step12Room && alicePreToken) {
-        const encRoom = encodeURIComponent(step12Room);
-        const seedTag = Date.now();
         for (let start = 1; start <= 64; start += 10) {
           const batch = [];
           for (let i = start; i < Math.min(start + 10, 65); i++) {
-            const tag = String(i).padStart(2, "0");
-            batch.push(cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12h-${seedTag}-${i}`, bobToken, {
-              msgtype: "m.text",
-              body: `step12-hist-${tag}`,
-            }));
+            batch.push(bobSays(step12Room, `step12-hist-${String(i).padStart(2, "0")}`));
           }
           await Promise.all(batch);
         }
-        const joined = await cs("POST", `/_matrix/client/v3/join/${encRoom}`, alicePreToken, {});
+        const joined = await joinRoom(alicePreToken, step12Room);
         if (!joined.ok) info(`step12 join failed: status=${joined.status}`);
-        await cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12h-${seedTag}-65`, bobToken, {
-          msgtype: "m.text",
-          body: "step12-hist-65",
-        });
+        await bobSays(step12Room, "step12-hist-65");
       }
-      if (alicePreToken) {
-        await cs("POST", "/_matrix/client/v3/logout", alicePreToken, {}).catch(() => {});
-      }
+      await leaveAndLogOut(alicePreToken);
     }
 
-    await page.clearField();
-    await page.type(homeserver);
-    await page.key("Tab", "Tab", 9);
-    await page.type("alice");
-    await page.key("Tab", "Tab", 9);
-    await page.type("alicepass");
-    await page.key("Enter", "Enter", 13);
-    await page.waitFor(synced, "Step 12 live synced room list", 60000);
-    // A fresh login again (the stores went with the logout): what the account offers by
-    // itself (OFFERS) comes once more, and would take the room filter's keys or, after
-    // the reloads below, the palette's "log out".
-    await afterLogin(page, "alice");
-    const s12Rec = (await page.eval(read)).r;
-    if (s12Rec) {
-      step12AliceToken = s12Rec.tokens?.access ?? "";
-      noted.kept(s12Rec);
-    }
+    // A fresh login again (the stores went with the logout).
+    const { record: s12Rec } = await logInOn(page, "alice", "alicepass");
+    step12AliceToken = s12Rec?.tokens?.access ?? "";
 
-    // Filter the live room list via Ctrl-K (alice may hold many pending invites above Rooms)
-    // and open "Step 12 Check".
-    await page.key("k", "KeyK", 75, 2);
-    await sleep(100);
-    await page.type("Step 12 Check");
-    const roomInList = !!step12Room && (await page.waitFor(
-      (t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Step 12 Check")),
-      "Step 12 Check in filtered room list",
-      30000,
-    ));
-    if (roomInList) {
-      await page.key("Enter", "Enter", 13);
-    }
-    const roomOpened = roomInList && (await page.waitFor(
-      (t) => t.split("\n")[0].includes("Step 12 Check") && t.includes("step12-hist-65"),
-      "Step 12 Check opened with newest seeded message",
-      30000,
-    ));
+    // Open "Step 12 Check" through the filter: alice may hold many invites above her rooms.
+    const roomOpened = !!step12Room && (await openRoomOn(page, "Step 12 Check")) &&
+      (await page.waitText("step12-hist-65", 30000));
     const oldestHiddenInitially = roomOpened && !(await page.text()).includes("step12-hist-01");
     ok("live session: opening a room shows its newest messages", roomOpened && oldestHiddenInitially,
       `opened=${roomOpened}, hist01NotYetLoaded=${oldestHiddenInitially}`);
@@ -138,10 +71,8 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
     );
     let sentOnServer = false;
     if (step12Room && bobToken) {
-      const encRoom = encodeURIComponent(step12Room);
       for (let i = 0; i < 30 && !sentOnServer; i++) {
-        const recent = await cs("GET", `/_matrix/client/v3/rooms/${encRoom}/messages?dir=b&limit=5`, bobToken);
-        sentOnServer = (recent.data?.chunk ?? []).some((e) => e.content?.body === sentText);
+        sentOnServer = (await newestEvents(bobToken, step12Room, 5)).some((e) => e.content?.body === sentText);
         if (!sentOnServer) await sleep(200);
       }
     }
@@ -151,13 +82,7 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
 
     // Receive a message posted by the second test account (bob) without a reload.
     const recvText = `step12-recv-${Date.now()}`;
-    if (step12Room && bobToken) {
-      const encRoom = encodeURIComponent(step12Room);
-      await cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12r-${Date.now()}`, bobToken, {
-        msgtype: "m.text",
-        body: recvText,
-      });
-    }
+    if (step12Room && bobToken) await bobSays(step12Room, recvText);
     const receivedLive = await page.waitText(recvText, 30000);
     ok("live session: receiving a message from another account appears without reload", receivedLive);
 
@@ -203,17 +128,9 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
         Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0x42]),
         Buffer.from("matrix-rat live browser download check\n", "utf8"),
       ]);
-      const up = await cs(
-        "POST",
-        `/_matrix/media/v3/upload?filename=${encodeURIComponent(fileName)}`,
-        bobToken,
-        payload,
-        "application/octet-stream",
-      );
-      const mxc = up.data?.content_uri ?? "";
+      const mxc = await upload(bobToken, fileName, payload);
       if (mxc) {
-        const encRoom = encodeURIComponent(step12Room);
-        await cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12f-${Date.now()}`, bobToken, {
+        await sendMessage(bobToken, step12Room, {
           msgtype: "m.file",
           body: fileName,
           filename: fileName,
@@ -316,22 +233,7 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
 
     // Step 10 (Candidate 3 parts 3, 4, 5, 7):
     // 1. Draft flushed immediately on visibilitychange(hidden) (before the idle save) and survives reload.
-    const openStep12Room = async () => {
-      await page.key("k", "KeyK", 75, 2);
-      await sleep(100);
-      await page.type("Step 12 Check");
-      const foundRoom = await page.waitFor(
-        (t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Step 12 Check")),
-        "Step 12 Check after reload",
-        30000,
-      );
-      if (foundRoom) await page.key("Enter", "Enter", 13);
-      return foundRoom && await page.waitFor(
-        (t) => t.split("\n")[0].includes("Step 12 Check"),
-        "Step 12 Check opened after reload",
-        30000,
-      );
-    };
+    const openStep12Room = () => openRoomOn(page, "Step 12 Check");
     await page.key("3", "Digit3", 51, 1);
     await sleep(50);
     const visDraft = `s10vis-${Date.now()}`;
@@ -388,13 +290,7 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
     // finding F16): two rooms, of which one at most is on top of the list.
     const reopened = [];
     for (const name of ["Test Lounge", "Step 12 Check"]) {
-      await page.key("k", "KeyK", 75, 2);
-      await sleep(100);
-      await page.type(name);
-      await page.waitFor((t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes(name)),
-        `${name} in the filtered list`, 30000);
-      await page.key("Enter", "Enter", 13);
-      const opened = await page.waitFor((t) => t.split("\n")[0].includes(name), `${name} opened`, 30000);
+      const opened = await openRoomOn(page, name);
       await page.navigate(sessionUrl);
       await page.waitFor(synced, `synced after a reload in ${name}`, 60000);
       await afterStart(page, "alice");
@@ -673,24 +569,14 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
       };
       return true;
     })()`);
-    let badgeRoomId = null;
+    let badgeRoomId = "";
     let badgeDiag = { roomMade: false, joinOk: null, sendOk: null, title: "" };
     if (bobToken && step12AliceToken) {
-      const createdBadge = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-        name: "Step 10 Badge Check",
-        preset: "public_chat",
-      });
-      badgeRoomId = createdBadge.data?.room_id ?? null;
-      badgeDiag.roomMade = badgeRoomId !== null;
+      badgeRoomId = await createRoom(bobToken, "Step 10 Badge Check", { preset: "public_chat" });
+      badgeDiag.roomMade = !!badgeRoomId;
       if (badgeRoomId) {
-        const encBadge = encodeURIComponent(badgeRoomId);
-        const j = await cs("POST", `/_matrix/client/v3/join/${encBadge}`, step12AliceToken, {}).catch(() => ({ ok: false }));
-        badgeDiag.joinOk = j.ok;
-        const s = await cs("PUT", `/_matrix/client/v3/rooms/${encBadge}/send/m.room.message/s12badge-${Date.now()}`, bobToken, {
-          msgtype: "m.text",
-          body: "badge-unread-ping",
-        });
-        badgeDiag.sendOk = s.ok;
+        badgeDiag.joinOk = (await joinRoom(step12AliceToken, badgeRoomId).catch(() => ({ ok: false }))).ok;
+        badgeDiag.sendOk = (await bobSays(badgeRoomId, "badge-unread-ping")).ok;
       }
     }
     let gotUnreadBadge = false;
@@ -703,22 +589,10 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
       await sleep(100);
     }
     badgeDiag.title = await page.title();
-    if (badgeRoomId && step12AliceToken) {
-      const encBadge = encodeURIComponent(badgeRoomId);
-      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/leave`, step12AliceToken, {}).catch(() => {});
-      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/forget`, step12AliceToken, {}).catch(() => {});
-    }
-    if (badgeRoomId && bobToken) {
-      const encBadge = encodeURIComponent(badgeRoomId);
-      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/leave`, bobToken, {}).catch(() => {});
-      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/forget`, bobToken, {}).catch(() => {});
-    }
-    if (step12Room && step12AliceToken) {
-      const encRoom = encodeURIComponent(step12Room);
-      await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, step12AliceToken, {}).catch(() => {});
-      await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, step12AliceToken, {}).catch(() => {});
-      step12AliceToken = "";
-    }
+    if (step12AliceToken) await leaveForGood(step12AliceToken, [badgeRoomId, step12Room]);
+    if (bobToken) await leaveForGood(bobToken, [badgeRoomId]);
+    // The logout ends this login: the end below has nothing left to do for it.
+    step12AliceToken = "";
     await logOut(page);
     for (let i = 0; i < 300; i++) {
       await sleep(100);
@@ -739,16 +613,12 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
 
     // Task 144 item 8(a): Recovery key field on a phone — tapping the key bar's Paste key
     // with clipboard permission granted pastes the recovery key into #field-secret.
-    const bobUserId = bobLogin.data?.user_id ?? "";
     let setFakeRecKey = false;
-    if (bobToken && bobUserId) {
-      const encBob = encodeURIComponent(bobUserId);
-      const prevRec = await cs("GET", `/_matrix/client/v3/user/${encBob}/account_data/m.secret_storage.default_key`, bobToken);
-      if (!prevRec.data?.key) {
-        const putRes = await cs("PUT", `/_matrix/client/v3/user/${encBob}/account_data/m.secret_storage.default_key`, bobToken, {
-          key: "smoke-task144-rec-key",
-        });
-        setFakeRecKey = putRes.ok;
+    const defaultKey = `user/${encodeURIComponent(bobUserId)}/account_data/m.secret_storage.default_key`;
+    if (bobToken) {
+      const before = await ask("GET", defaultKey, bobToken);
+      if (!before.json?.key) {
+        setFakeRecKey = (await ask("PUT", defaultKey, bobToken, { key: "smoke-task144-rec-key" })).ok;
       }
     }
     const recPhone = await Page.open("phone-recovery-paste", null, 390, 844);
@@ -762,6 +632,7 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
       });
       await recPhone.navigate(sessionUrl);
       await recPhone.waitText("Log in to Matrix", 20000);
+      // By hand, for the mark between the password and Enter.
       await recPhone.clearField();
       await recPhone.type(homeserver);
       await recPhone.key("Tab", "Tab", 9);
@@ -913,25 +784,10 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
       }
     } finally {
       await recPhone.close();
-      if (setFakeRecKey && bobToken && bobUserId) {
-        const encBob = encodeURIComponent(bobUserId);
-        await cs("PUT", `/_matrix/client/v3/user/${encBob}/account_data/m.secret_storage.default_key`, bobToken, {}).catch(() => {});
-      }
+      if (setFakeRecKey) await ask("PUT", defaultKey, bobToken, {}).catch(() => {});
     }
   } finally {
-    if (step12Room) {
-      const encRoom = encodeURIComponent(step12Room);
-      if (step12AliceToken) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, step12AliceToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, step12AliceToken, {}).catch(() => {});
-      }
-      if (bobToken) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, bobToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, bobToken, {}).catch(() => {});
-      }
-    }
-    if (bobToken) {
-      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
-    }
+    if (step12AliceToken) await leaveForGood(step12AliceToken, [step12Room]);
+    await leaveAndLogOut(bobToken, [step12Room]);
   }
 }

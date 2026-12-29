@@ -9,6 +9,9 @@ const [, debugPort, shotsArg] = process.argv.slice(2);
 export const shots = shotsArg || "";
 export const fixturesDir = process.env.SMOKE_FIXTURES || "";
 export const downloadsDir = process.env.SMOKE_DOWNLOADS || "";
+// The address the test homeserver is reached at: the session page's own, which passes its
+// requests on. "" without a session page.
+export const homeserver = sessionUrl ? new URL(sessionUrl).origin : "";
 
 export const oauthHomeserver = process.env.SMOKE_OAUTH_HOMESERVER || "";
 

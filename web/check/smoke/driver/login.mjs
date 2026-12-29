@@ -1,8 +1,43 @@
-// What a login brings with it: the windows that open by themselves after it and have to be put
-// away before the next key, whether the app has synced, and the way to log out. Accounts made for
-// one part are in accounts.mjs.
+// A login on a page: the form, whether the app has synced, the windows that open by themselves
+// after it and have to be put away before the next key, and the way to log out. Accounts made for
+// one part, and logins without a page, are in accounts.mjs.
 
-import { info, sleep } from "./run.mjs";
+import { info, noted, sleep } from "./run.mjs";
+
+// Types a login into the form, and sends it. The address is the page's own, which passes its
+// requests on to the test homeserver.
+export async function fillInLogin(page, user, password) {
+  noted.secret("password", password);
+  await page.waitText("Log in to Matrix", 60000);
+  await page.clearField();
+  await page.type(await page.eval("location.origin"));
+  await page.key("Tab", "Tab", 9);
+  await page.type(user);
+  await page.key("Tab", "Tab", 9);
+  await page.type(password);
+  await page.key("Enter", "Enter", 13);
+}
+// What the page keeps of its login (`{ user, device, store, tokens, … }`), or null. All that must
+// not come out is noted, also the passphrase of its stores.
+export async function keptBy(page) {
+  const { record, passphrase } = await page.eval(`(() => {
+    let record = null;
+    try { record = JSON.parse(localStorage.getItem("mr.session")); } catch {}
+    return { record, passphrase: localStorage.getItem("mr.passphrase") };
+  })()`);
+  noted.kept(record);
+  noted.secret("passphrase", passphrase);
+  return record;
+}
+// Logs in on a page's login screen: whether it synced and its screen is free, and what the page
+// keeps of the login. An account without a room says `rooms: false`: a list with rooms in it is
+// otherwise the sign of the first sync.
+export async function logInOn(page, user, password, { rooms = true } = {}) {
+  await fillInLogin(page, user, password);
+  const loggedIn = (await page.waitFor((t) => isSyncedScreen(t, rooms), `the login on ${page.name}`, 60000)) &&
+    (await afterLogin(page, user));
+  return { loggedIn, record: await keptBy(page) };
+}
 
 // What a start of the app may put over everything by itself, depending on what the test
 // account's server holds (which an earlier run may have changed, and which
@@ -56,24 +91,6 @@ export async function afterStart(page, account, wait = 20000) {
   return (await putAwayOffers(page, everyStart ? wait : 0)).free;
 }
 
-// What "I've saved it" of a new recovery key leads to: the state of the key backup, or
-// first an offer, where the server has a place for a device that catches messages while
-// the account is logged out everywhere (MSC3814: Tuwunel has it, Continuwuity 26.11 has
-// not). The offer takes every key until it is answered; "Not now" (Esc) turns nothing on.
-const CATCH_OFFER = "Catch messages while logged out";
-let catchPlace = null;
-async function serverHasCatchPlace(server) {
-  if (catchPlace === null) {
-    const answer = await fetch(`${server}/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device`,
-      { signal: AbortSignal.timeout(10000) });
-    const errcode = await answer.json().then((body) => body?.errcode, () => null);
-    // Without a token: 401 where the address is known. Any other answer is no place: should
-    // the offer come all the same, `putAwayKeyPages` says so.
-    catchPlace = answer.status === 401 && errcode !== "M_UNRECOGNIZED";
-  }
-  return catchPlace;
-}
-
 // The Enter that opened a window counts for a moment longer (`GUARD` in `engine/src/verify.rs`,
 // 700 ms): a press in it waits this long, as somebody does who reads the window first.
 export const WINDOW_READ = 800;
@@ -104,24 +121,6 @@ export async function askLogOut(page, open = () => page.key("p", "KeyP", 80, 2))
 // The same, and the next Enter logs out.
 export async function logOut(page, open) {
   if (await askLogOut(page, open)) await page.key("Enter", "Enter", 13);
-}
-
-// Puts away what follows a saved recovery key. "ok" when the offer came where the server
-// has the place, and only there, also when it came late, and none of the pages is open.
-export async function putAwayKeyPages(page, server) {
-  const has = await serverHasCatchPlace(server);
-  let offered = has && (await page.waitText(CATCH_OFFER, 5000));
-  let open = null;
-  for (let i = 0; i < 5; i++) {
-    const text = await page.text();
-    open = [CATCH_OFFER, "Key backup", "Set up recovery"].find((title) => text.includes(title)) ?? null;
-    if (open === CATCH_OFFER) offered = true;
-    if (open === null || i === 4) break;
-    await page.key("Escape", "Escape", 27);
-    await sleep(300);
-  }
-  if (offered !== has) return `"${CATCH_OFFER}" offered: ${offered}, the server has the place: ${has}`;
-  return open === null ? "ok" : `"${open}" stayed open`;
 }
 
 // How often the screen `text` says `said`, over the breaks of its lines and the frame.

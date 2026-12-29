@@ -2,14 +2,18 @@
 // which the browser decodes. Avatars, videos and the sending of pictures have files of their own
 // (avatars.mjs, video.mjs, files.mjs).
 
-import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
-import { downloadsDir, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
+import { downloadsDir, ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { send, waitEvent } from "./driver/devtools.mjs";
 import { demoUrl, fits, GRID, Page } from "./driver/page.mjs";
-import { afterLogin, afterStart, isSyncedScreen } from "./driver/login.mjs";
+import { afterStart, isSyncedScreen, logInOn } from "./driver/login.mjs";
+import { ask, createRoom, sendMessage, upload } from "./driver/server.mjs";
+import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
+import { switchToRoom } from "./driver/chat.mjs";
+import { uploadEncrypted } from "./driver/encrypted-file.mjs";
+import { borderedPng, gif, gifFrameHead, png, pngAround } from "./driver/images.mjs";
 
 // --- 2a. Animated pictures in the browser (GIF overlay, settings, viewer, reduced motion) ---
 
@@ -292,233 +296,38 @@ export async function gifBrowser() {
 // --- 5a-3. Browser createImageBitmap decode + header guard (Step 6): live homeserver ---
 
 export async function decode() {
-  const homeserver = new URL(sessionUrl).origin;
-  const crcTable = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    crcTable[n] = c >>> 0;
-  }
-  const crc32 = (buf) => {
-    let c = 0xffffffff;
-    for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
-    return (c ^ 0xffffffff) >>> 0;
-  };
-  const pngChunk = (type, data) => {
-    const t = Buffer.from(type, "ascii");
-    const len = Buffer.alloc(4);
-    len.writeUInt32BE(data.length, 0);
-    const body = Buffer.concat([t, data]);
-    const crc = Buffer.alloc(4);
-    crc.writeUInt32BE(crc32(body), 0);
-    return Buffer.concat([len, body, crc]);
-  };
-  const makePng = (w, h, fill, border = fill) => {
-    const raw = Buffer.alloc((w * 4 + 1) * h);
-    for (let y = 0; y < h; y++) {
-      const row = y * (w * 4 + 1);
-      raw[row] = 0;
-      for (let x = 0; x < w; x++) {
-        const edge = x < 4 || y < 4 || x >= w - 4 || y >= h - 4;
-        const [r, g, b, a] = edge ? border : fill;
-        const p = row + 1 + x * 4;
-        raw[p] = r; raw[p + 1] = g; raw[p + 2] = b; raw[p + 3] = a;
-      }
-    }
-    const ihdr = Buffer.alloc(13);
-    ihdr.writeUInt32BE(w, 0);
-    ihdr.writeUInt32BE(h, 4);
-    ihdr[8] = 8; ihdr[9] = 6;
-    return Buffer.concat([
-      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-      pngChunk("IHDR", ihdr),
-      pngChunk("IDAT", deflateSync(raw)),
-      pngChunk("IEND", Buffer.alloc(0)),
-    ]);
-  };
-  const makeBombPng = (w, h) => {
-    const ihdr = Buffer.alloc(13);
-    ihdr.writeUInt32BE(w, 0);
-    ihdr.writeUInt32BE(h, 4);
-    ihdr[8] = 8; ihdr[9] = 6;
-    return Buffer.concat([
-      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-      pngChunk("IHDR", ihdr),
-      pngChunk("IDAT", deflateSync(Buffer.from([0, 0, 0, 0, 0]))),
-      pngChunk("IEND", Buffer.alloc(0)),
-    ]);
-  };
   const makeBombJpeg = (w, h) => Buffer.from([
     0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08,
     (h >> 8) & 0xff, h & 0xff, (w >> 8) & 0xff, w & 0xff,
     0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
   ]);
-  const makeGif = (w, h, [r, g, b]) => {
-    // Valid GIF89a with 2-color table and uncompressed 3-bit LZW codes (clear=4, pix=1, eoi=5).
-    const hdr = Buffer.alloc(19);
-    hdr.write("GIF89a", 0, "ascii");
-    hdr.writeUInt16LE(w, 6);
-    hdr.writeUInt16LE(h, 8);
-    hdr[10] = 0x80; // global color table, 2 entries
-    hdr[13] = 0; hdr[14] = 0; hdr[15] = 0;
-    hdr[16] = r; hdr[17] = g; hdr[18] = b;
-    const imgDesc = Buffer.alloc(11);
-    imgDesc[0] = 0x2c;
-    imgDesc.writeUInt16LE(w, 5);
-    imgDesc.writeUInt16LE(h, 7);
-    imgDesc[10] = 0x02; // LZW minimum code size = 2 (codes are 3 bits until clear)
-    // Pack 3-bit codes into bytes: start with clear(4), emit pixels (1) with periodic clear(4) every 3 pixels, end with eoi(5).
-    let bitBuf = 0;
-    let bitCnt = 0;
-    const stream = [];
-    const emit = (code) => {
-      bitBuf |= (code & 0x7) << bitCnt;
-      bitCnt += 3;
-      while (bitCnt >= 8) {
-        stream.push(bitBuf & 0xff);
-        bitBuf >>= 8;
-        bitCnt -= 8;
-      }
-    };
-    emit(4);
-    for (let i = 0; i < w * h; i++) {
-      emit(1);
-      // After clear(4), code 6 is added on pixel 2 and code 7 on pixel 3, which bumps LZW
-      // width from 3 bits to 4 bits; clear after every 2 pixels so codes stay 3-bit.
-      if ((i + 1) % 2 === 0) emit(4);
-    }
-    emit(5);
-    if (bitCnt > 0) stream.push(bitBuf & 0xff);
-    const subBlocks = [];
-    for (let off = 0; off < stream.length; off += 255) {
-      const slice = stream.slice(off, off + 255);
-      subBlocks.push(Buffer.from([slice.length]), Buffer.from(slice));
-    }
-    return Buffer.concat([hdr, imgDesc, ...subBlocks, Buffer.from([0x00, 0x3b])]);
-  };
-  const makeAnimatedGif = (w, h, colors) => {
-    const hdr = Buffer.alloc(25);
-    hdr.write("GIF89a", 0, "ascii");
-    hdr.writeUInt16LE(w, 6);
-    hdr.writeUInt16LE(h, 8);
-    hdr[10] = 0x81; // global color table, 4 entries
-    for (let i = 0; i < 4; i++) {
-      const [r, g, b] = colors[i] ?? [0, 0, 0];
-      hdr[13 + i * 3] = r;
-      hdr[14 + i * 3] = g;
-      hdr[15 + i * 3] = b;
-    }
-    const parts = [hdr];
-    for (let f = 0; f < 2; f++) {
-      const gce = Buffer.from([0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00]);
-      const imgDesc = Buffer.alloc(11);
-      imgDesc[0] = 0x2c;
-      imgDesc.writeUInt16LE(w, 5);
-      imgDesc.writeUInt16LE(h, 7);
-      imgDesc[10] = 0x02;
-      let bitBuf = 0;
-      let bitCnt = 0;
-      const stream = [];
-      const emit = (code) => {
-        bitBuf |= (code & 0x7) << bitCnt;
-        bitCnt += 3;
-        while (bitCnt >= 8) {
-          stream.push(bitBuf & 0xff);
-          bitBuf >>= 8;
-          bitCnt -= 8;
-        }
-      };
-      const pix = f === 0 ? 1 : 2;
-      emit(4);
-      for (let i = 0; i < w * h; i++) {
-        emit(pix);
-        if ((i + 1) % 2 === 0) emit(4);
-      }
-      emit(5);
-      if (bitCnt > 0) stream.push(bitBuf & 0xff);
-      parts.push(gce, imgDesc);
-      for (let off = 0; off < stream.length; off += 255) {
-        const slice = stream.slice(off, off + 255);
-        parts.push(Buffer.from([slice.length]), Buffer.from(slice));
-      }
-      parts.push(Buffer.from([0x00]));
-    }
-    parts.push(Buffer.from([0x3b]));
-    return Buffer.concat(parts);
-  };
-  const makeCorruptGif = (w, h) => {
-    const hdr = Buffer.alloc(19);
-    hdr.write("GIF89a", 0, "ascii");
-    hdr.writeUInt16LE(w, 6);
-    hdr.writeUInt16LE(h, 8);
-    hdr[10] = 0x80; // global color table, 2 entries
-    hdr[16] = 200; hdr[17] = 60; hdr[18] = 60;
-    const imgDesc = Buffer.alloc(11);
-    imgDesc[0] = 0x2c;
-    imgDesc.writeUInt16LE(w, 5);
-    imgDesc.writeUInt16LE(h, 7);
-    imgDesc[10] = 0x02;
-    const garbage = Buffer.from([0x08, 0xff, 0xff, 0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0x00, 0x3b]);
-    return Buffer.concat([hdr, imgDesc, garbage]);
-  };
-  const b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  const b64std = (buf) => buf.toString("base64").replace(/=+$/, "");
-  const cs = async (method, path, token, body, contentType = "application/json") => {
-    const headers = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (body !== undefined) headers["Content-Type"] = contentType;
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
-    });
-    const json = await res.json().catch(() => null);
-    return { ok: res.ok, status: res.status, json };
-  };
-  const csLogin = async (user, password) => {
-    noted.secret("password", password);
-    const r = await cs("POST", "/_matrix/client/v3/login", null, {
-      type: "m.login.password",
-      identifier: { type: "m.id.user", user },
-      password,
-      initial_device_display_name: "smoke decode setup",
-    });
-    noted.answered(r.json);
-    return r.json;
-  };
-  const csUploadEncrypted = async (token, name, plain) => {
-    const keyBytes = randomBytes(32);
-    const ivBytes = Buffer.concat([randomBytes(8), Buffer.alloc(8)]);
-    const cipher = createCipheriv("aes-256-ctr", keyBytes, ivBytes);
-    const ciphertext = Buffer.concat([cipher.update(plain), cipher.final()]);
-    const sha256 = createHash("sha256").update(ciphertext).digest();
-    const r = await cs(
-      "POST",
-      `/_matrix/media/v3/upload?filename=${encodeURIComponent(name)}`,
-      token,
-      ciphertext,
-      "application/octet-stream",
-    );
-    return {
-      url: r.json?.content_uri,
-      key: { kty: "oct", key_ops: ["encrypt", "decrypt"], alg: "A256CTR", k: b64url(keyBytes), ext: true },
-      iv: b64std(ivBytes),
-      hashes: { sha256: b64std(sha256) },
-      v: "v2",
-    };
-  };
-  const csUploadPlain = async (token, name, bytes, mime) => {
-    const r = await cs(
-      "POST",
-      `/_matrix/media/v3/upload?filename=${encodeURIComponent(name)}`,
-      token,
-      bytes,
-      mime,
-    );
-    return r.json?.content_uri ?? null;
-  };
+  // The start of a good GIF, and then no picture.
+  const makeCorruptGif = (w, h) => Buffer.concat([
+    gif(w, h, [[0, 0, 0], [200, 60, 60]], []).subarray(0, 19),
+    gifFrameHead(w, h),
+    Buffer.from([0x08, 0xff, 0xff, 0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0x00, 0x3b]),
+  ]);
 
-  let bobAuth = null;
+  let bobToken = "";
+  // A picture as a message. `size` is what the message says of its width and height, if anything.
+  const sendPicture = async (room, name, bytes, mimetype, size = {}) => sendMessage(bobToken, room, {
+    msgtype: "m.image", body: name, url: await upload(bobToken, name, bytes, mimetype),
+    info: { mimetype, ...size, size: bytes.length },
+  });
+  const sendEncryptedPicture = async (room, name, bytes, mimetype, size = {}) => sendMessage(bobToken, room, {
+    msgtype: "m.image", body: name, file: await uploadEncrypted(bobToken, name, bytes),
+    info: { mimetype, ...size, size: bytes.length },
+  });
+  // A video that is none, with a picture that stands for it.
+  const sendVideo = async (room, name, bytes, duration, thumbnail, size) => sendMessage(bobToken, room, {
+    msgtype: "m.video", body: name, url: await upload(bobToken, name, bytes, "video/mp4"),
+    info: {
+      mimetype: "video/mp4", ...size, size: bytes.length, duration,
+      thumbnail_url: await upload(bobToken, `${name}-thumbnail.png`, thumbnail, "image/png"),
+      thumbnail_info: { mimetype: "image/png", ...size, size: thumbnail.length },
+    },
+  });
+
   const createdRooms = [];
   const decPage = await Page.open("decode", sessionUrl, 1280, 800, "dark");
 
@@ -564,246 +373,70 @@ export async function decode() {
     ]);
     const exifJpg = Buffer.concat([rawJpg.subarray(0, 2), exifApp1, rawJpg.subarray(2)]);
     const webpBuf = Buffer.from(encodedFixtures.webpB64, "base64");
-    const pngBuf = makePng(120, 80, [224, 132, 48, 255], [48, 64, 128, 255]);
-    const gifBuf = makeGif(120, 80, [180, 90, 220]);
-    const plainAnimGifBuf = makeAnimatedGif(640, 480, [
-      [0, 0, 0],
-      [40, 180, 220],
-      [230, 160, 40],
-      [255, 255, 255],
-    ]);
+    const pngBuf = borderedPng(120, 80, [224, 132, 48, 255], [48, 64, 128, 255]);
+    const gifBuf = gif(120, 80, [[0, 0, 0], [180, 90, 220]], [1]);
+    const plainAnimGifBuf = gif(640, 480, [[0, 0, 0], [40, 180, 220], [230, 160, 40], [255, 255, 255]], [1, 2]);
     const corruptGifBuf = makeCorruptGif(120, 80);
-    const bombPng = makeBombPng(30000, 30000);
+    const bombPng = pngAround(30000, 30000, deflateSync(Buffer.from([0, 0, 0, 0, 0])));
     const bombJpg = makeBombJpeg(30000, 30000);
     const corruptBuf = Buffer.from("not a real image at all -- corrupt payload");
 
-    bobAuth = await csLogin("bob", "bobpass");
-    const bobToken = bobAuth?.access_token;
-    const bobId = bobAuth?.user_id;
-    if (bobId) noted.named("user", bobId);
-
-    // Room 1: Valid PNG (plain), WebP (encrypted), GIF (encrypted).
-    const rValid = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Decode Formats Room",
-      preset: "private_chat",
-    });
-    const validRoomId = rValid.json?.room_id;
-    if (validRoomId) {
-      createdRooms.push(validRoomId);
-      const pngMxc = await csUploadPlain(bobToken, "sample.png", pngBuf, "image/png");
-      const webpFile = await csUploadEncrypted(bobToken, "sample.webp", webpBuf);
-      const gifFile = await csUploadEncrypted(bobToken, "sample.gif", gifBuf);
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(validRoomId)}/send/m.room.message/dec-png`, bobToken, {
-        msgtype: "m.image", body: "sample.png", url: pngMxc, info: { mimetype: "image/png", w: 120, h: 80, size: pngBuf.length },
-      });
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(validRoomId)}/send/m.room.message/dec-webp`, bobToken, {
-        msgtype: "m.image", body: "sample.webp", file: webpFile, info: { mimetype: "image/webp", w: 100, h: 60, size: webpBuf.length },
-      });
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(validRoomId)}/send/m.room.message/dec-gif`, bobToken, {
-        msgtype: "m.image", body: "sample.gif", file: gifFile, info: { mimetype: "image/gif", w: 120, h: 80, size: gifBuf.length },
-      });
-    }
-
-    // Room 1b: Unencrypted thumbnailed animated GIF (640x480 > viewer target 480x360).
-    const rPlainGif = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Plain GIF Room",
-      preset: "private_chat",
-    });
-    const plainGifRoomId = rPlainGif.json?.room_id;
-    if (plainGifRoomId) {
-      createdRooms.push(plainGifRoomId);
-      const plainGifMxc = await csUploadPlain(bobToken, "plain-anim.gif", plainAnimGifBuf, "image/gif");
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(plainGifRoomId)}/send/m.room.message/dec-plain-gif`, bobToken, {
-        msgtype: "m.image",
-        body: "plain-anim.gif",
-        url: plainGifMxc,
-        info: { mimetype: "image/gif", w: 640, h: 480, size: plainAnimGifBuf.length },
-      });
-    }
-
-    // Room 2: EXIF-rotated JPEG (240x80 raw + Rotate90 -> 80x240 portrait, NO w/h in info).
-    const rExif = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Decode EXIF Room",
-      preset: "private_chat",
-    });
-    const exifRoomId = rExif.json?.room_id;
-    if (exifRoomId) {
-      createdRooms.push(exifRoomId);
-      const exifFile = await csUploadEncrypted(bobToken, "exif-portrait.jpg", exifJpg);
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(exifRoomId)}/send/m.room.message/dec-exif`, bobToken, {
-        msgtype: "m.image", body: "exif-portrait.jpg", file: exifFile, info: { mimetype: "image/jpeg", size: exifJpg.length },
-      });
-    }
-
-      // Room 2b: Real Pictures Room (photo + transparent sticker + video thumbnail) for Step 7 checks.
-    const rReal = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Real Pictures Room",
-      preset: "private_chat",
-    });
-    const realRoomId = rReal.json?.room_id;
-    if (realRoomId) {
-      createdRooms.push(realRoomId);
-      const photoBuf = makePng(200, 120, [40, 190, 80, 255]);
-      const stickerBuf = makePng(120, 80, [0, 0, 0, 0], [220, 40, 200, 255]);
-      const videoThumbBuf = makePng(240, 160, [30, 50, 140, 255]);
-      const photoMxc = await csUploadPlain(bobToken, "real-photo.png", photoBuf, "image/png");
-      const stickerMxc = await csUploadPlain(bobToken, "sticker.png", stickerBuf, "image/png");
-      const vthumbMxc = await csUploadPlain(bobToken, "vthumb.png", videoThumbBuf, "image/png");
-      const vidMxc = await csUploadPlain(bobToken, "clip.mp4", Buffer.from("fake-mp4-payload"), "video/mp4");
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(realRoomId)}/send/m.room.message/real-photo`, bobToken, {
-        msgtype: "m.image", body: "real-photo.png", url: photoMxc, info: { mimetype: "image/png", w: 200, h: 120, size: photoBuf.length },
-      });
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(realRoomId)}/send/m.sticker/real-sticker`, bobToken, {
-        body: "transparent sticker", url: stickerMxc, info: { mimetype: "image/png", w: 120, h: 80, size: stickerBuf.length },
-      });
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(realRoomId)}/send/m.room.message/real-video`, bobToken, {
-        msgtype: "m.video",
-        body: "clip.mp4",
-        url: vidMxc,
-        info: {
-          mimetype: "video/mp4",
-          w: 240,
-          h: 160,
-          size: 16,
-          duration: 5000,
-          thumbnail_url: vthumbMxc,
-          thumbnail_info: { mimetype: "image/png", w: 240, h: 160, size: videoThumbBuf.length },
-        },
-      });
-    }
-
-    // Room 2c: Viewer Steps Room (first.png, clip.mp4 video, second.png) for timeline + gallery stepping & touch swipe.
-    const rSteps = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Viewer Steps Room",
-      preset: "private_chat",
-    });
-    const stepsRoomId = rSteps.json?.room_id;
-    if (stepsRoomId) {
-      createdRooms.push(stepsRoomId);
-      const firstBuf = makePng(200, 120, [210, 80, 60, 255]);
-      const secondBuf = makePng(200, 120, [50, 150, 220, 255]);
-      const thumbBuf = makePng(160, 100, [40, 180, 90, 255]);
-      const firstMxc = await csUploadPlain(bobToken, "first.png", firstBuf, "image/png");
-      const secondMxc = await csUploadPlain(bobToken, "second.png", secondBuf, "image/png");
-      const thumbMxc = await csUploadPlain(bobToken, "thumb.png", thumbBuf, "image/png");
-      const vidMxc = await csUploadPlain(bobToken, "between.mp4", Buffer.from("fake-mp4-steps"), "video/mp4");
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(stepsRoomId)}/send/m.room.message/step-first`, bobToken, {
-        msgtype: "m.image", body: "first.png", url: firstMxc, info: { mimetype: "image/png", w: 200, h: 120, size: firstBuf.length },
-      });
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(stepsRoomId)}/send/m.room.message/step-video`, bobToken, {
-        msgtype: "m.video",
-        body: "between.mp4",
-        url: vidMxc,
-        info: {
-          mimetype: "video/mp4",
-          w: 160,
-          h: 100,
-          size: 14,
-          duration: 3000,
-          thumbnail_url: thumbMxc,
-          thumbnail_info: { mimetype: "image/png", w: 160, h: 100, size: thumbBuf.length },
-        },
-      });
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(stepsRoomId)}/send/m.room.message/step-second`, bobToken, {
-        msgtype: "m.image", body: "second.png", url: secondMxc, info: { mimetype: "image/png", w: 200, h: 120, size: secondBuf.length },
-      });
-    }
-
-    // Room 3: Corrupt bytes, 30000x30000 PNG, 30000x30000 JPEG.
-    const rRefuse = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Decode Refusal Room",
-      preset: "private_chat",
-    });
-    const refuseRoomId = rRefuse.json?.room_id;
-    if (refuseRoomId) {
-      createdRooms.push(refuseRoomId);
-      const bombPngFile = await csUploadEncrypted(bobToken, "bomb.png", bombPng);
-      const bombJpgFile = await csUploadEncrypted(bobToken, "bomb.jpg", bombJpg);
-      const corruptGifFile = await csUploadEncrypted(bobToken, "corrupt-gif.gif", corruptGifBuf);
-      const corruptFile = await csUploadEncrypted(bobToken, "corrupt.png", corruptBuf);
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-bomb-png`, bobToken, {
-        msgtype: "m.image", body: "bomb.png", file: bombPngFile, info: { mimetype: "image/png", size: bombPng.length },
-      });
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-bomb-jpg`, bobToken, {
-        msgtype: "m.image", body: "bomb.jpg", file: bombJpgFile, info: { mimetype: "image/jpeg", size: bombJpg.length },
-      });
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-corrupt-gif`, bobToken, {
-        msgtype: "m.image", body: "corrupt-gif.gif", file: corruptGifFile, info: { mimetype: "image/gif", w: 120, h: 80, size: corruptGifBuf.length },
-      });
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-corrupt`, bobToken, {
-        msgtype: "m.image", body: "corrupt.png", file: corruptFile, info: { mimetype: "image/png", size: corruptBuf.length },
-      });
-    }
-
-    // Room 4: 50 distinct encrypted PNGs to verify bounded wasm linear memory growth.
-    const rFifty = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Decode 50 Room",
-      preset: "private_chat",
-    });
-    const fiftyRoomId = rFifty.json?.room_id;
-    if (fiftyRoomId) {
-      createdRooms.push(fiftyRoomId);
-      for (let i = 0; i < 50; i++) {
-        const img = makePng(120, 80, [(i * 5) % 255, (i * 11 + 40) % 255, (i * 17 + 80) % 255, 255]);
-        const name = `batch-${String(i).padStart(2, "0")}.png`;
-        const file = await csUploadEncrypted(bobToken, name, img);
-        await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(fiftyRoomId)}/send/m.room.message/dec-50-${i}`, bobToken, {
-          msgtype: "m.image", body: name, file, info: { mimetype: "image/png", w: 120, h: 80, size: img.length },
-        });
-      }
-    }
-
-    // Log in as bob.
-    await decPage.waitText("Log in to Matrix", 60000);
-    await decPage.clearField();
-    await decPage.type(homeserver);
-    await decPage.key("Tab", "Tab", 9);
-    await decPage.type("bob");
-    await decPage.key("Tab", "Tab", 9);
-    await decPage.type("bobpass");
-    await decPage.key("Enter", "Enter", 13);
-    // What bob's account puts over everything by itself (OFFERS) goes away first,
-    // or it takes the keys meant for the room.
-    const syncedDec = await decPage.waitFor(
-      (t) => isSyncedScreen(t, false),
-      "synced session for browser decode",
-      60000,
-    ) && (await afterLogin(decPage, "bob"));
-    const decSess = await decPage.eval(`(() => {
-      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
-      return { r, p: localStorage.getItem('mr.passphrase') };
-    })()`);
-    if (decSess?.r) {
-      noted.kept(decSess.r);
-    }
-    if (decSess?.p) noted.secret("passphrase", decSess.p);
-
-    const openRoomByQuickJump = async (roomName, filterToken) => {
-      const currentTop = (await decPage.text()).split("\n")[0] || "";
-      if (currentTop.includes(`#${roomName}`)) return true;
-      await decPage.key("k", "KeyK", 75, 2); // Ctrl-K Find a room (clears filter + focuses sidebar)
-      await decPage.type(filterToken);
-      const tokenLower = filterToken.toLowerCase();
-      await decPage.waitFor(
-        (t) => {
-          const lines = t.split("\n");
-          const filterLine = (lines[1] || "").slice(0, 24).toLowerCase();
-          const hasRoom = lines.slice(3).some((l) => l.slice(0, 24).toLowerCase().includes(tokenLower));
-          return filterLine.includes(tokenLower) && hasRoom;
-        },
-        `filtered room ${filterToken}`,
-        10000,
-      );
-      await decPage.key("Enter", "Enter", 13);
-      const opened = await decPage.waitFor(
-        (t) => t.split("\n")[0].includes(`#${roomName}`),
-        `opened ${roomName}`,
-        15000,
-      );
-      await decPage.key("k", "KeyK", 75, 2);
-      await decPage.key("Escape", "Escape", 27);
-      return opened;
+    bobToken = (await logInAtServer("bob", "bobpass", "smoke decode setup")).access_token;
+    const newRoom = async (name) => {
+      const room = await createRoom(bobToken, name);
+      createdRooms.push(room);
+      return room;
     };
+
+    const formats = await newRoom("Decode Formats Room");
+    await sendPicture(formats, "sample.png", pngBuf, "image/png", { w: 120, h: 80 });
+    await sendEncryptedPicture(formats, "sample.webp", webpBuf, "image/webp", { w: 100, h: 60 });
+    await sendEncryptedPicture(formats, "sample.gif", gifBuf, "image/gif", { w: 120, h: 80 });
+
+    // An animated GIF that is not encrypted and larger than the viewer's 480x360, so that the
+    // server could make a small one of it.
+    await sendPicture(await newRoom("Plain GIF Room"), "plain-anim.gif", plainAnimGifBuf, "image/gif", { w: 640, h: 480 });
+
+    // A JPEG of 240x80 that says of itself that it is seen turned, so 80x240; the message says
+    // nothing of its size.
+    await sendEncryptedPicture(await newRoom("Decode EXIF Room"), "exif-portrait.jpg", exifJpg, "image/jpeg");
+
+    // A photo, a sticker one can see through, and a video's picture.
+    const real = await newRoom("Real Pictures Room");
+    await sendPicture(real, "real-photo.png", borderedPng(200, 120, [40, 190, 80, 255]), "image/png", { w: 200, h: 120 });
+    const sticker = borderedPng(120, 80, [0, 0, 0, 0], [220, 40, 200, 255]);
+    await ask("PUT", `rooms/${encodeURIComponent(real)}/send/m.sticker/real-sticker`, bobToken, {
+      body: "transparent sticker", url: await upload(bobToken, "sticker.png", sticker, "image/png"),
+      info: { mimetype: "image/png", w: 120, h: 80, size: sticker.length },
+    });
+    await sendVideo(real, "clip.mp4", Buffer.from("fake-mp4-payload"), 5000,
+      borderedPng(240, 160, [30, 50, 140, 255]), { w: 240, h: 160 });
+
+    // Two pictures with a video between them, to step through in the viewer.
+    const steps = await newRoom("Viewer Steps Room");
+    await sendPicture(steps, "first.png", borderedPng(200, 120, [210, 80, 60, 255]), "image/png", { w: 200, h: 120 });
+    await sendVideo(steps, "between.mp4", Buffer.from("fake-mp4-steps"), 3000,
+      borderedPng(160, 100, [40, 180, 90, 255]), { w: 160, h: 100 });
+    await sendPicture(steps, "second.png", borderedPng(200, 120, [50, 150, 220, 255]), "image/png", { w: 200, h: 120 });
+
+    // What must be refused: two that say they are 30000x30000, and two that are none.
+    const refuse = await newRoom("Decode Refusal Room");
+    await sendEncryptedPicture(refuse, "bomb.png", bombPng, "image/png");
+    await sendEncryptedPicture(refuse, "bomb.jpg", bombJpg, "image/jpeg");
+    await sendEncryptedPicture(refuse, "corrupt-gif.gif", corruptGifBuf, "image/gif", { w: 120, h: 80 });
+    await sendEncryptedPicture(refuse, "corrupt.png", corruptBuf, "image/png");
+
+    // 50 different ones, to see how much memory they take.
+    const fifty = await newRoom("Decode 50 Room");
+    for (let i = 0; i < 50; i++) {
+      const picture = borderedPng(120, 80, [(i * 5) % 255, (i * 11 + 40) % 255, (i * 17 + 80) % 255, 255]);
+      await sendEncryptedPicture(fifty, `batch-${String(i).padStart(2, "0")}.png`, picture, "image/png", { w: 120, h: 80 });
+    }
+
+    const { loggedIn } = await logInOn(decPage, "bob", "bobpass", { rooms: false });
+
+    const openRoom = async (name) =>
+      (await decPage.text()).split("\n")[0].includes(`#${name}`) || switchToRoom(decPage, name);
 
     const scanHalfblocks = () => decPage.eval(`(() => {
       const g = ${GRID};
@@ -895,7 +528,7 @@ export async function decode() {
 
     // 1. Decode Formats Room: PNG and WebP render as real <canvas class="mr-picture">,
     //    and GIF plays as .mr-picture-anim img[src^="blob:"] with zero half-blocks.
-    const openedFormats = await openRoomByQuickJump("Decode Formats Room", "formats");
+    const openedFormats = await openRoom("Decode Formats Room");
     let formatsReady = false;
     let formatsSnap = null;
     let formatsAnims = [];
@@ -929,12 +562,12 @@ export async function decode() {
       await sleep(100);
     }
     ok("decode: PNG and WebP render real <canvas class=\"mr-picture\"> and GIF plays as .mr-picture-anim (zero half-blocks)",
-      syncedDec && openedFormats && formatsReady,
+      loggedIn && openedFormats && formatsReady,
       `canvases=${formatsSnap?.inlineCount ?? 0}, anims=${formatsAnims.length}, halfblocks=${formatsSnap?.halfblocks ?? -1}${formatsReady ? "" : " text=" + JSON.stringify(lastFormatsTxt)}`);
 
     // 1b. Plain GIF Room (M2): unencrypted 640x480 GIF (server-thumbnailed) plays inline via
     //     live StoreAnimBlob AND plays in the viewer (.mr-picture-anim.mr-picture-viewer).
-    const openedPlainGif = await openRoomByQuickJump("Plain GIF Room", "plain gif");
+    const openedPlainGif = await openRoom("Plain GIF Room");
     let plainInlineOk = false;
     let plainInlineAnims = [];
     for (let i = 0; i < 150; i++) {
@@ -1001,7 +634,7 @@ export async function decode() {
         eventsEnabled: true,
       });
     }
-    const openedExif = await openRoomByQuickJump("Decode EXIF Room", "exif");
+    const openedExif = await openRoom("Decode EXIF Room");
     let exifReady = false;
     let exifSnap = null;
     for (let i = 0; i < 120; i++) {
@@ -1145,7 +778,7 @@ export async function decode() {
       `box=${exifItem?.w}x${exifItem?.h} top=${exifItem?.topPx} bot=${exifItem?.botPx} viewer=${viewerCanvasSnap?.viewerCount} closed=${viewerClosed} vv=${vvAfterViewerClose} gridTap=${tappedGridAfterViewer}`);
 
     // 2b. Real Pictures Room: photo, transparent sticker (zero grid half-blocks/text underneath), video play mark, scroll clip, and popup occlusion.
-    const openedReal = await openRoomByQuickJump("Real Pictures Room", "real pictures");
+    const openedReal = await openRoom("Real Pictures Room");
     let realReady = false;
     let realSnap = null;
     for (let i = 0; i < 120; i++) {
@@ -1283,7 +916,7 @@ export async function decode() {
 
     // 2c. Timeline picture viewer (pictures only, Left=older, Right=newer,
     // ‹/› click, 1x touch swipe vs zoomed pan, Esc back to chat) + flipped gallery viewer.
-    const openedSteps = await openRoomByQuickJump("Viewer Steps Room", "viewer steps");
+    const openedSteps = await openRoom("Viewer Steps Room");
     let stepsReady = false;
     for (let i = 0; i < 120; i++) {
       const snap = await scanPictures();
@@ -1426,7 +1059,7 @@ export async function decode() {
         eventsEnabled: true,
       });
     }
-    const openedRefuse = await openRoomByQuickJump("Decode Refusal Room", "refusal");
+    const openedRefuse = await openRoom("Decode Refusal Room");
     const bombPngRefused = await decPage.waitText("bomb.png — too large to show here", 15000);
     const bombJpgRefused = await decPage.waitText("bomb.jpg — too large to show here", 15000);
     const corruptRefused = await decPage.waitFor(
@@ -1486,7 +1119,7 @@ export async function decode() {
     };
 
     const memBefore = await readWasmMem();
-    const openedFifty = await openRoomByQuickJump("Decode 50 Room", "50 room");
+    const openedFifty = await openRoom("Decode 50 Room");
     // Wait for visible newest batch to decode, then PageUp through all 50 images so every
     // single one is requested, header-checked, createImageBitmap-decoded, and sampled.
     const waitNoSpinner = async () => {
@@ -1513,7 +1146,7 @@ export async function decode() {
     const memAfter = await readWasmMem();
     const memDelta = memAfter - memBefore;
     // Leave 50-picture room to a room without real pictures -> zero stale <canvas class="mr-picture"> remain.
-    const leftFifty = await openRoomByQuickJump("Decode Refusal Room", "refusal");
+    const leftFifty = await openRoom("Decode Refusal Room");
     await sleep(150);
     const afterLeaveSnap = await scanPictures();
     const hbCheck = await scanHalfblocks();
@@ -1524,58 +1157,21 @@ export async function decode() {
     // 5. M1 regression check: a valid-header PNG whose IDAT fails inside createImageBitmap
     // must NOT flip the page into Safari < 17 fallback mode; a subsequent > 12 MP (12.6 MP)
     // encrypted PNG still decodes and displays cleanly as a real <canvas> picture.
-    const makeBadIdatPng = (w, h) => {
-      const ihdr = Buffer.alloc(13);
-      ihdr.writeUInt32BE(w, 0);
-      ihdr.writeUInt32BE(h, 4);
-      ihdr[8] = 8; ihdr[9] = 6;
-      return Buffer.concat([
-        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-        pngChunk("IHDR", ihdr),
-        pngChunk("IDAT", Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff, 0xfe])),
-        pngChunk("IEND", Buffer.alloc(0)),
-      ]);
-    };
-    const makeSolidGrayPng = (w, h, gray) => {
-      const raw = Buffer.alloc((w + 1) * h, gray);
-      for (let y = 0; y < h; y++) raw[y * (w + 1)] = 0;
-      const ihdr = Buffer.alloc(13);
-      ihdr.writeUInt32BE(w, 0);
-      ihdr.writeUInt32BE(h, 4);
-      ihdr[8] = 8; ihdr[9] = 0; // 8-bit grayscale
-      return Buffer.concat([
-        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-        pngChunk("IHDR", ihdr),
-        pngChunk("IDAT", deflateSync(raw)),
-        pngChunk("IEND", Buffer.alloc(0)),
-      ]);
-    };
-    const rM1 = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Decode M1 Room",
-      preset: "private_chat",
-    });
-    const m1RoomId = rM1.json?.room_id;
+    const m1RoomId = await newRoom("Decode M1 Room");
     let m1BadFailed = false;
     let m1HugeDecoded = false;
     let m1Note = "setup failed";
     if (m1RoomId) {
-      createdRooms.push(m1RoomId);
-      const badIdatBuf = makeBadIdatPng(64, 64);
-      const badIdatFile = await csUploadEncrypted(bobToken, "bad-idat.png", badIdatBuf);
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(m1RoomId)}/send/m.room.message/dec-m1-bad`, bobToken, {
-        msgtype: "m.image", body: "bad-idat.png", file: badIdatFile, info: { mimetype: "image/png", w: 64, h: 64, size: badIdatBuf.length },
-      });
-      const openedM1 = await openRoomByQuickJump("Decode M1 Room", "m1 room");
+      await sendEncryptedPicture(m1RoomId, "bad-idat.png",
+        pngAround(64, 64, Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff, 0xfe])), "image/png", { w: 64, h: 64 });
+      const openedM1 = await openRoom("Decode M1 Room");
       m1BadFailed = openedM1 && (await decPage.waitFor(
         (t) => t.includes("bad-idat.png — could not be loaded") || t.includes("bad-idat.png — the file is damaged"),
         "bad-idat.png decode error",
         15000,
       ));
-      const huge13MpBuf = makeSolidGrayPng(4200, 3000, 0x80);
-      const huge13MpFile = await csUploadEncrypted(bobToken, "huge-13mp.png", huge13MpBuf);
-      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(m1RoomId)}/send/m.room.message/dec-m1-huge`, bobToken, {
-        msgtype: "m.image", body: "huge-13mp.png", file: huge13MpFile, info: { mimetype: "image/png", w: 4200, h: 3000, size: huge13MpBuf.length },
-      });
+      const grey = [0x80];
+      await sendEncryptedPicture(m1RoomId, "huge-13mp.png", png(4200, 3000, () => grey), "image/png", { w: 4200, h: 3000 });
       for (let w = 0; w < 100 && m1BadFailed && !m1HugeDecoded; w++) {
         await sleep(150);
         const snap = await scanPictures();
@@ -1615,14 +1211,7 @@ export async function decode() {
       expectedPx > 15 && storedCfg.includes(`text_size = ${expectedPx}`) && reloadedFont === pinchedFont,
       `pinched=${pinchedFont} stored=${storedCfg.includes(`text_size = ${expectedPx}`)} reloaded=${reloadedFont}`);
   } finally {
-    const bobToken = bobAuth?.access_token;
-    if (bobToken) {
-      for (const roomId of createdRooms) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
-      }
-      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
-    }
+    await leaveAndLogOut(bobToken, createdRooms);
     await decPage.close().catch(() => {});
   }
 }

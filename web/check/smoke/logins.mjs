@@ -1,11 +1,14 @@
 // Other ways into a session and out of it: a login on the page of an account service (OAuth), logins
 // that were made one over the other, and what every open tab does when the login ends.
 
-import { consoleLines, info, noted, oauthHomeserver, ok, pageUrl, sessionUrl, sleep } from "./driver/run.mjs";
+import { consoleLines, homeserver, info, noted, oauthHomeserver, ok, pageUrl, sessionUrl, sleep } from "./driver/run.mjs";
 import { expectedFailures } from "./driver/network.mjs";
 import { evalInWorker, send } from "./driver/devtools.mjs";
 import { Page } from "./driver/page.mjs";
-import { afterLogin, afterStart, askLogOut, isSyncedScreen, KEPT, logOut, settingsWords } from "./driver/login.mjs";
+import { afterStart, askLogOut, isSyncedScreen, KEPT, logInOn, logOut, settingsWords } from "./driver/login.mjs";
+import { ask, createRoom, ENCRYPTED, newestEvents, sendMessage, upload } from "./driver/server.mjs";
+import { leaveAndLogOut, logInAtServer, newAccount } from "./driver/accounts.mjs";
+import { openRoomOn } from "./driver/chat.mjs";
 
 // --- 5c. OAuth by redirect against a real account service -------------------------
 // With SMOKE_OAUTH_HOMESERVER: check/oauth-servers.sh's Synapse, which delegates its logins
@@ -168,22 +171,10 @@ export async function oauth() {
 // are set back, as after 30 days; the stores are real ones.
 
 export async function oldLogins() {
-  const homeserver = new URL(sessionUrl).origin;
   const runTag = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const user = `ol_${runTag}`;
   const password = `ol_${runTag}_pw9`;
   const roomName = `Old logins ${Date.now() % 100000}`;
-  noted.secret("password", password);
-  noted.named("user", user);
-  const api = async (method, path, token, body) => {
-    const res = await fetch(`${homeserver}/_matrix/client/v3/${path}`, {
-      method,
-      headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(15000),
-    });
-    return { ok: res.ok, status: res.status, json: await res.json().catch(() => null) };
-  };
   const DAY = 24 * 60 * 60;
   const nowSecs = () => Math.floor(Date.now() / 1000);
   const REMOVED = "old logins removed, their stores go at the next start";
@@ -257,23 +248,9 @@ export async function oldLogins() {
     return true;
   })()`);
   const logIn = async () => {
-    await page.waitText("Log in to Matrix", 60000);
-    await page.clearField();
-    await page.type(homeserver);
-    await page.key("Tab", "Tab", 9);
-    await page.type(user);
-    await page.key("Tab", "Tab", 9);
-    await page.type(password);
-    await page.key("Enter", "Enter", 13);
-    const synced = (await page.waitFor((t) => isSyncedScreen(t), "a login's first sync", 60000)) &&
-      (await afterLogin(page, user));
-    const record = await page.eval("JSON.parse(localStorage.getItem('mr.session'))");
-    if (record) {
-      noted.kept(record);
-      noted.secret("passphrase", await page.eval("localStorage.getItem('mr.passphrase')"));
-      logins.push({ store: record.store, token: record.tokens?.access ?? "" });
-    }
-    return synced && !!record;
+    const { loggedIn, record } = await logInOn(page, user, password);
+    if (record) logins.push({ store: record.store, token: record.tokens?.access ?? "" });
+    return loggedIn && !!record;
   };
   // The running session as the server's end of it leaves it, and the login screen.
   const endLogin = async () => {
@@ -285,7 +262,7 @@ export async function oldLogins() {
     })()`);
     await page.navigate(sessionUrl);
     const there = await page.waitText("Log in to Matrix", 60000);
-    await api("POST", "logout", logins.at(-1)?.token, {}).catch(() => {});
+    await leaveAndLogOut(logins.at(-1)?.token);
     return there;
   };
   const startAgain = async () => {
@@ -293,22 +270,16 @@ export async function oldLogins() {
     return (await page.waitFor((t) => isSyncedScreen(t), "the session after a reload", 60000)) &&
       (await afterStart(page, user));
   };
-  const openRoom = async (text) => {
-    await page.key("k", "KeyK", 75, 2);
-    await page.type(roomName.toLowerCase());
-    if (await page.waitText(roomName, 30000)) await page.key("Enter", "Enter", 13);
-    const opened = await page.waitFor((t) => t.split("\n")[0].includes(roomName), "the room of the old logins", 30000);
-    return opened && (!text || (await page.waitText(text, 30000)));
-  };
+  const openRoom = async (text) =>
+    (await openRoomOn(page, roomName)) && (!text || (await page.waitText(text, 30000)));
   // Another tab, which has one of the databases open.
   let holder = null;
-  let setup = null;
+  let setup = "";
   let roomId = "";
   // How many encrypted events the room has on the server, and whether it has others that
   // are messages.
   const onServer = async () => {
-    const got = await api("GET", `rooms/${encodeURIComponent(roomId)}/messages?dir=b&limit=50`, setup);
-    const types = (got.json?.chunk ?? []).map((event) => event.type);
+    const types = (await newestEvents(setup, roomId)).map((event) => event.type);
     return { encrypted: types.filter((type) => type === "m.room.encrypted").length, plain: types.includes("m.room.message") };
   };
   const say = async (text, count) => {
@@ -324,27 +295,13 @@ export async function oldLogins() {
     return there.encrypted === count && !there.plain && (await page.waitText(text, 10000));
   };
   try {
-    const registration = { username: user, password, inhibit_login: true };
-    let registered = await api("POST", "register", null, registration);
-    if (registered.status === 401 && registered.json?.session) {
-      registration.auth = { type: "m.login.registration_token",
-        token: process.env.MATRIX_RAT_TEST_REG_TOKEN || "devtoken", session: registered.json.session };
-      registered = await api("POST", "register", null, registration);
-    }
-    const auth = (await api("POST", "login", null, { type: "m.login.password",
-      identifier: { type: "m.id.user", user }, password, initial_device_display_name: "smoke old-logins setup" })).json;
-    setup = auth?.access_token ?? null;
-    noted.answered(auth);
-    if (setup) {
-      roomId = (await api("POST", "createRoom", setup, { name: roomName, preset: "private_chat",
-        initial_state: [{ type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2" } }] })).json?.room_id ?? "";
-      noted.named("room", roomId);
-    }
+    setup = (await newAccount(user, password, "smoke old-logins setup")).access_token;
+    roomId = await createRoom(setup, roomName, ENCRYPTED);
 
     // Three logins. The dates come with the setting aside, and nothing goes yet.
     const began = nowSecs();
     await page.navigate(sessionUrl);
-    const allIn = registered.ok && !!roomId &&
+    const allIn = !!roomId &&
       (await logIn()) && (await endLogin()) && (await logIn()) && (await endLogin()) && (await logIn());
     await sleep(2000);
     const three = await keeps();
@@ -441,13 +398,8 @@ export async function oldLogins() {
   } finally {
     await holder?.close().catch(() => {});
     await page.close().catch(() => {});
-    if (setup && roomId) {
-      await api("POST", `rooms/${encodeURIComponent(roomId)}/leave`, setup, {}).catch(() => {});
-      await api("POST", `rooms/${encodeURIComponent(roomId)}/forget`, setup, {}).catch(() => {});
-    }
-    for (const token of [...logins.map((login) => login.token), setup]) {
-      if (token) await api("POST", "logout", token, {}).catch(() => {});
-    }
+    for (const { token } of logins) await leaveAndLogOut(token);
+    await leaveAndLogOut(setup, [roomId]);
   }
 }
 
@@ -458,7 +410,6 @@ export async function oldLogins() {
 // logout, or the server's end of it), and only then. A page whose own session ends goes on
 // as it is, and holds nothing of the chat behind its login screen.
 export async function sessionEnd() {
-  const homeserver = new URL(sessionUrl).origin;
   const inOldDocument = "window.__endOld === 1";
   // The three a login may have left: a room's, a reminder's, one without a tag.
   const showNotifications = (page) => page.eval(`(async () => {
@@ -482,12 +433,7 @@ export async function sessionEnd() {
     }
     return count;
   };
-  const openRoom = async (page, name, marker) => {
-    await page.key("k", "KeyK", 75, 2);
-    await page.type(name.toLowerCase());
-    if (await page.waitText(name, 30000)) await page.key("Enter", "Enter", 13);
-    return page.waitText(marker, 30000);
-  };
+  const openRoom = async (page, name, marker) => (await openRoomOn(page, name)) && page.waitText(marker, 30000);
   const linesWith = (text) => consoleLines.filter((line) => line.includes(text)).length;
 
   const tabA = await Page.open("end-a", null);
@@ -550,37 +496,15 @@ export async function sessionEnd() {
       })()`,
     });
     await tabA.navigate(sessionUrl);
-    await tabA.waitText("Log in to Matrix", 60000);
-    noted.secret("password", "bobpass");
     noted.secret("token", "smoke-refresh-one", "smoke-refresh-two");
-    await tabA.clearField();
-    await tabA.type(homeserver);
-    await tabA.key("Tab", "Tab", 9);
-    await tabA.type("bob");
-    await tabA.key("Tab", "Tab", 9);
-    await tabA.type("bobpass");
-    await tabA.key("Enter", "Enter", 13);
-    const loggedIn = (await tabA.waitFor((t) => isSyncedScreen(t), "the session-end login", 60000)) &&
-      (await afterLogin(tabA, "bob"));
-    const record = await tabA.eval("JSON.parse(localStorage.getItem('mr.session'))");
-    if (record) {
-      noted.kept(record);
-      token = record.tokens?.access ?? "";
-    }
+    const { loggedIn, record } = await logInOn(tabA, "bob", "bobpass");
+    token = record?.tokens?.access ?? "";
     const roomName = `End ${Date.now() % 100000}`;
     const marker = `end-known-message-${Date.now()}`;
     const draft = `end-unsent-draft-${Date.now()}`;
     noted.secret("text", marker, draft);
-    const api = (method, path, body, as = token) => fetch(`${homeserver}/_matrix/client/v3/${path}`, {
-      method,
-      headers: { Authorization: `Bearer ${as}`, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(10000),
-    });
-    const created = await api("POST", "createRoom", { name: roomName, preset: "private_chat" });
-    roomId = created.ok ? (await created.json()).room_id : "";
-    await api("PUT", `rooms/${encodeURIComponent(roomId)}/send/m.room.message/end_${Date.now()}`,
-      { msgtype: "m.text", body: marker });
+    roomId = await createRoom(token, roomName);
+    await sendMessage(token, roomId, { msgtype: "m.text", body: marker });
     const roomOpen = await openRoom(tabA, roomName, marker);
 
     // 9a. A message is refused for a token that ran out, the refresh is under way, and
@@ -622,12 +546,8 @@ export async function sessionEnd() {
       await sleep(100);
       refreshAfter = await refreshOf(tabA).catch(() => null);
     }
-    const inRoom = async () => {
-      const res = await fetch(`${homeserver}/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages?dir=b&limit=20`,
-        { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10000) }).catch(() => null);
-      const { chunk = [] } = res?.ok ? await res.json() : {};
-      return chunk.filter((event) => event.content?.body === oldTokenText).length;
-    };
+    const inRoom = async () => (await newestEvents(token, roomId, 20).catch(() => []))
+      .filter((event) => event.content?.body === oldTokenText).length;
     for (let i = 0; i < 60 && (await inRoom()) === 0; i++) await sleep(250);
     // A page in the background that loaded again draws nothing.
     await spacer.close();
@@ -777,21 +697,8 @@ export async function sessionEnd() {
     //     says nothing of a logout.
     await tabC.cmd("Page.bringToFront");
     if (waits?.button === "Use here") await tabC.clickOverlayButton();
-    await tabC.waitText("Log in to Matrix", 60000);
-    await tabC.clearField();
-    await tabC.type(homeserver);
-    await tabC.key("Tab", "Tab", 9);
-    await tabC.type("bob");
-    await tabC.key("Tab", "Tab", 9);
-    await tabC.type("bobpass");
-    await tabC.key("Enter", "Enter", 13);
-    const loggedInAgain = (await tabC.waitFor((t) => isSyncedScreen(t), "the login after the logout", 60000)) &&
-      (await afterLogin(tabC, "bob"));
-    const later = await tabC.eval("JSON.parse(localStorage.getItem('mr.session'))");
-    if (later) {
-      laterToken = later.tokens?.access ?? "";
-      noted.kept(later);
-    }
+    const { loggedIn: loggedInAgain, record: later } = await logInOn(tabC, "bob", "bobpass");
+    laterToken = later?.tokens?.access ?? "";
     const roomThere = await openRoom(tabC, roomName, marker);
     await tabC.key("3", "Digit3", 51, 1);
     await sleep(100);
@@ -862,17 +769,11 @@ export async function sessionEnd() {
       };
     })()`);
     const picture = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATklEQVR42u3PMQ0AAAgDsEmb/wtJSOAmaVIDzbSvRUBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEDgsuHaATwYqCyFAAAAAElFTkSuQmCC", "base64");
-    const uploaded = await fetch(`${homeserver}/_matrix/media/v3/upload?filename=end.png`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${laterToken}`, "Content-Type": "image/png" },
-      body: picture,
-      signal: AbortSignal.timeout(10000),
+    const url = await upload(laterToken, "end.png", picture, "image/png");
+    if (!url) throw new Error("session-end: the server took no picture");
+    await sendMessage(laterToken, roomId, {
+      msgtype: "m.image", body: "end.png", url, info: { mimetype: "image/png", w: 64, h: 64, size: picture.length },
     });
-    if (!uploaded.ok) throw new Error(`session-end: the server took no picture (${uploaded.status})`);
-    await api("PUT", `rooms/${encodeURIComponent(roomId)}/send/m.room.message/end_picture_${Date.now()}`, {
-      msgtype: "m.image", body: "end.png", url: (await uploaded.json()).content_uri,
-      info: { mimetype: "image/png", w: 64, h: 64, size: picture.length },
-    }, laterToken);
     const openInB = await openRoom(tabB, roomName, marker);
     let before = await holds();
     for (let i = 0; i < 100 && before.bitmaps === 0; i++) {
@@ -902,7 +803,7 @@ export async function sessionEnd() {
     // (Whatever the app asks for just then is refused, with the sync.)
     const TAKEN_LATER = "session-end: a tab that saw a logout and was logged in to again keeps its unsent draft at a later takeover";
     expectedFailures.push({ under: "/_matrix/client/", status: 401, after: TAKEN_LATER });
-    await api("POST", "logout", {}, laterToken);
+    await ask("POST", "logout", laterToken, {});
     await tabB.waitFor((t) => t.includes("Log in to Matrix") || t.includes("Re-authenticate session"), "the login's end", 60000);
     // (The login form has a backdrop of its own.)
     const opened = (held) => held.open.some((id) => id !== "backdrop");
@@ -965,28 +866,10 @@ export async function sessionEnd() {
     await tabA.close().catch(() => {});
     if (token) {
       // The app's own logout ended this token when all went well: a login of its own then.
-      const login = await fetch(`${homeserver}/_matrix/client/v3/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type: "m.login.password", identifier: { type: "m.id.user", user: "bob" },
-          password: "bobpass", initial_device_display_name: "smoke session-end cleanup" }),
-        signal: AbortSignal.timeout(10000),
-      }).then((res) => res.json()).catch(() => null);
-      for (const old of [token, laterToken, login?.access_token]) {
-        if (!old) continue;
-        noted.secret("token", old);
-        const post = (path) => fetch(`${homeserver}/_matrix/client/v3/${path}`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${old}`, "Content-Type": "application/json" },
-          body: "{}",
-          signal: AbortSignal.timeout(10000),
-        }).catch(() => {});
-        if (old === login?.access_token && roomId) {
-          await post(`rooms/${encodeURIComponent(roomId)}/leave`);
-          await post(`rooms/${encodeURIComponent(roomId)}/forget`);
-        }
-        await post("logout");
-      }
+      const login = await logInAtServer("bob", "bobpass", "smoke session-end cleanup").catch(() => ({}));
+      await leaveAndLogOut(login.access_token, [roomId]);
+      await leaveAndLogOut(token);
+      await leaveAndLogOut(laterToken);
     }
   }
 }

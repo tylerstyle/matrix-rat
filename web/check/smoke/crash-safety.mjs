@@ -3,7 +3,10 @@
 
 import { consoleLines, info, noted, ok, pageUrl, sessionUrl, sleep } from "./driver/run.mjs";
 import { demoUrl, Page } from "./driver/page.mjs";
-import { afterLogin, isSyncedScreen } from "./driver/login.mjs";
+import { afterLogin, isSyncedScreen, logInOn } from "./driver/login.mjs";
+import { createRoom, sendMessage } from "./driver/server.mjs";
+import { leaveAndLogOut } from "./driver/accounts.mjs";
+import { openRoomOn } from "./driver/chat.mjs";
 import { stoppedItsSyncs, stopWhileSyncing, syncWords, WATCH_SYNCS } from "./driver/syncs.mjs";
 
 // --- H4: browser-crash-safety (A7-8, A7-9, A1-7, A1-8, A1-9) ---------------------
@@ -377,7 +380,6 @@ export async function browserCrashSafety() {
   if (!sessionUrl) {
     info("browser-crash-safety live session checks need a session page URL: skipped");
   } else {
-    const homeserver = new URL(sessionUrl).origin;
     const live = await Page.open("h4-live-a", sessionUrl, 1280, 800);
     let sessionToken = "";
     let blockedTab = null;
@@ -406,37 +408,17 @@ export async function browserCrashSafety() {
         db.close();
       }
     })()`);
-    const openH4Room = async (p, roomName, markerText) => {
-      await p.key("k", "KeyK", 75, 2);
-      await p.type(roomName.toLowerCase());
-      const listed = await p.waitText(roomName, 30000);
-      if (listed) {
-        await p.key("Enter", "Enter", 13);
-      }
-      return p.waitFor((t) => t.includes(markerText), `room ${roomName} shows ${markerText}`, 30000);
-    };
+    const openH4Room = async (p, roomName, markerText) => (await openRoomOn(p, roomName)) &&
+      p.waitFor((t) => t.includes(markerText), `room ${roomName} shows ${markerText}`, 30000);
     try {
-      await live.waitText("Log in to Matrix", 60000);
-      noted.secret("password", "bobpass");
-      await live.clearField();
-      await live.type(homeserver);
-      await live.key("Tab", "Tab", 9);
-      await live.type("bob");
-      await live.key("Tab", "Tab", 9);
-      await live.type("bobpass");
-      await live.key("Enter", "Enter", 13);
-      const syncedFirst = await live.waitFor((t) => isSyncedScreen(t), "h4 live login", 60000) &&
-        (await afterLogin(live, "bob"));
+      const { loggedIn: syncedFirst, record } = await logInOn(live, "bob", "bobpass");
+      sessionToken = record?.tokens?.access ?? "";
       const before = await live.eval(`(async () => {
         const rec = JSON.parse(localStorage.getItem('mr.session'));
         const pass = localStorage.getItem('mr.passphrase');
         const dbs = (await indexedDB.databases()).map((d) => d.name).sort();
         return { rec, pass, dbs };
       })()`);
-      if (before.rec) {
-        noted.kept(before.rec);
-        sessionToken = before.rec.tokens?.access ?? "";
-      }
       const store = before.rec?.store ?? "";
       const eventCacheDb = `${store}::event_cache`;
       const cryptoDb = `${store}::matrix-sdk-crypto`;
@@ -445,24 +427,8 @@ export async function browserCrashSafety() {
       // can verify room history reloads cleanly after cache resets (L4).
       const h4RoomName = `H4 Cache ${Date.now() % 100000}`;
       const h4Marker = `h4-known-msg-${Date.now()}`;
-      const createRes = await fetch(`${homeserver}/_matrix/client/v3/createRoom`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${sessionToken}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ name: h4RoomName, preset: "private_chat" }),
-        signal: AbortSignal.timeout(10000),
-      });
-      const created = createRes.ok ? await createRes.json() : null;
-      if (created?.room_id) {
-        await fetch(
-          `${homeserver}/_matrix/client/v3/rooms/${encodeURIComponent(created.room_id)}/send/m.room.message/h4_${Date.now()}`,
-          {
-            method: "PUT",
-            headers: { Authorization: `Bearer ${sessionToken}`, "Content-Type": "application/json" },
-            body: JSON.stringify({ msgtype: "m.text", body: h4Marker }),
-            signal: AbortSignal.timeout(10000),
-          },
-        );
-      }
+      const h4Room = await createRoom(sessionToken, h4RoomName);
+      if (h4Room) await sendMessage(sessionToken, h4Room, { msgtype: "m.text", body: h4Marker });
       const sawMarkerInitial = await openH4Room(live, h4RoomName, h4Marker);
 
       // 3-M2: Blocked cache reset while another matrix-rat tab (`live`) still holds IDB open:
@@ -807,17 +773,7 @@ export async function browserCrashSafety() {
       })()`);
       // Send a live room message right after locks free: any still-running worker would
       // wake its long-poll and issue a follow-up `/sync` immediately.
-      if (created?.room_id && sessionToken) {
-        await fetch(
-          `${homeserver}/_matrix/client/v3/rooms/${encodeURIComponent(created.room_id)}/send/m.room.message/h4_after_${Date.now()}`,
-          {
-            method: "PUT",
-            headers: { Authorization: `Bearer ${sessionToken}`, "Content-Type": "application/json" },
-            body: JSON.stringify({ msgtype: "m.text", body: "post-trap probe" }),
-            signal: AbortSignal.timeout(10000),
-          },
-        ).catch(() => {});
-      }
+      if (h4Room) await sendMessage(sessionToken, h4Room, { msgtype: "m.text", body: "post-trap probe" }).catch(() => {});
       await sleep(1000);
       const syncsAfterTrap = await tabB.eval("window.__syncs?.all.length ?? -1");
       ok("browser-crash-safety: unhandledrejection in logged-in tab ends every /sync before releasing mr.worker and issues zero further /sync",
@@ -892,14 +848,7 @@ export async function browserCrashSafety() {
       if (bgSpacer) await bgSpacer.close().catch(() => {});
       if (tabB) await tabB.close().catch(() => {});
       if (blockedTab) await blockedTab.close().catch(() => {});
-      if (sessionToken) {
-        await fetch(`${homeserver}/_matrix/client/v3/logout`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${sessionToken}`, "Content-Type": "application/json" },
-          body: "{}",
-          signal: AbortSignal.timeout(10000),
-        }).catch(() => {});
-      }
+      await leaveAndLogOut(sessionToken);
       await live.close().catch(() => {});
     }
 

@@ -2,11 +2,12 @@
 // A faked crash first, then a real one, for which the page must be built with `test-crash-hook`
 // (smoke.sh does it). What a crash must let go of is in crash-safety.mjs.
 
-import { consoleLines, info, noted, ok, pageUrl, sessionUrl, sleep, watch } from "./driver/run.mjs";
+import { consoleLines, homeserver, info, noted, ok, pageUrl, sessionUrl, sleep, watch } from "./driver/run.mjs";
 import { expectedFailures } from "./driver/network.mjs";
 import { eventListeners, send } from "./driver/devtools.mjs";
 import { demoUrl, Page } from "./driver/page.mjs";
-import { afterLogin, isSyncedScreen } from "./driver/login.mjs";
+import { afterLogin, isSyncedScreen, logInOn } from "./driver/login.mjs";
+import { leaveAndLogOut } from "./driver/accounts.mjs";
 import { stoppedItsSyncs, stopWhileSyncing, syncWords, WATCH_SYNCS } from "./driver/syncs.mjs";
 
 // --- H10: Local crash note (#overlay pure-JS scaffold + next-start surfacing + Doctor) ---
@@ -427,7 +428,6 @@ export async function crashNote() {
   if (!sessionUrl) {
     info("crash-note live session check needs a session page URL: skipped");
   } else {
-    const homeserver = new URL(sessionUrl).origin;
     const live = await Page.open("crash-note-session", sessionUrl, 1280, 800);
     let secondTab = null;
     let sessionToken = "";
@@ -437,22 +437,8 @@ export async function crashNote() {
         origin: homeserver,
         browserContextId: live.browserContextId,
       });
-      await live.waitText("Log in to Matrix", 60000);
-      noted.secret("password", "bobpass");
-      await live.clearField();
-      await live.type(homeserver);
-      await live.key("Tab", "Tab", 9);
-      await live.type("bob");
-      await live.key("Tab", "Tab", 9);
-      await live.type("bobpass");
-      await live.key("Enter", "Enter", 13);
-      const syncedFirst = await live.waitFor((t) => isSyncedScreen(t), "crash-note session login", 60000) &&
-        (await afterLogin(live, "bob"));
-      const rec = await live.eval(`(() => { try { return JSON.parse(localStorage.getItem('mr.session')); } catch (e) { return null; } })()`);
-      if (rec) {
-        noted.kept(rec);
-        sessionToken = rec.tokens?.access ?? "";
-      }
+      const { loggedIn: syncedFirst, record } = await logInOn(live, "bob", "bobpass");
+      sessionToken = record?.tokens?.access ?? "";
 
       // Seed mr.crash_note and reload the logged-in session to simulate next start after a crash.
       await live.eval(`localStorage.setItem('mr.crash_note', ${JSON.stringify(sampleNote)})`);
@@ -602,14 +588,7 @@ export async function crashNote() {
         `bg=${overlayBg} ${JSON.stringify(afterTakeoverErr)}`);
     } finally {
       if (secondTab) await secondTab.close().catch(() => {});
-      if (sessionToken) {
-        await fetch(`${homeserver}/_matrix/client/v3/logout`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${sessionToken}`, "Content-Type": "application/json" },
-          body: "{}",
-          signal: AbortSignal.timeout(10000),
-        }).catch(() => {});
-      }
+      await leaveAndLogOut(sessionToken);
       await live.close().catch(() => {});
     }
   }
@@ -1170,29 +1149,14 @@ export async function crashNotePanic() {
   //    homeserver) rather than `sessionUrl` (which serves the normal non-hooked `dist/`).
   if (sessionUrl) {
     const liveUrl = pageUrl;
-    const homeserver = new URL(liveUrl).origin;
     const panicLive = await Page.open("crash-note-panic-live", null, 1280, 800);
     let panicTab2 = null;
     let panicToken = "";
     try {
       await panicLive.cmd("Page.addScriptToEvaluateOnNewDocument", { source: WATCH_SYNCS });
       await panicLive.navigate(liveUrl);
-      await panicLive.waitText("Log in to Matrix", 60000);
-      noted.secret("password", "bobpass");
-      await panicLive.clearField();
-      await panicLive.type(homeserver);
-      await panicLive.key("Tab", "Tab", 9);
-      await panicLive.type("bob");
-      await panicLive.key("Tab", "Tab", 9);
-      await panicLive.type("bobpass");
-      await panicLive.key("Enter", "Enter", 13);
-      const synced = await panicLive.waitFor((t) => isSyncedScreen(t), "logged-in panic tab synced", 60000) &&
-        (await afterLogin(panicLive, "bob"));
-      const rec = await panicLive.eval("JSON.parse(localStorage.getItem('mr.session') || 'null')");
-      if (rec) {
-        noted.kept(rec);
-        panicToken = rec.tokens?.access ?? "";
-      }
+      const { loggedIn: synced, record } = await logInOn(panicLive, "bob", "bobpass");
+      panicToken = record?.tokens?.access ?? "";
       const panicRes = await stopWhileSyncing(panicLive, `(() => {
         const hasHook = typeof window.wasmBindings?.test_crash_hook_panic === "function";
         const btn = document.createElement("button");
@@ -1222,14 +1186,7 @@ export async function crashNotePanic() {
         JSON.stringify({ synced, ...panicRes.did, ...syncWords(panicRes), tab2Synced }));
     } finally {
       if (panicTab2) await panicTab2.close().catch(() => {});
-      if (panicToken) {
-        await fetch(`${homeserver}/_matrix/client/v3/logout`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${panicToken}`, "Content-Type": "application/json" },
-          body: "{}",
-          signal: AbortSignal.timeout(10000),
-        }).catch(() => {});
-      }
+      await leaveAndLogOut(panicToken);
       await panicLive.close().catch(() => {});
     }
   } else {
