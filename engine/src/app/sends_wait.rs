@@ -167,9 +167,12 @@ mod tests {
                 let mut waiting = reading(&[(here, n)], first);
                 waiting.step = step.clone();
                 waits(&mut app, Some(waiting));
+                let said = app.sends_wait_here().unwrap();
+                assert_eq!(said.narrow, format!("{n} wait: {words}"));
                 let screen = drawn(&mut app, (width, 30));
                 assert!(screen.contains('➤'), "{screen}");
-                assert!(screen.contains(&format!(" {n} wait: {words} ")), "{screen}");
+                let whole = [said.wide, said.narrow].map(|words| format!(" {words} "));
+                assert!(whole.iter().any(|line| screen.contains(line)), "{screen}");
             }
         };
         for step in &steps {
