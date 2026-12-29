@@ -58,6 +58,8 @@ struct TofuProbe {
     baseline: Option<GlyphProbe>,
     double_baseline: Option<GlyphProbe>,
     single_em_w: f64,
+    /// How far the pen moves for one emoji; 0 where the browser does not say.
+    single_advance: f64,
     cache: HashMap<String, bool>,
 }
 
@@ -93,6 +95,7 @@ impl TofuProbe {
             .map_or(16.0, |p| f64::from(p.max_x.saturating_sub(p.min_x) + 1));
         let baseline = init.as_ref().and_then(|v| v.get(1).copied());
         let double_baseline = init.and_then(|v| v.get(2).copied());
+        let single_advance = advance(&ctx, "😀");
         Some(Self {
             canvas,
             ctx,
@@ -100,6 +103,7 @@ impl TofuProbe {
             baseline,
             double_baseline,
             single_em_w,
+            single_advance,
             cache: HashMap::new(),
         })
     }
@@ -137,7 +141,12 @@ impl TofuProbe {
                     Some(&sample),
                     self.single_em_w,
                     rendered_w,
-                );
+                ) || (emoji::has_skin_tone_modifier(glyph)
+                    && emoji::tone_stands_beside(
+                        glyph,
+                        self.single_advance,
+                        advance(&self.ctx, glyph),
+                    ));
                 self.cache.insert(glyph.to_owned(), hide);
             }
         }
@@ -153,6 +162,12 @@ impl TofuProbe {
     fn keep_alive(&self) {
         let _ = &self.canvas;
     }
+}
+
+/// How far the pen moves for `glyph`, in pixels; 0 where the browser does not say.
+fn advance(ctx: &CanvasRenderingContext2d, glyph: &str) -> f64 {
+    ctx.measure_text(glyph)
+        .map_or(0.0, |metrics| metrics.width())
 }
 
 fn render_probe_strip(ctx: &CanvasRenderingContext2d, glyphs: &[&str]) -> Option<Vec<GlyphProbe>> {
