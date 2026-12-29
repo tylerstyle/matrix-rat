@@ -143,6 +143,7 @@ impl RoomsDue {
 
     /// The summary is made at `now`: nothing waits for it. Whether the rooms are to be looked at
     /// before that.
+    #[must_use = "nothing else has the rooms looked at that came in a rush"]
     pub(in crate::matrix) fn made(&mut self, now: Instant) -> bool {
         if self.changes < FEW {
             self.is_over();

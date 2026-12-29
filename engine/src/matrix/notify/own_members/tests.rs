@@ -660,6 +660,22 @@ async fn a_room_is_seen_to_before_the_list_has_it() {
     assert_nothing_is_remembered(&own);
 }
 
+/// A room is named while its check is on the way. That says that we are in it, so the messages
+/// are counted, and the whole list of its members is not waited for.
+#[tokio::test]
+async fn a_named_room_is_seen_to_when_its_check_ends() {
+    let client = server_with(&["!r:localhost"]).client().await;
+    let id = client.rooms().pop().unwrap().room_id().to_owned();
+    let left = LeftRooms::default();
+    let mut own = own_of(&client);
+    own.ensure(&listed(&client), &left);
+    own.is_unruled(id.clone());
+    own.go_on(&left);
+    assert!(own.unruled.contains(&id) && own.late.is_empty());
+    worked_off(&mut own, &left).await;
+    assert!(own.unruled.is_empty() && own.late.contains_key(&id));
+}
+
 /// More messages without rules come into a room while those before them are counted: they are
 /// counted after that, without a walk over the list.
 #[tokio::test]

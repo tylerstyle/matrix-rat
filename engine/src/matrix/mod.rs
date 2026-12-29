@@ -1835,7 +1835,8 @@ impl Worker {
                         // `Previews` profile loads).
                         let came = rooms_due.rooms_came(now);
                         if came == Came::First {
-                            rooms_due.made(now);
+                            // (The look follows below.)
+                            let _ = rooms_due.made(now);
                             self.emit(MatrixEvent::Rooms(
                                 summarize(&rooms, &previews, &names, &ignored, left, &notification_settings, &own_members).await,
                             ));

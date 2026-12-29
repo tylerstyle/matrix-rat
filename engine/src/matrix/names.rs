@@ -1255,6 +1255,13 @@ mod tests {
                     for n in 0..200 {
                         rooms[format!("!r{n}:localhost")] = room("One of many");
                     }
+                    Some(rooms)
+                }
+                2 => {
+                    let mut rooms = json!({});
+                    for n in 200..220 {
+                        rooms[format!("!r{n}:localhost")] = room("One of many");
+                    }
                     rooms[CHAT] = json!({
                         "initial": true,
                         "joined_count": 1,

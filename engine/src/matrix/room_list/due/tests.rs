@@ -39,14 +39,14 @@ fn changes_of_the_room_list_close_together_are_summarized_once() {
     due.soon(start + ms(40));
     // The first rooms: at once, also with a change waiting, and nothing waits after it.
     assert_eq!(come(&mut due, start + ms(45), 0..20), Came::First);
-    due.made(start + ms(45));
+    let _ = due.made(start + ms(45));
     assert_eq!(due.at, None);
     // Then rooms, a count, someone ignored: one summary for them all.
     assert_eq!(come(&mut due, start + ms(100), 0..1), Came::Look);
     due.soon(start + ms(110));
     assert_eq!(come(&mut due, start + ms(125), 0..20), Came::Look);
     assert_eq!(due.at, Some(start + ms(100) + ROOMS_SETTLE));
-    due.made(start + ms(130));
+    let _ = due.made(start + ms(130));
     assert_eq!(due.at, None);
     // The next change waits anew.
     due.soon(start + ms(200));
@@ -80,7 +80,7 @@ fn login(
         waits.get_or_insert(now);
         match come(&mut due, now, there..more) {
             Came::First => {
-                due.made(now);
+                let _ = due.made(now);
                 lists.push((now - start, more));
                 waits = None;
                 looked += more;
@@ -130,16 +130,16 @@ fn the_pause_does_not_grow_in_a_small_account_nor_in_a_big_one_that_is_only_runn
     let start = Instant::now();
     let mut due = RoomsDue::default();
     assert_eq!(come(&mut due, start, 0..50), Came::First);
-    due.made(start);
+    let _ = due.made(start);
     for turn in 1..100 {
         let now = start + turn * ms(35);
         assert_eq!(come(&mut due, now, 0..50), Came::Look);
         assert_eq!(due.at, Some(now + ROOMS_SETTLE));
-        due.made(now + ROOMS_SETTLE);
+        let _ = due.made(now + ROOMS_SETTLE);
     }
     let mut due = RoomsDue::default();
     assert_eq!(come(&mut due, start, 0..10_000), Came::First);
-    due.made(start);
+    let _ = due.made(start);
     for turn in 1..1_000 {
         let now = start + LONGEST + turn * ms(50);
         // Another room each time, with its place, its preview and its name.
@@ -152,7 +152,7 @@ fn the_pause_does_not_grow_in_a_small_account_nor_in_a_big_one_that_is_only_runn
         due.soon(now + ms(5));
         due.soon(now + ms(6));
         assert_eq!(due.at, Some(now + ROOMS_SETTLE), "turn {turn}");
-        due.made(now + ROOMS_SETTLE);
+        let _ = due.made(now + ROOMS_SETTLE);
     }
 }
 
@@ -164,7 +164,7 @@ fn the_pause_is_gone_at_once_when_no_more_rooms_come_in() {
     let mut due = RoomsDue::default();
     assert_eq!(come(&mut due, start, 0..MANY), Came::First);
     let mut now = start;
-    due.made(now);
+    let _ = due.made(now);
     for turn in 1..20 {
         now += ms(1);
         come(&mut due, now, turn * MANY..(turn + 1) * MANY);
@@ -191,7 +191,7 @@ fn a_change_after_a_quiet_while_is_looked_at_at_once() {
         let start = Instant::now();
         let mut due = RoomsDue::default();
         come(&mut due, start, 0..1_000);
-        due.made(start);
+        let _ = due.made(start);
         assert_eq!(come(&mut due, start + quiet, 0..1), looked_at);
     }
 }
