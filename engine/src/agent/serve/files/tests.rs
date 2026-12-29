@@ -1,10 +1,21 @@
 use std::time::Duration;
 
+use tokio::io::AsyncWriteExt;
+
 use crate::agent::proto::{self, Code, Msg, Read, Request, Upload};
 use crate::agent::serve::Limits;
-use crate::agent::serve::tests::{Raw, about, wanting};
-use crate::agent::testing::{ANN, BOT, ROOM, World, doubted, message, picture, quick};
+use crate::agent::serve::tests::Raw;
+use crate::agent::testing::{ANN, BOT, ROOM, ROOM_NAME, World, doubted, message, picture, quick};
 use crate::matrix::MatrixEvent;
+
+/// A connection that has asked for the file of a message, was told which message that
+/// is, and has said that it wants the file.
+async fn wanting(world: &World, event_id: &str) -> Raw {
+    let mut raw = Raw::open(&world.socket()).await;
+    raw.offered(event_id).await;
+    raw.say(&proto::fetch_line()).await;
+    raw
+}
 
 #[tokio::test]
 async fn a_download_tells_the_message_first_and_fetches_nothing_that_is_turned_down() {
@@ -237,6 +248,19 @@ async fn a_download_has_an_end_and_leaves_nothing_behind() {
     world.stop().await;
 }
 
+/// A file of `bytes` bytes for the room, with nothing said about it.
+fn about(bytes: usize) -> Upload {
+    Upload {
+        room: ROOM_NAME.into(),
+        name: "a.txt".into(),
+        bytes,
+        signature: None,
+        caption: None,
+        reply_to: None,
+        key: None,
+    }
+}
+
 #[tokio::test]
 async fn a_file_is_wanted_first_and_then_taken_to_its_last_byte() {
     let world = World::start("upload", vec![message("$1", ANN, "one")]).await;
@@ -278,6 +302,63 @@ async fn a_file_is_wanted_first_and_then_taken_to_its_last_byte() {
     // What is in a file is no request, whatever it looks like.
     assert!(world.sent().is_empty());
     assert!(world.odd().is_empty(), "{:?}", world.odd());
+    world.stop().await;
+}
+
+/// Too few bytes, too many, none for too long, and some that nobody asked for yet: the
+/// connection ends, and the worker never hears of the file.
+#[tokio::test]
+async fn a_file_that_is_not_as_it_was_stated_is_not_sent() {
+    let world = World::start("stated", Vec::new()).await;
+    let ended = async |mut raw: Raw, code: Code, why: &str| {
+        let refused = raw.refused().await;
+        assert_eq!(refused.code, code, "{}", refused.message);
+        assert!(refused.message.contains(why), "{}", refused.message);
+        assert!(refused.message.contains("nothing was sent"));
+        assert_eq!(raw.hear().await, Read::Eof);
+    };
+    // 10 stated and 5 sent, and then the end.
+    let mut raw = Raw::open(&world.socket()).await;
+    raw.announce(about(10)).await;
+    raw.give(b"12345").await;
+    raw.writer.shutdown().await.unwrap();
+    ended(raw, Code::BadRequest, "fewer bytes").await;
+    // 10 stated and 11 sent, at once.
+    let mut raw = Raw::open(&world.socket()).await;
+    raw.announce(about(10)).await;
+    raw.give(b"1234567890\n").await;
+    ended(raw, Code::BadRequest, "more came").await;
+    // 10 stated and 5 sent, and then nothing; once more than there are places. (Only here is
+    // the time short: the others are to have theirs, however slow the machine is.)
+    let limits = Limits {
+        write: Duration::from_millis(300),
+        ..quick()
+    };
+    let hasty = World::start_with("hasty", Vec::new(), limits).await;
+    for _ in 0..3 {
+        let mut raw = Raw::open(&hasty.socket()).await;
+        raw.announce(about(10)).await;
+        raw.give(b"12345").await;
+        ended(raw, Code::Timeout, "in time").await;
+    }
+    assert!(hasty.rooms_asked().is_empty() && hasty.sent_files().is_empty());
+    hasty.stop().await;
+    // A client that does not wait to be asked: its bytes are no requests either.
+    let file = br#"{"op":"send","room":"Agents","text":"x"}"#;
+    let mut raw = Raw::open(&world.socket()).await;
+    let request = Request::Upload(about(file.len() + 1)).line();
+    let all = [request.as_bytes(), b"\n", file, b"\n"].concat();
+    raw.give(&all).await;
+    ended(raw, Code::BadRequest, "before the file was wanted").await;
+    assert!(world.rooms_asked().is_empty(), "the worker was asked");
+    assert!(world.sent().is_empty() && world.sent_files().is_empty());
+    // The places are free again.
+    for _ in 0..3 {
+        let mut raw = Raw::open(&world.socket()).await;
+        raw.announce(about(1)).await;
+        raw.give(b"1").await;
+        raw.header().await;
+    }
     world.stop().await;
 }
 
@@ -358,6 +439,46 @@ async fn a_client_that_goes_or_speaks_while_its_file_is_sent_stops_that() {
     }
     world.slow_files(false);
     assert!(world.sent_files().is_empty());
+    world.stop().await;
+}
+
+/// Files in and out share the two places: with two on their way out, nobody's bytes are
+/// taken and nobody's file is fetched until one of them is through.
+#[tokio::test]
+async fn uploads_and_downloads_share_the_two_places() {
+    let world = World::start("shared", vec![picture("$p", ANN)]).await;
+    world.put_file("$p", "x", b"the file".to_vec());
+    world.slow_files(true);
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        let mut raw = Raw::open(&world.socket()).await;
+        raw.announce(about(3)).await;
+        raw.give(b"abc").await;
+        clients.push(raw);
+    }
+    world
+        .until("two are with the worker", |world| world.sending() == 2)
+        .await;
+    let mut down = wanting(&world, "$p").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(world.fetched().is_empty());
+    // One of the two goes, and the download has its place.
+    clients.pop();
+    world
+        .until("the download goes on", |world| world.fetched().len() == 1)
+        .await;
+    let mut up = Raw::open(&world.socket()).await;
+    up.say(&Request::Upload(about(3)).line()).await;
+    let early = tokio::time::timeout(Duration::from_millis(200), up.lines.next(None, None)).await;
+    assert!(early.is_err(), "wanted without a place: {early:?}");
+    world.slow_files(false);
+    assert_eq!(down.header().await["bytes"], 8);
+    assert_eq!(down.bytes(8).await.unwrap(), b"the file");
+    assert_eq!(up.header().await["wants"], 3);
+    up.give(b"abc").await;
+    up.header().await;
+    clients[0].header().await;
+    assert_eq!(world.sent_files().len(), 2);
     world.stop().await;
 }
 

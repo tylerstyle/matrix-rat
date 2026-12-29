@@ -227,3 +227,6 @@ pub(super) async fn stream<R, W>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
