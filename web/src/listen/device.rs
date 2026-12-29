@@ -1,14 +1,49 @@
 //! What the browser says of the device and the system's settings, and says again when it changes:
-//! how many pixels of the screen make one of the page (another monitor, a zoom), and whether the
-//! user wants less motion.
+//! whether it is used with a finger, how many pixels of the screen make one of the page (another
+//! monitor, a zoom), a light or a dark scheme, and whether the user wants less motion.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use web_sys::Event;
+
 use crate::dom;
-use crate::listener::Listener;
+use crate::listener::{Listener, NotAdded, on, with};
 use crate::pictures::DprWatchState;
 use crate::shell::{Shell, Work};
+
+/// The kind of pointer the device has, and its pixels.
+pub(super) fn install(shell: &Rc<Shell>) -> Result<(), NotAdded> {
+    // Show/hide the engine-drawn key bar and update `#field` presentation if the primary
+    // pointer changes (e.g. tablet docking a mouse).
+    if let Some(query) = dom::coarse_query() {
+        on(
+            &query,
+            "change",
+            with(shell, |shell, _: &Event| {
+                shell.update_coarse_pointer(dom::coarse_pointer());
+            }),
+        )?;
+    }
+    // Repaint picture canvases when `devicePixelRatio` changes without a viewport resize
+    // (window dragged to another monitor, or browser zoom).
+    shell.arm_dpr_watch();
+    Ok(())
+}
+
+/// The system's colour scheme, while the app runs: the theme pairing follows it.
+pub(super) fn install_scheme(shell: &Rc<Shell>) -> Result<(), NotAdded> {
+    if let Some(query) = dom::light_query() {
+        on(
+            &query,
+            "change",
+            with(shell, |shell, _: &Event| {
+                shell.run(Work::Scheme(dom::color_scheme()));
+            }),
+        )?;
+    }
+    Ok(())
+}
 
 /// Watches `matchMedia("(resolution: <dpr>dppx)")` with a one-shot `change` listener and
 /// re-arms with the new DPR whenever it changes (including when a `change` fires after an

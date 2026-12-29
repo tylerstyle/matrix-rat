@@ -5,9 +5,10 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use web_sys::VisualViewport;
+use web_sys::{Event, VisualViewport, Window};
 
-use crate::listener::on;
+use crate::listener::{NotAdded, on, with};
+use crate::shell::Shell;
 use crate::{dom, viewport};
 
 /// `window.visualViewport` and the pin last written for it (`--vv-*`), in one place for
@@ -141,4 +142,40 @@ pub(crate) fn install_viewport() -> Result<Option<Rc<ViewportWatch>>, &'static s
         })?;
     }
     Ok(Some(watch))
+}
+
+/// The rest of what follows the window's size, once there is a grid. ratzilla measures the grid
+/// again on a window `resize` (its own listener, added before this one) and builds it in its next
+/// draw.
+pub(super) fn install(shell: &Rc<Shell>, window: &Window) -> Result<(), NotAdded> {
+    on(window, "resize", {
+        let window = window.clone();
+        with(shell, move |shell, _: &Event| {
+            if let Some(viewport) = window.visual_viewport() {
+                shell.observe_visual_viewport(dom::visual_viewport_metrics(&viewport));
+            }
+            shell.refresh_cached_grid();
+            shell.sync_overlay_rect();
+            shell.ask_frame();
+        })
+    })?;
+    if let Some(viewport) = window.visual_viewport() {
+        on(&viewport, "resize", {
+            let viewport = viewport.clone();
+            with(shell, move |shell, _: &Event| {
+                shell.observe_visual_viewport(dom::visual_viewport_metrics(&viewport));
+                shell.refresh_cached_grid();
+                shell.sync_overlay_rect();
+            })
+        })?;
+        on(
+            &viewport,
+            "scroll",
+            with(shell, |shell, _: &Event| {
+                shell.refresh_cached_grid();
+                shell.sync_overlay_rect();
+            }),
+        )?;
+    }
+    Ok(())
 }

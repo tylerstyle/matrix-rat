@@ -6,17 +6,23 @@ use std::rc::Rc;
 
 use matrix_rat_engine::engine::{InputEvent, ShellCommand};
 use wasm_bindgen::JsCast;
-use web_sys::{ClipboardEvent, Element, HtmlElement, KeyboardEvent};
+use web_sys::{ClipboardEvent, Document, Element, HtmlElement, KeyboardEvent};
 
 use crate::field::{FieldKeyAction, GestureFocus};
 use crate::keys::{self, KeyDown, ReloadButtonKey};
+use crate::listener::{NotAdded, on, with};
 use crate::shell::{Shell, Work};
 use crate::typing::Step;
 use crate::{dom, files_dom};
 
+pub(super) fn install(shell: &Rc<Shell>, document: &Document) -> Result<(), NotAdded> {
+    on(document, "keydown", with(shell, keydown))?;
+    on(document, "paste", with(shell, paste))
+}
+
 /// A key: to the app, with the browser's own action stopped, only when the engine binds
 /// it in the current screen to an action not hidden in the browser.
-pub(super) fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
+fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
     // Once the app is closed or stopped, every key is the browser's again.
     if shell.stopped() {
         return;
@@ -175,7 +181,7 @@ pub(super) fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
 /// Pasted files and pictures go to `App::on_files_for`; otherwise pasted text becomes
 /// `InputEvent::Paste(text)` while the grid takes keys and on a computer, or pastes natively
 /// into a phone's `#field` when focused (and `input` carries the result to the engine as `InputEvent::Edit`).
-pub(super) fn paste(shell: &Rc<Shell>, event: &ClipboardEvent) {
+fn paste(shell: &Rc<Shell>, event: &ClipboardEvent) {
     if shell.stopped() {
         return;
     }

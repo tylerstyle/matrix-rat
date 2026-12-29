@@ -7,6 +7,8 @@
 //! list of all that are there from the start, in their order, and compares it with what the browser
 //! is told.
 
+use std::rc::Rc;
+
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{AddEventListenerOptions, Event, EventTarget};
@@ -42,6 +44,20 @@ fn add(
         dom::log_kind(&format!("a listener could not be added: {kind}"));
         NotAdded
     })
+}
+
+/// A handler that has `owner` and gets the event as what it is (`E`); one of another type is
+/// nobody's. The listener keeps `owner`.
+pub(crate) fn with<T: 'static, E: JsCast, H: Fn(&Rc<T>, &E) + 'static>(
+    owner: &Rc<T>,
+    handler: H,
+) -> impl FnMut(Event) + use<T, E, H> {
+    let owner = owner.clone();
+    move |event| {
+        if let Some(event) = event.dyn_ref::<E>() {
+            handler(&owner, event);
+        }
+    }
 }
 
 /// Adds `handler` as the listener of `kind` on `target`, for the page's whole life.
