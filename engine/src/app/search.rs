@@ -460,14 +460,6 @@ impl App {
         }
     }
 
-    pub(super) fn search_paste(&mut self, text: &str) {
-        if let Some(Modal::Search(bar)) = &mut self.modal
-            && bar.query.paste(text).changed()
-        {
-            self.search_restart();
-        }
-    }
-
     /// Closing leaves the found message selected, ready to reply to or open. Without
     /// a match the view is as it was before the search.
     pub(super) fn close_search(&mut self) {

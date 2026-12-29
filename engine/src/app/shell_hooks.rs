@@ -10,10 +10,6 @@ use super::os_request::OsRequest;
 use crate::matrix::MatrixHandle;
 use crate::modal::Modal;
 
-/// Maximum number of concurrent in-flight `OsRequest::ReadClipboard` requests remembered
-/// before the oldest entry is evicted.
-pub(crate) const MAX_PENDING_PASTES: usize = 4;
-
 impl App {
     /// Asks for `target` (a link, or a saved file's path) to be opened by the
     /// desktop's program for it. Best effort: the login form, for one, also shows

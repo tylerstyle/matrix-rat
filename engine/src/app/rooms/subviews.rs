@@ -826,13 +826,10 @@ impl App {
                 *notice = Some("Image file ready — press Enter to upload.".to_owned());
             }
             Ok(None) => {
-                if *cur_focus == 0
-                    && focus == 0
-                    && path.as_str() == field_snapshot
-                    && path.paste(first_line).changed()
-                {
-                    *error = None;
-                    *notice = None;
+                if *cur_focus == 0 && focus == 0 && path.as_str() == field_snapshot {
+                    self.edit_line(InputTarget::RoomSettingAvatar, |field| {
+                        field.paste(first_line)
+                    });
                 }
             }
             Err(msg) => {

@@ -161,10 +161,7 @@ impl App {
             }
             InputEvent::Paste(mut text) => {
                 self.enter_let_go();
-                // A secret is taken as it is; everything else goes the usual way.
-                if !self.paste_secret(&text) {
-                    self.on_paste(&text);
-                }
+                self.on_paste(&text);
                 // It may have been a password.
                 zeroize::Zeroize::zeroize(&mut text);
                 self.update_typing();

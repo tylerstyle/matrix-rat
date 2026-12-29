@@ -496,15 +496,6 @@ impl App {
         self.saved_fetch_visible();
     }
 
-    pub(super) fn on_saved_paste(&mut self, first_line: &str) {
-        if let Some(Modal::Saved(popup)) = &mut self.modal
-            && let Stage::Remind(form) = &mut popup.stage
-        {
-            form.select(RemindForm::TYPED);
-            form.input.paste(first_line);
-        }
-    }
-
     /// Esc, or a click beside the popup: from the form back to the list it came from,
     /// else closed.
     pub(super) fn saved_escape(&mut self) {

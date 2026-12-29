@@ -143,7 +143,6 @@ pub use picked::FilePlace;
 pub use playback::{AudioState, AudioView};
 pub(super) use popups::{bump_search_gen, search_debounce_deadline, take_due_search_debounce};
 pub use selected::SelectedText;
-pub(super) use shell_hooks::MAX_PENDING_PASTES;
 pub use sidebar::{SideRow, SidebarState};
 pub use status::UpdateBanner;
 pub(crate) use status::UploadBar;

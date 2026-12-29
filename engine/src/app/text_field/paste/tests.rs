@@ -1,12 +1,16 @@
 use crate::action::Pane;
 use crate::app::App;
 use crate::app::text_field::TextKind;
-use crate::app::text_field::tests::cases::{Case, RECOVERY, cases};
-use crate::app::text_field::tests::{demo, draw_at, press, shell};
-use crate::devices::KeysStage;
-use crate::input::{InputEvent, ShellCommand};
+use crate::app::text_field::tests::cases::{Case, RECOVERY, cases, info, lines, own_profile};
+use crate::app::text_field::tests::{demo, draw_at, edit, press, screen, shell};
+use crate::devices::{KeysStage, SessionStage};
+use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers, ShellCommand};
 use crate::lineedit::LineEdit;
-use crate::modal::Modal;
+use crate::manage::{OnTop, RoleChooser, SettingSubview};
+use crate::matrix::RoomDetails;
+use crate::modal::{Modal, ReasonConfirmPopup, ReportForm};
+use crate::people::OwnProfilePopup;
+use crate::person::{Own, Person};
 
 #[test]
 fn paste_target_debug_omits_room_id() {
@@ -164,4 +168,285 @@ fn a_paste_of_nothing_leaves_what_was_said_of_the_last_try() {
         );
     }
     assert!(wrong.is_empty(), "the error is gone: {wrong:#?}");
+}
+
+/// Whether a text is typed key by key, pasted, put in with the key bar or the button beside the
+/// field, or comes from a phone's own text field: the same stands there after it, and the same
+/// has happened to the window.
+#[test]
+fn every_way_into_a_field_does_the_same() {
+    let mut wrong = Vec::new();
+    for (at, case) in lines().enumerate() {
+        // At the end of what stands there.
+        let text = match case.text {
+            "" => case.typed,
+            _ => "7",
+        };
+        let after = |browser: bool, bar: bool, put_in: &dyn Fn(&mut App)| {
+            let (mut app, _commands) = demo();
+            if browser {
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_key_bar(bar);
+            }
+            (case.setup)(&mut app);
+            // (A browser is not told of its own emoji search, nor of a picture's field.)
+            app.text_focus()?;
+            put_in(&mut app);
+            let field = app.text_focus()?;
+            Some((
+                field.text().to_owned(),
+                field.cursor(),
+                case.hook.map(|hook| hook(&app)),
+                screen(&mut app),
+            ))
+        };
+        let edit = |app: &mut App| {
+            let whole = format!("{}{text}", case.text);
+            edit(app, &whole, whole.len());
+        };
+        let type_it = |app: &mut App| {
+            for letter in text.chars() {
+                app.on_event(InputEvent::Key(KeyEvent::new(
+                    KeyCode::Char(letter),
+                    KeyModifiers::NONE,
+                )));
+            }
+        };
+        let paste_by = |way| {
+            move |app: &mut App| {
+                paste(app, way, text);
+            }
+        };
+        let mut look = |way: &str, browser, bar, put_in: &dyn Fn(&mut App)| {
+            let by_edit = after(browser, bar, &edit);
+            let by_it = after(browser, bar, put_in);
+            assert!(browser || by_edit.is_some(), "{at} {}", case.label);
+            if by_it != by_edit {
+                wrong.push(format!(
+                    "{at} {}, {way}:\n{by_it:#?}\nnot\n{by_edit:#?}",
+                    case.label
+                ));
+            }
+        };
+        look("typed", false, false, &type_it);
+        look("pasted", false, false, &paste_by(Way::Terminal));
+        look("by the key bar", true, true, &paste_by(Way::KeyBar));
+        look("by the button", true, false, &paste_by(Way::Button));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// Nothing goes in, so what was said of the last try stays, with its place in the window. For
+/// every field, not only those of the secrets.
+#[test]
+fn a_paste_of_nothing_changes_no_field_and_no_window() {
+    let mut wrong = Vec::new();
+    for (at, case) in lines().enumerate() {
+        for nothing in ["", "\n\r\n", "\u{7}\n"] {
+            let (mut app, _commands) = demo();
+            (case.setup)(&mut app);
+            let before = screen(&mut app);
+            paste(&mut app, Way::Terminal, nothing);
+            if case.hook.is_some_and(|hook| hook(&app)) || screen(&mut app) != before {
+                wrong.push(format!("{at} {}: {nothing:?}", case.label));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "something changed: {wrong:#?}");
+}
+
+/// With the focus on a button of one's own profile a pasted text has no field to go to.
+#[test]
+fn a_paste_on_a_button_leaves_what_was_said_of_the_last_try() {
+    let (mut app, _commands) = demo();
+    own_profile(&mut app, OwnProfilePopup::SAVE_NAME);
+    paste(&mut app, Way::Terminal, "Rat");
+    let Some(Modal::OwnProfile(form)) = &app.modal else {
+        panic!("the window is gone");
+    };
+    assert_eq!(form.display_name.as_str(), "Me");
+    assert_eq!(form.error.as_deref(), Some("taken"));
+    assert_eq!(form.notice.as_deref(), Some("saved"));
+}
+
+/// There is one text in these windows. A paste goes there from the buttons too, and takes the
+/// focus along; one that puts nothing in leaves it where it is.
+#[test]
+fn a_reason_is_pasted_from_the_buttons_too() {
+    let focus = |app: &App| match &app.modal {
+        Some(Modal::Report(form)) => (form.focus == ReportForm::REASON, form.reason.to_string()),
+        Some(Modal::ReasonConfirm(popup)) => (popup.on_reason(), popup.reason.to_string()),
+        _ => panic!("no window with a reason"),
+    };
+    let windows = || {
+        let mut report = ReportForm::new(
+            "!room:example.org".into(),
+            "$event:example.org".into(),
+            Some("@bob:example.org".into()),
+            "Bob".into(),
+            false,
+        );
+        report.focus = report.submit_slot();
+        let mut ban = ReasonConfirmPopup::ban(
+            "!room:example.org".into(),
+            "@bob:example.org".into(),
+            "Bob".into(),
+        );
+        ban.step(1);
+        [Modal::Report(report), Modal::ReasonConfirm(ban)]
+    };
+    for (pasted, there) in [
+        ("\n", (false, String::new())),
+        ("spam\n", (true, "spam".to_owned())),
+    ] {
+        for window in windows() {
+            let (mut app, _commands) = demo();
+            app.modal = Some(window);
+            paste(&mut app, Way::Terminal, pasted);
+            assert_eq!(focus(&app), there, "{:?}, {pasted:?}", app.modal);
+        }
+    }
+}
+
+/// The members can be seen behind the list of roles, but no key types there while it is open.
+#[test]
+fn a_paste_under_the_list_of_roles_goes_nowhere() {
+    let (mut app, _commands) = demo();
+    let member = crate::matrix::RoomMember::default();
+    let own = Own {
+        creator: true,
+        level: 100,
+        admins: 1,
+    };
+    let roles = RoleChooser::new(&Person::from_member(&member, true), own);
+    let popup = info(&mut app);
+    popup.details = Some(RoomDetails {
+        members: vec![member],
+        ..RoomDetails::default()
+    });
+    popup.on_top = OnTop::Roles(roles);
+    paste(&mut app, Way::Terminal, "bob");
+    let popup = info(&mut app);
+    assert!(popup.on_top.roles().is_some(), "the list of roles closed");
+    assert_eq!(popup.filter.as_str(), "");
+}
+
+/// Who may not change a room's addresses sees no field for a new one.
+#[test]
+fn a_paste_goes_into_no_field_that_is_not_there() {
+    let (mut app, _commands) = demo();
+    let popup = info(&mut app);
+    popup.details = Some(RoomDetails::default());
+    popup.on_top = OnTop::Page(SettingSubview::Addresses {
+        input: LineEdit::new(),
+        focus: 0,
+        selected: 0,
+        error: None,
+        notice: None,
+    });
+    paste(&mut app, Way::Terminal, "lunch");
+    let Some(SettingSubview::Addresses { input, .. }) = info(&mut app).on_top.page() else {
+        panic!("the page is gone");
+    };
+    assert_eq!(input.as_str(), "");
+}
+
+/// The window waits for the answer to what was typed, or no longer does.
+fn waits(app: &mut App, waits: bool) {
+    let request = waits.then_some(1);
+    match &mut app.modal {
+        Some(Modal::Login(form)) => form.busy = waits.then(|| "Logging in…".into()),
+        Some(Modal::Recovery(form)) => form.busy = waits,
+        Some(Modal::Verify(popup)) => popup.field_focused = !waits,
+        Some(Modal::Sessions(popup)) => match &mut popup.stage {
+            SessionStage::SignOut(form) => form.request = request,
+            _ => panic!("no secret is asked for here"),
+        },
+        Some(Modal::Keys(popup)) => match &mut popup.stage {
+            KeysStage::Export(form) => form.request = request,
+            KeysStage::Import(form) => form.request = request,
+            KeysStage::SetUp(form) => form.request = request,
+            KeysStage::Catch(form) => form.request = request,
+            _ => panic!("no secret is asked for here"),
+        },
+        _ => panic!("no secret is asked for here"),
+    }
+}
+
+const LATE: &str = "correct-horse-battery";
+
+/// Where `LATE` shows although it must not.
+fn leaked(app: &mut App) -> Vec<&'static str> {
+    let field = app.text_focus().is_some_and(|f| f.text().contains(LATE));
+    let toast = crate::app::tests::toast_text(app).is_some_and(|t| t.contains(LATE));
+    let mut at = Vec::new();
+    for (there, what) in [
+        (field, "a field"),
+        (app.composer.text().contains(LATE), "the message"),
+        (app.sidebar.filter.contains(LATE), "the room list's filter"),
+        (toast, "a toast"),
+        (format!("{app:?}").contains(LATE), "the debug output"),
+        (screen(app).contains(LATE), "the screen"),
+    ] {
+        if there {
+            at.push(what);
+        }
+    }
+    at
+}
+
+/// A secret that is pasted while its window waits for an answer has no field to go to. It does
+/// not look for another one, and is not told.
+#[test]
+fn a_secret_for_a_field_that_waits_goes_nowhere() {
+    let mut wrong = Vec::new();
+    for case in lines().filter(|case| matches!(case.kind, TextKind::Secret { .. })) {
+        let (mut app, _commands) = demo();
+        (case.setup)(&mut app);
+        waits(&mut app, true);
+        paste(&mut app, Way::Terminal, LATE);
+        let mut at = leaked(&mut app);
+        waits(&mut app, false);
+        if app.text_focus().unwrap().text() != case.text {
+            at.push("its own field");
+        }
+        if !at.is_empty() {
+            wrong.push((case.label, at));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The clipboard was asked for a password, and answers when the keys go somewhere else: the
+/// password goes into no other field, and is not told.
+#[test]
+fn a_secret_that_comes_late_goes_into_no_other_field() {
+    let mut wrong = Vec::new();
+    for asked in lines().filter(|case| matches!(case.kind, TextKind::Secret { .. })) {
+        for (at, now) in cases().into_iter().enumerate() {
+            let (mut app, _commands) = demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_key_bar(true);
+            (asked.setup)(&mut app);
+            let wanted = app.current_paste_target();
+            shell(&mut app, ShellCommand::Paste);
+            let requests = app.take_os_requests();
+            let [crate::app::OsRequest::ReadClipboard { id }] = requests.as_slice() else {
+                panic!("the clipboard was not asked for: {requests:?}");
+            };
+            app.modal = None;
+            (now.setup)(&mut app);
+            // (The same field, or the passphrase of the other file of keys.)
+            if app.current_paste_target() == wanted {
+                assert!(matches!(now.kind, TextKind::Secret { .. }), "{}", now.label);
+                continue;
+            }
+            app.on_clipboard_paste(*id, LATE.to_owned());
+            let there = leaked(&mut app);
+            if !there.is_empty() {
+                wrong.push((asked.label, at, now.label, there));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

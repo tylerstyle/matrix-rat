@@ -154,14 +154,6 @@ impl App {
         }
     }
 
-    pub(super) fn on_stickers_paste(&mut self, first_line: &str) {
-        if let Some(Modal::Stickers(picker)) = &mut self.modal
-            && picker.filter.paste(first_line).changed()
-        {
-            picker.refilter();
-        }
-    }
-
     /// Sends the sticker on row `index` of the picker's list and closes the picker.
     pub(super) fn send_sticker_at(&mut self, index: usize) {
         if !self.is_demo() && !self.worker_live() {

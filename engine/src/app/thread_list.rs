@@ -125,14 +125,6 @@ impl App {
         }
     }
 
-    pub(super) fn on_threads_paste(&mut self, first_line: &str) {
-        if let Some(Modal::Threads(popup)) = &mut self.modal
-            && popup.filter.paste(first_line).changed()
-        {
-            refilter(popup);
-        }
-    }
-
     /// Lists only the threads the user took part in, or all of them again: the
     /// server's list starts over (the demo just looks at its own).
     pub(super) fn toggle_threads_mine(&mut self) {

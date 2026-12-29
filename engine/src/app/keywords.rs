@@ -72,14 +72,6 @@ impl App {
         }
     }
 
-    pub(super) fn on_keywords_paste(&mut self, first_line: &str) {
-        if let Some(Modal::Keywords(popup)) = &mut self.modal
-            && popup.input.paste(first_line).changed()
-        {
-            popup.error = None;
-        }
-    }
-
     pub(super) fn click_keyword_row(&mut self, index: usize) {
         if let Some(Modal::Keywords(popup)) = &mut self.modal {
             popup.select(index);

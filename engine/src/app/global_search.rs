@@ -144,15 +144,6 @@ impl App {
         }
     }
 
-    pub(super) fn global_search_paste(&mut self, text: &str) {
-        let Some(Modal::GlobalSearch(state)) = &mut self.modal else {
-            return;
-        };
-        if state.query.paste(text).changed() {
-            self.on_global_search_query_changed();
-        }
-    }
-
     pub(super) fn on_global_search_query_changed(&mut self) {
         self.search_gen += 1;
         let next_gen = self.search_gen;

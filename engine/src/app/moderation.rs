@@ -155,14 +155,6 @@ impl App {
         }
     }
 
-    pub(super) fn on_reason_confirm_paste(&mut self, first_line: &str) {
-        if let Some(Modal::ReasonConfirm(popup)) = &mut self.modal {
-            popup.error = None;
-            popup.focus_reason();
-            popup.reason.paste(first_line);
-        }
-    }
-
     /// Does what the reason window asks. Where it cannot be done now, the window stays with
     /// what was typed and says why.
     pub(super) fn submit_reason_confirm(&mut self) {

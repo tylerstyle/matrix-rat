@@ -339,16 +339,10 @@ impl LoginForm {
         }
     }
 
+    /// The field with the keys.
+    #[cfg(test)]
     pub fn field_mut(&mut self) -> Option<&mut LineEdit> {
-        if !self.can_focus(self.focus) {
-            return None;
-        }
-        match self.focus {
-            0 => Some(&mut self.homeserver),
-            1 => Some(&mut self.username),
-            2 => Some(&mut self.password),
-            _ => None,
-        }
+        self.field_at_mut(self.focus)
     }
 
     pub fn field_at_mut(&mut self, slot: usize) -> Option<&mut LineEdit> {
@@ -3104,18 +3098,6 @@ impl PollFormPopup {
             self.max_selections = (self.max_selections + 1).min(limit);
         }
         self.error = None;
-    }
-
-    pub fn active_input_mut(&mut self) -> Option<&mut LineEdit> {
-        match self.current_slot() {
-            PollFormSlot::Question => Some(&mut self.question),
-            PollFormSlot::Answer(i) => self.answers.get_mut(i),
-            PollFormSlot::AddAnswer
-            | PollFormSlot::Kind
-            | PollFormSlot::MaxSelections
-            | PollFormSlot::Submit
-            | PollFormSlot::Cancel => None,
-        }
     }
 
     pub fn validated(&self) -> Result<ValidPoll, (usize, String)> {

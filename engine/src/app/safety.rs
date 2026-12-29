@@ -90,15 +90,6 @@ impl super::App {
         }
     }
 
-    pub(super) fn on_ignored_users_paste(&mut self, first_line: &str) {
-        if let Some(Modal::IgnoredUsers(popup)) = &mut self.modal
-            && popup.filter.paste(first_line).changed()
-        {
-            popup.refilter();
-            popup.place.scroll = 0;
-        }
-    }
-
     pub(super) fn unignore_selected(&mut self) {
         if !self.row_key_counts() {
             return;
@@ -155,15 +146,6 @@ impl super::App {
                 self.type_in(InputTarget::ReportReason, code, mods);
             }
             _ => {}
-        }
-    }
-
-    pub(super) fn on_report_paste(&mut self, first_line: &str) {
-        if let Some(Modal::Report(form)) = &mut self.modal {
-            form.focus = ReportForm::REASON;
-            if form.reason.paste(first_line).changed() {
-                form.error = None;
-            }
         }
     }
 

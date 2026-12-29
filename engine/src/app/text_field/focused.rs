@@ -694,6 +694,17 @@ impl App {
         )
     }
 
+    /// Whether the field with the keys asks for a recovery key.
+    pub(super) fn asks_for_recovery_key(&self) -> bool {
+        matches!(
+            self.focused_text(),
+            Some(Focused::Line {
+                kind: TextKind::RECOVERY_KEY,
+                ..
+            })
+        )
+    }
+
     pub(super) fn text_target(&self) -> Option<Target> {
         Some(match self.focused_text()? {
             Focused::Composer { focused, .. } => Target::Composer { focused },

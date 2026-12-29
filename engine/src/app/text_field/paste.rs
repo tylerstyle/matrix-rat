@@ -4,11 +4,21 @@
 //! that must still be the field with the keys. A picture from the clipboard is in
 //! `paste_picture.rs`, dropped files are in `attach.rs`.
 
-use super::focused::{Focused, Target};
+use super::focused::{Focused, LineTarget, Target};
 use crate::action::Pane;
 use crate::app::App;
+use crate::app::fs_query::{DropFileTarget, FsQuery, FsQueryKind, PendingDropFile};
+use crate::devices::KeysStage;
 use crate::input::InputEvent;
+use crate::manage::SettingSubview;
 use crate::modal::Modal;
+use crate::people::OwnProfilePopup;
+use crate::time::Instant;
+use crate::ui::hit::InputTarget;
+
+/// Maximum number of concurrent in-flight `OsRequest::ReadClipboard` requests remembered
+/// before the oldest entry is evicted.
+const MAX_PENDING_PASTES: usize = 4;
 
 /// Identifies the exact text target (modal + field + composer room/thread) active when an
 /// asynchronous `OsRequest::ReadClipboard` was requested, so a late `readText()` answer
@@ -89,7 +99,7 @@ impl App {
     /// (`MAX_PENDING_PASTES`) is already full.
     pub(in crate::app) fn request_clipboard_paste(&mut self) {
         if let Some(target) = self.current_paste_target() {
-            while self.pending_pastes.len() >= crate::app::MAX_PENDING_PASTES {
+            while self.pending_pastes.len() >= MAX_PENDING_PASTES {
                 self.pending_pastes.pop_front();
             }
             let id = self.next_paste_id;
@@ -162,10 +172,14 @@ impl App {
         }
     }
 
+    /// A text was pasted, whoever brought it: the terminal, the browser, or a button here that
+    /// asked for the clipboard. In a window it goes into the field with the keys, else into the
+    /// message, or the filter of the room list. This is the only way for pasted text, so what
+    /// holds for a password ([`Self::paste_into_line`]) holds however it comes.
     pub(in crate::app) fn on_paste(&mut self, raw: &str) {
         self.dirty = true;
-        // Single-pass newline normalization into a zeroized buffer so pasted passwords,
-        // passphrases, and recovery keys never leave unzeroized copies on the heap.
+        // One kind of line end, into a buffer that is wiped and never grows: it may be a
+        // password, and none of it is to stay behind in memory.
         let mut text = zeroize::Zeroizing::new(String::with_capacity(raw.len()));
         let mut chars = raw.chars().peekable();
         while let Some(ch) = chars.next() {
@@ -183,76 +197,11 @@ impl App {
             .map(str::trim)
             .find(|line| !line.is_empty())
             .unwrap_or("");
-        match &mut self.modal {
-            Some(Modal::Login(form)) => {
-                if let Some(code) = &mut form.code {
-                    if let Some(digits) = code.digits_mut() {
-                        digits.edit(|field| field.paste(first_line));
-                    }
-                } else if form.busy.is_none()
-                    && let Some(field) = form.field_mut()
-                    && field.paste(first_line).changed()
-                {
-                    form.clear_attempt_error();
-                }
-                return;
+        if self.modal.is_some() {
+            if !self.take_dropped_file(&text, first_line) {
+                self.paste_into_line(&text, first_line);
             }
-            // Its key went to its field before this (`paste_secret`), or is at work.
-            Some(Modal::Recovery(_)) => return,
-            Some(Modal::Emoji(picker)) => {
-                if picker.query.paste(first_line).changed() {
-                    picker.refilter();
-                }
-                return;
-            }
-            Some(Modal::Settings(menu)) => {
-                if let Some(typed) = &mut menu.editing {
-                    typed.paste(first_line);
-                }
-                return;
-            }
-            Some(Modal::Verify(popup)) => return popup.still_typed(),
-            Some(Modal::Palette(palette)) => {
-                if palette.query.paste(first_line).changed() {
-                    palette.on_query_changed();
-                }
-                return;
-            }
-            Some(Modal::Search(_)) => return self.search_paste(first_line),
-            Some(Modal::GlobalSearch(_)) => return self.global_search_paste(first_line),
-            Some(Modal::New(_) | Modal::RoomInfo(_)) => {
-                return self.on_manage_paste(&text, first_line);
-            }
-            // A paste is not an answer to a menu or quick-react pill.
-            Some(Modal::Menu(_) | Modal::QuickReact(_)) => return,
-            Some(Modal::Keybinds(_)) => return,
-            Some(Modal::IgnoredUsers(_)) => return self.on_ignored_users_paste(first_line),
-            Some(Modal::Report(_)) => return self.on_report_paste(first_line),
-            Some(Modal::ReasonConfirm(_)) => return self.on_reason_confirm_paste(first_line),
-            Some(Modal::PollForm(_)) => return self.on_poll_form_paste(first_line),
-            Some(Modal::PollVote(_)) => return,
-            Some(Modal::Stickers(_)) => return self.on_stickers_paste(first_line),
-            Some(Modal::Threads(_)) => return self.on_threads_paste(first_line),
-            Some(Modal::Keywords(_)) => return self.on_keywords_paste(first_line),
-            Some(Modal::Saved(_)) => return self.on_saved_paste(first_line),
-            Some(Modal::Sessions(_) | Modal::Keys(_)) => {
-                return self.on_devices_paste(&text, first_line);
-            }
-            Some(
-                Modal::Pinned(_)
-                | Modal::Details(_)
-                | Modal::Identities(_)
-                | Modal::Doctor(_)
-                | Modal::CrashNote(_)
-                | Modal::Collect(_)
-                | Modal::Gallery(_)
-                | Modal::Toast(_),
-            ) => {
-                return;
-            }
-            Some(Modal::UserInfo(_)) => return self.on_user_info_paste(first_line),
-            Some(Modal::OwnProfile(_)) => return self.on_own_profile_paste(&text, first_line),
-            None => {}
+            return;
         }
         // The picture viewer and the help cover the composer: nothing is pasted
         // (or attached) where it cannot be seen.
@@ -266,12 +215,7 @@ impl App {
         }
         match self.focus {
             Pane::Sidebar => {
-                if self.sidebar.filter.paste(first_line).changed() {
-                    self.sidebar.filter_active = true;
-                    self.sidebar.filter_opened = false;
-                    self.sidebar.cursor = 0;
-                    self.sidebar.reveal_cursor = true;
-                }
+                self.edit_line(LineTarget::RoomFilter, |field| field.paste(first_line));
             }
             Pane::Timeline | Pane::Composer => {
                 self.set_focus(Pane::Composer);
@@ -280,6 +224,151 @@ impl App {
             }
         }
     }
+
+    /// Puts a pasted `text` into the open window's field. What it takes of it depends on the
+    /// field: a message all of it, a recovery key all its lines, on one. A password or a
+    /// passphrase its first line that is not empty, with every space: they may belong to it.
+    /// Any other field takes `first_line`, which has none around it.
+    ///
+    /// Without a field that takes text now it goes nowhere. It may be a password that comes too
+    /// late, so it is not put anywhere else, and nothing is said of it.
+    fn paste_into_line(&mut self, text: &str, first_line: &str) {
+        let Some(target) = self.line_for_paste() else {
+            // Somebody is typing, and not at this window: its Enter waits a moment.
+            if let Some(Modal::Verify(popup)) = &mut self.modal {
+                popup.still_typed();
+            }
+            return;
+        };
+        let recovery_key = self.asks_for_recovery_key();
+        let outcome = self.edit_line(target, |field| {
+            if field.is_message() {
+                field.paste(text)
+            } else if recovery_key {
+                field.paste(&key_on_one_line(text))
+            } else if field.is_secret() {
+                field.paste(text.trim_start_matches('\n'))
+            } else {
+                field.paste(first_line)
+            }
+        });
+        // (From a button of the same window, say.)
+        if outcome.changed() {
+            self.focus_line(target);
+        }
+    }
+
+    /// The field of the open window that a paste goes into: the one with the keys, and some that
+    /// typing would not reach just now.
+    fn line_for_paste(&self) -> Option<InputTarget> {
+        match &self.modal {
+            // There is one text in these windows, so there is no doubt where it belongs. (A key
+            // is different: on a button, Space presses it.)
+            Some(Modal::Report(_)) => return Some(InputTarget::ReportReason),
+            Some(Modal::ReasonConfirm(_)) => return Some(InputTarget::ReasonConfirm),
+            // A browser has a search field of its own there, of which `focused_text` says nothing.
+            Some(Modal::Emoji(_)) => return Some(InputTarget::EmojiQuery),
+            // Nor of the members' filter while it cannot be used on a phone. Keys go there all
+            // the same.
+            Some(Modal::RoomInfo(info)) if !info.on_top.is_open() => {
+                return Some(InputTarget::InfoFilter);
+            }
+            _ => {}
+        }
+        match self.text_target()? {
+            Target::Line(LineTarget::Input(target)) => Some(target),
+            Target::Line(LineTarget::RoomFilter) | Target::Composer { .. } => None,
+        }
+    }
+
+    /// Files that are dropped on the terminal arrive as a paste of their paths. A window that
+    /// asks for a file takes one, wherever in it the keys are; the form for a file of keys only
+    /// while its name is typed, since the field beside it takes a passphrase. The file is looked
+    /// at first (a slow disk would hold up the app), and the window hears of it in its
+    /// `finish_…_drop`. True if that is under way.
+    fn take_dropped_file(&mut self, text: &str, first_line: &str) -> bool {
+        // In the browser no text names a file: files come through `on_files`.
+        if self.platform.is_browser() || !crate::upload::looks_like_dropped_paths(text) {
+            return false;
+        }
+        let looking = || Some("Looking…".to_owned());
+        let (target, focus, field) = match &mut self.modal {
+            Some(Modal::OwnProfile(form)) if form.busy.is_none() => {
+                form.error = None;
+                form.notice = looking();
+                let field = match form.focus {
+                    OwnProfilePopup::NAME_INPUT => &form.display_name,
+                    _ => &form.avatar_path,
+                };
+                (DropFileTarget::OwnProfile, form.focus, field)
+            }
+            Some(Modal::RoomInfo(info)) if info.busy.is_none() => match info.on_top.page_mut() {
+                Some(SettingSubview::Picture {
+                    path,
+                    focus,
+                    error,
+                    notice,
+                    ..
+                }) => {
+                    *error = None;
+                    *notice = looking();
+                    (DropFileTarget::RoomPicture, *focus, &*path)
+                }
+                _ => return false,
+            },
+            Some(Modal::Keys(popup)) => {
+                let KeysStage::Import(form) = &mut popup.stage else {
+                    return false;
+                };
+                let waits = form.request.is_some() || self.fs_queries.import_stat.is_some();
+                if form.focus != 0 || waits {
+                    return false;
+                }
+                form.error = None;
+                (DropFileTarget::KeysImport, 0, &form.path)
+            }
+            _ => return false,
+        };
+        let field_snapshot = field.as_str().to_owned();
+        let id = self.fs_queries.alloc_id();
+        self.fs_queries.drop_single_file = Some(PendingDropFile {
+            id,
+            started_at: Instant::now(),
+            modal_gen: self.modal_gen,
+            target,
+            focus,
+            field_snapshot,
+        });
+        self.dispatch_fs_query(FsQuery {
+            id,
+            kind: FsQueryKind::DropSingleFile {
+                target,
+                full_text: text.to_owned(),
+                first_line: first_line.to_owned(),
+            },
+        });
+        true
+    }
+}
+
+/// A pasted recovery key as its field, which has one line, takes it. Copied from where it
+/// was wrapped it comes in several, and the space between its groups means nothing: they
+/// are put together. One that came on a single line stays as it is. The copy is wiped, and
+/// its buffer never grows (that would leave part of the key behind).
+fn key_on_one_line(raw: &str) -> zeroize::Zeroizing<String> {
+    let lines = || {
+        raw.split(['\n', '\r'])
+            .filter(|line| !line.trim().is_empty())
+    };
+    let wrapped = lines().nth(1).is_some();
+    let mut key = zeroize::Zeroizing::new(String::with_capacity(raw.len()));
+    for line in lines() {
+        if !key.is_empty() {
+            key.push(' ');
+        }
+        key.push_str(if wrapped { line.trim() } else { line });
+    }
+    key
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@
 use qrcode::bits::Bits;
 use qrcode::{EcLevel, QrCode, Version};
 
-use crate::lineedit::{EditOutcome, LineEdit};
+use crate::lineedit::LineEdit;
 use crate::matrix::{GrantEnd, GrantSupport};
 use crate::time::Instant;
 
@@ -246,15 +246,6 @@ impl Digits {
             sent: false,
             error: None,
         }
-    }
-
-    /// Changes the field with `edit`; only digits stay, and no more than two.
-    pub fn edit(&mut self, edit: impl FnOnce(&mut LineEdit) -> EditOutcome) -> EditOutcome {
-        let outcome = edit(&mut self.field);
-        if outcome.changed() {
-            self.changed();
-        }
-        outcome
     }
 
     /// Another text is in the field: only digits stay, and no more than two.

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use matrix_sdk::ruma::matrix_uri::MatrixId;
 use matrix_sdk::ruma::{EventId, MatrixToUri, MatrixUri, RoomAliasId, RoomId, ServerName, UserId};
 
-use crate::lineedit::{EditOutcome, LineEdit};
+use crate::lineedit::LineEdit;
 use crate::lists::{Move, Place};
 use crate::matrix::{
     AllowLock, Doubt, MemberRole, NotifyLevel, PermissionsEdit, RoomAllow, RoomDetails,
@@ -3105,15 +3105,6 @@ impl InfoPopup {
         }
     }
 
-    /// Mutates the member filter in place; when the text changes, the first match gets the selection.
-    pub fn apply_filter(&mut self, edit: impl FnOnce(&mut LineEdit) -> EditOutcome) -> EditOutcome {
-        let outcome = edit(self.filter_mut());
-        if outcome.changed() {
-            self.filter_changed();
-        }
-        outcome
-    }
-
     /// The member filter, to change what is typed there: [`Self::filter_changed`] comes after a
     /// change. The row that is highlighted now is noted for it.
     pub fn filter_mut(&mut self) -> &mut LineEdit {
@@ -3158,14 +3149,10 @@ impl InfoPopup {
 
     /// Changes the member filter; the first match gets the selection.
     pub fn set_filter(&mut self, filter: String) {
-        self.apply_filter(|edit| {
-            if edit.as_str() == filter {
-                EditOutcome::Ignored
-            } else {
-                edit.set(filter);
-                EditOutcome::Changed
-            }
-        });
+        if self.filter.as_str() != filter {
+            self.filter_mut().set(filter);
+            self.filter_changed();
+        }
     }
 
     /// Takes new details, keeping the selection on the same row (members move when

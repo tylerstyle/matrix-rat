@@ -360,6 +360,21 @@ pub(super) fn draw_at(app: &mut App, width: u16, height: u16) {
     terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
 }
 
+/// What a user sees.
+pub(super) fn screen(app: &mut App) -> String {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+    terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+    let cells = terminal.backend().buffer();
+    cells
+        .content()
+        .chunks(100)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>() + "\n")
+        .collect()
+}
+
 /// A press and release of `button` on the cell `(column, row)`.
 pub(super) fn press(app: &mut App, button: crate::input::MouseButton, (column, row): (u16, u16)) {
     use crate::input::{MouseEvent, MouseEventKind};

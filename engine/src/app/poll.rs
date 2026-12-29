@@ -350,15 +350,6 @@ impl App {
         self.type_in(target, code, mods);
     }
 
-    pub(super) fn on_poll_form_paste(&mut self, first_line: &str) {
-        if let Some(Modal::PollForm(form)) = &mut self.modal
-            && let Some(input) = form.active_input_mut()
-        {
-            input.paste(first_line);
-            form.error = None;
-        }
-    }
-
     pub(super) fn click_poll_form_slot(&mut self, slot_idx: usize) {
         let Some(Modal::PollForm(form)) = &mut self.modal else {
             return;
