@@ -375,7 +375,7 @@ export async function leftovers() {
   })()`);
   ok("no list of databases: stores that are gone are found so, not made anew, and the session is kept",
     goneSaid && afterGone.made.length === 0 && afterGone.record && afterGone.passphrase &&
-    !consoleLines.slice(linesBefore).some((l) => l.includes("taken as there")),
+    !consoleLines.slice(linesBefore).some((l) => l.includes("stores could not be checked")),
     `made=${afterGone.made.length}`);
 
   // Stores of a newer version without the mark (as a build from before the mark leaves
