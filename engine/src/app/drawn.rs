@@ -146,7 +146,7 @@ mod tests {
     use super::super::samples::room;
     use super::super::*;
     use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-    use crate::matrix::{DetachedTimeline, MatrixHandle, RoomCategory, RoomSummary};
+    use crate::matrix::{DetachedTimeline, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
     use crate::model::ItemRef;
     use crate::ui;
 

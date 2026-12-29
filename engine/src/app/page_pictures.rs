@@ -1,7 +1,7 @@
 //! The pictures that the browser's page lays over the grid itself: avatars, pictures in messages,
 //! animations, big emoji and the open viewer. The page asks here what goes where, and says what
-//! it could not show. In the terminal none of this is used; what pictures are fetched is in
-//! `media.rs`.
+//! it could not show. The terminal gets its pictures with the text, from `ui/image.rs`; which
+//! ones are fetched is in `media.rs`.
 
 use anyhow::Result;
 
