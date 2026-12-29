@@ -46,13 +46,14 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use super::answer::{Listener as _, answer, caught};
+use super::answer::{Listener as _, Missed, answer_within, caught};
 use super::crypto_handle::CryptoHandle;
 use super::direct::{Door, Unsaid};
 use super::on_server::{self, NoState};
 use super::own_keys::{self, OwnKeys};
 use super::own_lists::{DirectChats, NotChanged};
 use super::recovery::{NotPublished, publish};
+use super::requests::{self, MANY_REQUESTS};
 use super::{MatrixEvent, RecoveryStatus, Secret, recovery_status};
 use crate::logsafe::Why;
 use crate::rt::{self, JoinHandle, JoinSet};
@@ -1114,7 +1115,7 @@ impl Verifier {
             {
                 tracing::info!(own, "verification request from an unknown device");
                 let fetched = keys.request_user_identity(sender);
-                match rt::timeout(super::requests::STEP, fetched).await {
+                match rt::timeout(requests::STEP, fetched).await {
                     Ok(Ok(_)) => {}
                     Ok(Err(err)) => tracing::warn!(
                         own,
@@ -1360,14 +1361,14 @@ async fn set_up(
     refresh: Arc<Notify>,
     work: impl Future<Output = SetUpOutcome>,
 ) {
-    answer(
-        "verify::set_up",
-        events,
-        MatrixEvent::CrossSigningSetUp,
-        SetUpOutcome::Failed("Setting up verification failed unexpectedly.".to_owned()),
-        work,
-    )
-    .await;
+    let missed = |missed| {
+        SetUpOutcome::Failed(match missed {
+            Missed::Panicked => "Setting up verification failed unexpectedly.".to_owned(),
+            Missed::Late => requests::unsure("encryption was set up"),
+        })
+    };
+    let event = MatrixEvent::CrossSigningSetUp;
+    answer_within("verify::set_up", MANY_REQUESTS, events, event, missed, work).await;
     refresh.notify_one();
 }
 
@@ -2819,7 +2820,7 @@ async fn identity_of(client: &Client, user_id: &UserId) -> Result<UserIdentity, 
 /// How `user_id` stands to `room`, as the server has it now; `None` if they never had to do
 /// with it.
 async fn membership(room: &Room, user_id: &UserId) -> Result<Option<MembershipState>, Why> {
-    match on_server::member(room, user_id, super::requests::STEP).await {
+    match on_server::member(room, user_id, requests::STEP).await {
         Ok(content) => match content.deserialize() {
             Ok(content) => Ok(Some(content.membership)),
             Err(err) => Err(crate::logsafe::kind(&err)),
@@ -2836,11 +2837,11 @@ async fn membership(room: &Room, user_id: &UserId) -> Result<Option<MembershipSt
 /// and a list fetched in that moment counts as the whole one. The person missing in it could
 /// read nothing sent there, and would be invited a second time, which the server refuses.
 pub(super) async fn know_member(room: &Room, user_id: &UserId, door: &Door) {
-    let known = rt::timeout(super::requests::STEP, async {
+    let known = rt::timeout(requests::STEP, async {
         for pause in KNOW_MEMBER_PAUSES {
             rt::sleep(pause).await;
             room.mark_members_missing();
-            if let Err(unsaid) = door.load_members(room, super::requests::STEP).await {
+            if let Err(unsaid) = door.load_members(room, requests::STEP).await {
                 tracing::warn!(
                     why = %unsaid.why(),
                     "could not fetch the members of a direct chat"
@@ -6187,6 +6188,21 @@ pub(super) mod tests {
             "panicking verification flow must release Verifier::busy()"
         );
         verifier.stop().await;
+    }
+
+    /// The browser gives no request up by itself.
+    #[tokio::test(start_paused = true)]
+    async fn setting_encryption_up_is_given_up_when_the_server_never_answers() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let setting_up = super::set_up(tx, Arc::default(), std::future::pending());
+        tokio::time::timeout(Duration::from_secs(3_600), setting_up)
+            .await
+            .expect("not answered");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Failed(why)))
+                if why.starts_with("It is not known whether encryption was set up")
+        ));
     }
 
     /// What follows the last stage (waiting for the signing keys) says nothing of the

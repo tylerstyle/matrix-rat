@@ -41,8 +41,9 @@ use matrix_sdk_base::crypto::types::RoomKeyBackupInfo;
 use matrix_sdk_base::crypto::vodozemac::{Ed25519PublicKey, Ed25519SecretKey};
 use zeroize::Zeroizing;
 
-use super::answer::{self, Listener as _, caught};
+use super::answer::{self, Listener as _, Missed, caught_within};
 use super::devices::{offered, password_offered};
+use super::requests::{self, MANY_REQUESTS};
 use super::verify::{
     OnServer, SET_UP_ELSEWHERE, identity_is_out, identity_not_made, making_identity, on_server,
     own_identity_verified,
@@ -279,8 +280,14 @@ pub(super) async fn told(
     events: MatrixEventTx,
     unlocking: impl Future<Output = Result<Recovered, String>>,
 ) -> bool {
-    let panicked = Err("Recovery failed unexpectedly.".to_owned());
-    let result = caught("session::recover", panicked, unlocking).await;
+    let missed = |missed| {
+        Err(match missed {
+            Missed::Panicked => "Recovery failed unexpectedly.".to_owned(),
+            Missed::Late => requests::late("unlock your history"),
+        })
+    };
+    let unlocking = caught_within("session::recover", MANY_REQUESTS, missed, unlocking);
+    let result = unlocking.await;
     let accepted = result.is_ok();
     events.tell(MatrixEvent::RecoverResult(result));
     accepted

@@ -39,11 +39,12 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zeroize::Zeroizing;
 
-use super::answer::{self, Listener as _, answer, caught};
+use super::answer::{self, Listener as _, Missed, answer, caught, caught_within};
 use super::crypto_handle::CryptoHandle;
 use super::dehydrated::{BeforeNewKey, CatchCmd, CatchOutcome, Catcher, Catching, Fetching, Rest};
 use super::grant::{self, GrantEnd, GrantStep, GrantSupport};
 use super::recovery::{self, RecoveryKey, RecoveryOutcome};
+use super::requests::{self, MANY_REQUESTS};
 use super::{MatrixEvent, WorkerOptions};
 use crate::rt::{self, AbortHandle, JoinHandle, JoinSet};
 
@@ -445,7 +446,7 @@ impl Devices {
             imported_rx,
             catcher: None,
             listening: None,
-            budget: super::requests::STEP,
+            budget: requests::STEP,
             granting: None,
             patience: grant::PATIENCE,
         }
@@ -538,7 +539,7 @@ impl Devices {
                         let result = match rt::timeout(budget, renaming).await {
                             Ok(Ok(_)) => Ok(()),
                             Ok(Err(err)) => failed(err.to_string()),
-                            Err(_) => failed(super::requests::TOO_SLOW.to_owned()),
+                            Err(_) => failed(requests::TOO_SLOW.to_owned()),
                         };
                         // (What went wrong is told to the user; its text can name
                         // sessions and servers and stays out of the log.)
@@ -570,7 +571,7 @@ impl Devices {
                         .unwrap_or_else(|_| {
                             SignOutOutcome::Failed(format!(
                                 "Could not sign the session out: {}",
-                                super::requests::TOO_SLOW
+                                requests::TOO_SLOW
                             ))
                         });
                         if matches!(outcome, SignOutOutcome::Failed(_)) {
@@ -640,6 +641,7 @@ impl Devices {
                 self.new_key(
                     request,
                     "Setting up recovery failed unexpectedly.",
+                    "recovery was set up",
                     async move {
                         let outcome = recovery::set_up(&client, password).await;
                         let rest = match (&outcome, catcher) {
@@ -658,6 +660,7 @@ impl Devices {
                 self.new_key(
                     request,
                     "Resetting the recovery key failed unexpectedly.",
+                    "a new recovery key was made",
                     async move { new_recovery_key(&client, catcher.as_ref(), may_lose).await },
                 );
             }
@@ -830,14 +833,25 @@ impl Devices {
     /// Has `making` make a recovery key, and gives it to the user. What is left to do for the
     /// messages caught while the account is logged out comes after that: nobody waits for it,
     /// and a panic there answers nothing a second time, over the key on the screen.
+    ///
+    /// Cut off by the time, it leaves what closing the app in the middle leaves: a key that nobody
+    /// has is marked before it is made, and the next start offers a new one
+    /// ([`recovery::key_unconfirmed`]).
     fn new_key(
         &mut self,
         request: u64,
-        panicked: &str,
+        panicked: &'static str,
+        done: &'static str,
         making: impl Future<Output = (RecoveryOutcome, Option<Rest>)> + SendOutsideWasm + 'static,
     ) {
-        let failed = (RecoveryOutcome::Failed(panicked.to_owned()), None);
-        let making = caught("devices::new_recovery_key", failed, making);
+        let missed = move |missed| {
+            let why = match missed {
+                Missed::Panicked => panicked.to_owned(),
+                Missed::Late => requests::unsure(done),
+            };
+            (RecoveryOutcome::Failed(why), None)
+        };
+        let making = caught_within("devices::new_recovery_key", MANY_REQUESTS, missed, making);
         let (events, refresh) = (self.events.clone(), self.refresh.clone());
         let catcher = self.catcher.clone();
         self.tasks.spawn(async move {
@@ -970,7 +984,7 @@ async fn watch(
                 .unwrap_or_else(|_| {
                     Err(format!(
                         "Could not load the sessions: {}",
-                        super::requests::TOO_SLOW
+                        requests::TOO_SLOW
                     ))
                 });
             if last_list.as_ref() != Some(&now) {
@@ -2640,6 +2654,24 @@ mod tests {
         }
     }
 
+    /// The browser gives no request up by itself, and the window with the key says "please wait"
+    /// and nothing else.
+    #[tokio::test]
+    async fn a_recovery_key_that_the_server_keeps_waiting_for_is_given_up() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let mut devices = Devices::new(offline().await, tx);
+        tokio::time::pause();
+        devices.new_key(9, "It went wrong.", "it was made", std::future::pending());
+        let told = tokio::time::timeout(Duration::from_secs(3_600), rx.recv()).await;
+        assert!(matches!(
+            told.expect("not answered"),
+            Some(MatrixEvent::Devices(DevicesEvent::Recovery {
+                request: 9,
+                outcome: RecoveryOutcome::Failed(why),
+            })) if why == "It is not known whether it was made: the server did not answer in time"
+        ));
+    }
+
     /// The recovery key is on the screen when what is left to do begins: whatever becomes of
     /// that, there is one answer.
     #[tokio::test]
@@ -2651,9 +2683,11 @@ mod tests {
             key,
             old_key_left: false,
         };
-        devices.new_key(9, "It went wrong.", async { (made, None) });
+        devices.new_key(9, "It went wrong.", "it was made", async { (made, None) });
         while devices.tasks.join_next().await.is_some() {}
-        devices.new_key(10, "It went wrong.", async { panic!("a secret key") });
+        devices.new_key(10, "It went wrong.", "it was made", async {
+            panic!("a secret key")
+        });
         while devices.tasks.join_next().await.is_some() {}
         let told: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert!(matches!(

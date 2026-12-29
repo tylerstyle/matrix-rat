@@ -369,6 +369,21 @@ async fn a_recovery_that_panics_is_answered_and_nothing_is_fetched_after_it() {
     ));
 }
 
+/// The browser gives no request up by itself, and the window with the recovery key has no other
+/// way on.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_that_the_server_never_answers_is_given_up() {
+    let (tx, mut rx) = crate::matrix::matrix_event_channel();
+    let unlocking = recovery::told(tx, std::future::pending());
+    let recovered = tokio::time::timeout(Duration::from_secs(3_600), unlocking).await;
+    assert!(!recovered.expect("not answered"));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(MatrixEvent::RecoverResult(Err(why)))
+            if why == "Could not unlock your history: the server did not answer in time"
+    ));
+}
+
 /// Verifies that a genuine panic unwind drops `SyncStopGuard` and stops `SyncService`
 /// so the `Client` reference count drops to zero. Paired with
 /// `worker_unwind_with_real_sync_service_stops_sync_and_drops_client` (which cancels

@@ -46,6 +46,15 @@ pub(super) fn patient() -> RequestConfig {
 /// all: tries, pauses and a 429's wait together.
 pub(super) const STEP: Duration = Duration::from_secs(30);
 
+/// For a request that the user waits on and that may rightly take the server longer than a
+/// [`STEP`]: more than both tries of the native client, with the pause between them. The
+/// browser's SDK bounds no request, so without a limit the wait would never end.
+pub(super) const BOTH_TRIES: Duration = Duration::from_secs(90);
+
+/// The same for work that is up to some twenty requests in a row, none of which has a limit of its
+/// own: a server that is slow with each of them still gets there.
+pub(super) const MANY_REQUESTS: Duration = Duration::from_secs(600);
+
 /// What a step that ran out of [`STEP`] (or its own budget) tells the user.
 pub(super) const TOO_SLOW: &str = "the server did not answer in time";
 
