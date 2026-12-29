@@ -4,8 +4,10 @@
 
 use matrix_rat_engine::engine::crash::{self, CrashPart};
 use matrix_rat_engine::engine::{
-    ColorScheme, HeldEvents, MatrixEvent, NotificationPermission, PageColors, Platform, ReloadLoses,
+    BatchLimits, ColorScheme, MatrixEvent, NotificationPermission, PageColors, Platform,
+    ReloadLoses,
 };
+use std::time::Duration;
 
 /// The tab's title while the `window_title` setting is off (and before the app's first
 /// one): `index.html`'s.
@@ -417,12 +419,18 @@ impl BadgeSync {
     }
 }
 
-/// Maximum ready channel events pulled into [`HeldEvents`] per browser turn before applying.
-pub const MATRIX_DRAIN_MAX: usize = 256;
-/// Maximum coalesced [`MatrixEvent`]s applied in a single synchronous browser batch.
-pub const MATRIX_BATCH_MAX: usize = 32;
-/// Time budget (ms) for a synchronous browser [`MatrixEvent`] batch before yielding to rAF.
-pub const MATRIX_BATCH_BUDGET_MS: f64 = 5.0;
+/// How much of the worker's news the app gets before the page draws and hears the user again:
+/// all on one thread.
+pub const MATRIX_BATCH: BatchLimits = BatchLimits {
+    // More than the terminal takes: the next go waits for a turn of the browser's timer here,
+    // and the more is taken together, the more older snapshots are left out.
+    taken: 256,
+    given: 32,
+    time: Duration::from_millis(5),
+    // The page lets go of what it holds of a chat before the app hears that its session ended
+    // (`Shell::on_session_ended`), which is looked for at the head of what waits.
+    sessions_alone: true,
+};
 
 /// Whether `event` ends the active session and requires tearing down session-owned DOM
 /// state (audio, video, recording, avatars, pictures, bitmaps, badge) before applying.
@@ -460,44 +468,6 @@ pub fn session_end_clears_unsent_draft(event: &MatrixEvent) -> bool {
             event,
             MatrixEvent::WorkerCrashed | MatrixEvent::WorkerNeedsRestart
         )
-}
-
-/// Applies up to [`MATRIX_BATCH_MAX`] coalesced events from `held` within `budget_ms`
-/// (always at least one when non-empty), keeping session boundaries isolated as single-event
-/// batches. `apply` returns `true` to stop the batch early (e.g. `app.should_quit()`).
-pub fn apply_matrix_batch(
-    held: &mut HeldEvents,
-    now_ms: impl Fn() -> f64,
-    budget_ms: f64,
-    mut apply: impl FnMut(MatrixEvent) -> bool,
-) -> usize {
-    let Some(first) = held.pop() else {
-        return 0;
-    };
-    let isolated = HeldEvents::is_session_boundary(&first);
-    let started = now_ms();
-    let stop = apply(first);
-    let mut applied = 1;
-    if isolated || stop {
-        return applied;
-    }
-    while applied < MATRIX_BATCH_MAX {
-        if now_ms() - started >= budget_ms {
-            break;
-        }
-        if held.peek().is_none_or(HeldEvents::is_session_boundary) {
-            break;
-        }
-        let Some(event) = held.pop() else {
-            break;
-        };
-        let stop = apply(event);
-        applied += 1;
-        if stop {
-            break;
-        }
-    }
-    applied
 }
 
 /// Parses `<meta name="syntaxes" content="syntaxes-<16hex>.packdump sha384-..." />`
@@ -680,6 +650,7 @@ impl OverlayHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use matrix_rat_engine::engine::{EventBatch, HeldEvents};
 
     /// A page stopped by a worker that crashed or must start again still offers what was
     /// being written; a session that ended otherwise (a logout, a login needed) forgets
@@ -1141,91 +1112,30 @@ mod tests {
         assert!(gate.should_nudge(4000.0));
     }
 
+    /// The page looks for the end of a session only at the head of what waits.
     #[test]
-    fn matrix_batch_caps_count_budget_and_isolates_session_boundaries() {
-        use std::cell::Cell;
-
-        let mut held = HeldEvents::default();
-        for i in 0..40 {
-            held.push(MatrixEvent::ActionFailed(format!("e{i}")));
+    fn the_end_of_a_session_never_comes_to_the_app_behind_other_news() {
+        for ends in [
+            MatrixEvent::LoggedOut,
+            MatrixEvent::NeedLogin { reason: None },
+            MatrixEvent::WorkerCrashed,
+            MatrixEvent::WorkerNeedsRestart,
+        ] {
+            assert!(is_session_ended(&ends));
+            let mut held = HeldEvents::default();
+            held.push(MatrixEvent::ActionFailed("before".to_owned()));
+            held.push(ends);
+            held.push(MatrixEvent::ActionFailed("after".to_owned()));
+            let mut given = 0;
+            let mut batch = EventBatch::begin(MATRIX_BATCH, |_| {
+                given += 1;
+                false
+            });
+            batch.give_held(&mut held);
+            assert_eq!(batch.end(), None);
+            assert_eq!(given, 1);
+            assert!(held.peek().is_some_and(is_session_ended));
         }
-        // Count cap stops at MATRIX_BATCH_MAX (32), leaving 8 queued for next turn.
-        let mut seen = Vec::new();
-        let n = apply_matrix_batch(
-            &mut held,
-            || 0.0,
-            MATRIX_BATCH_BUDGET_MS,
-            |ev| {
-                seen.push(ev);
-                false
-            },
-        );
-        assert_eq!(n, MATRIX_BATCH_MAX);
-        assert_eq!(seen.len(), MATRIX_BATCH_MAX);
-        assert_eq!(held.len(), 8);
-
-        // Time budget stops after exceeding 5.0 ms (always applies at least one event).
-        let now = Cell::new(0.0);
-        let n = apply_matrix_batch(
-            &mut held,
-            || now.get(),
-            MATRIX_BATCH_BUDGET_MS,
-            |_| {
-                now.set(now.get() + 3.0);
-                false
-            },
-        );
-        assert_eq!(n, 2);
-        assert_eq!(held.len(), 6);
-
-        // Session boundaries split batches cleanly: pre-boundary, isolated boundary, post-boundary.
-        let mut held = HeldEvents::default();
-        held.push(MatrixEvent::ActionFailed("before".to_owned()));
-        held.push(MatrixEvent::LoggedOut);
-        held.push(MatrixEvent::ActionFailed("after".to_owned()));
-        let mut batch1 = Vec::new();
-        assert_eq!(
-            apply_matrix_batch(
-                &mut held,
-                || 0.0,
-                MATRIX_BATCH_BUDGET_MS,
-                |e| {
-                    batch1.push(e);
-                    false
-                }
-            ),
-            1
-        );
-        assert!(matches!(batch1[0], MatrixEvent::ActionFailed(_)));
-        let mut batch2 = Vec::new();
-        assert_eq!(
-            apply_matrix_batch(
-                &mut held,
-                || 0.0,
-                MATRIX_BATCH_BUDGET_MS,
-                |e| {
-                    batch2.push(e);
-                    false
-                }
-            ),
-            1
-        );
-        assert!(matches!(batch2[0], MatrixEvent::LoggedOut));
-        let mut batch3 = Vec::new();
-        assert_eq!(
-            apply_matrix_batch(
-                &mut held,
-                || 0.0,
-                MATRIX_BATCH_BUDGET_MS,
-                |e| {
-                    batch3.push(e);
-                    false
-                }
-            ),
-            1
-        );
-        assert!(matches!(batch3[0], MatrixEvent::ActionFailed(_)));
-        assert!(held.is_empty());
     }
 
     #[test]

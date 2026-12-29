@@ -316,9 +316,8 @@ impl Shell {
             shell.install_media_session();
         }
         if let Some(mut events) = events {
-            // Drain worker bursts through snapshot coalescing (`HeldEvents`) under a tight
-            // per-turn event/time budget, yielding between slices without holding `busy`
-            // across `.await` so rAF and user taps never starve.
+            // What the worker says goes to the app some at a time (`run_matrix_batch`), with a
+            // turn of the browser's between two goes, so that frames and taps come through.
             let weak = Rc::downgrade(&shell);
             let draft_refused = shell.draft_refused.clone();
             wasm_bindgen_futures::spawn_local(async move {
@@ -335,16 +334,7 @@ impl Shell {
                         };
                         held.push(first);
                     }
-                    let mut pulled = 0;
-                    while pulled < page::MATRIX_DRAIN_MAX {
-                        match events.try_recv() {
-                            Ok(event) => {
-                                held.push(event);
-                                pulled += 1;
-                            }
-                            Err(_) => break,
-                        }
-                    }
+                    held.take_from(&mut events, page::MATRIX_BATCH.taken);
                     let Some(shell) = weak.upgrade() else {
                         return;
                     };

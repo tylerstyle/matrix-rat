@@ -87,12 +87,6 @@ impl Shell {
         &self.voice
     }
 
-    /// Cancels any running browser voice recording immediately, releasing microphone
-    /// tracks (logout, session end).
-    pub(crate) fn cancel_recording(&self) {
-        self.voice.cancel();
-    }
-
     /// Cancels any running browser voice recording synchronously and clears the engine's
     /// active take (`pagehide` / bfcache) so restoring the page cannot stick in `Saving`.
     pub(crate) fn cancel_recording_and_notify(self: &Rc<Self>) {
