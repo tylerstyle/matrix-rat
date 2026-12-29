@@ -181,16 +181,16 @@ Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUN
 
 | Where | What you decide |
 |---|---|
-| `name_and_parts` in `matrix/mod.rs` | what `Debug` and the logs may say of it |
+| `name_and_parts` in `matrix/protocol/commands.rs` | what `Debug` and the logs may say of it |
 | `home` in `matrix/home.rs` | which part of the worker handles it |
-| `refuse_command_during_restart` in `matrix/mod.rs` | what becomes of it while the worker starts anew: the user is told, or it is dropped because it is asked again anyway |
+| `refuse_command_during_restart` in `matrix/between_sessions.rs` | what becomes of it while the worker starts anew: the user is told, or it is dropped because it is asked again anyway |
 | `App::in_thread` in `app/thread.rs` | whether it is about a message, which can be in the open thread |
 
 **And for an event:**
 
 | Where | What you decide |
 |---|---|
-| `shown` in `matrix/mod.rs` | what `Debug` and the logs may say of it |
+| `shown` in `matrix/protocol/events.rs` | what `Debug` and the logs may say of it |
 | `App::on_matrix` | which function takes it in |
 | `snapshot_of` in `shell/held_events.rs` | whether a newer one replaces it while it waits |
 | `on_event` in `agent/serve/hub.rs` | whether `serve` cares |
