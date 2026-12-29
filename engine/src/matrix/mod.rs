@@ -29,12 +29,14 @@ mod drafts;
 mod emotes;
 mod ended;
 mod fence;
+mod first_room;
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) mod fuzzing;
 mod grant;
 mod home;
 mod identity;
 mod invite;
+mod invited;
 #[cfg(not(target_family = "wasm"))]
 mod keyring;
 mod keywords;
@@ -4455,6 +4457,9 @@ impl Worker {
         let mut measuring: Option<rt::AbortHandle> = None;
         // When the room list's summary is due.
         let mut rooms_due = RoomsDue::default();
+        // Whether the reads for it wait for the room that the app opens with: whatever starts one
+        // asks here first.
+        let mut first_room = first_room::FirstRoom::default();
         // Commands arriving during a plain freeze (before `ResumeSync` or `Abandon`) are
         // buffered up to this cap so a plain resume does not lose UI work, while `Abandon`
         // discards the entire buffer without writing to shared stores.
@@ -4494,6 +4499,7 @@ impl Worker {
                 let retry_due = rt::until(retry_at);
                 let silence_due = rt::until(silence_at);
                 let rooms_now = rt::until(rooms_due.at);
+                let first_room_looks = rt::until(first_room.next_look());
                 let stall_due = rt::until(stall_at);
                 // (While the sync fails nobody waits for the second.)
                 let silence_at = silence_at.filter(|_| !retry.down());
@@ -4515,6 +4521,14 @@ impl Worker {
                                 stop_for_pause(stop_sync(&sync, &sync_started), "fence").await;
                             }
                         }
+                    () = first_room_looks, if !sync_paused && !self.is_fenced() => {
+                        let now = crate::time::Instant::now();
+                        if first_room.is_over(timelines.view(), now)
+                            && read_for_the_list(client, &rooms, left, &ignored, &mut own_members, &mut previews, &mut names)
+                        {
+                            rooms_due.soon(now);
+                        }
+                    }
                     () = rooms_now => {
                         rooms_due.made();
                         self.emit(MatrixEvent::Rooms(
@@ -4555,10 +4569,9 @@ impl Worker {
                     // the spaces leave out the rooms that were left: they are told again too.)
                     () = left.due() => {
                         // One that is back has its latest message followed and hydrated from now on.
-                        let _ = own_members.ensure(&rooms, left);
-                        previews.listen(client, &rooms, left);
-                        let _ = previews.hydrate(&rooms, left, &ignored);
-                        names.look(names::still_there(&rooms, left), true);
+                        if !first_room.holds() {
+                            let _ = read_for_the_list(client, &rooms, left, &ignored, &mut own_members, &mut previews, &mut names);
+                        }
                         rooms_due.soon(crate::time::Instant::now());
                         spaces_summarizer.request(client, &space_filters, left);
                     }
@@ -4588,15 +4601,9 @@ impl Worker {
                             self.emit(MatrixEvent::Rooms(
                                 summarize(&rooms, &previews, &names, &ignored, left, &notification_settings, &own_members).await,
                             ));
+                            first_room.listed(crate::time::Instant::now());
                         }
-                        let more_own = own_members.ensure(&rooms, left);
-                        // The SDK works out a room's latest message only for rooms it was
-                        // asked to; ask once for each (from the event cache), then hydrate
-                        // preview lines in bounded background batches (top rooms first).
-                        previews.listen(client, &rooms, left);
-                        let more_previews = previews.hydrate(&rooms, left, &ignored);
-                        names.look(names::still_there(&rooms, left), true);
-                        if more_own || more_previews {
+                        if !first_room.holds() && read_for_the_list(client, &rooms, left, &ignored, &mut own_members, &mut previews, &mut names) {
                             rooms_due.soon(crate::time::Instant::now());
                         }
                         notices.arm();
@@ -4607,10 +4614,12 @@ impl Worker {
                     // opened later, leave out who is ignored now.
                     Ok(()) = ignored.changed() => {
                         previews.invalidate();
-                        let _ = previews.hydrate(&rooms, left, &ignored);
+                        if !first_room.holds() {
+                            let _ = previews.hydrate(&rooms, left, &ignored);
+                        }
                         rooms_due.soon(crate::time::Instant::now());
                     }
-                    recount = own_members.finished() => {
+                    recount = own_members.finished(), if !first_room.holds() => {
                         let more = own_members.ensure(&rooms, left);
                         // With our membership came everybody's: a room may be called after them.
                         names.look(names::still_there(&rooms, left), true);
@@ -4624,7 +4633,9 @@ impl Worker {
                     // (On the heap as the names are.)
                     told = Box::pin(late_members.saved()) => {
                         names.told(told);
-                        names.look(names::still_there(&rooms, left), false);
+                        if !first_room.holds() {
+                            names.look(names::still_there(&rooms, left), false);
+                        }
                     }
                     named = names.finished() => {
                         names.look(names::still_there(&rooms, left), false);
@@ -5206,7 +5217,8 @@ impl Worker {
                         }
                     }
                     Some(MatrixCmd::Previews(wanted)) => {
-                        if previews.set_enabled(wanted) {
+                        // (Turned on while the list still waits: it is seen to with the rest.)
+                        if previews.set_enabled(wanted) && !(wanted && first_room.holds()) {
                             previews.listen(client, &rooms, left);
                             let _ = previews.hydrate(&rooms, left, &ignored);
                             rooms_due.soon(crate::time::Instant::now());
@@ -7375,6 +7387,28 @@ fn summarize<'a>(
     ))
 }
 
+/// Starts what the list of rooms still needs from the store, beyond what [`summarize`] has at hand:
+/// the user's own membership in each room, the latest messages and the names. It comes bit by bit,
+/// in the background. Whether something new is there already.
+fn read_for_the_list(
+    client: &Client,
+    rooms: &Vector<RoomListItem>,
+    left: &left::LeftRooms,
+    ignored: &tokio::sync::watch::Receiver<safety::IgnoredSet>,
+    own_members: &mut notify::OwnMembers,
+    previews: &mut Previews,
+    names: &mut names::Names,
+) -> bool {
+    let more_own = own_members.ensure(rooms, left);
+    // The SDK works out a room's latest message only for rooms it was asked to; ask once for each
+    // (from the event cache), then hydrate preview lines in bounded background batches (top rooms
+    // first).
+    previews.listen(client, rooms, left);
+    let more_previews = previews.hydrate(rooms, left, ignored);
+    names.look(names::still_there(rooms, left), true);
+    more_own || more_previews
+}
+
 async fn summarize_rooms(
     rooms: &Vector<RoomListItem>,
     previews: &Previews,
@@ -7385,6 +7419,7 @@ async fn summarize_rooms(
     own_members: &notify::OwnMembers,
 ) -> Vec<RoomSummary> {
     let mut summaries = Vec::with_capacity(rooms.len());
+    let mut invitations = invited::read(rooms.iter().map(|room| &**room)).await;
     for room in rooms {
         // Left in this session and brought back by a late answer: not a room of ours.
         if left.hides(room) {
@@ -7397,13 +7432,20 @@ async fn summarize_rooms(
         }
         let invited = room.state() == RoomState::Invited;
         let knocked = room.state() == RoomState::Knocked;
-        if invited
-            && let Ok(invite) = room.invite_details().await
-            && safety::is_ignored_in(ignored, &invite.inviter_id)
-        {
+        let mut invitation = invitations.remove(room.room_id()).filter(|_| invited);
+        if invited && invitation.is_none() {
+            // It came while the others were read.
+            invitation = invited::read_one(room).await;
+        }
+        let from = invitation.as_ref().map(|invitation| &invitation.by);
+        if from.is_some_and(|inviter| safety::is_ignored_in(ignored, inviter)) {
             continue;
         }
-        let direct = room.is_direct().await.unwrap_or(false);
+        let direct = match invited {
+            true => invitation.is_some_and(|invitation| invitation.direct),
+            // (Known without a look into the store.)
+            false => room.is_direct().await.unwrap_or(false),
+        };
         let muted = manage::notification_mode(notify_settings, room).await
             == Some(RoomNotificationMode::Mute);
         let category = if invited {
