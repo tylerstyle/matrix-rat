@@ -6,7 +6,7 @@ use matrix_sdk::config::SyncSettings;
 
 use super::checked_small;
 use crate::images::{self, AVATAR_PIXELS};
-use crate::matrix::media::tests::serve;
+use crate::matrix::media::tests::{serve, serve_with};
 use crate::matrix::media::{FAILED, Media};
 use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
 use crate::paths::Paths;
@@ -68,6 +68,45 @@ async fn fetch_emote_rejects_invalid_mxc_without_network_request() {
         0,
         "invalid emote mxc must not hit the homeserver"
     );
+}
+
+/// Both kinds go one way, each with its own limit and its own form: a file of 1.5 MiB is a
+/// picture of a room, cut to a square, and too large for an emoji, which else stays whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_of_a_room_may_be_larger_than_an_emoji_and_is_cut_to_a_square() {
+    let mut png = Vec::new();
+    images::demo_picture(300, 200)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    // What follows the end of a picture belongs to its file, not to what is seen.
+    let mut large = png.clone();
+    large.resize(1536 * 1024, 0);
+    let loads = async |file: Vec<u8>, ask: fn(&Media, String)| {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let media = Media::new(serve_with(Arc::default(), file).await, tx);
+        ask(&media, "mxc://localhost/secret".to_owned());
+        let answer = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await;
+        answer.expect("no answer").expect("channel open")
+    };
+    let size = |picture: images::Decoded| (picture.pixels.width(), picture.pixels.height());
+
+    let MatrixEvent::Avatar { result, .. } = loads(large.clone(), Media::fetch_avatar).await else {
+        panic!("not the answer for a room's picture");
+    };
+    let (width, height) = size(result.expect("within the limit"));
+    assert_eq!(width, height);
+
+    let MatrixEvent::EmotePicture { result, .. } = loads(large, Media::fetch_emote).await else {
+        panic!("not the answer for an emoji");
+    };
+    let reason = result.map(size).expect_err("beyond the limit");
+    assert!(reason.contains("too large"), "{reason}");
+
+    let MatrixEvent::EmotePicture { result, .. } = loads(png, Media::fetch_emote).await else {
+        panic!("not the answer for an emoji");
+    };
+    let (width, height) = size(result.expect("within the limit"));
+    assert!(width > height, "an emoji was cut: {width}x{height}");
 }
 
 /// Gives an unencrypted room of the test user a picture, then checks that the
