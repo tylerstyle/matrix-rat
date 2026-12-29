@@ -139,14 +139,6 @@ impl App {
         }
     }
 
-    pub(super) fn click_threads_filter(&mut self, column: Option<usize>) {
-        if let Some(Modal::Threads(popup)) = &mut self.modal
-            && let Some(column) = column
-        {
-            popup.filter.place(column, false);
-        }
-    }
-
     /// Lists only the threads the user took part in, or all of them again: the
     /// server's list starts over (the demo just looks at its own).
     pub(super) fn toggle_threads_mine(&mut self) {

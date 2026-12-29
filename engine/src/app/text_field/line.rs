@@ -417,6 +417,21 @@ impl App {
         }
     }
 
+    /// A click on the field `target`: on its value (`col` is the column in it, where the caret
+    /// goes) or on its label (`None`: the caret stays). Either brings the keys there.
+    pub(in crate::app) fn click_line(&mut self, target: InputTarget, col: Option<usize>) {
+        if self.line_mut(target.into()).is_none() {
+            return;
+        }
+        self.focus_line(target);
+        let dots = self.shows_dots();
+        if let Some(col) = col
+            && let Some(field) = self.line_mut(target.into())
+        {
+            field.place(col, dots);
+        }
+    }
+
     /// The keys go to the field `target` from now on: after a click on it, and when a text went
     /// into it from somewhere else in its window.
     pub(in crate::app) fn focus_line(&mut self, target: InputTarget) {

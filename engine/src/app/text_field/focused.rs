@@ -682,6 +682,18 @@ impl App {
         }
     }
 
+    /// Whether the field with the keys shows dots, one for each character: a password does, the
+    /// recovery key does not.
+    pub(super) fn shows_dots(&self) -> bool {
+        matches!(
+            self.focused_text(),
+            Some(Focused::Line {
+                kind: TextKind::Secret { masked: true, .. },
+                ..
+            })
+        )
+    }
+
     pub(super) fn text_target(&self) -> Option<Target> {
         Some(match self.focused_text()? {
             Focused::Composer { focused, .. } => Target::Composer { focused },

@@ -507,17 +507,6 @@ impl App {
         }
     }
 
-    pub(super) fn click_saved_input(&mut self, column: Option<usize>) {
-        if let Some(Modal::Saved(popup)) = &mut self.modal
-            && let Stage::Remind(form) = &mut popup.stage
-        {
-            form.select(RemindForm::TYPED);
-            if let Some(column) = column {
-                form.input.place(column, false);
-            }
-        }
-    }
-
     /// Esc, or a click beside the popup: from the form back to the list it came from,
     /// else closed.
     pub(super) fn saved_escape(&mut self) {
