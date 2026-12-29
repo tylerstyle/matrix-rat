@@ -113,7 +113,7 @@ write the rule a second time next to your code.
 | Loading who is in a room | `Door::load_members` in `matrix/direct/members.rs` |
 | Which page may write the browser's stores | the write fence, `matrix/fence.rs`. Which tab has the session is settled in `web/src/lock.rs`. |
 | Which rooms go when one is left | `matrix/manage/leaving.rs` |
-| When the list of rooms is made, and when every room is looked at for it | `RoomsDue` in `matrix/room_list/due.rs`. What ends for one room (a check, a name) goes on from a queue: a look at all rooms for each of them is rooms times rooms. |
+| When the list of rooms is made, and when every room is looked at for it | `RoomsDue` in `matrix/room_list/due.rs`. What ends for one room (a check, a name) goes on from a queue: a look at all rooms for each of them is rooms times rooms. A room waits in such a queue once (`RoomQueue` in `matrix/room_queue.rs`), however often something is said of it. |
 | Levels and permissions of a room | `matrix/levels.rs` |
 | What may be done to a person in a room | `person.rs` |
 | "Press again to confirm" | `app/question.rs` |
