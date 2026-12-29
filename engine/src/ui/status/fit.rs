@@ -17,6 +17,13 @@ pub(super) struct Piece {
 }
 
 impl Piece {
+    pub(super) fn long(item: Item) -> Self {
+        Self {
+            segs: item.long,
+            hit: item.hit,
+        }
+    }
+
     pub(super) fn short(item: Item) -> Self {
         Self {
             segs: item.short,

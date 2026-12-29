@@ -3,7 +3,6 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
 
 use super::row::Row;
 use crate::action::Action;
@@ -15,7 +14,7 @@ use crate::ui::hit::{Button, HitId, HitMap};
 /// The columns that the buttons leave free at least.
 const LEFT_FREE: u16 = 20;
 
-struct StatusButton {
+pub(super) struct StatusButton {
     button: Button,
     /// The key that does the same; empty where it has none.
     key: String,
@@ -31,7 +30,7 @@ impl StatusButton {
         }
     }
 
-    fn width(&self) -> u16 {
+    pub(super) fn width(&self) -> u16 {
         let key = match width(&self.key) {
             0 => 0,
             key => key + 1,
@@ -104,71 +103,21 @@ impl RightEnd {
 }
 
 /// The button that opens the palette.
-fn palette(app: &App, words: &str) -> StatusButton {
+pub(super) fn palette(app: &App, words: &str) -> StatusButton {
     StatusButton::new(app, Button::Palette, Action::OpenPalette, words)
 }
 
-pub(super) fn right_buttons(app: &App) -> [(Button, String, String); 3] {
-    let key_or_empty = |action| app.keymap.label_for(action).unwrap_or("").to_owned();
-    [
-        (
-            Button::Help,
-            key_or_empty(Action::ToggleHelp),
-            "help".to_owned(),
-        ),
-        (
-            Button::Settings,
-            key_or_empty(Action::OpenSettings),
-            "settings".to_owned(),
-        ),
-        (
-            Button::Theme,
-            key_or_empty(Action::CycleTheme),
-            app.theme.name.clone(),
-        ),
-    ]
-}
-
-pub(super) fn right_edge_after_buttons(
-    area_width: u16,
-    buttons: &[(Button, String, String); 3],
-) -> u16 {
-    let mut right = area_width;
-    for (_, label, text) in buttons.iter().rev() {
-        let w = button_width(label, text);
-        if right < w + 20 {
-            break;
-        }
-        right -= w;
-    }
-    right
-}
-
-pub(super) fn button_width(label: &str, text: &str) -> u16 {
-    let key_cols = if label.is_empty() {
-        0
-    } else {
-        width(label) + 1
-    };
-    (key_cols + width(text) + 2) as u16
-}
-
-pub(super) fn draw_button(
+/// The terminal's palette button, where it fits between the columns `used` and `right`: it
+/// never crowds out a toast, an alert or a hint.
+pub(super) fn palette_in_the_rest(
     frame: &mut Frame,
-    theme: &crate::theme::Theme,
-    hits: &mut crate::ui::hit::HitMap,
-    rect: Rect,
-    (button, label, text): (Button, &str, &str),
+    theme: &Theme,
+    hits: &mut HitMap,
+    button: &StatusButton,
+    (used, right): (u16, u16),
+    y: u16,
 ) {
-    let mut spans = Vec::new();
-    if !label.is_empty() {
-        spans.push(Span::styled(
-            format!(" {label}"),
-            theme.style(Role::StatusKey),
-        ));
+    if used + button.width() <= right {
+        button.draw(frame, theme, hits, (right, y));
     }
-    spans.push(Span::styled(format!(" {text} "), theme.style(Role::Status)));
-    let line = Line::from(spans);
-    crate::ui::draw_line(frame.buffer_mut(), rect, &line);
-    hits.add(rect, HitId::Button(button));
 }

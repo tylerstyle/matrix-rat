@@ -1,136 +1,282 @@
-//! What the terminal's status line begins with, measured, and the row of a connection that has
-//! stopped, with its Restart button.
+//! The terminal's status line: the connection, whatever else there is to say, then a toast or
+//! what the keys do, and the buttons at the right end.
+//!
+//! [`layout`] decides what stands where. The height of the line and its drawing both come from
+//! it, so that nothing is measured in one way and drawn in another.
 
-use super::buttons::{right_buttons, right_edge_after_buttons};
-use super::items::{WORKER_STOPPED, sync_label, waiting};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+
+use super::buttons::{RightEnd, palette, palette_in_the_rest, right_end};
+use super::fit::{GAP, Piece, fit, segs_width, total};
+use super::hints::{Hint, hints};
+use super::items::{Item, Thing, item, sync_status_label, waiting};
+use super::notice::{Wrapped, draw_wrapped, wrap_items, wrap_waiting};
+use super::row::{Row, beside_pill};
+use super::toast::{Toast, draw_toast, has_toast_room, toast_alone, write_toast};
 use crate::app::App;
 use crate::text::{truncate, width};
 use crate::theme::Role;
-use crate::ui::hit::HitId;
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
+use crate::ui::hit::{HitId, HitMap};
 
-pub(super) const RESTART_PILL: &str = " Restart ";
-
+const RESTART_PILL: &str = " Restart ";
+const WORKER_STOPPED: &str = "connection stopped";
 const WORKER_STOPPED_SHORT: &str = "stopped";
+/// The words of the palette's button.
+const PALETTE: &str = "palette";
 
-pub(super) enum WorkerStoppedLayout {
-    WithPrefix,
-    FullRow,
+/// What the terminal says after the connection, in this order; a crash only where it takes
+/// nothing else its room. What plays, what is sent and who mentions the user is not said here:
+/// the hints, the messages and the room list do.
+const THINGS: [Thing; 5] = [
+    Thing::Recording,
+    Thing::DoNotDisturb,
+    Thing::Reminder,
+    Thing::Note,
+    Thing::Waits,
+];
+
+/// The columns for one hint after what waits for an answer.
+const ONE_HINT: usize = 20;
+
+pub(super) enum Layout {
+    /// A toast alone.
+    Toast(Toast),
+    /// The connection has stopped: Restart keeps a row to itself, and what does not fit beside
+    /// it gets the one below, if there is one.
+    Stopped(Option<Wrapped>),
+    /// What does not fit on one row, without the connection.
+    Wrapped(Wrapped),
+    /// One row that begins with these.
+    Line {
+        left: Vec<Piece>,
+        /// `None`: they gave way, and so did the hints.
+        buttons: Option<RightEnd>,
+    },
 }
 
-/// Estimates how many columns the left status prefix (connection dot/text, recording,
-/// DND, due reminders, verification notice) uses before a toast.
-pub(super) fn prefix_width(app: &App, right: u16) -> usize {
-    let cols = prefix_before_verify(app, right);
-    let mut verify_spans = vec![Span::raw(" ".repeat(cols))];
-    let mut scratch_hits = crate::ui::hit::HitMap::default();
-    crate::ui::verify::status_hint(
-        waiting(app),
-        &app.theme,
-        &mut scratch_hits,
-        Rect::new(0, 0, right, 1),
-        &mut verify_spans,
-    );
-    verify_spans.iter().map(|s| width(&s.content)).sum()
-}
-
-/// Width of what the status line begins with and never leaves out, each with the gap after
-/// it: `sync` (with Restart, where the connection has stopped), `recording` and `DND`.
-pub(super) fn prefix_always_said(app: &App) -> usize {
-    let (_, _, text) = sync_label(app);
-    let mut cols = 3 + width(text) + 2;
-    if app.worker_stopped() {
-        cols += width(RESTART_PILL) + 2;
-    }
-    if let Some(recording) = app.recording() {
-        cols += width(&format!("● {}  ", crate::audio::clock(recording.elapsed)));
-    }
-    if app.do_not_disturb {
-        cols += width("do not disturb  ");
-    }
-    cols
-}
-
-/// Width of the left prefix before the verification notice ([`prefix_always_said`], then
-/// `reminders due`) when constrained to `limit` columns.
-pub(super) fn prefix_before_verify(app: &App, limit: u16) -> usize {
-    let mut cols = prefix_always_said(app);
-    let due = app.reminders_due();
-    if due > 0 {
-        let long = if due == 1 {
-            "1 reminder due".to_owned()
-        } else {
-            format!("{due} reminders due")
-        };
-        let short = format!("{due} due");
-        if let Some(label) = [long, short]
-            .into_iter()
-            .find(|l| cols + width(l) + 2 <= usize::from(limit))
-        {
-            cols += width(&label) + 2;
+impl Layout {
+    pub(super) fn rows(&self) -> usize {
+        match self {
+            Self::Toast(toast) => toast.lines.len(),
+            Self::Stopped(notice) => 1 + notice.as_ref().map_or(0, |notice| notice.lines.len()),
+            Self::Wrapped(notice) => notice.lines.len(),
+            Self::Line { .. } => 1,
         }
     }
-    if let Some(note) = app.status_note() {
-        cols += width(note) + 2;
-    }
-    cols
 }
 
-pub(super) fn worker_stopped_layout(app: &App, area_width: u16) -> Option<WorkerStoppedLayout> {
-    if !app.worker_stopped() || app.toast.is_some() || area_width == 0 {
-        return None;
+/// What stands on a line of `line_width` columns that may have `max_rows` rows: first the
+/// buttons give way, then the connection too, where it has not stopped, and the rest is
+/// wrapped.
+pub(super) fn layout(app: &App, line_width: u16, max_rows: u16) -> Layout {
+    let buttons = right_end(app, line_width);
+    let free = usize::from(buttons.free);
+    let (left, whole) = beginning(app, free);
+    // A toast stands beside all there is to say, or alone.
+    let start = if whole { total(&left) + GAP } else { free };
+    if let Some(toast) = toast_alone(app, (start, free), line_width, max_rows) {
+        return Layout::Toast(toast);
     }
-    let buttons = right_buttons(app);
-    let right = right_edge_after_buttons(area_width, &buttons);
-    let needed = 3 + width(WORKER_STOPPED) + 2 + width(RESTART_PILL);
-    if needed <= usize::from(right) {
-        return None;
+    let things = things(app);
+    let stopped = app.worker_stopped();
+    if whole || (things.is_empty() && !stopped) {
+        let buttons = Some(buttons);
+        return Layout::Line { left, buttons };
     }
-    if needed <= usize::from(area_width) {
-        return Some(WorkerStoppedLayout::WithPrefix);
+    let full = usize::from(line_width);
+    let (left, whole) = beginning(app, full);
+    let below = max_rows.saturating_sub(u16::from(stopped));
+    let restart_fits = total(&fit(connection(app), full)) <= full;
+    if whole || (below == 0 && restart_fits) {
+        let buttons = None;
+        return Layout::Line { left, buttons };
     }
-    Some(WorkerStoppedLayout::FullRow)
+    let notice = (below > 0 && !things.is_empty()).then(|| match waiting(app) {
+        Some(notice) => wrap_waiting(notice, line_width, below),
+        None => wrap_items(
+            things.into_iter().map(|(_, item)| item).collect(),
+            line_width,
+            below,
+        ),
+    });
+    match notice {
+        Some(notice) if !stopped => Layout::Wrapped(notice),
+        notice => Layout::Stopped(notice),
+    }
 }
 
-pub(super) fn render_full_row_worker_stopped(frame: &mut Frame, app: &mut App, area: Rect) {
-    let theme = &app.theme;
-    let error = theme.style(Role::Error);
-    let full = usize::from(area.width);
-    let pill_w = width(RESTART_PILL);
-    let row_rect = Rect::new(area.x, area.y, area.width, 1);
-    let label = if 3 + width(WORKER_STOPPED) + 2 + pill_w <= full {
-        format!(" ✕ {WORKER_STOPPED}  ")
-    } else if 3 + width(WORKER_STOPPED_SHORT) + 2 + pill_w <= full {
-        format!(" ✕ {WORKER_STOPPED_SHORT}  ")
-    } else if 3 + width(WORKER_STOPPED_SHORT) + 1 + pill_w <= full {
-        format!(" ✕ {WORKER_STOPPED_SHORT} ")
-    } else if full > pill_w + 4 {
-        format!(" ✕ {} ", truncate(WORKER_STOPPED_SHORT, full - pill_w - 4))
-    } else {
-        String::new()
+/// What there is to say but for the connection.
+fn things(app: &App) -> Vec<(Thing, Item)> {
+    let said = |thing| {
+        let mut item = item(app, thing)?;
+        if thing == Thing::DoNotDisturb {
+            // Its second row has room for it in full.
+            item.short = item.long.clone();
+        } else if thing == Thing::Recording {
+            // Only in the browser it is a button.
+            item.hit = None;
+        }
+        Some((thing, item))
     };
-    let mut spans = Vec::new();
-    let used = width(&label) as u16;
-    if !label.is_empty() {
-        spans.push(Span::styled(label, error));
+    THINGS.into_iter().filter_map(said).collect()
+}
+
+/// The connection, which is always said, with Restart where it has stopped.
+fn connection(app: &App) -> Vec<Item> {
+    let (mark, mark_role, text, role) = if app.worker_restarting() {
+        ("◌", Role::Banner, "restarting…", Role::Status)
+    } else if app.worker_stopped() {
+        ("✕", Role::Error, WORKER_STOPPED, Role::Error)
+    } else {
+        let (mark, mark_role, text) = sync_status_label(app.sync.as_ref());
+        (mark, mark_role, text, Role::Status)
+    };
+    let said = vec![(format!(" {mark} "), mark_role), (text.to_owned(), role)];
+    let mut items = vec![Item::same(said, None)];
+    if app.worker_stopped() {
+        let restart = vec![(RESTART_PILL.to_owned(), Role::Pill)];
+        items.push(Item::same(restart, Some(HitId::WorkerRestart)));
     }
-    let pill_x = area.x + used;
-    let pill_w_u16 = pill_w as u16;
-    if pill_x + pill_w_u16 <= area.right() {
-        let pill_style = theme
-            .style(Role::Pill)
-            .add_modifier(ratatui::style::Modifier::BOLD);
-        spans.push(Span::styled(RESTART_PILL, pill_style));
-        app.hits.add(
-            Rect::new(pill_x, area.y, pill_w_u16, 1),
-            HitId::WorkerRestart,
-        );
-    } else if spans.is_empty() {
-        spans.push(Span::styled(truncate("✕", full), error));
+    items
+}
+
+/// What a line begins with, and whether all of it fits into `room` columns.
+fn beginning(app: &App, mut room: usize) -> (Vec<Piece>, bool) {
+    let things = things(app);
+    let last = things.last().map(|(thing, _)| *thing);
+    let mut items = connection(app);
+    items.extend(things.into_iter().map(|(_, item)| item));
+    // What waits is said in full only where a hint has room after it.
+    let in_full = items
+        .last_mut()
+        .filter(|_| last == Some(Thing::Waits))
+        .map(|item| std::mem::replace(&mut item.long, item.short.clone()));
+    if last == Some(Thing::Reminder) {
+        // Not without its gap.
+        room = room.saturating_sub(GAP);
     }
-    crate::ui::draw_line(frame.buffer_mut(), row_rect, &Line::from(spans));
+    let mut pieces = fit(items, room);
+    let used = total(&pieces);
+    if let (Some(long), Some(last)) = (in_full, pieces.last_mut())
+        && used - last.width() + segs_width(&long) + ONE_HINT <= room
+    {
+        last.segs = long;
+    }
+    (pieces, used <= room)
+}
+
+/// The note of a crash, the least urgent: in long words only where a hint and the palette still
+/// have room after it, and not at all where the short ones do not fit.
+fn crash(app: &App, room: usize) -> Option<Piece> {
+    let Item { long, short, hit } = item(app, Thing::Crash)?;
+    let rest = GAP + usize::from(palette(app, PALETTE).width()) + 14;
+    let segs = if segs_width(&long) + rest <= room {
+        long
+    } else {
+        short
+    };
+    (segs_width(&segs) <= room).then_some(Piece { segs, hit })
+}
+
+pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
+    match layout(app, area.width, area.height) {
+        Layout::Toast(toast) => draw_toast(frame, app, area, toast),
+        Layout::Stopped(notice) => {
+            draw_stopped(frame, app, area);
+            if let Some(notice) = notice {
+                let below = Rect {
+                    y: area.y + 1,
+                    height: area.height - 1,
+                    ..area
+                };
+                draw_wrapped(frame, app, below, &notice);
+            }
+        }
+        Layout::Wrapped(notice) => draw_wrapped(frame, app, area, &notice),
+        Layout::Line { left, buttons } => draw_row(frame, app, area, left, buttons),
+    }
+}
+
+fn draw_row(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    left: Vec<Piece>,
+    buttons: Option<RightEnd>,
+) {
+    let theme = &app.theme;
+    // What is written ends before the buttons.
+    let mut line = area;
+    if let Some(buttons) = &buttons {
+        buttons.draw(frame, theme, &mut app.hits, area);
+        line.width = buttons.free;
+    }
+    let mut row = Row::new(theme, line);
+    for piece in left {
+        write_piece(&mut row, &mut app.hits, piece);
+    }
+    if let Some((text, _)) = &app.toast {
+        let open_room = has_toast_room(app);
+        write_toast(&mut row, &mut app.hits, text, open_room);
+        row.draw(frame);
+        return;
+    }
+    if let Some(piece) = crash(app, usize::from(line.right().saturating_sub(row.end()))) {
+        write_piece(&mut row, &mut app.hits, piece);
+    }
+    if let Some(busy) = app.fs_busy_hint() {
+        row.write(format!(" {busy} "), Role::Banner);
+        row.draw(frame);
+        return;
+    }
+    if buttons.is_none() {
+        row.draw(frame);
+        return;
+    }
+    let mut used = row.end();
+    for Hint { key, text, action } in hints(app) {
+        // A hint that does not fit whole is left out rather than cut off.
+        if usize::from(row.end()) + width(&key) + 1 + width(text) > usize::from(line.right()) {
+            break;
+        }
+        let key = row.write(key, Role::StatusKey);
+        let text = row.write(format!(" {text}"), Role::Status);
+        if let Some(action) = action {
+            app.hits.add(key.union(text), HitId::Do(action));
+        }
+        used = row.end();
+        row.gap(GAP);
+    }
+    row.draw(frame);
+    let rest = (used, line.right());
+    let palette = palette(app, PALETTE);
+    palette_in_the_rest(frame, theme, &mut app.hits, &palette, rest, area.y);
+}
+
+/// Writes `piece` and the gap after it. Where it has a pill, that is what is clicked.
+fn write_piece(row: &mut Row, hits: &mut HitMap, piece: Piece) {
+    let hit = piece.hit;
+    let (all, pill) = row.piece(piece);
+    if let Some(hit) = hit {
+        hits.add(pill.unwrap_or(all), hit);
+    }
+    row.gap(GAP);
+}
+
+/// The first row for a connection that has stopped, and for Restart.
+fn draw_stopped(frame: &mut Frame, app: &mut App, area: Rect) {
+    let full = usize::from(area.width);
+    let words = (WORKER_STOPPED, WORKER_STOPPED_SHORT);
+    let mut row = Row::new(&app.theme, area);
+    if let Some(words) = beside_pill(" ✕ ", words, RESTART_PILL, full) {
+        row.write(words, Role::Error);
+        app.hits
+            .add(row.write(RESTART_PILL, Role::Pill), HitId::WorkerRestart);
+    } else {
+        row.write(truncate("✕", full), Role::Error);
+    }
+    row.draw(frame);
 }
 
 #[cfg(test)]

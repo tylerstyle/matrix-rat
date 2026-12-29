@@ -3,13 +3,10 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
 
-use super::buttons::{right_buttons, right_edge_after_buttons};
 use super::fit::{GAP, Piece};
-use super::items::waiting;
+use super::items::Item;
 use super::row::Row;
-use super::terminal::{prefix_always_said, prefix_before_verify};
 use crate::app::App;
 use crate::text::{truncate, width, wrap};
 use crate::theme::Role;
@@ -77,6 +74,16 @@ pub(super) fn wrap_waiting(notice: StatusNotice, line_width: u16, max_rows: u16)
     }
 }
 
+/// Puts `items` onto at most `max_rows` rows, in their long words where nothing is cut then.
+pub(super) fn wrap_items(items: Vec<Item>, line_width: u16, max_rows: u16) -> Wrapped {
+    let short: Vec<Piece> = items.iter().cloned().map(Piece::short).collect();
+    let long: Vec<Piece> = items.into_iter().map(Piece::long).collect();
+    match wrap_pieces(&long, line_width, max_rows) {
+        (wrapped, true) => wrapped,
+        (_, false) => wrap_pieces(&short, line_width, max_rows).0,
+    }
+}
+
 /// Puts `pieces` onto at most `max_rows` (1 or 2) rows, each whole where a row has room for
 /// it, and says whether all of them are there in full. A click on one of them never counts
 /// for the one beside it, nor for words that do nothing, as "offline".
@@ -113,7 +120,8 @@ pub(super) fn wrap_pieces(pieces: &[Piece], line_width: u16, max_rows: u16) -> (
             1
         };
         let parts = wrap_two_lines(&text, left, rows as u16);
-        whole &= !parts.last().is_some_and(|part| part.ends_with('…'));
+        // Wrapped, it is without the blank where the rows part.
+        whole &= letters(&parts.concat()) == letters(&text);
         for (at, words) in parts.into_iter().enumerate() {
             if at > 0 {
                 lines.push(String::new());
@@ -143,6 +151,11 @@ pub(super) fn wrap_pieces(pieces: &[Piece], line_width: u16, max_rows: u16) -> (
     (wrapped, whole)
 }
 
+/// `text` without its blanks.
+fn letters(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
 pub(super) fn draw_wrapped(frame: &mut Frame, app: &mut App, area: Rect, notice: &Wrapped) {
     let pad = u16::from(area.width >= 3);
     for (idx, (line, y)) in notice.lines.iter().zip(area.y..area.bottom()).enumerate() {
@@ -166,158 +179,5 @@ pub(super) fn draw_wrapped(frame: &mut Frame, app: &mut App, area: Rect, notice:
     }
 }
 
-/// Layout for a status-line notice (verification/encryption alert, recording, DND, due
-/// reminder) that would be cut off by the right-side buttons.
-pub(super) enum FullWidthNotice {
-    /// Right-side buttons give way so the left status prefix and notice fit uncut on one row.
-    WithPrefix,
-    /// Prefix also gives way so the notice gets the full status width and wraps up to two rows;
-    /// below the row of a stopped connection, it gets one.
-    Wrapped {
-        mark: Option<(&'static str, Role)>,
-        text_role: Role,
-        lines: Vec<String>,
-        hit: Option<HitId>,
-    },
-}
-
-/// Returns `Some(FullWidthNotice)` when a status-line notice (verification/encryption
-/// hint, recording, DND, due reminder, or browser page note) would be cut off by the
-/// right-side buttons, following the same rule as [`full_width_toast`]: buttons give way
-/// first, then the sync prefix too with wrapping up to two rows if it still does not fit
-/// on one. A stopped connection and its Restart do not give way: they keep the first row,
-/// and what does not fit beside them gets the one below it, if there is one.
-pub(super) fn full_width_notice(
-    app: &App,
-    area_width: u16,
-    max_rows: u16,
-) -> Option<FullWidthNotice> {
-    if app.toast.is_some() || area_width == 0 {
-        return None;
-    }
-    let buttons = right_buttons(app);
-    let right = right_edge_after_buttons(area_width, &buttons);
-    let full = usize::from(area_width);
-    let inner_w = full.saturating_sub(usize::from(full >= 3) * 2).max(1);
-    let rows = max_rows.saturating_sub(u16::from(app.worker_stopped()));
-
-    if let Some(notice) = waiting(app) {
-        let needed_with_buttons = prefix_before_verify(app, right) + notice.short_width();
-        if needed_with_buttons <= usize::from(right) {
-            return None;
-        }
-        let needed_full = prefix_before_verify(app, area_width) + notice.short_width();
-        if needed_full <= full || rows == 0 {
-            return Some(FullWidthNotice::WithPrefix);
-        }
-        let full_text = format!("{} {}", notice.mark, notice.short);
-        let lines = wrap_two_lines(&full_text, inner_w, rows);
-        return Some(FullWidthNotice::Wrapped {
-            mark: Some((notice.mark, notice.mark_role)),
-            text_role: Role::StatusKey,
-            lines,
-            hit: Some(HitId::Do(notice.action)),
-        });
-    }
-
-    let due = app.reminders_due();
-    let has_other =
-        app.recording().is_some() || app.do_not_disturb || due > 0 || app.status_note().is_some();
-    if !has_other {
-        return None;
-    }
-    let mut min_cols = prefix_always_said(app);
-    if due > 0 {
-        min_cols += width(&format!("{due} due")) + 2;
-    }
-    if let Some(note) = app.status_note() {
-        min_cols += width(note) + 2;
-    }
-    // The gap after the last of them may go, but a reminder is only drawn with its own.
-    let gap = if due > 0 && app.status_note().is_none() {
-        0
-    } else {
-        2
-    };
-    let min_end = min_cols.saturating_sub(gap);
-    if min_end <= usize::from(right) {
-        return None;
-    }
-    if min_end <= full || rows == 0 {
-        return Some(FullWidthNotice::WithPrefix);
-    }
-    let mut parts = Vec::new();
-    if let Some(recording) = app.recording() {
-        parts.push(format!("● {}", crate::audio::clock(recording.elapsed)));
-    }
-    if app.do_not_disturb {
-        parts.push("do not disturb".to_owned());
-    }
-    if due > 0 {
-        parts.push(if due == 1 {
-            "1 reminder due".to_owned()
-        } else {
-            format!("{due} reminders due")
-        });
-    }
-    if let Some(note) = app.status_note() {
-        parts.push(note.to_owned());
-    }
-    let lines = wrap_two_lines(&parts.join("  "), inner_w, rows);
-    Some(FullWidthNotice::Wrapped {
-        mark: None,
-        text_role: Role::Banner,
-        lines,
-        hit: (due > 0).then_some(HitId::ReminderDue),
-    })
-}
-
-pub(super) fn render_wrapped_notice(
-    frame: &mut Frame,
-    app: &mut App,
-    area: Rect,
-    mark: Option<(&'static str, Role)>,
-    text_role: Role,
-    lines: &[String],
-    hit: Option<HitId>,
-) {
-    let theme = &app.theme;
-    let status = theme.style(Role::Status);
-    let pad = area.width >= 3;
-    let text_style = theme.style(text_role);
-    for (idx, line) in lines.iter().enumerate() {
-        let y = area.y + idx as u16;
-        if y >= area.bottom() {
-            break;
-        }
-        let row_rect = Rect::new(area.x, y, area.width, 1);
-        let mut spans = Vec::new();
-        let start_x = if pad {
-            spans.push(Span::styled(" ", status));
-            area.x + 1
-        } else {
-            area.x
-        };
-        let line_w = width(line) as u16;
-        if idx == 0
-            && let Some((mark_str, mark_role)) = mark
-            && let Some(rest) = line.strip_prefix(mark_str)
-        {
-            spans.push(Span::styled(mark_str.to_owned(), theme.style(mark_role)));
-            if !rest.is_empty() {
-                spans.push(Span::styled(rest.to_owned(), text_style));
-            }
-        } else if !line.is_empty() {
-            spans.push(Span::styled(line.clone(), text_style));
-        }
-        crate::ui::draw_line(frame.buffer_mut(), row_rect, &Line::from(spans));
-        if let Some(hit_id) = hit
-            && line_w > 0
-        {
-            let hit_w = line_w.min(area.right().saturating_sub(start_x));
-            if hit_w > 0 {
-                app.hits.add(Rect::new(start_x, y, hit_w, 1), hit_id);
-            }
-        }
-    }
-}
+#[cfg(test)]
+mod tests;

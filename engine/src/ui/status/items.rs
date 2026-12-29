@@ -12,7 +12,7 @@ use crate::ui::verify::StatusNotice;
 
 const CRASH_NOTICE: &str = "Last run crashed";
 const CRASH_NOTICE_THIS_RUN: &str = "Connection crashed";
-pub(super) const CRASH_NOTICE_SHORT: &str = "Crashed";
+const CRASH_NOTICE_SHORT: &str = "Crashed";
 const VIEW_PILL: &str = " View ";
 
 /// Words, each with what they look like.
@@ -225,30 +225,6 @@ pub(super) fn waiting(app: &App) -> Option<StatusNotice> {
         short: "read notice",
         action: Action::ReadNotice,
     })
-}
-
-pub(super) const WORKER_STOPPED: &str = "connection stopped";
-
-pub(super) fn show_crash_pill(app: &App) -> bool {
-    app.show_crash_pill()
-}
-
-pub(super) fn crash_notice_long(app: &App) -> &'static str {
-    if app.crash_note_this_run {
-        CRASH_NOTICE_THIS_RUN
-    } else {
-        CRASH_NOTICE
-    }
-}
-
-pub(super) fn sync_label(app: &App) -> (&'static str, Role, &'static str) {
-    if app.worker_restarting() {
-        return ("◌", Role::Banner, "restarting…");
-    }
-    if app.worker_stopped() {
-        return ("✕", Role::Error, WORKER_STOPPED);
-    }
-    sync_status_label(app.sync.as_ref())
 }
 
 #[cfg(test)]
