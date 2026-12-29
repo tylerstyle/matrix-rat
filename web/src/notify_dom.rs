@@ -27,8 +27,9 @@ use matrix_rat_engine::engine::{NotificationPermission, ReadyNotices};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Event, MessageEvent, ServiceWorkerRegistration, Url};
+use web_sys::{MessageEvent, ServiceWorkerRegistration, Url};
 
+use crate::listener::on;
 use crate::notify::{
     self, NOTICE_KEY_BYTES, NOTICE_KEY_STORAGE, NoticeData, NoticeKeyStore, PreparedNotice,
     StorageRead,
@@ -70,17 +71,11 @@ pub(crate) fn install_worker_message_listener() {
     let Some(container) = service_worker::container() else {
         return;
     };
-    let closure = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+    let _ = on(&container, "message", |event| {
         if let Some(msg) = event.dyn_ref::<MessageEvent>() {
             on_worker_message(msg);
         }
     });
-    if container
-        .add_event_listener_with_callback("message", closure.as_ref().unchecked_ref())
-        .is_ok()
-    {
-        closure.forget();
-    }
 }
 
 /// Attaches the active `Shell` to the page-wide `serviceWorker` listener.

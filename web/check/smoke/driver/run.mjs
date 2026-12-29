@@ -54,8 +54,8 @@ export function watch(what) {
 watch("the check's start");
 
 // SMOKE_ONLY=<part[,part...]>: one or more comma-separated parts (plain, leftovers, old-logins, demo,
-// emoji-tap, gif-browser, touch, keybar, viewport, field, kb, desktop-typing, doctor, framed, scheme, session,
-// leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
+// emoji-tap, gif-browser, touch, keybar, viewport, field, kb, desktop-typing, doctor, listeners, framed, scheme,
+// session, leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
 // download-memory, picture-metadata, video, emoji-web, voice, links, files, push, worker,
 // olm-unwedge, crash-note, browser-crash-safety, session-end, wake, phone-live, new-chat,
 // first-room, held-keys; opt-in oauth, store-race, store-race-ungated, wake-count, wake-again and
