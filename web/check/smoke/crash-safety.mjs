@@ -885,10 +885,10 @@ export async function browserCrashSafety() {
         return set.apply(this, arguments);
       };
     })()`;
-    // `tab` goes to an empty page: what its exit left in the storage, as `other` sees it. Under
-    // load the page that goes may hear of it well after `navigate` is back, so this waits for the
-    // keys to go; one that stays is in the answer. The word in smoke.gate goes first: an earlier
-    // stop has left one there as well.
+    // `tab` goes to an empty page: what its exit left in the storage, as `other` sees it. The exit is
+    // over when `navigate` is back, but on a busy machine another tab may see the storage change
+    // later. So this waits for the keys to go; one that stays is in the answer. The word in
+    // smoke.gate goes first: an earlier stop has left one there as well.
     const exitOf = async (tab, other) => {
       await other.eval("localStorage.removeItem('smoke.gate')");
       await tab.navigate("about:blank");
