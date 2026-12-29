@@ -1199,3 +1199,55 @@ fn touch_confirm_questions_never_mention_del_at_41_cols() {
         );
     }
 }
+
+/// The row of a room of a space had no room for its buttons on a phone, which has no Del key
+/// either: nobody could take the room out of the space there.
+#[test]
+fn a_room_of_a_space_has_its_buttons_on_a_phone() {
+    use crate::matrix::{SpaceChild, SpaceDetails};
+
+    let child = |room_id: &str, suggested| SpaceChild {
+        room_id: room_id.into(),
+        name: "A room with a long name".into(),
+        suggested,
+        via: vec!["example.org".into()],
+        ..SpaceChild::default()
+    };
+    let clicks = [Click::ChildOpen, Click::ChildSuggest, Click::ChildRemove];
+    for (row, words) in [
+        (0, [" open ", " suggest ", " remove "]),
+        (1, [" preview ", " unsuggest ", " remove "]),
+    ] {
+        for width in 40..=100 {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_key_bar(true);
+            let room = app.rooms[app.active].clone();
+            let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+            info.space = true;
+            info.details = Some(RoomDetails {
+                space: Some(SpaceDetails {
+                    children: vec![child(&room.id, false), child("!else:example.org", true)],
+                    more: false,
+                    can_edit: true,
+                }),
+                ..RoomDetails::default()
+            });
+            info.select(InfoRow::Child(row));
+            info.reveal = true;
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            for _ in 0..2 {
+                terminal
+                    .draw(|frame| crate::ui::draw(frame, &mut app))
+                    .unwrap();
+            }
+            let buffer = terminal.backend().buffer();
+            for (click, words) in clicks.into_iter().zip(words) {
+                let at = app.hits.rect_of(hit(click)).unwrap_or_default();
+                let shown: String = at.positions().map(|at| buffer[at].symbol()).collect();
+                assert_eq!(shown, words, "{width} columns");
+            }
+        }
+    }
+}

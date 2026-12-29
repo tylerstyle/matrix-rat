@@ -330,16 +330,10 @@ impl LoginForm {
         }
     }
 
+    /// The field with the keys.
+    #[cfg(test)]
     pub fn field_mut(&mut self) -> Option<&mut LineEdit> {
-        if !self.can_focus(self.focus) {
-            return None;
-        }
-        match self.focus {
-            0 => Some(&mut self.homeserver),
-            1 => Some(&mut self.username),
-            2 => Some(&mut self.password),
-            _ => None,
-        }
+        self.field_at_mut(self.focus)
     }
 
     pub fn field_at_mut(&mut self, slot: usize) -> Option<&mut LineEdit> {

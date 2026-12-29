@@ -15,7 +15,7 @@ use super::subviews::{
     UPGRADED_ALREADY, address_entries, follow_allow,
 };
 use super::{FIELD_MAX, enter_or_tap};
-use crate::lineedit::{EditOutcome, LineEdit};
+use crate::lineedit::LineEdit;
 use crate::lists::Move;
 use crate::matrix::{
     PermissionsEdit, RoomDetails, RoomGuestAccess, RoomImagePackInfo, RoomKnockRequest, RoomMember,
@@ -216,6 +216,8 @@ pub struct InfoPopup {
     pub notice: Option<String>,
     /// Narrows the member list.
     pub filter: LineEdit,
+    /// The row that was highlighted when [`Self::filter_mut`] gave the filter away.
+    before_filter: Option<InfoRow>,
     /// The filter was typed last and matches nobody, so the selection is just where
     /// it was left: until a row is chosen, the filter's line is what is in view and
     /// the keys for a row go to the filter.
@@ -282,6 +284,7 @@ impl InfoPopup {
             error: None,
             notice: None,
             filter: LineEdit::new().with_max_bytes(FIELD_MAX),
+            before_filter: None,
             blind: false,
             selected: 0,
             guard: RowGuard::default(),
@@ -684,17 +687,17 @@ impl InfoPopup {
         }
     }
 
-    /// Mutates the member filter in place; when the text changes, the first match gets the selection.
-    pub fn apply_filter(&mut self, edit: impl FnOnce(&mut LineEdit) -> EditOutcome) -> EditOutcome {
-        let before = self.current();
-        let outcome = edit(&mut self.filter);
-        if outcome.changed() {
-            self.after_filter_change(before);
-        }
-        outcome
+    /// The member filter, to change what is typed there: [`Self::filter_changed`] comes after a
+    /// change. The row that is highlighted now is noted for it.
+    pub fn filter_mut(&mut self) -> &mut LineEdit {
+        self.before_filter = self.current();
+        &mut self.filter
     }
 
-    fn after_filter_change(&mut self, before: Option<InfoRow>) {
+    /// Another text is in the member filter: the first match gets the selection, or, where
+    /// there is no text any more, the row that had it before.
+    pub fn filter_changed(&mut self) {
+        let before = self.before_filter.take();
         self.clear_subprompts();
         let rows = self.rows();
         let wanted = if self.filter.is_empty() {
@@ -728,14 +731,10 @@ impl InfoPopup {
 
     /// Changes the member filter; the first match gets the selection.
     pub fn set_filter(&mut self, filter: String) {
-        self.apply_filter(|edit| {
-            if edit.as_str() == filter {
-                EditOutcome::Ignored
-            } else {
-                edit.set(filter);
-                EditOutcome::Changed
-            }
-        });
+        if self.filter.as_str() != filter {
+            self.filter_mut().set(filter);
+            self.filter_changed();
+        }
     }
 
     /// Takes new details, keeping the selection on the same row (members move when

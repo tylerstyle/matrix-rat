@@ -180,18 +180,6 @@ impl PollFormPopup {
         self.error = None;
     }
 
-    pub fn active_input_mut(&mut self) -> Option<&mut LineEdit> {
-        match self.current_slot() {
-            PollFormSlot::Question => Some(&mut self.question),
-            PollFormSlot::Answer(i) => self.answers.get_mut(i),
-            PollFormSlot::AddAnswer
-            | PollFormSlot::Kind
-            | PollFormSlot::MaxSelections
-            | PollFormSlot::Submit
-            | PollFormSlot::Cancel => None,
-        }
-    }
-
     pub fn validated(&self) -> Result<ValidPoll, (usize, String)> {
         let question = crate::text::sanitize_line(self.question.trim());
         if question.is_empty() {

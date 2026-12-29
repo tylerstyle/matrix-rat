@@ -448,6 +448,8 @@ class Tab {
     this.name = name;
     this.page = page;
     this.lines = [];
+    // When this tab was last loaded again while it was still loading (`reloadWhileLoading`).
+    this.cutShort = 0;
     const keep = (level, text, url = "") => {
       const now = Date.now();
       const line = {
@@ -459,6 +461,7 @@ class Tab {
         url,
         duringCut: isCut() || now - site.cutEnded < 3000,
         duringBad: isBad() || now - site.badEnded < 3000,
+        duringReload: now - this.cutShort < 3000,
       };
       this.lines.push(line);
       consoleLines.push(line);
@@ -471,6 +474,12 @@ class Tab {
     });
     page.on("pageerror", (error) => keep("exception", error?.message ?? error));
     page.on("crash", () => keep("exception", "the page crashed"));
+  }
+  // Loads the tab again in the middle of loading it. Firefox writes an error for the file that was
+  // on its way then; nobody waits for it any more (see `knownError`).
+  async reloadWhileLoading() {
+    this.cutShort = Date.now();
+    await this.page.reload({ waitUntil: "commit" });
   }
   eval(code, arg) {
     return this.page.evaluate(code, arg);
@@ -2322,7 +2331,7 @@ parts.tabs = async () => {
     await waits.pressOverlay(buttons.includes("Use here") ? "Use here" : "Reload");
     if (reload) {
       await sleep(150);
-      await waits.page.reload({ waitUntil: "commit" });
+      await waits.reloadWhileLoading();
       await until(async () => {
         const o = await waits.overlay();
         if (o.buttons.includes("Use here")) {
@@ -3200,6 +3209,16 @@ function knownError(line) {
   // (Firefox names the address in the text, Chromium beside it.)
   const push = "https://localhost/.well-known/matrix/client";
   if (line.url === push || line.text.includes(push)) return true;
+  // The check loaded the tab again in the middle of loading it: the file that the service worker was
+  // handing over is reported, or half a file whose hash is not the whole one's. A page that is really
+  // broken does not come up, and the step fails.
+  if (
+    line.duringReload &&
+    /"(?:Failed to load .* A ServiceWorker intercepted the request|None of the .* hashes in the integrity attribute match)/.test(
+      line.text,
+    )
+  )
+    return true;
   // Homeserver requests only (never the page's own files or app console.error lines).
   if (pathOf(line.url) === "" || ownFile(line.url)) return false;
   // The homeserver's word for what an account has not (yet).
