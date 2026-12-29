@@ -50,17 +50,20 @@ const ENDS = [
 export async function lateNotice() {
   const its = throwaway("ln");
   try {
-    const [reads, writes] = [await its.register("reads"), await its.register("writes")];
-    // Two rooms of two people each: a message in both is news in the one that is not open.
-    const rooms = [];
-    for (const name of ["Late One", "Late Two"]) {
-      const made = its.need(name, await its.api("POST", "createRoom", writes.access_token,
-        { name, preset: "private_chat", invite: [reads.user_id] }));
-      rooms.push(encodeURIComponent(made.json.room_id));
-      noted.named("room", made.json.room_id);
-      its.need(`${name}, joined`, await its.api("POST", `join/${rooms.at(-1)}`, reads.access_token, {}));
-    }
+    const writes = await its.register("writes");
     for (const { says, soft, screen, shown } of ENDS) {
+      // Somebody of their own for each end, with rooms of their own: what was written for the
+      // other one is still news at a login a minute later.
+      const reads = await its.register(soft ? "confirms" : "leaves");
+      // Two rooms of two people each: a message in both is news in the one that is not open.
+      const rooms = [];
+      for (const name of ["Late One", "Late Two"]) {
+        const made = its.need(name, await its.api("POST", "createRoom", writes.access_token,
+          { name, preset: "private_chat", invite: [reads.user_id] }));
+        rooms.push(encodeURIComponent(made.json.room_id));
+        noted.named("room", made.json.room_id);
+        its.need(`${name}, joined`, await its.api("POST", `join/${rooms.at(-1)}`, reads.access_token, {}));
+      }
       await its.inPage(`late-notice-${soft ? "soft" : "over"}`, async (page) => {
         await send("Browser.grantPermissions", {
           permissions: ["notifications"], origin: its.origin, browserContextId: page.browserContextId,
