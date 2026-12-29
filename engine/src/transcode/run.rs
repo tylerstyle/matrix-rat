@@ -2,49 +2,39 @@
 //! the private file the converted video is written to, and the job that looks at a
 //! video and converts it.
 //!
-//! The job is a task of its own on the async threads. Reading the video's boxes and
-//! asking ffmpeg are done on a blocking thread; ffmpeg itself is started from the task
-//! (as the audio players are, `audio::child`): in a process group of its own, killed
-//! with all it started when the app says stop or the task is dropped, and by the kernel
-//! when the app dies any other way. What ffmpeg says of errors goes nowhere: it could
-//! name the file.
+//! The job is a task of its own on the async threads. Reading the video's boxes and making
+//! the file are done on a blocking thread; ffmpeg is started from the task, as every
+//! program the app starts ([`crate::child`]). What it says of errors goes nowhere: it
+//! could name the file.
 //!
 //! The jobs take their turns ([`JOBS`]): one looks at its video at a time, and one
 //! converts at a time; the others wait in line, in the order they asked. ffmpeg is
 //! stopped once it has written more than can be sent, or got no further for a long
-//! while. While the app is stopped (Ctrl-Z, [`hold`]) so is the ffmpeg converting, which
-//! the terminal's stop does not reach, and that while does not count.
+//! while ([`Stall`]).
 
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot::error::TryRecvError;
+use tokio::task::{JoinError, spawn_blocking};
 
+use super::find::converter_here;
 use super::{
     Converted, Converter, Event, Found, Plan, Progress, Request, TempVideo, Update, arguments,
-    lists,
 };
-use crate::audio::Group;
-use crate::clipboard::Ran;
+use crate::child::{Group, Holds, PROGRAMS, Stall};
 use crate::movie::Movie;
 use crate::paths::private_files::{
     self, Leftover, create_new, new_folder, private_dir, random_hex,
 };
-use crate::rt;
-use crate::time::Instant;
 
-/// How long ffmpeg may take to list its encoders or its filters.
-const ASK_LIMIT: Duration = Duration::from_secs(10);
-/// The most such a list may be; ffmpeg's are some tens of kilobytes.
-const LIST_MAX: u64 = 1 << 20;
 /// The most of one progress line that is kept; ffmpeg's are a few dozen bytes.
 const LINE_MAX: usize = 1024;
 /// How the private folders of converted videos start.
@@ -53,21 +43,6 @@ const FOLDER: &str = "video-";
 /// before it is taken for stuck and stopped. It says how far it got twice a second, and
 /// even a slow machine writes something in this time.
 const STALL: Duration = Duration::from_secs(120);
-
-/// What the ffmpeg at a path can do, asked once and kept: whether it has libx264, and
-/// whether it has both `zscale` and `tonemap`.
-struct Asked {
-    program: PathBuf,
-    h264: bool,
-    tone_map: bool,
-    /// It listed its filters: else it is asked again next time, as a list that did not
-    /// come in time says nothing of what it has.
-    filters_listed: bool,
-}
-
-/// The last ffmpeg asked. Another one (installed meanwhile, or a system update that
-/// points the same name at a new one) is asked again.
-static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
 
 /// What the jobs share. Their turns are fair: the jobs waiting for one get it in the
 /// order they asked for it.
@@ -81,164 +56,23 @@ struct Jobs {
     turn: Semaphore,
     /// How long ffmpeg may get no further ([`STALL`]).
     stall: Duration,
-    /// The app stopped (Ctrl-Z), and the ffmpeg converting.
-    held: Mutex<Hold>,
-}
-
-/// The app stopped (Ctrl-Z), and the ffmpeg converting: in a process group of its own,
-/// the terminal's stop does not reach it, so it is stopped with the app and goes on
-/// with it here.
-struct Hold {
-    /// The app is stopped.
-    on: bool,
-    /// When it was back last.
-    back: Option<Instant>,
-    /// The process group of the ffmpeg converting, while it is not waited for (until
-    /// then its number is its own): [`Holding`] keeps it here.
-    group: Option<libc::pid_t>,
+    /// What stops the ffmpeg converting with the app.
+    holds: &'static Holds,
 }
 
 impl Jobs {
-    const fn new(stall: Duration) -> Self {
+    const fn new(stall: Duration, holds: &'static Holds) -> Self {
         Self {
             looks: Semaphore::const_new(1),
             turn: Semaphore::const_new(1),
             stall,
-            held: Mutex::new(Hold {
-                on: false,
-                back: None,
-                group: None,
-            }),
+            holds,
         }
     }
-
-    fn hold_state(&self) -> std::sync::MutexGuard<'_, Hold> {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The app stops (`on`, Ctrl-Z) or is back: so does the ffmpeg converting.
-    fn hold(&self, on: bool) {
-        let mut hold = self.hold_state();
-        if hold.on == on {
-            return;
-        }
-        hold.on = on;
-        if !on {
-            hold.back = Some(Instant::now());
-        }
-        if let Some(group) = hold.group {
-            let signal = if on { libc::SIGSTOP } else { libc::SIGCONT };
-            // SAFETY: a plain system call. The group's leader is not waited for while
-            // it is kept here (`Holding` borrows it), so its number is not another's;
-            // and it is above zero (`Group::spawn`), never this app's own group or all
-            // of the user's.
-            unsafe { libc::kill(-group, signal) };
-        }
-    }
-
-    /// ffmpeg got no further by `deadline`: the deadline it gets instead if the app
-    /// was stopped meanwhile (the whole while again from its return; from now while
-    /// it still is), `None` if it is stuck.
-    fn excused(&self, deadline: Instant) -> Option<Instant> {
-        let hold = self.hold_state();
-        if hold.on {
-            return Some(Instant::now() + self.stall);
-        }
-        let later = hold.back? + self.stall;
-        (later > deadline).then_some(later)
-    }
-
-    /// Keeps `ffmpeg` here to be stopped with the app (at once, if it is stopped),
-    /// until what this gives is dropped: before ffmpeg is waited for, which the borrow
-    /// makes sure of.
-    fn holding<'a>(&'a self, ffmpeg: &'a Group) -> Holding<'a> {
-        let mut hold = self.hold_state();
-        hold.group = Some(ffmpeg.id());
-        if hold.on {
-            ffmpeg.signal(libc::SIGSTOP);
-        }
-        Holding { jobs: self, ffmpeg }
-    }
-}
-
-/// The ffmpeg converting, kept in [`Jobs::held`] while this lives.
-struct Holding<'a> {
-    jobs: &'a Jobs,
-    /// Borrowed: it cannot be waited for (its number freed) while it is kept.
-    ffmpeg: &'a Group,
-}
-
-impl Drop for Holding<'_> {
-    fn drop(&mut self) {
-        let mut hold = self.jobs.hold_state();
-        // Stopped with the app, it goes on to its end: it is waited for next.
-        if hold.group.take().is_some() && hold.on {
-            self.ffmpeg.signal(libc::SIGCONT);
-        }
-    }
-}
-
-/// The app stops (`on`, Ctrl-Z) or is back: the ffmpeg converting a video stops with
-/// it, which the terminal's stop does not reach (a process group of its own), and goes
-/// on with it; the while it was stopped does not count as getting no further.
-pub fn hold(on: bool) {
-    JOBS.hold(on);
 }
 
 /// The app's jobs.
-static JOBS: Jobs = Jobs::new(STALL);
-
-/// The ffmpeg on this process's `PATH` that can convert, or what was found instead.
-/// Runs it (twice, the first time) to ask: on a blocking thread, or on the command line.
-fn converter_here() -> Result<Converter, Found> {
-    let path = std::env::var_os("PATH");
-    let found = crate::audio::find_on_path("ffmpeg", path.as_deref()).ok_or(Found::NoFfmpeg)?;
-    // The program itself, not the link to it that `PATH` holds.
-    let program = fs::canonicalize(&found).unwrap_or(found);
-    let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
-    if asked
-        .as_ref()
-        .is_none_or(|asked| asked.program != program || !asked.filters_listed)
-    {
-        // Not kept if ffmpeg did not answer: it is asked again next time.
-        *asked = Some(ask(&program).ok_or(Found::NoH264)?);
-    }
-    match asked.as_ref() {
-        Some(asked) if asked.h264 => Ok(Converter::new(program, asked.tone_map)),
-        _ => Err(Found::NoH264),
-    }
-}
-
-/// What converting comes to here, for `matrix-rat doctor`. Runs ffmpeg (see
-/// [`converter_here`]).
-pub fn found_here() -> Found {
-    converter_here().map_or_else(|found| found, |converter| converter.found())
-}
-
-/// Asks `program` for its encoders and its filters; `None` if it did not answer.
-fn ask(program: &Path) -> Option<Asked> {
-    let list = |what: &str| match crate::clipboard::run_tool(
-        &[program.to_str()?, "-hide_banner", what],
-        LIST_MAX,
-        Instant::now() + ASK_LIMIT,
-    ) {
-        Ran::Output(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-        Ran::Missing | Ran::Failed | Ran::TooLarge | Ran::TimedOut => None,
-    };
-    let encoders = list("-encoders")?;
-    let filters = list("-filters");
-    let has = |name| {
-        filters
-            .as_deref()
-            .is_some_and(|filters| lists(filters, name))
-    };
-    Some(Asked {
-        program: program.to_owned(),
-        h264: lists(&encoders, "libx264"),
-        tone_map: has("zscale") && has("tonemap"),
-        filters_listed: filters.is_some(),
-    })
-}
+static JOBS: Jobs = Jobs::new(STALL, &PROGRAMS);
 
 impl TempVideo {
     /// A new private folder in `dir` (made if need be, owner-only), and in it a new,
@@ -292,33 +126,48 @@ enum Look {
 }
 
 /// Reads the boxes of `input` and, for HEVC, finds ffmpeg (with `find`) and makes the
-/// file for the result in `dir`. Blocking.
-fn look(
-    input: &Path,
-    dir: &Path,
-    name: &str,
-    find: impl FnOnce() -> Result<Converter, Found>,
-) -> Look {
-    let movie = open_file(input).and_then(|mut file| Movie::read_from(&mut file));
+/// file for the result in `dir`; an error if one of the two panicked. It takes the turn to
+/// look, which goes with the work on the blocking threads: that goes on also if this is
+/// dropped meanwhile.
+async fn look<F>(
+    jobs: &'static Jobs,
+    input: PathBuf,
+    dir: PathBuf,
+    name: String,
+    find: impl FnOnce() -> F,
+) -> Result<Look, JoinError>
+where
+    F: Future<Output = Result<Converter, Found>>,
+{
+    let my_look = jobs.looks.acquire().await;
+    let (my_look, movie) = spawn_blocking(move || {
+        let movie = open_file(&input).and_then(|mut file| Movie::read_from(&mut file));
+        (my_look, movie)
+    })
+    .await?;
     let Some(movie) = movie.filter(Movie::hevc) else {
-        return Look::Unchanged(None);
+        return Ok(Look::Unchanged(None));
     };
-    let converter = match find() {
+    let converter = match find().await {
         Ok(converter) => converter,
-        Err(found) => return Look::Unchanged(Some(found)),
+        Err(found) => return Ok(Look::Unchanged(Some(found))),
     };
-    match TempVideo::create(dir, name) {
-        Ok(output) => Look::Convert {
-            plan: Plan::for_movie(&movie, &converter),
-            converter,
-            length: movie.duration,
-            output,
-        },
-        Err(err) => {
-            tracing::debug!(why = %crate::logsafe::kind(&err), "no file for a converted video");
-            Look::NoFile
+    spawn_blocking(move || {
+        let _my_look = my_look;
+        match TempVideo::create(&dir, &name) {
+            Ok(output) => Look::Convert {
+                plan: Plan::for_movie(&movie, &converter),
+                converter,
+                length: movie.duration,
+                output,
+            },
+            Err(err) => {
+                tracing::debug!(why = %crate::logsafe::kind(&err), "no file for a converted video");
+                Look::NoFile
+            }
         }
-    }
+    })
+    .await
 }
 
 /// Looks at the video of `request` and converts it if it is HEVC, telling `news` how
@@ -330,13 +179,15 @@ pub async fn run(request: Request, dir: PathBuf, news: UnboundedSender<Update>) 
 
 /// [`run`], with the turns taken from `jobs` and ffmpeg found by `find` (a test's own
 /// stand in for them).
-async fn run_with(
+async fn run_with<F>(
     request: Request,
     dir: PathBuf,
     news: UnboundedSender<Update>,
     jobs: &'static Jobs,
-    find: impl FnOnce() -> Result<Converter, Found> + Send + 'static,
-) {
+    find: impl FnOnce() -> F,
+) where
+    F: Future<Output = Result<Converter, Found>>,
+{
     let Request {
         id,
         input,
@@ -347,20 +198,11 @@ async fn run_with(
     let tell = |event: Event| {
         let _ = news.send(Update { id, event });
     };
-    let source = input.clone();
-    let looking = async {
-        // The turn to look goes with the look, also if this job is stopped meanwhile.
-        let my_look = jobs.looks.acquire().await;
-        tokio::task::spawn_blocking(move || {
-            let _my_look = my_look;
-            look(&source, &dir, &name, find)
-        })
-        .await
-    };
+    let looking = look(jobs, input.clone(), dir, name, find);
     let looked = tokio::select! {
         biased;
-        // Told to stop, or the app's end of it is gone: a file made meanwhile goes with
-        // the look's result.
+        // Told to stop, or the app's end of it is gone: an ffmpeg being asked is killed,
+        // and a file made meanwhile goes with the look's result.
         _ = &mut stop => return tell(Event::Stopped),
         looked = looking => looked,
     };
@@ -409,7 +251,7 @@ async fn run_with(
     if !matches!(stop.try_recv(), Err(TryRecvError::Empty)) {
         return tell(Event::Stopped);
     }
-    let mut ffmpeg = match start(&converter, &input, output.path(), plan) {
+    let mut ffmpeg = match start(&converter, &input, output.path(), plan, jobs.holds) {
         Ok(ffmpeg) => ffmpeg,
         Err(err) => {
             tracing::debug!(why = %crate::logsafe::kind(&err), "could not start ffmpeg to convert a video");
@@ -418,15 +260,12 @@ async fn run_with(
     };
     let first = Progress::default().percent(length);
     tell(Event::Progress(first));
-    let watch = Watch {
-        length,
-        limit,
-        stall: jobs.stall,
-    };
+    let watch = Watch { length, limit };
+    let stall = jobs.holds.stall(jobs.stall);
     let followed = tokio::select! {
         biased;
         _ = &mut stop => None,
-        followed = follow(&mut ffmpeg, watch, jobs, first, &tell) => Some(followed),
+        followed = follow(&mut ffmpeg, watch, stall, first, &tell) => Some(followed),
     };
     let ended = match followed {
         Some(Followed::Ended(succeeded)) => succeeded,
@@ -452,7 +291,7 @@ async fn run_with(
         tracing::debug!("ffmpeg could not convert a video");
         return tell(Event::Failed);
     }
-    let checked = tokio::task::spawn_blocking(move || {
+    let checked = spawn_blocking(move || {
         let size = h264_movie(output.path());
         (output, size)
     })
@@ -479,9 +318,15 @@ fn open_file(path: &Path) -> Option<fs::File> {
     file.metadata().ok()?.is_file().then_some(file)
 }
 
-/// Starts ffmpeg on `input`: no shell, nothing to read, its progress on a pipe to here,
-/// its errors nowhere, in a process group of its own.
-fn start(converter: &Converter, input: &Path, output: &Path, plan: Plan) -> io::Result<Group> {
+/// Starts ffmpeg on `input`: nothing to read, its progress on a pipe to here, its errors
+/// nowhere, held with the app by `holds`.
+fn start(
+    converter: &Converter,
+    input: &Path,
+    output: &Path,
+    plan: Plan,
+    holds: &'static Holds,
+) -> io::Result<Group> {
     let mut command = std::process::Command::new(&converter.program);
     #[cfg(test)]
     if let Some(script) = &converter.script {
@@ -492,7 +337,7 @@ fn start(converter: &Converter, input: &Path, output: &Path, plan: Plan) -> io::
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    Group::spawn(command)
+    Group::spawn_held_by(command, holds)
 }
 
 /// What ffmpeg is watched for while it converts.
@@ -502,8 +347,6 @@ struct Watch {
     length: Option<Duration>,
     /// The most bytes it may write.
     limit: u64,
-    /// How long it may get no further.
-    stall: Duration,
 }
 
 /// How following ffmpeg ended.
@@ -519,35 +362,29 @@ enum Followed {
 
 /// Reads ffmpeg's progress until it ends, telling the share done whenever it changes
 /// from what was told last (`told`), and waits for its end; or stops following it when
-/// it writes more than it may, or gets no further for too long (a while the app was
-/// stopped not counted: `jobs`, which also stop ffmpeg with the app meanwhile).
+/// it writes more than it may, or gets no further for too long (`stall`).
 async fn follow(
     ffmpeg: &mut Group,
     watch: Watch,
-    jobs: &Jobs,
+    mut stall: Stall,
     mut told: Option<u8>,
     tell: &impl Fn(Event),
 ) -> Followed {
-    let out = ffmpeg.take_stdout();
-    let held = jobs.holding(ffmpeg);
-    if let Some(mut out) = out {
+    if let Some(mut out) = ffmpeg.take_stdout() {
         let mut progress = Progress::default();
         let mut seen = (progress.done, progress.size);
-        let mut deadline = Instant::now() + watch.stall;
         let mut line = Vec::new();
         let mut chunk = [0; 4096];
         loop {
-            // Until ffmpeg closes it: it has ended, or is about to.
-            let read = match rt::timeout_at(deadline, out.read(&mut chunk)).await {
-                Ok(Ok(read @ 1..)) => read,
-                Ok(_) => break,
-                Err(_) => match jobs.excused(deadline) {
-                    Some(later) => {
-                        deadline = later;
-                        continue;
-                    }
-                    None => return Followed::Stalled,
+            let read = tokio::select! {
+                // What it said counts before the time does.
+                biased;
+                read = out.read(&mut chunk) => match read {
+                    Ok(read @ 1..) => read,
+                    // It closed its output: it has ended, or is about to.
+                    _ => break,
                 },
+                () = stall.over() => return Followed::Stalled,
             };
             for &byte in &chunk[..read] {
                 if byte != b'\n' {
@@ -563,7 +400,7 @@ async fn follow(
                     // It says how far it got also when it got no further.
                     if (progress.done, progress.size) != seen {
                         seen = (progress.done, progress.size);
-                        deadline = Instant::now() + watch.stall;
+                        stall.renew();
                     }
                     let now = progress.percent(watch.length);
                     if now != told {
@@ -575,17 +412,11 @@ async fn follow(
             }
         }
     }
-    // It is waited for now: no longer stopped with the app.
-    drop(held);
-    let mut deadline = Instant::now() + watch.stall;
-    loop {
-        match rt::timeout_at(deadline, ffmpeg.wait()).await {
-            Ok(status) => return Followed::Ended(status.is_ok_and(|status| status.success())),
-            Err(_) => match jobs.excused(deadline) {
-                Some(later) => deadline = later,
-                None => return Followed::Stalled,
-            },
-        }
+    stall.renew();
+    tokio::select! {
+        biased;
+        ended = ffmpeg.wait() => Followed::Ended(ended.is_ok_and(|status| status.success())),
+        () = stall.over() => Followed::Stalled,
     }
 }
 
@@ -600,6 +431,7 @@ fn h264_movie(path: &Path) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::{Ready, ready};
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
@@ -607,11 +439,10 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::child::testing::{WAIT, alive, becomes, ended, notes_its_number, number, reaped};
     use crate::movie::Hdr;
     use crate::movie::tests::iphone_mov;
     use crate::upload::tests::Scratch;
-
-    const WAIT: Duration = Duration::from_secs(60);
 
     /// A request to look at `input`, with no limit to speak of, and what stops it.
     fn asked(id: u64, input: PathBuf, name: &str) -> (Request, oneshot::Sender<()>) {
@@ -663,55 +494,25 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// Stands in for looking for ffmpeg, and finds this.
+    fn finds(
+        found: Result<Converter, Found>,
+    ) -> impl FnOnce() -> Ready<Result<Converter, Found>> + Send {
+        move || ready(found)
+    }
+
+    /// Stands in for looking for ffmpeg where nobody should.
+    fn not_looked_for() -> Ready<Result<Converter, Found>> {
+        panic!("ffmpeg is not looked for")
+    }
+
     /// A stand-in for ffmpeg called `name`: a shell script that notes its process number
     /// in `dir` (in `{name}.pid`), then does `body` (`$out` is the file it is to write).
     fn fake(dir: &Scratch, name: &str, body: &str) -> Converter {
-        let at = dir.0.display();
-        let script = format!(
-            "for last; do :; done\nout=${{last#file:}}\n\
-             echo $$ > '{at}/{name}.new' && mv '{at}/{name}.new' '{at}/{name}.pid'\n{body}\n"
-        );
+        let noted = notes_its_number(&dir.0.join(format!("{name}.pid")));
+        let script = format!("for last; do :; done\nout=${{last#file:}}\n{noted}\n{body}\n");
         let script = dir.file(&format!("{name}.sh"), script.as_bytes());
         Converter::for_test(script, false)
-    }
-
-    async fn number(path: &Path) -> libc::pid_t {
-        let wait = async {
-            loop {
-                if let Ok(text) = fs::read_to_string(path)
-                    && let Ok(number) = text.trim().parse()
-                {
-                    return number;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(WAIT, wait)
-            .await
-            .expect("the program started")
-    }
-
-    /// Waited for: nothing of it is left.
-    fn reaped(pid: libc::pid_t) -> bool {
-        !Path::new(&format!("/proc/{pid}")).exists()
-    }
-
-    /// Whether a process runs: it is there and not a zombie waiting to be reaped.
-    fn alive(pid: libc::pid_t) -> bool {
-        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-            stat.rsplit_once(')')
-                .and_then(|(_, rest)| rest.trim_start().chars().next())
-                .is_some_and(|state| !matches!(state, 'Z' | 'X'))
-        })
-    }
-
-    async fn stops_running(pid: libc::pid_t) -> bool {
-        let wait = async {
-            while alive(pid) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(WAIT, wait).await.is_ok()
     }
 
     #[tokio::test]
@@ -769,7 +570,7 @@ mod tests {
         // SAFETY: a plain system call on a string that ends in a zero.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         // Turns of its own: the tests run at once.
-        static OWN: Jobs = Jobs::new(STALL);
+        static OWN: Jobs = Jobs::new(STALL, &PROGRAMS);
         let (news, mut answers) = unbounded_channel();
         let inputs = [
             (1, h264),
@@ -779,10 +580,7 @@ mod tests {
         ];
         for (id, input) in inputs {
             let (request, _stop) = asked(id, input, "x.mp4");
-            run_with(request, dir.clone(), news.clone(), &OWN, || {
-                panic!("ffmpeg is not looked for")
-            })
-            .await;
+            run_with(request, dir.clone(), news.clone(), &OWN, not_looked_for).await;
             assert!(matches!(
                 events(&mut answers, id).await[..],
                 [Event::Unchanged]
@@ -790,7 +588,7 @@ mod tests {
         }
         for (id, found) in [(4, Found::NoFfmpeg), (5, Found::NoH264)] {
             let (request, _stop) = asked(id, hevc.clone(), "IMG_0042.mp4");
-            run_with(request, dir.clone(), news.clone(), &OWN, move || Err(found)).await;
+            run_with(request, dir.clone(), news.clone(), &OWN, finds(Err(found))).await;
             let seen = events(&mut answers, id).await;
             assert!(
                 matches!(seen[..], [Event::Found(told), Event::Unchanged] if told == found),
@@ -813,12 +611,16 @@ mod tests {
                         echo out_time_ms=7500000; echo progress=end";
         let body = format!("{progress}\ncat '{}' > \"$out\"", made.display());
         let converter = fake(&scratch, "ffmpeg", &body);
-        static OWN: Jobs = Jobs::new(STALL);
+        static OWN: Jobs = Jobs::new(STALL, &PROGRAMS);
         let (news, mut answers) = unbounded_channel();
         let (request, _stop) = asked(1, hevc.clone(), "IMG_0042.mp4");
-        run_with(request, dir.clone(), news.clone(), &OWN, move || {
-            Ok(converter)
-        })
+        run_with(
+            request,
+            dir.clone(),
+            news.clone(),
+            &OWN,
+            finds(Ok(converter)),
+        )
         .await;
         let seen = events(&mut answers, 1).await;
         let [
@@ -848,9 +650,13 @@ mod tests {
         ] {
             let converter = fake(&scratch, "ffmpeg", &body);
             let (request, _stop) = asked(id, hevc.clone(), "IMG_0042.mp4");
-            run_with(request, dir.clone(), news.clone(), &OWN, move || {
-                Ok(converter)
-            })
+            run_with(
+                request,
+                dir.clone(),
+                news.clone(),
+                &OWN,
+                finds(Ok(converter)),
+            )
             .await;
             let seen = events(&mut answers, id).await;
             assert!(matches!(seen.last(), Some(Event::Failed)), "{id}: {seen:?}");
@@ -859,10 +665,7 @@ mod tests {
         // ffmpeg could not be started.
         let missing = Converter::new(scratch.0.join("no-such-ffmpeg"), true);
         let (request, _stop) = asked(5, hevc.clone(), "IMG_0042.mp4");
-        run_with(request, dir.clone(), news.clone(), &OWN, move || {
-            Ok(missing)
-        })
-        .await;
+        run_with(request, dir.clone(), news.clone(), &OWN, finds(Ok(missing))).await;
         let seen = events(&mut answers, 5).await;
         assert!(matches!(seen.last(), Some(Event::Failed)), "{seen:?}");
         assert!(folders(&dir).is_empty());
@@ -877,9 +680,13 @@ mod tests {
             let converter = fake(&scratch, "ffmpeg", &body);
             let (mut request, _stop) = asked(id, hevc.clone(), "IMG_0042.mp4");
             request.limit = limit;
-            run_with(request, dir.clone(), news.clone(), &OWN, move || {
-                Ok(converter)
-            })
+            run_with(
+                request,
+                dir.clone(),
+                news.clone(),
+                &OWN,
+                finds(Ok(converter)),
+            )
             .await;
             let seen = events(&mut answers, id).await;
             match seen.last() {
@@ -894,7 +701,7 @@ mod tests {
 
     #[tokio::test]
     async fn ffmpeg_writing_more_than_can_be_sent_is_stopped_at_once() {
-        static OWN: Jobs = Jobs::new(STALL);
+        static OWN: Jobs = Jobs::new(STALL, &PROGRAMS);
         let scratch = Scratch::new("transcode-too-large");
         let dir = scratch.0.join("run");
         let hevc = scratch.file("IMG_0042.MOV", &iphone_mov(b"hvc1", true));
@@ -911,9 +718,13 @@ mod tests {
         let (news, mut answers) = unbounded_channel();
         let (mut request, _stop) = asked(1, hevc, "IMG_0042.mp4");
         request.limit = 1000;
-        let task = tokio::spawn(run_with(request, dir.clone(), news, &OWN, move || {
-            Ok(converter)
-        }));
+        let task = tokio::spawn(run_with(
+            request,
+            dir.clone(),
+            news,
+            &OWN,
+            finds(Ok(converter)),
+        ));
         let pid = number(&scratch.0.join("ffmpeg.pid")).await;
         let seen = events(&mut answers, 1).await;
         assert!(
@@ -930,7 +741,7 @@ mod tests {
         );
         task.await.unwrap();
         assert!(reaped(pid), "ffmpeg was killed and waited for");
-        assert!(stops_running(number(&child).await).await);
+        assert!(ended(number(&child).await).await);
         assert!(folders(&dir).is_empty());
         assert_eq!(OWN.turn.available_permits(), 1);
     }
@@ -938,11 +749,10 @@ mod tests {
     #[tokio::test]
     async fn ffmpeg_that_gets_no_further_is_stopped() {
         // A short while to get no further in, for the test.
-        static OWN: Jobs = Jobs::new(Duration::from_secs(1));
+        static OWN: Jobs = Jobs::new(Duration::from_secs(1), &PROGRAMS);
         let scratch = Scratch::new("transcode-stall");
         let dir = scratch.0.join("run");
         let hevc = scratch.file("IMG_0042.MOV", &iphone_mov(b"hvc1", true));
-        let made = scratch.file("made.mp4", &iphone_mov(b"avc1", false));
         let (news, mut answers) = unbounded_channel();
         for (id, body) in [
             // Silent.
@@ -967,7 +777,7 @@ mod tests {
                 dir.clone(),
                 news.clone(),
                 &OWN,
-                move || Ok(converter),
+                finds(Ok(converter)),
             ));
             let pid = number(&scratch.0.join(format!("{name}.pid"))).await;
             let seen = events(&mut answers, id).await;
@@ -977,70 +787,68 @@ mod tests {
             assert!(folders(&dir).is_empty());
             assert_eq!(OWN.turn.available_permits(), 1);
         }
-        // Slow, longer than that in all, but always a little further: converted.
-        let body = format!(
-            "for t in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do \
-             echo out_time_us=${{t}}00000; echo progress=continue; sleep 0.1; done\n\
-             echo progress=end\ncat '{}' > \"$out\"",
-            made.display()
-        );
-        let converter = fake(&scratch, "ffmpeg4", &body);
-        let (request, _stop) = asked(4, hevc, "IMG_0042.mp4");
-        run_with(request, dir.clone(), news, &OWN, move || Ok(converter)).await;
-        let seen = events(&mut answers, 4).await;
-        assert!(matches!(seen.last(), Some(Event::Done(_))), "{seen:?}");
     }
 
-    /// Whether a process is stopped (by a signal), and not just waiting.
-    fn stopped(pid: libc::pid_t) -> bool {
-        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-            stat.rsplit_once(')')
-                .and_then(|(_, rest)| rest.trim_start().chars().next())
-                .is_some_and(|state| state == 'T')
-        })
-    }
-
-    async fn becomes_stopped(pid: libc::pid_t, wanted: bool) -> bool {
-        let wait = async {
-            while stopped(pid) != wanted {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(WAIT, wait).await.is_ok()
-    }
-
-    /// While the app is stopped (Ctrl-Z), so is the ffmpeg converting, which the
-    /// terminal's stop does not reach (a process group of its own); that while does
-    /// not count as getting no further. It goes on when the app is back.
+    /// The time is the one since it got further last: this one takes longer in all.
     #[tokio::test]
-    async fn ffmpeg_stops_with_the_app_and_goes_on_when_it_is_back() {
-        // A short while to get no further in, for the test.
-        static OWN: Jobs = Jobs::new(Duration::from_secs(1));
-        let scratch = Scratch::new("transcode-hold");
+    async fn ffmpeg_that_is_slow_but_always_gets_a_little_further_is_waited_for() {
+        static OWN: Jobs = Jobs::new(Duration::from_secs(3), &PROGRAMS);
+        let scratch = Scratch::new("transcode-slow");
         let dir = scratch.0.join("run");
         let hevc = scratch.file("IMG_0042.MOV", &iphone_mov(b"hvc1", true));
         let made = scratch.file("made.mp4", &iphone_mov(b"avc1", false));
-        let end = scratch.0.join("end");
-        // Always a little further, until it is told to end.
         let body = format!(
-            "t=1; while [ ! -e '{end}' ]; do echo out_time_us=${{t}}00000; \
-             echo progress=continue; t=$((t+1)); sleep 0.05; done\n\
-             echo progress=end\ncat '{made}' > \"$out\"",
-            end = end.display(),
-            made = made.display()
+            "t=1; while [ $t -le 35 ]; do \
+             echo out_time_us=${{t}}00000; echo progress=continue; t=$((t+1)); sleep 0.1; done\n\
+             echo progress=end\ncat '{}' > \"$out\"",
+            made.display()
         );
         let converter = fake(&scratch, "ffmpeg", &body);
         let (news, mut answers) = unbounded_channel();
         let (request, _stop) = asked(1, hevc, "IMG_0042.mp4");
-        let task = tokio::spawn(run_with(request, dir.clone(), news, &OWN, move || {
-            Ok(converter)
-        }));
+        run_with(request, dir, news, &OWN, finds(Ok(converter))).await;
+        let seen = events(&mut answers, 1).await;
+        assert!(matches!(seen.last(), Some(Event::Done(_))), "{seen:?}");
+    }
+
+    /// Converts with an ffmpeg that does `body` until the file `$end` is there, stops the
+    /// app (Ctrl-Z) `meanwhile`, and lets ffmpeg come to its end once the app is back. It
+    /// may get no further for `stall`.
+    async fn stopped_with_the_app(
+        name: &str,
+        body: &str,
+        stall: Duration,
+        meanwhile: Duration,
+    ) -> Vec<Event> {
+        let holds: &'static Holds = Box::leak(Box::new(Holds::new()));
+        let jobs: &'static Jobs = Box::leak(Box::new(Jobs::new(stall, holds)));
+        let scratch = Scratch::new(name);
+        let hevc = scratch.file("IMG_0042.MOV", &iphone_mov(b"hvc1", true));
+        let made = scratch.file("made.mp4", &iphone_mov(b"avc1", false));
+        let end = scratch.0.join("end");
+        let busy = scratch.0.join("busy");
+        let body = format!(
+            "end='{}'\nbusy='{}'\n{body}\ncat '{}' > \"$out\"",
+            end.display(),
+            busy.display(),
+            made.display()
+        );
+        let converter = fake(&scratch, "ffmpeg", &body);
+        let (news, mut answers) = unbounded_channel();
+        let (request, _stop) = asked(1, hevc, "IMG_0042.mp4");
+        let dir = scratch.0.join("run");
+        let task = tokio::spawn(run_with(request, dir, news, jobs, finds(Ok(converter))));
         let pid = number(&scratch.0.join("ffmpeg.pid")).await;
-        OWN.hold(true);
-        assert!(becomes_stopped(pid, true).await);
-        // Longer than it may get no further: it is not taken for stuck.
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        assert!(stopped(pid));
+        while !busy.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // For what it said (or that it says no more) to be read; were it not by then, the
+        // test would only see less.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        holds.hold(true);
+        assert!(becomes(pid, |state| state == Some('T')).await, "it stopped");
+        fs::write(&end, b"").unwrap();
+        tokio::time::sleep(meanwhile).await;
         while let Ok(update) = answers.try_recv() {
             assert!(
                 matches!(update.event, Event::Found(_) | Event::Progress(_)),
@@ -1048,41 +856,39 @@ mod tests {
                 update.event
             );
         }
-        OWN.hold(false);
-        assert!(becomes_stopped(pid, false).await);
-        fs::write(&end, b"").unwrap();
+        holds.hold(false);
         let seen = events(&mut answers, 1).await;
-        assert!(matches!(seen.last(), Some(Event::Done(_))), "{seen:?}");
         task.await.unwrap();
         assert!(reaped(pid));
-        assert_eq!(OWN.turn.available_permits(), 1);
+        assert_eq!(jobs.turn.available_permits(), 1);
+        seen
     }
 
-    /// A while the app was stopped (Ctrl-Z) does not count: ffmpeg gets the whole
-    /// while to go further from the app's return, not from what it did last.
-    #[test]
-    fn the_while_the_app_was_stopped_does_not_count() {
-        static OWN: Jobs = Jobs::new(Duration::from_secs(10));
-        // ffmpeg got further a second ago, and not since.
-        let last = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
-        let deadline = last + Duration::from_secs(10);
-        assert_eq!(OWN.excused(deadline), None);
-        // While the app is stopped, never stuck.
-        OWN.hold(true);
-        let later = OWN.excused(deadline).unwrap();
-        assert!(later > deadline);
-        // Back: the whole while from then.
-        OWN.hold(false);
-        let back = OWN.excused(deadline).unwrap();
-        assert!(back > deadline);
-        assert!(back <= Instant::now() + Duration::from_secs(10));
-        // That while passed with nothing new: stuck.
-        assert_eq!(OWN.excused(back), None);
+    /// While the app is stopped, so is the ffmpeg converting, and that does not count as
+    /// getting no further, however long it is.
+    #[tokio::test]
+    async fn ffmpeg_stops_with_the_app_and_goes_on_when_it_is_back() {
+        // Always a little further.
+        let body = "t=1; while [ ! -e \"$end\" ]; do echo out_time_us=${t}00000; \
+                    echo progress=continue; t=$((t+1)); : > \"$busy\"; sleep 0.05; done\n\
+                    echo progress=end";
+        let stall = Duration::from_secs(4);
+        let seen = stopped_with_the_app("transcode-hold", body, stall, stall * 5 / 4).await;
+        assert!(matches!(seen.last(), Some(Event::Done(_))), "{seen:?}");
+    }
+
+    /// Also one that has closed its output and works on.
+    #[tokio::test]
+    async fn ffmpeg_that_said_its_last_word_still_stops_with_the_app() {
+        let body = "echo progress=end\nexec >&-\n: > \"$busy\"\n\
+                    while [ ! -e \"$end\" ]; do sleep 0.05; done";
+        let seen = stopped_with_the_app("transcode-hold-late", body, STALL, Duration::ZERO).await;
+        assert!(matches!(seen.last(), Some(Event::Done(_))), "{seen:?}");
     }
 
     #[tokio::test]
     async fn one_video_is_looked_at_at_a_time() {
-        static OWN: Jobs = Jobs::new(STALL);
+        static OWN: Jobs = Jobs::new(STALL, &PROGRAMS);
         let scratch = Scratch::new("transcode-looks");
         let dir = scratch.0.join("run");
         let h264 = scratch.file("clip.mov", &iphone_mov(b"avc1", true));
@@ -1090,13 +896,15 @@ mod tests {
         // Another job looks.
         let looking = OWN.looks.acquire().await.unwrap();
         let (request, _stop) = asked(1, h264.clone(), "x.mp4");
-        let first = tokio::spawn(run_with(request, dir.clone(), news.clone(), &OWN, || {
-            panic!("ffmpeg is not looked for")
-        }));
+        let first = tokio::spawn(run_with(
+            request,
+            dir.clone(),
+            news.clone(),
+            &OWN,
+            not_looked_for,
+        ));
         let (request, stop) = asked(2, h264, "x.mp4");
-        let second = tokio::spawn(run_with(request, dir.clone(), news, &OWN, || {
-            panic!("ffmpeg is not looked for")
-        }));
+        let second = tokio::spawn(run_with(request, dir.clone(), news, &OWN, not_looked_for));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(answers.is_empty(), "both wait for their turn to look");
         // One stopped while it waits leaves the line; the other looks once it may.
@@ -1119,7 +927,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_job_told_to_stop_as_its_turn_comes_starts_no_ffmpeg() {
-        static OWN: Jobs = Jobs::new(STALL);
+        static OWN: Jobs = Jobs::new(STALL, &PROGRAMS);
         let scratch = Scratch::new("transcode-stop-at-turn");
         let dir = scratch.0.join("run");
         let hevc = scratch.file("IMG_0042.MOV", &iphone_mov(b"hvc1", true));
@@ -1128,9 +936,13 @@ mod tests {
         let converting = OWN.turn.acquire().await.unwrap();
         let (news, mut answers) = unbounded_channel();
         let (request, stop) = asked(1, hevc, "IMG_0042.mp4");
-        let task = tokio::spawn(run_with(request, dir.clone(), news, &OWN, move || {
-            Ok(converter)
-        }));
+        let task = tokio::spawn(run_with(
+            request,
+            dir.clone(),
+            news,
+            &OWN,
+            finds(Ok(converter)),
+        ));
         assert!(matches!(next(&mut answers).await, Event::Found(_)));
         assert!(matches!(next(&mut answers).await, Event::Waiting));
         // Its chip taken off as the turn comes.
@@ -1153,7 +965,7 @@ mod tests {
         let hevc = scratch.file("IMG_0042.MOV", &iphone_mov(b"hvc1", true));
         let child = scratch.0.join("child");
         let pid_file = scratch.0.join("ffmpeg.pid");
-        static OWN: Jobs = Jobs::new(STALL);
+        static OWN: Jobs = Jobs::new(STALL, &PROGRAMS);
         let body = format!(
             "echo out_time_us=1000000; echo progress=continue\nsleep 60 &\necho $! > '{}'\nwait",
             child.display()
@@ -1164,7 +976,7 @@ mod tests {
             let converter = fake(&scratch, "ffmpeg", &body);
             let (news, mut answers) = unbounded_channel();
             let (request, stop) = asked(1, hevc.clone(), "IMG_0042.mp4");
-            let job = run_with(request, dir.clone(), news, &OWN, move || Ok(converter));
+            let job = run_with(request, dir.clone(), news, &OWN, finds(Ok(converter)));
             let task = tokio::spawn(job);
             let pid = number(&pid_file).await;
             let started = number(&child).await;
@@ -1180,7 +992,7 @@ mod tests {
             assert!(matches!(seen.last(), Some(Event::Stopped)), "{seen:?}");
             task.await.unwrap();
             assert!(reaped(pid), "ffmpeg was killed and waited for");
-            assert!(stops_running(started).await, "what it started is gone too");
+            assert!(ended(started).await, "what it started is gone too");
             assert!(folders(&dir).is_empty(), "its file is removed");
         }
 
@@ -1189,13 +1001,17 @@ mod tests {
         let (news, _answers) = unbounded_channel();
         let (request, _stop) = asked(2, hevc, "IMG_0042.mp4");
         let _ = fs::remove_file(&pid_file);
-        let task = tokio::spawn(run_with(request, dir.clone(), news, &OWN, move || {
-            Ok(converter)
-        }));
+        let task = tokio::spawn(run_with(
+            request,
+            dir.clone(),
+            news,
+            &OWN,
+            finds(Ok(converter)),
+        ));
         let pid = number(&pid_file).await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert!(stops_running(pid).await, "ffmpeg is killed");
+        assert!(ended(pid).await, "ffmpeg is killed");
         assert!(folders(&dir).is_empty());
         // And its turn with it.
         assert_eq!(OWN.turn.available_permits(), 1);
@@ -1212,7 +1028,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_video_is_converted_at_a_time_and_a_waiting_one_stops_cleanly() {
-        static OWN: Jobs = Jobs::new(STALL);
+        static OWN: Jobs = Jobs::new(STALL, &PROGRAMS);
         let scratch = Scratch::new("transcode-turns");
         let dir = scratch.0.join("run");
         let hevc = scratch.file("IMG_0042.MOV", &iphone_mov(b"hvc1", true));
@@ -1224,9 +1040,13 @@ mod tests {
             let converter = fake(&scratch, &name, body);
             let (news, answers) = unbounded_channel();
             let (request, stop) = asked(id, hevc.clone(), "IMG_0042.mp4");
-            let task = tokio::spawn(run_with(request, dir.clone(), news, &OWN, move || {
-                Ok(converter)
-            }));
+            let task = tokio::spawn(run_with(
+                request,
+                dir.clone(),
+                news,
+                &OWN,
+                finds(Ok(converter)),
+            ));
             (task, answers, stop)
         };
 
@@ -1291,7 +1111,7 @@ mod tests {
         };
         let listing = String::from_utf8_lossy(&encoders.stdout);
         for encoder in ["libx265", "libx264"] {
-            if !lists(&listing, encoder) {
+            if !crate::transcode::lists(&listing, encoder) {
                 eprintln!("skipped: ffmpeg here has no {encoder}");
                 return false;
             }

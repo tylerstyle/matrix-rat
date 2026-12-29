@@ -1717,11 +1717,9 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 // the programs run for a message (transcribing, translating) and the
                 // summary command, whose time waits meanwhile.
                 crate::child::hold_programs(true);
-                crate::transcode::hold(true);
                 crate::audio::hold_programs(true);
                 let suspended = suspend(&mut terminal);
                 crate::audio::hold_programs(false);
-                crate::transcode::hold(false);
                 crate::child::hold_programs(false);
                 suspended?;
                 app.terminal_is_back();
