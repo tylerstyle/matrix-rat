@@ -17,6 +17,8 @@ mod commands;
 mod complete;
 mod composer;
 mod crash;
+#[cfg(test)]
+mod decided;
 mod details;
 mod devices;
 mod direct_retry;

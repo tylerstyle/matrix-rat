@@ -125,17 +125,17 @@ impl Probes for Machine {
 }
 
 /// An app with an account, its rooms and its worker, and what it asked of that.
-struct Seat {
-    app: App,
+pub(super) struct Seat {
+    pub(super) app: App,
     terminal: Terminal<TestBackend>,
-    commands: UnboundedReceiver<MatrixCmd>,
-    _clock: GivenClock,
+    pub(super) commands: UnboundedReceiver<MatrixCmd>,
+    pub(super) clock: GivenClock,
 }
 
 const BESIDE: &str = "!beside:example.org";
 
 /// The messages of the open room: one of each kind that an action asks for.
-fn messages() -> Vec<Message> {
+pub(super) fn messages() -> Vec<Message> {
     let mut messages = samples::messages();
     let mut code = messages[1].clone();
     code.id = "$code:example.org".into();
@@ -158,9 +158,22 @@ fn messages() -> Vec<Message> {
     messages
 }
 
+/// The rooms, as the worker tells them.
+pub(super) fn rooms() -> MatrixEvent {
+    MatrixEvent::Rooms(vec![
+        samples::room("!above:example.org", "Above", RoomCategory::Room),
+        samples::room(ROOM, "Lunch", RoomCategory::Room),
+        samples::room(BESIDE, "Beside", RoomCategory::Room),
+    ])
+}
+
 impl Seat {
+    pub(super) fn new() -> Self {
+        Self::of_size(100, 30)
+    }
+
     /// The second of three rooms is open, with messages in it, and none is selected.
-    fn new() -> Self {
+    pub(super) fn of_size(width: u16, height: u16) -> Self {
         let clock = GivenClock::start();
         let (handle, commands) = MatrixHandle::for_test();
         let mut app = super::random::demo();
@@ -176,11 +189,7 @@ impl Seat {
         app.sync = Some(SyncStatus::Synced);
         app.user_id = Some(ME.to_owned());
         app.rooms.clear();
-        app.on_matrix(MatrixEvent::Rooms(vec![
-            samples::room("!above:example.org", "Above", RoomCategory::Room),
-            samples::room(ROOM, "Lunch", RoomCategory::Room),
-            samples::room(BESIDE, "Beside", RoomCategory::Room),
-        ]));
+        app.on_matrix(rooms());
         for room in &mut app.rooms {
             room.power.can_pin = true;
         }
@@ -188,9 +197,9 @@ impl Seat {
         app.open_room(at.expect("the room is in the list"));
         let mut seat = Self {
             app,
-            terminal: Terminal::new(TestBackend::new(100, 30)).unwrap(),
+            terminal: Terminal::new(TestBackend::new(width, height)).unwrap(),
             commands,
-            _clock: clock,
+            clock,
         };
         seat.say(messages());
         seat.app.set_focus(Pane::Composer);
@@ -198,7 +207,7 @@ impl Seat {
     }
 
     /// The worker tells what the open room holds.
-    fn say(&mut self, messages: Vec<Message>) {
+    pub(super) fn say(&mut self, messages: Vec<Message>) {
         let event = MatrixEvent::Timeline {
             room_id: self.app.room_id().expect("an open room"),
             generation: self.app.generation,
@@ -214,8 +223,13 @@ impl Seat {
         &mut self.app.rooms[self.app.active]
     }
 
+    /// What was on the screen when it was looked at last.
+    pub(super) fn text(&self) -> String {
+        self.terminal.backend().to_string()
+    }
+
     /// What is on the screen, without the words of a toast, and what the settings say.
-    fn seen(&mut self) -> (Buffer, Vec<String>) {
+    pub(super) fn seen(&mut self) -> (Buffer, Vec<String>) {
         self.app.toast = None;
         self.terminal
             .draw(|frame| crate::ui::draw(frame, &mut self.app))
@@ -259,10 +273,10 @@ impl Seat {
 }
 
 /// What it is called, and what makes it so while the room is open.
-type Situation = (&'static str, fn(&mut Seat));
+pub(super) type Situation = (&'static str, fn(&mut Seat));
 
 /// What can be the case when an action is carried out.
-const SITUATIONS: &[Situation] = &[
+pub(super) const SITUATIONS: &[Situation] = &[
     ("nothing special", |_| {}),
     ("the room list has the focus", |seat| {
         seat.app.set_focus(Pane::Sidebar);
@@ -367,7 +381,7 @@ const SITUATIONS: &[Situation] = &[
 ];
 
 /// More messages than [`Seat::new`] has, the line "new" and the day among them.
-const SELECTED: usize = 14;
+pub(super) const SELECTED: usize = 14;
 
 /// What the action is about: where it first does something, and in which situation.
 fn found_out(action: Action) -> Option<(About, &'static str)> {
