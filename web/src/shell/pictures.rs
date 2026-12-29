@@ -286,29 +286,55 @@ impl Shell {
         }
     }
 
-    /// Keeps the data of a picture that moves, lets go of what had to make room for it, and
-    /// tells the app of both.
+    /// Changes which pictures that move have their data kept. `change` says whose data had to
+    /// go for it: those stand still on the page from here on, and the app hears of it.
+    pub(super) fn change_anims(
+        self: &Rc<Self>,
+        change: impl FnOnce(&mut bitmaps::BitmapStore) -> Vec<u64>,
+    ) {
+        let Ok(mut store) = self.bitmaps.try_borrow_mut() else {
+            return;
+        };
+        let gone = change(&mut store);
+        self.show_anims_still(&gone, &mut store);
+        drop(store);
+        if !gone.is_empty() {
+            self.run(Work::BrowserAnimEvicted(gone));
+        }
+    }
+
+    /// The browser could not play the data of a picture that moves. (The app hears of it by
+    /// the work that brought it, [`Work::AnimLoadFailed`].)
+    pub(super) fn drop_failed_anim(&self, anim_id: u64) {
+        if let Ok(mut store) = self.bitmaps.try_borrow_mut() {
+            store.remove_anim_blob(anim_id);
+            self.show_anims_still(&[anim_id], &mut store);
+        }
+    }
+
+    /// Their data is no longer in `store`: the still picture takes the place of each.
+    fn show_anims_still(&self, anim_ids: &[u64], store: &mut bitmaps::BitmapStore) {
+        if !anim_ids.is_empty()
+            && let Ok(mut pictures) = self.pictures.try_borrow_mut()
+        {
+            pictures.release_anim_ids(anim_ids, store);
+        }
+    }
+
+    /// Keeps the data of a picture that moves, and tells the app whether there was room.
     pub(super) fn keep_anim_blob(
         self: &Rc<Self>,
         anim_id: u64,
         blob: web_sys::Blob,
         byte_len: usize,
     ) {
-        let outcome = if let Ok(mut store) = self.bitmaps.try_borrow_mut() {
+        let mut stored = false;
+        self.change_anims(|store| {
             let outcome = store.insert_anim_blob(anim_id, blob, byte_len);
-            if !outcome.evicted.is_empty()
-                && let Ok(mut pictures) = self.pictures.try_borrow_mut()
-            {
-                pictures.release_anim_ids(&outcome.evicted, &mut store);
-            }
-            outcome
-        } else {
-            bitmaps::AnimInsertOutcome::default()
-        };
-        if !outcome.evicted.is_empty() {
-            self.run(Work::BrowserAnimEvicted(outcome.evicted));
-        }
-        self.run(if outcome.stored {
+            stored = outcome.stored;
+            outcome.evicted
+        });
+        self.run(if stored {
             Work::BrowserAnimStored(anim_id)
         } else {
             Work::BrowserAnimNoRoom(anim_id)

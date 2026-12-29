@@ -6,6 +6,7 @@ import { consoleLines, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { evalInWorker, send } from "./driver/devtools.mjs";
 import { GRID, Page } from "./driver/page.mjs";
 import { afterStart, isSyncedScreen, putAwayOffers } from "./driver/login.mjs";
+import { WORKER_INSTALLING } from "./driver/installing.mjs";
 
 // Notifications through the active service worker (step 18 part 2):
 // 1) Message in another room calls registration.showNotification with terminal title/body,
@@ -1566,38 +1567,7 @@ export async function sessionNotifications({ homeserver, page, read, synced }) {
     // WorkerPending path (Android Chrome first visit while sw.js is installing):
     // waits on navigator.serviceWorker.ready and delivers through showNotification instead of
     // dropping or falling back to throwing new Notification.
-    const pendingScript = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
-      source: `(() => {
-        window.__pendingShown = [];
-        window.__pendingThrows = 0;
-        let resolveReady = null;
-        const readyPromise = new Promise((r) => { resolveReady = r; });
-        const installingReg = Object.create(ServiceWorkerRegistration.prototype);
-        Object.defineProperty(installingReg, "active", { configurable: true, get: () => null });
-        Object.defineProperty(installingReg, "installing", { configurable: true, get: () => null });
-        Object.defineProperty(installingReg, "waiting", { configurable: true, get: () => null });
-        installingReg.update = () => Promise.resolve();
-        installingReg.addEventListener = () => {};
-        const activeReg = Object.create(ServiceWorkerRegistration.prototype);
-        Object.defineProperty(activeReg, "active", { configurable: true, get: () => ({ state: "activated" }) });
-        activeReg.showNotification = (title, options) => {
-          window.__pendingShown.push({ title, options });
-          return Promise.resolve();
-        };
-        activeReg.getNotifications = () => Promise.resolve([]);
-        window.__resolveSwReady = () => { if (resolveReady) resolveReady(activeReg); return true; };
-        Object.defineProperty(ServiceWorkerContainer.prototype, "controller", { configurable: true, get: () => null });
-        Object.defineProperty(ServiceWorkerContainer.prototype, "ready", { configurable: true, get: () => readyPromise });
-        ServiceWorkerContainer.prototype.register = () => Promise.resolve(installingReg);
-        function ThrowingNotification() {
-          window.__pendingThrows++;
-          throw new TypeError("Illegal constructor");
-        }
-        ThrowingNotification.permission = "granted";
-        ThrowingNotification.requestPermission = () => Promise.resolve("granted");
-        window.Notification = ThrowingNotification;
-      })();`,
-    });
+    const pendingScript = await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: WORKER_INSTALLING });
     try {
       await page.navigate(sessionUrl);
       await page.waitFor(synced, "synced with pending serviceWorker.ready", 60000);

@@ -29,6 +29,7 @@ import {
 import { listeners } from "./smoke/listeners.mjs";
 import { session } from "./smoke/session.mjs";
 import { oauth, oldLogins, sessionEnd } from "./smoke/logins.mjs";
+import { lateNotice } from "./smoke/late-notice.mjs";
 import { avatars } from "./smoke/avatars.mjs";
 import { playback, voice } from "./smoke/voice-messages.mjs";
 import { video, videoPoster } from "./smoke/video.mjs";
@@ -179,6 +180,7 @@ if (part("browser-crash-safety")) await browserCrashSafety();
 
 // The end of a session: a freeze, a logout, and what the other tabs do.
 if (sessionUrl && part("session-end")) await sessionEnd();
+if (sessionUrl && part("session-end")) await lateNotice();
 else if (part("session-end")) info("session-end needs a session page URL: skipped");
 
 // A tab that the browser froze, and that wakes.
