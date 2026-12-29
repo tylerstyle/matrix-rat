@@ -6,45 +6,49 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::*;
 use crate::app::question::About;
 use crate::catching::CatchForm;
-use crate::complete::{Member, MentionKind, MentionMark};
-use crate::devices::{ExportForm, ImportForm, KeysPopup, Rename, SessionsPopup, SignOut};
+use crate::devices::{
+    ExportForm, ImportForm, KeysPopup, KeysStage, Rename, SessionStage, SessionsPopup, SignOut,
+};
 use crate::grant::{Grant, Step};
-use crate::manage::{BanPrompt, Confirm, InfoPopup, InfoRow, OnTop, PreviewButton, RoleChooser};
+use crate::input::InputEvent;
+use crate::manage::{
+    BanPrompt, Confirm, InfoPopup, InfoRow, OnTop, PreviewButton, SettingSubview, Stage as NewStage,
+};
 use crate::matrix::{
     EmoteCatalog, EmotePack, MatrixCmd, MatrixHandle, RoomDetails, RoomSettingsPower, StickerItem,
     UserMatch,
 };
 use crate::modal::{
-    EmojiPicker, IgnoredUsersPopup, LoginForm, Pick, PinnedPopup, PollFormPopup, PollVotePopup,
-    ReasonConfirmPopup, RecoveryForm, SettingsMenu, StickerPicker, ThreadsPopup,
+    EmojiPicker, IgnoredUsersPopup, LoginForm, Pick, PollFormPopup, PollFormSlot,
+    ReasonConfirmPopup, RecoveryForm, ReportForm, SettingsMenu, StickerPicker, ThreadsPopup,
 };
-use crate::model::{Message, PollAnswer, PollInfo, RoomKind, ThreadInfo};
+use crate::model::{RoomKind, ThreadInfo};
 use crate::palette::{Category, ForwardTarget, Palette, Pick as RoomPick, PickItem};
-use crate::people::UserInfoPopup;
-use crate::person::{Own, Person};
-use crate::saved::SavedPopup;
+use crate::people::{OwnProfilePopup, UserInfoPopup};
+use crate::saved::{RemindForm, SavedPopup, Stage as SavedStage};
+use crate::ui::hit::HitId;
 use crate::verify::VerifyPopup;
 
-fn demo() -> (App, UnboundedReceiver<MatrixCmd>) {
+pub(super) fn demo() -> (App, UnboundedReceiver<MatrixCmd>) {
     let mut app = App::demo();
     let (handle, commands) = MatrixHandle::for_test();
     app.matrix = Some(handle);
     (app, commands)
 }
 
-fn edit(app: &mut App, text: &str, cursor: usize) {
+pub(super) fn edit(app: &mut App, text: &str, cursor: usize) {
     app.on_event(InputEvent::Edit {
         text: text.to_owned(),
         cursor,
     });
 }
 
-fn shell(app: &mut App, command: ShellCommand) {
+pub(super) fn shell(app: &mut App, command: ShellCommand) {
     app.on_event(InputEvent::Shell(command));
 }
 
 /// The typing notices sent since the last look; anything else sent is forgotten.
-fn typing(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<bool> {
+pub(super) fn typing(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<bool> {
     std::iter::from_fn(|| commands.try_recv().ok())
         .filter_map(|command| match command {
             MatrixCmd::Typing { typing, .. } => Some(typing),
@@ -53,7 +57,7 @@ fn typing(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<bool> {
         .collect()
 }
 
-fn sent(commands: &mut UnboundedReceiver<MatrixCmd>) -> usize {
+pub(super) fn sent(commands: &mut UnboundedReceiver<MatrixCmd>) -> usize {
     std::iter::from_fn(|| commands.try_recv().ok())
         .filter(|command| matches!(command, MatrixCmd::Send { .. }))
         .count()
@@ -99,7 +103,7 @@ const USERNAME: TextKind = TextKind::Line(LineKind::Username);
 const PROSE: TextKind = TextKind::Line(LineKind::Prose);
 const NAME: TextKind = TextKind::Line(LineKind::Name);
 const IDENT: TextKind = TextKind::Line(LineKind::Identifier);
-const LOGIN_PW: TextKind = TextKind::ACCOUNT_PASSWORD;
+pub(super) const LOGIN_PW: TextKind = TextKind::ACCOUNT_PASSWORD;
 const ONEOFF_PW: TextKind = TextKind::PASSPHRASE;
 const RECOVERY: TextKind = TextKind::RECOVERY_KEY;
 
@@ -117,13 +121,13 @@ struct Case {
     hook: Option<fn(&App) -> bool>,
 }
 
-fn secret(text: &str) -> LineEdit {
+pub(super) fn secret(text: &str) -> LineEdit {
     let mut field = LineEdit::secret();
     field.set(text);
     field
 }
 
-fn info(app: &mut App) -> &mut InfoPopup {
+pub(super) fn info(app: &mut App) -> &mut InfoPopup {
     if !matches!(app.modal, Some(Modal::RoomInfo(_))) {
         app.modal = Some(Modal::RoomInfo(Box::new(InfoPopup::new(
             "!room:example.org",
@@ -145,7 +149,7 @@ fn new_popup(app: &mut App, stage: NewStage) -> &mut NewPopup {
     }
 }
 
-fn login(slot: usize) -> LoginForm {
+pub(super) fn login(slot: usize) -> LoginForm {
     let mut form = LoginForm::new(None);
     form.homeserver.set("example.org");
     form.username.set("al");
@@ -163,7 +167,7 @@ fn own_profile(app: &mut App, slot: usize) {
     app.modal = Some(Modal::OwnProfile(form));
 }
 
-fn keys(stage: KeysStage) -> Option<Modal> {
+pub(super) fn keys(stage: KeysStage) -> Option<Modal> {
     Some(Modal::Keys(Box::new(KeysPopup { stage, focus: None })))
 }
 
@@ -1463,326 +1467,6 @@ fn a_paste_of_nothing_leaves_what_was_said_of_the_last_try() {
     assert!(wrong.is_empty(), "the error is gone: {wrong:#?}");
 }
 
-/// The popups and states without a text field in focus, and the help and the
-/// picture viewer: no target, and an edit or Submit there does nothing.
-#[test]
-fn no_target_behind_popups_without_a_field_nor_the_help_and_the_viewer() {
-    let menu = || {
-        crate::menu::Menu::new(
-            crate::menu::Target::Room {
-                id: "!room:example.org".into(),
-                kind: RoomKind::Room,
-            },
-            "Room",
-            vec![crate::menu::Item {
-                label: "Mark as read".into(),
-                hint: String::new(),
-                run: None,
-                confirm: None,
-            }],
-            crate::menu::Anchor::at(0, 0),
-        )
-        .unwrap()
-    };
-    let poll = PollInfo {
-        question: "Lunch?".into(),
-        max_selections: 1,
-        answers: vec![PollAnswer {
-            id: "a".into(),
-            text: "Pizza".into(),
-            votes: 0,
-            own: false,
-        }],
-        ..PollInfo::default()
-    };
-    let message = Message {
-        id: "m".into(),
-        body: "hello".into(),
-        ..Message::default()
-    };
-    let mut role_chooser = InfoPopup::new("!room:example.org", "Room", RoomKind::Room);
-    role_chooser.on_top = OnTop::Roles(RoleChooser::new(
-        &Person::from_member(&crate::matrix::RoomMember::default(), true),
-        Own {
-            creator: true,
-            level: 100,
-            admins: 1,
-        },
-    ));
-    let mut addresses = InfoPopup::new("!room:example.org", "Room", RoomKind::Room);
-    addresses.on_top = OnTop::Page(SettingSubview::Addresses {
-        input: LineEdit::new(),
-        focus: 0,
-        selected: 0,
-        error: None,
-        notice: None,
-    });
-    let mut busy = login(0);
-    busy.busy = Some("Logging in…".into());
-    let mut report = ReportForm::new(
-        "!room:example.org".into(),
-        "$event:example.org".into(),
-        None,
-        "Bob".into(),
-        false,
-    );
-    report.focus = ReportForm::REASON + 1;
-    let mut confirm = ReasonConfirmPopup::ban(
-        "!room:example.org".into(),
-        "@bob:example.org".into(),
-        "Bob".into(),
-    );
-    confirm.focus = 1;
-    let mut verify_typing = VerifyPopup::set_up();
-    verify_typing.password = Some(secret("pw"));
-    let popups = [
-        ("menu", Modal::Menu(menu())),
-        (
-            "keybinds",
-            Modal::Keybinds(crate::keymap::Editor::new(&crate::keymap::Keymap::default())),
-        ),
-        (
-            "poll vote",
-            Modal::PollVote(PollVotePopup::from_poll(
-                "!room:example.org".into(),
-                "$poll:example.org".into(),
-                &poll,
-            )),
-        ),
-        (
-            "pinned",
-            Modal::Pinned(PinnedPopup::open(
-                "!room:example.org".into(),
-                "Room".into(),
-                true,
-            )),
-        ),
-        (
-            "details",
-            Modal::Details(Box::new(crate::details::DetailsPopup::new(
-                &message, true, true, 1,
-            ))),
-        ),
-        (
-            "verify without a field",
-            Modal::Verify(VerifyPopup::status()),
-        ),
-        // The field is there but has not the focus (a button has).
-        ("verify on a button", Modal::Verify(verify_typing)),
-        ("settings", Modal::Settings(SettingsMenu::default())),
-        ("busy login", Modal::Login(busy)),
-        ("report on a button", Modal::Report(report)),
-        ("confirm on a button", Modal::ReasonConfirm(confirm)),
-        ("role chooser", Modal::RoomInfo(Box::new(role_chooser))),
-        (
-            "addresses not editable",
-            Modal::RoomInfo(Box::new(addresses)),
-        ),
-        ("saved list", Modal::Saved(SavedPopup::list())),
-        ("sessions list", Modal::Sessions(Box::default())),
-        (
-            "a device being added",
-            Modal::Sessions(Box::new(SessionsPopup {
-                stage: SessionStage::Grant(Box::new(Grant::new(Some(1), Step::Keys))),
-                ..SessionsPopup::default()
-            })),
-        ),
-        (
-            "key status",
-            Modal::Keys(Box::new(KeysPopup {
-                stage: KeysStage::Status,
-                focus: None,
-            })),
-        ),
-        (
-            "new: choose",
-            Modal::New(Box::new(NewPopup::new(NewStage::Choose))),
-        ),
-    ];
-    let nothing = |app: &mut App, what: &str| {
-        assert_eq!(app.text_focus(), None, "{what}");
-        let before = format!("{:?}", app.modal);
-        app.dirty = false;
-        edit(app, "typed", 5);
-        assert!(!app.dirty, "{what}");
-        assert!(app.composer.is_empty(), "{what}");
-        shell(app, ShellCommand::Submit);
-        assert_eq!(format!("{:?}", app.modal), before, "{what}");
-    };
-    for (what, popup) in popups {
-        let (mut app, _commands) = demo();
-        app.modal = Some(popup);
-        nothing(&mut app, what);
-    }
-    // Those opened the way the user opens them.
-    let (mut app, _commands) = demo();
-    app.perform(Action::Doctor);
-    assert!(matches!(app.modal, Some(Modal::Doctor(_))));
-    nothing(&mut app, "doctor");
-    let (mut app, _commands) = demo();
-    app.focus = Pane::Timeline;
-    app.timeline.selected = Some(0);
-    app.perform(Action::ArchiveRoom);
-    assert!(matches!(app.modal, Some(Modal::Collect(_))));
-    nothing(&mut app, "collect");
-    // The help and the viewer cover the composer.
-    let (mut app, _commands) = demo();
-    app.help_open = true;
-    nothing(&mut app, "help");
-    let (mut app, _commands) = demo();
-    app.images.open_viewer(&crate::model::ImageInfo {
-        key: crate::model::DEMO_IMAGE.to_owned(),
-        source: crate::model::ImageSource::Demo,
-        name: "photo.png".to_owned(),
-        caption: None,
-        dimensions: Some((10, 10)),
-        size: Some(10),
-        mime: None,
-        sticker: false,
-        blurhash: None,
-        animated: None,
-    });
-    nothing(&mut app, "viewer");
-}
-
-/// Autocorrect before or after a pill keeps it; a change over it makes it look for
-/// its text again, as typing over it does.
-#[test]
-fn a_composer_edit_is_one_splice_that_the_pills_follow() {
-    let (mut app, _commands) = demo();
-    app.composer.set_text("hi Alice how");
-    app.complete.marks = vec![MentionMark {
-        kind: MentionKind::User {
-            label: "Alice".into(),
-            user_id: "@alice:example.org".into(),
-        },
-        at: Some(3),
-    }];
-    edit(&mut app, "hello Alice how", 5);
-    assert_eq!(
-        (app.composer.text(), app.composer.cursor()),
-        ("hello Alice how", 5)
-    );
-    assert_eq!(app.complete.marks[0].at, Some(6));
-    edit(&mut app, "hello Alice, how are you", 24);
-    assert_eq!(app.complete.marks[0].at, Some(6));
-    edit(&mut app, "hello Alicia, how are you", 12);
-    assert_eq!(app.complete.marks[0].at, None);
-    assert_eq!(app.composer.text(), "hello Alicia, how are you");
-}
-
-#[test]
-fn the_splice_is_the_common_start_and_end() {
-    assert_eq!(splice("hello", "hello"), (5, 5, 5));
-    assert_eq!(splice("", "abc"), (0, 0, 3));
-    assert_eq!(splice("abc", ""), (0, 3, 0));
-    assert_eq!(splice("hi Alice", "hello Alice"), (1, 2, 5));
-    // A repeated letter: the start is taken first, so the end is what is left.
-    assert_eq!(splice("aa", "aaa"), (2, 2, 3));
-    // Never inside a character: é and è share their first byte.
-    assert_eq!(splice("é", "è"), (0, 2, 2));
-    assert_eq!(splice("xé", "xè"), (1, 3, 3));
-    assert_eq!(splice("éx", "èx"), (0, 2, 2));
-}
-
-#[test]
-fn a_composer_edit_types_the_notice_but_an_empty_one_does_nothing() {
-    let (mut app, mut commands) = demo();
-    edit(&mut app, "hello", 5);
-    assert_eq!(typing(&mut commands), [true]);
-    // The same text and caret again: nothing at all, though a notice would be due.
-    app.typing_sent = None;
-    app.dirty = false;
-    edit(&mut app, "hello", 5);
-    assert!(typing(&mut commands).is_empty());
-    assert!(!app.dirty);
-    // Only the caret: drawn again, but no notice.
-    edit(&mut app, "hello", 2);
-    assert!(typing(&mut commands).is_empty());
-    assert!(app.dirty);
-    assert_eq!(app.composer.cursor(), 2);
-    // Typed on, and emptied: the notice, then its end.
-    edit(&mut app, "he-llo", 3);
-    assert_eq!(typing(&mut commands), [true]);
-    edit(&mut app, "", 0);
-    assert_eq!(typing(&mut commands), [false]);
-}
-
-#[test]
-fn an_edited_path_is_text_not_an_attachment() {
-    let scratch = crate::upload::tests::Scratch::new("text-field-edit");
-    let file = scratch.file("notes.txt", b"hello");
-    let path = file.display().to_string();
-    let (mut app, _commands) = demo();
-    edit(&mut app, &path, path.len());
-    assert_eq!(app.composer.text(), path);
-    assert!(app.attachments().is_empty());
-    // Pasted, the same path is a file.
-    app.composer.take();
-    app.on_event(InputEvent::Paste(path.clone()));
-    assert_eq!(app.attachments().len(), 1);
-}
-
-#[test]
-fn an_edit_from_the_messages_takes_the_focus_to_the_composer() {
-    let (mut app, _commands) = demo();
-    app.focus = Pane::Timeline;
-    app.timeline.selected = Some(0);
-    let focus = app.text_focus().unwrap();
-    assert_eq!(focus.kind(), TextKind::Composer);
-    assert!(!focus.focused());
-    // Nothing changed: the focus stays.
-    edit(&mut app, "", 0);
-    assert_eq!(app.focus, Pane::Timeline);
-    edit(&mut app, "x", 1);
-    assert_eq!(app.focus, Pane::Composer);
-    assert_eq!(app.timeline.selected, None);
-    assert_eq!(app.composer.text(), "x");
-    assert!(app.text_focus().unwrap().focused());
-}
-
-#[test]
-fn a_composer_edit_opens_the_completion_as_typing_does() {
-    let (mut app, _commands) = demo();
-    let room_id = app.rooms[0].id.clone();
-    app.on_room_members(
-        room_id,
-        vec![Member {
-            user_id: "@alice:example.org".into(),
-            display_name: "Alice".into(),
-        }],
-        true,
-    );
-    edit(&mut app, "hi @Ali", 7);
-    assert!(app.complete.active.is_some());
-}
-
-/// The caret comes from our own shell, but nothing from outside may panic.
-#[test]
-fn the_caret_is_clamped() {
-    let (mut app, _commands) = demo();
-    // Line breaks as a paste's, a tab as typed; past the end: at the end.
-    edit(&mut app, "a\r\nb\tc", 99);
-    assert_eq!(
-        (app.composer.text(), app.composer.cursor()),
-        ("a\nb    c", 8)
-    );
-    // Inside é: before it.
-    edit(&mut app, "héllo", 2);
-    assert_eq!((app.composer.text(), app.composer.cursor()), ("héllo", 1));
-    // A line target alike.
-    app.focus = Pane::Sidebar;
-    edit(&mut app, "héllo", 99);
-    assert_eq!(
-        (app.sidebar.filter.as_str(), app.sidebar.filter.cursor()),
-        ("héllo", 6)
-    );
-    edit(&mut app, "héllo", 2);
-    assert_eq!(app.sidebar.filter.cursor(), 1);
-    edit(&mut app, "two\nlines", 4);
-    assert_eq!(app.sidebar.filter.as_str(), "two lines");
-}
-
 #[test]
 fn submit_sends_or_does_what_enter_does() {
     // The composer: the Send action.
@@ -1816,13 +1500,13 @@ fn submit_sends_or_does_what_enter_does() {
 /// bar's `Ctrl` and `Alt` are the app's, the shell keeps them in step), or as a click
 /// on the bar the engine drew. Both go through `App::press_bar_key`.
 #[derive(Debug, Clone, Copy)]
-enum Via {
+pub(super) enum Via {
     Shell,
     Click,
 }
 
 /// The demo on a phone in the browser, with the key bar.
-fn phone() -> (App, UnboundedReceiver<MatrixCmd>) {
+pub(super) fn phone() -> (App, UnboundedReceiver<MatrixCmd>) {
     let (mut app, commands) = demo();
     app.set_platform(crate::platform::Platform::Browser);
     app.set_key_bar(true);
@@ -1830,7 +1514,7 @@ fn phone() -> (App, UnboundedReceiver<MatrixCmd>) {
 }
 
 /// A press of `key` on the key bar, the way `via` says.
-fn bar(app: &mut App, key: crate::keybar::BarKey, via: Via) {
+pub(super) fn bar(app: &mut App, key: crate::keybar::BarKey, via: Via) {
     match via {
         Via::Shell => {
             // What `Shell::press_bar_key` does with a tap on the bar.
@@ -1845,237 +1529,6 @@ fn bar(app: &mut App, key: crate::keybar::BarKey, via: Via) {
                 .rect_of(crate::ui::hit::HitId::KeyBar(key))
                 .unwrap_or_else(|| panic!("{key:?} on the bar"));
             press(app, crate::input::MouseButton::Left, (rect.x, rect.y));
-        }
-    }
-}
-
-/// The edits of a message sent since the last look; anything else sent is forgotten.
-fn edits(commands: &mut UnboundedReceiver<MatrixCmd>) -> usize {
-    std::iter::from_fn(|| commands.try_recv().ok())
-        .filter(|command| matches!(command, MatrixCmd::Edit { .. }))
-        .count()
-}
-
-/// In the message box the key bar's `↵` does what the phone keyboard's Enter does there
-/// (Settings → Enter on phones): a line break at the caret by default, a send when the
-/// setting says so. `Alt` then `↵` is a line break either way, and a keyboard's own
-/// Enter still sends.
-#[test]
-fn the_bars_enter_in_the_message_box_follows_enter_on_phones() {
-    use crate::config::PhoneEnter;
-    use crate::keybar::{BarKey, LatchState};
-
-    for via in [Via::Shell, Via::Click] {
-        // New line (the default): a line break where the caret is, nothing sent.
-        let (mut app, mut commands) = phone();
-        assert!(!app.phone_enter_sends());
-        edit(&mut app, "hello world", 5);
-        bar(&mut app, BarKey::Enter, via);
-        assert_eq!(
-            (app.composer.text(), app.composer.cursor()),
-            ("hello\n world", 6),
-            "{via:?}"
-        );
-        assert_eq!(app.focus, Pane::Composer, "{via:?}");
-        assert_eq!(sent(&mut commands), 0, "{via:?}");
-        // Alt then ↵: a line break as well, and Alt is spent.
-        bar(&mut app, BarKey::Alt, via);
-        bar(&mut app, BarKey::Enter, via);
-        assert_eq!(
-            (app.composer.text(), app.composer.cursor()),
-            ("hello\n\n world", 7),
-            "{via:?}"
-        );
-        assert_eq!(app.key_bar_latch().alt, LatchState::Off, "{via:?}");
-        assert_eq!(sent(&mut commands), 0, "{via:?}");
-        // A keyboard's Enter is not the bar's: it sends, as ever.
-        app.on_event(InputEvent::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )));
-        assert_eq!(sent(&mut commands), 1, "{via:?}");
-        assert!(app.composer.is_empty(), "{via:?}");
-
-        // Send: ↵ sends, and Alt then ↵ is still a line break.
-        app.phone_enter = PhoneEnter::Send;
-        edit(&mut app, "ab", 1);
-        bar(&mut app, BarKey::Alt, via);
-        bar(&mut app, BarKey::Enter, via);
-        assert_eq!(app.composer.text(), "a\nb", "{via:?}");
-        assert_eq!(sent(&mut commands), 0, "{via:?}");
-        bar(&mut app, BarKey::Enter, via);
-        assert_eq!(sent(&mut commands), 1, "{via:?}");
-        assert!(app.composer.is_empty(), "{via:?}");
-        assert_eq!(app.focus, Pane::Composer, "{via:?}");
-    }
-}
-
-/// `Ctrl` then `↵` is Ctrl-Enter, whatever "Enter on phones" says. Bound to Send here
-/// as well as Enter, it sends where `↵` alone breaks the line; with the default keys it
-/// is bound to nothing in the message box, and does nothing.
-#[test]
-fn ctrl_then_the_bars_enter_is_ctrl_enter() {
-    use crate::keybar::{BarKey, LatchState};
-
-    let config = crate::config::Config::parse(
-        r#"
-            [keys.composer]
-            send = ["enter", "ctrl-enter"]
-            "#,
-    )
-    .unwrap();
-    for via in [Via::Shell, Via::Click] {
-        let (mut app, mut commands) = phone();
-        app.keymap = crate::keymap::Keymap::from_config(&config).0;
-        edit(&mut app, "ab", 2);
-        bar(&mut app, BarKey::Enter, via);
-        assert_eq!(app.composer.text(), "ab\n", "{via:?}");
-        assert_eq!(sent(&mut commands), 0, "{via:?}");
-        bar(&mut app, BarKey::Ctrl, via);
-        bar(&mut app, BarKey::Enter, via);
-        assert_eq!(sent(&mut commands), 1, "{via:?}");
-        assert!(app.composer.is_empty(), "{via:?}");
-        assert_eq!(app.key_bar_latch().ctrl, LatchState::Off, "{via:?}");
-
-        let (mut app, mut commands) = phone();
-        edit(&mut app, "ab", 2);
-        bar(&mut app, BarKey::Ctrl, via);
-        bar(&mut app, BarKey::Enter, via);
-        assert_eq!(app.composer.text(), "ab", "{via:?}");
-        assert_eq!(sent(&mut commands), 0, "{via:?}");
-        assert_eq!(app.key_bar_latch().ctrl, LatchState::Off, "{via:?}");
-    }
-}
-
-/// With the completion open in the message box the key bar's `↵` takes the one chosen,
-/// as Enter does, under either setting: nothing is sent and the line does not break.
-#[test]
-fn the_bars_enter_takes_the_completion_under_either_setting() {
-    use crate::config::PhoneEnter;
-    use crate::keybar::BarKey;
-
-    for phone_enter in PhoneEnter::ALL {
-        for via in [Via::Shell, Via::Click] {
-            let (mut app, mut commands) = phone();
-            app.phone_enter = phone_enter;
-            let room_id = app.rooms[0].id.clone();
-            app.on_room_members(
-                room_id,
-                vec![Member {
-                    user_id: "@alice:example.org".into(),
-                    display_name: "Alice".into(),
-                }],
-                true,
-            );
-            edit(&mut app, "hi @Ali", 7);
-            assert!(app.complete.active.is_some());
-            bar(&mut app, BarKey::Enter, via);
-            let case = format!("{phone_enter:?} {via:?}");
-            assert!(app.complete.active.is_none(), "{case}");
-            assert_eq!(app.composer.text(), "hi Alice ", "{case}");
-            assert_eq!(sent(&mut commands), 0, "{case}");
-        }
-    }
-}
-
-/// Saving an edit is what Enter does while editing: the key bar's `↵` breaks the line
-/// by default, and saves the edit when "Enter on phones" says send.
-#[test]
-fn the_bars_enter_saves_an_edit_only_when_enter_on_phones_sends() {
-    use crate::app::ComposeMode;
-    use crate::config::PhoneEnter;
-    use crate::keybar::BarKey;
-    use crate::model::ItemRef;
-
-    for via in [Via::Shell, Via::Click] {
-        let (mut app, mut commands) = phone();
-        let room = app.open_index().expect("a room is open");
-        let own = app.rooms[room]
-            .messages
-            .iter()
-            .rposition(Message::editable)
-            .expect("a message of our own");
-        app.rooms[room].messages[own].item = Some(ItemRef::Event("$own".into()));
-        app.perform(Action::EditLast);
-        assert_eq!(app.compose_mode, ComposeMode::Edit(own));
-        edit(&mut app, "fixed", 5);
-        bar(&mut app, BarKey::Enter, via);
-        assert_eq!(app.composer.text(), "fixed\n", "{via:?}");
-        assert_eq!(app.compose_mode, ComposeMode::Edit(own), "{via:?}");
-        assert_eq!(edits(&mut commands), 0, "{via:?}");
-        app.phone_enter = PhoneEnter::Send;
-        bar(&mut app, BarKey::Enter, via);
-        assert_eq!(edits(&mut commands), 1, "{via:?}");
-        assert_eq!(app.compose_mode, ComposeMode::Normal, "{via:?}");
-    }
-}
-
-/// Everywhere else the key bar's `↵` is Enter, under either setting: a Settings row
-/// changes (Enter on phones itself), the room list opens a room, a message gets a
-/// reply, and a popup's one-line fields step on and log in.
-#[test]
-fn elsewhere_the_bars_enter_is_enter() {
-    use crate::app::ComposeMode;
-    use crate::config::PhoneEnter;
-    use crate::keybar::BarKey;
-    use crate::modal::Setting;
-    use crate::platform::Platform;
-
-    for via in [Via::Shell, Via::Click] {
-        let (mut app, _commands) = phone();
-        app.modal = Some(Modal::Settings(SettingsMenu::select_on(
-            Setting::PhoneEnter,
-            false,
-            Platform::Browser,
-        )));
-        bar(&mut app, BarKey::Enter, via);
-        assert!(app.phone_enter_sends(), "{via:?}");
-        bar(&mut app, BarKey::Enter, via);
-        assert!(!app.phone_enter_sends(), "{via:?}");
-        assert!(matches!(app.modal, Some(Modal::Settings(_))), "{via:?}");
-
-        for phone_enter in PhoneEnter::ALL {
-            let case = format!("{phone_enter:?} {via:?}");
-            // The room list: the room under its cursor opens.
-            let (mut app, mut commands) = phone();
-            app.phone_enter = phone_enter;
-            app.focus = Pane::Sidebar;
-            edit(&mut app, "design", 6);
-            let want = app.cursor_room().unwrap();
-            assert_ne!(Some(want), app.open_index());
-            bar(&mut app, BarKey::Enter, via);
-            assert_eq!(app.open_index(), Some(want), "{case}");
-            assert_eq!(app.focus, Pane::Composer, "{case}");
-            assert_eq!(sent(&mut commands), 0, "{case}");
-
-            // A message: a reply to it, the draft kept.
-            let (mut app, mut commands) = phone();
-            app.phone_enter = phone_enter;
-            app.composer.set_text("draft");
-            app.perform(Action::SelectOlder);
-            assert_eq!(app.focus, Pane::Timeline);
-            let selected = app.timeline.selected.expect("a message selected");
-            bar(&mut app, BarKey::Enter, via);
-            assert_eq!(app.compose_mode, ComposeMode::Reply(selected), "{case}");
-            assert_eq!(app.composer.text(), "draft", "{case}");
-            assert_eq!(sent(&mut commands), 0, "{case}");
-
-            // A popup's one-line fields: on to the next one, and the last one logs in.
-            let (mut app, mut commands) = phone();
-            app.phone_enter = phone_enter;
-            app.modal = Some(Modal::Login(login(0)));
-            bar(&mut app, BarKey::Enter, via);
-            assert_eq!(app.text_focus().unwrap().label(), "Username", "{case}");
-            app.modal = Some(Modal::Login(login(2)));
-            bar(&mut app, BarKey::Enter, via);
-            assert!(
-                matches!(&app.modal, Some(Modal::Login(form)) if form.busy.is_some()),
-                "{case}"
-            );
-            let logins = std::iter::from_fn(|| commands.try_recv().ok())
-                .filter(|command| matches!(command, MatrixCmd::LoginPassword { .. }))
-                .count();
-            assert_eq!(logins, 1, "{case}");
         }
     }
 }
@@ -2191,26 +1644,6 @@ fn palette_opens_as_its_key_does() {
     app.modal = Some(Modal::Login(login(0)));
     shell(&mut app, ShellCommand::Palette);
     assert!(matches!(app.modal, Some(Modal::Login(_))));
-}
-
-#[test]
-fn debug_never_shows_the_text() {
-    let (mut app, _commands) = demo();
-    app.composer.set_text("my private draft");
-    let shown = format!("{:?}", app.text_focus().unwrap());
-    assert!(
-        shown.contains("16 bytes") && !shown.contains("private"),
-        "{shown}"
-    );
-    app.modal = Some(Modal::Login(login(2)));
-    edit(&mut app, "hunter2", 7);
-    let shown = format!("{:?}", app.text_focus().unwrap());
-    // Not even its length.
-    assert!(
-        shown.contains("<redacted>") && !shown.contains("hunter2"),
-        "{shown}"
-    );
-    assert!(!shown.contains('7'), "{shown}");
 }
 
 /// Draws `app` once at `width` x `height`, for its hit map.
@@ -2820,98 +2253,6 @@ fn submit_enabled_tracks_when_submit_acts() {
 }
 
 #[test]
-fn paste_target_debug_omits_room_id() {
-    let (mut app, _commands) = demo();
-    app.set_platform(crate::platform::Platform::Browser);
-    app.set_key_bar(true);
-    let secret_room = "!secret_room_id_999:example.org";
-    app.rooms[0].id = secret_room.to_owned();
-    app.focus = Pane::Composer;
-    let target = app.current_paste_target().expect("composer paste target");
-    let dbg = format!("{target:?}");
-    assert!(
-        !dbg.contains(secret_room),
-        "PasteTarget Debug must never contain room_id: {dbg}"
-    );
-    assert!(dbg.contains("has_room: true"), "{dbg}");
-}
-
-#[test]
-fn auto_focus_enabled_only_for_keyboard_first_and_inline_edit_targets() {
-    // Composer and Sidebar room filter never auto-focus.
-    let (mut app, _commands) = demo();
-    app.focus = Pane::Composer;
-    assert!(!app.text_focus().unwrap().auto_focus());
-    app.focus = Pane::Sidebar;
-    assert!(!app.text_focus().unwrap().auto_focus());
-
-    // Search and GlobalSearch auto-focus.
-    app.focus = Pane::Timeline;
-    app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
-    app.perform(Action::Search);
-    assert!(app.text_focus().unwrap().auto_focus());
-    app.modal = Some(Modal::GlobalSearch(
-        crate::app::global_search::GlobalSearch::new(1),
-    ));
-    assert!(app.text_focus().unwrap().auto_focus());
-
-    // InfoEdit and DownloadDir auto-focus.
-    let (mut app, _commands) = demo();
-    info(&mut app).on_top = OnTop::Field(InfoRow::Topic, LineEdit::from("old"));
-    assert!(app.text_focus().unwrap().auto_focus());
-
-    let (mut app, _commands) = demo();
-    let mut menu = SettingsMenu::select_on(
-        crate::modal::Setting::DownloadDir,
-        false,
-        crate::platform::Platform::Terminal,
-    );
-    menu.editing = Some(LineEdit::from("~/Down"));
-    app.modal = Some(Modal::Settings(menu));
-    assert!(app.text_focus().unwrap().auto_focus());
-
-    // Check every case in `cases()`: PaletteQuery, SearchQuery, GlobalSearchQuery,
-    // InfoEdit, and Settings DownloadDir auto-focus; Composer, Sidebar filter,
-    // RoomInfo filter, Login, Recovery, Emoji, Verify, New, PollForm, etc. are false.
-    for case in cases() {
-        let (mut app, _commands) = demo();
-        (case.setup)(&mut app);
-        let focus = app.text_focus().unwrap_or_else(|| panic!("{}", case.label));
-        let expected = matches!(
-            &app.modal,
-            Some(Modal::Palette(_) | Modal::Search(_) | Modal::GlobalSearch(_))
-        ) || matches!(
-            &app.modal,
-            Some(Modal::Settings(menu)) if menu.editing.is_some()
-        ) || matches!(
-            &app.modal,
-            Some(Modal::RoomInfo(info)) if info.on_top.field().is_some()
-        );
-        assert_eq!(
-            focus.auto_focus(),
-            expected,
-            "auto_focus mismatch for {}: {:?}",
-            case.label,
-            focus
-        );
-    }
-}
-
-#[test]
-fn account_password_uia_fields_use_login_password() {
-    let (mut app, _commands) = demo();
-    let mut form = crate::recovery::SetUpForm::new(false, false);
-    form.step = crate::recovery::SetUpStep::Password {
-        field: secret("pw"),
-        rejected: false,
-    };
-    app.modal = keys(KeysStage::SetUp(form));
-    let focus = app.text_focus().expect("KeysStage::SetUp password");
-    assert_eq!(focus.kind(), LOGIN_PW);
-    assert_eq!(focus.label(), "Password");
-}
-
-#[test]
 fn active_text_and_cursor_matches_checks_text_and_caret_without_copying() {
     let (mut app, _commands) = demo();
     app.on_event(InputEvent::Edit {
@@ -3143,46 +2484,6 @@ fn room_filter_auto_focus_tracks_explicit_activation() {
 }
 
 #[test]
-fn login_edit_line_clears_error_when_text_changes() {
-    let mut app = App::demo();
-    let mut form = crate::modal::LoginForm::new(None);
-    form.set_attempt_error("Bad homeserver".to_owned());
-    app.modal = Some(Modal::Login(form));
-    let target = LineTarget::Input(InputTarget::Login(0));
-    // Editing to the existing value ("matrix.org") does not change the field.
-    let _ = app.edit_line(target, "matrix.org", 10);
-    assert!(matches!(
-        &app.modal,
-        Some(Modal::Login(form)) if form.error.as_deref() == Some("Bad homeserver")
-    ));
-    // Changing the text clears the stale attempt error.
-    let _ = app.edit_line(target, "example.org", 11);
-    match &app.modal {
-        Some(Modal::Login(form)) => assert_eq!(form.error, None),
-        other => panic!("expected login modal: {other:?}"),
-    }
-
-    // NeedLogin and blocked errors stay visible while editing.
-    app.modal = Some(Modal::Login(crate::modal::LoginForm::new(Some(
-        "Session ended".to_owned(),
-    ))));
-    let _ = app.edit_line(target, "example.org", 11);
-    assert!(matches!(
-        &app.modal,
-        Some(Modal::Login(form)) if form.error.as_deref() == Some("Session ended")
-    ));
-    app.modal = Some(Modal::Login(crate::modal::LoginForm::blocked(
-        crate::matrix::Hold::Keyring,
-        "Keyring locked".to_owned(),
-    )));
-    let _ = app.edit_line(target, "example.org", 11);
-    assert!(matches!(
-        &app.modal,
-        Some(Modal::Login(form)) if form.error.as_deref() == Some("Keyring locked")
-    ));
-}
-
-#[test]
 fn is_text_hit_matches_poll_add_answer_only() {
     let mut app = App::demo();
     let form = crate::modal::PollFormPopup::create("!room:example.org".into(), "");
@@ -3225,4 +2526,65 @@ fn is_text_hit_matches_poll_add_answer_only() {
     assert!(!app.is_text_hit(2, 1));
     assert!(!app.is_text_hit(2, 2));
     assert!(!app.is_text_hit(2, 3));
+}
+
+#[test]
+fn auto_focus_enabled_only_for_keyboard_first_and_inline_edit_targets() {
+    // Composer and Sidebar room filter never auto-focus.
+    let (mut app, _commands) = demo();
+    app.focus = Pane::Composer;
+    assert!(!app.text_focus().unwrap().auto_focus());
+    app.focus = Pane::Sidebar;
+    assert!(!app.text_focus().unwrap().auto_focus());
+
+    // Search and GlobalSearch auto-focus.
+    app.focus = Pane::Timeline;
+    app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
+    app.perform(Action::Search);
+    assert!(app.text_focus().unwrap().auto_focus());
+    app.modal = Some(Modal::GlobalSearch(
+        crate::app::global_search::GlobalSearch::new(1),
+    ));
+    assert!(app.text_focus().unwrap().auto_focus());
+
+    // InfoEdit and DownloadDir auto-focus.
+    let (mut app, _commands) = demo();
+    info(&mut app).on_top = OnTop::Field(InfoRow::Topic, LineEdit::from("old"));
+    assert!(app.text_focus().unwrap().auto_focus());
+
+    let (mut app, _commands) = demo();
+    let mut menu = SettingsMenu::select_on(
+        crate::modal::Setting::DownloadDir,
+        false,
+        crate::platform::Platform::Terminal,
+    );
+    menu.editing = Some(LineEdit::from("~/Down"));
+    app.modal = Some(Modal::Settings(menu));
+    assert!(app.text_focus().unwrap().auto_focus());
+
+    // Check every case in `cases()`: PaletteQuery, SearchQuery, GlobalSearchQuery,
+    // InfoEdit, and Settings DownloadDir auto-focus; Composer, Sidebar filter,
+    // RoomInfo filter, Login, Recovery, Emoji, Verify, New, PollForm, etc. are false.
+    for case in cases() {
+        let (mut app, _commands) = demo();
+        (case.setup)(&mut app);
+        let focus = app.text_focus().unwrap_or_else(|| panic!("{}", case.label));
+        let expected = matches!(
+            &app.modal,
+            Some(Modal::Palette(_) | Modal::Search(_) | Modal::GlobalSearch(_))
+        ) || matches!(
+            &app.modal,
+            Some(Modal::Settings(menu)) if menu.editing.is_some()
+        ) || matches!(
+            &app.modal,
+            Some(Modal::RoomInfo(info)) if info.on_top.field().is_some()
+        );
+        assert_eq!(
+            focus.auto_focus(),
+            expected,
+            "auto_focus mismatch for {}: {:?}",
+            case.label,
+            focus
+        );
+    }
 }
