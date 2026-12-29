@@ -75,43 +75,45 @@ pub(super) fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             0,
         );
     }
-    // Contextual actions that are only meaningful when active and not bound in DEFAULT.
-    if ctx.in_invite {
+    // Listed while there is something to answer or withdraw; who has given one a key finds
+    // it at any time, greyed.
+    let key_of = |action| ctx.keymap.label_for(action).map(str::to_owned);
+    if ctx.in_invite || key_of(Action::AcceptInvite).is_some() {
         push_entry(
             out,
             Target::Action(Action::AcceptInvite),
             Category::Action,
             "Accept invite",
-            None,
+            key_of(Action::AcceptInvite),
             "Accept invite",
             &["join room"],
-            true,
+            ctx.in_invite,
             0,
         );
+    }
+    if ctx.in_invite || key_of(Action::DeclineInvite).is_some() {
         push_entry(
             out,
             Target::Action(Action::DeclineInvite),
             Category::Action,
             "Decline invite…",
-            None,
+            key_of(Action::DeclineInvite),
             "Decline invite",
             &["reject invite", "leave room"],
-            true,
+            ctx.in_invite,
             0,
         );
     }
-    // Without a key of its own by default, so it is not among the bindings below;
-    // given one, that binding provides it and it must not be listed twice.
-    if ctx.in_knock && ctx.keymap.label_for(Action::WithdrawKnock).is_none() {
+    if ctx.in_knock || key_of(Action::WithdrawKnock).is_some() {
         push_entry(
             out,
             Target::Action(Action::WithdrawKnock),
             Category::Action,
             "Withdraw join request…",
-            None,
+            key_of(Action::WithdrawKnock),
             "Withdraw join request",
             &["cancel knock", "withdraw request", "leave room"],
-            true,
+            ctx.in_knock,
             0,
         );
     }
@@ -178,6 +180,13 @@ pub(super) fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
 
     // Listed above already or handled dynamically below, whether a key is bound to them or not.
     let mut seen: Vec<Action> = vec![
+        Action::AcceptInvite,
+        Action::DeclineInvite,
+        Action::WithdrawKnock,
+        Action::CloseThread,
+        Action::EditLast,
+        // With the settings, where it says the state as well.
+        Action::StartVerification,
         Action::ToggleUnread,
         Action::MarkAllRead,
         Action::CloseChat,
@@ -305,28 +314,19 @@ pub(super) fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         );
     }
 
-    // Without a key of its own by default, so it is not among the bindings above;
-    // given one, it is, and must not be listed twice.
-    if ctx
-        .keymap
-        .label_in(keymap::Context::Composer, Action::EditLast)
-        .is_none()
-    {
-        push_entry(
-            out,
-            Target::Action(Action::EditLast),
-            Category::Action,
-            "Edit your last message",
-            None,
-            "Edit your last message",
-            &["edit last", "correct", "fix typo"],
-            ctx.can_edit_last,
-            0,
-        );
-    }
+    push_entry(
+        out,
+        Target::Action(Action::EditLast),
+        Category::Action,
+        "Edit your last message",
+        key_of(Action::EditLast),
+        "Edit your last message",
+        &["edit last", "correct", "fix typo"],
+        ctx.can_edit_last,
+        0,
+    );
 
     // Marking rooms has no key by default; named for what it would do right now.
-    let key_of = |action| ctx.keymap.label_for(action).map(str::to_owned);
     let toggle_title = match ctx.open_unread {
         Some(true) => "Mark this room as read",
         _ => "Mark this room as unread",

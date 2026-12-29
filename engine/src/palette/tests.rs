@@ -2,6 +2,7 @@ use super::actions::{action_enabled, action_meta};
 use super::*;
 use crate::action::{Dir, Pane};
 use crate::app::ComposeMode;
+use crate::input::{KeyCode, KeyModifiers};
 use crate::keymap;
 use crate::modal::Setting;
 use crate::model::SpaceUnread;
@@ -991,4 +992,82 @@ fn context_menu_is_greyed_on_timeline_without_selection_and_audio_stop_matches_l
         .find(|e| e.target == Target::Action(Action::PlayAudio))
         .expect("PlayAudio present");
     assert_eq!(play.title, "Play voice or audio message");
+}
+
+/// The default keys, and one more for every action, as somebody may have set them.
+fn a_key_for_every_action() -> keymap::Keymap {
+    let mut keys = keymap::Keymap::default();
+    for (at, spec) in (0..).zip(keymap::ACTIONS) {
+        let letter = KeyCode::Char(char::from_u32(0x4e00 + at).unwrap());
+        keys.apply_rebind(spec.default_context, spec.action, letter, KeyModifiers::ALT);
+    }
+    keys
+}
+
+/// Two states in which everything is on offer that is so only at times.
+fn states_with_all_on_offer() -> [PaletteContext; 2] {
+    let mut ctx = sample_context();
+    ctx.spaces.push(SpaceItem {
+        index: 0,
+        id: "!work:x".to_owned(),
+        name: "Work".to_owned(),
+        unread: SpaceUnread::default(),
+        active: true,
+    });
+    ctx.space_facts.selected = Some(("Work".to_owned(), true));
+    ctx.compose_mode = ComposeMode::Reply(0);
+    ctx.thread_open = true;
+    ctx.ringing_call = true;
+    ctx.identity = Some(crate::identity::Offer::Many(2));
+    ctx.has_successor = true;
+    ctx.has_predecessor = true;
+    let mut invited = ctx.clone();
+    invited.in_invite = true;
+    invited.in_knock = true;
+    [ctx, invited]
+}
+
+/// How often an action is in the palette.
+fn times_listed(palette: &Palette, action: Action) -> usize {
+    let entries = palette.entries.iter();
+    entries
+        .filter(|entry| entry.target == Target::Action(action))
+        .count()
+}
+
+#[test]
+fn no_action_is_listed_twice_whatever_has_a_key() {
+    for keys in [keymap::Keymap::default(), a_key_for_every_action()] {
+        for mut ctx in states_with_all_on_offer() {
+            ctx.keymap = keys.clone();
+            let palette = Palette::open(ctx);
+            let twice: Vec<&str> = keymap::ACTIONS
+                .iter()
+                .filter(|spec| times_listed(&palette, spec.action) > 1)
+                .map(|spec| spec.name)
+                .collect();
+            assert_eq!(twice, Vec::<&str>::new());
+        }
+    }
+}
+
+#[test]
+fn an_action_is_found_by_the_same_words_with_a_key_of_its_own() {
+    for keys in [keymap::Keymap::default(), a_key_for_every_action()] {
+        let [mut ctx, mut invited] = states_with_all_on_offer();
+        ctx.keymap = keys.clone();
+        invited.keymap = keys;
+        for (state, query, action) in [
+            (&ctx, "fix typo", Action::EditLast),
+            (&ctx, "exit thread", Action::CloseThread),
+            (&ctx, "cross-signing", Action::StartVerification),
+            (&invited, "reject invite", Action::DeclineInvite),
+            (&invited, "cancel knock", Action::WithdrawKnock),
+        ] {
+            let mut palette = Palette::open(state.clone());
+            palette.set_query(query.to_owned());
+            let found = palette.selected_entry().map(|entry| entry.target.clone());
+            assert_eq!(found, Some(Target::Action(action)), "{query}");
+        }
+    }
 }
