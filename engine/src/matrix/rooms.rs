@@ -538,10 +538,12 @@ impl Timelines {
         let Some(active) = &self.active else {
             return View::Nothing;
         };
-        let older = self.paginator.as_ref();
-        match older.is_some_and(|(of, page)| *of == active.generation && page.loading()) {
-            true => View::Older,
-            false => View::Open,
+        match &self.paginator {
+            Some((of, page)) if *of == active.generation => match page.loading() {
+                true => View::Older,
+                false => View::Filled,
+            },
+            _ => View::Open,
         }
     }
 
@@ -7811,10 +7813,22 @@ pub(super) mod tests {
         timelines.settle_open().await;
         assert!(timelines.room_opener.is_none());
         assert_eq!(timelines.view(), super::View::Open);
-        // Older messages of it are on their way; a page of the view before it does not count.
+        // Older messages of it are on their way, or there; a page of the view before it does not
+        // count.
         let page = || super::Paging::spawn_with(std::future::pending(), |(): ()| {});
         timelines.paginator = Some((2, page()));
         assert_eq!(timelines.view(), super::View::Older);
+        timelines
+            .paginator
+            .as_ref()
+            .expect("just set")
+            .1
+            .task
+            .abort();
+        while timelines.view() == super::View::Older {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(timelines.view(), super::View::Filled);
         timelines.paginator = Some((1, page()));
         assert_eq!(timelines.view(), super::View::Open);
         timelines.paginator = None;

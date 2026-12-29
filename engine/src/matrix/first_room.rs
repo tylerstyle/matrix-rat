@@ -39,6 +39,8 @@ pub(super) enum View {
     Open,
     /// A room is open, and older messages of it are being loaded.
     Older,
+    /// A room is open, and older messages of it were loaded, or could not be.
+    Filled,
 }
 
 /// Whether the reads for the list of rooms still wait for the first room.
@@ -48,8 +50,6 @@ pub(super) struct FirstRoom {
     listed: Option<Instant>,
     /// When the room was first seen open.
     open: Option<Instant>,
-    /// Whether older messages were being loaded.
-    older: bool,
     /// When to look next whether the room is there.
     looks_at: Option<Instant>,
     over: bool,
@@ -87,11 +87,9 @@ impl FirstRoom {
         self.over = since(listed) >= AT_MOST
             || match (view, self.open) {
                 (View::Opening, _) => false,
-                (View::Older, Some(open)) => {
-                    self.older = true;
-                    since(open) >= OLDER_TAKE
-                }
-                (_, Some(open)) => self.older || since(open) >= ASKS_WITHIN,
+                (View::Filled, _) => true,
+                (View::Older, Some(open)) => since(open) >= OLDER_TAKE,
+                (_, Some(open)) => since(open) >= ASKS_WITHIN,
                 (_, None) => since(listed) >= ASKS_WITHIN,
             };
         self.looks_at = (!self.over).then(|| now + LOOKS_EVERY);
@@ -135,7 +133,9 @@ mod tests {
     #[test]
     fn the_list_waits_for_the_room_and_the_older_messages_that_fill_the_screen() {
         let views = [(20, View::Opening), (300, View::Open), (340, View::Older)];
-        assert_eq!(ends_at(&[&views[..], &[(500, View::Open)]].concat()), 500);
+        assert_eq!(ends_at(&[&views[..], &[(500, View::Filled)]].concat()), 500);
+        // They came between two looks.
+        assert_eq!(ends_at(&[views[0], views[1], (310, View::Filled)]), 320);
         // (The screen is full without them.)
         assert_eq!(ends_at(&views[..2]), 460);
     }
