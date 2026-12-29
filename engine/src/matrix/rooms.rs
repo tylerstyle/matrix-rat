@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use matrix_sdk::ruma::{EventId, OwnedEventId, RoomId};
+use matrix_sdk::ruma::{EventId, OwnedEventId};
 use matrix_sdk::{Client, Room, SendOutsideWasm};
 use matrix_sdk_ui::timeline::{
     RoomExt, Timeline, TimelineEventFocusThreadMode, TimelineFocus, TimelineReadReceiptTracking,
@@ -18,6 +18,7 @@ use super::answer::{Listener as _, answer, caught};
 use super::direct::Door;
 use super::first_room::View;
 use super::lanes::Lanes;
+use super::left::{self, NoRoom};
 use super::outbox::Outbox;
 use super::paging::Paging;
 use super::requests::{self, BOTH_TRIES};
@@ -765,11 +766,10 @@ impl Timelines {
 
     /// The room a command is for. Every command finds its room here.
     fn room(&self, room_id: &str) -> Result<Room> {
-        let id = RoomId::parse(room_id).map_err(|_| anyhow!("invalid room id"))?;
-        let room = self
-            .client
-            .get_room(&id)
-            .ok_or_else(|| anyhow!("this room is not known yet"))?;
+        let room = left::known_room(&self.client, room_id).map_err(|no| match no {
+            NoRoom::Unknown => anyhow!("this room is not known yet"),
+            NoRoom::NotAnId | NoRoom::NotIn => no.into(),
+        })?;
         // Left here, and brought back looking joined by a sync answer that was on its
         // way (see `super::left`): as gone as it was before that answer came.
         if room.state() == matrix_sdk::RoomState::Joined && self.left.gone(&room) {

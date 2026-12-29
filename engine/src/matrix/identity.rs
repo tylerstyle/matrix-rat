@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use matrix_sdk::encryption::identities::IdentityUpdates;
-use matrix_sdk::ruma::{OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::{OwnedUserId, UserId};
 use matrix_sdk::{Client, Room, RoomMemberships, RoomState};
 use matrix_sdk_base::crypto::types::MasterPubkey;
 use matrix_sdk_base::crypto::{
@@ -328,7 +328,7 @@ impl Drop for Identities {
 /// The room, if it is one to watch: joined, and encrypted (or not known yet not to
 /// be). In a room that is not encrypted, nobody's keys are used.
 fn watchable(client: &Client, room_id: &str) -> Option<Room> {
-    let room = client.get_room(&RoomId::parse(room_id).ok()?)?;
+    let room = super::left::known_room(client, room_id).ok()?;
     let encryption = room.encryption_state();
     let plain = !encryption.is_encrypted() && !encryption.is_unknown();
     (room.state() == RoomState::Joined && !plain).then_some(room)

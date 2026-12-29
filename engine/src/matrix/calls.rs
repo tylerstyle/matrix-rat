@@ -16,14 +16,14 @@ use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::rtc::notification::NotificationType;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{EventId, OwnedEventId, RoomId, UserId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, UserId};
 use matrix_sdk::{Client, Room, RoomState};
 use tokio::sync::watch;
 
 use super::MatrixEvent;
 use super::answer::{Missed, answer_within};
 use super::direct::Door;
-use super::left::LeftRooms;
+use super::left::{LeftRooms, NoRoom, room_here};
 use super::notify::is_ignored;
 use super::safety::IgnoredSet;
 use crate::rt;
@@ -75,6 +75,14 @@ struct ActiveDeclineWatch {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Why nothing can be done about a call, for the user.
+fn no_call_there(no: NoRoom) -> &'static str {
+    match no {
+        NoRoom::NotAnId => "invalid room id",
+        NoRoom::Unknown | NoRoom::NotIn => "room is not joined",
+    }
 }
 
 fn drop_decline_watch(watch: Option<ActiveDeclineWatch>) {
@@ -381,14 +389,7 @@ impl Calls {
 
     pub(super) fn decline_call(&mut self, room_id: String, event_id: String) {
         while self.tasks.try_join_next().is_some() {}
-        let Ok(rid) = RoomId::parse(&room_id) else {
-            let _ = self.events.send(MatrixEvent::CallDeclineResult {
-                room_id,
-                event_id,
-                result: Err("invalid room id".to_owned()),
-            });
-            return;
-        };
+        let room = room_here(&self.client, &self.left, &room_id);
         let Ok(eid) = EventId::parse(&event_id) else {
             let _ = self.events.send(MatrixEvent::CallDeclineResult {
                 room_id,
@@ -406,17 +407,16 @@ impl Calls {
             }
         };
         drop_decline_watch(stale);
-        let Some(room) = self
-            .client
-            .get_room(&rid)
-            .filter(|r| r.state() == RoomState::Joined && !self.left.gone(r))
-        else {
-            let _ = self.events.send(MatrixEvent::CallDeclineResult {
-                room_id,
-                event_id,
-                result: Err("room is not joined".to_owned()),
-            });
-            return;
+        let room = match room {
+            Ok(room) => room,
+            Err(no) => {
+                let _ = self.events.send(MatrixEvent::CallDeclineResult {
+                    room_id,
+                    event_id,
+                    result: Err(no_call_there(no).to_owned()),
+                });
+                return;
+            }
         };
         let events = self.events.clone();
         let door = self.door.clone();
@@ -453,23 +453,15 @@ impl Calls {
 
     pub(super) fn open_call_link(&mut self, room_id: String) {
         while self.tasks.try_join_next().is_some() {}
-        let Ok(rid) = RoomId::parse(&room_id) else {
-            let _ = self.events.send(MatrixEvent::CallLink {
-                room_id,
-                result: Err("invalid room id".to_owned()),
-            });
-            return;
-        };
-        let Some(room) = self
-            .client
-            .get_room(&rid)
-            .filter(|r| r.state() == RoomState::Joined && !self.left.gone(r))
-        else {
-            let _ = self.events.send(MatrixEvent::CallLink {
-                room_id,
-                result: Err("room is not joined".to_owned()),
-            });
-            return;
+        let room = match room_here(&self.client, &self.left, &room_id) {
+            Ok(room) => room,
+            Err(no) => {
+                let _ = self.events.send(MatrixEvent::CallLink {
+                    room_id,
+                    result: Err(no_call_there(no).to_owned()),
+                });
+                return;
+            }
         };
         let events = self.events.clone();
         self.tasks.spawn(answer_within(

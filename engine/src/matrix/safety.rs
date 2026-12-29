@@ -7,7 +7,7 @@ use std::time::Duration;
 use matrix_sdk::Client;
 use matrix_sdk::ruma::events::GlobalAccountDataEventType;
 use matrix_sdk::ruma::events::ignored_user_list::IgnoredUserListEventContent;
-use matrix_sdk::ruma::{EventId, MxcUri, OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::{EventId, MxcUri, OwnedUserId, UserId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 
@@ -471,11 +471,9 @@ async fn report_within(
     budget: Duration,
 ) -> Result<(), String> {
     async {
-        let room_id = RoomId::parse(room_id).map_err(|err| format!("{err:#}"))?;
+        let room = super::left::known_room(client, room_id)
+            .map_err(|_| "Room is no longer available".to_owned())?;
         let event_id = EventId::parse(event_id).map_err(|err| format!("{err:#}"))?;
-        let room = client
-            .get_room(&room_id)
-            .ok_or_else(|| "Room is no longer available".to_owned())?;
         let clean_reason = reason.and_then(|text| {
             let trimmed = text.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())

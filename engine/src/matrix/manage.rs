@@ -14,6 +14,7 @@ use super::crypto_handle::CryptoHandle;
 use super::direct::{Door, Unsaid};
 use super::directory::map_room_state;
 use super::invite::{Asked, Doubt, InviteFailed, PastMessages};
+use super::left::NoRoom;
 use super::own_lists::DirectChats;
 use super::requests::{self, STEP};
 use super::{MatrixEvent, on_server};
@@ -1244,10 +1245,13 @@ impl Drop for Manager {
 }
 
 pub(super) fn room(client: &Client, room_id: &str) -> Result<Room, String> {
-    let id = RoomId::parse(room_id).map_err(|_| "That is not a room id.".to_owned())?;
-    client
-        .get_room(&id)
-        .ok_or_else(|| "This room is not known yet.".to_owned())
+    super::left::known_room(client, room_id).map_err(|no| {
+        match no {
+            NoRoom::NotAnId => "That is not a room id.",
+            NoRoom::Unknown | NoRoom::NotIn => "This room is not known yet.",
+        }
+        .to_owned()
+    })
 }
 
 /// Why something did not work, on its way to the user. Not words yet: where no answer came in

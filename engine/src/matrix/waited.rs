@@ -647,10 +647,7 @@ pub(super) async fn told(client: &Client, fence: &AtomicBool) {
 /// still be coming then: of a room that is not in it, the server is asked.
 pub(super) async fn tell(client: Client, untold: Untold, events: MatrixEventTx) {
     let joined = |room: &str| {
-        RoomId::parse(room)
-            .ok()
-            .and_then(|id| client.get_room(&id))
-            .is_some_and(|room| room.state() == RoomState::Joined)
+        left::known_room(&client, room).is_ok_and(|room| room.state() == RoomState::Joined)
     };
     let mut rooms: BTreeMap<String, usize> = BTreeMap::new();
     for ((room, _), texts) in untold.texts {
