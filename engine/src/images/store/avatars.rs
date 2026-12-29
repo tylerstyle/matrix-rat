@@ -13,7 +13,7 @@ use super::encoding::Encoded;
 use super::placements::AvatarKind;
 #[cfg(test)]
 use super::small::SmallState;
-use super::small::{BrowserAvatar, Limits, Rules, Shape};
+use super::small::{Answer, BrowserAvatar, Limits, Rules, Shape};
 use crate::images::{Decoded, Pixels};
 #[cfg(test)]
 use crate::time::Instant;
@@ -134,6 +134,7 @@ impl ImageStore {
     /// failure from either platform).
     pub fn on_avatar(&mut self, url: &str, result: Result<Decoded, String>) {
         let browser = self.platform.is_browser();
+        // (No room is made for it: their number is the only limit in a terminal.)
         self.avatars.on_fetched(url, result, self.frame, browser);
     }
 
@@ -146,7 +147,7 @@ impl ImageStore {
         mime: &'static str,
         original: (u32, u32),
     ) {
-        let job = self.avatars.on_file(
+        let answer = self.avatars.on_file(
             url,
             BrowserAvatar { bytes, mime },
             original,
@@ -154,8 +155,11 @@ impl ImageStore {
             &mut self.next_avatar_id,
             &mut self.next_bitmap_id,
         );
-        self.bitmap_requests.extend(job);
-        self.evict_avatars();
+        match answer {
+            Answer::Kept => self.evict_avatars(),
+            Answer::ToScale(job) => self.bitmap_requests.push(job),
+            Answer::Failed | Answer::Nothing => {}
+        }
     }
 
     #[cfg(test)]

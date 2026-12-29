@@ -8,7 +8,7 @@ use ratatui::layout::Rect;
 use super::ImageStore;
 use super::encoding::Encoded;
 use super::placements::AvatarKind;
-use super::small::{BrowserAvatar, Limits, Rules, Shape, SmallState};
+use super::small::{Answer, BrowserAvatar, Limits, Rules, Shape, SmallState};
 use crate::images::{Decoded, EMOTE_IN_FLIGHT};
 
 /// Custom emoji pictures kept natively, and the memory they may take together with what
@@ -128,8 +128,10 @@ impl ImageStore {
     /// path, or failure from either platform).
     pub fn on_emote(&mut self, url: &str, result: Result<Decoded, String>) {
         let browser = self.platform.is_browser();
-        self.emotes.on_fetched(url, result, self.frame, browser);
-        self.evict_emotes();
+        let answer = self.emotes.on_fetched(url, result, self.frame, browser);
+        if matches!(answer, Answer::Kept) {
+            self.evict_emotes();
+        }
     }
 
     /// The worker fetched header-verified compressed custom emoji bytes on the browser, for
@@ -141,7 +143,7 @@ impl ImageStore {
         mime: &'static str,
         original: (u32, u32),
     ) {
-        let job = self.emotes.on_file(
+        let answer = self.emotes.on_file(
             url,
             BrowserAvatar { bytes, mime },
             original,
@@ -149,8 +151,11 @@ impl ImageStore {
             &mut self.next_avatar_id,
             &mut self.next_bitmap_id,
         );
-        self.bitmap_requests.extend(job);
-        self.evict_emotes();
+        match answer {
+            Answer::Kept => self.evict_emotes(),
+            Answer::ToScale(job) => self.bitmap_requests.push(job),
+            Answer::Failed | Answer::Nothing => {}
+        }
     }
 
     /// Records a square custom emoji placement for the current browser frame.

@@ -699,3 +699,104 @@ fn a_room_picture_with_a_long_address_is_asked_for() {
     store.request_emote(&long);
     assert!(store.take_emote_requests().is_empty());
 }
+
+fn placed(store: &mut ImageStore, url: &str) -> bool {
+    store.place_avatar(url, Rect::new(0, 0, 2, 1), 0, 1, AvatarKind::Room, false)
+}
+
+/// The number of the one job that the page has been given.
+fn only_job(store: &mut ImageStore) -> u64 {
+    let requests = store.take_os_requests();
+    let [OsRequest::DownscaleAvatar { id, .. }] = requests.as_slice() else {
+        panic!("the page is asked to scale one: {requests:?}");
+    };
+    *id
+}
+
+/// More than are kept, as all of them were on screen at once, and none is any more. `late` was
+/// the first to go.
+fn over_full(late: &str) -> ImageStore {
+    let mut store = ImageStore::new(Graphics::halfblocks());
+    store.set_platform(Platform::Browser);
+    let others: Vec<_> = (0..BROWSER_AVATAR_ENTRIES + 10)
+        .map(|n| format!("mxc://example.org/{n}"))
+        .collect();
+    store.begin_frame();
+    for url in others.iter().map(String::as_str).chain([late]) {
+        assert!(!placed(&mut store, url));
+    }
+    store.begin_frame();
+    for url in &others {
+        assert!(!placed(&mut store, url));
+    }
+    store.begin_frame();
+    assert_eq!(store.take_avatar_requests().len(), others.len() + 1);
+    assert_eq!(store.avatars.items.len(), others.len() + 1);
+    store
+}
+
+#[test]
+fn no_room_is_made_for_a_room_picture_before_it_is_there() {
+    let late = "mxc://example.org/late";
+    let mut store = over_full(late);
+    let all = store.avatars.items.len();
+    store.on_avatar_bytes(late, b"GIF89a".to_vec(), "image/gif", (64, 64));
+    let job = only_job(&mut store);
+    assert!(store.has_pending_avatar_rescale(job));
+    assert_eq!(store.avatars.items.len(), all);
+    // An answer that nobody waits for brings nothing either.
+    assert!(!store.on_browser_avatar_scaled(job + 1, Ok((vec![1; 8], "image/png"))));
+    assert_eq!(store.avatars.items.len(), all);
+
+    assert!(store.on_browser_avatar_scaled(job, Ok((vec![1; 8], "image/png"))));
+    assert_eq!(store.avatars.items.len(), BROWSER_AVATAR_ENTRIES);
+    assert!(placed(&mut store, late));
+    assert!(store.take_avatar_requests().is_empty());
+}
+
+/// The one that failed would be the first to go, and with it that it did.
+#[test]
+fn a_room_picture_that_fails_late_is_not_asked_for_again() {
+    let late = "mxc://example.org/late";
+    let empty = |store: &mut ImageStore| {
+        store.on_avatar_bytes(late, Vec::new(), "image/png", (64, 64));
+    };
+    let not_fetched = |store: &mut ImageStore| store.on_avatar(late, Err("gone".to_owned()));
+    let not_scaled = |store: &mut ImageStore| {
+        store.on_avatar_bytes(late, b"GIF89a".to_vec(), "image/gif", (64, 64));
+        let job = only_job(store);
+        store.begin_frame();
+        assert!(store.on_browser_avatar_scaled(job, Err(AvatarScaleError::Failed)));
+    };
+    let failures: [&dyn Fn(&mut ImageStore); 3] = [&empty, &not_fetched, &not_scaled];
+    for (n, fail) in failures.iter().enumerate() {
+        let mut store = over_full(late);
+        fail(&mut store);
+        assert!(!placed(&mut store, late), "{n}");
+        assert!(store.take_avatar_requests().is_empty(), "{n}");
+    }
+}
+
+/// Asked for long ago, and its file came just now: others have been unseen for longer.
+#[test]
+fn a_room_picture_that_the_page_scales_does_not_make_room_for_the_next_one() {
+    let late = "mxc://example.org/late";
+    let mut store = ImageStore::new(Graphics::halfblocks());
+    store.set_platform(Platform::Browser);
+    store.begin_frame();
+    assert!(!placed(&mut store, late));
+    for n in 1..BROWSER_AVATAR_ENTRIES {
+        store.begin_frame();
+        assert!(!placed(&mut store, &format!("mxc://example.org/{n}")));
+    }
+    store.on_avatar_bytes(late, b"GIF89a".to_vec(), "image/gif", (64, 64));
+    let job = only_job(&mut store);
+    store.begin_frame();
+    assert!(!placed(&mut store, "mxc://example.org/new"));
+    assert!(!store.avatars.items.contains_key("mxc://example.org/1"));
+    assert!(store.has_pending_avatar_rescale(job));
+    assert!(store.on_browser_avatar_scaled(job, Ok((vec![1; 8], "image/png"))));
+    let _ = store.take_avatar_requests();
+    assert!(placed(&mut store, late));
+    assert!(store.take_avatar_requests().is_empty());
+}

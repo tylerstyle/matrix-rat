@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::{AvatarScaleError, BrowserAvatar, Rules, SmallCache, SmallState, retry_wait};
+use super::{Answer, AvatarScaleError, BrowserAvatar, Rules, SmallCache, SmallState, retry_wait};
 use crate::app::OsRequest;
 use crate::images::Graphics;
 use crate::images::store::placements::BrowserAvatarRetry;
@@ -66,10 +66,10 @@ impl Kept {
                 mime: "image/png",
             };
             let (next_file, next_job) = (&mut self.next_file, &mut self.next_job);
-            let job = self
+            let answer = self
                 .cache
                 .on_file(url, file, (8, 8), self.frame, next_file, next_job);
-            assert!(job.is_none());
+            assert!(matches!(answer, Answer::Kept));
         } else {
             self.cache
                 .on_fetched(url, Ok(decoded(8, 8)), self.frame, false);
@@ -181,8 +181,9 @@ fn a_file_larger_than_all_may_be_is_not_kept_nor_handed_to_the_page() {
             bytes: vec![1; most + 1],
             mime: "image/png",
         };
-        let job = kept.cache.on_file(&url(0), file, (8, 8), 1, &mut 1, &mut 1);
-        assert!(job.is_none() && failed(&kept, 0), "{kind}");
+        let answer = kept.cache.on_file(&url(0), file, (8, 8), 1, &mut 1, &mut 1);
+        assert!(matches!(answer, Answer::Failed), "{kind}");
+        assert!(failed(&kept, 0), "{kind}");
         // As it comes back from the page, or nothing in it.
         for (n, size) in [(1, most + 1), (2, 0)] {
             kept.draws(&url(n));
@@ -190,13 +191,17 @@ fn a_file_larger_than_all_may_be_is_not_kept_nor_handed_to_the_page() {
                 bytes: b"GIF89a".to_vec(),
                 mime: "image/gif",
             };
-            let job = kept.cache.on_file(&url(n), file, (8, 8), 1, &mut 1, &mut 7);
+            let answer = kept.cache.on_file(&url(n), file, (8, 8), 1, &mut 1, &mut 7);
             assert!(
-                matches!(job, Some(OsRequest::DownscaleAvatar { id: 7, .. })),
+                matches!(
+                    answer,
+                    Answer::ToScale(OsRequest::DownscaleAvatar { id: 7, .. })
+                ),
                 "{kind}"
             );
             let scaled = Ok((vec![1; size], "image/png"));
-            assert!(kept.cache.on_scaled(7, scaled, 1, &mut 1), "{kind}");
+            let answer = kept.cache.on_scaled(7, scaled, 1, &mut 1);
+            assert!(matches!(answer, Answer::Failed), "{kind}");
             assert!(failed(&kept, n), "{kind}");
         }
         assert_eq!(kept.cache.file_bytes, 0, "{kind}");

@@ -616,3 +616,59 @@ fn a_custom_emoji_on_screen_does_not_make_room_for_a_new_one_named_before_it() {
     assert!(store.emote_ready(old));
     assert!(!store.emote_ready("mxc://example.org/1"));
 }
+
+/// More than are kept, as all of them were on screen at once, and none is any more. `late` was
+/// the first to go, and has not come yet.
+fn over_full(late: &str) -> ImageStore {
+    let mut store = ImageStore::new(Graphics::halfblocks());
+    store.set_platform(Platform::Browser);
+    let others: Vec<_> = (0..BROWSER_EMOTE_ENTRIES + 10)
+        .map(|n| format!("mxc://example.org/{n}"))
+        .collect();
+    store.begin_frame();
+    store.request_emote(late);
+    for url in &others {
+        store.request_emote(url);
+        store.on_emote_bytes(url, vec![1; 8], "image/png", (64, 64));
+    }
+    store.begin_frame();
+    store.request_emotes(others.iter().map(String::as_str));
+    store.begin_frame();
+    assert_eq!(store.take_emote_requests().len(), others.len() + 1);
+    assert_eq!(store.emotes.items.len(), others.len() + 1);
+    store
+}
+
+#[test]
+fn no_room_is_made_for_a_custom_emoji_before_it_is_there() {
+    let late = "mxc://example.org/late";
+    let mut store = over_full(late);
+    let all = store.emotes.items.len();
+    store.on_emote_bytes(late, b"GIF89a".to_vec(), "image/gif", (64, 64));
+    let requests = store.take_os_requests();
+    let [OsRequest::DownscaleAvatar { id, .. }] = requests.as_slice() else {
+        panic!("the page is asked to scale it: {requests:?}");
+    };
+    assert_eq!(store.emotes.items.len(), all);
+    assert!(store.on_browser_avatar_scaled(*id, Ok((vec![1; 8], "image/png"))));
+    assert_eq!(store.emotes.items.len(), BROWSER_EMOTE_ENTRIES);
+    assert!(store.emote_ready(late));
+}
+
+/// The one that failed would be the first to go, and with it the pause before the next try.
+#[test]
+fn a_custom_emoji_that_fails_late_is_not_asked_for_again_at_once() {
+    let late = "mxc://example.org/late";
+    let empty = |store: &mut ImageStore| {
+        store.on_emote_bytes(late, Vec::new(), "image/png", (64, 64));
+    };
+    let not_fetched = |store: &mut ImageStore| store.on_emote(late, Err("gone".to_owned()));
+    let failures: [&dyn Fn(&mut ImageStore); 2] = [&empty, &not_fetched];
+    for (n, fail) in failures.iter().enumerate() {
+        let mut store = over_full(late);
+        fail(&mut store);
+        store.request_emote(late);
+        assert!(store.take_emote_requests().is_empty(), "{n}");
+        assert_eq!(store.emotes.items[late].failures, 1, "{n}");
+    }
+}

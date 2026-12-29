@@ -76,6 +76,20 @@ pub(super) enum Shape {
     Whole,
 }
 
+/// What came of an answer from the worker or from the browser's page.
+pub(super) enum Answer {
+    /// The picture is there: [`SmallCache::evict`] is to make room for it. After any other
+    /// answer there is no more than before, and one that has only failed would be the first to
+    /// go, and be asked for again as if it never had.
+    Kept,
+    /// The page has to scale it first.
+    ToScale(OsRequest),
+    /// There is no picture, or not yet.
+    Failed,
+    /// Nothing: it is not waited for (any more).
+    Nothing,
+}
+
 /// The pictures of one kind.
 pub(super) struct SmallCache {
     rules: Rules,
@@ -203,12 +217,12 @@ impl SmallCache {
         result: Result<Decoded, String>,
         frame: u64,
         browser: bool,
-    ) {
+    ) -> Answer {
         let Some(small) = self.awaited(url) else {
-            return;
+            return Answer::Nothing;
         };
         match result {
-            Ok(_) if browser => {}
+            Ok(_) if browser => Answer::Nothing,
             Ok(decoded) => {
                 let state = SmallState::Ready {
                     pixels: decoded.pixels,
@@ -216,15 +230,19 @@ impl SmallCache {
                 };
                 small.arrived(state, frame);
                 self.rev += 1;
+                Answer::Kept
             }
             // What stands in its place stays: the coloured tile, the emoji's name.
-            Err(_) => small.fail(),
+            Err(_) => {
+                small.fail();
+                Answer::Failed
+            }
         }
     }
 
     /// The worker fetched the compressed file of a picture for the browser, and looked at its
-    /// head. A compact still one (`<= 512×512`, `<= 64 KiB`) is kept as it is. For any other
-    /// this returns the job for the page to make such a one of it.
+    /// head. A compact still one (`<= 512×512`, `<= 64 KiB`) is kept as it is. The page
+    /// is to make such a one of any other.
     pub(super) fn on_file(
         &mut self,
         url: &str,
@@ -233,18 +251,24 @@ impl SmallCache {
         frame: u64,
         next_id: &mut u64,
         next_job: &mut u64,
-    ) -> Option<OsRequest> {
+    ) -> Answer {
         let fits = self.fits(&file.bytes);
-        let small = self.awaited(url)?;
+        let Some(small) = self.awaited(url) else {
+            return Answer::Nothing;
+        };
         if !fits || original.0 == 0 || original.1 == 0 {
             small.fail();
-            return None;
+            return Answer::Failed;
         }
         if !needs_browser_avatar_reencode(&file.bytes, file.mime, original) {
             self.keep(url, file, frame, next_id);
-            return None;
+            return Answer::Kept;
         }
-        // The page has as long for it as the worker had.
+        // The page has as long for it as the worker had. The file is here, which counts as
+        // drawn just as in [`Small::arrived`]: asked for many frames ago, it would be the next
+        // to make room, and the page's work and the worker's be lost. It goes, and its job with
+        // it, once all others were drawn after this.
+        small.used = frame;
         small.state = SmallState::Loading {
             since: Instant::now(),
         };
@@ -253,7 +277,7 @@ impl SmallCache {
         self.scaling.retain(|_, of| of != url);
         self.scaling.insert(id, url.to_owned());
         let BrowserAvatar { bytes, mime } = file;
-        Some(OsRequest::DownscaleAvatar {
+        Answer::ToScale(OsRequest::DownscaleAvatar {
             id,
             bytes,
             mime,
@@ -262,27 +286,29 @@ impl SmallCache {
         })
     }
 
-    /// The page did one of its jobs ([`Self::scaling`]), or could not. True if something that
-    /// may be on screen changed.
+    /// The page did one of its jobs ([`Self::scaling`]), or could not.
     pub(super) fn on_scaled(
         &mut self,
         job: u64,
         result: Result<(Vec<u8>, &'static str), AvatarScaleError>,
         frame: u64,
         next_id: &mut u64,
-    ) -> bool {
+    ) -> Answer {
         let Some(url) = self.scaling.remove(&job) else {
-            return false;
+            return Answer::Nothing;
         };
         let result = match result {
             Ok((bytes, _)) if !self.fits(&bytes) => Err(AvatarScaleError::Failed),
             other => other,
         };
         let Some(small) = self.awaited(&url) else {
-            return false;
+            return Answer::Nothing;
         };
         match result {
-            Ok((bytes, mime)) => self.keep(&url, BrowserAvatar { bytes, mime }, frame, next_id),
+            Ok((bytes, mime)) => {
+                self.keep(&url, BrowserAvatar { bytes, mime }, frame, next_id);
+                return Answer::Kept;
+            }
             Err(AvatarScaleError::RetryLater) => small.put_off(),
             Err(AvatarScaleError::TimedOut) => {
                 small.timeouts = small.timeouts.saturating_add(1);
@@ -293,7 +319,7 @@ impl SmallCache {
             }
             Err(AvatarScaleError::Failed) => small.fail(),
         }
-        true
+        Answer::Failed
     }
 
     /// Whether a file can be kept at all: there is something in it, and it alone is not more
@@ -714,15 +740,19 @@ impl ImageStore {
         result: Result<(Vec<u8>, &'static str), AvatarScaleError>,
     ) -> bool {
         let next_id = &mut self.next_avatar_id;
-        if self.emotes.scaling.contains_key(&id) {
-            let changed = self.emotes.on_scaled(id, result, self.frame, next_id);
-            self.evict_emotes();
-            changed
+        let of_an_emoji = self.emotes.scaling.contains_key(&id);
+        let cache = if of_an_emoji {
+            &mut self.emotes
         } else {
-            let changed = self.avatars.on_scaled(id, result, self.frame, next_id);
-            self.evict_avatars();
-            changed
+            &mut self.avatars
+        };
+        match cache.on_scaled(id, result, self.frame, next_id) {
+            Answer::Kept if of_an_emoji => self.evict_emotes(),
+            Answer::Kept => self.evict_avatars(),
+            Answer::ToScale(_) | Answer::Failed => {}
+            Answer::Nothing => return false,
         }
+        true
     }
 }
 
