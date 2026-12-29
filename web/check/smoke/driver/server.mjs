@@ -28,12 +28,22 @@ export const ENCRYPTED = {
   initial_state: [{ type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2" } }],
 };
 // A new room: its id, or "" where the server refused. `more` is the rest of the request.
-export async function createRoom(token, name, more = {}) {
+export async function createRoom(token, name, more) {
+  const { id, refused } = await askForRoom(token, name, more);
+  if (!id) info(refused);
+  return id;
+}
+// The same for a part that can do nothing without the room: it ends there, with the reason.
+export async function needRoom(token, name, more) {
+  const { id, refused } = await askForRoom(token, name, more);
+  if (!id) throw new Error(refused);
+  return id;
+}
+async function askForRoom(token, name, more = {}) {
   const { status, json } = await ask("POST", "createRoom", token, { name, preset: "private_chat", ...more });
   const id = json?.room_id ?? "";
-  if (!id) info(`the server made no room: ${status} ${json?.errcode ?? ""}`);
   noted.named("room", id);
-  return id;
+  return { id, refused: `the server made no room: ${status} ${json?.errcode ?? ""}` };
 }
 export const joinRoom = (token, room) => ask("POST", `join/${encodeURIComponent(room)}`, token, {});
 // Out of the rooms, and none of them left in the account's list.

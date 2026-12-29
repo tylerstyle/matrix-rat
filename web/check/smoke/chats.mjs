@@ -6,7 +6,7 @@ import { expectedFailures, networkUrls } from "./driver/network.mjs";
 import { eventListeners, waitEvent } from "./driver/devtools.mjs";
 import { CLOSE_WATCHER_SPY } from "./driver/page.mjs";
 import { afterLogin, isSyncedScreen } from "./driver/login.mjs";
-import { ask, createRoom, sendMessage } from "./driver/server.mjs";
+import { ask, needRoom, sendMessage } from "./driver/server.mjs";
 import { need, throwaway } from "./driver/accounts.mjs";
 
 // --- A new chat -------------------------------------------------------------------
@@ -130,7 +130,7 @@ export async function newChat() {
     const all = (seen) => Object.values(seen).every(Boolean);
     let seen = {};
     try {
-      const lobby = await createRoom(a.access_token, "New Chat Lobby");
+      const lobby = await needRoom(a.access_token, "New Chat Lobby");
       await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CLOSE_WATCHER_SPY });
       await its.loginOnPhone(page, a);
       seen.synced = (await page.waitFor((t) => isSyncedScreen(t, true), "the new-chat login", 60000)) &&
@@ -362,7 +362,7 @@ export async function firstRoom() {
     const a = await its.register("a");
     // As many rooms as an answer holds, each with some messages; the last one has the newest.
     const ids = [];
-    for (let i = 0; i < 24; i++) ids.push(await createRoom(a.access_token, `Chip ${i}`));
+    for (let i = 0; i < 24; i++) ids.push(await needRoom(a.access_token, `Chip ${i}`));
     const say = async (id, n) => need(`message ${n}`, await sendMessage(a.access_token, id,
       { msgtype: "m.text", body: `message ${n}, with a few more words, so that it takes two lines on a phone` }));
     for (let n = 0; n < 12; n++) await Promise.all(ids.map((id) => say(id, n)));

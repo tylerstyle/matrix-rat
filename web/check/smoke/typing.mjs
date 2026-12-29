@@ -4,7 +4,7 @@
 import { ok, pageUrl, sleep, until } from "./driver/run.mjs";
 import { demoUrl, fits, GRID, Page, sizeNote } from "./driver/page.mjs";
 import { WINDOW_READ } from "./driver/login.mjs";
-import { ask, createRoom } from "./driver/server.mjs";
+import { ask, needRoom } from "./driver/server.mjs";
 import { need, throwaway } from "./driver/accounts.mjs";
 
 // --- "Enter on phones", and what a OnePlus showed ------------------------------------
@@ -1545,7 +1545,7 @@ export async function heldKeys() {
   const its = throwaway("hk");
   try {
     const a = await its.register("a");
-    const id = await createRoom(a.access_token, "Held Keys");
+    const id = await needRoom(a.access_token, "Held Keys");
     const member = encodeURIComponent(`_${a.user_id}_${a.device_id}_m.call`);
     need("a call", await ask("PUT", `rooms/${encodeURIComponent(id)}/state/m.call.member/${member}`,
       a.access_token, {
