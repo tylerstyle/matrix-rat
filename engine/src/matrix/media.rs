@@ -1,5 +1,14 @@
-//! Fetching pictures: a download that stops at a byte limit, the SDK's cache for what
-//! passed it, decoding on a blocking thread, pixels handed to the UI.
+//! Everything that is fetched as a file: pictures, sounds, videos, files to save and to forward.
+//!
+//! [`Media`] is what the session asks. Each kind has a file of its own: `picture` for the chat and
+//! the viewer, `small` for the pictures of rooms and people and custom emoji, `play` for what is
+//! heard and watched, `save` for files to keep. They all go one way down: `budget` says how much
+//! may come at a time and how long it may take, `source` looks into the SDK's store and then asks
+//! the server at either of the file's addresses, `http` reads a body no further than its limit,
+//! `decrypt` checks and decrypts it, and `pieces` does so for the browser without keeping it in
+//! the app's memory.
+//!
+//! Nothing a sender or a server says of a size is believed: it can only lower a limit.
 
 mod budget;
 mod decrypt;
@@ -41,14 +50,14 @@ pub(super) use source::fetch_encrypted;
 /// Downloads running at the same time.
 const PARALLEL: usize = 4;
 /// How long a download may go without progress before it is given up: a stalled
-/// connection ends here, a slow one goes on (see [`Progress`]).
+/// connection ends here, a slow one goes on (see [`http::Progress`]).
 pub(super) const IDLE: Duration = Duration::from_secs(30);
 /// Why a picture is not shown when the details are of no use to the user.
 const FAILED: &str = "could not be loaded";
 
 /// Maximum media size downloaded into memory when forwarding across encryption domains
 /// in the browser (`files::BIG_FILE`, because browser send-queue uploads hold ~5× in wasm
-/// memory). Native terminals stay unbounded as before (`downloads N2`).
+/// memory). Native terminals stay unbounded.
 pub(super) const BROWSER_FORWARD_MAX_BYTES: u64 = files::BIG_FILE;
 
 pub struct Media {
@@ -171,7 +180,7 @@ impl Media {
 /// When `max_bytes` is `Some(cap)` (browser), enforces `cap` and acquires the shared
 /// `ByteBudget`. When `None` (native terminal), keeps native forwards unbounded (never
 /// rejecting on declared size alone) while still counting real received bytes and
-/// decrypting in place (`downloads N2`). Takes `timeout` in all, and is given up after
+/// decrypting in place. Takes `timeout` in all, and is given up after
 /// `idle` without progress (every download's rule is [`IDLE`]).
 pub(super) async fn download_for_forward(
     client: &Client,

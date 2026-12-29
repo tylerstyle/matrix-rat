@@ -96,20 +96,20 @@ pub(super) fn cache_copy_allowance(cache: bool, limit: u64) -> u64 {
     }
 }
 
-/// Bounded wait when acquiring shared browser download memory (`R3-1`).
+/// Bounded wait when acquiring shared browser download memory.
 ///
-/// Waiting on another large transfer stays *outside* the per-transfer `TIMEOUT` (`M-1`),
+/// Waiting on another large transfer stays *outside* the per-transfer `TIMEOUT`,
 /// while this outer wait bound guarantees a queued picture gives up its picture slot
 /// (and audio/video/save/forward report busy) instead of waiting up to 30 min behind a
 /// slow desktop save.
 const BUDGET_WAIT: Duration = Duration::from_secs(120);
 
 /// Distinct retryable error returned when waiting for the shared download byte budget
-/// hits [`BUDGET_WAIT`] (`R3-1`).
+/// hits [`BUDGET_WAIT`].
 pub(crate) const BUSY_DOWNLOAD: &str = "waiting for another download";
 
 /// Distinguishes an under-declared transfer (`effective_limit < hard_cap` and actual size
-/// within `hard_cap`) from a transfer that exceeded the hard platform/app cap (`downloads N3`).
+/// within `hard_cap`) from a transfer that exceeded the hard platform/app cap.
 fn classify_refused(
     refused: Refused,
     declared: Option<u64>,
@@ -212,7 +212,7 @@ where
 }
 
 /// Single remaining-time budget shared across all picture fallback steps and native
-/// decode (`downloads N1`), excluding time spent waiting on [`ByteBudget`] (`M-1`).
+/// decode, excluding time spent waiting on [`ByteBudget`].
 ///
 /// Uses Tokio's clock on native (so `tokio::time::pause()` drives it deterministically)
 /// and `crate::time::Instant` (`performance.now()`) on wasm32.

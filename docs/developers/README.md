@@ -67,7 +67,7 @@ leaves out `engine/src/` in front of the engine's files.
 | Drawing, and what a click hits | `ui/`, `ui/timeline.rs` for the messages, `ui/hit.rs` |
 | Windows and text fields | `modal.rs`, `lineedit.rs` |
 | Message text | `rich.rs` (received HTML), `format.rs` (typed Markdown), `highlight.rs` (code), `complete.rs` |
-| Pictures, sound, video | `images.rs`, `audio.rs`, `movie.rs`, `transcode.rs`, `matrix/media.rs` |
+| Pictures, sound, video | `images.rs`, `audio.rs`, `movie.rs`, `transcode.rs`; `matrix/media.rs` and `matrix/media/` for what is fetched |
 | The Matrix worker | `matrix/mod.rs` (the session's loop), and beside it `rooms.rs`, `manage.rs`, `session.rs`, `verify.rs`, `search.rs`, `notify.rs` and others |
 | Agents and scripts | `agent/` (`serve`, `mcp`, `send`, `read`, `listen`) |
 | Settings, themes | `config.rs`, `theme.rs`; `themes/` and `contrib/themes/` at the root |

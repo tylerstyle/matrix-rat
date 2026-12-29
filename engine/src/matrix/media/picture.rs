@@ -203,7 +203,7 @@ fn fetch_small_file_directly(browser: bool, size: Option<u64>, full: bool) -> bo
     !browser && !full && size.is_some_and(|size| size <= SMALL_FILE)
 }
 
-/// Which smaller source (if any) [`download`] should try before falling back to the
+/// Which smaller source (if any) [`before_the_file`] puts before the
 /// original `media.full` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ThumbnailPlan {
@@ -294,7 +294,7 @@ pub(super) async fn load(
     let max = pixel_limit(false, full);
     let decode_deadline = deadline.wall_deadline();
     // Decoding is CPU work and must not hold up the async threads; it shares the single
-    // picture deadline with the fetch steps (`downloads N1`) and keeps the slot until
+    // picture deadline with the fetch steps and keeps the slot until
     // the blocking task exits.
     deadline
         .run(spawn_blocking_holding_slot(slot, move || {
@@ -461,7 +461,7 @@ async fn download_for(
     .map(|downloaded| downloaded.bytes)
 }
 
-/// Computes `(reserve, limit)` for a server-generated thumbnail fetch (`downloads N5`, `R3-8`).
+/// Computes `(reserve, limit)` for a server-generated thumbnail fetch.
 ///
 /// On budgeted (browser) transfers, reserves `THUMBNAIL_BUDGET` plus the `cache_copy_allowance`
 /// for the SDK media-store copy.
@@ -476,7 +476,7 @@ fn server_thumb_limits(budgeted: bool) -> (u64, u64) {
     }
 }
 
-/// Computes `(reserve, limit)` for a sender-provided thumbnail fetch (`downloads N5`, `N6`).
+/// Computes `(reserve, limit)` for a sender-provided thumbnail fetch.
 ///
 /// On budgeted (browser) transfers, honors a declared `thumbnail_info.size <= MAX_DOWNLOAD`
 /// (with slack) so a 3 MiB sender thumbnail is not dropped only to fall back to a 15 MiB

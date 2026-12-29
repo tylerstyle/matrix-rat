@@ -17,7 +17,6 @@ use crate::matrix::media::source::{address, at_either_address, from_store};
 use crate::{files, rt};
 
 /// Pieces of a download on their way to the thread that writes them.
-#[cfg(not(target_family = "wasm"))]
 enum Piece {
     Bytes(matrix_sdk::bytes::Bytes),
     /// All came: without it the download ended early, and nothing is kept.
@@ -26,12 +25,11 @@ enum Piece {
 
 /// Downloads `source` into `dir` under its `name` (or a free name like it), decrypting
 /// it if needed, piece by piece: never more than `limit` bytes, given up after `idle`
-/// without progress ([`PROGRESS`] bytes). The file appears under its name only when it is complete (and, if it
-/// was encrypted, its hash checked); one given up leaves nothing behind. An unencrypted
+/// without [`Progress`]. The file appears under its name only when it is complete (and,
+/// if it was encrypted, its hash checked); one given up leaves nothing behind. An unencrypted
 /// file in the SDK's media store, a local send-queue echo, or a verified encrypted entry
 /// (keyed by address, ciphertext hash, key, and IV) is taken from there; otherwise the
 /// remote file is streamed, decrypted, and hash-checked.
-#[cfg(not(target_family = "wasm"))]
 pub(in crate::matrix::media) async fn save_to_dir(
     client: &Client,
     source: &MediaSource,
@@ -93,14 +91,12 @@ pub(in crate::matrix::media) async fn save_to_dir(
 }
 
 /// Tells the writer of a save that it was given up, when dropped before [`Self::disarm`].
-#[cfg(not(target_family = "wasm"))]
 #[derive(Default)]
 struct GivenUp {
     flag: Arc<std::sync::atomic::AtomicBool>,
     done: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl GivenUp {
     pub(in crate::matrix::media) fn flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.flag.clone()
@@ -111,7 +107,6 @@ impl GivenUp {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Drop for GivenUp {
     fn drop(&mut self) {
         if !self.done {
@@ -122,7 +117,6 @@ impl Drop for GivenUp {
 
 /// Sends the body of `response` to the writer piece by piece: given up when it passes
 /// `limit`, when it made no progress for `idle`, or when the writer stopped.
-#[cfg(not(target_family = "wasm"))]
 async fn stream_pieces(
     mut response: reqwest::Response,
     limit: u64,
@@ -157,14 +151,12 @@ async fn stream_pieces(
 }
 
 /// The pieces of a download, read on the thread that writes them.
-#[cfg(not(target_family = "wasm"))]
 struct Pieces {
     received: tokio::sync::mpsc::Receiver<Piece>,
     current: matrix_sdk::bytes::Bytes,
     at: usize,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Pieces {
     pub(in crate::matrix::media) fn new(received: tokio::sync::mpsc::Receiver<Piece>) -> Self {
         Self {
@@ -175,7 +167,6 @@ impl Pieces {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl std::io::Read for Pieces {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         while self.at >= self.current.len() {
@@ -204,7 +195,6 @@ impl std::io::Read for Pieces {
 /// Writes what `pieces` brings into a new file in `dir`, decrypted with `info` if it is
 /// encrypted, and gives it its name once all came, unless the save was `given_up`
 /// meanwhile. Runs on a blocking thread.
-#[cfg(not(target_family = "wasm"))]
 fn write_pieces(
     mut pieces: Pieces,
     info: Option<MediaEncryptionInfo>,
@@ -225,7 +215,6 @@ fn write_pieces(
 
 /// Copies what `pieces` brings into `out`, decrypted with `info` if it is encrypted. What
 /// could not be written is told as such (a full disk, say), not as a failed download.
-#[cfg(not(target_family = "wasm"))]
 fn copy_pieces<W: std::io::Write>(
     pieces: &mut Pieces,
     info: Option<MediaEncryptionInfo>,
@@ -250,13 +239,11 @@ fn copy_pieces<W: std::io::Write>(
 
 /// A writer that keeps what went wrong with it, for the user: the decryptor and
 /// `io::copy` only say that something did.
-#[cfg(not(target_family = "wasm"))]
 struct TrackWrite<'a, W> {
     out: &'a mut W,
     error: Option<String>,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl<W: std::io::Write> std::io::Write for TrackWrite<'_, W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.out.write(buf).inspect_err(|err| {

@@ -20,11 +20,11 @@ use super::source::is_verified_media_cache_uri;
 use crate::images::{MAX_DOWNLOAD, human_size_down, human_size_up};
 use crate::rt;
 
-/// What a download may take in all at the HTTP layer: no less than the longest of the
-/// budgets above, so that the caller's own budget is what ends a slow download. Without
-/// it the client's 30 s for API requests applied to the whole body, and a 20 MB picture
-/// below about 5 Mbit/s failed every time, Retry included. The browser's `fetch` has no
-/// such limit.
+/// What a download may take in all at the HTTP layer: no less than the longest time that
+/// any kind of download has ([`SAVE_CEILING`]), so that the caller's own budget is what
+/// ends a slow download. Without it the client's 30 s for API requests applied to the
+/// whole body, and a 20 MB picture below about 5 Mbit/s failed every time, Retry
+/// included. The browser's `fetch` has no such limit.
 #[cfg(not(target_family = "wasm"))]
 const TRANSFER_CEILING: Duration = SAVE_CEILING;
 
@@ -91,7 +91,7 @@ pub(crate) enum Refused {
         actual: Option<u64>,
         declared: u64,
     },
-    /// Waiting on the shared browser download byte budget hit [`BUDGET_WAIT`] (`R3-1`).
+    /// Waiting on the shared browser download byte budget took too long.
     Busy,
     Failed,
 }

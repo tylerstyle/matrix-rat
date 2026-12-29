@@ -22,7 +22,7 @@ use crate::rt;
 #[cfg(not(target_family = "wasm"))]
 pub(super) use folder::save_to_dir;
 
-/// A save into a folder goes on as long as data comes ([`Progress`]), up to
+/// A save into a folder goes on as long as data comes ([`super::http::Progress`]), up to
 /// [`files::SAVE_MAX`]: this is only a last bound, for a server that keeps sending
 /// forever. A day: 4 GB in it takes no more than 0.4 Mbit/s.
 #[cfg(not(target_family = "wasm"))]
