@@ -1192,6 +1192,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The whole worker again. While many rooms come in, the rooms are looked at when the list is
+    /// made (`RoomsDue`): nothing changes any more after the
+    /// last of them, and still the members of a chat among them are asked for, and it is called
+    /// after them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chat_that_comes_with_many_rooms_at_once_has_its_name_too() {
+        let create = || fake::state("m.room.create", "", json!({ "room_version": "10" }));
+        let sync = fake::syncing(move |at| {
+            let room = |name: &str| {
+                json!({
+                    "initial": true,
+                    "name": name,
+                    "timeline": [],
+                    "required_state": [create(), member(fake::ME, "join", "Alice")],
+                })
+            };
+            match at {
+                0 => Some(json!({ "!first:localhost": room("First") })),
+                1 => {
+                    let mut rooms = json!({});
+                    for n in 0..200 {
+                        rooms[format!("!r{n}:localhost")] = room("One of many");
+                    }
+                    rooms[CHAT] = json!({
+                        "initial": true,
+                        "joined_count": 1,
+                        "invited_count": 1,
+                        "heroes": [],
+                        "timeline": [],
+                        "required_state": [create()],
+                    });
+                    Some(rooms)
+                }
+                _ => None,
+            }
+        });
+        let server = fake::Server::answering(
+            json!({}),
+            Box::new(move |request| {
+                if is_for_members(request, CHAT) {
+                    let bob = member(BOB, "invite", "Bob Rat");
+                    return Some(fake::Reply::Json(members(CHAT, vec![bob])));
+                }
+                sync(request)
+            }),
+        )
+        .await;
+        let root = crate::matrix::test_folder("names-many");
+        let options = WorkerOptions::agent(SecretStoreMode::File);
+        let (handle, mut events) = spawn_with(worker_paths(&root, "names-many"), options);
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        listed(&mut events, CHAT, "Bob Rat", None).await;
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// We left a room, an answer that was on its way brought it back, which the list does not
     /// show, and then we joined it again. That is no news to the SDK's list of rooms. The name is
     /// read all the same, and at once: the session looks again whenever members came, but here
