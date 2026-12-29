@@ -24,7 +24,7 @@ use crate::matrix::safety::IgnoredSet;
 use crate::time::Instant;
 
 /// Announces what came into rooms before our membership of them was known: the SDK applied
-/// no notification rules to that, and so told no one ([`watch`]) of it.
+/// no notification rules to that, and so told no one ([`watch`](super::watch())) of it.
 pub(super) struct Announcer {
     pub(super) client: Client,
     pub(super) events: crate::matrix::MatrixEventTx,
@@ -187,7 +187,7 @@ impl Announcer {
 /// Names the rooms in which somebody wrote a message that the SDK took in without
 /// notification rules, one at least for each answer that has such a message: it applies none
 /// while our own membership is not known. (Of an answer missed here, a room is not named: it
-/// is counted and announced only if its members are fetched by [`OwnMembers`].)
+/// is counted and announced only if its members are fetched by [`OwnMembers`](super::OwnMembers).)
 pub(super) async fn name_rooms_without_rules(
     own: OwnedUserId,
     mut updates: broadcast::Receiver<RoomUpdates>,

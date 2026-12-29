@@ -36,7 +36,7 @@ impl ActiveGate {
 ///
 /// Every complete frame calls [`Write::flush`] explicitly. If `ui::draw` panics mid-frame
 /// (for instance when the cursor is hidden on the room list or timeline), the panic hook
-/// calls [`restore`] before stack unwinding; ratatui's `Terminal::drop` then calls
+/// calls [`restore`](super::restore) before stack unwinding; ratatui's `Terminal::drop` then calls
 /// `backend.show_cursor()` via `execute!`, which calls `write` + `flush`. Checking both
 /// `ACTIVE` and `std::thread::panicking()` ensures neither `Drop` nor `Terminal::drop`'s
 /// `show_cursor()` can ever flush buffered `\x1b[?2026h` (`BeginSynchronizedUpdate`),

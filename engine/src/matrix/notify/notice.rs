@@ -30,7 +30,7 @@ pub(super) async fn notice(
     left: &LeftRooms,
 ) -> NoticeOutcome {
     // Left here: a sync answer that was on its way can bring the room back, looking
-    // joined and with its last messages (see `super::left`). Those are not news.
+    // joined and with its last messages (see `matrix::left`). Those are not news.
     if left.gone(room) {
         return NoticeOutcome::Ignore;
     }

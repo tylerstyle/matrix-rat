@@ -510,7 +510,7 @@ impl OwnMembers {
             if self.checks.len() >= Self::CHECKS_AT_ONCE {
                 return recount;
             }
-            // A room left here can look joined (see `super::left`): its members are
+            // A room left here can look joined (see `matrix::left`): its members are
             // none of our business any more, and asking would only fail.
             if room.state() != matrix_sdk::RoomState::Joined
                 || left.gone(room)
