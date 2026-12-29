@@ -74,6 +74,8 @@ mod model;
 mod movie;
 mod notes;
 mod notify;
+#[cfg(test)]
+mod pages;
 mod palette;
 mod paths;
 mod people;
