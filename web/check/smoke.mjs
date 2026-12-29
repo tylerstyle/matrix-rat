@@ -11262,6 +11262,8 @@ if (sessionUrl && part("session")) {
         await sleep(100);
         await page.key("m", "KeyM", 77, 0, "m");
         const menuUp = await page.waitFor((t) => t.includes("Reply") && t.includes("Download original"), "file message menu", 5000);
+        // (Of the test's own room: what is there in place of the menu.)
+        if (!menuUp) info(`the screen without the menu of the file:\n${await page.text()}`);
         const savePt = menuUp ? await page.find("Download original", 26) : null;
         if (savePt) {
           const willBeginP = waitEvent("Browser.downloadWillBegin", () => true, 30000);

@@ -121,7 +121,7 @@ pub enum SendState {
 }
 
 /// How the Matrix side addresses a message, for replies, edits, reactions and deletion.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum ItemRef {
     Event(String),
     /// A message of ours that the server has not confirmed yet.

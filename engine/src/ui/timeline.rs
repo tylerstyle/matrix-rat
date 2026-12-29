@@ -167,7 +167,7 @@ impl Row {
         }
         self.source = to;
         for hit in &mut self.hits {
-            hit.2 = renumber_hit(hit.2, to);
+            hit.2 = hit.2.on_message(to);
         }
     }
 }
@@ -1787,107 +1787,6 @@ impl std::fmt::Debug for RowKey {
             .field("dates", &self.dates)
             .field("big", &self.big)
             .finish_non_exhaustive()
-    }
-}
-
-/// If `id` targets a message, returns the same part pointing at message index `to`.
-fn renumber_hit(id: HitId, to: usize) -> HitId {
-    match id {
-        HitId::Message(_) => HitId::Message(to),
-        HitId::Reaction(_, r) => HitId::Reaction(to, r),
-        HitId::Link(_, link) => HitId::Link(to, link),
-        HitId::Image(_) => HitId::Image(to),
-        HitId::PlayMedia(_) => HitId::PlayMedia(to),
-        HitId::PollAnswer(_, answer) => HitId::PollAnswer(to, answer),
-        HitId::Thread(_) => HitId::Thread(to),
-        HitId::CopyCode(_, block) => HitId::CopyCode(to, block),
-        HitId::ReplyQuote(_) => HitId::ReplyQuote(to),
-        HitId::Sender(_) => HitId::Sender(to),
-        HitId::NoteButton(_, kind) => HitId::NoteButton(to, kind),
-        HitId::Pane(_)
-        | HitId::Room(_)
-        | HitId::BarRoom(_)
-        | HitId::RoomFilter
-        | HitId::ComposerText
-        | HitId::Field(_)
-        | HitId::Input(_)
-        | HitId::InputLabel(_)
-        | HitId::Emoji(_)
-        | HitId::Setting(..)
-        | HitId::Splitter
-        | HitId::Button(_)
-        | HitId::Do(_)
-        | HitId::Backdrop
-        | HitId::Overlay
-        | HitId::PopupEscape
-        | HitId::Attachment(_)
-        | HitId::AttachmentPlay(_)
-        | HitId::Palette(_)
-        | HitId::GlobalSearch(_)
-        | HitId::Complete(_)
-        | HitId::Menu(_)
-        | HitId::KeybindRow(_)
-        | HitId::KeybindBtn(_)
-        | HitId::IgnoredRow(_)
-        | HitId::IgnoredUnignore(_)
-        | HitId::ReportIgnoreToggle
-        | HitId::ReportSubmit
-        | HitId::UserSearchRow(_)
-        | HitId::UserSearchInfo(_)
-        | HitId::UserInfoRow(_)
-        | HitId::UserInfoCopy
-        | HitId::UserInfoBanSubmit
-        | HitId::UserInfoRoleOption(_)
-        | HitId::OwnProfileSlot(_)
-        | HitId::PinnedRow(_)
-        | HitId::PinnedUnpin(_)
-        | HitId::ReasonConfirmBtn(_)
-        | HitId::Toast
-        | HitId::ToastDetails
-        | HitId::PollFormSlot(_)
-        | HitId::PollFormRemove(_)
-        | HitId::PollFormMaxStep(_)
-        | HitId::PollVoteAnswer(_)
-        | HitId::PollVoteBtn(_)
-        | HitId::StickerRow(_)
-        | HitId::StickerPackGlobal
-        | HitId::EmojiPackGlobal(_)
-        | HitId::EmojiCategory(_)
-        | HitId::QuickReact(_)
-        | HitId::QuickReactMore
-        | HitId::DetailsFlip
-        | HitId::DetailsCopy
-        | HitId::DoctorCopy
-        | HitId::CrashNoteView
-        | HitId::CrashNoteCopy
-        | HitId::CrashNoteHide
-        | HitId::CrashNoteClear
-        | HitId::PasteText
-        | HitId::ThreadRow(_)
-        | HitId::ThreadsMore
-        | HitId::ThreadsMine
-        | HitId::GalleryRow(_)
-        | HitId::GalleryMore
-        | HitId::ViewerStep(_)
-        | HitId::ViewerPlay
-        | HitId::Collect(_)
-        | HitId::KeywordRow(_)
-        | HitId::KeywordRemove(_)
-        | HitId::SavedRow(_)
-        | HitId::SavedRemind(_)
-        | HitId::SavedRemove(_)
-        | HitId::SavedGap
-        | HitId::ReminderChoice(_)
-        | HitId::ReminderDue
-        | HitId::StatusMentions
-        | HitId::StatusPlayback
-        | HitId::AudioSpeed
-        | HitId::StatusRecording
-        | HitId::StatusUpload
-        | HitId::UpdateReload
-        | HitId::WorkerRestart
-        | HitId::KeyBar(_)
-        | HitId::ComposerSend => id,
     }
 }
 
