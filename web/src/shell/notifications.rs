@@ -71,6 +71,11 @@ impl Shell {
         }
     }
 
+    /// How often all notifications were taken away ([`notify_dom::close_all_notifications`]).
+    pub(crate) fn notifications_cleared(&self) -> Option<u64> {
+        Some(self.notify_dom.try_borrow().ok()?.times_cleared())
+    }
+
     pub(crate) fn take_fallback_notification(&self, tag: &str) -> Option<wasm_bindgen::JsValue> {
         self.notify_dom
             .try_borrow_mut()
