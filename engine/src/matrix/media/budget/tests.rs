@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_sdk::Client;
@@ -7,7 +7,7 @@ use matrix_sdk::ruma::events::room::MediaSource;
 
 use super::{
     BROWSER_INFLIGHT_BUDGET_MIB, BUDGET_WAIT, BUSY_DOWNLOAD, ByteBudget, TimeoutBudget,
-    budget_reservation, cache_copy_allowance,
+    budget_reservation, cache_copy_allowance, whole_file,
 };
 use crate::audio;
 use crate::files::{self, SaveTo};
@@ -51,6 +51,33 @@ fn budget_reservation_uses_declared_size_with_slack_and_cap_fallback() {
         budget_reservation(None, audio::MAX_FILE),
         (audio::MAX_FILE, audio::MAX_FILE)
     );
+}
+
+/// There is room for a file before it is asked for, and it is kept until the file is there.
+/// Waiting for it does not count as time that the download takes.
+#[tokio::test(start_paused = true)]
+async fn room_is_taken_before_a_download_begins_and_kept_until_it_is_over() {
+    let budget = ByteBudget::new(8);
+    let others = budget.acquire(8 * ByteBudget::MIB).await.unwrap();
+    let begun = AtomicBool::new(false);
+    let download = async |limit: u64| {
+        begun.store(true, Ordering::SeqCst);
+        let at_first = budget.available_permits();
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        Ok((limit, at_first, budget.available_permits()))
+    };
+    let (declared, cap) = (Some(3 * ByteBudget::MIB), 6 * ByteBudget::MIB);
+    let within = Duration::from_secs(10);
+    let file = whole_file(Some(&budget), declared, cap, false, within, download);
+    let mut file = std::pin::pin!(file);
+
+    let waits = tokio::time::timeout(Duration::from_secs(60), &mut file).await;
+    assert!(waits.is_err() && !begun.load(Ordering::SeqCst));
+    drop(others);
+    // As much as was declared and 1 MiB more.
+    let got = file.await.unwrap();
+    assert_eq!(got, (4 * ByteBudget::MIB, 4, 4));
+    assert_eq!(budget.available_permits(), 8);
 }
 
 #[tokio::test(flavor = "multi_thread")]
