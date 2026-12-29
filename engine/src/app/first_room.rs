@@ -164,6 +164,7 @@ impl App {
         self.active = top;
         self.timeline = Default::default();
         self.row_cache = None;
+        self.places_leave_messages();
         self.begin_unread_line();
         let room = &mut self.rooms[top];
         let id = room.id.clone();

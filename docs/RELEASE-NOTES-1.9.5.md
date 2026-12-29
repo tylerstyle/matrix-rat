@@ -68,7 +68,10 @@ to you when it cannot go.
 
 - **Code in a message gets its colours on a slow phone, too.** If the first block in a language took too long to
   colour, it stayed plain; after three such blocks, all new ones did.
+- **A click goes to what you see.** If something new came in at the very moment you clicked, the message or the room
+  beside it could be taken.
 - **Letters that are keys in the room list** can be typed into its filter.
+- **The browser's emoji window** leaves out an emoji with a skin tone that your fonts can only draw as two pictures.
 - **What the app found here** begins with **Encryption** when the server no longer has this device's keys. There and
   in `matrix-rat doctor` the keys are named as you have bound them.
 

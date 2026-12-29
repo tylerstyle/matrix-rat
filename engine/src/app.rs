@@ -17,6 +17,7 @@ mod devices;
 mod direct_retry;
 mod doctor;
 mod drafts;
+mod drawn;
 mod edits_out;
 mod emoji_browser;
 mod emotes;
@@ -4809,7 +4810,7 @@ impl App {
             // Of the last frame: made anew with the next.
             composer_view: _,
             title_written: _,
-            hits: _,
+            hits,
             video_bottom_rows: _,
             backdrop_dim: _,
             jumbo: _,
@@ -4849,6 +4850,8 @@ impl App {
         audio.reset_session();
         video.reset_session();
         rooms.clear();
+        // They stand for the rooms and messages by their positions (see `drawn`).
+        hits.clear();
         // The whole list kept for a replaced room that was open would list them again.
         *replaced = Default::default();
         *active = 0;
@@ -5087,6 +5090,7 @@ impl App {
         self.chat_closed = false;
         // Before the count is cleared: it helps to place the "new" line.
         if fresh {
+            self.places_leave_messages();
             self.begin_unread_line();
         }
         self.rooms[index].unread = 0;
@@ -5158,6 +5162,7 @@ impl App {
         self.mention_from = None;
         self.timeline = TimelineState::default();
         self.row_cache = None;
+        self.places_leave_messages();
         self.timeline_rev += 1;
         self.no_unread_line();
         // A new generation: late updates for the room are dropped from here on. The
@@ -6259,9 +6264,11 @@ impl App {
             .and_then(|m| m.item.clone());
         let compose_id = same_timeline.then(|| self.compose_target_id()).flatten();
         let compose_item = self.compose_target_item();
-        if let Some(target) = self.messages_mut() {
-            *target = messages;
-        }
+        let before = self
+            .messages_mut()
+            .map(|target| std::mem::replace(target, messages))
+            .unwrap_or_default();
+        self.places_follow_messages(&before, same_timeline);
         self.request_custom_reaction_emotes();
         let find = |id: Option<&str>, item: Option<&ItemRef>| {
             id.and_then(|id| self.messages().iter().position(|m| m.id == id))
@@ -6520,6 +6527,7 @@ impl App {
         if let Some(messages) = self.messages_mut() {
             messages.remove(index);
         }
+        self.places_close_gap(index);
         // Keep a pending reply or edit pointing at the right message.
         self.compose_mode = match self.compose_mode {
             ComposeMode::Reply(i) | ComposeMode::Edit(i) if i == index => {
@@ -8613,6 +8621,7 @@ impl App {
             .iter()
             .map(|room| (room.id.clone(), room.kind))
             .collect();
+        let drawn_rooms = self.drawn_rooms();
         // Before the first list there is nothing to compare with: no news then.
         let had_rooms = !self.rooms.is_empty();
         let mut risen = Vec::new();
@@ -8682,6 +8691,7 @@ impl App {
                 room
             })
             .collect();
+        self.places_follow_rooms(drawn_rooms);
 
         if chat_came {
             self.direct_chat_came();
@@ -8766,6 +8776,7 @@ impl App {
                 }
                 self.timeline = TimelineState::default();
                 self.row_cache = None;
+                self.places_leave_messages();
                 if matches!(self.compose_mode, ComposeMode::Edit(_)) {
                     self.end_edit();
                 }

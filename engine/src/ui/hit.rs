@@ -1,5 +1,6 @@
 //! Mouse hit-testing. While drawing, every clickable thing registers its rectangle;
-//! mouse events are then resolved against what was actually on screen.
+//! mouse events are then resolved against what was actually on screen. When a list changes
+//! before the next frame, what was drawn is moved along with it (see `app::drawn`).
 
 use ratatui::layout::{Position, Rect};
 
@@ -264,6 +265,126 @@ pub enum HitId {
     ComposerSend,
 }
 
+impl HitId {
+    /// The position of the message this is a part of, among those of the open conversation.
+    fn message_mut(&mut self) -> Option<&mut usize> {
+        match self {
+            HitId::Message(at)
+            | HitId::Reaction(at, _)
+            | HitId::Link(at, _)
+            | HitId::Image(at)
+            | HitId::PlayMedia(at)
+            | HitId::PollAnswer(at, _)
+            | HitId::Thread(at)
+            | HitId::CopyCode(at, _)
+            | HitId::ReplyQuote(at)
+            | HitId::Sender(at)
+            | HitId::NoteButton(at, _) => Some(at),
+            HitId::Room(_)
+            | HitId::BarRoom(_)
+            | HitId::Pane(_)
+            | HitId::RoomFilter
+            | HitId::ComposerText
+            | HitId::Field(_)
+            | HitId::Input(_)
+            | HitId::InputLabel(_)
+            | HitId::Emoji(_)
+            | HitId::Setting(..)
+            | HitId::Splitter
+            | HitId::Button(_)
+            | HitId::Do(_)
+            | HitId::Backdrop
+            | HitId::Overlay
+            | HitId::PopupEscape
+            | HitId::Attachment(_)
+            | HitId::AttachmentPlay(_)
+            | HitId::Palette(_)
+            | HitId::GlobalSearch(_)
+            | HitId::Complete(_)
+            | HitId::Menu(_)
+            | HitId::KeybindRow(_)
+            | HitId::KeybindBtn(_)
+            | HitId::IgnoredRow(_)
+            | HitId::IgnoredUnignore(_)
+            | HitId::ReportIgnoreToggle
+            | HitId::ReportSubmit
+            | HitId::UserSearchRow(_)
+            | HitId::UserSearchInfo(_)
+            | HitId::UserInfoRow(_)
+            | HitId::UserInfoCopy
+            | HitId::UserInfoBanSubmit
+            | HitId::UserInfoRoleOption(_)
+            | HitId::OwnProfileSlot(_)
+            | HitId::PinnedRow(_)
+            | HitId::PinnedUnpin(_)
+            | HitId::ReasonConfirmBtn(_)
+            | HitId::Toast
+            | HitId::ToastDetails
+            | HitId::PollFormSlot(_)
+            | HitId::PollFormRemove(_)
+            | HitId::PollFormMaxStep(_)
+            | HitId::PollVoteAnswer(_)
+            | HitId::PollVoteBtn(_)
+            | HitId::StickerRow(_)
+            | HitId::StickerPackGlobal
+            | HitId::EmojiPackGlobal(_)
+            | HitId::EmojiCategory(_)
+            | HitId::QuickReact(_)
+            | HitId::QuickReactMore
+            | HitId::DetailsFlip
+            | HitId::DetailsCopy
+            | HitId::DoctorCopy
+            | HitId::CrashNoteView
+            | HitId::CrashNoteCopy
+            | HitId::CrashNoteHide
+            | HitId::CrashNoteClear
+            | HitId::PasteText
+            | HitId::ThreadRow(_)
+            | HitId::ThreadsMore
+            | HitId::ThreadsMine
+            | HitId::GalleryRow(_)
+            | HitId::GalleryMore
+            | HitId::ViewerStep(_)
+            | HitId::ViewerPlay
+            | HitId::Collect(_)
+            | HitId::KeywordRow(_)
+            | HitId::KeywordRemove(_)
+            | HitId::SavedRow(_)
+            | HitId::SavedRemind(_)
+            | HitId::SavedRemove(_)
+            | HitId::SavedGap
+            | HitId::ReminderChoice(_)
+            | HitId::ReminderDue
+            | HitId::StatusMentions
+            | HitId::StatusPlayback
+            | HitId::AudioSpeed
+            | HitId::StatusRecording
+            | HitId::StatusUpload
+            | HitId::UpdateReload
+            | HitId::WorkerRestart
+            | HitId::KeyBar(_)
+            | HitId::ComposerSend => None,
+        }
+    }
+
+    /// The position of the room this stands for, among the app's rooms.
+    fn room_mut(&mut self) -> Option<&mut usize> {
+        if let HitId::Room(at) | HitId::BarRoom(at) = self {
+            Some(at)
+        } else {
+            None
+        }
+    }
+
+    /// The same part of the message at `to`, if this is a part of a message.
+    pub(super) fn on_message(mut self, to: usize) -> Self {
+        if let Some(at) = self.message_mut() {
+            *at = to;
+        }
+        self
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct HitMap {
     entries: Vec<(Rect, HitId)>,
@@ -321,6 +442,61 @@ impl HitMap {
         &self.entries
     }
 
+    /// The positions of the messages that something was drawn for, each once.
+    pub(crate) fn messages(&self) -> Vec<usize> {
+        self.positions(HitId::message_mut)
+    }
+
+    /// The positions of the rooms that something was drawn for, each once.
+    pub(crate) fn rooms(&self) -> Vec<usize> {
+        self.positions(HitId::room_mut)
+    }
+
+    /// What was drawn for the message at the first position of a pair stands for the one at the
+    /// second from now on; without one it is taken out. The pairs are in the order of their first
+    /// positions, as [`HitMap::messages`] gives them.
+    pub(crate) fn move_messages(&mut self, moved: &[(usize, Option<usize>)]) {
+        self.move_positions(moved, HitId::message_mut);
+    }
+
+    /// As [`HitMap::move_messages`], for the rooms.
+    pub(crate) fn move_rooms(&mut self, moved: &[(usize, Option<usize>)]) {
+        self.move_positions(moved, HitId::room_mut);
+    }
+
+    fn positions(&self, of: fn(&mut HitId) -> Option<&mut usize>) -> Vec<usize> {
+        let mut all: Vec<usize> = self
+            .entries
+            .iter()
+            .filter_map(|&(_, mut id)| of(&mut id).copied())
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    fn move_positions(
+        &mut self,
+        moved: &[(usize, Option<usize>)],
+        of: fn(&mut HitId) -> Option<&mut usize>,
+    ) {
+        if moved.is_empty() {
+            return;
+        }
+        self.entries.retain_mut(|(_, id)| {
+            let Some(at) = of(id) else {
+                return true;
+            };
+            let Ok(found) = moved.binary_search_by_key(at, |&(from, _)| from) else {
+                return true;
+            };
+            if let Some(to) = moved[found].1 {
+                *at = to;
+            }
+            moved[found].1.is_some()
+        });
+    }
+
     /// The pane under the pointer, looking through whatever lies on top of it.
     pub fn pane_at(&self, column: u16, row: u16) -> Option<Pane> {
         let position = Position::new(column, row);
@@ -357,5 +533,39 @@ mod tests {
         assert_eq!(map.rect_of(HitId::Message(5)), None);
         map.clear();
         assert_eq!(map.at(3, 2), None);
+    }
+
+    #[test]
+    fn places_move_with_their_messages_and_rooms() {
+        let mut map = HitMap::default();
+        let ids = [
+            HitId::Pane(Pane::Timeline),
+            HitId::Message(1),
+            HitId::Reaction(1, 5),
+            HitId::Message(2),
+            HitId::Image(3),
+            HitId::Room(1),
+            HitId::BarRoom(2),
+            HitId::Emoji(1),
+        ];
+        for (row, id) in (0..).zip(ids) {
+            map.add(Rect::new(0, row, 9, 1), id);
+        }
+        assert_eq!((map.messages(), map.rooms()), (vec![1, 2, 3], vec![1, 2]));
+        // Two that change places are not mixed up, and one that is gone is taken out.
+        map.move_messages(&[(1, Some(2)), (2, Some(1)), (3, None)]);
+        map.move_rooms(&[(1, None), (2, Some(7))]);
+        let now: Vec<_> = (0..8).map(|row| map.at(0, row)).collect();
+        let want = [
+            Some(HitId::Pane(Pane::Timeline)),
+            Some(HitId::Message(2)),
+            Some(HitId::Reaction(2, 5)),
+            Some(HitId::Message(1)),
+            None,
+            None,
+            Some(HitId::BarRoom(7)),
+            Some(HitId::Emoji(1)),
+        ];
+        assert_eq!(now, want);
     }
 }
