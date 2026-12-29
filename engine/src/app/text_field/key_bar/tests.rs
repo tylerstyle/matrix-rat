@@ -1,7 +1,8 @@
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::action::{Action, Pane};
-use crate::app::text_field::tests::{Via, bar, edit, login, phone, sent};
+use crate::app::text_field::tests::cases::login;
+use crate::app::text_field::tests::{Via, bar, edit, phone, sent};
 use crate::complete::Member;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::MatrixCmd;

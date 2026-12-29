@@ -1,6 +1,7 @@
 use crate::action::{Action, Pane};
 use crate::app::App;
-use crate::app::text_field::tests::{demo, edit, login, secret, shell};
+use crate::app::text_field::tests::cases::{login, secret};
+use crate::app::text_field::tests::{demo, edit, shell};
 use crate::devices::{KeysPopup, KeysStage, SessionStage, SessionsPopup};
 use crate::grant::{Grant, Step};
 use crate::input::ShellCommand;

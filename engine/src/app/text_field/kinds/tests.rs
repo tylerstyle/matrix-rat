@@ -1,4 +1,5 @@
-use crate::app::text_field::tests::{LOGIN_PW, demo, edit, keys, login, secret};
+use crate::app::text_field::tests::cases::{LOGIN_PW, keys, login, secret};
+use crate::app::text_field::tests::{demo, edit};
 use crate::devices::KeysStage;
 use crate::modal::Modal;
 
