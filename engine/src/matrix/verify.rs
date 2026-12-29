@@ -46,6 +46,7 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use super::answer::{Listener as _, answer, caught};
 use super::crypto_handle::CryptoHandle;
 use super::direct::{Door, Unsaid};
 use super::on_server::{self, NoState};
@@ -1198,7 +1199,7 @@ impl Verifier {
                 let client = self.client.clone();
                 let events = self.events.clone();
                 let refresh = self.refresh.clone();
-                self.spawn(run_guarded_set_up(events, refresh, async move {
+                self.spawn(set_up(events, refresh, async move {
                     set_up_cross_signing(&client, password).await
                 }));
             }
@@ -1352,34 +1353,27 @@ impl Verifier {
     }
 }
 
-/// Panic-guarded wrapper for `VerifyCmd::SetUp`.
-async fn run_guarded_set_up(
+/// Does `work`, setting up the account's identity, and tells what came of it. The status is
+/// looked at again in every case.
+async fn set_up(
     events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
-    work: impl std::future::Future<Output = SetUpOutcome>,
+    work: impl Future<Output = SetUpOutcome>,
 ) {
-    let events_fail = events.clone();
-    let refresh_fail = refresh.clone();
-    crate::reply_guard::run_or_reply_on_panic(
+    answer(
         "verify::set_up",
-        async move {
-            let outcome = work.await;
-            let _ = events.send(MatrixEvent::CrossSigningSetUp(outcome));
-            refresh.notify_one();
-        },
-        move || {
-            let _ = events_fail.send(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Failed(
-                "Setting up verification failed unexpectedly.".to_owned(),
-            )));
-            refresh_fail.notify_one();
-        },
+        events,
+        MatrixEvent::CrossSigningSetUp,
+        SetUpOutcome::Failed("Setting up verification failed unexpectedly.".to_owned()),
+        work,
     )
     .await;
+    refresh.notify_one();
 }
 
-/// Spawns a verification flow guarded by both `ReplyOnDrop` (clears `finished` even on
-/// abort/cancel) and `run_or_reply_on_panic` (sends a final `Cancelled` stage on panic so
-/// the popup and `Verifier::busy()` never wedge).
+/// Runs the verification `flow_id` in a task of its own. It tells its stages itself; if it
+/// panics before the last one, that it is over is told here. `finished` says so in every case, also
+/// after an abort: with it the next verification may begin ([`Verifier::busy`]).
 fn spawn_guarded_flow(
     flow_id: u64,
     peer: String,
@@ -1387,29 +1381,33 @@ fn spawn_guarded_flow(
     this_device: bool,
     events: crate::matrix::MatrixEventTx,
     finished: Arc<AtomicBool>,
-    work: impl std::future::Future<Output = ()> + SendOutsideWasm + 'static,
+    work: impl Future<Output = ()> + SendOutsideWasm + 'static,
 ) -> JoinHandle<()> {
     let finished_drop = Arc::clone(&finished);
-    let finished_fail = Arc::clone(&finished);
     rt::spawn(async move {
         let _mark_done = crate::reply_guard::ReplyOnDrop::new(move || {
             finished_drop.store(true, Ordering::SeqCst);
         });
-        crate::reply_guard::run_or_reply_on_panic("verify::flow", work, move || {
-            finished_fail.store(true, Ordering::SeqCst);
-            let _ = events.send(MatrixEvent::Verification(VerifyUpdate {
-                flow: flow_id,
-                peer,
-                own,
-                one_device: false,
-                this_device,
-                peer_verified: false,
-                stage: VerifyStage::Cancelled {
-                    reason: "Verification failed unexpectedly.".to_owned(),
-                },
-            }));
-        })
-        .await;
+        let stopped = MatrixEvent::Verification(VerifyUpdate {
+            flow: flow_id,
+            peer,
+            own,
+            one_device: false,
+            this_device,
+            peer_verified: false,
+            stage: VerifyStage::Cancelled {
+                reason: "Verification failed unexpectedly.".to_owned(),
+            },
+        });
+        let whole = async {
+            work.await;
+            true
+        };
+        let ended = caught("verify::flow", false, whole).await;
+        // (`finished` already: the last stage was told, and stays the last one.)
+        if !ended && !finished.swap(true, Ordering::SeqCst) {
+            events.tell(stopped);
+        }
     })
 }
 
@@ -6191,6 +6189,22 @@ pub(super) mod tests {
         verifier.stop().await;
     }
 
+    /// What follows the last stage (waiting for the signing keys) says nothing of the
+    /// verification: one that was told as done is not told as cancelled after that.
+    #[tokio::test]
+    async fn a_verification_that_was_told_as_done_is_not_cancelled_by_a_later_panic() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let last_stage = finished.clone();
+        let work = async move {
+            last_stage.store(true, Ordering::SeqCst);
+            panic!("a secret key");
+        };
+        let task = super::spawn_guarded_flow(7, "@a:x".into(), true, true, tx, finished, work);
+        task.await.expect("caught");
+        assert!(rx.try_recv().is_err(), "told a second end");
+    }
+
     /// A panic inside `VerifyCmd::SetUp` emits `CrossSigningSetUp(Failed)` and
     /// nudges `refresh` so `verify.setting_up` never wedges.
     #[tokio::test]
@@ -6201,7 +6215,7 @@ pub(super) mod tests {
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        super::run_guarded_set_up(tx, Arc::clone(&refresh), async {
+        super::set_up(tx, Arc::clone(&refresh), async {
             panic!("synthetic verify set_up panic");
         })
         .await;
