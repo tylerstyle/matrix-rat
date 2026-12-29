@@ -18,6 +18,7 @@ mod viewer;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
+#[cfg(not(target_family = "wasm"))]
 use ratatui::style::Color;
 #[cfg(not(target_family = "wasm"))]
 use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
