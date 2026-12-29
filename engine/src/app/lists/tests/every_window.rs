@@ -1,0 +1,119 @@
+//! Every window of the inventory that lists something is in the tables of the tests, which look at
+//! its keys and at what stays in sight; and where the keys scroll a text, the wheel does too.
+
+use std::collections::BTreeSet;
+
+use ratatui::buffer::Cell;
+
+use super::super::super::inventory::Fixture;
+use super::*;
+use crate::ui::hit::HitId;
+
+/// So few lines that most texts do not fit: what a phone's keyboard leaves, and more.
+const LOW: [u16; 2] = [9, 14];
+
+fn windows() -> impl Iterator<Item = Fixture> {
+    fixtures().into_iter().chain(extra_sweep_fixtures())
+}
+
+fn window(fixture: &Fixture) -> Seat {
+    let (_, commands) = MatrixHandle::for_test();
+    let seat = Seat::before(App::demo(), commands, 80);
+    opened(seat, fixture.setup)
+}
+
+#[test]
+fn every_window_that_lists_something_is_in_the_tables_of_the_tests() {
+    let pages = |names: Vec<&'static str>| {
+        let open = |name| opened_by_name(name).app.window_open();
+        names.into_iter().filter_map(open).collect::<Vec<_>>()
+    };
+    let in_table = pages(TABLE.iter().map(|table| table.list).collect());
+    let in_lists = pages(LISTS.iter().map(|list| list.name).collect());
+    let mut wrong = Vec::new();
+    for fixture in windows() {
+        let mut seat = window(&fixture);
+        let (Some(page), Some(_)) = (seat.app.window_open(), seat.app.list_keys()) else {
+            continue;
+        };
+        let name = fixture.name;
+        if !in_table.iter().any(|other| other.same_page(page)) {
+            wrong.push(format!(
+                "the window `{name}` lists something, as `list_keys` in engine/src/app/lists.rs \
+                 says. Add a line to TABLE in engine/src/app/lists/tests.rs, by the name of a \
+                 window in engine/src/app/inventory.rs that has some rows in it"
+            ));
+        }
+        let steady = seat.app.open_place().is_some();
+        if steady && !in_lists.iter().any(|other| other.same_page(page)) {
+            wrong.push(format!(
+                "the list of the window `{name}` is in `open_place` in engine/src/app/lists.rs. \
+                 Add it to LISTS in engine/src/ui/rows_in_view.rs, filled with rows"
+            ));
+        }
+    }
+    none(&wrong);
+}
+
+/// The rows within the frame of the window, without the column of a scroll bar.
+fn rows(seat: &mut Seat) -> Vec<Vec<Cell>> {
+    let screen = seat.screen();
+    let Some(window) = seat.app.hits.last_rect_of(HitId::Overlay) else {
+        return Vec::new();
+    };
+    let within = Rect::new(
+        window.x + 1,
+        window.y + 1,
+        window.width.saturating_sub(3),
+        window.height.saturating_sub(2),
+    );
+    let row = |row: Rect| row.positions().map(|at| screen[at].clone()).collect();
+    within.rows().map(row).collect()
+}
+
+/// Whether all that changed went up by one row. (In a list the highlight is on another row, too.)
+fn went_up(before: &[Vec<Cell>], after: &[Vec<Cell>]) -> bool {
+    let rows = before.len().min(after.len());
+    let changed: Vec<usize> = (0..rows).filter(|at| before[*at] != after[*at]).collect();
+    changed.split_last().is_some_and(|(_, others)| {
+        others.len() >= 2 && others.iter().all(|at| after[*at] == before[*at + 1])
+    })
+}
+
+#[test]
+fn the_wheel_scrolls_every_text_that_the_keys_scroll() {
+    let mut wrong = Vec::new();
+    let mut scrolled = BTreeSet::new();
+    for fixture in windows() {
+        for height in LOW {
+            let open = || {
+                let mut seat = window(&fixture);
+                seat.resize(height);
+                seat
+            };
+            let before = rows(&mut open());
+            let mut seat = open();
+            press(&mut seat, &[DOWN]);
+            if !went_up(&before, &rows(&mut seat)) {
+                continue;
+            }
+            scrolled.insert(fixture.name);
+            let mut seat = open();
+            let at = seat.app.hits.last_rect_of(HitId::Overlay).unwrap();
+            seat.app.on_event(InputEvent::Scroll {
+                column: at.x + at.width / 2,
+                row: at.y + at.height / 2,
+                lines: 1,
+            });
+            if rows(&mut seat) == before {
+                wrong.push(format!(
+                    "Down scrolls the text of the window `{}`, and the wheel does not. Name the \
+                     text in `modal_text` in engine/src/app/popups.rs",
+                    fixture.name
+                ));
+            }
+        }
+    }
+    none(&wrong);
+    assert!(scrolled.len() >= 5, "{scrolled:?}");
+}
