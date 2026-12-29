@@ -2206,7 +2206,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
             },
         ),
         emotes: app.emotes.rev,
-        emote_pictures: app.images.emote_rev,
+        emote_pictures: app.images.emote_rev(),
         notes: app.notes().rev,
         way_back: room.lineage.predecessor.is_some(),
         dates: app.dates(),

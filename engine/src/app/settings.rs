@@ -1,5 +1,5 @@
 //! The settings menu: what each row shows, and what a change of it does, now and in the
-//! configuration file. The rows themselves are `Setting` in `modal.rs`, the file is read in
+//! configuration file. The rows themselves are `Setting` in `modal/settings.rs`, the file is read in
 //! `config.rs`; the colours have `themes.rs`.
 
 use super::App;
