@@ -67,7 +67,9 @@ Read `doctor.rs`, `app/doctor.rs` and `ui/doctor.rs` for a small one, and the th
    `modal/<subject>.rs`.
 2. `app/<subject>.rs`: open it with `App::open_modal`, handle its keys, take its answers.
 3. `ui/<subject>.rs`: a `draw` function. Use `centered` and `popup` from `ui/modal.rs`: they draw the
-   frame and the hint line, whose `Esc` can be tapped. What can be clicked gets a `HitId`.
+   frame and the hint line, whose `Esc` can be tapped. A window that only scrolls a text is drawn by
+   `text_popup` (`ui/text_popup.rs`), and a row of buttons by `pill_row` (`ui/pills.rs`): it leaves none
+   out where it is narrow. What can be clicked gets a `HitId`.
 
 A window scrolls when it does not fit, keeps its hint line, and works at 80x24 and in the 40 columns of
 a phone.
@@ -122,6 +124,12 @@ If it lies on another one, a test asks for the pair in `is_allowed_parent_child_
 | `question_words` in `ui/asked.rs`, if it asks | no test sees whether the question fits into the window |
 | `cases` in `app/text_field/tests/cases.rs`, for a text field whose `InputTarget` was there before | no test types, pastes or clicks into it |
 | a stored screen at 80x24 ([TESTING.md](TESTING.md#stored-screens)) | a later change can break its look |
+
+## Say something in the status line
+
+**You write** a variant of `Thing` in `ui/status/items.rs`. **The compiler asks** in `item`, below it, for
+its long words, its short ones and what a click does. **Nobody asks** who says it, and at which place:
+`THINGS` in `ui/status/terminal.rs` and in `ui/status/browser.rs`. A thing that is in neither is never said.
 
 ## Add a setting
 

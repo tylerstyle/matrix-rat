@@ -131,8 +131,8 @@ space after the other.
 
 Right-click that line for **Space info**: name, members, settings, and the rooms in it. There, `Enter`
 opens a room, or shows a preview if you are not in it. If you may change the space, `Space` marks a room
-as suggested, `Del` twice takes it out, and **Add a room…** puts one in. The menu of a room has **Add to a
-space…** as well.
+as suggested, `Del` twice takes it out, and **Add a room…** puts one in. The room you pick has buttons for
+all of this, on a phone in a row beneath it. The menu of a room has **Add to a space…** as well.
 
 ### Rooms that moved
 
