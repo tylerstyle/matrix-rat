@@ -8,9 +8,9 @@ use crate::app::{App, ComposeMode};
 use crate::model::ItemRef;
 
 /// A send handed to the worker whose text was the draft of its conversation: a new
-/// message (its number is the [`MatrixCmd::Send`]'s), the caption of files (that of
-/// the [`MatrixCmd::SendFiles`]) or that of a big file the browser uploads around the
-/// send queue (the upload's number, `app::big_upload`).
+/// message (its number is the [`crate::matrix::MatrixCmd::Send`]'s), the caption of
+/// files (that of the [`crate::matrix::MatrixCmd::SendFiles`]) or that of a big file the
+/// browser uploads around the send queue (the upload's number, `app::big_upload`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::app) enum Hand {
     Text(u64),

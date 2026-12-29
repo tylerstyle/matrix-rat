@@ -434,7 +434,7 @@ pub(super) struct Aggregated {
     pub(super) items: Vec<AggItem>,
     pub(super) index_by_id: HashMap<OwnedEventId, usize>,
     /// What there is to know of this device to say why a message cannot be read. Unless an
-    /// [`InRoom`] told it, a device about which nothing is known: then only what the event
+    /// [`super::InRoom`] told it, a device about which nothing is known: then only what the event
     /// itself says counts.
     pub(super) device: CryptoContextInfo,
     /// Total per-target lookup/scan steps counted inside the indexed maps (`TargetIndex`,

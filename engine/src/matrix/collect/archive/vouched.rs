@@ -87,7 +87,7 @@ pub(in crate::matrix) enum Said {
     Unknown,
 }
 
-/// A message as [`messages_from`] makes it, together with what it takes to judge whose
+/// A message as [`super::messages_from`] makes it, together with what it takes to judge whose
 /// word it is. What it says and how that came are taken from the same event here, so
 /// the one cannot be judged by the other's sender or key.
 #[cfg(not(target_family = "wasm"))]
@@ -100,7 +100,7 @@ pub(in crate::matrix) struct Vouched {
     pub edit: Option<Option<Arc<EncryptionInfo>>>,
 }
 
-/// [`messages_from`] for the agent channel: only what are messages (not who joined or
+/// [`super::messages_from`] for the agent channel: only what are messages (not who joined or
 /// what was set), each with how it came. `raw`: oldest first.
 #[cfg(not(target_family = "wasm"))]
 pub(in crate::matrix) async fn vouched(

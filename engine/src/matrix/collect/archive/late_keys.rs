@@ -379,8 +379,8 @@ pub(super) async fn retry_utd_events<S, E>(
     decrypt_utd_indices(room, events, to_retry, yielder).await;
 }
 
-/// The one pass over what is loaded (as for [`Span::Loaded`]: no page was fetched), over
-/// events the test keeps itself.
+/// The one pass over what is loaded (as for [`crate::collect::Span::Loaded`]: no page was
+/// fetched), over events the test keeps itself.
 #[cfg(test)]
 pub(in crate::matrix::collect) async fn retry_loaded_utds(
     room: &Room,

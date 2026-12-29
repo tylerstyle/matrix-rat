@@ -101,7 +101,7 @@ pub(super) async fn load_profiles_into(
 /// messages an archive would hold: edits applied, deletions honoured, ignored people
 /// left out. With `room`, senders are named by their room profiles (looked up into
 /// `profiles` once each); without (tests), by their user IDs. For the gallery's walk
-/// (`super::gallery`), which pages as an archive does but hands over what it finds
+/// (`collect/gallery.rs`), which pages as an archive does but hands over what it finds
 /// page by page.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::matrix::collect) async fn messages_from(

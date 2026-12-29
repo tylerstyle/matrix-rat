@@ -66,7 +66,7 @@ impl std::fmt::Debug for TableRow {
     }
 }
 
-/// A parsed HTML `<table>`, laid out at [`wrap`] time for the width at hand.
+/// A parsed HTML `<table>`, laid out at [`super::wrap()`] time for the width at hand.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Table {
     pub rows: Vec<TableRow>,

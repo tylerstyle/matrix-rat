@@ -16,7 +16,7 @@ use crate::time::Instant;
 /// draft stays away from what is written there ([`App::draft_told`]). A phone's keyboard
 /// corrects a word by its place in the text, which it knows from a moment before: a text put
 /// above just then would be written over. Longer than anybody pauses between two keys, and
-/// shorter than [`IDLE`].
+/// shorter than [`super::IDLE`].
 const TYPING_PAUSE: Duration = Duration::from_millis(700);
 
 impl Drafts {
