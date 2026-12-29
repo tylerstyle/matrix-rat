@@ -81,7 +81,7 @@ pub fn field_selection_state(
 /// `cursor` are the app's. The app's caret goes after a new value, and over a collapsed
 /// caret elsewhere in the same text (a click into the drawn composer), never over a
 /// range the user selected, and never unless `may_set_caret`
-/// ([`FieldFocusPlan::may_set_caret`]).
+/// ([`super::FieldFocusPlan::may_set_caret`]).
 pub fn caret_for_value_sync(
     may_set_caret: bool,
     current: &str,

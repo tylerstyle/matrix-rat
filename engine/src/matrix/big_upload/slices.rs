@@ -1,6 +1,6 @@
-//! A big file is read slice by slice, encrypted as it comes in an encrypted room, and gathered outside
-//! the app's memory ([`Io`]). A picture is cleaned of its metadata on the way, and a video's size and
-//! length are read from it.
+//! A big file is read slice by slice, encrypted as it comes in an encrypted room, and gathered
+//! outside the app's memory ([`Io`]). A picture is cleaned of its metadata on the way, and a
+//! video's size and length are read from it.
 
 use std::io::Read;
 use std::sync::Arc;

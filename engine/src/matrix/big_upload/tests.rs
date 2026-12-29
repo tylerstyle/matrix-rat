@@ -382,7 +382,7 @@ fn big_uploads_print_nothing_private() {
 /// own would: one message with an `EncryptedFile` that another session of ours
 /// (made before the send, so the room's key reaches it) downloads and decrypts back
 /// to the same bytes, the hash over all slices checked. Natively the bytes are in
-/// memory and the SDK uploads them ([`MemoryIo`]); the slices, the keys and the
+/// memory and the SDK uploads them ([`super::slices::MemoryIo`]); the slices, the keys and the
 /// message are those of the browser's way.
 ///
 /// `MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass cargo test

@@ -28,7 +28,7 @@ pub(crate) fn noted_name(name: &str) -> String {
 const UNDER_WAY: &[u8] = b"matrix-rat.big-uploads-under-way";
 
 /// Where those a page cut off are kept from the start that found them until the app
-/// has told of them ([`BigUploadCmd::Told`]): a page closed in between has them told at
+/// has told of them ([`super::BigUploadCmd::Told`]): a page closed in between has them told at
 /// the next start.
 pub(super) const UNTOLD: &[u8] = b"matrix-rat.big-uploads-untold";
 
@@ -58,7 +58,7 @@ pub(super) struct Noted {
     room_id: String,
     name: String,
     size: u64,
-    /// A file waiting its turn, never started ([`BigUploadCmd::Waiting`]). A note
+    /// A file waiting its turn, never started ([`super::BigUploadCmd::Waiting`]). A note
     /// without it is of an upload that started.
     #[serde(default)]
     waiting: bool,
@@ -93,7 +93,7 @@ impl std::fmt::Debug for Interrupted {
 pub(super) struct UnderWay {
     client: Client,
     noted: Arc<tokio::sync::Mutex<Notes>>,
-    /// The worker's write fence ([`BigUploads::set_write_fence`]).
+    /// The worker's write fence ([`super::BigUploads::set_write_fence`]).
     fence: Arc<AtomicBool>,
     /// How often notes were asked to be forgotten, also while [`Self::noted`] is held.
     #[cfg(test)]
@@ -242,7 +242,7 @@ impl UnderWay {
 }
 
 /// The notes of files that waited their turn behind a big upload
-/// ([`BigUploadCmd::Waiting`]), once they go on as a send of files
+/// ([`super::BigUploadCmd::Waiting`]), once they go on as a send of files
 /// (`MatrixCmd::SendFiles`): each is forgotten as its file reaches the send queue or is
 /// refused, and those left once the send is answered (`upload::Uploads`), also where the
 /// session ends first. The app is told of the send then; what it would say back reaches
@@ -296,7 +296,7 @@ impl SentNotes {
 /// The big uploads that were under way when this login's last page stopped (closed,
 /// killed, or the session ended), and how many more were (past those noted), with those
 /// an earlier start found and the app did not tell of yet. No longer noted as under
-/// way: kept until the app has told of them ([`BigUploadCmd::Told`]). At the start of a
+/// way: kept until the app has told of them ([`super::BigUploadCmd::Told`]). At the start of a
 /// session, before any upload of its own begins.
 pub async fn take_interrupted(client: &Client, fence: &AtomicBool) -> (Vec<Interrupted>, usize) {
     // Taken, they are moved: never by a page whose store is not its own to write.

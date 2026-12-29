@@ -1,5 +1,5 @@
-//! What the server says to an upload that the browser made: where the file is now, or why not, in a few
-//! words for the user. (Natively the SDK uploads and reads the answer.)
+//! What the server says to an upload that the browser made: where the file is now, or why not,
+//! in a few words for the user. (Natively the SDK uploads and reads the answer.)
 
 use matrix_sdk::ruma::OwnedMxcUri;
 

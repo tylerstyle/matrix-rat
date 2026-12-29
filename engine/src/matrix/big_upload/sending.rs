@@ -1,5 +1,5 @@
-//! One big file on its way: it is gathered, uploaded, with a small picture of it, and the message about
-//! it goes to the send queue, in its turn among what was sent to the room before.
+//! One big file on its way: it is gathered, uploaded, with a small picture of it, and the
+//! message about it goes to the send queue, in its turn among what was sent to the room before.
 
 use std::sync::Arc;
 
@@ -36,7 +36,7 @@ const ENCRYPTED_TYPE: &str = "application/octet-stream";
 /// Why an upload failed when the server refused the session, even after it was renewed.
 const SESSION_REFUSED: &str = "the server did not accept this session";
 
-/// A [`BigUploadCmd::Start`], taken apart.
+/// A [`super::BigUploadCmd::Start`], taken apart.
 pub struct Started {
     pub upload: u64,
     pub attempt: u32,
