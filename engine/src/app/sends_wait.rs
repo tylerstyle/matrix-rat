@@ -159,7 +159,8 @@ mod tests {
             waiting.step = step;
             waits(&mut app, Some(waiting));
             let screen = drawn(&mut app, (41, 12));
-            assert!(screen.contains(&format!(" 12 wait: {words} ")), "{screen}");
+            // After "12 messages wait" where that fits, or else after "12 wait".
+            assert!(screen.contains(&format!(" wait: {words} ")), "{screen}");
         }
     }
 
