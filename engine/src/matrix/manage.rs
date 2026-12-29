@@ -1450,6 +1450,7 @@ impl Manager {
                 create,
             } => {
                 let (left, direct) = (self.left.clone(), self.direct_chats.clone());
+                let door = self.door.clone();
                 let limit = if create {
                     Limit::changes(TASK_BUDGET, "the chat was started")
                 } else {
@@ -1459,7 +1460,7 @@ impl Manager {
                     "manage::direct_chat",
                     limit,
                     async move {
-                        let chat = direct_chat(&client, &left, &direct, &user_id, create);
+                        let chat = direct_chat(&client, &left, &door, &direct, &user_id, create);
                         emit(match chat.await {
                             Ok(Some(room_id)) => ManageEvent::Opened {
                                 request,
@@ -2115,7 +2116,7 @@ impl Manager {
                 );
             }
             ManageCmd::SetDirect { room_id, direct } => {
-                let chats = self.direct_chats.clone();
+                let (chats, door) = (self.direct_chats.clone(), self.door.clone());
                 self.spawn_setting(
                     room_id,
                     Change::Direct(direct),
@@ -2127,7 +2128,7 @@ impl Manager {
                         const WHAT: &str = "update the direct-chat setting";
                         let people = if direct {
                             // Nothing was sent yet: it could not be done.
-                            let others = others_in(&client, &room, WHAT).await?;
+                            let others = others_in(&client, &room, &door, WHAT).await?;
                             if others.is_empty() {
                                 return Err(ALONE.into());
                             }
@@ -2841,6 +2842,7 @@ fn via_names(via: &[String]) -> Vec<&str> {
 async fn direct_chat(
     client: &Client,
     left: &super::left::LeftRooms,
+    door: &Door,
     direct: &DirectChats,
     user_id: &str,
     create: bool,
@@ -2878,7 +2880,7 @@ async fn direct_chat(
     let created = direct.start(client, &user).await;
     let created = created.map_err(|not| not.failed("start the chat"))?;
     // Or the first messages could go out without a key for them.
-    super::verify::know_member(&created, &user).await;
+    super::verify::know_member(&created, &user, door).await;
     Ok(Some(created.room_id().to_string()))
 }
 
@@ -3536,6 +3538,7 @@ async fn people_now(client: &Client, room: &Room) -> Option<Vec<OwnedUserId>> {
 async fn others_in(
     client: &Client,
     room: &Room,
+    door: &Door,
     what: &'static str,
 ) -> Result<Vec<String>, String> {
     let ask = room.are_members_synced() && room.active_members_count() <= MAX_MEMBERS;
@@ -3548,9 +3551,9 @@ async fn others_in(
         Some(there) => there,
         None => {
             // (This asks the server if the store's list does not count as whole.)
-            let members = room.members(RoomMemberships::ACTIVE);
-            let members = rt::timeout(MEMBERS_TIMEOUT, members).await;
-            let members = members.map_err(|_| requests::late(what))?;
+            let loaded = door.load_members(room, MEMBERS_TIMEOUT).await;
+            loaded.map_err(|unsaid| unsaid.told(what))?;
+            let members = room.members_no_sync(RoomMemberships::ACTIVE).await;
             let members = members.map_err(|err| failed(what, &err).could_not())?;
             members.iter().map(|m| m.user_id().to_owned()).collect()
         }
@@ -5428,16 +5431,16 @@ pub(super) mod tests {
         }
         .client()
         .await;
-        let left = LeftRooms::default();
+        let (left, door) = (LeftRooms::default(), Door::default());
         assert_eq!(
-            direct_chat(&client, &left, &DirectChats::default(), BOB, false).await,
+            direct_chat(&client, &left, &door, &DirectChats::default(), BOB, false).await,
             Ok(Some(chat.to_string()))
         );
         // Left, and looking joined still: there is no chat with Bob (and one would be
         // made, were it asked for).
         left.mark(chat);
         assert_eq!(
-            direct_chat(&client, &left, &DirectChats::default(), BOB, false).await,
+            direct_chat(&client, &left, &door, &DirectChats::default(), BOB, false).await,
             Ok(None)
         );
     }
@@ -5472,9 +5475,9 @@ pub(super) mod tests {
         // The room is there already, with Alice alone in it.
         room.sync_members().await.unwrap();
         assert!(room.are_members_synced());
-        let left = LeftRooms::default();
+        let (left, door) = (LeftRooms::default(), Door::default());
         assert_eq!(
-            direct_chat(&client, &left, &DirectChats::default(), BOB, true).await,
+            direct_chat(&client, &left, &door, &DirectChats::default(), BOB, true).await,
             Ok(Some(inviting::ROOM.to_owned()))
         );
         inviting::say(&room, "hello Bob").await;
@@ -5576,10 +5579,10 @@ pub(super) mod tests {
         }
         .client()
         .await;
-        let left = LeftRooms::default();
+        let (left, door) = (LeftRooms::default(), Door::default());
         left.mark(chat);
         assert_eq!(
-            direct_chat(&client, &left, &DirectChats::default(), BOB, false).await,
+            direct_chat(&client, &left, &door, &DirectChats::default(), BOB, false).await,
             Ok(Some(chat.to_string()))
         );
     }

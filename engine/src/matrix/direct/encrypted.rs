@@ -15,10 +15,10 @@ use matrix_sdk::Room;
 
 use super::tries::not_through;
 use super::{Blocked, Door, GivenUp, PATIENCE};
-use crate::logsafe;
+use crate::logsafe::{self, Why};
 use crate::matrix::{manage, requests};
 
-/// Why it is not known.
+/// Why it is not known whether a room is encrypted, or who is in it (`super::members`).
 pub(in crate::matrix) enum Unsaid {
     /// Nothing may go there now, or it was given up.
     Blocked(Blocked),
@@ -34,6 +34,15 @@ impl Unsaid {
             Self::Blocked(blocked) => not_through(what, blocked),
             Self::Late => requests::late(what),
             Self::Failed(err) => manage::failed(what, &err).could_not(),
+        }
+    }
+
+    /// For the log.
+    pub(in crate::matrix) fn why(&self) -> Why {
+        match self {
+            Self::Blocked(_) => Why::Word("nothing goes out now"),
+            Self::Late => logsafe::TIMED_OUT,
+            Self::Failed(err) => logsafe::kind(err),
         }
     }
 }

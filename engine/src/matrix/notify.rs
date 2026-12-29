@@ -21,6 +21,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use super::MatrixEvent;
+use super::direct::Door;
 use super::left::LeftRooms;
 use super::safety::{IgnoredSet, is_ignored_in};
 use crate::locks::lock_or_recover;
@@ -835,6 +836,8 @@ pub struct OwnMembers {
     lists: rt::JoinSet<(Task, bool)>,
     /// Knows a room before the room list does.
     client: Option<Client>,
+    /// The lists are loaded behind it.
+    door: Door,
     /// The announcer, and who names the rooms: they end with this.
     _tasks: rt::JoinSet<()>,
 }
@@ -873,6 +876,7 @@ impl OwnMembers {
         left: LeftRooms,
         read_here: ReadHere,
         told: Told,
+        door: Door,
     ) -> Self {
         let (announce, rooms) = mpsc::unbounded_channel();
         let (name, named) = mpsc::unbounded_channel();
@@ -896,6 +900,7 @@ impl OwnMembers {
             announce: Some(announce),
             named: Some(named),
             client: Some(client),
+            door,
             _tasks: tasks,
             ..Self::default()
         }
@@ -905,19 +910,13 @@ impl OwnMembers {
     /// `AT_ONCE` slots, and a server that asks for minutes of patience (or, in the
     /// browser, one that never answers) holds it no longer. The list of a big room is a
     /// big answer, so not `requests::STEP`. Answers whether the room has unread messages.
-    async fn fetch(room: Room, budget: Duration) -> Option<bool> {
-        match rt::timeout(budget, room.sync_members()).await {
-            Ok(Ok(())) => Some(room.num_unread_messages() > 0),
-            Ok(Err(err)) => {
+    /// Cut short by the write fence, it asks again after that: nobody else does.
+    async fn fetch(room: Room, door: Door, budget: Duration) -> Option<bool> {
+        match door.load_members_whenever(&room, budget).await {
+            Ok(()) => Some(room.num_unread_messages() > 0),
+            Err(unsaid) => {
                 tracing::debug!(
-                    why = %crate::logsafe::kind(&err),
-                    "could not fetch members for notifications"
-                );
-                None
-            }
-            Err(_) => {
-                tracing::debug!(
-                    why = %crate::logsafe::TIMED_OUT,
+                    why = %unsaid.why(),
                     "could not fetch members for notifications"
                 );
                 None
@@ -1408,9 +1407,9 @@ impl OwnMembers {
                 if self.fetches.len() < Self::AT_ONCE && self.tried.len() < Self::MOST {
                     self.tried.insert(id.to_owned());
                     let task = self.fetching.start(id.to_owned());
-                    let room = Room::clone(room);
+                    let (room, door) = (Room::clone(room), self.door.clone());
                     self.fetches.spawn(async move {
-                        let work = Self::fetch(room, Self::FETCH_BUDGET);
+                        let work = Self::fetch(room, door, Self::FETCH_BUDGET);
                         let unread = crate::crash::catch_unwind_future(work).await;
                         if unread.is_err() {
                             tracing::warn!("own-member fetch panicked");
@@ -1917,7 +1916,8 @@ mod tests {
             "the SDK counts it by itself now"
         );
 
-        let fetched = OwnMembers::fetch(room.clone(), Duration::from_secs(10)).await;
+        let fetched =
+            OwnMembers::fetch(room.clone(), Door::default(), Duration::from_secs(10)).await;
         assert_eq!(fetched, Some(true));
         let own = room.get_member_no_sync(room.own_user_id()).await.unwrap();
         assert!(own.is_some(), "our membership is known now");
@@ -3481,7 +3481,7 @@ mod tests {
         let room = client.rooms().pop().expect("the room");
         let fetched = tokio::time::timeout(
             Duration::from_secs(5),
-            OwnMembers::fetch(room, Duration::from_millis(300)),
+            OwnMembers::fetch(room, Door::default(), Duration::from_millis(300)),
         )
         .await;
         assert_eq!(fetched, Ok(None), "the slot was held on");

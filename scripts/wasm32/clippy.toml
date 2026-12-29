@@ -42,6 +42,20 @@ disallowed-methods = [
     # Nor this: which older rooms go along with one that is left is decided in one place, by
     # what both rooms say, and each is left by itself.
     { path = "matrix_sdk::Room::leave", reason = "`matrix::manage::leaving` decides which rooms go, and leaves each by itself" },
+    # Nor these: they load who is in a room, and the SDK puts the answer in the place of the stored
+    # list, from which whoever sends next takes who gets the key. Behind the write fence the stores
+    # are another page's, so all of that is given up there, in one place.
+    { path = "matrix_sdk::Room::sync_members", reason = "writes the list of members over the stored one, also behind the write fence; use `Door::load_members`" },
+    { path = "matrix_sdk::Room::members", reason = "writes the list of members over the stored one, also behind the write fence; use `Door::load_members`" },
+    { path = "matrix_sdk::Room::get_member", reason = "writes the list of members over the stored one, also behind the write fence; use `Door::load_members`" },
+    { path = "matrix_sdk::Room::human_member_ids", reason = "writes the list of members over the stored one, also behind the write fence; use `Door::load_members`" },
+    { path = "matrix_sdk::Room::member_with_sender_info", reason = "writes the list of members over the stored one, also behind the write fence; use `Door::load_members`" },
+    { path = "matrix_sdk::Room::subscribe_to_identity_status_changes", reason = "loads the members of a room by itself, also behind the write fence; see `Door::anew_after_the_fence`" },
+    { path = "matrix_sdk::Room::subscribe_to_knock_requests", reason = "loads the members of a room by itself, also behind the write fence; see `Door::anew_after_the_fence`" },
+    { path = "matrix_sdk::Room::parent_spaces", reason = "loads the members of a room by itself, also behind the write fence; see `Door::anew_after_the_fence`" },
+    { path = "matrix_sdk::Room::set_is_direct", reason = "loads the members of a room by itself, also behind the write fence; see `Door::anew_after_the_fence`" },
+    { path = "matrix_sdk_ui::timeline::Timeline::fetch_members", reason = "loads the members of a room by itself, also behind the write fence; see `Door::anew_after_the_fence`" },
+    { path = "matrix_sdk_ui::spaces::SpaceService::leave_space", reason = "loads the members of a room by itself, also behind the write fence; see `Door::anew_after_the_fence`" },
     # Nor these: a JPEG's decoder is told no limit for what it keeps besides the pixels (over
     # 1 GiB for a file of 50 KB); `images::decode_pixels` checks that before it decodes.
     { path = "image::DynamicImage::from_decoder", reason = "decodes a JPEG without a limit for its memory; use `images::decode_pixels`" },
