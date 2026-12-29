@@ -524,7 +524,7 @@ async fn a_logout_warns_of_what_waits_in_a_room_that_was_not_opened_since_the_st
     alice
         .until("the answer", |app| app.queued.is_answered())
         .await;
-    assert!(warns(&alice.app));
+    assert!(warns(&alice.app), "{}", alice.app.unsent_in_parts());
 
     stage.connected(true);
     alice.worker.send(MatrixCmd::NudgeSync);
