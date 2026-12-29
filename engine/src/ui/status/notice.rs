@@ -73,77 +73,101 @@ pub(super) fn wrap_waiting(notice: StatusNotice, line_width: u16, max_rows: u16)
     }
 }
 
-/// Puts `items` onto at most `max_rows` rows, in their long words where nothing is cut then.
+/// Puts `items` onto at most `max_rows` rows, said shorter from the last on until nothing is
+/// cut.
 pub(super) fn wrap_items(items: Vec<Item>, line_width: u16, max_rows: u16) -> Wrapped {
-    let short: Vec<Piece> = items.iter().cloned().map(Piece::short).collect();
-    let long: Vec<Piece> = items.into_iter().map(Piece::long).collect();
-    match wrap_pieces(&long, line_width, max_rows) {
-        (wrapped, true) => wrapped,
-        (_, false) => wrap_pieces(&short, line_width, max_rows).0,
+    let mut pieces: Vec<Piece> = items.iter().cloned().map(Piece::long).collect();
+    let (mut wrapped, mut whole) = wrap_pieces(&pieces, line_width, max_rows);
+    for (at, item) in items.into_iter().enumerate().rev() {
+        if whole {
+            break;
+        }
+        pieces[at] = Piece::short(item);
+        (wrapped, whole) = wrap_pieces(&pieces, line_width, max_rows);
     }
+    wrapped
 }
 
 /// Puts `pieces` onto at most `max_rows` (1 or 2) rows, each whole where a row has room for
-/// it, and says whether all of them are there in full. One that is wider than a row is cut,
-/// so that the next one has the second row; only alone it goes on there itself. A click on
-/// one of them never counts for the one beside it, nor for words that do nothing, as
-/// "offline".
+/// it, and says whether all of them are there in full.
+///
+/// One that is wider than a row is cut, so that the next has the second row. Only the last one
+/// goes on there itself: alone, or where all of it is there then. A click on one of them never
+/// counts for the one beside it, nor for words that do nothing, as "offline".
 pub(super) fn wrap_pieces(pieces: &[Piece], line_width: u16, max_rows: u16) -> (Wrapped, bool) {
     let room = inner_width(usize::from(line_width));
     let max_lines = usize::from(max_rows.clamp(1, 2));
-    let alone = pieces.iter().filter(|piece| piece.width() > 0).count() == 1;
-    let mut lines = vec![String::new()];
-    let mut hits = Vec::new();
+    let mut wrapped = Wrapped {
+        mark: None,
+        text_role: Role::Banner,
+        lines: vec![String::new()],
+        hits: Vec::new(),
+    };
     let mut whole = true;
-    for piece in pieces {
-        let text: String = piece.segs.iter().map(|(text, _)| text.as_str()).collect();
+    let last = pieces.iter().rposition(|piece| piece.width() > 0);
+    for (at, piece) in pieces.iter().enumerate() {
+        let mut text: String = piece.segs.iter().map(|(text, _)| text.as_str()).collect();
+        if width(&text) > room {
+            // The last column of a button is not what is missing.
+            text.truncate(text.trim_end().len());
+        }
         let needed = width(&text);
         if needed == 0 {
             continue;
         }
-        let column = |lines: &[String]| match lines.last().map_or(0, |line| width(line)) {
-            0 => 0,
-            words => words + GAP,
-        };
-        if column(&lines) > 0 && column(&lines) + needed > room && lines.len() < max_lines {
-            lines.push(String::new());
+        let before = wrapped.before_next();
+        let mut left = room.saturating_sub(width(&before));
+        if needed > left && wrapped.lines.len() < max_lines {
+            if last == Some(at) && needed > room {
+                let (rows, all) = wrap_two_lines(&format!("{before}{text}"), room, 2);
+                if let [here, there] = rows.as_slice()
+                    && let Some(here) = here.strip_prefix(before.as_str())
+                    && (all || before.is_empty())
+                {
+                    wrapped.write(here, piece.hit);
+                    wrapped.lines.push(String::new());
+                    wrapped.write(there, piece.hit);
+                    whole &= all;
+                    continue;
+                }
+            }
+            if !before.is_empty() {
+                wrapped.lines.push(String::new());
+                left = room;
+            }
         }
-        let mut col = column(&lines);
-        let left = room.saturating_sub(col);
+        whole &= needed <= left;
         // Beside others, a piece is not cut down to a letter or two.
-        if needed > left && col > 0 && left < 3 {
-            whole = false;
-            continue;
-        }
-        let (parts, all) = wrap_two_lines(&text, left, if alone { max_rows } else { 1 });
-        whole &= all;
-        for (at, words) in parts.into_iter().enumerate() {
-            if at > 0 {
-                lines.push(String::new());
-                col = 0;
-            }
-            let line = lines.len() - 1;
-            if col > 0 {
-                lines[line].push_str(&" ".repeat(GAP));
-            }
-            if let Some(id) = piece.hit {
-                hits.push(WrappedHit {
-                    line,
-                    col: col as u16,
-                    width: width(&words) as u16,
-                    id,
-                });
-            }
-            lines[line].push_str(&words);
+        if needed <= left || left >= 3 || wrapped.before_next().is_empty() {
+            wrapped.write(&truncate(&text, left), piece.hit);
         }
     }
-    let wrapped = Wrapped {
-        mark: None,
-        text_role: Role::Banner,
-        lines,
-        hits,
-    };
     (wrapped, whole)
+}
+
+impl Wrapped {
+    /// The last row as far as the next words: what is on it, and a gap.
+    fn before_next(&self) -> String {
+        match self.lines.last() {
+            Some(line) if !line.is_empty() => format!("{line}{}", " ".repeat(GAP)),
+            _ => String::new(),
+        }
+    }
+
+    /// Writes `words` after what is on the last row.
+    fn write(&mut self, words: &str, hit: Option<HitId>) {
+        let before = self.before_next();
+        let line = self.lines.len() - 1;
+        if let Some(id) = hit {
+            self.hits.push(WrappedHit {
+                line,
+                col: width(&before) as u16,
+                width: width(words) as u16,
+                id,
+            });
+        }
+        self.lines[line] = before + words;
+    }
 }
 
 pub(super) fn draw_wrapped(frame: &mut Frame, app: &mut App, area: Rect, notice: &Wrapped) {

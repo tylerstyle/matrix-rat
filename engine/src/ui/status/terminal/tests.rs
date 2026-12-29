@@ -256,3 +256,29 @@ fn nothing_the_status_line_has_to_say_is_cut_where_it_has_room() {
     let some = &wrong[..wrong.len().min(20)];
     assert!(wrong.is_empty(), "{}", some.join("\n"));
 }
+
+/// The connection in short words leaves room for more than a reminder on the only row.
+#[test]
+fn a_very_low_window_shows_what_waits_beside_restart_and_a_reminder() {
+    let mut app = App::demo();
+    app.on_worker_crashed(false);
+    app.toast = None;
+    remind(&mut app);
+    not_verified(&mut app);
+    for width in 31..=120 {
+        let rows = rows(&mut app, width, 4);
+        assert_eq!(rows.len(), 1);
+        let seen = |hit| clicked(&app, &rows, hit);
+        assert_eq!(
+            seen(HitId::WorkerRestart),
+            RESTART_PILL,
+            "{width}: {rows:?}"
+        );
+        assert!(
+            seen(HitId::ReminderDue).starts_with("1 "),
+            "{width}: {rows:?}"
+        );
+        let waits = seen(HitId::Do(Action::StartVerification));
+        assert!(waits.starts_with('⚠'), "{width}: {rows:?}");
+    }
+}

@@ -72,7 +72,7 @@ impl Layout {
 pub(super) fn layout(app: &App, line_width: u16, max_rows: u16) -> Layout {
     let buttons = right_end(app, line_width);
     let free = usize::from(buttons.free);
-    let (left, whole) = beginning(app, free);
+    let (left, whole) = beginning(app, free, false);
     // A toast stands beside all there is to say, or alone.
     let start = if whole { total(&left) + GAP } else { free };
     if let Some(toast) = toast_alone(app, (start, free), line_width, max_rows) {
@@ -85,10 +85,11 @@ pub(super) fn layout(app: &App, line_width: u16, max_rows: u16) -> Layout {
         return Layout::Line { left, buttons };
     }
     let full = usize::from(line_width);
-    let (left, whole) = beginning(app, full);
     let below = max_rows.saturating_sub(u16::from(stopped));
     let restart_fits = total(&fit(connection(app), full)) <= full;
-    if whole || (below == 0 && restart_fits) {
+    let tight = below == 0 && restart_fits;
+    let (left, whole) = beginning(app, full, tight);
+    if whole || tight {
         let buttons = None;
         return Layout::Line { left, buttons };
     }
@@ -110,10 +111,7 @@ pub(super) fn layout(app: &App, line_width: u16, max_rows: u16) -> Layout {
 fn things(app: &App) -> Vec<(Thing, Item)> {
     let said = |thing| {
         let mut item = item(app, thing)?;
-        if thing == Thing::DoNotDisturb {
-            // Its second row has room for it in full.
-            item.short = item.long.clone();
-        } else if thing == Thing::Recording {
+        if thing == Thing::Recording {
             // Only in the browser it is a button.
             item.hit = None;
         }
@@ -132,21 +130,37 @@ fn connection(app: &App) -> Vec<Item> {
         let (mark, mark_role, text) = sync_status_label(app.sync.as_ref());
         (mark, mark_role, text, Role::Status)
     };
-    let said = vec![(format!(" {mark} "), mark_role), (text.to_owned(), role)];
-    let mut items = vec![Item::same(said, None)];
+    let said = |text: &str| vec![(format!(" {mark} "), mark_role), (text.to_owned(), role)];
+    let mut items = vec![Item::same(said(text), None)];
     if app.worker_stopped() {
+        items[0].short = said(WORKER_STOPPED_SHORT);
         let restart = vec![(RESTART_PILL.to_owned(), Role::Pill)];
         items.push(Item::same(restart, Some(HitId::WorkerRestart)));
     }
     items
 }
 
-/// What a line begins with, and whether all of it fits into `room` columns.
-fn beginning(app: &App, mut room: usize) -> (Vec<Piece>, bool) {
+/// What a line begins with, and whether all of it fits into `room` columns. The connection and
+/// "do not disturb" are said shorter only where it is `tight`: there is no second row, and
+/// what stands behind them would be cut off.
+fn beginning(app: &App, mut room: usize, tight: bool) -> (Vec<Piece>, bool) {
     let things = things(app);
     let last = things.last().map(|(thing, _)| *thing);
-    let mut items = connection(app);
-    items.extend(things.into_iter().map(|(_, item)| item));
+    let long = |item: Item| {
+        if tight {
+            item
+        } else {
+            Item::same(item.long, item.hit)
+        }
+    };
+    let mut items: Vec<Item> = connection(app).into_iter().map(long).collect();
+    items.extend(things.into_iter().map(|(thing, item)| {
+        if thing == Thing::DoNotDisturb {
+            long(item)
+        } else {
+            item
+        }
+    }));
     // What waits is said in full only where a hint has room after it.
     let in_full = items
         .last_mut()
