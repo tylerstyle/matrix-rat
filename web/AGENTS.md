@@ -9,7 +9,7 @@ Browser shell around `matrix-rat-engine`, compiled to `wasm32-unknown-unknown` w
   `SystemTime::now` and both types' `elapsed`, which panic in the browser; use `crate::time`).
 - **Pure native tests** (`rlib` crate type; DOM code is gated behind `cfg(target_family = "wasm")`):
   `cargo test -p matrix-rat-web`
-- **Build tool & pin checks**: `scripts/check.sh` runs the tools' tests (`scripts/test-tools.sh`; of this folder `web/tools/test_tools.py` and `test_check_modules.py`); `.forgejo/workflows/release.yml` runs `python3 -I -B web/tools/check_versions.py` against the shell's pinned versions.
+- **Build tool & pin checks**: `scripts/check.sh` runs the tools' tests (`scripts/test-tools.sh`; of this folder `web/tools/test_tools.py`, `test_check_modules.py` and `test_absent_words.py`: a word that a check wants to be absent has to stand somewhere else too); `.forgejo/workflows/release.yml` runs `python3 -I -B web/tools/check_versions.py` against the shell's pinned versions.
 - **Release bundle**: inside `web/shell.nix`:
   `cd web && trunk build --release --cargo-profile web`
 - **Headless Chromium suite**: `web/check/smoke.sh` (`SMOKE_ONLY=<part>` for one part). `web/check/smoke.mjs` lists the parts in their order; each is a function in a file of `web/check/smoke/`, and `smoke/driver/` holds what they drive the browser with (after an edit, `python3 -I -B web/tools/test_check_modules.py` says in seconds whether they would still start: syntax, imports, nothing that runs at import). Full runs (without `SMOKE_ONLY` or custom `SMOKE_DIST`) automatically build `--features test-crash-hook` into a temporary directory and run `check/crash-panic.sh` at the end (`SMOKE_SKIP_CRASH_HOOK=1` skips it); `SMOKE_ONLY=crash-note-panic` alone does only that build and run.
