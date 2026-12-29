@@ -538,8 +538,7 @@ fn group_of(action: Action, ctx: &PaletteContext) -> u8 {
             action.facts().about == About::Message
                 || matches!(
                     action,
-                    Action::PauseAudio
-                        | Action::PlaybackSpeed
+                    Action::PlaybackSpeed
                         | Action::OpenPinned
                         | Action::OpenThreads
                         | Action::JumpToNewest

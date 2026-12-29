@@ -16,11 +16,12 @@
 //!
 //! 1. Its variant in [`Action`], and its row here. If it gets a default key: a `bind` in
 //!    `keymap/defaults.rs`.
-//! 2. What it does: an arm in `App::perform`.
+//! 2. What it does: an arm in `App::carry_out`.
 //! 3. When it can be done: an arm in `action_enabled` in `palette/actions.rs`. If the palette calls
 //!    it by another name than column 6, or by one that changes: an arm in `title`, there too.
 //!
-//! The compiler asks for these three, a test for a way to it on a phone
+//! The compiler asks for these three. Tests ask whether column 3 agrees with what the action does
+//! (`app/needs.rs`), whether the palette lists it as column 5 says, and for a way to it on a phone
 //! (`every_action_has_a_way_without_esc_ctrl_or_alt`). Nobody asks for the rest:
 //!
 //! - `docs/KEYS.md`: its line.
@@ -321,11 +322,11 @@ action_table! {
             ["oldest", "first message", "top", "start of room", "history"]),
         Action::PlayAudio               => ("play_audio",            Timeline, Message, Once,    Listed,  "Play or stop voice and audio",
             ["sound", "voice message", "listen", "stop audio"]),
-        // What plays belongs to the open room.
-        Action::PauseAudio              => ("pause_audio",           Timeline, Chat,    Once,    Listed,  "Pause or resume audio (mpv)",
+        // Only while the selected message is the one that plays.
+        Action::PauseAudio              => ("pause_audio",           Timeline, Message, Once,    Listed,  "Pause or resume audio (mpv)",
             ["sound", "voice message"]),
-        Action::SeekAudio(Dir::Left)    => ("audio_back",            Timeline, Chat,    Repeats, Never,   "Audio back 5 s (mpv)", []),
-        Action::SeekAudio(Dir::Right)   => ("audio_forward",         Timeline, Chat,    Repeats, Never,   "Audio forward 5 s (mpv)", []),
+        Action::SeekAudio(Dir::Left)    => ("audio_back",            Timeline, Message, Repeats, Never,   "Audio back 5 s (mpv)", []),
+        Action::SeekAudio(Dir::Right)   => ("audio_forward",         Timeline, Message, Repeats, Never,   "Audio forward 5 s (mpv)", []),
         Action::PlaybackSpeed           => ("audio_speed",           Timeline, App,     Once,    Listed,  "Audio playback speed",
             ["playback speed", "speed", "faster", "slower", "voice message", "1.25x", "1.5x", "2x"]),
         Action::Transcribe              => ("transcribe",            Timeline, Message, Once,    Listed,  "Transcribe voice or audio",
@@ -367,7 +368,7 @@ action_table! {
         | Action::Manage(_)
         | Action::Devices(_) => (App, Once, Own, []),
         // It goes back and forward only.
-        Action::SeekAudio(Dir::Up | Dir::Down) => (Chat, Repeats, Never, []),
+        Action::SeekAudio(Dir::Up | Dir::Down) => (Message, Repeats, Never, []),
         Action::ShowCrashNote => (App, Once, Own,
             ["crash", "crash note", "last crash", "bug report", "diagnostics"]),
         Action::ReadNotice => (App, Once, Own, ["message", "invitation", "answer"]),
