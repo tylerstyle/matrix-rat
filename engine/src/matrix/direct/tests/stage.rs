@@ -578,6 +578,34 @@ impl Stage {
         self.turns.hold_sync.store(false, Ordering::SeqCst);
     }
 
+    /// From now on the server answers no sync. Ends once the app says so, and says nothing else of
+    /// the sync for twice its `patience`. By then the owner of the send queues, which has a task of
+    /// its own, knows of the silence, too: on a busy computer it can hear of it a moment after the
+    /// app has. And no late answer of before is on its way any more that would end it.
+    pub(super) async fn falls_silent(&self, events: &mut MatrixEventRx, patience: Duration) {
+        self.turns.hold_sync.store(true, Ordering::SeqCst);
+        self.until("both syncs held at server", || {
+            self.turns.held_syncs.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+        let lasts = async {
+            let mut says_so = false;
+            loop {
+                match tokio::time::timeout(patience * 2, events.recv()).await {
+                    Ok(event) => {
+                        if let MatrixEvent::Sync(status) = event.expect("worker stopped") {
+                            says_so = status == SyncStatus::NoAnswer;
+                        }
+                    }
+                    Err(_) if says_so => return,
+                    Err(_) => {}
+                }
+            }
+        };
+        let lasts = tokio::time::timeout(Duration::from_secs(60), lasts).await;
+        lasts.expect("the app does not say that no answer comes");
+    }
+
     /// Triggers a sync outage and returns the request count at the moment the server begins
     /// answering again.
     pub(super) async fn outage_and_return(&self, events: &mut MatrixEventRx) -> usize {

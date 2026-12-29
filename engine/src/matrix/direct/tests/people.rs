@@ -8,7 +8,7 @@ use super::stage::*;
 use crate::matrix::agent::AgentCmd;
 use crate::matrix::spaces::fake;
 use crate::matrix::verify::tests::wait_for;
-use crate::matrix::{MatrixCmd, MatrixEvent, SyncStatus, WorkerOptions};
+use crate::matrix::{MatrixCmd, MatrixEvent, WorkerOptions};
 
 /// After an outage, forwarding into an encrypted room asks for new devices first.
 #[tokio::test(flavor = "multi_thread")]
@@ -186,8 +186,9 @@ async fn forward_looks_at_members_after_media_download() {
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_send_asks_for_new_devices_while_the_sync_has_no_answers() {
     let stage = Stage::new("agent-silence", true, true).await;
+    let patience = Duration::from_secs(1);
     let options = WorkerOptions {
-        sync_patience: Duration::from_secs(1),
+        sync_patience: patience,
         ..options()
     };
     let (handle, mut events) = stage.log_in_with(options, true).await;
@@ -210,11 +211,7 @@ async fn agent_send_asks_for_new_devices_while_the_sync_has_no_answers() {
     };
     asks_for_bob(1).await;
     assert!(!asks_for_bob(2).await, "asked before each message");
-    stage.turns.hold_sync.store(true, Ordering::SeqCst);
-    wait_for(&mut events, "no answer", |event| {
-        matches!(event, MatrixEvent::Sync(SyncStatus::NoAnswer))
-    })
-    .await;
+    stage.falls_silent(&mut events, patience).await;
     let asked = asks_for_bob(3).await;
     stop(handle, events).await;
     assert!(asked, "sent in a silence without asking for Bob's devices");
