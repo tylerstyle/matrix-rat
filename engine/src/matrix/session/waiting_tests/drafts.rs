@@ -1,10 +1,13 @@
 //! Messages that were begun and not sent as the server ended the session: they are drafts again
 //! after the next login, each where it was, and a logout says how many it drops.
 
+use super::super::login_again::commit_preserved_reauth;
+use super::super::new_login::Login;
 use super::super::tests::logged_in_target;
-use super::super::{Login, Saving, commit_preserved_reauth, mark_soft_logout, open_state_store};
+use super::super::{mark_soft_logout, open_state_store};
 use super::*;
 use crate::matrix::drafts::list::{Ask, all_in};
+use crate::matrix::saving::Saving;
 
 const ELSEWHERE: &str = "a word about the other one";
 const IN_THREAD: &str = "half an answer";
