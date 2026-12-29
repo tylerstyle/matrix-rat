@@ -2658,7 +2658,7 @@ mod tests {
         assert_eq!(toast(&app), "film.mp4: upload cancelled, nothing was sent");
         assert_eq!(
             format!("{:?}", app.big_uploads),
-            "BigUploads { list: [], deferred: [], read_now: 0, not_lost: 0, next: 1, \
+            "BigUploads { list: [], deferred: [], read_now: 0, asked: 0, not_lost: 0, next: 1, \
              interrupted: 0 }"
         );
     }

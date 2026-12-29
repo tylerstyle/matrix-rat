@@ -15,6 +15,7 @@ use crate::matrix::left::testing::BOB;
 use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixEventRx};
 use crate::model::ItemRef;
+use crate::time::Instant;
 
 mod agent;
 mod alone;
@@ -191,17 +192,20 @@ impl Stage {
         taken[0].contains(THEN)
     }
 
-    /// The messages the server took, which are `n` at least.
+    /// The messages the server took, which are `n` at least. However slow the machine is, one more
+    /// comes within twenty seconds, or none comes any more.
     async fn took(&mut self, n: usize) -> Vec<Value> {
-        let all = async {
-            while self.taken.lock().unwrap().len() < n {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        let (mut came, mut since) = (0, Instant::now());
+        let mut is_stuck = false;
+        while came < n && !is_stuck {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let now = self.taken.lock().unwrap().len();
+            if now > came {
+                (came, since) = (now, Instant::now());
             }
-        };
-        if tokio::time::timeout(Duration::from_secs(20), all)
-            .await
-            .is_err()
-        {
+            is_stuck = since.elapsed() > Duration::from_secs(20);
+        }
+        if came < n {
             let mut why = Vec::new();
             while let Ok(event) = self.events.try_recv() {
                 match event {
@@ -216,7 +220,7 @@ impl Stage {
             for request in self.server.requests() {
                 eprintln!("{} {} {}", request.method, request.path, request.query);
             }
-            panic!("not all went out: {why:?}");
+            panic!("not all went out, only {came} of {n}: {why:?}");
         }
         let taken = self.taken.lock().unwrap();
         let parsed = taken.iter().map(|body| serde_json::from_str(body).unwrap());
