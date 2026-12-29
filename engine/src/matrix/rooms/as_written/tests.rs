@@ -36,11 +36,16 @@ async fn attach(queue: &RoomSendQueue, name: &str) {
     queued.await.unwrap();
 }
 
+/// What a message says, a picture its name alone.
+fn words(message: &Message) -> &str {
+    message.body.trim_start_matches(['🖼', ' '])
+}
+
 /// What waits in the room, from top to bottom.
 fn waiting(messages: &[Message]) -> Vec<&str> {
     let ours = |message: &&Message| matches!(message.item, Some(ItemRef::Transaction(_)));
     let ours = messages.iter().filter(ours);
-    ours.map(|message| message.body.as_str()).collect()
+    ours.map(words).collect()
 }
 
 /// Texts and files that wait in a room that is opened stand in the order they were written in, and
@@ -139,6 +144,6 @@ async fn a_photo_that_has_gone_out_stays_above_the_text_behind_it() {
     queue.set_enabled(true);
     let gone = |message: &Message| message.own && message.state == SendState::Sent;
     let shown = timeline_where(&mut events, ROOM, 1, |shown| shown.iter().any(gone)).await;
-    let bodies: Vec<&str> = shown.iter().map(|message| message.body.as_str()).collect();
-    assert_eq!(bodies, ["hello", "one.png", "after one"]);
+    let all: Vec<&str> = shown.iter().map(words).collect();
+    assert_eq!(all, ["hello", "one.png", "after one"]);
 }
