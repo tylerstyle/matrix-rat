@@ -142,6 +142,11 @@ impl Window {
         (self.kind, self.page) == (other.kind, other.page)
     }
 
+    /// Whether it shows one of several pages.
+    pub(super) fn has_pages(self) -> bool {
+        self.page.is_some()
+    }
+
     /// Whether it was opened where `before` was: another window, or another page of that one.
     /// (Back on its first page is not.)
     pub(super) fn opened_from(self, before: Option<Self>) -> bool {

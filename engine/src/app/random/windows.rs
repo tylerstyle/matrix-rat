@@ -133,6 +133,10 @@ const WINDOWS: &[&str] = &[
     "extra: new chat starting asked again",
     "extra: new chat not started",
     "quick reactions",
+    "extra: room info encrypt confirm",
+    "extra: new space",
+    "extra: invite",
+    "extra: summary",
 ];
 
 /// The window with this number; none for 0. The numbers past the end begin again at the first, so

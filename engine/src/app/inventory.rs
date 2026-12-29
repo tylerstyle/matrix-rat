@@ -31,6 +31,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 use super::App;
+use super::collect::{self, CatchUpPopup, CatchUpStage, Of};
 use super::global_search::GlobalSearch;
 use super::question::About;
 use crate::action::{Action, Dir, Pane};
@@ -46,7 +47,7 @@ use crate::keymap::{ACTIONS, DEFAULT, Editor, EditorStage, Keymap};
 use crate::keywords::KeywordsPopup;
 use crate::lineedit::LineEdit;
 use crate::manage::{
-    BanPrompt, Confirm, InfoPopup, InfoRow, NewPopup, OnTop, RoleChooser, SettingSubview,
+    BanPrompt, Click, Confirm, InfoPopup, InfoRow, NewPopup, OnTop, RoleChooser, SettingSubview,
     Stage as NewStage,
 };
 use crate::matrix::{
@@ -2479,6 +2480,20 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             backdrop_ignored: false,
         },
         Fixture {
+            name: "extra: room info encrypt confirm",
+            setup: |app| {
+                let mut info = populated_room_info();
+                info.on_top = OnTop::Page(SettingSubview::EncryptConfirm {
+                    confirm: LineEdit::new(),
+                    focus: 0,
+                    error: None,
+                });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
             name: "extra: room info history",
             setup: |app| {
                 let mut info = populated_room_info();
@@ -2626,11 +2641,46 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             backdrop_ignored: false,
         },
         Fixture {
+            name: "extra: new space",
+            setup: |app| {
+                let mut popup = NewPopup::new(NewStage::Choose);
+                popup.go(NewStage::CreateSpace);
+                app.modal = Some(Modal::New(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: invite",
+            setup: |app| app.perform(Action::Manage(Click::Stage(NewStage::Invite))),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
             name: "extra: new browse",
             setup: |app| {
                 let mut popup = NewPopup::new(NewStage::Choose);
                 popup.go(NewStage::Browse);
                 app.modal = Some(Modal::New(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: summary",
+            setup: |app| {
+                app.open_modal(Modal::Collect(collect::Popup::CatchUp(CatchUpPopup {
+                    room_name: "Lunch".into(),
+                    program: "summary".into(),
+                    last: None,
+                    stage: CatchUpStage::Done {
+                        summary: (1..=30).map(|at| format!("Point {at}\n")).collect(),
+                        messages: 30,
+                        cut: false,
+                        of: Of::Unread,
+                    },
+                    lines: crate::scroll::Text::default(),
+                })));
             },
             has_esc_footer: true,
             backdrop_ignored: false,
@@ -2830,7 +2880,6 @@ fn is_allowed_parent_child_hit(
     child_rect: ratatui::layout::Rect,
     child: HitId,
 ) -> bool {
-    use crate::manage::Click;
     use crate::ui::hit::InputTarget;
     let contains = parent_rect.x <= child_rect.x
         && parent_rect.right() >= child_rect.right()
@@ -3385,3 +3434,6 @@ fn popup_buttons_fit_without_truncation_or_drop_at_phone_sizes() {
         issues.join("\n")
     );
 }
+
+#[cfg(test)]
+mod every_page;
