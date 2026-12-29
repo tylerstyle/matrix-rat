@@ -1,0 +1,167 @@
+# How the program fits together
+
+Read this before you change more than one file. It says who owns what, and follows one message out and
+one message in. The places that a new command, window, setting or message to the worker needs are in
+[ADDING.md](ADDING.md). Which folder holds what is in [README.md](README.md#where-things-are). Paths
+here start at `engine/src/` unless they name another folder.
+
+## The two halves
+
+| | The app | The worker |
+|---|---|---|
+| Where | `app.rs`, `app/`, `ui/` | `matrix/` |
+| Owns | everything that is on the screen: `App` | the Matrix library (`matrix-sdk`), its stores, the connection |
+| Runs | on one thread, and never waits | on tokio; in the browser on the page's one thread |
+| Never | calls `matrix-sdk` | draws, or decides what a key means |
+
+They share no state. The app sends a `MatrixCmd`, the worker answers with a `MatrixEvent`; both are
+enums in `matrix/mod.rs`. Types of the SDK stay in the worker. What the app gets are plain types of our
+own (`model.rs`).
+
+**An answer may come late.** The user can have left the room by then. So a request carries a number
+(`request`, `generation`, `watch`), the answer quotes it, and the app drops an answer whose number is
+not the current one.
+
+**Around both is a shell.** What the app wants of the machine it runs on, it asks for, and the shell
+does it: `shell/terminal.rs` in the terminal, `web/src/shell.rs` in the browser. Requests are `App`'s
+`take_…` functions and `OsRequest`. What the app wants to know of the machine goes through `probes.rs`,
+what it keeps through `storage.rs`. Tasks and timers come from `rt.rs`, the clock from `time.rs`:
+tokio's runtime and the clocks of `std` do not exist in the browser. Actions and settings that the
+browser does not have are listed in `platform.rs`, and nowhere else.
+
+**The worker has a second user.** `matrix-rat serve` (`agent/`) drives it with the same commands and
+events, without a screen. A new event has to be placed there, too.
+
+## One way in
+
+Whatever a user can do is an `Action` (`action.rs`). A key, a click, an entry of a menu or of the
+palette all lead to the same action, and `App::perform` carries it out. So a second way to do something
+never gets code of its own, and has the same questions and the same check of rights.
+
+- **Keys** come from the keymap (`keymap.rs`), and so from the user's `[keys]`. Fixed are only the keys
+  inside a window (moving in its list, answering, typing, `Esc`), those of the picture viewer and the
+  video, and those that edit the draft. A chord that a window takes for itself is also named in
+  `App::binds`: every other chord is left to the browser.
+- **Clicks** go by what was drawn. While `ui/` draws, it notes what lies where in a `HitMap`
+  (`ui/hit.rs`). A click looks up the `HitId` under it.
+- **Inside a window** a key and the button beside it call the same function, as `c` and "Copy as text"
+  do in `app/doctor.rs`.
+- **Slash commands** are in `app/commands.rs`. They use the same functions as the actions.
+- What the user has no right to do is left out or greyed, with the reason. It is never offered and then
+  refused.
+
+## A key press becomes a sent message
+
+1. **The shell hears it.** `shell/terminal.rs` reads the terminal's events; in the browser the listeners
+   in `web/src/listen.rs` hand theirs to `web/src/shell.rs`. Both make an `InputEvent` (`input.rs`) of
+   it and call `App::on_event`.
+2. **The app finds out who gets the key:** the open window first, then a video or a picture, then the
+   pane with the focus. There the keymap turns the key into an `Action`. In the message box a character
+   without an action is typed into the draft (`composer.rs`).
+3. **Enter is `Action::Send`.** The app looks for a slash command, a poll and files that wait. What is
+   left is text, and `format.rs` makes a message of its Markdown and mentions.
+4. **The app sends `MatrixCmd::Send`** with a number for this message. The text stays stored as a draft
+   until the worker says that it is safe (`app/drafts.rs`).
+5. **The worker looks up whose command it is.** `matrix/home.rs` names the part that handles each
+   command. This one belongs to the open rooms (`Timelines` in `matrix/rooms.rs`), which hand it to
+   `matrix/rooms/sending.rs`.
+6. **The message waits for its turn.** Each room has a lane (`matrix/lanes.rs`), so that what was
+   written first goes first. `matrix/rooms/to_send.rs` makes the content, for a reply with the message
+   it answers.
+7. **It goes into the SDK's send queue,** which is kept on disk. The app hears `TextQueued` and lets go
+   of the draft. If that did not work it hears `TextNotSent`, or `TextUnsure` where nobody knows whether
+   the message went into the queue. Both give the text back to its conversation. After `TextUnsure` the
+   user is also told to look before sending it again (`app/unsure.rs`).
+8. **The queue sends when it may.** `matrix/outbox/` decides that: not while the connection is down, not
+   before it is known who is in the room. The SDK encrypts, sends and tries again.
+
+On the screen the message is there since step 7: the SDK adds it to the room's timeline at once, and it
+comes back the way that everything comes.
+
+## Something from the server gets on the screen
+
+1. **The SDK syncs** in the worker. `matrix/sync_retry.rs` starts it again when it fails, with growing
+   pauses.
+2. **The open room has a task** in `matrix/rooms.rs` that hears every change of its timeline. It
+   collects them for a moment and makes our own `Message`s of them: `matrix/convert.rs` reads the event,
+   `matrix/receipts.rs` adds who has read it, `matrix/bridge.rs` what is special in a bridged room.
+3. **It sends `MatrixEvent::Timeline`** with the whole list and the generation of the open room. The
+   room list goes the same way, as `MatrixEvent::Rooms`.
+4. **The channel keeps only the newest** of such lists (`matrix/channel.rs`, `shell/held_events.rs`).
+   Answers to requests are all kept, in their order.
+5. **`App::on_matrix` takes it in.** A timeline of a room that is no longer open is dropped. If
+   something changed, the app is marked as dirty.
+6. **The shell draws a frame** when the app is dirty: `ui::draw` (`ui/mod.rs`), the messages in
+   `ui/timeline.rs`. The `HitMap` is made anew with it. News can change a list before that: then
+   `app/drawn.rs` moves the places of the last frame along, so that a click still means what the user
+   sees.
+
+## Who decides
+
+Some rules have many callers and must have one owner. If you need one of these, ask the owner. Do not
+write the rule a second time next to your code.
+
+| What | The owner |
+|---|---|
+| The end of a session in the app | `App::reset_session`. It names every field of `App`, so a new one does not compile until you say what becomes of it. `app/fresh.rs` compares the result with a new app. |
+| Its end in the worker | `matrix/ended.rs`, and `matrix/waited.rs` for what still waited to be sent |
+| Whether a room may send now | `matrix/outbox/`. Only its `gate.rs` turns a send queue on. Tell the `Outbox` what happened, not what to do. |
+| The order in a room | `matrix/lanes.rs` |
+| What goes to the server past the queue (forwarding, the end of a poll, an agent's message) | the `Door` in `matrix/direct.rs` |
+| Whether a room is encrypted, asked before something goes there | `matrix/direct/encrypted.rs` |
+| Loading who is in a room | `Door::load_members` in `matrix/direct/members.rs` |
+| Which page may write the browser's stores | the write fence, `matrix/fence.rs`. Which tab has the session is settled in `web/src/lock.rs`. |
+| Which rooms go when one is left | `matrix/manage/leaving.rs` |
+| Levels and permissions of a room | `matrix/levels.rs` |
+| What may be done to a person in a room | `person.rs` |
+| "Press again to confirm" | `app/question.rs` |
+| Which keys move in a window's list | `App::list_move` in `app/lists.rs` |
+| Rows that change while the user aims at one | `rowguard.rs` |
+
+`clippy.toml` refuses many calls that would go around an owner, and names the owner in the message.
+
+## Whatever comes from the network is hostile
+
+- **Count and length have a limit.** Every list has a largest size, and what is more is only counted
+  (`MAX_KEYWORDS` in `matrix/keywords.rs`).
+- **Text is cleaned** before it is stored for the screen: `text::sanitize`, or `sanitize_line` for
+  names. Otherwise it could carry commands for the terminal.
+- **Addresses are checked** before they are opened or fetched.
+- **Work has a time limit,** and memory has one: a request goes by `matrix/requests.rs`, a picture
+  through `images::decode_pixels`.
+- **A file that the user names** is read on a thread of its own (`user_fs.rs`): a network drive that is
+  gone would hold up whoever opens it.
+
+A new reader of foreign data gets a [fuzz target](../../fuzz/README.md), too.
+
+## Nothing private in logs
+
+No message text, typed text, name, id, path, address or key goes into a log or into `Debug` output, nor
+the text of an error of the SDK or the server, which can hold all of these. Log the kind of an error:
+`logsafe::kind`. A type that holds private data has a `Debug` written by hand.
+`the_debug_output_of_the_app_holds_nothing_private` (`app/tests.rs`) fills the whole app and looks for
+private words in its output. Extend it when you add a field.
+
+## One subject, four files
+
+A feature usually has the same name in each layer. The notification keywords are a good one to read
+first:
+
+| File | Holds |
+|---|---|
+| `keywords.rs` | the state of the window, and the rules that need neither screen nor server |
+| `app/keywords.rs` | opening it, its keys, the worker's answers |
+| `ui/keywords.rs` | drawing it |
+| `matrix/keywords.rs` | its commands and events, and the worker's side |
+
+`app/keywords.rs` is an `impl App` block. A child module sees the private fields of its parent, so `App`
+can be divided into files without making anything public.
+
+[ADDING.md](ADDING.md) goes through all the places.
+
+## The browser app
+
+The same engine, compiled to wasm32. `web/` holds the page around it. [WEB-PHASE-2.md](WEB-PHASE-2.md)
+says how the page is made and why (the text field, files, the service worker, security),
+[WEB-PHASE-3.md](WEB-PHASE-3.md) the same for phones and pictures. The rules for a change there are in
+[web/AGENTS.md](../../web/AGENTS.md).

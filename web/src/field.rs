@@ -3829,9 +3829,20 @@ mod tests {
     #[test]
     fn whatever_writes_the_field_asks_whether_what_it_holds_is_stale() {
         let shell = include_str!("shell.rs");
-        let (before, rest) = shell
-            .split_once("    fn sync_field(")
-            .expect("the function");
+        let files = [
+            include_str!("shell/grid.rs"),
+            include_str!("shell/input.rs"),
+            include_str!("shell/notifications.rs"),
+            include_str!("shell/overlays.rs"),
+            include_str!("shell/pictures.rs"),
+            include_str!("shell/session.rs"),
+            include_str!("shell/start.rs"),
+            include_str!("shell/window.rs"),
+        ];
+        let modules = shell.lines().filter(|line| line.starts_with("mod "));
+        assert_eq!(modules.count(), files.len(), "a file of shell/ is missing");
+        let shell = [shell, &files.concat()].concat();
+        let (before, rest) = shell.split_once("fn sync_field(").expect("the function");
         let (body, after) = rest.split_once("\n    }\n").expect("its end");
         assert!(body.contains(".take_field_stale()") && body.contains("force_sync || stale"));
         for elsewhere in [before, after] {
