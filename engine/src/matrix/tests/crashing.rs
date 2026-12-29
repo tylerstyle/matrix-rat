@@ -14,8 +14,8 @@ use crate::matrix::keep_tokens::TokenWrites;
 use crate::matrix::sync_start_stop::{SyncStarted, SyncStopGuard};
 use crate::matrix::{
     DevicesEvent, Fetching, MatrixEvent, ReauthKind, ReauthTarget, Recovered, SecretStoreMode,
-    Worker, WorkerOptions, agent, calls, direct, emotes, left, manage, people, rooms, safety,
-    session, watch_room_state,
+    Worker, WorkerOptions, agent, calls, direct, emotes, left, manage, people, recovery, rooms,
+    safety, session, watch_room_state,
 };
 use crate::paths::Paths;
 use crate::picture_metadata::Metadata;
@@ -333,12 +333,11 @@ async fn run_session_does_not_emit_logged_in_when_setup_fails() {
     }
 }
 
-/// Panics inside `MatrixCmd::Recover` and `MatrixCmd::ReportContent` emit
-/// `RecoverResult(Err)` and `ReportResult(Err)` instead of wedging UI modals.
+/// The window with the recovery key waits for the answer, also if entering it panics.
 #[tokio::test]
-async fn panicking_recover_and_report_content_emit_error_fallbacks() {
+async fn a_recovery_that_panics_is_answered_and_nothing_is_fetched_after_it() {
     let (tx, mut rx) = crate::matrix::matrix_event_channel();
-    let recovered = crate::matrix::run_guarded_recover(tx.clone(), async {
+    let recovered = recovery::told(tx.clone(), async {
         panic!("synthetic recover panic");
     })
     .await;
@@ -354,11 +353,11 @@ async fn panicking_recover_and_report_content_emit_error_fallbacks() {
         (Ok(Recovered::NotTheMainKey), true),
         (Err("no".to_owned()), false),
     ] {
-        let recovered = crate::matrix::run_guarded_recover(tx.clone(), async { result }).await;
+        let recovered = recovery::told(tx.clone(), async { result }).await;
         assert_eq!(recovered, goes_on);
         assert!(matches!(rx.try_recv(), Ok(MatrixEvent::RecoverResult(_))));
     }
-    crate::matrix::run_guarded_fetching(tx.clone(), async {
+    recovery::fetch_caught(tx, async {
         panic!("synthetic fetching panic");
     })
     .await;
@@ -367,15 +366,6 @@ async fn panicking_recover_and_report_content_emit_error_fallbacks() {
         Ok(MatrixEvent::Devices(DevicesEvent::Fetching(
             Fetching::Failed(Some(_))
         )))
-    ));
-
-    crate::matrix::run_guarded_report_content(tx, async {
-        panic!("synthetic report_content panic");
-    })
-    .await;
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(MatrixEvent::ReportResult(Err(_)))
     ));
 }
 

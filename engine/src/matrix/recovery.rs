@@ -41,11 +41,13 @@ use matrix_sdk_base::crypto::types::RoomKeyBackupInfo;
 use matrix_sdk_base::crypto::vodozemac::{Ed25519PublicKey, Ed25519SecretKey};
 use zeroize::Zeroizing;
 
+use super::answer::{self, Listener as _, caught};
 use super::devices::{offered, password_offered};
 use super::verify::{
     OnServer, SET_UP_ELSEWHERE, identity_is_out, identity_not_made, making_identity, on_server,
     own_identity_verified,
 };
+use super::{DevicesEvent, Fetching, MatrixEvent, MatrixEventTx};
 use crate::rt;
 
 // ----- what the UI sees ---------------------------------------------------------------
@@ -270,6 +272,29 @@ pub(super) async fn recovered(client: &Client) -> Recovered {
         tracing::info!("the account's recovery holds no main key");
         Recovered::NotTheMainKey
     }
+}
+
+/// Does `unlocking` ([`unlock`]) and tells the app what came of it; whether the key was accepted.
+pub(super) async fn told(
+    events: MatrixEventTx,
+    unlocking: impl Future<Output = Result<Recovered, String>>,
+) -> bool {
+    let panicked = Err("Recovery failed unexpectedly.".to_owned());
+    let result = caught("session::recover", panicked, unlocking).await;
+    let accepted = result.is_ok();
+    events.tell(MatrixEvent::RecoverResult(result));
+    accepted
+}
+
+/// Does `fetching`, what follows a key that was accepted: the messages caught while the account
+/// was logged out are fetched. It says itself how far it is.
+pub(super) fn fetch_caught(
+    events: MatrixEventTx,
+    fetching: impl Future<Output = ()>,
+) -> impl Future<Output = ()> {
+    let failed = Fetching::Failed(Some("something went wrong on this device"));
+    let stopped = MatrixEvent::Devices(DevicesEvent::Fetching(failed));
+    answer::watch("session::fetch_caught", events, stopped, fetching)
 }
 
 /// Opens the account's recovery with the key, and brings what it keeps to this device.

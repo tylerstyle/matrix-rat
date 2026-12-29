@@ -1578,3 +1578,21 @@ async fn the_caption_of_a_file_in_a_thread_comes_back_there() {
     assert_eq!(there, "not up yet\n\nis up");
     assert_eq!(draft(&client, ROOM, None).await, "");
 }
+
+/// The question whether to leave stands until it is told what waits.
+#[tokio::test]
+async fn a_look_for_what_waits_that_panics_is_answered_as_not_known() {
+    for (before, expected) in [(false, Queued::Unknown), (true, Queued::Something(0))] {
+        let (events, mut told) = crate::matrix::matrix_event_channel();
+        tell_queued(events, 6, before, async { panic!("a secret name") }).await;
+        let Ok(MatrixEvent::Queued {
+            request: Some(6),
+            queued,
+            drafts,
+        }) = told.try_recv()
+        else {
+            panic!("not answered");
+        };
+        assert_eq!((queued, drafts.len()), (expected, 0));
+    }
+}

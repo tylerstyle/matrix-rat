@@ -53,6 +53,7 @@ use matrix_sdk_base::store::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::answer::answer;
 use super::drafts::list::{self, Ask, List, Listed, There};
 use super::drafts::{holds, read_in, write_in};
 use super::{MatrixEvent, MatrixEventTx, left, session};
@@ -690,6 +691,28 @@ pub enum Queued {
     /// So many messages; a file is one, with its preview and its caption. None of them, if only
     /// something else waits (a reaction, a change, a deletion), or if nobody has counted.
     Something(usize),
+}
+
+/// Does `look` ([`Queued::of_session`]) and tells the app for its `request`: the question whether
+/// to leave stands until it knows. `before`: something waits for its turn before the send queue.
+/// If the look panics, nobody knows.
+pub(super) fn tell_queued(
+    events: MatrixEventTx,
+    request: u64,
+    before: bool,
+    look: impl Future<Output = (Queued, Vec<Place>)>,
+) -> impl Future<Output = ()> {
+    answer(
+        "session::ask_queued",
+        events,
+        move |(queued, drafts): (Queued, _)| MatrixEvent::Queued {
+            request: Some(request),
+            queued: queued.or_before(before),
+            drafts,
+        },
+        (Queued::Unknown, Vec::new()),
+        look,
+    )
 }
 
 /// Hand-written: how many there are is not told.

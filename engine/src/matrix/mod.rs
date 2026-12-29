@@ -2318,12 +2318,9 @@ impl Worker {
                         let then = devices.after_recovery(key.clone());
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
-                            let recovered = run_guarded_recover(events.clone(), async move {
-                                recovery::unlock(&client, &key).await
-                            })
-                            .await;
-                            if recovered {
-                                run_guarded_fetching(events, then).await;
+                            let unlocking = async move { recovery::unlock(&client, &key).await };
+                            if recovery::told(events.clone(), unlocking).await {
+                                recovery::fetch_caught(events, then).await;
                             }
                         });
                     }
@@ -2486,15 +2483,12 @@ impl Worker {
                         let before = timelines.alone_waits();
                         // (It comes each second while the question stands.)
                         while session_tasks.try_join_next().is_some() {}
-                        session_tasks.spawn(async move {
-                            let look = Queued::of_session(&client, &listed);
-                            let (queued, drafts) = look.await;
-                            let _ = events.send(MatrixEvent::Queued {
-                                request: Some(request),
-                                queued: queued.or_before(before),
-                                drafts,
-                            });
-                        });
+                        session_tasks.spawn(waited::tell_queued(
+                            events,
+                            request,
+                            before,
+                            async move { Queued::of_session(&client, &listed).await },
+                        ));
                     }
                     Some(MatrixCmd::CancelSearch) => searcher.cancel(),
                     Some(MatrixCmd::SearchHistory { enabled }) => {
@@ -2516,12 +2510,8 @@ impl Worker {
                         let client = client.clone();
                         let events = self.events.clone();
                         while session_tasks.try_join_next().is_some() {}
-                        session_tasks.spawn(run_guarded_report_content(
-                            events.clone(),
-                            async move {
-                                safety::report_content(client, events, room_id, event_id, reason)
-                                    .await;
-                            },
+                        session_tasks.spawn(safety::report_content(
+                            client, events, room_id, event_id, reason,
                         ));
                     }
                     Some(MatrixCmd::SearchUsers { generation, query }) => {
@@ -2669,57 +2659,6 @@ impl Worker {
         }
         Ok(end)
     }
-}
-
-/// Panic-guarded wrapper for `MatrixCmd::Recover`: whether the key was accepted.
-async fn run_guarded_recover(
-    events: crate::matrix::MatrixEventTx,
-    work: impl std::future::Future<Output = Result<Recovered, String>>,
-) -> bool {
-    let events_fail = events.clone();
-    let recovered = std::sync::atomic::AtomicBool::new(false);
-    crate::reply_guard::run_or_reply_on_panic(
-        "session::recover",
-        async {
-            let result = work.await;
-            recovered.store(result.is_ok(), std::sync::atomic::Ordering::Relaxed);
-            let _ = events.send(MatrixEvent::RecoverResult(result));
-        },
-        move || {
-            let _ = events_fail.send(MatrixEvent::RecoverResult(Err(
-                "Recovery failed unexpectedly.".to_owned(),
-            )));
-        },
-    )
-    .await;
-    recovered.into_inner()
-}
-
-/// Panic-guarded wrapper for what follows `MatrixCmd::Recover`: fetching what was caught
-/// while the account was logged out.
-async fn run_guarded_fetching(
-    events: crate::matrix::MatrixEventTx,
-    work: impl std::future::Future<Output = ()>,
-) {
-    crate::reply_guard::run_or_reply_on_panic("session::fetch_caught", work, move || {
-        let _ = events.send(MatrixEvent::Devices(DevicesEvent::Fetching(
-            Fetching::Failed(Some("something went wrong on this device")),
-        )));
-    })
-    .await;
-}
-
-/// Panic-guarded wrapper for `MatrixCmd::ReportContent`.
-async fn run_guarded_report_content(
-    events: crate::matrix::MatrixEventTx,
-    work: impl std::future::Future<Output = ()>,
-) {
-    crate::reply_guard::run_or_reply_on_panic("session::report_content", work, move || {
-        let _ = events.send(MatrixEvent::ReportResult(Err(
-            "Reporting the message failed unexpectedly.".to_owned(),
-        )));
-    })
-    .await;
 }
 
 /// Emits `LoggedIn` (plus any post-login notice and initial `Connecting` status) only
