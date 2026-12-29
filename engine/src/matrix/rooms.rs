@@ -24,6 +24,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 
 use super::direct::{DirectSend, Door, Try};
+use super::first_room::View;
 use super::lanes::Lanes;
 use super::outbox::Outbox;
 use super::paging::{self, PageError, Paging};
@@ -529,9 +530,19 @@ impl Timelines {
         self.pending_open_event_gen = None;
     }
 
-    /// Whether a room or thread that the user wants to see is still being opened.
-    pub(super) fn is_opening(&self) -> bool {
-        self.pending_open_room.is_some()
+    /// How far the room is that the user is to see.
+    pub(super) fn view(&self) -> View {
+        if self.pending_open_room.is_some() {
+            return View::Opening;
+        }
+        let Some(active) = &self.active else {
+            return View::Nothing;
+        };
+        let older = self.paginator.as_ref();
+        match older.is_some_and(|(of, page)| *of == active.generation && page.loading()) {
+            true => View::Older,
+            false => View::Open,
+        }
     }
 
     fn cancel_open_room(&mut self) {
@@ -7796,10 +7807,17 @@ pub(super) mod tests {
             })
             .await;
         assert!(timelines.room_opener.is_some());
-        assert!(timelines.is_opening());
+        assert_eq!(timelines.view(), super::View::Opening);
         timelines.settle_open().await;
         assert!(timelines.room_opener.is_none());
-        assert!(!timelines.is_opening());
+        assert_eq!(timelines.view(), super::View::Open);
+        // Older messages of it are on their way; a page of the view before it does not count.
+        let page = || super::Paging::spawn_with(std::future::pending(), |(): ()| {});
+        timelines.paginator = Some((2, page()));
+        assert_eq!(timelines.view(), super::View::Older);
+        timelines.paginator = Some((1, page()));
+        assert_eq!(timelines.view(), super::View::Open);
+        timelines.paginator = None;
         assert!(
             timelines
                 .active

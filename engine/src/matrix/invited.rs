@@ -51,11 +51,15 @@ pub(super) async fn read_one(room: &Room) -> Option<Invited> {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use matrix_sdk::ruma::room_id;
+    use std::collections::HashSet;
+
+    use matrix_sdk::ruma::{owned_user_id, room_id};
+    use matrix_sdk_ui::room_list_service::RoomListItem;
     use serde_json::{Value, json};
 
     use super::*;
     use crate::matrix::spaces::fake;
+    use crate::matrix::{Previews, left, names, notify, safety, summarize};
 
     /// An invitation, to a chat between two if it is `direct`.
     fn invitation(direct: Option<bool>) -> Value {
@@ -101,6 +105,57 @@ mod tests {
             let details = sdk.invite_details().await.unwrap();
             assert_eq!(read.by, details.inviter_id, "{room}");
         }
+    }
+
+    /// The list has no invitation from somebody who is ignored, and says of the others which are to a
+    /// chat between two.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_list_has_no_invitation_from_somebody_who_is_ignored() {
+        let server = fake::Server::start(json!({ "invite": {
+            "!chat:localhost": invitation(Some(true)),
+            "!group:localhost": invitation(Some(false)),
+        } }))
+        .await;
+        let client = fake::client(&server).await;
+        let rooms = client.rooms().into_iter().map(RoomListItem::from).collect();
+        let settings = client.notification_settings().await;
+        let (ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
+        let listed = async || {
+            let mut listed = summarize(
+                &rooms,
+                &Previews::default(),
+                &names::Names::default(),
+                &ignored,
+                &left::LeftRooms::default(),
+                &settings,
+                &notify::OwnMembers::default(),
+            )
+            .await;
+            listed.sort_by(|a, b| a.id.cmp(&b.id));
+            let listed = listed.into_iter();
+            listed
+                .map(|room| (room.id, room.direct))
+                .collect::<Vec<_>>()
+        };
+        let both = [("!chat:localhost", true), ("!group:localhost", false)];
+        assert_eq!(
+            listed().await,
+            both.map(|(id, direct)| (id.to_owned(), direct))
+        );
+        ignore.send_replace(
+            [owned_user_id!("@carol:localhost")]
+                .into_iter()
+                .collect::<HashSet<_>>()
+                .into(),
+        );
+        assert_eq!(listed().await.len(), 2, "somebody else is ignored");
+        ignore.send_replace(
+            [owned_user_id!("@bob:localhost")]
+                .into_iter()
+                .collect::<HashSet<_>>()
+                .into(),
+        );
+        assert_eq!(listed().await, []);
     }
 
     /// More invitations than are read at a time are all read.

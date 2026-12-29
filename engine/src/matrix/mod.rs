@@ -29,6 +29,7 @@ mod drafts;
 mod emotes;
 mod ended;
 mod fence;
+mod first_room;
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) mod fuzzing;
 mod grant;
@@ -235,11 +236,6 @@ const LATEST_ROOMS: usize = 500;
 /// several at once, and each summary reads every room: made per change, a phone's page
 /// had them back to back. The first list after a start goes at once.
 const ROOMS_SETTLE: std::time::Duration = std::time::Duration::from_millis(30);
-/// So long at most the summary of the room list waits while rooms are being opened. The
-/// session's loop makes the one and shows the other, and with many rooms, or while the store is
-/// busy, a summary takes a phone's page a good part of a second: made first, the messages that
-/// are ready would wait for it.
-const ROOM_GOES_FIRST: std::time::Duration = std::time::Duration::from_millis(300);
 /// Only restart a `Running` sync on `NudgeSync` if no sync response landed for this long.
 const SYNC_NUDGE_STALE: Duration = Duration::from_secs(10);
 /// The same for [`MatrixCmd::NudgeSyncAfterFocus`]: longer than a long poll of a quiet
@@ -4461,6 +4457,9 @@ impl Worker {
         let mut measuring: Option<rt::AbortHandle> = None;
         // When the room list's summary is due.
         let mut rooms_due = RoomsDue::default();
+        // Whether the reads for it wait for the room that the app opens with: whatever starts one
+        // asks here first.
+        let mut first_room = first_room::FirstRoom::default();
         // Commands arriving during a plain freeze (before `ResumeSync` or `Abandon`) are
         // buffered up to this cap so a plain resume does not lose UI work, while `Abandon`
         // discards the entire buffer without writing to shared stores.
@@ -4499,7 +4498,8 @@ impl Worker {
                 let stall_at = Some(last_sync_response + self.options.sync_stall);
                 let retry_due = rt::until(retry_at);
                 let silence_due = rt::until(silence_at);
-                let rooms_now = rt::until(rooms_due.beside(timelines.is_opening()));
+                let rooms_now = rt::until(rooms_due.at);
+                let first_room_looks = rt::until(first_room.next_look());
                 let stall_due = rt::until(stall_at);
                 // (While the sync fails nobody waits for the second.)
                 let silence_at = silence_at.filter(|_| !retry.down());
@@ -4521,6 +4521,14 @@ impl Worker {
                                 stop_for_pause(stop_sync(&sync, &sync_started), "fence").await;
                             }
                         }
+                    () = first_room_looks, if !sync_paused && !self.is_fenced() => {
+                        let now = crate::time::Instant::now();
+                        if first_room.is_over(timelines.view(), now)
+                            && read_for_the_list(client, &rooms, left, &ignored, &mut own_members, &mut previews, &mut names)
+                        {
+                            rooms_due.soon(now);
+                        }
+                    }
                     () = rooms_now => {
                         rooms_due.made();
                         self.emit(MatrixEvent::Rooms(
@@ -4561,10 +4569,9 @@ impl Worker {
                     // the spaces leave out the rooms that were left: they are told again too.)
                     () = left.due() => {
                         // One that is back has its latest message followed and hydrated from now on.
-                        let _ = own_members.ensure(&rooms, left);
-                        previews.listen(client, &rooms, left);
-                        let _ = previews.hydrate(&rooms, left, &ignored);
-                        names.look(names::still_there(&rooms, left), true);
+                        if !first_room.holds() {
+                            let _ = read_for_the_list(client, &rooms, left, &ignored, &mut own_members, &mut previews, &mut names);
+                        }
                         rooms_due.soon(crate::time::Instant::now());
                         spaces_summarizer.request(client, &space_filters, left);
                     }
@@ -4594,15 +4601,9 @@ impl Worker {
                             self.emit(MatrixEvent::Rooms(
                                 summarize(&rooms, &previews, &names, &ignored, left, &notification_settings, &own_members).await,
                             ));
+                            first_room.listed(crate::time::Instant::now());
                         }
-                        let more_own = own_members.ensure(&rooms, left);
-                        // The SDK works out a room's latest message only for rooms it was
-                        // asked to; ask once for each (from the event cache), then hydrate
-                        // preview lines in bounded background batches (top rooms first).
-                        previews.listen(client, &rooms, left);
-                        let more_previews = previews.hydrate(&rooms, left, &ignored);
-                        names.look(names::still_there(&rooms, left), true);
-                        if more_own || more_previews {
+                        if !first_room.holds() && read_for_the_list(client, &rooms, left, &ignored, &mut own_members, &mut previews, &mut names) {
                             rooms_due.soon(crate::time::Instant::now());
                         }
                         notices.arm();
@@ -4613,10 +4614,12 @@ impl Worker {
                     // opened later, leave out who is ignored now.
                     Ok(()) = ignored.changed() => {
                         previews.invalidate();
-                        let _ = previews.hydrate(&rooms, left, &ignored);
+                        if !first_room.holds() {
+                            let _ = previews.hydrate(&rooms, left, &ignored);
+                        }
                         rooms_due.soon(crate::time::Instant::now());
                     }
-                    recount = own_members.finished() => {
+                    recount = own_members.finished(), if !first_room.holds() => {
                         let more = own_members.ensure(&rooms, left);
                         // With our membership came everybody's: a room may be called after them.
                         names.look(names::still_there(&rooms, left), true);
@@ -4630,7 +4633,9 @@ impl Worker {
                     // (On the heap as the names are.)
                     told = Box::pin(late_members.saved()) => {
                         names.told(told);
-                        names.look(names::still_there(&rooms, left), false);
+                        if !first_room.holds() {
+                            names.look(names::still_there(&rooms, left), false);
+                        }
                     }
                     named = names.finished() => {
                         names.look(names::still_there(&rooms, left), false);
@@ -5212,7 +5217,8 @@ impl Worker {
                         }
                     }
                     Some(MatrixCmd::Previews(wanted)) => {
-                        if previews.set_enabled(wanted) {
+                        // (Turned on while the list still waits: it is seen to with the rest.)
+                        if previews.set_enabled(wanted) && !(wanted && first_room.holds()) {
                             previews.listen(client, &rooms, left);
                             let _ = previews.hydrate(&rooms, left, &ignored);
                             rooms_due.soon(crate::time::Instant::now());
@@ -6457,18 +6463,6 @@ impl RoomsDue {
         true
     }
 
-    /// When the summary is made while a room `is_opening`, or while none is. The room goes first, but
-    /// however many are opened one after the other, the summary is late by no more than
-    /// [`ROOM_GOES_FIRST`].
-    fn beside(&self, is_opening: bool) -> Option<crate::time::Instant> {
-        let waits = if is_opening {
-            ROOM_GOES_FIRST
-        } else {
-            std::time::Duration::ZERO
-        };
-        self.at.map(|at| at + waits)
-    }
-
     /// The summary is made now: nothing waits for it.
     fn made(&mut self) {
         self.at = None;
@@ -7391,6 +7385,28 @@ fn summarize<'a>(
         notify_settings,
         own_members,
     ))
+}
+
+/// Starts what the list of rooms still needs from the store, beyond what [`summarize`] has at hand:
+/// the user's own membership in each room, the latest messages and the names. It comes bit by bit,
+/// in the background. Whether something new is there already.
+fn read_for_the_list(
+    client: &Client,
+    rooms: &Vector<RoomListItem>,
+    left: &left::LeftRooms,
+    ignored: &tokio::sync::watch::Receiver<safety::IgnoredSet>,
+    own_members: &mut notify::OwnMembers,
+    previews: &mut Previews,
+    names: &mut names::Names,
+) -> bool {
+    let more_own = own_members.ensure(rooms, left);
+    // The SDK works out a room's latest message only for rooms it was asked to; ask once for each
+    // (from the event cache), then hydrate preview lines in bounded background batches (top rooms
+    // first).
+    previews.listen(client, rooms, left);
+    let more_previews = previews.hydrate(rooms, left, ignored);
+    names.look(names::still_there(rooms, left), true);
+    more_own || more_previews
 }
 
 async fn summarize_rooms(
@@ -10375,22 +10391,6 @@ mod tests {
         // The next change waits anew.
         due.soon(start + ms(200));
         assert_eq!(due.at, Some(start + ms(200) + ROOMS_SETTLE));
-    }
-
-    /// While a room is being opened its messages go first: the summary of the list waits for them,
-    /// but not for long, whatever changes meanwhile, and not once the room is there.
-    #[test]
-    fn the_list_waits_a_moment_for_a_room_that_is_being_opened() {
-        let ms = std::time::Duration::from_millis;
-        let start = crate::time::Instant::now();
-        let mut due = RoomsDue::default();
-        assert_eq!(due.beside(true), None, "nothing to be made");
-        due.soon(start);
-        assert_eq!(due.beside(false), Some(start + ROOMS_SETTLE));
-        let latest = Some(start + ROOMS_SETTLE + ROOM_GOES_FIRST);
-        assert_eq!(due.beside(true), latest);
-        due.soon(start + ms(200));
-        assert_eq!(due.beside(true), latest, "put off again");
     }
 
     #[tokio::test(flavor = "multi_thread")]
