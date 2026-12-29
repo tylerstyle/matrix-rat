@@ -6,11 +6,11 @@
 - `Cargo.toml`, `src/main.rs` — Cargo workspace and the `matrix-rat` terminal CLI
 - `engine/` — `matrix-rat-engine`: TUI, Matrix worker, audio/media, and `engine/src/agent/` (`serve`, `mcp`, `send`/`read`/`listen`)
 - `web/` — `matrix-rat-web`: browser shell around the engine (see `web/AGENTS.md` for browser rules; not a default workspace member)
-- `docs/` — Pages for users, `screenshots/`; `docs/developers/` (`PLAN.md` §3–4 for architecture & workflow, `REVIEW-LOG.md`, the browser app's design notes); `docs/releases/` (notes of released versions; those of the next one start in `docs/`, where `.forgejo/release.py` looks)
+- `docs/` — Pages for users, `screenshots/`; `docs/developers/` (`README.md` to start, `ARCHITECTURE.md`, `ADDING.md` for the places a new command, window, setting or worker message needs, `TESTING.md`, `DECISIONS.md`, `SDK-WORKAROUNDS.md`, `PLAN.md` for releases & what comes next, `REVIEW-LOG.md`, the browser app's design notes); `docs/releases/` (notes of released versions; those of the next one start in `docs/`, where `.forgejo/release.py` looks)
 - `scripts/check.sh` — Milestone gate (`Cargo.lock` up to date, `fmt`, `deny`, `clippy` native + wasm32, `test`, tool tests, those again with the Node and Python of the workflows' images (`scripts/image-tools.nix`), `build`)
 - `default.nix`, `shell.nix` — Nix package & matching Rust toolchain dev shell
 
-## Architecture & Invariants (see `docs/developers/PLAN.md` §3–4)
+## Architecture & Invariants (see `docs/developers/ARCHITECTURE.md`)
 - **Strict UI / worker split**: UI thread (`engine/src/app*.rs`, `ui/*.rs`) owns all state and never calls `matrix-sdk`; the tokio worker (`engine/src/matrix/*.rs`) owns the SDK. Talk only via `MatrixCmd` / `MatrixEvent` with request IDs or generations dropping stale replies. Keep worker command handlers small (spawn or box heavy work).
 - **One way in**: Keys, mouse clicks (`HitMap` in `ui/hit.rs`), menus, palette entries, and slash commands resolve to the same `Action` (`action.rs`, `keymap.rs`). Omit or grey actions the user lacks rights for, with the reason.
 - **Hostile network input**: Bound all counts and lengths, sanitise untrusted text for the terminal (`text.rs`), validate addresses, and keep time/size budgets on remote media and work.
