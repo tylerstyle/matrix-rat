@@ -29,6 +29,18 @@ pub(super) struct TokenSave {
 }
 
 impl TokenSave {
+    /// For the tokens of the session `active`.
+    pub(super) fn of(active: &session::ActiveSession, paths: &Paths, writes: &TokenWrites) -> Self {
+        Self {
+            paths: paths.clone(),
+            client: active.client.clone(),
+            passphrase: zeroize::Zeroizing::new(active.passphrase.clone()),
+            in_keyring: active.in_keyring,
+            keyring_profile: active.keyring_profile.clone(),
+            writes: writes.clone(),
+        }
+    }
+
     /// Natively the session file is written whole and flushed to the disk, on the
     /// blocking threads (`session::save_tokens`).
     pub(super) async fn save(self) -> Result<()> {

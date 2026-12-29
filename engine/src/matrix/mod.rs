@@ -227,7 +227,7 @@ use handle::LIST_PATIENCE;
 #[cfg(target_family = "wasm")]
 pub use handle::has_active_worker;
 #[cfg(test)]
-pub use handle::spawn;
+pub(crate) use handle::spawn;
 #[cfg(test)]
 pub(crate) use handle::spawn_app;
 pub use handle::{MatrixHandle, WorkerOptions, spawn_with};
@@ -1123,9 +1123,6 @@ impl Worker {
         token_writes: &TokenWrites,
     ) -> Result<SessionEnd> {
         let client = &active.client;
-        let passphrase = active.passphrase.as_str();
-        let in_keyring = active.in_keyring;
-        let keyring_profile = active.keyring_profile.as_deref();
         let user_id = client
             .user_id()
             .ok_or_else(|| anyhow!("logged in without a user id"))?
@@ -1148,14 +1145,7 @@ impl Worker {
         // were not written.
         let mut token_saver = {
             let client = client.clone();
-            let saving = TokenSave {
-                paths: self.paths.clone(),
-                client: client.clone(),
-                passphrase: zeroize::Zeroizing::new(passphrase.to_owned()),
-                in_keyring,
-                keyring_profile: keyring_profile.map(str::to_owned),
-                writes: token_writes.clone(),
-            };
+            let saving = TokenSave::of(active, &self.paths, token_writes);
             let fenced = std::sync::Arc::clone(&self.fenced);
             let events = self.events.clone();
             let again = Unfenced::of(&self.fence_is_up);
@@ -2641,14 +2631,7 @@ impl Worker {
         token_saver.shutdown().await;
         // Once more on the way out, in case a refresh happened during the shutdown
         // (never on `Abandoned` or while fenced).
-        let saving = TokenSave {
-            paths: self.paths.clone(),
-            client: client.clone(),
-            passphrase: zeroize::Zeroizing::new(passphrase.to_owned()),
-            in_keyring,
-            keyring_profile: keyring_profile.map(str::to_owned),
-            writes: token_writes.clone(),
-        };
+        let saving = TokenSave::of(active, &self.paths, token_writes);
         if matches!(end, SessionEnd::Shutdown)
             && !self.is_fenced()
             && let Err(err) = saving.save().await
