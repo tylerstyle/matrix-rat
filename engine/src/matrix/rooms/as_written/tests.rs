@@ -108,6 +108,9 @@ async fn a_photo_that_has_gone_out_stays_above_the_text_behind_it() {
             let body = json!({ "errcode": "M_NOT_FOUND", "error": "not found" });
             return Some(fake::Reply::Status(404, body.to_string()));
         }
+        if fake::asks_for_the_limit(request) {
+            return Some(fake::Reply::Json(fake::UPLOADS.to_owned()));
+        }
         if path.ends_with("/upload") {
             let body = json!({ "content_uri": "mxc://localhost/photo" });
             return Some(fake::Reply::Json(body.to_string()));
