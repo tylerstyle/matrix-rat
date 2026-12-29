@@ -62,7 +62,7 @@ same questions and the same check of rights.
 3. **Enter is `Action::Send`.** The app looks for a slash command, a poll and files that wait. What is
    left is text, and `format.rs` makes a message of its Markdown and mentions.
 4. **The app sends `MatrixCmd::Send`** with a number for this message. The text stays stored as a draft
-   until the worker says that it is safe (`app/drafts.rs`).
+   until the worker says that it is safe (`app/drafts/sends.rs`).
 5. **The worker looks up whose command it is.** `matrix/home.rs` names the part that handles each
    command. This one belongs to the open rooms (`Timelines` in `matrix/rooms.rs`), which hand it to
    `matrix/rooms/sending.rs`.
