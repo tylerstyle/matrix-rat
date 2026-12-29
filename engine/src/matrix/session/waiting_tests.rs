@@ -15,14 +15,16 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
 
+use super::ending::mark_ended;
+use super::left_queue::open_queue_with;
+use super::new_login::commit_fresh_session;
+use super::saved::{read_saved, write_field};
 use super::tests::{DISK, TestKeyring, end, logged_in, temp_paths};
-use super::{
-    RestoreOutcome, SecretStoreMode, commit_fresh_session, left_queues, mark_ended,
-    mark_queue_taken, open_queue_with, read_saved, restore_with, write_field,
-};
+use super::{RestoreOutcome, left_queues, mark_queue_taken, restore_with};
 use crate::action::Action;
 use crate::app::App;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+use crate::matrix::keyring::SecretStoreMode;
 use crate::matrix::spaces::fake::{self, Reply};
 use crate::matrix::verify::tests::worker_paths;
 use crate::matrix::waited::Place;
