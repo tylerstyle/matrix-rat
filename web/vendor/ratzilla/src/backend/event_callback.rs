@@ -43,6 +43,7 @@ impl<T: 'static> EventCallback<T> {
         let closure = Closure::<dyn FnMut(T)>::new(callback);
 
         for event_type in event_types {
+            #[allow(clippy::disallowed_methods)]
             target
                 .add_event_listener_with_callback(event_type, closure.as_ref().unchecked_ref())?;
         }

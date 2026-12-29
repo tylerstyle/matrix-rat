@@ -54,7 +54,7 @@ same questions and the same check of rights.
 ## A key press becomes a sent message
 
 1. **The shell hears it.** `shell/terminal.rs` reads the terminal's events; in the browser the listeners
-   in `web/src/listen.rs` hand theirs to `web/src/shell.rs`. Both make an `InputEvent` (`input.rs`) of
+   in `web/src/listen/` hand theirs to `web/src/shell.rs`. Both make an `InputEvent` (`input.rs`) of
    it and call `App::on_event`.
 2. **The app finds out who gets the key:** the open window first, then a video or a picture, then the
    pane with the focus. There the keymap turns the key into an `Action`. In the message box a character
@@ -62,7 +62,7 @@ same questions and the same check of rights.
 3. **Enter is `Action::Send`.** The app looks for a slash command, a poll and files that wait. What is
    left is text, and `format.rs` makes a message of its Markdown and mentions.
 4. **The app sends `MatrixCmd::Send`** with a number for this message. The text stays stored as a draft
-   until the worker says that it is safe (`app/drafts.rs`).
+   until the worker says that it is safe (`app/drafts/sends.rs`).
 5. **The worker looks up whose command it is.** `matrix/home.rs` names the part that handles each
    command. This one belongs to the open rooms (`Timelines` in `matrix/rooms.rs`), which hand it to
    `matrix/rooms/sending.rs`.
@@ -112,6 +112,7 @@ write the rule a second time next to your code.
 | Whether a room is encrypted, asked before something goes there | `matrix/direct/encrypted.rs` |
 | Loading who is in a room | `Door::load_members` in `matrix/direct/members.rs` |
 | Which page may write the browser's stores | the write fence, `matrix/fence.rs`. Which tab has the session is settled in `web/src/lock.rs`. |
+| Adding a listener to the browser's page | `web/src/listener.rs`, which logs one that the browser did not take. `web/src/listen.rs` says in which order they come, and `web/check/smoke/listeners.mjs` lists them all. |
 | Which rooms go when one is left | `matrix/manage/leaving.rs` |
 | Levels and permissions of a room | `matrix/levels.rs` |
 | What may be done to a person in a room | `person.rs` |
