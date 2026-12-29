@@ -57,6 +57,8 @@ mod menu;
 mod message_actions;
 mod moderation;
 mod mouse;
+#[cfg(test)]
+mod needs;
 mod notes;
 mod notices;
 mod once;
@@ -1587,6 +1589,12 @@ impl App {
             }
             return;
         }
+        self.carry_out(action);
+    }
+
+    /// What the action does. Whether it is offered here, and whether it needs a chat that is not
+    /// open, was asked before ([`Self::perform`]).
+    fn carry_out(&mut self, action: Action) {
         match action {
             Action::Quit => self.quit_asked(),
             Action::Suspend => {

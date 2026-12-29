@@ -18,7 +18,8 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::super::direct::{Door, PATIENCE};
 use super::super::upload;
-use super::{answer, may_go, number, single};
+use super::sending::{answer, may_go};
+use super::{number, single};
 use crate::agent::filetype;
 use crate::agent::retry::RetryKey;
 use crate::picture_metadata::Metadata;

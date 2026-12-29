@@ -62,7 +62,7 @@ impl TestBus {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        crate::clipboard::in_a_group_of_its_own(&mut command);
+        crate::child::in_a_group_of_its_own(&mut command);
         let mut bus = Self {
             daemon: command.spawn().ok()?,
             address: String::new(),
@@ -95,14 +95,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::child::testing::{becomes, ended};
 
     const HELD: &str = "MATRIX_RAT_TEST_HELD_BUS";
-
-    /// Whether process `pid` is gone within ten seconds (or a zombie, which is not ours
-    /// to wait for).
-    async fn gone(pid: libc::pid_t) -> bool {
-        crate::audio::becomes(pid, |state| matches!(state, None | Some('Z' | 'X'))).await
-    }
 
     /// A test program that is killed in the middle of a test takes the test's bus with
     /// it, also one that is stopped, as `a_bus_that_stops_reading_is_given_up_on` does.
@@ -127,7 +122,7 @@ mod tests {
             .env(HELD, &number)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        crate::clipboard::in_a_group_of_its_own(&mut program);
+        crate::child::in_a_group_of_its_own(&mut program);
         let mut program = program.spawn().unwrap();
         let started = crate::time::Instant::now();
         let bus: Option<(libc::pid_t, String)> = loop {
@@ -142,13 +137,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         let stopped = match &bus {
-            Some((pid, _)) => crate::audio::becomes(*pid, |state| state == Some('T')).await,
+            Some((pid, _)) => becomes(*pid, |state| state == Some('T')).await,
             None => false,
         };
         program.kill().unwrap();
         program.wait().unwrap();
         let (bus, folder) = bus.expect("the other test program holds a bus");
-        let ended = gone(bus).await;
+        let ended = ended(bus).await;
         // Killed, it could not remove this itself.
         let _ = std::fs::remove_dir_all(folder);
         if !ended {
@@ -190,7 +185,7 @@ mod tests {
             return;
         };
         // Nobody waits for it: it stays a zombie until the test program ends.
-        let ended = gone(pid).await;
+        let ended = ended(pid).await;
         let _ = std::fs::remove_dir_all(folder);
         if !ended {
             // SAFETY: a plain system call, to the daemon started for this test.

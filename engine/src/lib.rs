@@ -122,6 +122,8 @@ pub mod worker_scenarios;
 #[cfg(not(target_family = "wasm"))]
 mod agent;
 #[cfg(not(target_family = "wasm"))]
+mod child;
+#[cfg(not(target_family = "wasm"))]
 mod focus;
 #[cfg(not(target_family = "wasm"))]
 mod heap;

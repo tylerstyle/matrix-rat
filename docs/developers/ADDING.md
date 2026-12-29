@@ -17,23 +17,41 @@ To see every place that an example has, search for it: `grep -rn 'Modal::Keyword
 
 The example is `Action::Doctor`, which opens "What the app found here".
 
-1. `action.rs`: the variant. Say whether it goes on while its key is held, and whether it needs an open
-   chat.
-2. `keymap.rs`: a line in the table of actions with its name for the config, where it holds, and its
-   description, which the help, the key editor and the palette show. A default key is a `bind` in the
-   same file.
-3. `App::perform`: one arm that calls a function in `app/<subject>.rs`.
-4. `palette.rs`: when it is greyed, and the words it is found by. An action with a default key is listed
-   by itself; one without, like this one, needs an entry of its own there. `menu.rs`, if it belongs into
-   the menu of a message or a room.
-5. `platform.rs`, if the browser cannot do it.
-6. `docs/KEYS.md`.
+**You write:**
 
-A test asks for a way to it on a phone: `every_action_has_a_way_without_esc_ctrl_or_alt`
-(`app/inventory.rs`).
+1. `action.rs`: the variant.
+2. `action/table.rs`: its row, with its name for the config, where it holds, what it is about (the open
+   chat, the selected message, or neither), what its key does while it is held, how it gets into the
+   palette, its description, which the help, the key editor and the palette show, and the words it is
+   found by. The head of that file explains the columns. A default key is a `bind` in
+   `keymap/defaults.rs`.
+3. The function in `app/<subject>.rs` that does it.
 
-Nobody asks whether a picture or a video stays open when the command is picked in the palette above it.
-Those that leave it open are named in `keeps_viewer` (`app/palette.rs`).
+**The compiler asks:**
+
+| Where | What you decide |
+|---|---|
+| `action/table.rs` | the row. An action that no key can be bound to is named in the second half of the table. |
+| `App::carry_out` | which function does it |
+| `action_enabled` in `palette/actions.rs` | when the palette greys it |
+
+**The tests ask:**
+
+- `app/needs.rs`: whether what it does agrees with what its row says it is about. The test carries it out
+  with no chat open, with one, and with a message selected. If it does something only in a special
+  situation, add that to `SITUATIONS`.
+- `app/inventory.rs`: a way to it on a phone (`every_action_has_a_way_without_esc_ctrl_or_alt`).
+- `palette/tests.rs`: whether the palette lists it as its row says. With `Listed` it is there by itself;
+  with `Own`, like this one, it needs a line in `collect_actions` (`palette/actions.rs`).
+
+**Nobody asks:**
+
+- `menu/entries.rs`, if it belongs into the menu of a message, a room or the composer.
+- `platform.rs`, if the browser or the terminal cannot do it. Otherwise it is offered there too.
+- `keeps_viewer` in `app/palette.rs`, if a picture or a video stays open when the command is picked in
+  the palette above it.
+- Whether the row is right about a held key, if the action goes on: `app/once/tests.rs` has such tests.
+- `docs/KEYS.md`.
 
 A **slash command** is a `RoomCommand` in `app/commands.rs`: its name, its usage line and what it does.
 Add it to the completions in `complete.rs` as well; a test fails if it is missing there.
@@ -45,7 +63,8 @@ Read `doctor.rs`, `app/doctor.rs` and `ui/doctor.rs` for a small one, and the th
 
 **You write:**
 
-1. `modal.rs`: a variant of `Modal`.
+1. `modal.rs`: a variant of `Modal`. What the window holds is a type of its own, in `<subject>.rs` or in
+   `modal/<subject>.rs`.
 2. `app/<subject>.rs`: open it with `App::open_modal`, handle its keys, take its answers.
 3. `ui/<subject>.rs`: a `draw` function. Use `centered` and `popup` from `ui/modal.rs`: they draw the
    frame and the hint line, whose `Esc` can be tapped. What can be clicked gets a `HitId`.
@@ -82,8 +101,8 @@ If it lies on another one, a test asks for the pair in `is_allowed_parent_child_
 
 **The tests ask:**
 
-- `modal.rs`: a sample with private words in `every_popup`, and the count `KINDS`. The test that windows
-  keep their content out of `Debug` reads it, and so does the one that draws each in tiny sizes.
+- `modal/tests.rs`: a sample with private words in `every_popup`, and the count `KINDS`. The test that
+  windows keep their content out of `Debug` reads it, and so does the one that draws each in tiny sizes.
 - `app/inventory.rs`: a name in `modal_variant`, its state in `popup_state`, and an entry in `fixtures`
   for each page it has. The tests there have a list and a count of all kinds. The random runs in
   `app/random.rs` open it from there, and ask in `focused_button` which button has the focus.
@@ -112,7 +131,7 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 
 1. `config.rs`: the field of `Config` with its default, and its line in `Config::parse`. A value that is
    not understood keeps the default and is told to the user.
-2. `modal.rs`: a line in `settings!`, at its place in the menu.
+2. `modal/settings.rs`: a line in `settings!`, at its place in the menu.
 3. `app.rs`: a field of `App`, filled from the config in the constructor.
 
 **The compiler asks:**
@@ -120,7 +139,7 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 | Where | What you decide |
 |---|---|
 | `Debug` of `Config` | whether its value may be in a log |
-| `group`, `kind`, `label` and `hint_for` in `modal.rs` | its group in the menu, its kind (`SettingKind`: a switch, a choice, a text and others), its name and its hint |
+| `group`, `kind`, `label` and `hint_for` in `modal/settings.rs` | its group in the menu, its kind (`SettingKind`: a switch, a choice, a text and others), its name and its hint |
 | `App::setting_value` | what its row shows |
 | `App::change_setting` | how it changes. Save it there with `save_setting`. |
 | `App::reset_session` | that it stays when the session ends, as every setting of the device does |
@@ -131,7 +150,7 @@ The example is `typing_notices`, `Setting::TypingNotices`.
   than the default in `EVERY_SETTING_CHANGED`.
 - `app/fresh.rs`: the field in `fields!` for `App`, which does not compile without it, and its name in
   the list `STAYS`.
-- `palette.rs`: its entry in `collect_settings`, with the words it is found by.
+- `palette/settings.rs`: its entry in `collect_settings`, with the words it is found by.
 
 **Nobody asks:**
 
@@ -174,7 +193,7 @@ Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUN
 | `shown` in `matrix/mod.rs` | what `Debug` and the logs may say of it |
 | `App::on_matrix` | which function takes it in |
 | `snapshot_of` in `shell/held_events.rs` | whether a newer one replaces it while it waits |
-| `on_event` in `agent/serve.rs` | whether `serve` cares |
+| `on_event` in `agent/serve/hub.rs` | whether `serve` cares |
 
 **The tests ask:**
 

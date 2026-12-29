@@ -62,7 +62,7 @@ the compiler says so.
 | `app/random.rs` | random keys, clicks and sizes: nothing panics, every click target is on the screen, `Esc` leads home |
 | `app/fresh.rs` | after a logout nothing of the session is left in the app |
 | `app/samples.rs` | one of every event that a worker can send, for the others in this table |
-| `app/tests.rs`, `modal.rs` | nothing private in the `Debug` output |
+| `app/tests.rs`, `modal/tests.rs` | nothing private in the `Debug` output |
 
 ## Stored screens
 

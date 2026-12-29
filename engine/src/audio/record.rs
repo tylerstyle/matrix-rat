@@ -20,7 +20,7 @@
 //! owner-only file ([`TempAudio::voice`]) that waits to be sent or thrown away. A
 //! recording that is given up leaves nothing.
 //!
-//! Neither program outlives the app: see `child::Group`.
+//! Neither program outlives the app: see `crate::child`.
 //!
 //! What is asked and told, and the counting of the sound, are here; running the two
 //! programs is in [`run`].
