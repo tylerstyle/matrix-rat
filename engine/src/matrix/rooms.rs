@@ -6,18 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
-use matrix_sdk::ruma::events::Mentions;
-use matrix_sdk::ruma::events::room::message::{
-    RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
-};
 use matrix_sdk::ruma::{EventId, OwnedTransactionId, RoomId};
 use matrix_sdk::{Client, Room, RoomMemberships, SendOutsideWasm};
-use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::timeline::{
     EventSendState, EventTimelineItem, MsgLikeKind, RoomExt, SendTarget, Timeline,
-    TimelineEventFocusThreadMode, TimelineEventItemId, TimelineFocus, TimelineItem,
-    TimelineItemContent, TimelineReadReceiptTracking,
+    TimelineEventFocusThreadMode, TimelineEventItemId, TimelineFocus, TimelineReadReceiptTracking,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
@@ -26,10 +19,9 @@ use super::direct::{DirectSend, Door, Try};
 use super::first_room::View;
 use super::lanes::Lanes;
 use super::outbox::Outbox;
-use super::paging::{self, PageError, Paging};
+use super::paging::{self, Paging};
 use super::safety::{IgnoredSet, is_ignored_in};
 use super::{BigUploadCmd, MatrixCmd, MatrixEvent, SdkResult, drafts, threads};
-use crate::format::Outgoing;
 use crate::locks::lock_or_recover;
 use crate::logsafe;
 use crate::model::ItemRef;
@@ -37,20 +29,41 @@ use crate::rt::{self, JoinHandle};
 use crate::time::Instant;
 
 mod as_written;
+mod building;
 mod forward_changes;
+mod jump_to_date;
+mod message_content;
+mod older_messages;
 mod polls;
 mod sending;
 pub(super) mod to_send;
 mod to_show;
+mod unread;
 
+use building::{build_timeline, room_timeline};
 use forward_changes::{ForwardCtl, deliver_after_forward_flush, forward};
+use jump_to_date::{
+    DATE_LOOKUP_TIMEOUT, event_by_timestamp_messages_fallback, is_timestamp_unsupported_http,
+    run_guarded_date_lookup,
+};
+#[cfg(not(target_family = "wasm"))]
+pub(super) use message_content::content;
+use message_content::{
+    content_without_relation, end_poll_fallback, poll_start_block, sticker_content,
+};
+use older_messages::{forward_answer, thread_needs_page};
+use unread::{UnreadFlags, mark_room_read, note_read, receipt_type};
 // (Only the tests name these here.)
 #[cfg(test)]
 use {
+    super::paging::PageError,
+    building::run_guarded_standalone_build,
     forward_changes::{
         DiffPinEvent, ForwardHooks, LIVE_PAGE_DIFF_WAIT, TIMELINE_SETTLE, TimelineDue,
         drain_ctl_on_exit, handle_forward_stream_event, next_diff_or_pin, run_forward_loop,
     },
+    jump_to_date::DateFallbackScan,
+    older_messages::{PageEffectFence, paginate_back_with_fence, thread_page_needed},
     to_show::{mark_held, prepare_messages},
 };
 
@@ -581,52 +594,6 @@ impl Timelines {
         }
     }
 
-    fn spawn_standalone_build(
-        &self,
-        room: Room,
-        room_id: String,
-        thread: Option<String>,
-        key: String,
-    ) -> JoinHandle<()> {
-        let open_tx = self.open_tx.clone();
-        let late_members = self.late_members.clone();
-        rt::spawn(run_guarded_standalone_build(
-            open_tx,
-            key,
-            move |open_tx, key| async move {
-                match build_timeline(&room, thread.as_deref(), &late_members).await {
-                    Ok(timeline) => {
-                        let _ = open_tx.send(OpenedTimeline::Cached {
-                            room_id,
-                            thread,
-                            timeline,
-                        });
-                    }
-                    Err(error) => {
-                        let _ = open_tx.send(OpenedTimeline::CachedFailed { key, error });
-                    }
-                }
-            },
-        ))
-    }
-
-    fn run_pending_actions(&mut self, key: &str, timeline: Arc<Timeline>) {
-        let Some(mut build) = self.pending_builds.remove(key) else {
-            return;
-        };
-        if let Some(task) = build.standalone_task.take() {
-            task.abort();
-        }
-        for parked in build.actions {
-            match parked {
-                Parked::Action { what, work } => self.spawn(what, work(timeline.clone())),
-                Parked::Piece(waits) => {
-                    let _ = waits.send(Ok(timeline.clone()));
-                }
-            }
-        }
-    }
-
     pub(super) fn flush_open_timeline(&self) {
         if let Some(ctl) = &self.forward_ctl {
             let _ = ctl.send(ForwardCtl::FlushNow);
@@ -814,18 +781,6 @@ impl Timelines {
         Ok(room)
     }
 
-    async fn timeline(&mut self, room_id: &str) -> Result<Arc<Timeline>> {
-        let key = threads::key(room_id, self.thread.as_deref());
-        if let Some(timeline) = self.cached(&key) {
-            return Ok(timeline);
-        }
-        let room = self.room(room_id)?;
-        let thread = self.thread.clone();
-        let timeline = build_timeline(&room, thread.as_deref(), &self.late_members).await?;
-        self.cache_timeline(&room, room_id, thread.as_deref(), timeline.clone());
-        Ok(timeline)
-    }
-
     /// Inserts a newly built timeline into [`Self::cache`], preserving eviction rules and
     /// triggering member loading for room-level timelines.
     fn cache_timeline(
@@ -1000,52 +955,6 @@ impl Timelines {
         }
     }
 
-    /// Loads one page of older messages into `self.paginator` and reports completion for
-    /// `generation`. Any matching `MatrixCmd::Paginate` until it answers is coalesced.
-    fn spawn_paginate(
-        &mut self,
-        timeline: Arc<Timeline>,
-        detached_start: Option<Arc<AtomicBool>>,
-        generation: u64,
-    ) {
-        let live = detached_start.is_none() && !timeline.is_threaded();
-        let left = self.left.clone();
-        let events = self.events.clone();
-        let ctl = self.forward_ctl.clone();
-        let paging = Paging::spawn_with(
-            async move {
-                let timeline_for_capture = Arc::clone(&timeline);
-                let timeline_for_page = Arc::clone(&timeline);
-                let left_for_page = left.clone();
-                paginate_back_with_fence(
-                    live,
-                    || is_joined(timeline.room(), &left),
-                    move || async move {
-                        let items = timeline_for_capture.items().await;
-                        first_event_id(&items)
-                    },
-                    move || async move {
-                        paging::within(
-                            PAGE_BUDGET,
-                            page_back(&timeline_for_page, live, &left_for_page),
-                        )
-                        .await
-                    },
-                    detached_start,
-                    generation,
-                )
-                .await
-            },
-            move |(answer, wait_for_diff)| {
-                deliver_after_forward_flush(&ctl, &events, answer, wait_for_diff);
-            },
-        );
-        // One of an older generation would never answer this one: nobody waits for it.
-        if let Some((_, older)) = self.paginator.replace((generation, paging)) {
-            older.task.abort();
-        }
-    }
-
     /// Tells the UI that what was loading for `view` stopped, when it cannot be shown again
     /// (see [`Self::restore`]): a page it asked for may have been the one `close` aborted,
     /// and it would wait for that page's answer for good.
@@ -1118,18 +1027,6 @@ impl Timelines {
             .send(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
     }
 
-    /// The timeline cannot be had that something waits for: a toast says why, or, if it is in a
-    /// lane, its own answer.
-    fn fail_parked(&self, parked: Parked, err: anyhow::Error) {
-        match parked {
-            Parked::Action { what, .. } => self.fail(what, err),
-            Parked::Piece(waits) => {
-                tracing::warn!(why = %logsafe::kind_any(&err), "no timeline to send in");
-                let _ = waits.send(Err(format!("{err:#}")));
-            }
-        }
-    }
-
     /// Runs `work` in the background and reports a failure to the user.
     fn spawn<F>(&mut self, what: &'static str, work: F)
     where
@@ -1151,112 +1048,6 @@ impl Timelines {
                 )));
             },
         ));
-    }
-
-    /// Looks up the room's live timeline (parking behind any in-flight build for the same
-    /// view or spawning one shared off-loop build on cache miss so SQLite contention never
-    /// blocks the worker loop).
-    async fn with_timeline<F, Fut>(&mut self, room_id: &str, what: &'static str, work: F)
-    where
-        F: FnOnce(Arc<Timeline>) -> Fut + SendOutsideWasm + 'static,
-        Fut: Future<Output = Result<()>> + SendOutsideWasm + 'static,
-    {
-        let key = threads::key(room_id, self.thread.as_deref());
-        if let Some(timeline) = self.cached(&key) {
-            self.spawn(what, work(timeline));
-            return;
-        }
-        let work: PendingTimelineWork = Box::new(move |timeline| Box::pin(work(timeline)));
-        self.park(room_id, key, Parked::Action { what, work });
-    }
-
-    /// Has `parked` wait for the timeline `key` (see `threads::key`) of the room `room_id`, which
-    /// is not at hand: for the build under way, or for one that starts now.
-    fn park(&mut self, room_id: &str, key: String, parked: Parked) {
-        let opening_live = self.pending_open_room.as_ref().is_some_and(|pending| {
-            threads::key(&pending.room_id, pending.thread.as_deref()) == key
-        });
-        if opening_live {
-            self.pending_builds
-                .entry(key)
-                .or_default()
-                .actions
-                .push_back(parked);
-            return;
-        }
-        if let Some(existing) = self.pending_builds.get_mut(&key) {
-            existing.actions.push_back(parked);
-            return;
-        }
-        let room = match self.room(room_id) {
-            Ok(room) => room,
-            Err(err) => return self.fail_parked(parked, err),
-        };
-        let task =
-            self.spawn_standalone_build(room, room_id.to_owned(), self.thread.clone(), key.clone());
-        self.pending_builds.insert(
-            key,
-            PendingBuild {
-                actions: VecDeque::from([parked]),
-                standalone_task: Some(task),
-            },
-        );
-    }
-
-    /// Returns the detached timeline when viewing it for `(room_id, self.thread)`,
-    /// otherwise the live timeline, plus its `reached_start` flag if detached.
-    async fn active_timeline(
-        &mut self,
-        room_id: &str,
-    ) -> Result<(Arc<Timeline>, Option<Arc<AtomicBool>>)> {
-        if let Some(ActiveStream {
-            room_id: active_room,
-            thread,
-            kind:
-                StreamKind::Detached {
-                    timeline,
-                    reached_start,
-                    ..
-                },
-            ..
-        }) = &self.active
-            && active_room == room_id
-            && *thread == self.thread
-        {
-            return Ok((timeline.clone(), Some(reached_start.clone())));
-        }
-        Ok((self.timeline(room_id).await?, None))
-    }
-
-    /// The timeline of an older part of the room `room_id` (or of the thread a command is being
-    /// handled for), if the user is looking at one.
-    fn shown_detached(&self, room_id: &str) -> Option<Arc<Timeline>> {
-        if let Some(ActiveStream {
-            room_id: active_room,
-            thread,
-            kind: StreamKind::Detached { timeline, .. },
-            ..
-        }) = &self.active
-            && active_room == room_id
-            && *thread == self.thread
-        {
-            return Some(timeline.clone());
-        }
-        None
-    }
-
-    /// Runs `work` against whichever timeline (detached or live) the user currently has
-    /// open for `(room_id, self.thread)`, building off-loop on cache miss (`A4-8`).
-    async fn with_active_timeline<F, Fut>(&mut self, room_id: &str, what: &'static str, work: F)
-    where
-        F: FnOnce(Arc<Timeline>) -> Fut + SendOutsideWasm + 'static,
-        Fut: Future<Output = Result<()>> + SendOutsideWasm + 'static,
-    {
-        if let Some(timeline) = self.shown_detached(room_id) {
-            self.spawn(what, work(timeline));
-            return;
-        }
-        self.with_timeline(room_id, what, work).await;
     }
 
     async fn open_event(
@@ -3142,129 +2933,6 @@ fn item_id(item: &ItemRef) -> Result<TimelineEventItemId> {
     })
 }
 
-/// The `m.sticker` event for a sticker of a pack: the picture's address as the pack
-/// gives it, the name as the text that stands for the picture, and what the pack says
-/// about the file.
-fn sticker_content(
-    name: &str,
-    url: String,
-    dimensions: Option<(u32, u32)>,
-    size: Option<u64>,
-    mime: Option<String>,
-) -> Result<matrix_sdk::ruma::events::sticker::StickerEventContent> {
-    let mxc: matrix_sdk::ruma::OwnedMxcUri = url.into();
-    if !mxc.is_valid() {
-        bail!("invalid sticker mxc URL");
-    }
-    let mut info = matrix_sdk::ruma::events::room::ImageInfo::new();
-    if let Some((w, h)) = dimensions {
-        info.width = Some(w.into());
-        info.height = Some(h.into());
-    }
-    if let Some(sz) = size.and_then(|s| matrix_sdk::ruma::UInt::try_from(s).ok()) {
-        info.size = Some(sz);
-    }
-    if let Some(m) = mime {
-        info.mimetype = Some(m);
-    }
-    let body = crate::text::sanitize_line(name);
-    Ok(matrix_sdk::ruma::events::sticker::StickerEventContent::new(
-        body, info, mxc,
-    ))
-}
-
-fn poll_start_block(
-    question: &str,
-    answers: &[String],
-    disclosed: bool,
-    max_selections: u32,
-) -> Result<(
-    matrix_sdk::ruma::events::poll::unstable_start::UnstablePollStartContentBlock,
-    String,
-)> {
-    use matrix_sdk::ruma::events::poll::start::PollKind;
-    use matrix_sdk::ruma::events::poll::unstable_start::{
-        UnstablePollAnswer, UnstablePollAnswers, UnstablePollStartContentBlock,
-    };
-
-    let clean_question = crate::text::sanitize_line(question.trim());
-    if clean_question.is_empty() {
-        bail!("poll question cannot be empty");
-    }
-    let clean_answers: Vec<String> = answers
-        .iter()
-        .map(|s| crate::text::sanitize_line(s.trim()))
-        .filter(|s| !s.is_empty())
-        .collect();
-    if clean_answers.len() < 2 {
-        bail!("a poll needs at least two answers");
-    }
-    if clean_answers.len() > 20 {
-        bail!("a poll can have at most 20 answers");
-    }
-    let cap = max_selections.clamp(1, clean_answers.len() as u32);
-    let poll_answers: Vec<UnstablePollAnswer> = clean_answers
-        .iter()
-        .enumerate()
-        .map(|(i, text)| UnstablePollAnswer::new(format!("a{}", i + 1), text.clone()))
-        .collect();
-    let wrapped = UnstablePollAnswers::try_from(poll_answers)
-        .map_err(|err| anyhow!("invalid poll answers: {err}"))?;
-    let mut block = UnstablePollStartContentBlock::new(clean_question.clone(), wrapped);
-    block.kind = if disclosed {
-        PollKind::Disclosed
-    } else {
-        PollKind::Undisclosed
-    };
-    block.max_selections = cap.into();
-    let lines = clean_answers
-        .iter()
-        .enumerate()
-        .map(|(i, ans)| format!("{}. {ans}", i + 1))
-        .collect::<Vec<_>>()
-        .join("\n");
-    Ok((block, format!("{clean_question}\n{lines}")))
-}
-
-async fn end_poll_fallback(timeline: &Timeline, poll_id: &EventId) -> String {
-    let items = timeline.items().await;
-    for item in items.iter() {
-        let Some(event) = item.as_event() else {
-            continue;
-        };
-        if event.event_id() != Some(poll_id) {
-            continue;
-        }
-        if let TimelineItemContent::MsgLike(msg) = event.content()
-            && let MsgLikeKind::Poll(poll) = &msg.kind
-        {
-            let results = poll.results();
-            let counts: Vec<(&str, usize)> = results
-                .answers
-                .iter()
-                .map(|a| {
-                    let c = results.votes.get(&a.id).map_or(0, Vec::len);
-                    (a.text.as_str(), c)
-                })
-                .collect();
-            let top = counts.iter().map(|(_, c)| *c).max().unwrap_or(0);
-            if top == 0 {
-                return "The poll has ended with no votes.".to_owned();
-            }
-            let winners: Vec<&str> = counts
-                .into_iter()
-                .filter(|(_, c)| *c == top)
-                .map(|(t, _)| t)
-                .collect();
-            return match winners.as_slice() {
-                [one] => format!("Poll ended. Top answer: {one}"),
-                many => format!("Poll ended. Top answers: {}", many.join(", ")),
-            };
-        }
-    }
-    "Poll ended.".to_owned()
-}
-
 const MAX_COMPLETION_MEMBERS: usize = 50_000;
 
 /// How long the server gets for that. The list of a big room can take it more than half a minute, and
@@ -3317,113 +2985,6 @@ async fn load_room_members(room: Room, room_id: String, door: &Door) -> Option<M
     })
 }
 
-pub(super) fn content(message: &Outgoing) -> Result<RoomMessageEventContent> {
-    Ok(match message {
-        Outgoing::Text {
-            plain,
-            html: None,
-            mentions,
-        } => apply_mentions(RoomMessageEventContent::text_plain(plain), mentions),
-        Outgoing::Text {
-            plain,
-            html: Some(html),
-            mentions,
-        } => apply_mentions(RoomMessageEventContent::text_html(plain, html), mentions),
-        Outgoing::Emote {
-            plain,
-            html: None,
-            mentions,
-        } => apply_mentions(RoomMessageEventContent::emote_plain(plain), mentions),
-        Outgoing::Emote {
-            plain,
-            html: Some(html),
-            mentions,
-        } => apply_mentions(RoomMessageEventContent::emote_html(plain, html), mentions),
-        Outgoing::Notice {
-            plain,
-            html: None,
-            mentions,
-        } => apply_mentions(RoomMessageEventContent::notice_plain(plain), mentions),
-        Outgoing::Notice {
-            plain,
-            html: Some(html),
-            mentions,
-        } => apply_mentions(RoomMessageEventContent::notice_html(plain, html), mentions),
-        Outgoing::Rejected(reason) => bail!("{reason}"),
-    })
-}
-
-fn apply_mentions(
-    mut content: RoomMessageEventContent,
-    mentions: &Option<Mentions>,
-) -> RoomMessageEventContent {
-    if let Some(mentions) = mentions {
-        content = content.add_mentions(mentions.clone());
-    }
-    content
-}
-
-fn content_without_relation(message: &Outgoing) -> Result<RoomMessageEventContentWithoutRelation> {
-    Ok(content(message)?.into())
-}
-
-/// Builds either a room's live timeline or a thread's timeline off the worker loop.
-///
-/// The room's list of members is looked at beside it: what is asked for the room next knows
-/// whether that is whole, and the first message need not wait for it.
-async fn build_timeline(
-    room: &Room,
-    thread: Option<&str>,
-    late_members: &super::late_members::LateMembers,
-) -> Result<Arc<Timeline>> {
-    // (On the heap, as the build itself is: see `room_timeline`.)
-    let compared = Box::pin(late_members.compare(room));
-    let build = async {
-        match thread {
-            Some(root) => threads::open(room, root).await,
-            None => room_timeline(room).await,
-        }
-    };
-    let ((), timeline) = tokio::join!(compared, build);
-    let timeline = timeline?;
-    #[cfg_attr(
-        target_family = "wasm",
-        expect(
-            clippy::arc_with_non_send_sync,
-            reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
-        )
-    )]
-    Ok(Arc::new(timeline))
-}
-
-/// The timeline of a room as the app shows it.
-async fn room_timeline(room: &Room) -> Result<Timeline> {
-    let build = room
-        .timeline_builder()
-        .with_internal_id_prefix(super::next_timeline_prefix())
-        .with_focus(TimelineFocus::Live {
-            // Replies in a thread are shown in the thread (see `threads`).
-            hide_threaded_events: true,
-        })
-        .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
-        .build();
-    // On the heap: the SDK's build is a future of some 13 KB, which every command that
-    // waits for a timeline would carry otherwise, in its own future and, in a build
-    // without optimisation, again on the stack for each place in `Timelines::handle`
-    // that waits (see `the_futures_of_handling_a_command_stay_small`).
-    Box::pin(build)
-        .await
-        .sdk_context("could not open the room's messages")
-}
-
-fn receipt_type(public: bool) -> ReceiptType {
-    if public {
-        ReceiptType::Read
-    } else {
-        ReceiptType::ReadPrivate
-    }
-}
-
 /// Whether the account is still joined to `room` (neither left/invited in the SDK nor
 /// already marked left here while a stale sync catches up).
 pub(super) fn is_joined(room: &Room, left: &super::left::LeftRooms) -> bool {
@@ -3439,370 +3000,6 @@ fn would_go(room: &Room, left: &super::left::LeftRooms, outbox: &Outbox) -> anyh
     match outbox.broken_for_good() {
         Some(why) => bail!(why),
         None => Ok(()),
-    }
-}
-
-/// Remembers that what `timeline` shows, of a room or its thread `root`, was read here: the
-/// receipt comes back from the server later, if it gets there at all.
-async fn note_read(timeline: &Timeline, root: Option<&str>, read_here: &super::notify::ReadHere) {
-    if let Some(newest) = timeline.latest_event_id().await {
-        read_here.read(timeline.room().room_id(), root, newest);
-    }
-}
-
-/// Marks a room as read up to its newest message: the receipt (public or private),
-/// the read marker (`m.fully_read`, which only the user's own clients see: it is
-/// where the "new" line of the next visit comes from) and the "marked as unread"
-/// flag, which is taken back. Each is only sent if it changes something, and each
-/// is tried whatever became of the others. Nothing is sent once the account is no
-/// longer joined to the room (a left room answers receipts with 403).
-async fn mark_room_read(
-    timeline: &Timeline,
-    receipt: ReceiptType,
-    flags: &UnreadFlags,
-    left: &super::left::LeftRooms,
-    read_here: &super::notify::ReadHere,
-) -> Result<()> {
-    if !is_joined(timeline.room(), left) {
-        return Ok(());
-    }
-    // In line behind a mark that is still on its way to the server.
-    flags.set(timeline.room().clone(), false);
-    // A timeline opened just for this (see `MarkRoomsRead`) may hold nothing yet:
-    // the room list keeps a single event per room, and that one may not be a
-    // message. Without a newest event the SDK sends no receipt and says nothing, so
-    // fetch a page first; and if there still is none, say so rather than report a
-    // room as read that the server goes on counting as unread.
-    if timeline.latest_event_id().await.is_none() {
-        if let Err(err) = paging::backwards(timeline, PAGE).await {
-            tracing::debug!(why = %logsafe::kind(&err), "could not load messages to mark as read");
-        }
-        if !is_joined(timeline.room(), left) {
-            return Ok(());
-        }
-        if timeline.latest_event_id().await.is_none() {
-            // If no visible timeline item exists (e.g. a server that omits ignored events
-            // from timeline pagination), fall back to the room's latest event or raw history
-            // so marking as read still clears server unread counts.
-            let room = timeline.room();
-            if let Some(event_id) = fallback_latest_event_id(room).await {
-                use matrix_sdk::ruma::events::receipt::ReceiptThread;
-                if !is_joined(room, left) {
-                    return Ok(());
-                }
-                read_here.read(room.room_id(), None, event_id.clone());
-                let r = room
-                    .send_single_receipt(receipt, ReceiptThread::Unthreaded, event_id.clone())
-                    .await;
-                if !is_joined(room, left) {
-                    return Ok(());
-                }
-                let m = room
-                    .send_single_receipt(
-                        ReceiptType::FullyRead,
-                        ReceiptThread::Unthreaded,
-                        event_id,
-                    )
-                    .await;
-                r.sdk()?;
-                m.sdk()?;
-                return Ok(());
-            }
-            bail!("no message to mark as read");
-        }
-    }
-    if !is_joined(timeline.room(), left) {
-        return Ok(());
-    }
-    note_read(timeline, None, read_here).await;
-    let receipt = timeline.mark_as_read(receipt).await;
-    if !is_joined(timeline.room(), left) {
-        return Ok(());
-    }
-    let marker = timeline.mark_as_read(ReceiptType::FullyRead).await;
-    receipt.sdk()?;
-    marker.sdk()?;
-    Ok(())
-}
-
-/// Total deadline shared between `/timestamp_to_event` and any backward `/messages` fallback.
-const DATE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
-/// Page size and maximum backward pages when falling back to `/messages` on servers without
-/// Matrix v1.6 `timestamp_to_event` (e.g. Continuwuity 26.9.4).
-const DATE_FALLBACK_PAGE_LIMIT: u32 = 100;
-const MAX_DATE_FALLBACK_PAGES: usize = 30;
-
-fn is_timestamp_unsupported_http(err: &matrix_sdk::HttpError) -> bool {
-    use matrix_sdk::ruma::api::error::{ErrorKind, FromHttpResponseError};
-    if let matrix_sdk::HttpError::Cached(inner) = err {
-        return is_timestamp_unsupported_http(inner);
-    }
-    matches!(err.client_api_error_kind(), Some(ErrorKind::Unrecognized))
-        || err.as_client_api_error().is_some_and(|api| {
-            matches!(api.status_code.as_u16(), 404 | 405) && api.error_kind().is_none()
-        })
-        || matches!(
-            err,
-            matrix_sdk::HttpError::Api(boxed)
-                if matches!(boxed.as_ref(), FromHttpResponseError::Deserialization(_))
-        )
-}
-
-fn date_event_info(raw_json: &str) -> Option<(String, u64, bool)> {
-    let val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
-    let event_id = val.get("event_id")?.as_str()?.to_owned();
-    let ts = val.get("origin_server_ts")?.as_u64()?;
-    let ty = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    let is_message_like = matches!(
-        ty,
-        "m.room.message"
-            | "m.room.encrypted"
-            | "m.sticker"
-            | "m.poll.start"
-            | "org.matrix.msc3381.poll.start"
-    );
-    Some((event_id, ts, is_message_like))
-}
-
-struct DateFallbackScan {
-    ts_ms: u64,
-    best_msg: Option<(u64, String)>,
-    best_any: Option<(u64, String)>,
-}
-
-impl DateFallbackScan {
-    fn new(ts_ms: u64) -> Self {
-        Self {
-            ts_ms,
-            best_msg: None,
-            best_any: None,
-        }
-    }
-
-    fn record(slot: &mut Option<(u64, String)>, ev_ts: u64, event_id: String) {
-        if slot.as_ref().is_none_or(|(prev_ts, _)| ev_ts <= *prev_ts) {
-            *slot = Some((ev_ts, event_id));
-        }
-    }
-
-    /// Scans every event on one backward `/messages` page, tolerating out-of-order
-    /// federated timestamps. Returns `true` only when a non-empty timestamped page had
-    /// zero events with `origin_server_ts >= ts_ms`.
-    fn scan_page<'a>(&mut self, raw_events: impl IntoIterator<Item = &'a str>) -> bool {
-        let mut saw_timestamp = false;
-        let mut saw_ge_ts = false;
-        for raw_json in raw_events {
-            let Some((event_id, ev_ts, is_message_like)) = date_event_info(raw_json) else {
-                continue;
-            };
-            saw_timestamp = true;
-            if ev_ts >= self.ts_ms {
-                saw_ge_ts = true;
-                if is_message_like {
-                    Self::record(&mut self.best_msg, ev_ts, event_id.clone());
-                }
-                Self::record(&mut self.best_any, ev_ts, event_id);
-            }
-        }
-        saw_timestamp && !saw_ge_ts
-    }
-
-    fn finish(self) -> Option<String> {
-        self.best_msg.or(self.best_any).map(|(_, id)| id)
-    }
-}
-
-async fn event_by_timestamp_messages_fallback(
-    room: &Room,
-    ts_ms: u64,
-    deadline: Instant,
-) -> std::result::Result<String, super::DateJumpError> {
-    let mut from: Option<String> = None;
-    let mut scan = DateFallbackScan::new(ts_ms);
-
-    for _page in 0..MAX_DATE_FALLBACK_PAGES {
-        if room.state() != matrix_sdk::RoomState::Joined {
-            return Err(super::DateJumpError::Failed);
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            tracing::warn!(
-                why = %logsafe::TIMED_OUT,
-                "could not look up event by timestamp via messages fallback"
-            );
-            return Err(super::DateJumpError::Failed);
-        }
-        let mut options = matrix_sdk::room::MessagesOptions::backward();
-        options.limit = matrix_sdk::ruma::UInt::from(DATE_FALLBACK_PAGE_LIMIT);
-        options.from = from.clone();
-
-        let resp = match rt::timeout(remaining, room.messages(options)).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(err)) => {
-                tracing::warn!(
-                    why = %logsafe::kind(&err),
-                    "could not look up event by timestamp via messages fallback"
-                );
-                return Err(super::DateJumpError::Failed);
-            }
-            Err(_) => {
-                tracing::warn!(
-                    why = %logsafe::TIMED_OUT,
-                    "could not look up event by timestamp via messages fallback"
-                );
-                return Err(super::DateJumpError::Failed);
-            }
-        };
-
-        let all_older = scan.scan_page(resp.chunk.iter().map(|event| event.raw().json().get()));
-        if all_older || resp.chunk.is_empty() || resp.end.is_none() || resp.end == from {
-            return scan.finish().ok_or(super::DateJumpError::NotFound);
-        }
-        from = resp.end;
-    }
-
-    Err(super::DateJumpError::Unsupported)
-}
-
-/// Finds the newest event id in `room` when its timeline holds no visible message items.
-async fn fallback_latest_event_id(room: &Room) -> Option<matrix_sdk::ruma::OwnedEventId> {
-    if room.state() != matrix_sdk::RoomState::Joined {
-        return None;
-    }
-    if let Some(id) = std::ops::Deref::deref(room).latest_event().event_id() {
-        return Some(id);
-    }
-    let options = matrix_sdk::room::MessagesOptions::backward();
-    match room.messages(options).await {
-        Ok(page) => page
-            .chunk
-            .iter()
-            .find_map(|event| event.event_id().map(ToOwned::to_owned)),
-        Err(err) => {
-            tracing::debug!(why = %logsafe::kind(&err), "could not query room messages to mark as read");
-            None
-        }
-    }
-}
-
-/// Sets and takes back "marked as unread" (`m.marked_unread` in a room's account
-/// data). One request after the other, in the order they were asked for: marking a
-/// room and opening it right away must not reach the server the other way round.
-///
-/// What the SDK knows of the flag is what the last sync said, which lags behind
-/// what was sent from here a moment ago. So what was last sent is remembered for a
-/// while as a second witness, and a request is only skipped when nothing speaks
-/// against the room being that way already.
-/// Aborts the unread-flags background task when the last [`UnreadFlags`] clone drops,
-/// guaranteeing unwind cleanup even if [`UnreadFlags::stop`] was never called (`A4-1`).
-struct UnreadTaskGuard(rt::AbortHandle);
-
-impl Drop for UnreadTaskGuard {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-#[derive(Clone)]
-struct UnreadFlags {
-    queue: UnboundedSender<(Room, bool)>,
-    /// The task that sends them; stopped with the session or when the last clone drops.
-    task: Arc<UnreadTaskGuard>,
-}
-
-impl UnreadFlags {
-    /// For this long what we sent is remembered next to what the last sync said.
-    const TRUST_SENT: std::time::Duration = std::time::Duration::from_secs(30);
-
-    /// Ends when the last copy of the handle is dropped, or at [`Self::stop`].
-    fn start(events: crate::matrix::MatrixEventTx, left: super::left::LeftRooms) -> Self {
-        Self::start_within(events, left, super::requests::STEP)
-    }
-
-    /// [`Self::start`], where each request may take `budget` in all: a server that asks
-    /// for minutes of patience holds up the marks behind it no longer than that.
-    fn start_within(
-        events: crate::matrix::MatrixEventTx,
-        left: super::left::LeftRooms,
-        budget: std::time::Duration,
-    ) -> Self {
-        use matrix_sdk::ruma::events::marked_unread::MarkedUnreadEventContent;
-        let (queue, mut wanted) = tokio::sync::mpsc::unbounded_channel::<(Room, bool)>();
-        let task = rt::spawn(async move {
-            let mut sent: std::collections::HashMap<
-                matrix_sdk::ruma::OwnedRoomId,
-                (bool, crate::time::Instant),
-            > = Default::default();
-            let mut panics = 0usize;
-            while let Some((room, unread)) = wanted.recv().await {
-                let step = async {
-                    if !is_joined(&room, &left) {
-                        return;
-                    }
-                    sent.retain(|_, (_, at)| at.elapsed() < Self::TRUST_SENT);
-                    let synced = room.is_marked_unread();
-                    // Skipping is only to spare the server a request that changes
-                    // nothing, so it needs both witnesses to agree: the last sync, and
-                    // what was last sent from here if the sync may not have caught up
-                    // with it. When they differ (our own request still on its way back,
-                    // or another client changed the flag meanwhile) the request goes
-                    // out: once too often does no harm, once too rarely leaves the room
-                    // marked the wrong way.
-                    let ours = sent.get(room.room_id()).map(|(ours, _)| *ours);
-                    if !Self::needs_request(synced, ours, unread) {
-                        return;
-                    }
-                    let request = room.set_account_data(MarkedUnreadEventContent::new(unread));
-                    let failed = match rt::timeout(budget, request).await {
-                        Ok(Ok(_)) => {
-                            let at = crate::time::Instant::now();
-                            sent.insert(room.room_id().to_owned(), (unread, at));
-                            None
-                        }
-                        Ok(Err(err)) => {
-                            tracing::warn!(why = %logsafe::kind(&err), "could not change the unread mark");
-                            Some(err.to_string())
-                        }
-                        Err(_) => {
-                            tracing::warn!(why = %logsafe::TIMED_OUT, "could not change the unread mark");
-                            Some(super::requests::TOO_SLOW.to_owned())
-                        }
-                    };
-                    // Only the mark itself is worth a word: taking one back is a side
-                    // effect of reading, which went fine.
-                    if let Some(why) = failed.filter(|_| unread) {
-                        let _ = events.send(MatrixEvent::ActionFailed(format!(
-                            "Could not mark the room as unread: {why}"
-                        )));
-                    }
-                };
-                if crate::reply_guard::run_guarded_step("rooms::unread_flags", &mut panics, step)
-                    .await
-                    == crate::reply_guard::StepOutcome::Exhausted
-                {
-                    break;
-                }
-            }
-        });
-        Self {
-            queue,
-            task: Arc::new(UnreadTaskGuard(task.abort_handle())),
-        }
-    }
-
-    fn set(&self, room: Room, unread: bool) {
-        let _ = self.queue.send((room, unread));
-    }
-
-    /// At the end of the session: the marks not sent yet are not sent any more.
-    fn stop(&self) {
-        self.task.0.abort();
-    }
-
-    /// Whether asking for `wanted` changes anything, given what the last sync said
-    /// and what was last sent from here (if that is recent).
-    fn needs_request(synced: bool, ours: Option<bool>, wanted: bool) -> bool {
-        synced != wanted || ours.is_some_and(|ours| ours != wanted)
     }
 }
 
@@ -3825,146 +3022,6 @@ fn friendly_jump_message(msg: &str) -> String {
     } else {
         format!("Could not open the message: {msg}")
     }
-}
-
-/// Whether an opened thread timeline needs its first backwards page loaded: the SDK's
-/// `ThreadEventCache` starts empty (or with only live replies synced since it was made)
-/// until a backwards page loads `/relations` and the root event.
-fn thread_needs_page(items: &Vector<Arc<TimelineItem>>, root: &str) -> bool {
-    thread_page_needed(
-        items.iter().filter_map(|item| {
-            item.as_event()
-                .map(|event| event.event_id().map(|id| id.as_str()))
-        }),
-        root,
-        usize::from(PAGE),
-    )
-}
-
-fn thread_page_needed<'a>(
-    event_ids: impl IntoIterator<Item = Option<&'a str>>,
-    root: &str,
-    page: usize,
-) -> bool {
-    let mut events = 0usize;
-    for id in event_ids {
-        if id == Some(root) {
-            return false;
-        }
-        events += 1;
-        if events >= page {
-            return false;
-        }
-    }
-    true
-}
-
-/// Whether the oldest message of a live timeline (`thread`: of that thread) is loaded.
-fn start_loaded(items: &Vector<Arc<TimelineItem>>, thread: Option<&str>) -> bool {
-    match thread {
-        // A thread's timeline has no start marker. Its first message is the last thing
-        // loaded, when there is nothing older left.
-        Some(root) => items
-            .iter()
-            .filter_map(|item| item.as_event()?.event_id())
-            .any(|id| id == root),
-        None => items.iter().any(|item| item.is_timeline_start()),
-    }
-}
-
-/// Loads a page of older messages of `timeline`, a live one if `live`: whether the start
-/// was reached.
-///
-/// A live timeline shows only the last 20 items of what comes into it while it is empty
-/// (after a clear, or while its first page waits for the server), and a page that ends at
-/// the start shows no more of them (matrix-sdk-ui 0.21.0; its skip count is for live
-/// timelines only). Asked once more, one that still hides some shows the next of them and
-/// says it is not at the start, so the UI pages on; one that hides none says the start
-/// again, from what the event cache knows, without asking the server. A page of one that
-/// was empty is asked once more after an error too: what came in meanwhile may be hidden
-/// the same way, and the UI, told the start for the error, would not ask for it.
-///
-/// Stops at once (reporting the start) if the account is no longer joined to the room:
-/// paginating a left or forgotten room gets 403 Forbidden from servers such as Tuwunel.
-async fn page_back(
-    timeline: &Timeline,
-    live: bool,
-    left: &super::left::LeftRooms,
-) -> Result<bool, PageError> {
-    if !is_joined(timeline.room(), left) {
-        return Ok(true);
-    }
-    let was_empty = live && timeline.items().await.is_empty();
-    let answer = match paging::backwards(timeline, PAGE).await {
-        Err(err) if was_empty => {
-            if !is_joined(timeline.room(), left) {
-                return Ok(true);
-            }
-            tracing::debug!(why = %logsafe::kind(&err), "the first page failed, asked once more");
-            paging::backwards(timeline, PAGE).await
-        }
-        answer => answer,
-    };
-    // The start, said of a live timeline, is asked once more, also after a retry: what
-    // came in meanwhile can still be hidden.
-    match answer {
-        Ok(true) if live => {
-            if !is_joined(timeline.room(), left) {
-                return Ok(true);
-            }
-            paging::backwards(timeline, PAGE).await
-        }
-        answer => answer,
-    }
-}
-
-/// What the UI is told of a page of newer messages of a detached slice, and what the
-/// slice's end flag becomes (`None`: as it was). A failure is not the end: it used to be,
-/// and the slice then stayed short of the newer messages until it was opened again.
-fn forward_answer(generation: u64, page: Result<bool, PageError>) -> (MatrixEvent, Option<bool>) {
-    match page {
-        Ok(reached_end) => (
-            MatrixEvent::PaginatedForwards {
-                generation,
-                reached_end,
-            },
-            Some(reached_end),
-        ),
-        Err(err) => {
-            tracing::warn!(why = %logsafe::kind(&err), "could not load newer messages");
-            (
-                MatrixEvent::PaginateFailed {
-                    generation,
-                    newer: true,
-                },
-                None,
-            )
-        }
-    }
-}
-
-/// Panic-guarded wrapper for `spawn_standalone_build`.
-async fn run_guarded_standalone_build<F, Fut>(
-    open_tx: UnboundedSender<OpenedTimeline>,
-    key: String,
-    work: F,
-) where
-    F: FnOnce(UnboundedSender<OpenedTimeline>, String) -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    let tx_fail = open_tx.clone();
-    let key_fail = key.clone();
-    crate::reply_guard::run_or_reply_on_panic(
-        "rooms::standalone_build",
-        work(open_tx, key),
-        move || {
-            let _ = tx_fail.send(OpenedTimeline::CachedFailed {
-                key: key_fail,
-                error: anyhow!("timeline setup stopped unexpectedly"),
-            });
-        },
-    )
-    .await;
 }
 
 /// Panic-guarded wrapper for cache-miss `room_opener`.
@@ -4034,39 +3091,6 @@ async fn run_guarded_edit_history<F, Fut>(
     .await;
 }
 
-/// Panic-guarded wrapper for `EventByTimestamp`.
-async fn run_guarded_date_lookup<F, Fut>(
-    request: u64,
-    room_id: String,
-    events: crate::matrix::MatrixEventTx,
-    work: F,
-) where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = std::result::Result<String, super::DateJumpError>>,
-{
-    let events_fail = events.clone();
-    let room_fail = room_id.clone();
-    crate::reply_guard::run_or_reply_on_panic(
-        "rooms::event_by_timestamp",
-        async move {
-            let result = work().await;
-            let _ = events.send(MatrixEvent::DateEvent {
-                request,
-                room_id,
-                result,
-            });
-        },
-        move || {
-            let _ = events_fail.send(MatrixEvent::DateEvent {
-                request,
-                room_id: room_fail,
-                result: Err(super::DateJumpError::Failed),
-            });
-        },
-    )
-    .await;
-}
-
 /// Panic-guarded wrapper for `ListThreads`.
 async fn run_guarded_list_threads<F, Fut>(
     room_id: String,
@@ -4104,94 +3128,6 @@ async fn run_guarded_list_threads<F, Fut>(
         },
     )
     .await;
-}
-
-/// Identifies the earliest real timeline event visible before a live back-page started,
-/// so [`forward`] can tell when that page's own events have actually reached the timeline
-/// stream (rather than releasing `Paginated` on an unrelated `PushBack`, receipt, or
-/// virtual `TimelineStart` item).
-#[derive(Clone, PartialEq, Eq)]
-struct PageEffectFence {
-    before_first_event: Option<String>,
-}
-
-/// Hand-written: never print event or transaction IDs in logs/`Debug`.
-impl std::fmt::Debug for PageEffectFence {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PageEffectFence")
-            .field("has_before", &self.before_first_event.is_some())
-            .finish()
-    }
-}
-
-/// Returns a stable identifier for the earliest real event item in `items`, skipping
-/// virtual items such as `TimelineStart` or date dividers. Prefers `transaction_id()`
-/// when present so an unsent local echo's server ack does not change the identifier and
-/// prematurely release a deferred pagination fence.
-fn first_event_id(items: &Vector<Arc<TimelineItem>>) -> Option<String> {
-    items.iter().find_map(|item| {
-        let ev = item.as_event()?;
-        ev.transaction_id()
-            .map(|id| format!("txn:{id}"))
-            .or_else(|| ev.event_id().map(ToString::to_string))
-    })
-}
-
-/// Runs one back-page step for `generation`, capturing the first real event item BEFORE
-/// paging so a joined live timeline can fence `Paginated` on that page's own diff effect.
-async fn paginate_back_with_fence<F, Fut, G, Gut>(
-    live: bool,
-    joined_after: impl Fn() -> bool,
-    capture_first_event: G,
-    run_page_back: F,
-    detached_start: Option<Arc<AtomicBool>>,
-    generation: u64,
-) -> (MatrixEvent, Option<PageEffectFence>)
-where
-    G: FnOnce() -> Gut,
-    Gut: std::future::Future<Output = Option<String>>,
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<bool, PageError>>,
-{
-    let before_first_event = if live {
-        capture_first_event().await
-    } else {
-        None
-    };
-    match run_page_back().await {
-        Ok(reached_start) => {
-            if let Some(flag) = detached_start {
-                flag.store(reached_start, Ordering::Release);
-            }
-            (
-                MatrixEvent::Paginated {
-                    generation,
-                    reached_start,
-                },
-                (live && joined_after()).then_some(PageEffectFence { before_first_event }),
-            )
-        }
-        // All caches were cleared after a panic: the timeline starts afresh, and
-        // its reset reaches the UI on its own, perhaps before this answer, which
-        // must not then say the start of what is loaded anew was reached.
-        Err(PageError::Panicked { cleared: true }) => (
-            MatrixEvent::Paginated {
-                generation,
-                reached_start: false,
-            },
-            None,
-        ),
-        Err(err) => {
-            tracing::warn!(why = %logsafe::kind(&err), "could not load older messages");
-            (
-                MatrixEvent::PaginateFailed {
-                    generation,
-                    newer: false,
-                },
-                None,
-            )
-        }
-    }
 }
 
 #[cfg(test)]

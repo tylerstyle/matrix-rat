@@ -22,11 +22,9 @@ use matrix_sdk_ui::timeline::{
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 
+use super::older_messages::{PageEffectFence, first_event_id, page_back, start_loaded};
 use super::to_show::prepare_messages;
-use super::{
-    DetachedForward, PageEffectFence, first_event_id, is_joined, page_back, polls, start_loaded,
-    to_send,
-};
+use super::{DetachedForward, is_joined, polls, to_send};
 use crate::logsafe;
 use crate::matrix::safety::{IgnoredSet, is_ignored_in};
 use crate::matrix::{DetachedTimeline, MatrixEvent, threads};
