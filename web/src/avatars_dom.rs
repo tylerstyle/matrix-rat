@@ -18,18 +18,18 @@ use std::rc::Rc;
 
 use matrix_rat_engine::engine::{App, BackdropRect};
 use wasm_bindgen::JsCast;
-use wasm_bindgen::closure::Closure;
-use web_sys::{Element, Event, HtmlElement, HtmlImageElement, Url};
+use web_sys::{Element, HtmlElement, HtmlImageElement, Url};
 
 use crate::audio_dom;
 use crate::avatars::{self, AvatarKey, AvatarSlots, AvatarsClipCache, SlotGeometry, SlotOps};
 use crate::dom;
+use crate::listener::Listener;
 
 struct AvatarSlot {
     wrapper: HtmlElement,
     img: HtmlImageElement,
-    on_load: Option<Closure<dyn FnMut(Event)>>,
-    on_error: Option<Closure<dyn FnMut(Event)>>,
+    on_load: Option<Listener>,
+    on_error: Option<Listener>,
     geom: SlotGeometry,
 }
 
@@ -77,16 +77,8 @@ impl AvatarSlot {
     }
 
     fn destroy(self) {
-        if let Some(cb) = self.on_load {
-            let _ = self
-                .img
-                .remove_event_listener_with_callback("load", cb.as_ref().unchecked_ref());
-        }
-        if let Some(cb) = self.on_error {
-            let _ = self
-                .img
-                .remove_event_listener_with_callback("error", cb.as_ref().unchecked_ref());
-        }
+        drop(self.on_load);
+        drop(self.on_error);
         // Remove the attribute (never set `src=""`, which resolves to the page URL and
         // fires an error event) before detaching.
         let _ = self.img.remove_attribute("src");
@@ -141,34 +133,18 @@ impl SlotOps<AvatarSlot, String> for DomOps<'_> {
         let on_load = self.on_load.and_then(|handler| {
             let handler = Rc::clone(handler);
             let id = key.avatar_id;
-            let cb = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
-                handler(id);
-            });
-            img.add_event_listener_with_callback("load", cb.as_ref().unchecked_ref())
-                .ok()
-                .map(|()| cb)
+            Listener::new(&img, "load", move |_| handler(id)).ok()
         });
         let on_error = self.on_error.and_then(|handler| {
             let handler = Rc::clone(handler);
             let id = key.avatar_id;
-            let cb = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
-                handler(id);
-            });
-            img.add_event_listener_with_callback("error", cb.as_ref().unchecked_ref())
-                .ok()
-                .map(|()| cb)
+            Listener::new(&img, "error", move |_| handler(id)).ok()
         });
         img.set_src(url);
 
         if wrapper.append_child(&img).is_err() || self.container.append_child(&wrapper).is_err() {
-            if let Some(cb) = on_load {
-                let _ =
-                    img.remove_event_listener_with_callback("load", cb.as_ref().unchecked_ref());
-            }
-            if let Some(cb) = on_error {
-                let _ =
-                    img.remove_event_listener_with_callback("error", cb.as_ref().unchecked_ref());
-            }
+            drop(on_load);
+            drop(on_error);
             let _ = img.remove_attribute("src");
             return None;
         }

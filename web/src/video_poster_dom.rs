@@ -20,11 +20,10 @@ use matrix_rat_engine::engine::{BlurHash, Instant, VideoMeta, sleep_until, timeo
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{
-    CanvasRenderingContext2d, Document, EventTarget, File, HtmlCanvasElement, HtmlVideoElement, Url,
-};
+use web_sys::{CanvasRenderingContext2d, Document, File, HtmlCanvasElement, HtmlVideoElement, Url};
 
 use crate::dom;
+use crate::listener::Listener;
 use crate::video_poster::{
     self, ENCODE_RESERVE, FRAME_WAIT, JPEG_QUALITY, POSTER_MIME, POSTER_TIMEOUT, PROBE,
 };
@@ -65,26 +64,6 @@ impl Drop for VideoCleanup {
     }
 }
 
-type EventClosure = Closure<dyn FnMut(web_sys::Event)>;
-
-/// Scoped DOM event listener guard: removes all attached callbacks on `Drop` BEFORE the
-/// Rust `Closure`s are freed, preventing both leaks and callbacks firing into dropped
-/// closures after a timeout.
-struct ListenerGuard<'a> {
-    target: &'a EventTarget,
-    listeners: Vec<(&'static str, EventClosure)>,
-}
-
-impl Drop for ListenerGuard<'_> {
-    fn drop(&mut self) {
-        for (kind, closure) in self.listeners.drain(..) {
-            let _ = self
-                .target
-                .remove_event_listener_with_callback(kind, closure.as_ref().unchecked_ref());
-        }
-    }
-}
-
 /// Registers listeners for `ok_events` (resolve `true`) and `"error"` (resolve `false`) on
 /// `video`, then runs `trigger` synchronously before awaiting the promise until `deadline`.
 async fn wait_video_event(
@@ -103,43 +82,24 @@ async fn wait_video_event(
         resolve_fn = Some(resolve);
     });
     let resolve_cell = Rc::new(RefCell::new(resolve_fn));
-    let mut guard = ListenerGuard {
-        target: video.as_ref(),
-        listeners: Vec::with_capacity(ok_events.len() + 1),
-    };
-    for &kind in ok_events {
+    // Taken off again when this returns, also at the deadline.
+    let mut listeners = Vec::with_capacity(ok_events.len() + 1);
+    let answers = ok_events.iter().map(|&kind| (kind, JsValue::TRUE));
+    for (kind, answer) in answers.chain([("error", JsValue::FALSE)]) {
         let cell = resolve_cell.clone();
-        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+        let listener = Listener::new(video, kind, move |_| {
             if let Some(resolve) = cell.borrow_mut().take() {
-                let _ = resolve.call1(&JsValue::NULL, &JsValue::TRUE);
+                let _ = resolve.call1(&JsValue::NULL, &answer);
             }
         });
-        if video
-            .add_event_listener_with_callback(kind, closure.as_ref().unchecked_ref())
-            .is_err()
-        {
+        let Ok(listener) = listener else {
             return false;
-        }
-        guard.listeners.push((kind, closure));
-    }
-    {
-        let cell = resolve_cell.clone();
-        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-            if let Some(resolve) = cell.borrow_mut().take() {
-                let _ = resolve.call1(&JsValue::NULL, &JsValue::FALSE);
-            }
-        });
-        if video
-            .add_event_listener_with_callback("error", closure.as_ref().unchecked_ref())
-            .is_err()
-        {
-            return false;
-        }
-        guard.listeners.push(("error", closure));
+        };
+        listeners.push(listener);
     }
     trigger();
     let result = timeout(remaining, JsFuture::from(promise)).await;
-    drop(guard);
+    drop(listeners);
     matches!(result, Ok(Ok(val)) if val.as_bool() == Some(true))
 }
 

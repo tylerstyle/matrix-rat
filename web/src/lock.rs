@@ -41,9 +41,10 @@ use matrix_rat_engine::engine::{
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{AbortController, BroadcastChannel, Event, MessageEvent, StorageEvent, Window};
+use web_sys::{AbortController, BroadcastChannel, MessageEvent, StorageEvent, Window};
 
 use crate::dom::GateShut;
+use crate::listener::Listener;
 use crate::shell::{STOPPED, Shell, Work};
 use crate::tab_lock::{
     self, FreezeAction, FreezeTracker, Heartbeat, OwnerReaction, PEER_CHANNEL,
@@ -997,7 +998,7 @@ fn random_tab_id() -> String {
     tab_lock::format_tab_id(bytes)
 }
 
-type EventListenerSlot = RefCell<Option<Closure<dyn FnMut(Event)>>>;
+type EventListenerSlot = RefCell<Option<Listener>>;
 
 enum PeerTransport {
     Broadcast {
@@ -1053,7 +1054,7 @@ impl PeerTransport {
         self.clear_handler();
         match self {
             Self::Broadcast { channel, on_msg } => {
-                let closure = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
+                let listener = Listener::new(channel, "message", move |ev| {
                     if let Some(raw) = ev
                         .dyn_ref::<MessageEvent>()
                         .and_then(|me| me.data().as_string())
@@ -1062,15 +1063,10 @@ impl PeerTransport {
                         handler(msg);
                     }
                 });
-                if channel
-                    .add_event_listener_with_callback("message", closure.as_ref().unchecked_ref())
-                    .is_ok()
-                {
-                    *on_msg.borrow_mut() = Some(closure);
-                }
+                *on_msg.borrow_mut() = listener.ok();
             }
             Self::Storage { window, on_storage } => {
-                let closure = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
+                let listener = Listener::new(window, "storage", move |ev| {
                     if let Some(se) = ev.dyn_ref::<StorageEvent>()
                         && se.key().as_deref() == Some(PEER_STORAGE_BUS)
                         && let Some(raw) = se.new_value()
@@ -1079,35 +1075,17 @@ impl PeerTransport {
                         handler(msg);
                     }
                 });
-                if window
-                    .add_event_listener_with_callback("storage", closure.as_ref().unchecked_ref())
-                    .is_ok()
-                {
-                    *on_storage.borrow_mut() = Some(closure);
-                }
+                *on_storage.borrow_mut() = listener.ok();
             }
         }
     }
 
     fn clear_handler(&self) {
-        match self {
-            Self::Broadcast { channel, on_msg } => {
-                if let Some(prev) = on_msg.borrow_mut().take() {
-                    let _ = channel.remove_event_listener_with_callback(
-                        "message",
-                        prev.as_ref().unchecked_ref(),
-                    );
-                }
-            }
-            Self::Storage { window, on_storage } => {
-                if let Some(prev) = on_storage.borrow_mut().take() {
-                    let _ = window.remove_event_listener_with_callback(
-                        "storage",
-                        prev.as_ref().unchecked_ref(),
-                    );
-                }
-            }
-        }
+        let (Self::Broadcast { on_msg: slot, .. }
+        | Self::Storage {
+            on_storage: slot, ..
+        }) = self;
+        slot.take();
     }
 
     fn close(&self) {
