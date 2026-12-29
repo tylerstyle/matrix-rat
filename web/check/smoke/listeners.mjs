@@ -1,0 +1,100 @@
+// The listeners that the app adds to the page as it starts: each of them once, with its options and
+// in its order. For some the order matters (web/src/listen.rs says which), and no other check would
+// notice one that is there twice. Whoever adds a listener in web/src/ adds it here too.
+
+import { ok } from "./driver/run.mjs";
+import { demoUrl, Page } from "./driver/page.mjs";
+
+// Whose listener, then the kinds in the order they are added. "!" is one that says it is not passive
+// (it may keep the browser from scrolling and zooming), "1" one that the browser takes off again
+// after its first event.
+const LISTENERS = `
+window: resize
+visualViewport: resize scroll
+window: resize
+document: keydown paste
+#term: pointerdown pointermove pointerup pointercancel pointerleave
+window: pointerup pointercancel
+#term: touchend!
+document: gesturestart! gesturechange! gestureend! touchstart! touchmove!
+window: touchend touchcancel
+#term: lostpointercapture contextmenu wheel!
+(pointer: coarse): change
+(resolution: 1dppx): change1
+#field-text: pointerdown beforeinput input compositionstart compositionend focus blur select click
+#field-line: pointerdown beforeinput input compositionstart compositionend focus blur select click
+#field-secret: pointerdown beforeinput input compositionstart compositionend focus blur select click
+#field-secret: pointerdown beforeinput input compositionstart compositionend focus blur select click
+document: selectionchange pointerup
+#field-send: pointerdown contextmenu
+window: resize
+visualViewport: resize scroll
+window: focus blur
+document: visibilitychange
+window: pagehide pagehide popstate online offline pageshow beforeunload
+(prefers-color-scheme: light): change
+#file-picker: change cancel
+document: dragenter dragover drop
+document: freeze resume
+(prefers-reduced-motion: reduce): change
+audio: loadedmetadata durationchange playing pause timeupdate seeked ended error
+#video-player: loadeddata playing pause timeupdate ended error
+#video-close: click
+#video-download: click
+#video-overlay: pointerdown pointercancel click
+window: resize
+#video-player: webkitendfullscreen
+document: fullscreenchange focusin
+#emoji-overlay: pointerdown pointercancel click
+#emoji-panel: mousedown pointerdown
+#quick-react-pill: pointerdown
+#emoji-panel: click
+#quick-react-pill: click
+#emoji-panel: wheel
+#quick-react-pill: wheel
+#emoji-close: click
+#emoji-search: input
+#emoji-overlay: keydown
+#emoji-scroll: scroll click pointerover pointerleave
+#emoji-tabs: click
+#quick-react-pill: click
+`;
+
+// Run before a page's own scripts: writes down every listener that is added.
+const WATCH = `(() => {
+  const added = window.__mrListeners = [];
+  const nameOf = (target) => {
+    if (target === window) return "window";
+    if (target === document) return "document";
+    if (target === window.visualViewport) return "visualViewport";
+    if (target instanceof MediaQueryList) return target.media;
+    return target.id ? "#" + target.id : (target.localName ?? target.constructor.name);
+  };
+  const own = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function (kind, handler, options) {
+    const o = typeof options === "object" && options ? options : { capture: options };
+    const marks = (o.passive === false ? "!" : "") + (o.passive ? "p" : "") + (o.once ? "1" : "") + (o.capture ? "c" : "");
+    added.push(nameOf(this ?? window) + ": " + kind + marks);
+    return own.call(this, kind, handler, options);
+  };
+})();`;
+
+export async function listeners() {
+  const page = await Page.open("listeners", null, 1280, 800);
+  await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: WATCH });
+  await page.navigate(demoUrl);
+  await page.waitText("Rooms");
+  const all = await page.eval("window.__mrListeners");
+  const wanted = LISTENERS.trim().split("\n").flatMap((line) => {
+    const [whose, kinds] = line.split(/: (?=[^:]*$)/);
+    return kinds.split(" ").map((kind) => `${whose}: ${kind}`);
+  });
+  // The app adds its own in one go: nothing of the page's start and nothing that comes later
+  // (pictures, the service worker) is among them.
+  const added = all.slice(all.indexOf(wanted[0]), all.lastIndexOf(wanted.at(-1)) + 1);
+  const at = Array.from({ length: Math.max(added.length, wanted.length) }, (_, i) => i)
+    .find((i) => added[i] !== wanted[i]);
+  ok("every listener of the app is added once, with its options and in its order", at === undefined,
+    at === undefined ? `${added.length}` : `number ${at + 1} is ${added[at] ?? "none"}, wanted ${wanted[at] ?? "none"}; all: ${added.join(", ")}`);
+  await page.close();
+}
