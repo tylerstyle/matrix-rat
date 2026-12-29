@@ -15,24 +15,43 @@
 //! ([`got_another_device`]).
 
 use std::future::IntoFuture;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::time::Duration;
 
+use anyhow::{Result, anyhow};
 use futures::future::{Fuse, FusedFuture, FutureExt};
 use futures::{Stream, StreamExt};
+use matrix_sdk::authentication::oauth::ClientRegistrationData;
 use matrix_sdk::authentication::oauth::qrcode::{
     CheckCodeSender, DeviceCodeErrorResponseType, GeneratedQrProgress, LoginFailureReason,
     LoginProgress, QRCodeLoginError, SecureChannelError,
 };
+use matrix_sdk::authentication::oauth::registration::{ClientMetadata, OAuthGrantType};
+use matrix_sdk::ruma::serde::Raw;
+use matrix_sdk::{Client, reqwest};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::watch;
+use url::Url;
 use zeroize::Zeroizing;
 
-use super::*;
-use crate::matrix::auth::{https_or_loopback, names_this_machine};
+use super::by_browser::{NAMED_MOST, app_metadata, device_of_a_first_login, got_another_device};
+use super::closing::{close_stores, pause, until_closed};
+use super::homeserver::{LoginAt, discover_memory_client};
+use super::new_login::{Login, Place};
+use super::saved::client_auth;
+use super::set_aside::{aside_for, login_takes_entry};
+use super::stores::{Opening, generate_passphrase, open_client};
+use super::{DEVICE_NAME, on_disk};
+use crate::matrix::WorkerOptions;
+use crate::matrix::auth::{ActiveSession, https_or_loopback, names_this_machine};
 use crate::matrix::grant::{CodeData, PATIENCE};
+use crate::matrix::keyring::{KeyringBackend, KeyringKey, SecretServiceKeyring};
 use crate::matrix::qr_login::{Left, QrLoginEnd, QrLoginStep};
 use crate::matrix::requests::STEP;
-use crate::matrix::saving::LOGOUT_CLOSING;
+use crate::matrix::saving::{LOGOUT_CLOSING, Saving};
+use crate::paths::Paths;
 use crate::rt;
 
 /// Whether the login goes on, as the worker says.
