@@ -1,17 +1,16 @@
 //! Pasting a picture from the desktop's clipboard (`Action::PastePicture`).
 //!
-//! A terminal pastes only text, so the picture is asked of the desktop's own tool, run
-//! without a shell: `wl-paste` on Wayland, `xclip` on X11. What it writes is untrusted:
-//! it is read with a size and a time limit (the tool is killed past either), decoded with
-//! the same guards as the pictures in the timeline to be sure it is a picture of the kind
-//! that was asked for, and only then written to a private temporary file, which the app
-//! attaches like a file picked by hand (`app::clipboard`).
+//! A terminal pastes only text, so the picture is asked of the desktop's own tool, run as
+//! every program the app starts: `wl-paste` on Wayland, `xclip` on X11. What it writes is
+//! untrusted: it is read with a size and a time limit (the tool is killed past either),
+//! decoded with the same guards as the pictures in the timeline to be sure it is a picture
+//! of the kind that was asked for, and only then written to a private temporary file, which
+//! the app attaches like a file picked by hand (`app::clipboard`).
 //!
 //! The pure parts live here. Running the tool, the environment that picks it and the
-//! temporary file are in [`system`], with the running of the tool behind a function
-//! (see [`run_tool`]) so that the rest can be tried without a clipboard. Nothing the
-//! clipboard holds, nothing a tool writes and no file name is ever logged or shown in
-//! `Debug` output.
+//! temporary file are in [`system`], with the running of the tool behind a function so
+//! that the rest can be tried without a clipboard. Nothing the clipboard holds, nothing a
+//! tool writes and no file name is ever logged or shown in `Debug` output.
 
 #[cfg(not(target_family = "wasm"))]
 mod system;
@@ -27,10 +26,10 @@ use image::ImageFormat;
 use crate::images::human_size_down;
 use crate::upload::FALLBACK_LIMIT;
 
-#[cfg(all(test, not(target_family = "wasm")))]
-pub(crate) use system::in_a_group_of_its_own;
+#[cfg(test)]
+pub use system::paste_from;
 #[cfg(not(target_family = "wasm"))]
-pub use system::{paste, remove_leftovers, run_tool, stop_tools, tools_from_env};
+pub use system::{paste, remove_leftovers, tools_from_env};
 
 /// The desktop's clipboard tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,35 +211,6 @@ pub struct Request {
 pub struct Done {
     pub id: u64,
     pub result: Result<TempPicture, Failure>,
-}
-
-/// What became of running a tool.
-#[derive(Clone, PartialEq, Eq)]
-#[cfg(any(not(target_family = "wasm"), test))]
-pub enum Ran {
-    /// It ended well, having written this (no more than it was allowed).
-    Output(Vec<u8>),
-    /// It is not installed.
-    Missing,
-    /// It could not be started, or it ended with an error.
-    Failed,
-    /// It wrote more than it was allowed, and was killed.
-    TooLarge,
-    /// It did not end in time, and was killed.
-    TimedOut,
-}
-
-#[cfg(any(not(target_family = "wasm"), test))]
-impl fmt::Debug for Ran {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Ran::Output(bytes) => write!(f, "Output({} bytes)", bytes.len()),
-            Ran::Missing => f.write_str("Missing"),
-            Ran::Failed => f.write_str("Failed"),
-            Ran::TooLarge => f.write_str("TooLarge"),
-            Ran::TimedOut => f.write_str("TimedOut"),
-        }
-    }
 }
 
 /// A pasted picture in a file of its own: owner-only, in the profile's private folder of
