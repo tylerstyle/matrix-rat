@@ -381,6 +381,10 @@ async fn taken_out(what: &str, at: usize, when: When, then: Then) {
     let out = when != When::Went;
     if out {
         sent.takes_out(name).await;
+        // The next is read already while nothing may be written.
+        if let (When::WaitsToBeWritten, Some(next)) = (when, FILES.get(at + 1)) {
+            reads.has_begun(next).await;
+        }
         let said = format!("{name}: upload cancelled, nothing was sent");
         assert_eq!(toast(&sent.app), said, "{what}");
         assert_eq!(sent.shown().len(), noted_before - 1, "{what}");

@@ -106,6 +106,38 @@ async fn a_file_is_taken_out_while_it_is_made_ready_and_the_next_goes_at_once() 
     }
 }
 
+/// The first is ready, and what it answers is loaded. Only the send queue may not be written to. (The
+/// write fence is up.)
+#[tokio::test(flavor = "multi_thread")]
+async fn what_goes_with_the_first_file_goes_with_the_next_if_that_is_taken_out() {
+    let mut stage = Stage::open().await;
+    let (fence, _) = MatrixHandle::for_test();
+    let outbox = Outbox::nobody_behind(fence.fence_is_up.subscribe());
+    stage.timelines.lanes.set_outbox(outbox);
+    fence.arm_write_fence();
+    let files = [FILES[0], FILES[1]].map(|name| bytes(name, "text/plain", b"notes").into());
+    let command = sends_these(1, files.into(), Some(BOBS));
+    stage.timelines.handle_in_session(command).await;
+    is_asked_for(&stage, "bobs").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(is_taken_out(&mut stage, 1, 0).await);
+    fence.disarm_write_fence();
+    let went = in_time("the next", stage.took_no_more_than(1)).await;
+    assert_eq!(says_what(&went[0]), format!("{}: {CAPTION}", FILES[1]));
+    assert_eq!(went[0]["m.relates_to"]["m.in_reply_to"]["event_id"], BOBS);
+}
+
+/// The server was asked for a message with `id` in its number.
+async fn is_asked_for(stage: &Stage, id: &str) {
+    let asks = async {
+        let is_it = |request: &fake::Request| request.path.contains(id);
+        while !stage.server.requests().iter().any(is_it) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    in_time("the message is asked for", asks).await;
+}
+
 /// The message that is answered never comes from the server. The file is ready by then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_is_taken_out_while_the_message_that_it_answers_is_loaded() {
@@ -114,13 +146,7 @@ async fn a_file_is_taken_out_while_the_message_that_it_answers_is_loaded() {
     let command = sends_these(1, vec![notes], Some(NEVER));
     stage.timelines.handle_in_session(command).await;
     stage.timelines.handle_in_session(says(THEN)).await;
-    let asks = async {
-        let is_asked = |request: &fake::Request| request.path.contains("never");
-        while !stage.server.requests().iter().any(is_asked) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    in_time("the message is asked for", asks).await;
+    is_asked_for(&stage, "never").await;
     assert!(is_taken_out(&mut stage, 1, 0).await);
     let went = stage.took_no_more_than(1);
     let went = tokio::time::timeout(Duration::from_secs(5), went).await;

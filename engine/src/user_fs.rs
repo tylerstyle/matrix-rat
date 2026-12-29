@@ -1960,7 +1960,9 @@ pub(crate) mod tests {
     async fn the_next_file_waits_until_it_is_seen_whether_the_disk_answers() {
         for answers in [true, false] {
             let mut runner = WorkerFsRunner::new(3);
-            runner.given_up_wait = Duration::from_millis(500);
+            // (If the disk answers, that is what the next file goes on after, and not some time.)
+            let wait = if answers { 60_000 } else { 500 };
+            runner.given_up_wait = Duration::from_millis(wait);
             // (Whatever is mounted where this runs.)
             lock_or_recover(&runner.state).mounts_override = Some(Vec::new());
             let runner = Arc::new(runner);
