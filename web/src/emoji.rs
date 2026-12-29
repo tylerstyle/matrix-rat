@@ -209,6 +209,11 @@ pub fn has_skin_tone_modifier(glyph: &str) -> bool {
         .any(|c| ('\u{1F3FB}'..='\u{1F3FF}').contains(&c))
 }
 
+/// True for a single emoji with a skin tone, not for a sequence of several.
+pub fn is_one_with_a_tone(glyph: &str) -> bool {
+    has_skin_tone_modifier(glyph) && !glyph.contains('\u{200D}')
+}
+
 /// True when an emoji with a skin tone is drawn as two pictures beside each other, the emoji and
 /// a patch of the colour, told by how far the pen moves for it and for a single emoji.
 ///
@@ -217,8 +222,7 @@ pub fn has_skin_tone_modifier(glyph: &str) -> bool {
 /// comes from the emoji font. Sequences of several emoji ([`should_hide_glyph`] looks at those)
 /// are left out here, since some fonts draw a family wider than one emoji.
 pub fn tone_stands_beside(glyph: &str, single_advance: f64, advance: f64) -> bool {
-    has_skin_tone_modifier(glyph)
-        && !glyph.contains('\u{200D}')
+    is_one_with_a_tone(glyph)
         && single_advance.is_finite()
         && single_advance > 0.0
         && advance.is_finite()

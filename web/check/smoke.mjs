@@ -26737,11 +26737,13 @@ if (sessionUrl && part("phone-live")) {
     // --- 4. F3 + F4 + F5 + F11 + F12: Live emoji sheet over a real uploaded photo ---
     // An emoji with a skin tone that the font has no picture for is drawn as two, the emoji and a patch
     // of colour, and the sheet leaves it out. Which ones those are depends on the font of the machine.
+    // Sequences of several emoji are not looked at: some fonts draw those wider than one emoji.
     const UNCOMPOSED = `
       const pen = document.createElement('canvas').getContext('2d');
       pen.font = '20px ' + getComputedStyle(cells[0] ?? document.body).fontFamily;
       const single = pen.measureText('\\u{1F600}').width;
-      const uncomposed = (txt) => /[\\u{1F3FB}-\\u{1F3FF}]/u.test(txt) && pen.measureText(txt).width > single * 1.5;`;
+      const uncomposed = (txt) => single > 0 && /[\\u{1F3FB}-\\u{1F3FF}]/u.test(txt) && !txt.includes('\\u{200D}')
+        && pen.measureText(txt).width > single * 1.5;`;
     info("phone-live: step 4 (F3/F4/F5/F11/F12)");
     const photoPng = makeSolidPng(64, 64, [36, 130, 224, 255]);
     const photoUp = await cs(

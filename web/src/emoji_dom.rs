@@ -141,7 +141,8 @@ impl TofuProbe {
                     Some(&sample),
                     self.single_em_w,
                     rendered_w,
-                ) || (emoji::has_skin_tone_modifier(glyph)
+                ) || (self.single_advance > 0.0
+                    && emoji::is_one_with_a_tone(glyph)
                     && emoji::tone_stands_beside(
                         glyph,
                         self.single_advance,
