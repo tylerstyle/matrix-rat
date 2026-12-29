@@ -41,6 +41,8 @@ to you when it cannot go.
 - **In a room you are not in any more** nothing is sent, and a reaction, a deletion or another try is answered in
   words. If somebody removed you, or you left it in another app, what still waited there goes out once you are back
   in.
+- **What waits in a room is shown in the order you wrote it,** also after a restart or a reload of the page. Until now
+  a text could stand above the photo it was waiting for.
 - **Drafts that the terminal app had to write to a file** because it could not reach its store are kept when another
   account uses the same profile. Until now they were written over.
 
