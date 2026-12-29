@@ -146,7 +146,7 @@ pub(super) mod tests {
     use super::super::*;
     use super::*;
     use crate::files::{SaveTo, Source};
-    use crate::model::{Attachment, MediaKind, MediaRef};
+    use crate::model::{Attachment, ItemRef, MediaKind, MediaRef};
 
     const ROOM: &str = "!nowhere:localhost";
     const EVENT: &str = "$nothing:localhost";
