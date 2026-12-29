@@ -1,4 +1,6 @@
-//! Per-room work: timelines, sending, reactions, receipts, invites.
+//! The timelines of the rooms: which are kept, how a room or a thread is opened and closed, and the
+//! jump to a message. What is done in a room (sending, reactions, reading, polls, …) is in the files
+//! of the folder `rooms/`.
 
 use std::collections::VecDeque;
 use std::sync::Arc;

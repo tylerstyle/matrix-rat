@@ -40,7 +40,7 @@ pub(super) const NO_INVITING: &str = "You are not allowed to invite people here"
 #[derive(Default)]
 pub struct ManageState {
     /// The room to open as soon as the room list has it, and since when. The chat that a
-    /// "New chat" window waits for is that window's own ([`NewPopup::made`]).
+    /// "New chat" window waits for is that window's own ([`crate::manage::NewPopup::made`]).
     pending_open: Option<(String, Instant)>,
     /// Numbers the requests whose answers have to find the popup that asked.
     requests: u64,
