@@ -8,6 +8,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use super::*;
 #[cfg(not(target_family = "wasm"))]
 use crate::images::{EncodeDone, Graphics, ImageStore};
+use crate::input::KeyEvent;
+use crate::keymap::Context;
 use crate::model::{Attachment, ImageInfo, Message, MsgKind};
 
 /// Rounds of loading older history for one viewer dig before pausing, matching
@@ -1315,7 +1317,9 @@ pub(super) fn viewer_step(code: KeyCode, mods: KeyModifiers) -> Option<bool> {
 mod tests {
     use super::*;
     use crate::images::testing::{decoded, kitty, remote_image};
-    use crate::model::{ImageInfo, MediaKind, RoomKind};
+    use crate::input::{InputEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+    use crate::matrix::{MatrixEvent, RoomCategory, RoomSummary};
+    use crate::model::{ImageInfo, ItemRef, MediaKind, RoomKind};
     use crate::ui;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;

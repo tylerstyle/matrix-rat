@@ -14,6 +14,7 @@ use super::held::Place;
 use super::text_field::Target;
 use super::*;
 use crate::devices::KeysStage;
+use crate::input::{KeyEvent, KeyEventKind};
 use crate::modal::SettingKind;
 #[cfg(doc)]
 use crate::platform::Platform;

@@ -1568,8 +1568,15 @@ class SmokeScriptTests(unittest.TestCase):
             self.assertFalse((record / "trunk-args").exists())
             self.assertFalse((record / "crash-dist").exists())
 
+    @staticmethod
+    def _smoke_sources() -> str:
+        """The whole Chromium check: smoke.mjs, which lists the parts, and the files of smoke/."""
+        check = REPO_ROOT / "web" / "check"
+        files = [check / "smoke.mjs", *sorted((check / "smoke").rglob("*.mjs"))]
+        return "\n".join(path.read_text(encoding="utf-8") for path in files)
+
     def test_parallel_shards_partition_every_smoke_part_exactly_once(self) -> None:
-        smoke_mjs = (REPO_ROOT / "web" / "check" / "smoke.mjs").read_text(encoding="utf-8")
+        smoke_mjs = self._smoke_sources()
         smoke_sh = (REPO_ROOT / "web" / "check" / "smoke.sh").read_text(encoding="utf-8")
         all_parts = set(re.findall(r'\bpart\("([^"]+)"\)', smoke_mjs)) - {"oauth"}
         shard_lists = re.findall(r'^SMOKE_SHARD_[A-Z0-9_]+="([^"]+)"$', smoke_sh, re.MULTILINE)
@@ -1587,7 +1594,7 @@ class SmokeScriptTests(unittest.TestCase):
         )
 
     def test_every_guarded_smoke_part_registers_when_its_guard_is_unset(self) -> None:
-        smoke_mjs = (REPO_ROOT / "web" / "check" / "smoke.mjs").read_text(encoding="utf-8")
+        smoke_mjs = self._smoke_sources()
         known_match = re.search(r"const knownParts = new Set\(\[([^\]]*)\]\);", smoke_mjs)
         self.assertIsNotNone(known_match, "missing initial knownParts set in smoke.mjs")
         preseeded = set(re.findall(r'"([^"]+)"', known_match.group(1)))
@@ -1675,7 +1682,7 @@ assert.throws(() => noted.secret("a-token-given-alone"), (error) => !error.messa
         check = REPO_ROOT / "web" / "check"
         module = (check / "looked-for.mjs").read_text(encoding="utf-8")
         kinds = set(re.findall(r'"(\w+)"', re.search(r"const KINDS = new Set\(\[(.*?)\]\);", module, re.DOTALL).group(1)))
-        smoke_mjs = (check / "smoke.mjs").read_text(encoding="utf-8")
+        smoke_mjs = self._smoke_sources()
         given = re.findall(r"\bnoted\.(?:secret|named)\(\s*([^,)]+)", smoke_mjs)
         self.assertGreater(len(given), 50)
         self.assertEqual(sorted({one for one in given if one.strip('"') not in kinds or one[0] != '"'}), [])
