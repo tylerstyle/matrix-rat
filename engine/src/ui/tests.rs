@@ -9052,16 +9052,21 @@ fn cursor_kind_at_reports_default_pointer_text_and_col_resize() {
     );
     assert_eq!(app.cursor_kind_at(7, 7), CursorHint::Pointer);
 
-    // Login field labels stay Pointer when idle and switch to Default while submitting.
-    app.hits.add(Rect::new(8, 8, 5, 1), HitId::Field(2));
+    // The label of a login field can be clicked, but not while the login runs.
     app.modal = Some(crate::modal::Modal::Login(crate::modal::LoginForm::new(
         None,
     )));
-    assert_eq!(app.cursor_kind_at(8, 8), CursorHint::Pointer);
+    render(&mut app, 80, 24);
+    let label = HitId::InputLabel(hit::InputTarget::Login(2));
+    let label = app.hits.rect_of(label).expect("the password's label");
+    assert_eq!(app.cursor_kind_at(label.x, label.y), CursorHint::Pointer);
+    assert!(app.is_text_hit(label.x, label.y));
     if let Some(crate::modal::Modal::Login(form)) = &mut app.modal {
         form.busy = Some("Logging in…".to_owned());
     }
-    assert_eq!(app.cursor_kind_at(8, 8), CursorHint::Default);
+    render(&mut app, 80, 24);
+    assert_eq!(app.cursor_kind_at(label.x, label.y), CursorHint::Default);
+    assert!(!app.is_text_hit(label.x, label.y), "it takes nothing now");
 }
 
 #[test]

@@ -340,7 +340,6 @@ impl App {
                     | crate::ui::hit::HitId::RoomFilter
                     | crate::ui::hit::HitId::Input(_)
                     | crate::ui::hit::HitId::InputLabel(_)
-                    | crate::ui::hit::HitId::Field(_)
             )
         ) {
             return true;

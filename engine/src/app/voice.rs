@@ -948,7 +948,7 @@ mod tests {
     use crate::matrix::MatrixEvent;
     use crate::modal::Modal;
     use crate::time::given::GivenClock;
-    use crate::ui::hit::HitId;
+    use crate::ui::hit::{HitId, InputTarget};
     use crate::verify::GUARD;
 
     /// Whether a recording was begun; it is given up again.
@@ -1523,7 +1523,10 @@ mod tests {
         let mut login = offered();
         login.on_matrix(MatrixEvent::NeedLogin { reason: None });
         screen(&mut login, 80);
-        let field = login.hits.rect_of(HitId::Field(2)).unwrap();
+        let field = login
+            .hits
+            .rect_of(HitId::InputLabel(InputTarget::Login(2)))
+            .unwrap();
         assert_ne!(focus(&login), 2);
 
         let mut app = offered();
@@ -1537,7 +1540,10 @@ mod tests {
         assert!(toast(&app).starts_with("A voice message is being recorded. Quit again"));
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         screen(&mut app, 80);
-        assert_eq!(app.hits.rect_of(HitId::Field(2)), Some(field));
+        assert_eq!(
+            app.hits.rect_of(HitId::InputLabel(InputTarget::Login(2))),
+            Some(field)
+        );
         let before = focus(&app);
         clock.pass(GUARD / 2);
         app.on_event(click.clone());

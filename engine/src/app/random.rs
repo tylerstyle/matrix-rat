@@ -1420,7 +1420,7 @@ fn focused_button(app: &App) -> Option<HitId> {
             })
         }
         Modal::Report(form) => Some(match form.focus {
-            ReportForm::REASON => HitId::Field(ReportForm::REASON),
+            ReportForm::REASON => HitId::Input(InputTarget::ReportReason),
             slot if form.toggle_slot() == Some(slot) => HitId::ReportIgnoreToggle,
             _ => HitId::ReportSubmit,
         }),

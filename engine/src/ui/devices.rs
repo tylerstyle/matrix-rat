@@ -5,8 +5,9 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
 use super::dialog::{DIALOG_WIDTH, Dialog, FieldSpec, draw_dialog, fit_lines};
+use super::field::{Field, form_field};
 use super::hit::{HitId, InputTarget};
-use super::modal::{button, centered, field, popup, row};
+use super::modal::{button, centered, popup, row};
 use super::pills::button_rows;
 use crate::action::Action;
 use crate::app::App;
@@ -1163,25 +1164,13 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
         y += 1;
     }
     y += gap;
-    let mut cursor = None;
     if let Some(save) = &mut shown.save
         && field_rows > 0
     {
-        let field_row = row(inner, y);
-        let (at, value_rect) = field(
-            frame,
-            &theme,
-            field_row,
-            "File",
-            &mut save.path,
-            false,
-            save.focus == 0 && save.request.is_none(),
-        );
-        app.hits
-            .add(field_row, HitId::InputLabel(InputTarget::Devices(0)));
-        app.hits
-            .add(value_rect, HitId::Input(InputTarget::Devices(0)));
-        cursor = at;
+        let file = Field::new("File", &mut save.path, InputTarget::Devices(0))
+            .focused(save.focus == 0)
+            .waiting(save.request.is_some());
+        form_field(frame, &mut app.hits, &theme, row(inner, y), file);
         y += 1;
     }
     let busy = shown
@@ -1202,8 +1191,5 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
     for line in note_lines.into_iter().take(note_rows) {
         crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &line);
         y += 1;
-    }
-    if let Some(cursor) = cursor {
-        frame.set_cursor_position(cursor);
     }
 }

@@ -1259,7 +1259,7 @@ mod tests {
                 let why = popup.error.clone().expect("it is refused");
 
                 // Inside the window, from its first line down to the buttons.
-                let field = HitId::Field(ReasonConfirmPopup::REASON);
+                let field = HitId::InputLabel(InputTarget::ReasonConfirm);
                 let field = app.hits.rect_of(field).expect("the field is drawn");
                 let lines = field.y.saturating_sub(3)..find(&text, "[Cancel]").1;
                 let error = app.theme.style(crate::theme::Role::Error).fg;

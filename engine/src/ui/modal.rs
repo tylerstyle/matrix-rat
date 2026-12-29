@@ -6,6 +6,7 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
+use super::field::{FIELD_LABEL, Field, form_field};
 use super::hit::{HitId, InputTarget};
 use super::text_popup::{TextPopup, draw_in, room_for_text};
 use crate::action::Action;
@@ -14,7 +15,6 @@ use crate::app::question::About;
 use crate::emoji::EmojiCategory;
 use crate::images::EMOTE_CELLS;
 use crate::keymap::Context;
-use crate::lineedit::LineEdit;
 use crate::matrix::ReauthKind;
 use crate::modal::{
     CUSTOM_CELL, CUSTOM_CELL_TOUCH, EMOJI_CELL, EMOJI_CELL_TOUCH, EMOJI_ROW_HEIGHT_TOUCH,
@@ -27,8 +27,6 @@ use crate::rowguard::CHOOSE_ANOTHER;
 use crate::scroll::{self, Drawn};
 use crate::text::{sanitize, sanitize_line, split_at_width, truncate, width};
 use crate::theme::{Role, Theme};
-
-pub(super) const FIELD_LABEL: usize = 13;
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     // Taken out while drawing so the popup state and the rest of the app can be
@@ -231,47 +229,6 @@ pub(super) fn row(inner: Rect, n: u16) -> Rect {
     } else {
         Rect::default()
     }
-}
-
-/// A labelled one-line input. Returns where the cursor belongs (when focused) and
-/// the rectangle of the editable value area for pointer hit-testing.
-pub(super) fn field(
-    frame: &mut Frame,
-    theme: &Theme,
-    rect: Rect,
-    label: &str,
-    value: &mut LineEdit,
-    masked: bool,
-    focused: bool,
-) -> (Option<Position>, Rect) {
-    if rect.width == 0 {
-        return (None, Rect::default());
-    }
-    let room = (rect.width as usize).saturating_sub(FIELD_LABEL + 1);
-    let view = value.view(room, masked);
-    let label_style = if focused {
-        theme.style(Role::TitleFocused)
-    } else {
-        theme.style(Role::Muted)
-    };
-    let cursor = Position::new(
-        rect.x + (FIELD_LABEL + view.cursor_col).min(rect.width as usize - 1) as u16,
-        rect.y,
-    );
-    let underline = "_".repeat(room.saturating_sub(width(&view.text)));
-    let line = Line::from(vec![
-        Span::styled(format!("{label:<FIELD_LABEL$}"), label_style),
-        Span::raw(view.text),
-        Span::styled(underline, theme.style(Role::Border)),
-    ]);
-    crate::ui::draw_line(frame.buffer_mut(), rect, &line);
-    let value_rect = Rect::new(
-        rect.x + FIELD_LABEL as u16,
-        rect.y,
-        rect.width.saturating_sub(FIELD_LABEL as u16),
-        1,
-    );
-    (focused.then_some(cursor), value_rect)
 }
 
 pub(super) fn button(frame: &mut Frame, theme: &Theme, rect: Rect, label: &str, focused: bool) {
@@ -1529,7 +1486,6 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
         "Log in to Matrix"
     };
     let inner = popup(frame, app, area, rect, title, &footer);
-    let busy = form.busy.is_some();
 
     if inner.height
         < msg_start_est
@@ -1546,7 +1502,6 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
         return;
     }
 
-    let mut cursor = None;
     let msg_start = if let Some(reauth) = &form.reauth {
         fixed_field(
             frame,
@@ -1565,22 +1520,7 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
         fixed_field(frame, &app.theme, row(inner, 3), "Account", &reauth.user_id);
         let base_y = match reauth.kind {
             ReauthKind::Password => {
-                let pw_rect = row(inner, 5);
-                let (at, value_rect) = field(
-                    frame,
-                    &app.theme,
-                    pw_rect,
-                    "Password",
-                    &mut form.password,
-                    true,
-                    !busy && form.focus == 2,
-                );
-                cursor = at;
-                app.hits.add(pw_rect, HitId::Field(2));
-                if !busy {
-                    app.hits
-                        .add(value_rect, HitId::Input(InputTarget::Login(2)));
-                }
+                login_field(frame, app, row(inner, 5), form, 2);
                 7
             }
             ReauthKind::Browser => 5,
@@ -1607,28 +1547,8 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
         );
         3
     } else {
-        let fields = [
-            (0usize, "Homeserver", &mut form.homeserver, false),
-            (1usize, "Username", &mut form.username, false),
-            (2usize, "Password", &mut form.password, true),
-        ];
-        for (n, label, value, masked) in fields {
-            let rect = row(inner, 1 + n as u16 * 2);
-            let (at, value_rect) = field(
-                frame,
-                &app.theme,
-                rect,
-                label,
-                value,
-                masked,
-                !busy && form.focus == n,
-            );
-            cursor = cursor.or(at);
-            app.hits.add(rect, HitId::Field(n));
-            if !busy {
-                app.hits
-                    .add(value_rect, HitId::Input(InputTarget::Login(n)));
-            }
+        for n in 0..3 {
+            login_field(frame, app, row(inner, 1 + n as u16 * 2), form, n);
         }
         // In the gap under the homeserver, so that nothing moves while it is typed.
         if let Some(line) = plain_http_line(app, form, usize::from(inner.width)) {
@@ -1664,9 +1584,20 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     if show_paste && inner.height > msg_start {
         draw_paste_text(frame, app, row(inner, inner.height - 1));
     }
-    if let Some(cursor) = cursor {
-        frame.set_cursor_position(cursor);
-    }
+}
+
+/// The homeserver (0), the user name (1) or the password (2) of the login window.
+fn login_field(frame: &mut Frame, app: &mut App, row: Rect, form: &mut LoginForm, slot: usize) {
+    let (label, value) = match slot {
+        0 => ("Homeserver", &mut form.homeserver),
+        1 => ("Username", &mut form.username),
+        _ => ("Password", &mut form.password),
+    };
+    let field = Field::new(label, value, InputTarget::Login(slot))
+        .masked(slot == 2)
+        .focused(form.focus == slot)
+        .waiting(form.busy.is_some());
+    form_field(frame, &mut app.hits, &app.theme, row, field);
 }
 
 /// Priority-based short-screen layout for [`login`]: keeps the focused field (never
@@ -1894,7 +1825,6 @@ fn login_short(
     let gap_bm = usize::from((has_fields || has_buttons) && has_msg && rem > 0);
 
     let mut y = 0u16;
-    let mut cursor = None;
     for (idx, slot) in fields.into_iter().enumerate() {
         if !show_field[idx] {
             continue;
@@ -1903,55 +1833,13 @@ fn login_short(
         y += 1;
         match slot {
             FieldSlot::HomeserverEdit => {
-                let (at, value_rect) = field(
-                    frame,
-                    &app.theme,
-                    rect,
-                    "Homeserver",
-                    &mut form.homeserver,
-                    false,
-                    !busy && form.focus == 0,
-                );
-                cursor = cursor.or(at);
-                app.hits.add(rect, HitId::Field(0));
-                if !busy {
-                    app.hits
-                        .add(value_rect, HitId::Input(InputTarget::Login(0)));
-                }
+                login_field(frame, app, rect, form, 0);
             }
             FieldSlot::UsernameEdit => {
-                let (at, value_rect) = field(
-                    frame,
-                    &app.theme,
-                    rect,
-                    "Username",
-                    &mut form.username,
-                    false,
-                    !busy && form.focus == 1,
-                );
-                cursor = cursor.or(at);
-                app.hits.add(rect, HitId::Field(1));
-                if !busy {
-                    app.hits
-                        .add(value_rect, HitId::Input(InputTarget::Login(1)));
-                }
+                login_field(frame, app, rect, form, 1);
             }
             FieldSlot::PasswordEdit => {
-                let (at, value_rect) = field(
-                    frame,
-                    &app.theme,
-                    rect,
-                    "Password",
-                    &mut form.password,
-                    true,
-                    !busy && form.focus == 2,
-                );
-                cursor = cursor.or(at);
-                app.hits.add(rect, HitId::Field(2));
-                if !busy {
-                    app.hits
-                        .add(value_rect, HitId::Input(InputTarget::Login(2)));
-                }
+                login_field(frame, app, rect, form, 2);
             }
             FieldSlot::HomeserverFixed => {
                 fixed_field(frame, &app.theme, rect, "Homeserver", &form.homeserver);
@@ -2015,9 +1903,6 @@ fn login_short(
     if show_paste_row {
         draw_paste_text(frame, app, row(inner, inner.height - 1));
     }
-    if let Some(cursor) = cursor {
-        frame.set_cursor_position(cursor);
-    }
 }
 
 fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryForm) {
@@ -2080,22 +1965,9 @@ fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryFor
             row(inner, top_pad + i as u16),
         );
     }
-    let field_row = row(inner, field_y);
-    let (cursor, value_rect) = field(
-        frame,
-        theme,
-        field_row,
-        "Recovery key",
-        &mut form.key,
-        false,
-        !form.busy,
-    );
-    if !form.busy {
-        app.hits
-            .add(field_row, HitId::InputLabel(InputTarget::Recovery));
-        app.hits
-            .add(value_rect, HitId::Input(InputTarget::Recovery));
-    }
+    let key = Field::new("Recovery key", &mut form.key, InputTarget::Recovery);
+    let key = key.focused(true).waiting(form.busy);
+    form_field(frame, &mut app.hits, theme, row(inner, field_y), key);
     let buttons = row(inner, btn_y);
     if !form.busy {
         let mut x = buttons.x;
@@ -2129,9 +2001,6 @@ fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryFor
     );
     if let Some(py) = paste_y {
         draw_paste_text(frame, app, row(inner, py));
-    }
-    if let Some(cursor) = cursor {
-        frame.set_cursor_position(cursor);
     }
 }
 
@@ -2756,20 +2625,13 @@ fn ignored_users(
     };
     let inner = popup(frame, app, area, rect, "Ignored users", &footer);
     let theme = app.theme.clone();
-    let filter_row = row(inner, 0);
-    let (cursor, filter_rect) = field(
-        frame,
-        &theme,
-        filter_row,
+    let filter = Field::new(
         "Filter",
         &mut popup_state.filter,
-        false,
-        true,
+        InputTarget::IgnoredFilter,
     );
-    app.hits
-        .add(filter_row, HitId::InputLabel(InputTarget::IgnoredFilter));
-    app.hits
-        .add(filter_rect, HitId::Input(InputTarget::IgnoredFilter));
+    let filter = filter.focused(true);
+    form_field(frame, &mut app.hits, &theme, row(inner, 0), filter);
 
     let count_line = if popup_state.all.is_empty() {
         "No ignored users".to_owned()
@@ -2797,9 +2659,6 @@ fn ignored_users(
     let rows = inner.height.saturating_sub(list_y) as usize;
     popup_state.place.show(rows, 1, popup_state.filtered.len());
     if rows == 0 {
-        if let Some(cursor) = cursor {
-            frame.set_cursor_position(cursor);
-        }
         return;
     }
 
@@ -2868,10 +2727,6 @@ fn ignored_users(
                 app.hits.add(btn_rect, HitId::IgnoredUnignore(index));
             }
         }
-    }
-
-    if let Some(cursor) = cursor {
-        frame.set_cursor_position(cursor);
     }
 }
 
@@ -2954,19 +2809,9 @@ fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
         );
     }
 
-    let reason_rect = row(inner, reason_y);
-    app.hits.add(reason_rect, HitId::Field(ReportForm::REASON));
-    let (cursor, value_rect) = field(
-        frame,
-        &theme,
-        reason_rect,
-        "Reason",
-        &mut form.reason,
-        false,
-        form.focus == ReportForm::REASON,
-    );
-    app.hits
-        .add(value_rect, HitId::Input(InputTarget::ReportReason));
+    let reason = Field::new("Reason", &mut form.reason, InputTarget::ReportReason)
+        .focused(form.focus == ReportForm::REASON);
+    form_field(frame, &mut app.hits, &theme, row(inner, reason_y), reason);
 
     if show_toggle && let Some(toggle_slot) = form.toggle_slot() {
         let rect = row(inner, toggle_y);
@@ -3015,10 +2860,6 @@ fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
             )),
             row(inner, submit_row + 1),
         );
-    }
-
-    if let Some(cursor) = cursor {
-        frame.set_cursor_position(cursor);
     }
 }
 
@@ -3293,7 +3134,7 @@ fn reason_confirm(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reaso
     }
     let reason_rect = row(inner, reason_y);
     app.hits
-        .add(reason_rect, HitId::Field(ReasonConfirmPopup::REASON));
+        .add(reason_rect, HitId::InputLabel(InputTarget::ReasonConfirm));
     let on_reason = form.on_reason();
     let label = "Reason";
     let input_x = reason_rect.x + FIELD_LABEL as u16;

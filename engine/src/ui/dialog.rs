@@ -4,8 +4,9 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
+use super::field::{Field, form_field};
 use super::hit::{HitId, InputTarget};
-use super::modal::{button, centered, draw_paste_text, field, popup, row};
+use super::modal::{button, centered, draw_paste_text, popup, row};
 use super::pills::button_rows;
 use crate::action::Action;
 use crate::app::App;
@@ -136,27 +137,13 @@ pub(super) fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: 
         );
         y += 1;
     }
-    let mut cursor = None;
     if fields > 0 {
         y += gap;
         for spec in dialog.fields {
-            let field_row = control_row(y);
-            let (at, value_rect) = field(
-                frame,
-                &theme,
-                field_row,
-                spec.label,
-                spec.value,
-                spec.masked,
-                spec.focused,
-            );
-            app.hits.add(
-                field_row,
-                HitId::InputLabel(InputTarget::Devices(spec.slot)),
-            );
-            app.hits
-                .add(value_rect, HitId::Input(InputTarget::Devices(spec.slot)));
-            cursor = cursor.or(at);
+            let field = Field::new(spec.label, spec.value, InputTarget::Devices(spec.slot))
+                .masked(spec.masked)
+                .focused(spec.focused);
+            form_field(frame, &mut app.hits, &theme, control_row(y), field);
             y += 1;
         }
     }
@@ -190,9 +177,6 @@ pub(super) fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: 
     }
     if paste_rows == 1 {
         draw_paste_text(frame, app, row(inner, inner.height - 1));
-    }
-    if let Some(cursor) = cursor {
-        frame.set_cursor_position(cursor);
     }
 }
 

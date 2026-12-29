@@ -6,8 +6,9 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
+use super::field::{Field, form_field};
 use super::hit::{HitId, InputTarget};
-use super::modal::{centered, field, popup, row};
+use super::modal::{centered, popup, row};
 use crate::app::App;
 use crate::rowguard::CHOOSE_ANOTHER;
 use crate::saved::{
@@ -392,24 +393,15 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
     let typed = form.selected == RemindForm::TYPED;
     let at = line_at(y);
     y += 1;
-    let cursor = if at.height > 0 {
+    if at.height > 0 {
         crate::ui::draw_line(frame.buffer_mut(), at, &Line::from(mark(typed)));
+        // The mark is a part of its label.
         app.hits.add(at, HitId::ReminderChoice(RemindForm::TYPED));
-        let (cursor, input) = field(
-            frame,
-            &theme,
-            Rect::new(at.x + 2, at.y, at.width.saturating_sub(2), at.height),
-            "At",
-            &mut form.input,
-            false,
-            typed,
-        );
         app.hits.add(at, HitId::InputLabel(InputTarget::Reminder));
-        app.hits.add(input, HitId::Input(InputTarget::Reminder));
-        cursor
-    } else {
-        None
-    };
+        let beside = Rect::new(at.x + 2, at.y, at.width.saturating_sub(2), at.height);
+        let when = Field::new("At", &mut form.input, InputTarget::Reminder).focused(typed);
+        form_field(frame, &mut app.hits, &theme, beside, when);
+    }
     frame.render_widget(
         Line::from(Span::styled(
             truncate(&format!("  e.g. {WHEN_FORMS}"), room),
@@ -444,8 +436,5 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
             )),
             row(inner, y.min(shown)),
         );
-    }
-    if let Some(cursor) = cursor.filter(|_| typed) {
-        frame.set_cursor_position(cursor);
     }
 }

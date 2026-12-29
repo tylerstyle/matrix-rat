@@ -12,9 +12,10 @@ use crate::matrix::{RoomAllow, RoomGuestAccess, RoomHistory, RoomJoinRule};
 use crate::rowguard::{CHOOSE_ANOTHER, RowGuard};
 use crate::text::{sanitize_line, truncate, width, wrap, wrap_at_spaces};
 use crate::theme::{Role, Theme};
-use crate::ui::hit::{HitId, InputTarget};
+use crate::ui::field::{Field, form_field};
+use crate::ui::hit::InputTarget;
 use crate::ui::image::{Avatar, avatar_tile, draw_avatar};
-use crate::ui::modal::{centered, field, popup, row};
+use crate::ui::modal::{centered, popup, row};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
@@ -455,24 +456,10 @@ fn draw_encrypt_subview(
         );
         y += 1;
     }
-    let field_row = row(inner, field_y);
-    let (cursor, input_rect) = field(
-        frame,
-        theme,
-        field_row,
-        "Type ENCRYPT",
-        confirm,
-        false,
-        !busy && focus == 0,
-    );
-    if !busy {
-        app.hits.add(
-            field_row,
-            HitId::InputLabel(InputTarget::RoomSettingEncrypt),
-        );
-        app.hits
-            .add(input_rect, HitId::Input(InputTarget::RoomSettingEncrypt));
-    }
+    let word = Field::new("Type ENCRYPT", confirm, InputTarget::RoomSettingEncrypt)
+        .focused(focus == 0)
+        .waiting(busy);
+    form_field(frame, &mut app.hits, theme, row(inner, field_y), word);
     draw_slot_buttons(
         frame,
         app,
@@ -491,9 +478,6 @@ fn draw_encrypt_subview(
         None,
         default_hint,
     );
-    if let Some(at) = cursor {
-        frame.set_cursor_position(at);
-    }
 }
 
 /// What upgrading the room does, said before it is done: a new room, the old one closed,
@@ -963,29 +947,12 @@ fn draw_picture_subview(
         }
     }
 
-    let field_row = row(inner, field_y);
-    let (cursor, input_rect) = field(
-        frame,
-        theme,
-        field_row,
-        if browser { "Picture" } else { "Image path" },
-        path,
-        false,
-        !busy && focus == 0,
-    );
-    // Nothing is typed into the picker's field.
-    let cursor = cursor.filter(|_| !browser);
-    if !busy {
-        // In the browser the whole row, its label too, as the hint below says; the
-        // terminal's field is its value, where a click places the cursor.
-        let target = if browser { field_row } else { input_rect };
-        if !browser {
-            app.hits
-                .add(field_row, HitId::InputLabel(InputTarget::RoomSettingAvatar));
-        }
-        app.hits
-            .add(target, HitId::Input(InputTarget::RoomSettingAvatar));
-    }
+    let label = if browser { "Picture" } else { "Image path" };
+    let picture = Field::new(label, path, InputTarget::RoomSettingAvatar)
+        .focused(focus == 0)
+        .waiting(busy)
+        .picker(browser);
+    form_field(frame, &mut app.hits, theme, row(inner, field_y), picture);
     if let Some(hy) = hint_y {
         frame.render_widget(
             Line::from(Span::styled(
@@ -1033,9 +1000,6 @@ fn draw_picture_subview(
         notice.or(info.notice.as_deref()),
         "Enter submits · Esc goes back",
     );
-    if let Some(at) = cursor {
-        frame.set_cursor_position(at);
-    }
 }
 
 fn address_tag_text(entry: &crate::manage::AddressEntry) -> String {
@@ -1200,23 +1164,10 @@ fn draw_addresses_subview(
     }
     let draw_addr_field =
         |frame: &mut Frame, app: &mut App, input: &mut crate::lineedit::LineEdit, y: u16| {
-            let field_row = row(inner, y);
-            let (at, input_rect) = field(
-                frame,
-                theme,
-                field_row,
-                "Address",
-                input,
-                false,
-                !busy && focus == 0,
-            );
-            if !busy {
-                app.hits
-                    .add(field_row, HitId::InputLabel(InputTarget::RoomSettingAlias));
-                app.hits
-                    .add(input_rect, HitId::Input(InputTarget::RoomSettingAlias));
-            }
-            at
+            let address = Field::new("Address", input, InputTarget::RoomSettingAlias)
+                .focused(focus == 0)
+                .waiting(busy);
+            form_field(frame, &mut app.hits, theme, row(inner, y), address);
         };
     let short = short_confirm(app.key_bar);
     let confirm_full = asked.as_deref().map(|target| {
@@ -1233,7 +1184,6 @@ fn draw_addresses_subview(
             truncate(&format!("Delete local {target}?"), room)
         }
     };
-    let mut cursor = None;
     let mut confirm_status_text: Option<String> = None;
     let mut local_err_on_status = false;
     // Compute header row positions independent of what is asked so the list and its
@@ -1252,12 +1202,12 @@ fn draw_addresses_subview(
                 if entries.is_empty() {
                     field_y = Some(0);
                     buttons_y = Some(1);
-                    cursor = draw_addr_field(frame, app, input, 0);
+                    draw_addr_field(frame, app, input, 0);
                     draw_slot_buttons(frame, app, theme, row(inner, 1), focus, busy, &buttons);
                     y = 2;
                 } else if focus == 0 {
                     field_y = Some(0);
-                    cursor = draw_addr_field(frame, app, input, 0);
+                    draw_addr_field(frame, app, input, 0);
                     y = 1;
                 } else {
                     buttons_y = Some(0);
@@ -1268,7 +1218,7 @@ fn draw_addresses_subview(
             4 | 5 => {
                 field_y = Some(0);
                 buttons_y = Some(1);
-                cursor = draw_addr_field(frame, app, input, 0);
+                draw_addr_field(frame, app, input, 0);
                 draw_slot_buttons(frame, app, theme, row(inner, 1), focus, busy, &buttons);
                 y = 2;
             }
@@ -1276,7 +1226,7 @@ fn draw_addresses_subview(
                 draw_main(frame, 0);
                 field_y = Some(1);
                 buttons_y = Some(2);
-                cursor = draw_addr_field(frame, app, input, 1);
+                draw_addr_field(frame, app, input, 1);
                 draw_slot_buttons(frame, app, theme, row(inner, 2), focus, busy, &buttons);
                 y = 3;
             }
@@ -1301,7 +1251,7 @@ fn draw_addresses_subview(
         }
         if can_edit {
             field_y = Some(y);
-            cursor = draw_addr_field(frame, app, input, y);
+            draw_addr_field(frame, app, input, y);
             y += 1;
             buttons_y = Some(y);
             draw_slot_buttons(frame, app, theme, row(inner, y), focus, busy, &buttons);
@@ -1610,9 +1560,6 @@ fn draw_addresses_subview(
                 "Read-only: you do not have permission to edit room addresses."
             },
         );
-    }
-    if let Some(at) = cursor {
-        frame.set_cursor_position(at);
     }
 }
 

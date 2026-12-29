@@ -12,6 +12,7 @@ mod details;
 mod devices;
 mod dialog;
 mod doctor;
+mod field;
 mod gallery;
 mod global_search;
 mod grant;
