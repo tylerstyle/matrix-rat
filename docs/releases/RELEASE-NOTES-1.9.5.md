@@ -88,7 +88,7 @@ to you when it cannot go.
 - **Known:** (Continuwuity) if a session asks you to log in again, and you delete just that device from another one
   before you do, the server brings its old keys back and tells nobody. New messages then stay unreadable until you log
   out and in again.
-- **Tests:** 6,208 unit tests, 189 tests against a real homeserver, all of them on Continuwuity and on
+- **Tests:** 6,208 unit tests, 169 tests against a real homeserver, all of them on Continuwuity and on
   Tuwunel, 664 checks in a headless Chromium, 215 in Firefox on Linux, 8 scenarios of the part that
   talks to the server in a real browser on both servers, 18 fuzz targets for 30 minutes each, and a round on an
   Android phone.
