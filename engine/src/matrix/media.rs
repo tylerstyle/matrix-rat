@@ -260,6 +260,18 @@ enum NotHad {
     TookTooLong,
 }
 
+impl NotHad {
+    /// See [`classify_refused`].
+    fn classified(self, declared: Option<u64>, limit: u64, cap: u64) -> Self {
+        match self {
+            Self::Refused(refused) => {
+                Self::Refused(classify_refused(refused, declared, limit, cap))
+            }
+            Self::TookTooLong => Self::TookTooLong,
+        }
+    }
+}
+
 /// Does `download` once there are `reserve` bytes for it in `budget`, and gives them back when it
 /// is over. Waiting for them does not count as time it takes: others are waited for, up to
 /// [`BUDGET_WAIT`].
@@ -300,12 +312,7 @@ where
     let reserve = reserve.saturating_add(cache_copy_allowance(kept, limit));
     let mut time = TimeoutBudget::new(within);
     let got = with_room(budget, reserve, &mut time, download(limit)).await;
-    got.map_err(|not| match not {
-        NotHad::Refused(refused) => {
-            NotHad::Refused(classify_refused(refused, declared, limit, cap))
-        }
-        NotHad::TookTooLong => not,
-    })
+    got.map_err(|not| not.classified(declared, limit, cap))
 }
 
 pub struct Media {
@@ -1336,7 +1343,7 @@ async fn load(
             images::decode_within(&bytes, max, decode_deadline)
         }))
         .await
-        .map_err(|()| "took too long to load".to_owned())?
+        .map_err(|()| not_shown(NotHad::TookTooLong))?
         .map_err(|err| {
             tracing::warn!(why = %crate::logsafe::kind(&err), "image decoder crashed");
             FAILED.to_owned()
@@ -1354,24 +1361,12 @@ async fn load_animation(
     slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<images::Animation, images::Refused> {
     let mut deadline = TimeoutBudget::new(TIMEOUT);
-    let bytes = match get_timed_budgeted(
-        client,
-        &media.full,
-        None,
-        MAX_DOWNLOAD,
-        size,
-        MAX_DOWNLOAD,
-        None,
-        &mut deadline,
-    )
-    .await
-    {
-        TimedGet::Ok(bytes) => bytes,
-        TimedGet::Refused(Refused::TooLarge(_)) => return Err(images::Refused::TooMuch),
-        TimedGet::Refused(_) | TimedGet::TimedOut | TimedGet::Busy => {
-            return Err(images::Refused::Failed);
-        }
-    };
+    let step = Step::whole(media, size, MAX_DOWNLOAD, false);
+    let got = step.get(client, None, &mut deadline).await;
+    let bytes = got.map_err(|not| match not {
+        NotHad::Refused(Refused::TooLarge(_)) => images::Refused::TooMuch,
+        NotHad::Refused(_) | NotHad::TookTooLong => images::Refused::Failed,
+    })?;
     // It has a limit of its own (`images::animation`), so it ends if nobody waits; keep
     // the slot held until the blocking task finishes.
     deadline
@@ -1454,28 +1449,16 @@ async fn load_browser_anim(
     budget: Option<&ByteBudget>,
 ) -> Result<images::BrowserAnim, images::BrowserAnimError> {
     let mut deadline = TimeoutBudget::new(TIMEOUT);
-    let bytes = match get_timed_budgeted(
-        client,
-        &media.full,
-        None,
-        max_bytes,
-        size,
-        max_bytes,
-        budget,
-        &mut deadline,
-    )
-    .await
-    {
-        TimedGet::Ok(bytes) => bytes,
-        TimedGet::Refused(Refused::TooLarge(_) | Refused::LargerThanDeclared { .. }) => {
-            return Err(images::BrowserAnimError::TooLarge);
+    let step = Step::whole(media, size, max_bytes, false);
+    let got = step.get(client, budget, &mut deadline).await;
+    let bytes = got.map_err(|not| match not {
+        NotHad::Refused(Refused::TooLarge(_) | Refused::LargerThanDeclared { .. }) => {
+            images::BrowserAnimError::TooLarge
         }
-        TimedGet::Refused(Refused::Busy | Refused::Failed)
-        | TimedGet::TimedOut
-        | TimedGet::Busy => {
-            return Err(images::BrowserAnimError::Transient);
+        NotHad::Refused(Refused::Busy | Refused::Failed) | NotHad::TookTooLong => {
+            images::BrowserAnimError::Transient
         }
-    };
+    })?;
     if bytes.len() as u64 > max_bytes {
         return Err(images::BrowserAnimError::TooLarge);
     }
@@ -2825,13 +2808,6 @@ impl TimeoutBudget {
     }
 }
 
-enum TimedGet {
-    Ok(Vec<u8>),
-    Refused(Refused),
-    TimedOut,
-    Busy,
-}
-
 /// Computes `(reserve, limit)` for a server-generated thumbnail fetch (`downloads N5`, `R3-8`).
 ///
 /// On budgeted (browser) transfers, reserves `THUMBNAIL_BUDGET` plus the `cache_copy_allowance`
@@ -2872,34 +2848,124 @@ fn sender_thumb_limits(declared: Option<u64>, budgeted: bool) -> Option<(u64, u6
     }
 }
 
-/// Acquires `reserve` from `budget` *outside* `deadline`, then runs a single bounded
-/// `get_with_cache_hint` charging only transfer/decrypt time against `deadline` (`M-1`,
-/// `downloads N1`). Dropping the permit on return guarantees no fallback step ever holds
-/// one permit while waiting for another.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal picture step helper sharing budget and single deadline"
-)]
-async fn get_timed_budgeted(
-    client: &Client,
-    source: &MediaSource,
+/// One way to a picture: what is fetched for it, and what that may take.
+struct Step<'a> {
+    source: &'a MediaSource,
+    /// The server makes one of this size; without it, the file comes as it is.
     thumbnail: Option<Thumb>,
+    /// The most bytes it may have.
     limit: u64,
-    size_hint: Option<u64>,
+    /// How many it has, says the sender.
+    declared: Option<u64>,
+    /// As much room is taken for it ([`with_room`]).
     reserve: u64,
-    budget: Option<&ByteBudget>,
-    deadline: &mut TimeoutBudget,
-) -> TimedGet {
-    let _permit = match acquire_budget(budget, reserve).await {
-        Ok(permit) => permit,
-        Err(Refused::Busy) => return TimedGet::Busy,
-        Err(refused) => return TimedGet::Refused(refused),
-    };
-    let work = get_with_cache_hint(client, source, thumbnail, limit, size_hint, true);
-    match deadline.run(work).await {
-        Ok(Ok(bytes)) => TimedGet::Ok(bytes),
-        Ok(Err(refused)) => TimedGet::Refused(refused),
-        Err(()) => TimedGet::TimedOut,
+    /// Whether it is the picture's own file, and no preview of it.
+    from_full: bool,
+}
+
+impl<'a> Step<'a> {
+    /// The picture's own file, of at most `cap` bytes. `budgeted`: room is taken for as much as
+    /// was declared, and it may not have more; without that, and where there is no budget, all
+    /// of `cap` counts.
+    fn whole(media: &'a MediaRef, declared: Option<u64>, cap: u64, budgeted: bool) -> Self {
+        let (reserve, limit) = if budgeted {
+            let (reserve, limit) = budget_reservation(declared, cap);
+            let copy = cache_copy_allowance(true, limit);
+            (reserve.saturating_add(copy), limit)
+        } else {
+            (cap, cap)
+        };
+        Self {
+            source: &media.full,
+            thumbnail: None,
+            limit,
+            declared,
+            reserve,
+            from_full: true,
+        }
+    }
+
+    /// The preview its sender made, if there is one that may be fetched.
+    fn by_sender(media: &'a MediaRef, budgeted: bool) -> Option<Self> {
+        let (source, declared) = media.thumbnail.as_ref()?;
+        let (reserve, limit) = sender_thumb_limits(*declared, budgeted)?;
+        Some(Self {
+            source,
+            thumbnail: None,
+            limit,
+            declared: *declared,
+            reserve,
+            from_full: false,
+        })
+    }
+
+    /// A preview that the server makes, to fit into `target`.
+    fn by_server(media: &'a MediaRef, target: (u32, u32), budgeted: bool) -> Self {
+        let (reserve, limit) = server_thumb_limits(budgeted);
+        Self {
+            source: &media.full,
+            thumbnail: Some(Thumb::scale(target)),
+            limit,
+            declared: None,
+            reserve,
+            from_full: false,
+        }
+    }
+
+    /// Fetches it once there is room for it; only that counts as time of `deadline`. The room is
+    /// given back at the end: no step holds some while the next one waits for its own.
+    async fn get(
+        &self,
+        client: &Client,
+        budget: Option<&ByteBudget>,
+        deadline: &mut TimeoutBudget,
+    ) -> Result<Vec<u8>, NotHad> {
+        let (source, declared) = (self.source, self.declared);
+        let work = get_with_cache_hint(client, source, self.thumbnail, self.limit, declared, true);
+        with_room(budget, self.reserve, deadline, work).await
+    }
+}
+
+/// What is tried for a picture before its own file of up to [`MAX_DOWNLOAD`] bytes, one after
+/// the other.
+fn before_the_file(
+    media: &MediaRef,
+    size: Option<u64>,
+    full: bool,
+    browser: bool,
+    browser_target: Option<(u32, u32)>,
+    budgeted: bool,
+) -> Vec<Step<'_>> {
+    let mut steps = Vec::new();
+    if fetch_small_file_directly(browser, size, full) {
+        steps.push(Step::whole(media, size, SMALL_FILE_LIMIT, budgeted));
+    }
+    let encrypted = matches!(media.full, MediaSource::Encrypted(_));
+    let has_thumbnail = media.thumbnail.is_some();
+    match thumbnail_plan(browser, full, has_thumbnail, encrypted, browser_target) {
+        ThumbnailPlan::SenderThumbnail => {
+            steps.extend(Step::by_sender(media, budgeted));
+            if !encrypted && !full {
+                let target = browser_target.unwrap_or_else(|| pixel_limit(browser, false));
+                steps.push(Step::by_server(media, target, budgeted));
+            }
+        }
+        ThumbnailPlan::ServerThumbnail(target) => {
+            steps.push(Step::by_server(media, target, budgeted));
+            if !full || browser {
+                steps.extend(Step::by_sender(media, budgeted));
+            }
+        }
+        ThumbnailPlan::FullOnly => {}
+    }
+    steps
+}
+
+/// Why a picture is not shown.
+fn not_shown(not: NotHad) -> String {
+    match not {
+        NotHad::Refused(refused) => refused.reason(),
+        NotHad::TookTooLong => "took too long to load".to_owned(),
     }
 }
 
@@ -2917,188 +2983,33 @@ async fn download_for_budgeted(
     budget: Option<&ByteBudget>,
     deadline: &mut TimeoutBudget,
 ) -> Result<DownloadedBytes, String> {
-    if fetch_small_file_directly(browser, size, full) {
-        let (reserve, effective_limit) = if budget.is_some() {
-            let (res, lim) = budget_reservation(size, SMALL_FILE_LIMIT);
-            (res.saturating_add(cache_copy_allowance(true, lim)), lim)
-        } else {
-            (SMALL_FILE_LIMIT, SMALL_FILE_LIMIT)
-        };
-        match get_timed_budgeted(
-            client,
-            &media.full,
-            None,
-            effective_limit,
-            size,
-            reserve,
-            budget,
-            deadline,
-        )
-        .await
-        {
-            TimedGet::Ok(bytes) => {
+    let budgeted = budget.is_some();
+    for step in before_the_file(media, size, full, browser, browser_target, budgeted) {
+        match step.get(client, budget, deadline).await {
+            Ok(bytes) => {
                 return Ok(DownloadedBytes {
                     bytes,
-                    from_full: true,
+                    from_full: step.from_full,
                 });
             }
-            TimedGet::TimedOut => return Err("took too long to load".to_owned()),
-            TimedGet::Busy => return Err(BUSY_DOWNLOAD.to_owned()),
-            TimedGet::Refused(_) => {}
+            Err(not @ (NotHad::TookTooLong | NotHad::Refused(Refused::Busy))) => {
+                return Err(not_shown(not));
+            }
+            // The next one may do.
+            Err(NotHad::Refused(_)) => {}
         }
-    }
-    let encrypted = matches!(media.full, MediaSource::Encrypted(_));
-    let budgeted = budget.is_some();
-    let (server_thumb_reserve, server_thumb_limit) = server_thumb_limits(budgeted);
-    match thumbnail_plan(
-        browser,
-        full,
-        media.thumbnail.is_some(),
-        encrypted,
-        browser_target,
-    ) {
-        ThumbnailPlan::SenderThumbnail => {
-            if let Some((thumbnail, thumb_size)) = &media.thumbnail
-                && let Some((thumb_reserve, thumb_limit)) =
-                    sender_thumb_limits(*thumb_size, budgeted)
-            {
-                match get_timed_budgeted(
-                    client,
-                    thumbnail,
-                    None,
-                    thumb_limit,
-                    *thumb_size,
-                    thumb_reserve,
-                    budget,
-                    deadline,
-                )
-                .await
-                {
-                    TimedGet::Ok(bytes) => {
-                        return Ok(DownloadedBytes {
-                            bytes,
-                            from_full: false,
-                        });
-                    }
-                    TimedGet::TimedOut => return Err("took too long to load".to_owned()),
-                    TimedGet::Busy => return Err(BUSY_DOWNLOAD.to_owned()),
-                    TimedGet::Refused(_) => {}
-                }
-            }
-            if !encrypted && !full {
-                let pixels = Some(Thumb::scale(
-                    browser_target.unwrap_or_else(|| pixel_limit(browser, false)),
-                ));
-                match get_timed_budgeted(
-                    client,
-                    &media.full,
-                    pixels,
-                    server_thumb_limit,
-                    None,
-                    server_thumb_reserve,
-                    budget,
-                    deadline,
-                )
-                .await
-                {
-                    TimedGet::Ok(bytes) => {
-                        return Ok(DownloadedBytes {
-                            bytes,
-                            from_full: false,
-                        });
-                    }
-                    TimedGet::TimedOut => return Err("took too long to load".to_owned()),
-                    TimedGet::Busy => return Err(BUSY_DOWNLOAD.to_owned()),
-                    TimedGet::Refused(_) => {}
-                }
-            }
-        }
-        ThumbnailPlan::ServerThumbnail(target) => {
-            let pixels = Some(Thumb::scale(target));
-            match get_timed_budgeted(
-                client,
-                &media.full,
-                pixels,
-                server_thumb_limit,
-                None,
-                server_thumb_reserve,
-                budget,
-                deadline,
-            )
-            .await
-            {
-                TimedGet::Ok(bytes) => {
-                    return Ok(DownloadedBytes {
-                        bytes,
-                        from_full: false,
-                    });
-                }
-                TimedGet::TimedOut => return Err("took too long to load".to_owned()),
-                TimedGet::Busy => return Err(BUSY_DOWNLOAD.to_owned()),
-                TimedGet::Refused(_) => {}
-            }
-            if (!full || browser)
-                && let Some((thumbnail, thumb_size)) = &media.thumbnail
-                && let Some((thumb_reserve, thumb_limit)) =
-                    sender_thumb_limits(*thumb_size, budgeted)
-            {
-                match get_timed_budgeted(
-                    client,
-                    thumbnail,
-                    None,
-                    thumb_limit,
-                    *thumb_size,
-                    thumb_reserve,
-                    budget,
-                    deadline,
-                )
-                .await
-                {
-                    TimedGet::Ok(bytes) => {
-                        return Ok(DownloadedBytes {
-                            bytes,
-                            from_full: false,
-                        });
-                    }
-                    TimedGet::TimedOut => return Err("took too long to load".to_owned()),
-                    TimedGet::Busy => return Err(BUSY_DOWNLOAD.to_owned()),
-                    TimedGet::Refused(_) => {}
-                }
-            }
-        }
-        ThumbnailPlan::FullOnly => {}
     }
     // Saves a request when the sender is honest about a large file.
     if let Some(size) = size.filter(|size| *size > MAX_DOWNLOAD) {
         return Err(Refused::TooLarge(Some(size)).reason());
     }
-    let (reserve, effective_limit) = if budgeted {
-        let (res, lim) = budget_reservation(size, MAX_DOWNLOAD);
-        (res.saturating_add(cache_copy_allowance(true, lim)), lim)
-    } else {
-        (MAX_DOWNLOAD, MAX_DOWNLOAD)
-    };
-    match get_timed_budgeted(
-        client,
-        &media.full,
-        None,
-        effective_limit,
-        size,
-        reserve,
-        budget,
-        deadline,
-    )
-    .await
-    {
-        TimedGet::Ok(bytes) => Ok(DownloadedBytes {
+    let step = Step::whole(media, size, MAX_DOWNLOAD, budgeted);
+    match step.get(client, budget, deadline).await {
+        Ok(bytes) => Ok(DownloadedBytes {
             bytes,
             from_full: true,
         }),
-        TimedGet::Refused(refused) => {
-            Err(classify_refused(refused, size, effective_limit, MAX_DOWNLOAD).reason())
-        }
-        TimedGet::TimedOut => Err("took too long to load".to_owned()),
-        TimedGet::Busy => Err(BUSY_DOWNLOAD.to_owned()),
+        Err(not) => Err(not_shown(not.classified(size, step.limit, MAX_DOWNLOAD))),
     }
 }
 
