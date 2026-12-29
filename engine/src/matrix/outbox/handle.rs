@@ -120,11 +120,14 @@ impl Outbox {
         }
     }
 
-    /// Ends when it is up, maybe at once.
+    /// Ends when it is up or was, since this began: maybe at once, and also if it is down again by
+    /// the time that anybody looks. What was on its way then is old, as another page has had the
+    /// stores.
     pub(in crate::matrix) async fn until_fenced(&self) {
-        let mut moves = self.moves();
-        while !self.is_fenced() {
-            moves.next().await;
+        let (mut fence, _) = self.0.gate.changed_by();
+        if !self.is_fenced() {
+            // It is down, so whatever is told of it next, it went up.
+            moves(&mut fence).await;
         }
     }
 
@@ -178,6 +181,16 @@ impl Moves {
             () = moves(&mut self.fence) => {}
             () = moves(&mut self.shut) => {}
             () = moves(&mut self.session) => {}
+        }
+    }
+
+    /// Ends when the gate is shut, if it was open as this was made: whatever moves it next has shut it,
+    /// also if it is open again by the time that anybody looks. Says whether that was the fence.
+    pub(in crate::matrix) async fn shuts(&mut self) -> bool {
+        tokio::select! {
+            biased;
+            () = moves(&mut self.fence) => true,
+            () = moves(&mut self.shut) => false,
         }
     }
 }

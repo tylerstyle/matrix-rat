@@ -2570,7 +2570,8 @@ impl MatrixHandle {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         #[cfg(target_family = "wasm")]
         session::set_browser_write_fenced(false);
-        self.fence_is_up.send_replace(false);
+        // Told only if it was up: whoever has something under way gives it up as the fence moves.
+        self.fence_is_up.send_if_modified(std::mem::take);
     }
 
     /// Whether this handle's write fence is currently armed.
@@ -2817,7 +2818,8 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
     let fence_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let worker_fenced = std::sync::Arc::clone(&fenced);
     let worker_notify = std::sync::Arc::clone(&fence_notify);
-    let fence_is_up = tokio::sync::watch::Sender::new(false);
+    // (The page may have put it up before.)
+    let fence_is_up = tokio::sync::watch::Sender::new(is_browser_write_fenced_any());
     let worker_fence_is_up = fence_is_up.clone();
     let active_guard = WorkerActiveGuard::enter();
     #[cfg(not(target_family = "wasm"))]

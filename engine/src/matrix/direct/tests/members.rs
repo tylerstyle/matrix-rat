@@ -122,9 +122,20 @@ impl Stage {
     /// What `loading` says when the fence goes up as the list is on its way, which comes right
     /// after.
     async fn cut_short<T>(&self, loading: impl Future<Output = T>) -> T {
+        self.while_it_moves(&[true], loading).await
+    }
+
+    /// The same when the fence is down again before `loading` has gone on.
+    async fn cut_short_in_between<T>(&self, loading: impl Future<Output = T>) -> T {
+        self.while_it_moves(&[true, false], loading).await
+    }
+
+    async fn while_it_moves<T>(&self, fence: &[bool], loading: impl Future<Output = T>) -> T {
         let cut = async {
             is_asked(&self.server, inviting::ROOM, 1, "at first").await;
-            self.fence.send_replace(true);
+            for up in fence {
+                self.fence.send_replace(*up);
+            }
             self.way.add_permits(1);
         };
         let both = async { futures::join!(loading, cut).0 };
@@ -145,6 +156,40 @@ async fn a_list_that_comes_when_the_write_fence_is_up_is_not_written_down() {
     let loaded = stage.cut_short(stage.door.load_members(&stage.room, LIMIT));
     assert!(is_fenced(&loaded.await));
     stage.knows(&[ME], false).await;
+}
+
+/// Another page has had the stores meanwhile, however short that was. Whoever needs the list asks for a
+/// new one.
+#[tokio::test]
+async fn a_list_from_before_the_write_fence_is_not_written_down_after_it_either() {
+    let stage = Stage::new().await;
+    let loaded = stage.cut_short_in_between(stage.door.load_members(&stage.room, LIMIT));
+    assert!(is_fenced(&loaded.await));
+    stage.knows(&[ME], false).await;
+    let stage = Stage::new().await;
+    let looks = stage.door.see_to_the_members(&stage.room, 1, false, LIMIT);
+    let looked = stage.cut_short_in_between(looks).await;
+    assert_eq!(looked, Err(Blocked::Fenced));
+    stage.knows(&[ME], false).await;
+
+    let has_a_new_one = async |stage: &Stage, what: &str| {
+        stage.knows(&[ME, BOB], true).await;
+        assert_eq!(asked(&stage.server, inviting::ROOM), 2, "{what}");
+    };
+    let stage = Stage::new().await;
+    let loading = stage.door.load_members_whenever(&stage.room, LIMIT);
+    assert!(stage.cut_short_in_between(loading).await.is_ok());
+    has_a_new_one(&stage, "a list that is missed").await;
+    let stage = Stage::new().await;
+    #[expect(clippy::disallowed_methods, reason = "what the SDK does by itself")]
+    let loads = async || assert!(stage.room.sync_members().await.is_ok());
+    let loading = stage.door.anew_after_the_fence(loads);
+    stage.cut_short_in_between(loading).await;
+    has_a_new_one(&stage, "a list that the SDK loads").await;
+    let stage = Stage::new().await;
+    let goes = stage.door.before_direct(&stage.room, LIMIT);
+    assert_eq!(stage.cut_short_in_between(goes).await, Ok(()));
+    has_a_new_one(&stage, "a message").await;
 }
 
 #[tokio::test]

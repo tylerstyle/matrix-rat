@@ -323,6 +323,44 @@ async fn a_look_that_a_short_pause_has_cut_short_is_had_again_before_anything_go
     assert!(room.are_members_synced());
 }
 
+/// Nobody may have looked while it was shut. Other news of the session end nothing.
+#[tokio::test]
+async fn what_is_under_way_ends_also_when_the_door_was_shut_for_a_moment() {
+    let stage = Stage::new(LONG, Box::new(|_| nobody_has_any())).await;
+    let room = stage.room(SECRET);
+    let blinks = [
+        (Blocked::Fenced, "the fence"),
+        (Blocked::Paused, "a pause"),
+        (Blocked::Paused, "a break"),
+    ];
+    for (why, what) in blinks {
+        let mut stops = pin!(stage.door.stops());
+        // (It waits for the room list.)
+        let mut learns = pin!(stage.door.learn_whom_it_is_for(&room, LONG, true));
+        assert_eq!(now(stops.as_mut()).await, None, "{what}");
+        assert_eq!(now(learns.as_mut()).await, None, "{what}");
+        stage.session.hears(Input::MembersUnsure);
+        assert_eq!(now(stops.as_mut()).await, None, "{what}");
+        match what {
+            "the fence" => {
+                stage.handle.arm_write_fence();
+                stage.handle.disarm_write_fence();
+            }
+            "a pause" => {
+                stage.session.pause();
+                stage.session.resume();
+            }
+            _ => {
+                stage.session.breaks();
+                stage.session.is_mended();
+            }
+        }
+        assert_eq!(stage.door.check_session(), Ok(()), "{what}");
+        assert_eq!(now(stops).await, Some(why), "{what}");
+        assert_eq!(now(learns).await, Some(Err(why)), "{what}");
+    }
+}
+
 /// Whoever waits is told at once when the fence goes up: the page may be frozen a moment later.
 #[tokio::test]
 async fn whoever_waits_hears_that_the_fence_goes_up() {

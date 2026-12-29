@@ -130,7 +130,17 @@ async fn the_fence_is_heard_of_as_it_goes_up_and_also_after_that() {
     assert!(is_over(pin!(outbox.until_fenced())).await);
     // Up and down again meanwhile: whoever begins now has nothing to fear.
     handle.disarm_write_fence();
-    assert!(!is_over(pin!(outbox.until_fenced())).await);
+    let mut before = pin!(outbox.until_fenced());
+    assert!(!is_over(before.as_mut()).await);
+    // But whoever began before has, also if nobody has looked while it was up.
+    handle.arm_write_fence();
+    handle.disarm_write_fence();
+    assert!(is_over(before).await);
+    // That a fence is down which was not up is no news.
+    let mut before = pin!(outbox.until_fenced());
+    assert!(!is_over(before.as_mut()).await);
+    handle.disarm_write_fence();
+    assert!(!is_over(before).await);
     assert!(!is_over(pin!(Outbox::nobody().until_fenced())).await);
 }
 

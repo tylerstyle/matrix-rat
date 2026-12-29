@@ -140,6 +140,44 @@ async fn what_the_fence_does_between_a_turn_and_the_waiting_is_heard() {
     }
 }
 
+/// Up and down before the owner looks, as it waits or has just heard of something else. That is an end
+/// for what was on, as after any other time behind the fence: in an outage the room waits anew.
+#[tokio::test]
+async fn a_blink_between_two_turns_leaves_no_room_on() {
+    let stage = Stage::new().await;
+    let ByHand {
+        mut owner,
+        fence,
+        at_the_gate,
+        mut told,
+    } = ByHand::new(&stage).await;
+    owner.patience = Duration::from_millis(50);
+    let mut helpers = JoinSet::new();
+    let (run, told) = (&mut Run::new(&owner, &mut helpers), &mut told);
+    let _answers = stage.holds("on its way");
+    while let Ok(before) = told.try_recv() {
+        assert!(run.turn(Heard::Told(before)).is_none());
+    }
+    let gone = Told::Input(Input::NetworkGone);
+    assert!(run.turn(Heard::Told(gone)).is_none());
+    stage.write(HERE, "on its way").await;
+    for is_heard in [true, false] {
+        turns_until(run, told, "it is on", || stage.is_on(HERE)).await;
+        for is_up in [true, false] {
+            at_the_gate.send_replace(is_up);
+            fence.send_replace(is_up);
+        }
+        let heard = if is_heard {
+            run.hears(told).await
+        } else {
+            Heard::Time(None)
+        };
+        assert_eq!(matches!(heard, Heard::Fence), is_heard);
+        assert!(run.turn(heard).is_none());
+        assert!(!stage.is_on(HERE), "heard: {is_heard}");
+    }
+}
+
 /// Up and down all the time, from another thread, while messages are written.
 #[tokio::test(flavor = "multi_thread")]
 async fn however_often_the_fence_moves_each_message_goes_once_and_in_order() {

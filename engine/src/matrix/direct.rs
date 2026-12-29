@@ -334,15 +334,20 @@ impl Door {
         }
     }
 
-    /// Ends when nothing may go out any more in this session, or for now, and says why.
+    /// Ends when nothing may go out any more in this session, or for now, and says why. Also if that
+    /// is over again by the time that anybody looks: what was under way is old then.
     async fn stops(&self) -> Blocked {
         let mut moves = self.0.outbox.moves();
-        loop {
-            if let Err(why) = self.check_session() {
-                return why;
-            }
-            moves.next().await;
+        if let Err(why) = self.check_session() {
+            return why;
         }
+        let was_fenced = moves.shuts().await;
+        let is_over = if was_fenced {
+            Blocked::Fenced
+        } else {
+            Blocked::Paused
+        };
+        self.check_session().err().unwrap_or(is_over)
     }
 
     /// Finds out who is in `room` and with which devices, as far as it can be known within

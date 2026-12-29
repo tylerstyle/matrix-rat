@@ -213,10 +213,10 @@ async fn while_the_page_is_paused_nobody_asks_whether_a_room_is_encrypted() {
 
 /// Before the message goes out the server is asked whether the room is encrypted, and what it says
 /// is written down: not once the write fence is up. That nothing was sent is known then, and it is
-/// not known of a message that was on its way.
+/// not known of a message that was on its way. The same if the fence is down again at once.
 #[tokio::test]
 async fn the_write_fence_ends_a_try_wherever_it_is() {
-    for sending in [false, true] {
+    for (sending, at_once) in [(false, false), (true, false), (false, true), (true, true)] {
         let way = Arc::new(Semaphore::new(0));
         let held = (!sending).then(|| fake::Reply::Held(way.clone(), "{}".to_owned()));
         let (server, room) = stage(|| fake::Reply::Never, held).await;
@@ -237,6 +237,9 @@ async fn the_write_fence_ends_a_try_wherever_it_is() {
             () = is_there => {}
         }
         fence.send_replace(true);
+        if at_once {
+            fence.send_replace(false);
+        }
         let ended = now(trying).await.expect("it is given up at once");
         let says = match sending {
             true => "It is not known whether it was sent: another tab is in use",

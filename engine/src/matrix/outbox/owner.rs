@@ -239,6 +239,7 @@ where
         }
         self.now = now;
         self.pace.turns(now, matches!(heard, Heard::Time(_)));
+        let fence_moved = matches!(heard, Heard::Fence);
         // Before what was heard: it is of the time after the sleep.
         let overdue = if let Heard::Told(Told::Overdue(due)) = &heard {
             Some(*due)
@@ -278,7 +279,7 @@ where
                 return Some(Ended::Broken);
             }
         }
-        self.turns_switches();
+        self.turns_switches(fence_moved);
         // Before anybody is asked by one of its numbers: if the owner breaks down after that, the next
         // one must know them.
         tell_of_the_session(&self.owner.session, &self.rules);
@@ -331,12 +332,21 @@ where
         }
     }
 
-    /// Switches the rooms on and off by the rules.
-    fn turns_switches(&mut self) {
+    /// Switches the rooms on and off by the rules. `fence_moved`: that is why it is the owner's turn.
+    fn turns_switches(&mut self, fence_moved: bool) {
+        // (Or it did since then.)
+        let fence_moved = fence_moved || self.fence.has_changed().unwrap_or(false);
         // The fence as it is now holds for the whole turn. What it does from here on is seen by the
         // gate at once, and begins the next turn.
         let is_up = *self.fence.borrow_and_update();
-        self.fenced = is_up || crate::matrix::is_browser_write_fenced_any();
+        let is_up = is_up || crate::matrix::is_browser_write_fenced_any();
+        if fence_moved && !is_up && !self.fenced {
+            // Up and down since the last turn. No room stays on for that: what was known for it is from
+            // before.
+            self.fenced = true;
+            self.turns_them();
+        }
+        self.fenced = is_up;
         if self.turns_them() == Some(Shut::Fenced) {
             // It went up in the middle of this. The gate has turned everything off, also what was on
             // before, and the rules have to know that. Whether it is down again already does not

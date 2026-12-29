@@ -195,35 +195,42 @@ async fn a_big_file_waits_for_the_end_of_a_pause() {
 }
 
 /// What the server says to that is written down, so nobody hears it any more once another page has
-/// the place. That is no reason to lose the file.
+/// the place, nor if it has had it for a moment. That is no reason to lose the file.
 #[tokio::test]
 async fn whether_the_room_of_a_big_file_is_encrypted_is_asked_again_after_the_write_fence() {
-    let way = Arc::new(Semaphore::new(0));
-    let (held, first) = (way.clone(), AtomicBool::new(true));
-    // (It says otherwise later, so that it can be told which of the answers was heard.)
-    let holds = move |request: &fake::Request, _: &ByHand| {
-        let encrypted = r#"{"algorithm":"m.megolm.v1.aes-sha2"}"#.to_owned();
-        let holds = request.path.contains(ASKS) && first.swap(false, Ordering::SeqCst);
-        holds.then(|| fake::Reply::Held(held.clone(), encrypted))
-    };
-    let mut stage = Stage::new(holds).await;
-    stage.start().await;
-    let is_asked = async {
-        while stage.asked(ASKS) == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    for at_once in [false, true] {
+        let way = Arc::new(Semaphore::new(0));
+        let (held, first) = (way.clone(), AtomicBool::new(true));
+        // (It says otherwise later, so that it can be told which of the answers was heard.)
+        let holds = move |request: &fake::Request, _: &ByHand| {
+            let encrypted = r#"{"algorithm":"m.megolm.v1.aes-sha2"}"#.to_owned();
+            let holds = request.path.contains(ASKS) && first.swap(false, Ordering::SeqCst);
+            holds.then(|| fake::Reply::Held(held.clone(), encrypted))
+        };
+        let mut stage = Stage::new(holds).await;
+        stage.start().await;
+        let is_asked = async {
+            while stage.asked(ASKS) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let is_asked = tokio::time::timeout(Duration::from_secs(20), is_asked).await;
+        is_asked.expect("the server is asked");
+        stage.fence.send_replace(true);
+        if at_once {
+            stage.fence.send_replace(false);
+            way.add_permits(1);
+        } else {
+            way.add_permits(1);
+            stage.waits().await;
+            let known = stage.timeline.room().encryption_state();
+            assert!(known.is_unknown(), "it was written down: {known:?}");
+            assert_eq!((stage.asked(ASKS), stage.asked(UPLOAD)), (1, 0));
+            stage.fence.send_replace(false);
         }
-    };
-    let is_asked = tokio::time::timeout(Duration::from_secs(20), is_asked).await;
-    is_asked.expect("the server is asked");
-    stage.fence.send_replace(true);
-    way.add_permits(1);
-    stage.waits().await;
-    let known = stage.timeline.room().encryption_state();
-    assert!(known.is_unknown(), "it was written down: {known:?}");
-    assert_eq!((stage.asked(ASKS), stage.asked(UPLOAD)), (1, 0));
-    stage.fence.send_replace(false);
-    assert_eq!(stage.ends_soon().await, BigUploadState::Sent);
-    assert_eq!((stage.asked(ASKS), stage.asked(UPLOAD)), (2, 2));
+        assert_eq!(stage.ends_soon().await, BigUploadState::Sent);
+        assert_eq!((stage.asked(ASKS), stage.asked(UPLOAD)), (2, 2));
+    }
 }
 
 /// Whatever the file waited for, nothing more is asked of the server then.

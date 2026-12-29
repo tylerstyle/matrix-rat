@@ -76,6 +76,7 @@ mod tests {
             assert!(heard.is_ok(), "somebody was not told");
         }
         // Busy as it came down.
+        handle.arm_write_fence();
         handle.disarm_write_fence();
         for waits in &mut all {
             let heard = tokio::time::timeout(Duration::from_secs(5), waits.again()).await;
