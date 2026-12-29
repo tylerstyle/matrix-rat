@@ -63,7 +63,8 @@ Read `doctor.rs`, `app/doctor.rs` and `ui/doctor.rs` for a small one, and the th
 
 **You write:**
 
-1. `modal.rs`: a variant of `Modal`.
+1. `modal.rs`: a variant of `Modal`. What the window holds is a type of its own, in `<subject>.rs` or in
+   `modal/<subject>.rs`.
 2. `app/<subject>.rs`: open it with `App::open_modal`, handle its keys, take its answers.
 3. `ui/<subject>.rs`: a `draw` function. Use `centered` and `popup` from `ui/modal.rs`: they draw the
    frame and the hint line, whose `Esc` can be tapped. What can be clicked gets a `HitId`.
@@ -98,8 +99,8 @@ If it lies on another one, a test asks for the pair in `is_allowed_parent_child_
 
 **The tests ask:**
 
-- `modal.rs`: a sample with private words in `every_popup`, and the count `KINDS`. The test that windows
-  keep their content out of `Debug` reads it, and so does the one that draws each in tiny sizes.
+- `modal/tests.rs`: a sample with private words in `every_popup`, and the count `KINDS`. The test that
+  windows keep their content out of `Debug` reads it, and so does the one that draws each in tiny sizes.
 - `app/inventory.rs`: a name in `modal_variant`, its state in `popup_state`, and an entry in `fixtures`
   for each page it has. The tests there have a list and a count of all kinds. The random runs in
   `app/random.rs` open it from there, and ask in `focused_button` which button has the focus.
@@ -128,7 +129,7 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 
 1. `config.rs`: the field of `Config` with its default, and its line in `Config::parse`. A value that is
    not understood keeps the default and is told to the user.
-2. `modal.rs`: a line in `settings!`, at its place in the menu.
+2. `modal/settings.rs`: a line in `settings!`, at its place in the menu.
 3. `app.rs`: a field of `App`, filled from the config in the constructor.
 
 **The compiler asks:**
@@ -136,7 +137,7 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 | Where | What you decide |
 |---|---|
 | `Debug` of `Config` | whether its value may be in a log |
-| `group`, `kind`, `label` and `hint_for` in `modal.rs` | its group in the menu, its kind (`SettingKind`: a switch, a choice, a text and others), its name and its hint |
+| `group`, `kind`, `label` and `hint_for` in `modal/settings.rs` | its group in the menu, its kind (`SettingKind`: a switch, a choice, a text and others), its name and its hint |
 | `App::setting_value` | what its row shows |
 | `App::change_setting` | how it changes. Save it there with `save_setting`. |
 | `App::reset_session` | that it stays when the session ends, as every setting of the device does |
