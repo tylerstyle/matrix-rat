@@ -15,7 +15,7 @@
 //!
 //! `spawn_blocking` is not here: it stays native-only, at its places
 //! (`tokio::task::spawn_blocking`), as do the programs, sockets and signals of the
-//! terminal's edges (audio, `textcmd`, `catchup`, `portal`, `watch`, `agent`).
+//! terminal's edges (`child`, `portal`, `watch`, `agent`).
 
 use std::future::Future;
 #[cfg(not(target_family = "wasm"))]

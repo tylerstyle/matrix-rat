@@ -6,8 +6,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 use super::{Capture, Encoder, Env, NoRecorder, Recorder, Seen, Tool, lists_capture};
-use crate::audio::find::named_program;
-use crate::audio::{find_on_path, is_auto};
+use crate::audio::is_auto;
+use crate::child::{BadCommand, command_line, find_on_path};
 
 impl Seen {
     /// From what the caller read: `runtime_dir` is `XDG_RUNTIME_DIR`, `pulse_server`
@@ -62,11 +62,10 @@ impl Env {
 /// server was seen, and wants a microphone to be plausible; over SSH it takes none,
 /// as nothing is played there either. Where `PULSE_SERVER` names a server, only the
 /// programs that speak to it are taken: the sound is that server's, not this
-/// machine's. Anything else is a capture command of the user's own, split into words
-/// as a shell would and started as it is: it must write raw signed 16-bit
-/// little-endian mono sound at 48 kHz to its standard output and end on SIGTERM. Its
-/// program is looked up as the player's is; whether a microphone is there, and
-/// whose it is, is then the user's business. Either way an encoder must be on `PATH`.
+/// machine's. Anything else is a capture command of the user's own ([`command_line`]),
+/// started as it is: it must write raw signed 16-bit little-endian mono sound at 48 kHz to
+/// its standard output and end on SIGTERM. Whether a microphone is there, and whose it
+/// is, is then the user's business. Either way an encoder must be on `PATH`.
 pub fn choose(setting: &str, env: &Env) -> Result<Recorder, NoRecorder> {
     let (path, seen) = (env.path.as_deref(), &env.seen);
     let (capture_kind, capture) = if is_auto(setting) {
@@ -85,10 +84,12 @@ pub fn choose(setting: &str, env: &Env) -> Result<Recorder, NoRecorder> {
             })
             .ok_or(NoRecorder::NoCapture)?
     } else {
-        let words = shlex::split(setting.trim()).ok_or(NoRecorder::BadCommand)?;
-        let (first, args) = words.split_first().ok_or(NoRecorder::BadCommand)?;
-        let program = named_program(first, path, env.home.as_deref()).ok_or(NoRecorder::Missing)?;
-        let args = args.iter().map(OsString::from).collect();
+        let (program, args) =
+            command_line(setting, path, env.home.as_deref()).map_err(|bad| match bad {
+                BadCommand::Unreadable => NoRecorder::BadCommand,
+                BadCommand::Missing => NoRecorder::Missing,
+            })?;
+        let args = args.into_iter().map(OsString::from).collect();
         (Capture::Own, Tool::new(program, args))
     };
     let (encoder_kind, encoder) = Encoder::KNOWN

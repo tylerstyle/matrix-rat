@@ -320,12 +320,17 @@ impl Stage {
         all
     }
 
-    /// One message was written into a room that is on, and is sent. The SDK wakes the task that sends
-    /// before it tells of the message, so either may be told first.
+    /// One message was written into a room that is on, and is sent.
     pub(super) async fn new_and_sent_are_told(&mut self, room: &str) {
-        let told = self.all_told(room, 2).await;
-        let is_told = |this| told.contains(&this);
-        assert!(is_told(What::New) && is_told(What::Sent), "{told:?}");
+        self.told_beside_sent(room, What::New, 1).await;
+    }
+
+    /// `this` is told once, and of `sent` messages that they are sent. The SDK wakes the task that
+    /// sends before it tells why, so `this` may be told after some of them.
+    pub(super) async fn told_beside_sent(&mut self, room: &str, this: What, sent: usize) {
+        let told = self.all_told(room, sent + 1).await;
+        let count = |what| told.iter().filter(|it| **it == what).count();
+        assert_eq!((count(this), count(What::Sent)), (1, sent), "{told:?}");
     }
 
     /// What else is told, after a moment.

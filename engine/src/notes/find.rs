@@ -5,12 +5,12 @@
 use std::ffi::OsStr;
 
 use super::{NoTranscriber, NoTranslator, Transcriber, Translator};
-use crate::textcmd::{self, BadCommand};
+use crate::child::{BadCommand, command_line, expand_home, find_on_path};
 
 /// The transcriber for the `transcribe_command` and `transcribe_model` settings.
 /// `"auto"` looks for `whisper-cli` (and `ffmpeg`) on `path` without running anything,
 /// and wants the model file to be there; anything else is a command line of the
-/// user's (see [`textcmd::parse`]).
+/// user's ([`command_line`]).
 pub fn transcriber(
     command: &str,
     model: &str,
@@ -18,26 +18,25 @@ pub fn transcriber(
     home: Option<&OsStr>,
 ) -> Result<Transcriber, NoTranscriber> {
     if !crate::audio::is_auto(command) {
-        return match textcmd::parse(command, path, home) {
+        return match command_line(command, path, home) {
             Ok((program, args)) => Ok(Transcriber::Own { program, args }),
             Err(BadCommand::Unreadable) => Err(NoTranscriber::BadCommand),
             Err(BadCommand::Missing) => Err(NoTranscriber::Missing),
         };
     }
-    let program =
-        crate::audio::find_on_path("whisper-cli", path).ok_or(NoTranscriber::NoProgram)?;
+    let program = find_on_path("whisper-cli", path).ok_or(NoTranscriber::NoProgram)?;
     let model = model.trim();
     if model.is_empty() {
         return Err(NoTranscriber::NoModel);
     }
-    let model = textcmd::expand_home(model, home);
+    let model = expand_home(model, home);
     if !model.is_absolute() || !model.is_file() {
         return Err(NoTranscriber::ModelMissing);
     }
     Ok(Transcriber::Whisper {
         program,
         model,
-        ffmpeg: crate::audio::find_on_path("ffmpeg", path),
+        ffmpeg: find_on_path("ffmpeg", path),
     })
 }
 
@@ -60,7 +59,7 @@ pub fn translator(
     if command.trim().is_empty() {
         return Err(NoTranslator::NotSet);
     }
-    match textcmd::parse(command, path, home) {
+    match command_line(command, path, home) {
         Ok((program, args)) => Ok(Translator { program, args }),
         Err(BadCommand::Unreadable) => Err(NoTranslator::BadCommand),
         Err(BadCommand::Missing) => Err(NoTranslator::Missing),
