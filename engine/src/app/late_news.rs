@@ -6,9 +6,9 @@ use ratatui::backend::TestBackend;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::question::About;
-use super::{App, ComposeMode};
+use super::{App, ComposeMode, samples};
 use crate::matrix::{
-    Archived, Attempt, BigUploadState, BigUploadUpdate, CollectEvent, DateJumpError,
+    AgentEvent, Archived, Attempt, BigUploadState, BigUploadUpdate, CollectEvent, DateJumpError,
     DetachedTimeline, DevicesEvent, DirectSend, DirectoryPage, EditHistory, EmoteCatalog,
     EmotePack, EventSource, HistoryRun, Hold, IdentityEvent, Interrupted, KeywordsEvent,
     ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, Notice, OwnKeys, OwnProfile,
@@ -20,6 +20,7 @@ use crate::matrix::{
 use crate::modal::{Modal, Setting};
 use crate::model::Message;
 use crate::platform::Platform;
+use crate::ui::rows_in_view::none;
 use crate::way_out::WayOut;
 
 type Started = (App, Terminal<TestBackend>, UnboundedReceiver<MatrixCmd>);
@@ -579,7 +580,35 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
             room_id: a(),
             result: Err(DateJumpError::Failed),
         },
+        MatrixEvent::Agent(AgentEvent::WatchEnded {
+            room_id: a(),
+            reason: "left".into(),
+        }),
     ]
+}
+
+/// The app hears an event without a session, or it drops it: one of the two holds for each kind.
+#[test]
+fn every_event_is_heard_without_a_session_or_seen_to_be_dropped() {
+    let (app, _, _) = session();
+    let asked = samples::Asked {
+        app: &app,
+        commands: &[],
+    };
+    let dropped: Vec<&str> = late(1).iter().map(samples::kind_of).collect();
+    let mut wrong = Vec::new();
+    for (kind, make) in samples::EVENTS {
+        let heard = make(&asked).iter().any(App::heard_while_logged_out);
+        if !heard && !dropped.contains(kind) {
+            wrong.push(format!(
+                "nobody has decided whether the app hears `{kind}` while no session is there. If \
+                 it has to, name it in `heard_while_logged_out` in \
+                 engine/src/app/matrix_events.rs. If not, add one to `late` in \
+                 engine/src/app/late_news.rs, where the tests see that nothing comes of it"
+            ));
+        }
+    }
+    none(&wrong);
 }
 
 /// The worker's tasks end with the session, but what they had sent by then, or send while

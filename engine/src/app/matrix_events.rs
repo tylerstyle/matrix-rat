@@ -31,7 +31,7 @@ impl App {
     /// What is heard between the end of a session and the next [`MatrixEvent::LoggedIn`].
     /// The rest is of the session that has ended, whose last words come late: none of it is
     /// kept for the next account or shown over the login form.
-    fn heard_while_logged_out(event: &MatrixEvent) -> bool {
+    pub(super) fn heard_while_logged_out(event: &MatrixEvent) -> bool {
         matches!(
             event,
             // The login screen, and the login that comes.

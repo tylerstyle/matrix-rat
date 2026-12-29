@@ -88,7 +88,7 @@ macro_rules! samples {
 
         /// The line `event` belongs to.
         #[cfg_attr(not(test), expect(dead_code, reason = "read by the test of the list"))]
-        fn $kind(event: &$event) -> &'static str {
+        pub(super) fn $kind(event: &$event) -> &'static str {
             match event {
                 $($(#[$cfg])* $event::$name { .. } => stringify!($name)),+
             }
