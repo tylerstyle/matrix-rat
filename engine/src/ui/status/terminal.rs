@@ -2,7 +2,7 @@
 //! stopped, with its Restart button.
 
 use super::buttons::{right_buttons, right_edge_after_buttons};
-use super::items::{WORKER_STOPPED, sync_label, what_waits};
+use super::items::{WORKER_STOPPED, sync_label, waiting};
 use crate::app::App;
 use crate::text::{truncate, width};
 use crate::theme::Role;
@@ -27,7 +27,7 @@ pub(super) fn prefix_width(app: &App, right: u16) -> usize {
     let mut verify_spans = vec![Span::raw(" ".repeat(cols))];
     let mut scratch_hits = crate::ui::hit::HitMap::default();
     crate::ui::verify::status_hint(
-        what_waits(app),
+        waiting(app),
         &app.theme,
         &mut scratch_hits,
         Rect::new(0, 0, right, 1),

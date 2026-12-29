@@ -1,173 +1,118 @@
 //! The browser's offer to load the page anew, for an update or because the sync keeps failing,
-//! and what the line says while an update is under way.
+//! and what the line says while an update is under way. The terminal has neither.
 
-use super::buttons::{monitor_buttons, monitor_right_edge};
-use super::notice::wrap_two_lines;
+use ratatui::Frame;
+use ratatui::layout::Rect;
+
+use super::notice::{inner_width, wrap_two_lines};
+use super::row::{Row, beside_pill};
 use crate::app::{App, UpdateBanner};
 use crate::text::{truncate, width};
 use crate::theme::Role;
-use crate::ui::hit::HitId;
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
+use crate::ui::hit::{HitId, HitMap};
 
-pub(super) const RELOAD_PILL: &str = " Reload ";
-
+const RELOAD_PILL: &str = " Reload ";
 const UPDATE_OFFER: &str = "Update available";
-
 const UPDATE_OFFER_SHORT: &str = "New build";
-
 /// The browser's offer to load the page anew when the sync keeps failing there.
 const SYNC_RELOAD: &str = "Sync keeps failing";
-
 const SYNC_RELOAD_SHORT: &str = "Sync stuck";
-
 /// The update waits for what a reload would lose: a send on its way, but also a recovery
 /// key being given, a voice message recorded here, a room archive being made.
-pub(super) const UPDATE_AFTER_SEND: &str = "Updating when it is safe…";
+const UPDATE_AFTER_SEND: &str = "Updating when it is safe…";
+const UPDATE_AFTER_SEND_SHORT: &str = "Updating soon…";
+const UPDATE_UPDATING: &str = "Updating…";
 
-pub(super) const UPDATE_AFTER_SEND_SHORT: &str = "Updating soon…";
-
-pub(super) const UPDATE_UPDATING: &str = "Updating…";
-
-pub(super) enum UpdateBannerLayout {
-    Inline,
-    FullRow { lines: Vec<String>, pill: bool },
+/// What is said of a new page.
+#[derive(Clone, Copy)]
+pub(super) struct Update {
+    long: &'static str,
+    short: &'static str,
+    /// With the Reload pill after it.
+    reload: bool,
 }
 
-/// What an offer with the Reload pill says: an update's, or the sync's (long, short).
-pub(super) fn offer_words(banner: UpdateBanner) -> (&'static str, &'static str) {
-    if banner == UpdateBanner::SyncReload {
-        (SYNC_RELOAD, SYNC_RELOAD_SHORT)
-    } else {
-        (UPDATE_OFFER, UPDATE_OFFER_SHORT)
-    }
-}
-
-fn full_row_update_offer(full: usize, (offer, offer_short): (&str, &str)) -> UpdateBannerLayout {
-    let pill_w = width(RELOAD_PILL);
-    let line = if 1 + width(offer) + 2 + pill_w <= full {
-        format!(" {offer}  ")
-    } else if 1 + width(offer_short) + 2 + pill_w <= full {
-        format!(" {offer_short}  ")
-    } else if 1 + width(offer_short) + 1 + pill_w <= full {
-        format!(" {offer_short} ")
-    } else if full > pill_w + 2 {
-        format!(" {} ", truncate(offer_short, full - pill_w - 2))
-    } else {
-        String::new()
+pub(super) fn update(app: &App) -> Option<Update> {
+    let (long, short, reload) = match app.banner() {
+        UpdateBanner::None => return None,
+        UpdateBanner::Offer => (UPDATE_OFFER, UPDATE_OFFER_SHORT, true),
+        UpdateBanner::SyncReload => (SYNC_RELOAD, SYNC_RELOAD_SHORT, true),
+        UpdateBanner::AfterSending => (UPDATE_AFTER_SEND, UPDATE_AFTER_SEND_SHORT, false),
+        UpdateBanner::Updating => (UPDATE_UPDATING, UPDATE_UPDATING, false),
     };
-    UpdateBannerLayout::FullRow {
-        lines: vec![line],
-        pill: full >= pill_w,
-    }
+    Some(Update {
+        long,
+        short,
+        reload,
+    })
 }
 
-fn full_row_update_after_send(full: usize, max_rows: u16) -> UpdateBannerLayout {
-    let pad = usize::from(full >= 3) * 2;
-    let inner_w = full.saturating_sub(pad).max(1);
-    let lines = if width(UPDATE_AFTER_SEND) <= inner_w {
-        vec![UPDATE_AFTER_SEND.to_owned()]
-    } else if max_rows <= 1 {
-        vec![truncate(UPDATE_AFTER_SEND_SHORT, inner_w)]
-    } else {
-        wrap_two_lines(UPDATE_AFTER_SEND, inner_w, max_rows)
-    };
-    UpdateBannerLayout::FullRow { lines, pill: false }
-}
+impl Update {
+    /// Whether it is said in full in `room` columns, a blank one before it.
+    pub(super) fn fits(self, room: usize) -> bool {
+        let pill = if self.reload {
+            2 + width(RELOAD_PILL)
+        } else {
+            0
+        };
+        1 + width(self.long) + pill <= room
+    }
 
-fn full_row_update_updating(full: usize, max_rows: u16) -> UpdateBannerLayout {
-    let pad = usize::from(full >= 3) * 2;
-    let inner_w = full.saturating_sub(pad).max(1);
-    UpdateBannerLayout::FullRow {
-        lines: wrap_two_lines(UPDATE_UPDATING, inner_w, max_rows),
-        pill: false,
+    /// Writes it in full.
+    pub(super) fn write(self, row: &mut Row, hits: &mut HitMap) {
+        row.write(self.long, Role::Banner);
+        if self.reload {
+            row.gap(2);
+            hits.add(row.write(RELOAD_PILL, Role::Pill), HitId::UpdateReload);
+        }
     }
-}
 
-pub(super) fn render_full_row_update(
-    frame: &mut Frame,
-    app: &mut App,
-    area: Rect,
-    lines: Vec<String>,
-    pill: bool,
-) {
-    let theme = &app.theme;
-    let status = theme.style(Role::Status);
-    let banner_style = theme.style(Role::Banner);
-    if pill {
-        let line = lines.into_iter().next().unwrap_or_default();
-        let row_rect = Rect::new(area.x, area.y, area.width, 1);
-        let mut spans = Vec::new();
-        let used = width(&line) as u16;
-        if !line.is_empty() {
-            spans.push(Span::styled(line, banner_style));
+    /// Its rows where it has the whole width of the line to itself.
+    pub(super) fn rows(self, line_width: u16, max_rows: u16) -> Vec<String> {
+        let full = usize::from(line_width);
+        let room = inner_width(full);
+        if self.reload {
+            let words = beside_pill(" ", (self.long, self.short), RELOAD_PILL, full);
+            vec![words.unwrap_or_default()]
+        } else if width(self.long) > room && max_rows <= 1 {
+            vec![truncate(self.short, room)]
+        } else {
+            wrap_two_lines(self.long, room, max_rows)
         }
-        let pill_x = area.x + used;
-        let pill_w = width(RELOAD_PILL) as u16;
-        if pill_x + pill_w <= area.right() {
-            let pill_style = theme
-                .style(Role::Pill)
-                .add_modifier(ratatui::style::Modifier::BOLD);
-            spans.push(Span::styled(RELOAD_PILL, pill_style));
-            app.hits
-                .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::UpdateReload);
-        }
-        crate::ui::draw_line(frame.buffer_mut(), row_rect, &Line::from(spans));
-        return;
     }
-    let pad = area.width >= 3;
-    for (idx, line) in lines.iter().enumerate() {
-        let y = area.y + idx as u16;
-        if y >= area.bottom() {
-            break;
-        }
-        let row_rect = Rect::new(area.x, y, area.width, 1);
-        let mut spans = Vec::new();
-        if pad {
-            spans.push(Span::styled(" ", status));
-        }
-        if !line.is_empty() {
-            spans.push(Span::styled(line.clone(), banner_style));
-        }
-        crate::ui::draw_line(frame.buffer_mut(), row_rect, &Line::from(spans));
-    }
-}
 
-pub(super) fn monitor_update_layout(
-    app: &App,
-    area_width: u16,
-    max_rows: u16,
-) -> Option<UpdateBannerLayout> {
-    if app.toast.is_some() || app.banner() == UpdateBanner::None || area_width == 0 {
-        return None;
-    }
-    let buttons = monitor_buttons(app);
-    let right = usize::from(monitor_right_edge(area_width, &buttons));
-    let full = usize::from(area_width);
-    match app.banner() {
-        UpdateBanner::None => None,
-        UpdateBanner::Offer | UpdateBanner::SyncReload => {
-            let (offer, offer_short) = offer_words(app.banner());
-            if 1 + width(offer) + 2 + width(RELOAD_PILL) <= right {
-                Some(UpdateBannerLayout::Inline)
-            } else {
-                Some(full_row_update_offer(full, (offer, offer_short)))
+    /// Draws its [`rows`](Self::rows).
+    pub(super) fn draw_rows(self, frame: &mut Frame, app: &mut App, area: Rect, rows: Vec<String>) {
+        for (line, y) in rows.into_iter().zip(area.y..area.bottom()) {
+            let mut row = Row::new(&app.theme, Rect { y, ..area });
+            if !self.reload && area.width >= 3 {
+                row.gap(1);
             }
-        }
-        UpdateBanner::AfterSending => {
-            if width(UPDATE_AFTER_SEND) < right {
-                Some(UpdateBannerLayout::Inline)
-            } else {
-                Some(full_row_update_after_send(full, max_rows))
+            row.write(line, Role::Banner);
+            if self.reload && row.end() + width(RELOAD_PILL) as u16 <= area.right() {
+                app.hits
+                    .add(row.write(RELOAD_PILL, Role::Pill), HitId::UpdateReload);
             }
+            row.draw(frame);
         }
-        UpdateBanner::Updating => {
-            if width(UPDATE_UPDATING) < right {
-                Some(UpdateBannerLayout::Inline)
+    }
+
+    /// On a phone: what fits of it into the `room` columns that are to be used, or, before the
+    /// pill is lost, into all of them. The words, and whether the pill follows.
+    pub(super) fn on_phone(
+        self,
+        room: usize,
+        full: usize,
+    ) -> Option<(String, Option<&'static str>)> {
+        if !self.reload {
+            let words = if width(self.long) <= room {
+                self.long.to_owned()
             } else {
-                Some(full_row_update_updating(full, max_rows))
-            }
+                truncate(self.short, room)
+            };
+            return Some((words, None));
         }
+        let beside = |room| beside_pill("", (self.long, self.short), RELOAD_PILL, room);
+        Some((beside(room).or_else(|| beside(full))?, Some(RELOAD_PILL)))
     }
 }

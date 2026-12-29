@@ -1,56 +1,245 @@
 //! The status line in the browser: centred on a phone, from the left beside the buttons on a
 //! bigger screen. What does not fit is said shorter, then left out from the end.
 
-use super::buttons::{button_width, draw_button, monitor_buttons};
-use super::items::{ActivitySegs, browser_monitor_items, browser_phone_items, segs_width};
-use super::notice::{FullWidthNotice, monitor_notice_layout, render_wrapped_notice};
-use super::toast::{OPEN_PILL, has_toast_room, monitor_full_width_toast, render_full_width_toast};
-use super::update::{
-    RELOAD_PILL, UPDATE_AFTER_SEND, UPDATE_AFTER_SEND_SHORT, UPDATE_UPDATING, UpdateBannerLayout,
-    monitor_update_layout, offer_words, render_full_row_update,
-};
-use crate::app::{App, UpdateBanner};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+
+use super::buttons::{RightEnd, right_end};
+use super::fit::{GAP, Piece, fit, pack, total};
+use super::items::{Item, Thing, item, sync_status_label, waiting};
+use super::notice::{Wrapped, draw_wrapped, wrap_pieces, wrap_waiting};
+use super::row::Row;
+use super::toast::{OPEN_PILL, Toast, draw_toast, has_toast_room, toast_alone, write_toast};
+use super::update::{Update, update};
+use crate::app::App;
+use crate::matrix::SyncStatus;
 use crate::text::{truncate, width};
 use crate::theme::Role;
 use crate::ui::hit::HitId;
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
 
-struct ChosenItem {
-    segs: ActivitySegs,
-    hit: Option<HitId>,
+/// What the browser says after the connection, the most urgent first.
+const THINGS: [Thing; 11] = [
+    Thing::Recording,
+    Thing::Playback,
+    Thing::Speed,
+    Thing::Upload,
+    Thing::Reading,
+    Thing::Mentions,
+    Thing::Reminder,
+    Thing::DoNotDisturb,
+    Thing::Note,
+    Thing::Waits,
+    Thing::Crash,
+];
+
+/// What stands on the line of a bigger screen.
+pub(super) enum Layout {
+    /// A toast alone.
+    Toast(Toast),
+    /// What is said of an update, alone, on these rows.
+    Update(Update, Vec<String>),
+    /// What does not fit on one row.
+    Wrapped(Wrapped),
+    /// One row; without the buttons where they gave way.
+    Line(Option<RightEnd>),
 }
 
-fn pack_activity_items(
-    items: impl IntoIterator<Item = (ActivitySegs, Option<HitId>)>,
-    avail: usize,
-) -> (Vec<ChosenItem>, usize) {
-    let mut chosen = Vec::new();
-    let mut used = 0usize;
-    for (idx, (segs, hit)) in items.into_iter().enumerate() {
-        let w = segs_width(&segs);
-        if idx == 0 {
-            if w <= avail {
-                used = w;
-                chosen.push(ChosenItem { segs, hit });
-            } else {
-                let truncated = truncate_segs(&segs, avail);
-                used = segs_width(&truncated);
-                chosen.push(ChosenItem {
-                    segs: truncated,
-                    hit,
-                });
-                break;
-            }
-        } else if used + 2 + w <= avail {
-            used += 2 + w;
-            chosen.push(ChosenItem { segs, hit });
-        } else {
-            break;
+impl Layout {
+    pub(super) fn rows(&self) -> usize {
+        match self {
+            Self::Toast(toast) => toast.lines.len(),
+            Self::Update(_, lines) => lines.len(),
+            Self::Wrapped(notice) => notice.lines.len(),
+            Self::Line(_) => 1,
         }
     }
-    (chosen, used)
+}
+
+/// What stands on a line of `line_width` columns that may have `max_rows` rows.
+pub(super) fn layout(app: &App, line_width: u16, max_rows: u16) -> Layout {
+    let buttons = right_end(app, line_width);
+    let free = usize::from(buttons.free);
+    if let Some(toast) = toast_alone(app, (0, free), line_width, max_rows) {
+        return Layout::Toast(toast);
+    }
+    if app.toast.is_some() {
+        return Layout::Line(Some(buttons));
+    }
+    if let Some(update) = update(app) {
+        return if update.fits(free) {
+            Layout::Line(Some(buttons))
+        } else {
+            Layout::Update(update, update.rows(line_width, max_rows))
+        };
+    }
+    // Only for these the buttons give way, and the line grows.
+    let urgent = [Thing::Note, Thing::Waits, Thing::Crash];
+    if urgent.iter().all(|thing| item(app, *thing).is_none()) {
+        return Layout::Line(Some(buttons));
+    }
+    // The first column stays blank.
+    let fits = |room: usize| {
+        let room = room.saturating_sub(1);
+        let pieces = fit(items(app, true), room);
+        (total(&pieces) <= room, pieces)
+    };
+    if fits(free).0 {
+        return Layout::Line(Some(buttons));
+    }
+    let (whole, pieces) = fits(usize::from(line_width));
+    if whole {
+        return Layout::Line(None);
+    }
+    Layout::Wrapped(match waiting(app) {
+        Some(notice) => wrap_waiting(notice, line_width, max_rows),
+        None => wrap_pieces(&pieces, line_width, max_rows).0,
+    })
+}
+
+/// All there is to say. The connection only where it is not as it should be, on a phone
+/// without its mark (`marked`).
+fn items(app: &App, marked: bool) -> Vec<Item> {
+    let mut items = Vec::new();
+    if let Some(sync) = &app.sync
+        && !matches!(sync, SyncStatus::Synced)
+    {
+        let (mark, role, text) = sync_status_label(Some(sync));
+        let segs = if marked {
+            let words = if role == Role::Error {
+                Role::Error
+            } else {
+                Role::Status
+            };
+            vec![(format!("{mark} "), role), (text.to_owned(), words)]
+        } else {
+            vec![(text.to_owned(), role)]
+        };
+        items.push(Item::same(segs, None));
+    }
+    items.extend(THINGS.iter().filter_map(|thing| item(app, *thing)));
+    items
+}
+
+pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
+    frame
+        .buffer_mut()
+        .set_style(area, app.theme.style(Role::Status));
+    if app.key_bar {
+        draw_phone(frame, app, Rect { height: 1, ..area });
+        return;
+    }
+    match layout(app, area.width, area.height) {
+        Layout::Toast(toast) => draw_toast(frame, app, area, toast),
+        Layout::Update(update, rows) => update.draw_rows(frame, app, area, rows),
+        Layout::Wrapped(notice) => draw_wrapped(frame, app, area, &notice),
+        Layout::Line(buttons) => draw_row(frame, app, area, buttons),
+    }
+}
+
+fn draw_row(frame: &mut Frame, app: &mut App, area: Rect, buttons: Option<RightEnd>) {
+    // What is said ends before the buttons.
+    let mut line = area;
+    if let Some(buttons) = buttons {
+        buttons.draw(frame, &app.theme, &mut app.hits, area);
+        line.width = buttons.free;
+    }
+    let open_room = has_toast_room(app);
+    let update = update(app);
+    let mut row = Row::new(&app.theme, line);
+    if let Some((text, _)) = &app.toast {
+        write_toast(&mut row, &mut app.hits, text, open_room);
+        row.draw(frame);
+    } else if let Some(update) = update {
+        row.gap(1);
+        update.write(&mut row, &mut app.hits);
+        row.draw(frame);
+    } else {
+        let room = usize::from(line.width).saturating_sub(1);
+        let pieces = pack(fit(items(app, true), room), room);
+        draw_pieces(frame, app, pieces, line, 1);
+    }
+}
+
+fn draw_phone(frame: &mut Frame, app: &mut App, area: Rect) {
+    let full = usize::from(area.width);
+    let side_pad = match full {
+        20.. => 2,
+        3.. => 1,
+        _ => 0,
+    };
+    let room = full.saturating_sub(side_pad * 2).max(1);
+    // The blank columns before what is centred, and the line from there on.
+    let before = |needed: usize| (full.saturating_sub(needed) / 2) as u16;
+    let centred = |needed: usize| after(area, before(needed));
+
+    if let Some((text, _)) = &app.toast {
+        let open_room = has_toast_room(app) && room > width(OPEN_PILL) + 4;
+        let pill = if open_room { width(OPEN_PILL) + 1 } else { 0 };
+        let pad = if room >= 4 { " " } else { "" };
+        let left = room.saturating_sub(pill + 2 * pad.len()).max(1);
+        let words = format!("{pad}{}{pad}", truncate(text, left));
+        app.toast_truncated = width(text) > left;
+        let mut row = Row::new(&app.theme, centred(width(&words) + pill));
+        let words = row.write(words, Role::Toast);
+        if app.toast_truncated {
+            app.hits.add(words, HitId::ToastDetails);
+        }
+        if open_room {
+            row.gap(1);
+            app.hits.add(row.write(OPEN_PILL, Role::Pill), HitId::Toast);
+        }
+        row.draw(frame);
+        return;
+    }
+    if let Some(update) = update(app) {
+        if let Some((words, pill)) = update.on_phone(room, full) {
+            let needed = width(&words) + pill.map_or(0, width);
+            let mut row = Row::new(&app.theme, centred(needed));
+            row.write(words, Role::Banner);
+            if let Some(pill) = pill {
+                app.hits
+                    .add(row.write(pill, Role::Pill), HitId::UpdateReload);
+            }
+            row.draw(frame);
+        }
+        return;
+    }
+    let short = items(app, false).into_iter().map(Piece::short).collect();
+    let pieces = pack(short, room);
+    let blank = before(total(&pieces));
+    draw_pieces(frame, app, pieces, area, blank);
+}
+
+/// `line` without its first `blank` columns.
+fn after(line: Rect, blank: u16) -> Rect {
+    Rect {
+        x: line.x + blank,
+        width: line.width.saturating_sub(blank),
+        ..line
+    }
+}
+
+/// Draws `pieces` on `line` after `blank` columns. What is clicked is bigger than the words,
+/// for a finger, as far as the line reaches.
+fn draw_pieces(frame: &mut Frame, app: &mut App, pieces: Vec<Piece>, line: Rect, blank: u16) {
+    let mut row = Row::new(&app.theme, after(line, blank));
+    let mut spans = Vec::with_capacity(pieces.len());
+    let mut hits = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        if !spans.is_empty() {
+            row.gap(GAP);
+        }
+        hits.push(piece.hit);
+        let (at, _) = row.piece(piece);
+        spans.push((at.x, at.width));
+    }
+    let wider = packed_item_hit_rects(&spans, line.x, line.right());
+    for (span, hit) in wider.into_iter().zip(hits) {
+        if let (Some((x, width)), Some(hit)) = (span, hit) {
+            app.hits.add(Rect::new(x, line.y, width, 1), hit);
+        }
+    }
+    row.draw(frame);
 }
 
 const MIN_ACTIVITY_HIT_W: u16 = 5;
@@ -110,420 +299,6 @@ fn packed_item_hit_rects(
         out.push((hit_w > 0).then_some((l, hit_w)));
     }
     out
-}
-
-fn render_packed_items(
-    frame: &mut Frame,
-    app: &mut App,
-    chosen: Vec<ChosenItem>,
-    start_x: u16,
-    y: u16,
-    hit_bounds: (u16, u16),
-    rect: Rect,
-) {
-    let theme = &app.theme;
-    let status = theme.style(Role::Status);
-    let mut spans = Vec::new();
-    let mut item_spans = Vec::with_capacity(chosen.len());
-    let mut item_hits = Vec::with_capacity(chosen.len());
-    let mut x = start_x;
-    if start_x > rect.x {
-        spans.push(Span::styled(
-            " ".repeat((start_x - rect.x) as usize),
-            status,
-        ));
-    }
-    for (idx, item) in chosen.into_iter().enumerate() {
-        if idx > 0 {
-            spans.push(Span::styled("  ", status));
-            x = x.saturating_add(2);
-        }
-        let item_w = segs_width(&item.segs) as u16;
-        for (text, role) in item.segs {
-            let mut style = theme.style(role);
-            if role == Role::Pill {
-                style = style.add_modifier(ratatui::style::Modifier::BOLD);
-            }
-            spans.push(Span::styled(text, style));
-        }
-        item_spans.push((x, item_w));
-        item_hits.push(item.hit);
-        x = x.saturating_add(item_w);
-    }
-    let (row_left, row_right) = hit_bounds;
-    for (hit_rect, hit_id) in packed_item_hit_rects(&item_spans, row_left, row_right)
-        .into_iter()
-        .zip(item_hits)
-    {
-        if let (Some((hx, hw)), Some(hit_id)) = (hit_rect, hit_id) {
-            app.hits.add(Rect::new(hx, y, hw, 1), hit_id);
-        }
-    }
-    crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
-}
-
-fn truncate_segs(segs: &[(String, Role)], max_w: usize) -> Vec<(String, Role)> {
-    let mut out = Vec::new();
-    let mut used = 0usize;
-    for (text, role) in segs {
-        if used >= max_w {
-            break;
-        }
-        let rem = max_w - used;
-        let w = width(text);
-        if w <= rem {
-            out.push((text.clone(), *role));
-            used += w;
-        } else {
-            let cut = truncate(text, rem);
-            if !cut.is_empty() {
-                out.push((cut, *role));
-            }
-            break;
-        }
-    }
-    out
-}
-
-pub(super) fn browser_height(app: &App, area_width: u16, area_height: u16) -> u16 {
-    if app.key_bar || area_height < 5 {
-        return 1;
-    }
-    if let Some(layout) = monitor_full_width_toast(app, area_width, 2) {
-        return u16::try_from(layout.lines.len()).unwrap_or(1).clamp(1, 2);
-    }
-    if let Some(UpdateBannerLayout::FullRow { lines, .. }) =
-        monitor_update_layout(app, area_width, 2)
-    {
-        return u16::try_from(lines.len()).unwrap_or(1).clamp(1, 2);
-    }
-    match monitor_notice_layout(app, area_width, 2) {
-        Some(FullWidthNotice::Wrapped { lines, .. }) => {
-            u16::try_from(lines.len()).unwrap_or(1).clamp(1, 2)
-        }
-        Some(FullWidthNotice::WithPrefix) | None => 1,
-    }
-}
-
-pub(super) fn draw_browser(frame: &mut Frame, app: &mut App, area: Rect) {
-    app.toast_truncated = false;
-    frame
-        .buffer_mut()
-        .set_style(area, app.theme.style(Role::Status));
-    if app.key_bar {
-        draw_browser_phone(frame, app, area);
-    } else {
-        draw_browser_monitor(frame, app, area);
-    }
-}
-
-fn draw_browser_phone(frame: &mut Frame, app: &mut App, area: Rect) {
-    let area = Rect::new(area.x, area.y, area.width, 1);
-    let theme = &app.theme;
-    let status = theme.style(Role::Status);
-    let full = usize::from(area.width);
-    let side_pad = if full >= 20 {
-        2
-    } else if full >= 3 {
-        1
-    } else {
-        0
-    };
-    let inner_w = full.saturating_sub(side_pad * 2).max(1);
-
-    if let Some((text, _)) = &app.toast {
-        let open_room = has_toast_room(app);
-        let pill_w = if open_room { width(OPEN_PILL) } else { 0 };
-        let show_pill = open_room && inner_w > pill_w + 4;
-        let pill_space = if show_pill { pill_w + 1 } else { 0 };
-        let inner_pad = usize::from(inner_w >= 4) * 2;
-        let text_budget = inner_w.saturating_sub(pill_space + inner_pad).max(1);
-        let shown = truncate(text, text_budget);
-        let truncated = width(text) > text_budget;
-        app.toast_truncated = truncated;
-        let toast_str = if inner_w >= 4 {
-            format!(" {shown} ")
-        } else {
-            shown
-        };
-        let toast_w = width(&toast_str);
-        let total_w = toast_w + pill_space;
-        let start_x = area.x + (full.saturating_sub(total_w) / 2) as u16;
-        let mut spans = vec![Span::styled(toast_str, theme.style(Role::Toast))];
-        if truncated && toast_w > 0 {
-            let hit_w = (toast_w as u16).min(area.right().saturating_sub(start_x));
-            if hit_w > 0 {
-                app.hits
-                    .add(Rect::new(start_x, area.y, hit_w, 1), HitId::ToastDetails);
-            }
-        }
-        if show_pill {
-            let pill_x = start_x + toast_w as u16 + 1;
-            if pill_x + pill_w as u16 <= area.right() {
-                spans.push(Span::styled(" ", status));
-                spans.push(Span::styled(
-                    OPEN_PILL,
-                    theme
-                        .style(Role::Pill)
-                        .add_modifier(ratatui::style::Modifier::BOLD),
-                ));
-                app.hits
-                    .add(Rect::new(pill_x, area.y, pill_w as u16, 1), HitId::Toast);
-            }
-        }
-        let rect = Rect::new(
-            start_x,
-            area.y,
-            (total_w as u16).min(area.right().saturating_sub(start_x)),
-            1,
-        );
-        crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
-        return;
-    }
-
-    if app.banner() != UpdateBanner::None {
-        match app.banner() {
-            UpdateBanner::None => {}
-            UpdateBanner::Offer | UpdateBanner::SyncReload => {
-                let (offer, offer_short) = offer_words(app.banner());
-                let pill_w = width(RELOAD_PILL);
-                let pick = |budget: usize| -> Option<String> {
-                    if width(offer) + 2 + pill_w <= budget {
-                        Some(format!("{offer}  "))
-                    } else if width(offer_short) + 2 + pill_w <= budget {
-                        Some(format!("{offer_short}  "))
-                    } else if width(offer_short) + 1 + pill_w <= budget {
-                        Some(format!("{offer_short} "))
-                    } else if budget > pill_w + 1 {
-                        Some(format!("{} ", truncate(offer_short, budget - pill_w - 1)))
-                    } else if budget >= pill_w {
-                        Some(String::new())
-                    } else {
-                        None
-                    }
-                };
-                if let Some(prefix) = pick(inner_w).or_else(|| pick(full)) {
-                    let prefix_w = width(&prefix);
-                    let total_w = prefix_w + pill_w;
-                    let start_x = area.x + (full.saturating_sub(total_w) / 2) as u16;
-                    let mut spans = Vec::new();
-                    if !prefix.is_empty() {
-                        spans.push(Span::styled(prefix, theme.style(Role::Banner)));
-                    }
-                    let pill_x = start_x + prefix_w as u16;
-                    if pill_x + pill_w as u16 <= area.right() {
-                        spans.push(Span::styled(
-                            RELOAD_PILL,
-                            theme
-                                .style(Role::Pill)
-                                .add_modifier(ratatui::style::Modifier::BOLD),
-                        ));
-                        app.hits.add(
-                            Rect::new(pill_x, area.y, pill_w as u16, 1),
-                            HitId::UpdateReload,
-                        );
-                    }
-                    let rect = Rect::new(
-                        start_x,
-                        area.y,
-                        (total_w as u16).min(area.right().saturating_sub(start_x)),
-                        1,
-                    );
-                    crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
-                }
-            }
-            UpdateBanner::AfterSending => {
-                let text = if width(UPDATE_AFTER_SEND) <= inner_w {
-                    UPDATE_AFTER_SEND.to_owned()
-                } else {
-                    truncate(UPDATE_AFTER_SEND_SHORT, inner_w)
-                };
-                draw_centered_banner(frame, theme, area, &text);
-            }
-            UpdateBanner::Updating => {
-                let text = truncate(UPDATE_UPDATING, inner_w);
-                draw_centered_banner(frame, theme, area, &text);
-            }
-        }
-        return;
-    }
-
-    let items = browser_phone_items(app);
-    if items.is_empty() {
-        return;
-    }
-    let (chosen, used) = pack_activity_items(
-        items.into_iter().map(|item| (item.short, item.hit)),
-        inner_w,
-    );
-    let start_x = area.x + (full.saturating_sub(used) / 2) as u16;
-    let rect = Rect::new(
-        start_x,
-        area.y,
-        (used as u16).min(area.right().saturating_sub(start_x)),
-        1,
-    );
-    render_packed_items(
-        frame,
-        app,
-        chosen,
-        start_x,
-        area.y,
-        (area.x, area.right()),
-        rect,
-    );
-}
-
-fn draw_centered_banner(frame: &mut Frame, theme: &crate::theme::Theme, area: Rect, text: &str) {
-    let text_w = width(text);
-    let full = usize::from(area.width);
-    let start_x = area.x + (full.saturating_sub(text_w) / 2) as u16;
-    let rect = Rect::new(
-        start_x,
-        area.y,
-        (text_w as u16).min(area.right().saturating_sub(start_x)),
-        1,
-    );
-    frame.render_widget(
-        Line::from(Span::styled(text.to_owned(), theme.style(Role::Banner))),
-        rect,
-    );
-}
-
-fn draw_browser_monitor(frame: &mut Frame, app: &mut App, area: Rect) {
-    if let Some(layout) = monitor_full_width_toast(app, area.width, area.height) {
-        render_full_width_toast(frame, app, area, layout);
-        return;
-    }
-    let banner_layout = monitor_update_layout(app, area.width, area.height);
-    if let Some(UpdateBannerLayout::FullRow { lines, pill }) = banner_layout {
-        render_full_row_update(frame, app, area, lines, pill);
-        return;
-    }
-    let notice_layout = monitor_notice_layout(app, area.width, area.height);
-    if let Some(FullWidthNotice::Wrapped {
-        mark,
-        text_role,
-        lines,
-        hit,
-        item_hits,
-    }) = notice_layout
-    {
-        render_wrapped_notice(frame, app, area, mark, text_role, &lines, hit, &item_hits);
-        return;
-    }
-
-    let hide_buttons = matches!(notice_layout, Some(FullWidthNotice::WithPrefix));
-    let mut right = area.right();
-    if !hide_buttons {
-        let buttons = monitor_buttons(app);
-        for (button, label, text) in buttons.iter().rev() {
-            let w = button_width(label, text);
-            if right < area.x + w + 20 {
-                break;
-            }
-            right -= w;
-            draw_button(
-                frame,
-                &app.theme,
-                &mut app.hits,
-                Rect::new(right, area.y, w, 1),
-                (*button, label, text),
-            );
-        }
-    }
-
-    let theme = &app.theme;
-    let status = theme.style(Role::Status);
-    let left_area = Rect::new(area.x, area.y, right.saturating_sub(area.x), 1);
-
-    if let Some((text, _)) = &app.toast {
-        let mut spans = vec![Span::styled(format!(" {text} "), theme.style(Role::Toast))];
-        if has_toast_room(app) {
-            let pill_x = area.x + spans.iter().map(|s| width(&s.content) as u16).sum::<u16>() + 1;
-            let pill_w = width(OPEN_PILL) as u16;
-            if pill_x + pill_w <= right {
-                spans.push(Span::styled(" ", status));
-                spans.push(Span::styled(
-                    OPEN_PILL,
-                    theme
-                        .style(Role::Pill)
-                        .add_modifier(ratatui::style::Modifier::BOLD),
-                ));
-                app.hits
-                    .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::Toast);
-            }
-        }
-        crate::ui::draw_line(frame.buffer_mut(), left_area, &Line::from(spans));
-        return;
-    }
-
-    if app.banner() != UpdateBanner::None {
-        let mut spans = vec![Span::styled(" ", status)];
-        match app.banner() {
-            UpdateBanner::None => {}
-            UpdateBanner::Offer | UpdateBanner::SyncReload => {
-                let (offer, _) = offer_words(app.banner());
-                let label = format!("{offer}  ");
-                let pill_x = area.x + 1 + width(&label) as u16;
-                let pill_w = width(RELOAD_PILL) as u16;
-                spans.push(Span::styled(label, theme.style(Role::Banner)));
-                if pill_x + pill_w <= right {
-                    spans.push(Span::styled(
-                        RELOAD_PILL,
-                        theme
-                            .style(Role::Pill)
-                            .add_modifier(ratatui::style::Modifier::BOLD),
-                    ));
-                    app.hits
-                        .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::UpdateReload);
-                }
-            }
-            UpdateBanner::AfterSending => {
-                spans.push(Span::styled(UPDATE_AFTER_SEND, theme.style(Role::Banner)));
-            }
-            UpdateBanner::Updating => {
-                spans.push(Span::styled(UPDATE_UPDATING, theme.style(Role::Banner)));
-            }
-        }
-        crate::ui::draw_line(frame.buffer_mut(), left_area, &Line::from(spans));
-        return;
-    }
-
-    let items = browser_monitor_items(app);
-    if items.is_empty() || left_area.width <= 1 {
-        return;
-    }
-    let avail = usize::from(left_area.width).saturating_sub(1);
-    let mut forms: Vec<ActivitySegs> = items.iter().map(|it| it.long.clone()).collect();
-    let total_w = |forms: &[ActivitySegs]| -> usize {
-        forms.iter().map(|s| segs_width(s)).sum::<usize>() + forms.len().saturating_sub(1) * 2
-    };
-    if total_w(&forms) > avail {
-        for idx in (0..items.len()).rev() {
-            forms[idx] = items[idx].short.clone();
-            if total_w(&forms) <= avail {
-                break;
-            }
-        }
-    }
-
-    let (chosen, _) = pack_activity_items(
-        forms
-            .into_iter()
-            .zip(items)
-            .map(|(segs, it)| (segs, it.hit)),
-        avail,
-    );
-    render_packed_items(
-        frame,
-        app,
-        chosen,
-        area.x + 1,
-        area.y,
-        (area.x, right),
-        left_area,
-    );
 }
 
 #[cfg(test)]

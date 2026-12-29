@@ -1,8 +1,10 @@
 mod browser;
 mod buttons;
+mod fit;
 mod hints;
 mod items;
 mod notice;
+mod row;
 mod terminal;
 mod toast;
 mod update;
@@ -15,11 +17,10 @@ use crate::model::FailedChange;
 use crate::notes::NoteKind;
 use crate::text::width;
 use crate::theme::Role;
-use browser::{browser_height, draw_browser};
 use buttons::{button_width, draw_button, right_buttons};
 pub(crate) use hints::timeline_open_hint;
 pub(crate) use items::sync_status_label;
-use items::{CRASH_NOTICE_SHORT, crash_notice_long, show_crash_pill, sync_label, what_waits};
+use items::{CRASH_NOTICE_SHORT, crash_notice_long, show_crash_pill, sync_label, waiting};
 use notice::{FullWidthNotice, full_width_notice, render_wrapped_notice};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -37,11 +38,11 @@ const VIEW_PILL: &str = " View ";
 /// keeping the composer and Send thumb target stationary (overflowing toasts truncate with
 /// `…` and show the full text in a small popup when tapped).
 pub fn height(app: &App, area_width: u16, area_height: u16) -> u16 {
-    if app.platform.is_browser() {
-        return browser_height(app, area_width, area_height);
-    }
-    if app.key_bar || area_height < 5 {
+    if app.key_bar || area_height < 5 || area_width == 0 {
         return 1;
+    }
+    if app.platform.is_browser() {
+        return browser::layout(app, area_width, 2).rows().clamp(1, 2) as u16;
     }
     if let Some(layout) = full_width_toast(app, area_width, 2) {
         return u16::try_from(layout.lines.len()).unwrap_or(1).clamp(1, 2);
@@ -60,7 +61,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
     if app.platform.is_browser() {
-        draw_browser(frame, app, area);
+        app.toast_truncated = false;
+        browser::draw(frame, app, area);
         return;
     }
 
@@ -81,7 +83,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         text_role,
         lines,
         hit,
-        item_hits,
     }) = notice_layout
     {
         let mut rows = area;
@@ -90,7 +91,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             rows.y += 1;
             rows.height -= 1;
         }
-        render_wrapped_notice(frame, app, rows, mark, text_role, &lines, hit, &item_hits);
+        render_wrapped_notice(frame, app, rows, mark, text_role, &lines, hit);
         return;
     }
 
@@ -183,7 +184,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         spans.push(Span::styled(format!("{note}  "), theme.style(Role::Banner)));
     }
     super::verify::status_hint(
-        what_waits(app),
+        waiting(app),
         theme,
         &mut app.hits,
         Rect::new(area.x, area.y, right - area.x, 1),
