@@ -40,7 +40,7 @@ impl std::fmt::Debug for Said {
 }
 
 /// After "3 messages wait: ", and after "3 wait: " where that has no room: a phone's Send button
-/// takes some of the width, so the short words have 18 columns at most. Only a file's name is cut.
+/// takes some of the width, so the short words have 17 columns at most. Only a file's name is cut.
 fn step_words(step: &Step) -> (String, String) {
     let (wide, narrow) = match step {
         Step::Opening => ("opening the conversation", "opening the chat"),
@@ -51,8 +51,8 @@ fn step_words(step: &Step) -> (String, String) {
             let words = format!("reading {}", sanitize_line(name));
             return (words.clone(), words);
         }
-        Step::Fence => ("another tab is in use", "another tab in use"),
-        Step::Earlier => ("for an earlier message", "for an earlier one"),
+        Step::Fence => ("another tab is in use", "other tab in use"),
+        Step::Earlier => ("for an earlier message", "for an older one"),
         Step::Writing => ("saving it", "saving it"),
     };
     (wide.to_owned(), narrow.to_owned())
@@ -84,7 +84,7 @@ impl App {
             (first, here) if first == here => ("", narrow_step),
             (None, _) => ("in the room, ", "for the room".to_owned()),
             (Some(_), None) => ("in a thread, ", "for a thread".to_owned()),
-            (Some(_), Some(_)) => ("in another thread, ", "for another thread".to_owned()),
+            (Some(_), Some(_)) => ("in another thread, ", "for other threads".to_owned()),
         };
         let (wide, narrow) = match n {
             1 => ("1 message waits".to_owned(), "1 waits".to_owned()),
@@ -158,7 +158,7 @@ mod tests {
             Step::Writing,
         ];
         let says = |step: &Step, first: Option<&str>, here: Option<&str>, words: &str| {
-            for (width, n) in [(41, 12), (37, 3)] {
+            for (width, n, in_few) in [(41, 12, "12 wait"), (37, 1, "1 waits")] {
                 let mut app = App::demo();
                 app.key_bar = true;
                 if let Some(root) = here {
@@ -168,7 +168,7 @@ mod tests {
                 waiting.step = step.clone();
                 waits(&mut app, Some(waiting));
                 let said = app.sends_wait_here().unwrap();
-                assert_eq!(said.narrow, format!("{n} wait: {words}"));
+                assert_eq!(said.narrow, format!("{in_few}: {words}"));
                 let screen = drawn(&mut app, (width, 30));
                 assert!(screen.contains('➤'), "{screen}");
                 let whole = [said.wide, said.narrow].map(|words| format!(" {words} "));
@@ -184,7 +184,7 @@ mod tests {
             &Step::Limit,
             Some("$other"),
             Some(THREAD),
-            "for another thread",
+            "for other threads",
         );
     }
 
