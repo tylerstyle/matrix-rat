@@ -22,6 +22,7 @@ use crate::modal::Modal;
 use crate::model::{MsgKind, RoomKind};
 use crate::person::PersonStep;
 use crate::time::Instant;
+use crate::ui::hit::InputTarget;
 use crate::way_out::WayOut;
 pub(super) use answers::TELL_LATER_MAX;
 use std::time::Duration;
@@ -410,11 +411,11 @@ impl App {
         if info.on_top.page().is_some() {
             return self.on_setting_view_key(code, mods);
         }
-        if let Some(prompt) = info.on_top.reason_mut() {
+        if info.on_top.reason().is_some() {
             if code == KeyCode::Enter && plain {
                 self.person_reason_given();
             } else {
-                prompt.reason.handle_key(code, mods, EditKeys::FULL);
+                self.type_in(InputTarget::BanReason, code, mods);
             }
             return;
         }
@@ -424,11 +425,11 @@ impl App {
             }
             return;
         }
-        if let Some((_, edit)) = info.on_top.field_mut() {
+        if let Some((row, _)) = info.on_top.field() {
             if code == KeyCode::Enter {
                 self.submit_edit();
             } else {
-                edit.handle_key(code, mods, EditKeys::FULL);
+                self.type_in(InputTarget::InfoEdit(row), code, mods);
             }
             return;
         }
@@ -542,7 +543,9 @@ impl App {
                         ),
                     kill_to_end: true,
                 };
-                info.apply_filter(|f| f.handle_key(code, mods, keys));
+                self.edit_line(InputTarget::InfoFilter, |field| {
+                    field.handle_key(code, mods, keys)
+                });
             }
         }
     }

@@ -9,6 +9,7 @@ use crate::manage::Stage;
 use crate::matrix::{MatrixCmd, UserMatch};
 use crate::modal::{IgnoredUsersPopup, Modal, ReportForm};
 use crate::model::ItemRef;
+use crate::ui::hit::InputTarget;
 
 impl super::App {
     /// Whether `user_id` is currently in the session's ignored user list.
@@ -74,23 +75,17 @@ impl super::App {
     }
 
     pub(super) fn on_ignored_users_key(&mut self, code: KeyCode, mods: KeyModifiers) {
-        let Some(Modal::IgnoredUsers(popup)) = &mut self.modal else {
-            return;
-        };
         match (code, mods) {
             (KeyCode::Enter, _) => self.unignore_selected(),
             (KeyCode::Delete, m) if m.is_empty() => self.unignore_selected(),
             _ => {
                 let keys = EditKeys {
-                    arrows: true,
-                    home_end: true,
                     delete: false,
-                    kill_to_end: true,
+                    ..EditKeys::FULL
                 };
-                if popup.filter.handle_key(code, mods, keys).changed() {
-                    popup.refilter();
-                    popup.place.scroll = 0;
-                }
+                self.edit_line(InputTarget::IgnoredFilter, |field| {
+                    field.handle_key(code, mods, keys)
+                });
             }
         }
     }
@@ -156,10 +151,8 @@ impl super::App {
                 }
             }
             (KeyCode::Enter, _) => self.submit_report(),
-            _ if form.focus == ReportForm::REASON
-                && form.reason.handle_key(code, mods, EditKeys::FULL).changed() =>
-            {
-                form.error = None;
+            _ if form.focus == ReportForm::REASON => {
+                self.type_in(InputTarget::ReportReason, code, mods);
             }
             _ => {}
         }

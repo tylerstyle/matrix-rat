@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use super::App;
 use crate::action::Pane;
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::EditKeys;
 use crate::matrix::{DirectSend, MatrixCmd};
 use crate::modal::{Modal, PinnedPopup, ReasonConfirmKind, ReasonConfirmPopup};
 use crate::model::{ItemRef, Message, MsgKind, PinnedMessage, ReadBy, Room, SendState};
@@ -13,6 +12,7 @@ use crate::palette::{ForwardTarget, Palette};
 use crate::person::{self, Doing, Person, PersonStep};
 use crate::text::sanitize_line;
 use crate::time::Instant;
+use crate::ui::hit::InputTarget;
 
 /// The way out of a room, where there is no window with a button for it.
 pub(super) const LEAVE: &str = "/leave";
@@ -151,7 +151,7 @@ impl App {
             return;
         }
         if popup.on_reason() {
-            popup.reason.handle_key(code, mods, EditKeys::FULL);
+            self.type_in(InputTarget::ReasonConfirm, code, mods);
         }
     }
 

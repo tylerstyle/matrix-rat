@@ -7,7 +7,6 @@ use crate::complete::MentionMark;
 use crate::files::Source;
 use crate::identity::{ChangedPerson, Warning};
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::EditKeys;
 use crate::manage::{Confirm, InfoRow, Pending};
 use crate::matrix::{
     ManageCmd, MatrixCmd, Membership, OwnProfile, OwnProfileAction, RoomMember, UserProfile,
@@ -21,6 +20,7 @@ use crate::people::{
 };
 use crate::person::PersonStep;
 use crate::text::{is_blank, sanitize_line};
+use crate::ui::hit::InputTarget;
 
 /// The display name to set from what was typed (`None` clears it), after the checks
 /// every way of setting it shares.
@@ -402,11 +402,11 @@ impl App {
         let Some(Modal::UserInfo(popup)) = &mut self.modal else {
             return;
         };
-        if let Some(prompt) = popup.on_top.reason_mut() {
+        if popup.on_top.reason().is_some() {
             if code == KeyCode::Enter && plain {
                 self.person_reason_given();
             } else {
-                prompt.reason.handle_key(code, mods, EditKeys::FULL);
+                self.type_in(InputTarget::BanReason, code, mods);
             }
             return;
         }
@@ -1018,42 +1018,25 @@ impl App {
                 OwnProfilePopup::REMOVE_AVATAR => self.submit_remove_avatar(),
                 _ => {}
             },
-            _ => {
-                if let Some(Modal::OwnProfile(form)) = &mut self.modal {
-                    match focus {
-                        OwnProfilePopup::NAME_INPUT => {
-                            if form
-                                .display_name
-                                .handle_key(code, mods, EditKeys::FULL)
-                                .changed()
-                            {
-                                form.dirty_name = true;
-                                form.error = None;
-                                form.notice = None;
-                            }
-                        }
-                        OwnProfilePopup::AVATAR_PATH
-                            if browser && matches!(code, KeyCode::Backspace | KeyCode::Delete) =>
-                        {
-                            form.avatar_path.clear();
-                            form.avatar_file = None;
-                            form.error = None;
-                            form.notice = None;
-                        }
-                        OwnProfilePopup::AVATAR_PATH
-                            if !browser
-                                && form
-                                    .avatar_path
-                                    .handle_key(code, mods, EditKeys::FULL)
-                                    .changed() =>
-                        {
-                            form.error = None;
-                            form.notice = None;
-                        }
-                        _ => {}
+            _ => match focus {
+                OwnProfilePopup::NAME_INPUT => {
+                    self.type_in(InputTarget::OwnProfileName, code, mods);
+                }
+                OwnProfilePopup::AVATAR_PATH if !browser => {
+                    self.type_in(InputTarget::OwnProfileAvatar, code, mods);
+                }
+                OwnProfilePopup::AVATAR_PATH
+                    if matches!(code, KeyCode::Backspace | KeyCode::Delete) =>
+                {
+                    if let Some(Modal::OwnProfile(form)) = &mut self.modal {
+                        form.avatar_path.clear();
+                        form.avatar_file = None;
+                        form.error = None;
+                        form.notice = None;
                     }
                 }
-            }
+                _ => {}
+            },
         }
     }
 
