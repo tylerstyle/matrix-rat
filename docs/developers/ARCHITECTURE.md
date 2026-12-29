@@ -22,6 +22,10 @@ own (`model.rs`).
 (`request`, `generation`, `watch`), the answer quotes it, and the app drops an answer whose number is
 not the current one.
 
+**An answer always comes, and once.** The app shows that it waits until it hears. So what the worker
+does for the app is started by `matrix/answer.rs`, which tells what came of it, also after a panic and
+when the time is over.
+
 **Around both is a shell.** What the app wants of the machine it runs on, it asks for, and the shell
 does it: `shell/terminal.rs` in the terminal, `web/src/shell.rs` in the browser. Requests are `App`'s
 `take_…` functions and `OsRequest`. What the app wants to know of the machine goes through `probes.rs`,
