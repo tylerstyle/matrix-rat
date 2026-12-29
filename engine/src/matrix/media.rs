@@ -212,12 +212,6 @@ const BUDGET_WAIT: Duration = Duration::from_secs(120);
 /// hits [`BUDGET_WAIT`] (`R3-1`).
 pub(crate) const BUSY_DOWNLOAD: &str = "waiting for another download";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BudgetError {
-    TimedOut,
-    Closed,
-}
-
 /// Distinguishes an under-declared transfer (`effective_limit < hard_cap` and actual size
 /// within `hard_cap`) from a transfer that exceeded the hard platform/app cap (`downloads N3`).
 fn classify_refused(
@@ -247,15 +241,71 @@ fn classify_refused(
 async fn acquire_budget(
     budget: Option<&ByteBudget>,
     bytes: u64,
-) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, BudgetError> {
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, Refused> {
     let Some(budget) = budget else {
         return Ok(None);
     };
     match rt::timeout(BUDGET_WAIT, budget.acquire(bytes)).await {
         Ok(Ok(permit)) => Ok(Some(permit)),
-        Ok(Err(_)) => Err(BudgetError::Closed),
-        Err(_) => Err(BudgetError::TimedOut),
+        Ok(Err(_)) => Err(Refused::Failed),
+        Err(_) => Err(Refused::Busy),
     }
+}
+
+/// Why something was not had for which there had to be room first.
+#[derive(Debug, PartialEq, Eq)]
+enum NotHad {
+    Refused(Refused),
+    /// Once there was room, it took longer than it may.
+    TookTooLong,
+}
+
+/// Does `download` once there are `reserve` bytes for it in `budget`, and gives them back when it
+/// is over. Waiting for them does not count as time it takes: others are waited for, up to
+/// [`BUDGET_WAIT`].
+async fn with_room<T>(
+    budget: Option<&ByteBudget>,
+    reserve: u64,
+    time: &mut TimeoutBudget,
+    download: impl Future<Output = Result<T, Refused>>,
+) -> Result<T, NotHad> {
+    let _room = acquire_budget(budget, reserve)
+        .await
+        .map_err(NotHad::Refused)?;
+    match time.run(download).await {
+        Ok(got) => got.map_err(NotHad::Refused),
+        Err(()) => Err(NotHad::TookTooLong),
+    }
+}
+
+/// Has `download` get a whole file of at most `cap` bytes, of which its sender says that it has
+/// `declared`. Without a request if that is more than `cap`; else `download` is told how many
+/// bytes the file may have after what was declared ([`budget_reservation`]), and there is room
+/// for them before it begins, and for the copy if the SDK's store gets one (`kept`).
+async fn whole_file<T, F>(
+    budget: Option<&ByteBudget>,
+    declared: Option<u64>,
+    cap: u64,
+    kept: bool,
+    within: Duration,
+    download: impl FnOnce(u64) -> F,
+) -> Result<T, NotHad>
+where
+    F: Future<Output = Result<T, Refused>>,
+{
+    if let Some(size) = declared.filter(|size| *size > cap) {
+        return Err(NotHad::Refused(Refused::TooLarge(Some(size))));
+    }
+    let (reserve, limit) = budget_reservation(declared, cap);
+    let reserve = reserve.saturating_add(cache_copy_allowance(kept, limit));
+    let mut time = TimeoutBudget::new(within);
+    let got = with_room(budget, reserve, &mut time, download(limit)).await;
+    got.map_err(|not| match not {
+        NotHad::Refused(refused) => {
+            NotHad::Refused(classify_refused(refused, declared, limit, cap))
+        }
+        NotHad::TookTooLong => not,
+    })
 }
 
 pub struct Media {
@@ -570,14 +620,8 @@ impl Media {
                 // as data comes, up to a day.
                 #[cfg(not(target_family = "wasm"))]
                 SaveTo::Dir(dir) => {
-                    let work = save_to_dir(
-                        &client,
-                        &file.source,
-                        dir,
-                        file.name,
-                        files::SAVE_MAX,
-                        IDLE,
-                    );
+                    let work =
+                        save_to_dir(&client, &file.source, dir, file.name, files::SAVE_MAX, IDLE);
                     match rt::timeout(SAVE_CEILING, work).await {
                         Ok(result) => result.map(Saved::Path),
                         Err(_) => Err("the download took too long".to_owned()),
@@ -587,89 +631,8 @@ impl Media {
                 #[cfg(target_family = "wasm")]
                 SaveTo::Dir(_) => Err("the browser saves through its downloads".to_owned()),
                 SaveTo::Download => {
-                    let name = file.name;
                     let limit = max_bytes.unwrap_or(files::LARGE_FILE);
-                    let clean = files::safe_name(&name);
-                    if let Some(size) = file.size
-                        && let Some(reason) =
-                            crate::upload::too_large_for_limit(&clean, size, limit)
-                    {
-                        Err(reason)
-                    } else {
-                        let (reserve, effective_limit) = budget_reservation(file.size, limit);
-                        // Wait for shared byte budget outside the transfer timeout,
-                        // bounded by `BUDGET_WAIT` (`R3-1`).
-                        match acquire_budget(inflight_budget.as_ref(), reserve).await {
-                            Err(BudgetError::TimedOut) => {
-                                Err(format!("{clean}: {BUSY_DOWNLOAD} to finish"))
-                            }
-                            Err(BudgetError::Closed) => Err("the download failed".to_owned()),
-                            Ok(_budget) => {
-                                let work = async {
-                                    // Its type goes by its beginning: a photo's header
-                                    // may lie far into it.
-                                    let downloaded = get_outside(
-                                        &client,
-                                        &file.source,
-                                        effective_limit,
-                                        IDLE,
-                                        pieces::PIECE,
-                                    )
-                                    .await
-                                    .map_err(|refused| {
-                                        match classify_refused(
-                                            refused,
-                                            file.size,
-                                            effective_limit,
-                                            limit,
-                                        ) {
-                                            Refused::LargerThanDeclared {
-                                                actual: Some(size),
-                                                ..
-                                            } => format!(
-                                                "{clean} is larger than its sender declared ({})",
-                                                human_size_up(size)
-                                            ),
-                                            Refused::LargerThanDeclared { actual: None, .. } => {
-                                                format!(
-                                                    "{clean} is larger than its sender declared"
-                                                )
-                                            }
-                                            Refused::TooLarge(Some(size)) => {
-                                                crate::upload::too_large_for_limit(
-                                                    &clean, size, limit,
-                                                )
-                                                .unwrap_or_else(|| {
-                                                    format!(
-                                                        "{clean} is too large: the browser takes up to {}",
-                                                        human_size_down(limit)
-                                                    )
-                                                })
-                                            }
-                                            Refused::TooLarge(None) => format!(
-                                                "{clean} is too large: the browser takes up to {}",
-                                                human_size_down(limit)
-                                            ),
-                                            Refused::Busy => {
-                                                format!("{clean}: {BUSY_DOWNLOAD} to finish")
-                                            }
-                                            Refused::Failed => "the download failed".to_owned(),
-                                        }
-                                    })?;
-                                    let hint = file
-                                        .audio
-                                        .as_ref()
-                                        .and_then(|audio| audio.mime.as_deref())
-                                        .or(file.mime.as_deref());
-                                    to_download(&name, hint, downloaded, limit)
-                                };
-                                match rt::timeout(SAVE_TIMEOUT, work).await {
-                                    Ok(result) => result,
-                                    Err(_) => Err("the download took too long".to_owned()),
-                                }
-                            }
-                        }
-                    }
+                    save_outside(&client, file, limit, inflight_budget.as_ref()).await
                 }
             }
         });
@@ -684,6 +647,50 @@ impl Media {
         let event = move |result| MatrixEvent::FileSaved { key, open, result };
         let panicked = Err("the download failed".to_owned());
         self.once("media::save", id, event, panicked, work);
+    }
+}
+
+/// Downloads `file`, of at most `limit` bytes, for the browser's own downloads.
+async fn save_outside(
+    client: &Client,
+    file: Attachment,
+    limit: u64,
+    budget: Option<&ByteBudget>,
+) -> Result<Saved, String> {
+    // Its type goes by its beginning: a photo's header may lie far into it.
+    let download = |limit| get_outside(client, &file.source, limit, IDLE, pieces::PIECE);
+    let got = whole_file(budget, file.size, limit, false, SAVE_TIMEOUT, download).await;
+    let downloaded = got.map_err(|not| not_saved(&files::safe_name(&file.name), limit, not))?;
+    let hint = file.audio.as_ref().and_then(|audio| audio.mime.as_deref());
+    let hint = hint.or(file.mime.as_deref());
+    to_download(&file.name, hint, downloaded, limit)
+}
+
+/// Why the browser did not get the file `clean` (its name), of which it takes `limit` bytes.
+fn not_saved(clean: &str, limit: u64, not: NotHad) -> String {
+    let too_large = || {
+        let most = human_size_down(limit);
+        format!("{clean} is too large: the browser takes up to {most}")
+    };
+    match not {
+        NotHad::TookTooLong => "the download took too long".to_owned(),
+        NotHad::Refused(refused) => match refused {
+            Refused::LargerThanDeclared {
+                actual: Some(size), ..
+            } => format!(
+                "{clean} is larger than its sender declared ({})",
+                human_size_up(size)
+            ),
+            Refused::LargerThanDeclared { actual: None, .. } => {
+                format!("{clean} is larger than its sender declared")
+            }
+            Refused::TooLarge(Some(size)) => {
+                crate::upload::too_large_for_limit(clean, size, limit).unwrap_or_else(too_large)
+            }
+            Refused::TooLarge(None) => too_large(),
+            Refused::Busy => format!("{clean}: {BUSY_DOWNLOAD} to finish"),
+            Refused::Failed => "the download failed".to_owned(),
+        },
     }
 }
 
@@ -1009,30 +1016,18 @@ impl Media {
     /// arrives as [`MatrixEvent::AudioFetched`]; a download given up is not answered (its
     /// file, if it got that far, is removed).
     pub fn fetch_audio(&self, id: u64, file: Attachment, dir: Option<PathBuf>) {
-        const TOO_LONG: &str = "the download took too long";
         let client = self.client.clone();
         let inflight_budget = self.inflight_budget.clone();
         let work = async move {
             if let Some(dir) = dir {
-                let loaded = rt::timeout(AUDIO_TIMEOUT, load_audio(&client, &file, dir)).await;
-                return loaded.map_err(|_| TOO_LONG)?.map(Fetched::File);
+                return load_audio(&client, &file, dir).await.map(Fetched::File);
             }
-            // Reject declared-oversize audio before reserving shared budget.
-            if let Some(size) = file.size.filter(|size| *size > audio::MAX_FILE) {
-                return Err(format!("too large to play here ({})", human_size_up(size)));
-            }
-            let (reserve, effective_limit) = budget_reservation(file.size, audio::MAX_FILE);
-            let reserve = reserve.saturating_add(cache_copy_allowance(true, effective_limit));
-            // Wait for shared byte budget outside the transfer timeout, bounded by
-            // `BUDGET_WAIT` (`R3-1`).
-            let budget = acquire_budget(inflight_budget.as_ref(), reserve).await;
-            let _budget = budget.map_err(|err| match err {
-                BudgetError::TimedOut => format!("{BUSY_DOWNLOAD} to finish"),
-                BudgetError::Closed => "the download failed".to_owned(),
-            })?;
-            let loading = load_audio_bytes_capped(&client, &file, effective_limit);
-            let loaded = rt::timeout(AUDIO_TIMEOUT, loading).await;
-            loaded.map_err(|_| TOO_LONG)?.map(Fetched::Bytes)
+            small_enough_to_play(file.size)?;
+            let download =
+                |limit| get_with_cache_hint(&client, &file.source, None, limit, file.size, true);
+            let (budget, cap) = (inflight_budget.as_ref(), audio::MAX_FILE);
+            let got = whole_file(budget, file.size, cap, true, AUDIO_TIMEOUT, download).await;
+            got.map(Fetched::Bytes).map_err(not_played)
         };
         let mut audio = lock_or_recover(&self.audio);
         audio.abort_all();
@@ -1060,20 +1055,13 @@ impl Media {
         let client = self.client.clone();
         let inflight_budget = self.inflight_budget.clone();
         let work = async move {
-            if file.size.is_some_and(|size| size > max_bytes) {
-                return Err(FetchError::TooLarge);
-            }
-            let (reserve, effective_limit) = budget_reservation(file.size, max_bytes);
-            // Wait for shared byte budget outside the transfer timeout, bounded by
-            // `BUDGET_WAIT` (`R3-1`).
-            let budget = acquire_budget(inflight_budget.as_ref(), reserve).await;
-            let _budget = budget.map_err(|err| match err {
-                BudgetError::TimedOut => FetchError::Busy,
-                BudgetError::Closed => FetchError::Failed,
-            })?;
-            let loading = load_video_capped(&client, &file, effective_limit, max_bytes);
-            let loaded = rt::timeout(VIDEO_TIMEOUT, loading).await;
-            loaded.unwrap_or(Err(FetchError::TimedOut))
+            // It is not kept in the SDK's store: that would be another copy.
+            let download =
+                |limit| get_outside(&client, &file.source, limit, IDLE, files::CONTENT_HEAD);
+            let budget = inflight_budget.as_ref();
+            let got =
+                whole_file(budget, file.size, max_bytes, false, VIDEO_TIMEOUT, download).await;
+            got.map(Content::from).map_err(FetchError::from)
         };
         let mut video = lock_or_recover(&self.video);
         video.abort_all();
@@ -1093,34 +1081,18 @@ impl Media {
     }
 }
 
-/// A video message's file (decrypted), at most `effective_limit` bytes (under platform
-/// `hard_cap`), without storing the downloaded copy back into the SDK's cache.
-async fn load_video_capped(
-    client: &Client,
-    file: &Attachment,
-    effective_limit: u64,
-    hard_cap: u64,
-) -> Result<Content, crate::video::FetchError> {
-    if file.size.is_some_and(|size| size > hard_cap) {
-        return Err(crate::video::FetchError::TooLarge);
+impl From<NotHad> for crate::video::FetchError {
+    fn from(not: NotHad) -> Self {
+        match not {
+            NotHad::TookTooLong => Self::TimedOut,
+            NotHad::Refused(refused) => match refused {
+                Refused::LargerThanDeclared { .. } => Self::LargerThanDeclared,
+                Refused::TooLarge(_) => Self::TooLarge,
+                Refused::Busy => Self::Busy,
+                Refused::Failed => Self::Failed,
+            },
+        }
     }
-    get_outside(
-        client,
-        &file.source,
-        effective_limit,
-        IDLE,
-        files::CONTENT_HEAD,
-    )
-    .await
-    .map(Content::from)
-    .map_err(
-        |refused| match classify_refused(refused, file.size, effective_limit, hard_cap) {
-            Refused::LargerThanDeclared { .. } => crate::video::FetchError::LargerThanDeclared,
-            Refused::TooLarge(_) => crate::video::FetchError::TooLarge,
-            Refused::Busy => crate::video::FetchError::Busy,
-            Refused::Failed => crate::video::FetchError::Failed,
-        },
-    )
 }
 
 /// Bounded download (streaming + in-place decrypt + shared browser byte budget) for
@@ -1140,51 +1112,21 @@ pub(super) async fn download_for_forward(
     idle: Duration,
     budget: Option<&ByteBudget>,
 ) -> Result<Vec<u8>, Refused> {
-    let (reserve, effective_limit, hard_cap, size_hint) = match max_bytes {
-        Some(cap) => {
-            if let Some(size) = declared_size.filter(|size| *size > cap) {
-                return Err(Refused::TooLarge(Some(size)));
-            }
-            let (reserve, effective_limit) = budget_reservation(declared_size, cap);
-            (reserve, effective_limit, cap, declared_size)
-        }
-        None => {
-            // Cap soft pre-reserve when native forwards have no ceiling so a hostile
-            // multi-GB `info.size` cannot trigger a huge upfront allocation without
-            // Content-Length.
-            let hint = declared_size.map(|size| size.min(files::LARGE_FILE));
-            (0, u64::MAX, u64::MAX, hint)
-        }
+    let Some(cap) = max_bytes else {
+        // Cap soft pre-reserve when native forwards have no ceiling so a hostile
+        // multi-GB `info.size` cannot trigger a huge upfront allocation without
+        // Content-Length.
+        let hint = declared_size.map(|size| size.min(files::LARGE_FILE));
+        let work = get_within(client, source, None, u64::MAX, hint, false, idle);
+        let got = rt::timeout(timeout, work).await;
+        return got.unwrap_or(Err(Refused::Failed));
     };
-    let _permit = if max_bytes.is_some() {
-        acquire_budget(budget, reserve)
-            .await
-            .map_err(|err| match err {
-                BudgetError::TimedOut => Refused::Busy,
-                BudgetError::Closed => Refused::Failed,
-            })?
-    } else {
-        None
-    };
-    let work = get_within(
-        client,
-        source,
-        None,
-        effective_limit,
-        size_hint,
-        false,
-        idle,
-    );
-    match rt::timeout(timeout, work).await {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(refused)) => Err(classify_refused(
-            refused,
-            declared_size,
-            effective_limit,
-            hard_cap,
-        )),
-        Err(_) => Err(Refused::Failed),
-    }
+    let download = |limit| get_within(client, source, None, limit, declared_size, false, idle);
+    let got = whole_file(budget, declared_size, cap, false, timeout, download).await;
+    got.map_err(|not| match not {
+        NotHad::Refused(refused) => refused,
+        NotHad::TookTooLong => Refused::Failed,
+    })
 }
 
 impl Media {
@@ -1193,10 +1135,7 @@ impl Media {
     /// [`MatrixEvent::SpeechFetched`]; a download given up is not answered.
     pub fn fetch_speech(&self, id: u64, file: Attachment, dir: PathBuf) {
         let client = self.client.clone();
-        let work = async move {
-            let loaded = rt::timeout(AUDIO_TIMEOUT, load_audio(&client, &file, dir)).await;
-            loaded.unwrap_or_else(|_| Err("the download took too long".to_owned()))
-        };
+        let work = async move { load_audio(&client, &file, dir).await };
         let mut speech = lock_or_recover(&self.speech);
         let (tasks, handles) = &mut *speech;
         while tasks.try_join_next().is_some() {}
@@ -1221,60 +1160,62 @@ impl Media {
     }
 }
 
-/// The bytes of a voice or audio message (decrypted), at most `limit` (up to
-/// [`audio::MAX_FILE`]).
-async fn load_audio_bytes_capped(
-    client: &Client,
-    file: &Attachment,
-    limit: u64,
-) -> Result<Vec<u8>, String> {
-    // Saves a request when the sender is honest about a large file.
-    if let Some(size) = file.size.filter(|size| *size > audio::MAX_FILE) {
+/// Whether a sound of `declared` bytes, as its sender says, may be played: saves a request when
+/// the sender is honest about a large file.
+fn small_enough_to_play(declared: Option<u64>) -> Result<(), String> {
+    match declared.filter(|size| *size > audio::MAX_FILE) {
         // Rounded up: over the limit, never read as it.
-        return Err(format!("too large to play here ({})", human_size_up(size)));
+        Some(size) => Err(format!("too large to play here ({})", human_size_up(size))),
+        None => Ok(()),
     }
-    let limit = limit.min(audio::MAX_FILE);
-    get_with_cache_hint(client, &file.source, None, limit, file.size, true)
-        .await
-        .map_err(
-            |refused| match classify_refused(refused, file.size, limit, audio::MAX_FILE) {
-                Refused::LargerThanDeclared {
-                    actual: Some(size), ..
-                } => format!("larger than its sender declared ({})", human_size_up(size)),
-                Refused::LargerThanDeclared { actual: None, .. } => {
-                    "larger than its sender declared".to_owned()
-                }
-                Refused::TooLarge(_) => format!(
-                    "too large to play here (over {})",
-                    human_size_down(audio::MAX_FILE)
-                ),
-                Refused::Busy => format!("{BUSY_DOWNLOAD} to finish"),
-                Refused::Failed => "the download failed".to_owned(),
-            },
-        )
 }
 
-/// The bytes of a voice or audio message (decrypted), at most [`audio::MAX_FILE`].
-async fn load_audio_bytes(client: &Client, file: &Attachment) -> Result<Vec<u8>, String> {
-    load_audio_bytes_capped(client, file, audio::MAX_FILE).await
+/// Why a sound cannot be played.
+fn not_played(not: NotHad) -> String {
+    match not {
+        NotHad::TookTooLong => "the download took too long".to_owned(),
+        NotHad::Refused(refused) => match refused {
+            Refused::LargerThanDeclared {
+                actual: Some(size), ..
+            } => format!("larger than its sender declared ({})", human_size_up(size)),
+            Refused::LargerThanDeclared { actual: None, .. } => {
+                "larger than its sender declared".to_owned()
+            }
+            Refused::TooLarge(_) => format!(
+                "too large to play here (over {})",
+                human_size_down(audio::MAX_FILE)
+            ),
+            Refused::Busy => format!("{BUSY_DOWNLOAD} to finish"),
+            Refused::Failed => "the download failed".to_owned(),
+        },
+    }
 }
 
-/// The file of a voice or audio message, in a private file of its own in `dir`.
+/// The file of a voice or audio message (decrypted, at most [`audio::MAX_FILE`] bytes), in a
+/// private file of its own in `dir`.
 async fn load_audio(client: &Client, file: &Attachment, dir: PathBuf) -> Result<TempAudio, String> {
-    let bytes = load_audio_bytes(client, file).await?;
-    let mime = file.audio.as_ref().and_then(|meta| meta.mime.clone());
-    #[cfg(not(target_family = "wasm"))]
-    let created =
-        tokio::task::spawn_blocking(move || TempAudio::create(&dir, mime.as_deref(), &bytes)).await;
-    // The browser has the page's thread only: the work is done in place.
-    #[cfg(target_family = "wasm")]
-    let created = Ok::<_, rt::JoinError>(TempAudio::create(&dir, mime.as_deref(), &bytes));
-    created
-        .map_err(|_| "it could not be put into a file".to_owned())?
-        .map_err(|err| {
-            tracing::debug!(why = %crate::logsafe::kind(&err), "could not write a sound to play");
-            "it could not be put into a file".to_owned()
-        })
+    let loading = async {
+        small_enough_to_play(file.size)?;
+        let (source, cap) = (&file.source, audio::MAX_FILE);
+        let bytes = get_with_cache_hint(client, source, None, cap, file.size, true).await;
+        let bytes = bytes.map_err(|refused| not_played(NotHad::Refused(refused)))?;
+        let mime = file.audio.as_ref().and_then(|meta| meta.mime.clone());
+        #[cfg(not(target_family = "wasm"))]
+        let created =
+            tokio::task::spawn_blocking(move || TempAudio::create(&dir, mime.as_deref(), &bytes))
+                .await;
+        // The browser has the page's thread only: the work is done in place.
+        #[cfg(target_family = "wasm")]
+        let created = Ok::<_, rt::JoinError>(TempAudio::create(&dir, mime.as_deref(), &bytes));
+        created
+            .map_err(|_| "it could not be put into a file".to_owned())?
+            .map_err(|err| {
+                tracing::debug!(why = %crate::logsafe::kind(&err), "could not write a sound to play");
+                "it could not be put into a file".to_owned()
+            })
+    };
+    let loaded = rt::timeout(AUDIO_TIMEOUT, loading).await;
+    loaded.unwrap_or_else(|_| Err(not_played(NotHad::TookTooLong)))
 }
 
 /// Pixel ceiling for decoded pictures on this platform. In the browser, half-block cells
@@ -2951,8 +2892,8 @@ async fn get_timed_budgeted(
 ) -> TimedGet {
     let _permit = match acquire_budget(budget, reserve).await {
         Ok(permit) => permit,
-        Err(BudgetError::TimedOut) => return TimedGet::Busy,
-        Err(BudgetError::Closed) => return TimedGet::Refused(Refused::Failed),
+        Err(Refused::Busy) => return TimedGet::Busy,
+        Err(refused) => return TimedGet::Refused(refused),
     };
     let work = get_with_cache_hint(client, source, thumbnail, limit, size_hint, true);
     match deadline.run(work).await {
