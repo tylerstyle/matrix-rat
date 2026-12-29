@@ -1232,10 +1232,9 @@ mod tests {
         assert!(names.asked.is_empty());
     }
 
-    /// The whole worker again. While many rooms come in, the rooms are looked at when the list is
-    /// made (`RoomsDue`): nothing changes any more after the
-    /// last of them, and still the members of a chat among them are asked for, and it is called
-    /// after them.
+    /// The whole worker again. A chat comes in while many other rooms do, when the names are not
+    /// looked at with each change (`RoomsDue`): its members are asked for all the same, and it is
+    /// called after them.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_chat_that_comes_with_many_rooms_at_once_has_its_name_too() {
         let create = || fake::state("m.room.create", "", json!({ "room_version": "10" }));
