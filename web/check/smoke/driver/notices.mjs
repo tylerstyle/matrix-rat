@@ -167,6 +167,14 @@ export const swWindowOrder = (page) =>
 // (`countReadyReplies`), or stop answering (`allowMuteProbes`, then `__muteNoticeProbes`).
 export async function openHeldTab(page, name, role, opts = {}) {
   const tab = await Page.open(name, null, 1280, 800, "dark", page.context, false);
+  try {
+    return { tab, held: await holdAtItsStart(tab, role, opts) };
+  } catch (error) {
+    await tab.close().catch(() => {});
+    throw error;
+  }
+}
+async function holdAtItsStart(tab, role, opts) {
   const holdRestoring = opts.holdRestoring === true;
   const countReadyReplies = opts.countReadyReplies === true;
   const allowMuteProbes = opts.allowMuteProbes === true;
@@ -241,7 +249,7 @@ export async function openHeldTab(page, name, role, opts = {}) {
     held = (await tab.eval("window.__holdingStartupLock === true").catch(() => false)) === true;
     if (!held) await sleep(50);
   }
-  return { tab, held };
+  return held;
 }
 
 // What a tab answers when the worker asks whether the session is its own.
