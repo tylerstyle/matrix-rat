@@ -26,6 +26,12 @@ impl<'a> Pill<'a> {
     }
 }
 
+/// How many rows buttons with these labels take in `room` columns, each in full.
+pub(super) fn rows_of(labels: &[&str], room: u16) -> u16 {
+    let places = button_rows(labels, room.into());
+    places.last().map_or(0, |(row, _)| row + 1)
+}
+
 /// Draws `pills` from the left on the rows of `area`, and returns the columns that are left
 /// beside the last of them.
 ///

@@ -44,6 +44,7 @@ mod search;
 mod sidebar;
 mod status;
 mod stickers;
+mod text_popup;
 mod threads;
 mod timeline;
 mod verify;

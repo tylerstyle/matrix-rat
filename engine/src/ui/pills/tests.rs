@@ -2,7 +2,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 
-use super::{Pill, pill_row, places};
+use super::{Pill, pill_row, places, rows_of};
 use crate::theme::{Role, Theme};
 use crate::ui::hit::{HitId, HitMap};
 
@@ -48,6 +48,9 @@ fn buttons_stand_apart_then_closer_then_are_cut() {
 
 #[test]
 fn buttons_take_the_rows_there_are_before_one_is_cut() {
+    assert_eq!(rows_of(&LABELS, 23), 1);
+    assert_eq!(rows_of(&LABELS, 22), 2);
+    assert_eq!(rows_of(&LABELS, 13), 3);
     assert_eq!(
         drawn(22, 2).0,
         [" Copy    Hide         ", " Clear                "]

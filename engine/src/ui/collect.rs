@@ -9,6 +9,8 @@ use ratatui::text::{Line, Span};
 
 use super::hit::HitId;
 use super::modal::{centered, popup};
+use super::pills::{Pill, pill_row, rows_of};
+use super::text_popup::{TextPopup, room_for_text, text_popup};
 use crate::app::App;
 use crate::app::collect::{
     ArchivePlace, ArchivePopup, ArchiveStage, CLICK_CLOSE, CLICK_COPY, CLICK_GO, CatchUpPopup,
@@ -17,7 +19,7 @@ use crate::app::collect::{
 use crate::collect::{Cut, Span as Stretch};
 use crate::files;
 use crate::matrix::{ARCHIVE_EVENTS, LAST_EVENTS};
-use crate::text::{sanitize_line, truncate, width, wrap_at_spaces};
+use crate::text::{sanitize_line, truncate, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 
 /// The popup's width, where the screen has it.
@@ -46,7 +48,13 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, which: &mut Popup) {
 
 /// The columns inside the border and its padding.
 fn room(area: Rect) -> usize {
-    WIDTH.min(area.width.saturating_sub(2)).saturating_sub(4) as usize
+    room_for_text(area, WIDTH).into()
+}
+
+/// The buttons of a stage, to be drawn.
+fn pills(buttons: Buttons) -> Vec<Pill<'static>> {
+    let pill = |(label, click): &(&'static str, u8)| Pill::new(label, HitId::Collect(*click));
+    buttons.iter().map(pill).collect()
 }
 
 /// `text` as lines of at most `room` columns in the colour of `role`.
@@ -179,9 +187,11 @@ fn draw_archive(frame: &mut Frame, app: &mut App, area: Rect, archive: &ArchiveP
             ("Enter close", CLOSE)
         }
     };
+    let labels: Vec<&str> = buttons.iter().map(|(label, _)| *label).collect();
+    let button_rows = rows_of(&labels, room as u16);
     let height = u16::try_from(rows.len())
         .unwrap_or(u16::MAX)
-        .saturating_add(4);
+        .saturating_add(3 + button_rows);
     let Some(rect) = centered(area, WIDTH, height) else {
         return;
     };
@@ -189,7 +199,9 @@ fn draw_archive(frame: &mut Frame, app: &mut App, area: Rect, archive: &ArchiveP
     if inner.width < 10 || inner.height == 0 {
         return;
     }
-    let shown = inner.height.saturating_sub(2) as usize;
+    // One row at least stays for the rest.
+    let button_rows = button_rows.min(inner.height.saturating_sub(2)).max(1);
+    let shown = inner.height.saturating_sub(1 + button_rows) as usize;
     for (n, (line, click)) in rows.into_iter().take(shown).enumerate() {
         let rect = Rect::new(inner.x, inner.y + n as u16, inner.width, 1);
         crate::ui::draw_line(frame.buffer_mut(), rect, &line);
@@ -197,7 +209,12 @@ fn draw_archive(frame: &mut Frame, app: &mut App, area: Rect, archive: &ArchiveP
             app.hits.add(rect, HitId::Collect(click));
         }
     }
-    draw_buttons(frame, app, &theme, inner, buttons);
+    let row = Rect {
+        y: inner.bottom() - button_rows,
+        height: button_rows,
+        ..inner
+    };
+    pill_row(frame, &mut app.hits, &theme, row, &pills(buttons));
 }
 
 fn draw_catch_up(frame: &mut Frame, app: &mut App, area: Rect, catch_up: &mut CatchUpPopup) {
@@ -315,35 +332,16 @@ fn draw_catch_up(frame: &mut Frame, app: &mut App, area: Rect, catch_up: &mut Ca
             ("Enter close", CLOSE)
         }
     };
-    let height = u16::try_from(head.len() + body.len())
-        .unwrap_or(u16::MAX)
-        .saturating_add(4);
-    let Some(rect) = centered(
-        area,
-        WIDTH,
-        height.min(area.height.saturating_sub(2).max(5)),
-    ) else {
-        return;
+    let lines = |rows: Vec<Row>| rows.into_iter().map(|(line, _)| line).collect();
+    let show = TextPopup {
+        width: WIDTH,
+        title: &title,
+        footer,
+        head: lines(head),
+        text: lines(body),
+        pills: pills(buttons),
     };
-    // The summary's rows: what the head and the buttons leave.
-    let page = (rect.height.saturating_sub(4) as usize)
-        .saturating_sub(head.len())
-        .max(1);
-    let title = catch_up.lines.drawn(page, body.len(), &title);
-    let inner = popup(frame, app, area, rect, &title, footer);
-    if inner.width < 10 || inner.height == 0 {
-        return;
-    }
-    let shown = inner.height.saturating_sub(2) as usize;
-    let body = body.into_iter().skip(catch_up.lines.scroll).take(page);
-    for (n, (line, _)) in head.into_iter().chain(body).take(shown).enumerate() {
-        crate::ui::draw_line(
-            frame.buffer_mut(),
-            Rect::new(inner.x, inner.y + n as u16, inner.width, 1),
-            &line,
-        );
-    }
-    draw_buttons(frame, app, &theme, inner, buttons);
+    text_popup(frame, app, area, &mut catch_up.lines, show);
 }
 
 /// What a summary is of: `messages` of what `of` says, by `program`; `cut`: there
@@ -389,29 +387,5 @@ fn summarised(messages: usize, cut: bool, of: Of, program: &str) -> String {
                 count(messages, "")
             )
         }
-    }
-}
-
-/// The buttons as clickable pills on the last row inside the popup.
-fn draw_buttons(frame: &mut Frame, app: &mut App, theme: &Theme, inner: Rect, buttons: Buttons) {
-    let mut x = inner.x;
-    let y = inner.bottom().saturating_sub(1);
-    for (label, click) in buttons {
-        let left = inner.right().saturating_sub(x);
-        let pill = (width(label) as u16).min(left);
-        if pill == 0 {
-            break;
-        }
-        let rect = Rect::new(x, y, pill, 1);
-        let id = HitId::Collect(*click);
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(label, pill as usize),
-                theme.style(Role::Pill),
-            )),
-            rect,
-        );
-        app.hits.add(rect, id);
-        x = x.saturating_add(pill + 2);
     }
 }
