@@ -33,6 +33,7 @@ use super::safety::IgnoredSet;
 use crate::agent::proto::{self, Page};
 use crate::logsafe;
 use crate::picture_metadata::Metadata;
+use crate::reply_guard::run_or_reply_on_panic;
 use crate::rt::{AbortHandle, JoinHandle, JoinSet};
 
 mod commands;
@@ -59,6 +60,9 @@ use watching::{spawn_guarded_watch, watch_room};
 pub const MAX_WATCHED: usize = 16;
 /// Sends and reads running at once.
 const MAX_TASKS: usize = 64;
+/// Told for a request whose task panicked. How far it had come, nobody can say.
+const STOPPED: &str = "the request stopped unexpectedly; for a send, the message may or may not \
+                       have been sent";
 
 /// Lives as long as a session.
 pub struct Agent {
@@ -270,9 +274,9 @@ impl Agent {
     }
 
     /// Runs `work` in a task of its own and tells how it ended as `event` makes it: every
-    /// request that is answered goes through here. It does not begin if too much is running, or
-    /// if `work` says why it cannot; then that is told at once, and `None` comes back. `what`: a
-    /// word for the log.
+    /// request that is answered goes through here, and is answered also if `work` panics. It does
+    /// not begin if too much is running, or if `work` says why it cannot; then that is told at
+    /// once, and `None` comes back. `what`: a word for the log.
     fn run<T: Send + 'static>(
         &mut self,
         request: u64,
@@ -293,14 +297,25 @@ impl Agent {
             }
         };
         let events = self.events.clone();
-        Some(self.tasks.spawn(async move {
+        let answers = events.clone();
+        let work = async move {
             let result = work.await;
             if let Err(err) = &result {
                 tracing::warn!(what, why = %logsafe::kind_any(err), "agent: a request failed");
             }
             let result = result.map_err(|err| format!("{err:#}"));
+            let _ = answers.send(MatrixEvent::Agent(event(request, result)));
+        };
+        // Without an answer the client waits out its whole time, and `serve` counts the request
+        // and keeps the place of its file for as long.
+        let stopped = move || {
+            let result = Err(STOPPED.to_owned());
             let _ = events.send(MatrixEvent::Agent(event(request, result)));
-        }))
+        };
+        Some(
+            self.tasks
+                .spawn(run_or_reply_on_panic("agent::run", work, stopped)),
+        )
     }
 
     fn watch(&mut self, room_id: String) {

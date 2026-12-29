@@ -136,6 +136,27 @@ async fn a_request_that_cannot_begin_is_told_why() {
     assert!(agent.tasks.is_empty());
 }
 
+/// Whoever asked hears of a panic at once, and not only that no answer came in time.
+#[tokio::test]
+async fn a_request_that_panics_is_answered_all_the_same() {
+    let client = Server::default().client().await;
+    let (mut agent, mut events) = agent_of(client, &LeftRooms::default());
+    let work = async { panic!("synthetic panic of a request") };
+    let begun = agent.run::<String>(5, "send", Ok(work), super::super::sent);
+    assert!(begun.is_some());
+    let told = tokio::time::timeout(Duration::from_secs(5), next(&mut events)).await;
+    assert_eq!(
+        failure(told.expect("an answer")),
+        (
+            "sent",
+            5,
+            "the request stopped unexpectedly; for a send, the message may or may not have been \
+             sent"
+                .to_owned()
+        )
+    );
+}
+
 /// Looking for a file, sending and fetching one can be stopped, and then nothing is told of it:
 /// whoever asked has gone. With all else, what the client gives up goes on.
 #[tokio::test]
