@@ -232,6 +232,7 @@ pub mod engine {
     pub use crate::matrix::{
         MatrixEvent, MatrixHandle, Notice, SecretStoreMode, SyncStatus, WorkerOptions, spawn_with,
     };
+    pub use crate::shell::event_batch::{BatchLimits, EventBatch, WorkerStop};
     pub use crate::shell::held_events::HeldEvents;
     pub use crate::upload::{
         MAX_VIDEO_THUMBNAIL_BYTES, SmallVersionBox, SmallVersionProbe,
@@ -257,7 +258,7 @@ pub mod engine {
         Support as PushSupport,
     };
     // The app's clock, and the timers its shell waits with: a tick for
-    // `App::on_tick`, the debounce deadlines it gives (`App::search_debounce_deadline`),
+    // `App::on_tick`, the searches that wait for a pause in typing (`App::search_deadline`),
     // and bounded waits such as service worker readiness.
     #[cfg(target_family = "wasm")]
     pub use crate::rt::yield_turn;
