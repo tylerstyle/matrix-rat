@@ -103,28 +103,38 @@ impl About {
             | Confirm::RemoveFromSpace(_)
             | Confirm::RemoveChild(_) => true,
         };
-        match (self, app.modal.as_ref()) {
-            (Self::Entry(run), Some(Modal::Menu(menu))) => menu.run_at(menu.selected) == Some(*run),
-            (Self::Logout, Some(Modal::Settings(menu))) => menu.current() == Setting::Logout,
-            (Self::Row(question), Some(Modal::RoomInfo(info))) => {
-                holds(question) && info.question_stands(question)
+        let window = app.modal.as_ref();
+        match self {
+            Self::Entry(run) => matches!(window, Some(Modal::Menu(menu))
+                if menu.run_at(menu.selected) == Some(*run)),
+            Self::Logout => matches!(window, Some(Modal::Settings(menu))
+                if menu.current() == Setting::Logout),
+            Self::LogoutAtLogin => {
+                matches!(window, Some(Modal::Login(_))) && app.login_has_logout()
             }
-            (Self::Row(question), Some(Modal::UserInfo(popup))) => {
-                let ctx = app.user_info_ctx(&popup.user_id);
-                holds(question) && popup.question_stands(question, &ctx)
+            Self::Row(question) => {
+                holds(question)
+                    && match window {
+                        Some(Modal::RoomInfo(info)) => info.question_stands(question),
+                        Some(Modal::UserInfo(popup)) => {
+                            let ctx = app.user_info_ctx(&popup.user_id);
+                            popup.question_stands(question, &ctx)
+                        }
+                        _ => false,
+                    }
             }
-            (Self::Address(address), Some(Modal::RoomInfo(info))) => info.may_delete(address),
-            (Self::LastAdmin { .. } | Self::Raise { .. }, Some(Modal::RoomInfo(info))) => {
-                info.busy.is_none() && role(&info.on_top)
+            Self::Address(address) => {
+                matches!(window, Some(Modal::RoomInfo(info)) if info.may_delete(address))
             }
-            (Self::LastAdmin { .. } | Self::Raise { .. }, Some(Modal::UserInfo(popup))) => {
-                popup.busy.is_none() && role(&popup.on_top)
+            Self::LastAdmin { .. } | Self::Raise { .. } => match window {
+                Some(Modal::RoomInfo(info)) => info.busy.is_none() && role(&info.on_top),
+                Some(Modal::UserInfo(popup)) => popup.busy.is_none() && role(&popup.on_top),
+                _ => false,
+            },
+            Self::Keyword(word) => {
+                matches!(window, Some(Modal::Keywords(popup)) if popup.question_stands(word))
             }
-            (Self::Keyword(word), Some(Modal::Keywords(popup))) => popup.question_stands(word),
-            (Self::Message, Some(Modal::New(_))) => app.message_written(),
-            (Self::LogoutAtLogin, Some(Modal::Login(_))) => app.login_has_logout(),
-            // Not in the window that is open.
-            _ => false,
+            Self::Message => matches!(window, Some(Modal::New(_))) && app.message_written(),
         }
     }
 }

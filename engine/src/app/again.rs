@@ -22,7 +22,7 @@ use crate::input::{
 };
 use crate::manage::{
     Click, Confirm, InfoPopup, InfoRow, NewPopup, OnTop, RoleChooser, RoomSetting, SettingSubview,
-    Stage,
+    SpaceRef, Stage,
 };
 use crate::matrix::{
     BackupStatus, DeviceTrust, DevicesCmd, DevicesEvent, EmoteCatalog, EmotePack, Identity,
@@ -2627,7 +2627,11 @@ fn asking_rows() -> Vec<(&'static str, Screen, KeyEvent)> {
 /// said to be held.
 #[test]
 fn a_key_that_is_held_down_on_a_row_asks_and_does_not_answer() {
-    for (what, mut screen, key) in asking_rows() {
+    for (what, mut screen, key) in everything_that_asks() {
+        // (To Enter it does not come at all: see the tests of that.)
+        if key.code == KeyCode::Enter {
+            continue;
+        }
         let clock = GivenClock::start();
         screen.sent();
         screen.app.on_event(InputEvent::Key(key));
@@ -2635,7 +2639,11 @@ fn a_key_that_is_held_down_on_a_row_asks_and_does_not_answer() {
         let kind = KeyEventKind::Repeat;
         hold(&mut screen, &clock, KeyEvent { kind, ..key });
         let sent = screen.sent();
-        assert!(sent.is_empty(), "{what}: {sent:?}");
+        assert!(
+            sent.is_empty(),
+            "{what}: the key that asked goes on to answer while it is held. Name it in \
+             `key_answers` in engine/src/app/held.rs. {sent:?}"
+        );
         screen.app.on_event(InputEvent::Key(key));
         let sent = screen.sent();
         assert_eq!(sent.len(), 1, "{what}: {sent:?}\n{}", screen.text());
@@ -2727,9 +2735,31 @@ fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
             popup.reveal = true;
         })
     };
+    let out_of_its_space = Screen::open(SIZE, "extra: room info populated", |app| {
+        let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+            panic!("room info");
+        };
+        info.set_space_context(
+            Some(SpaceRef {
+                id: "!work:example.org".into(),
+                name: "Work".into(),
+                can_edit: true,
+            }),
+            false,
+        );
+        info.select(InfoRow::RemoveFromSpace);
+        info.reveal = true;
+    });
+    let mut not_ignored_any_more = user_info(UserAction::IgnoreToggle, None);
+    let bob = "@bob:example.org".to_owned();
+    let is_ignored = MatrixEvent::IgnoredUsers(vec![bob]);
+    not_ignored_any_more.app.on_matrix(is_ignored);
+    not_ignored_any_more.draw();
     let mut all = asking_rows();
     all.retain(|(what, ..)| *what != "a keyword");
     all.extend([
+        ("a room out of its space", out_of_its_space, enter),
+        ("not ignored any more, in user info", not_ignored_any_more, enter),
         ("leaving", room_info(InfoRow::Leave, None), enter),
         (
             "the last admin",
@@ -2893,7 +2923,7 @@ fn a_list_key_takes_a_question_about_people_back_also_where_the_list_ends() {
             assert!(sent.is_empty(), "{what}: {code:?}: {sent:?}");
         }
     }
-    assert_eq!(seen, 18);
+    assert_eq!(seen, 20);
 }
 
 /// There is one question: what else is pressed at the same row asks its own, or opens a page.
@@ -5333,3 +5363,5 @@ fn the_enter_that_runs_an_upload_does_not_send_the_file_while_it_is_down() {
         }
     }
 }
+
+mod every_kind;
