@@ -28,7 +28,7 @@ const PALETTE: &str = "palette";
 /// What the terminal says after the connection, in this order; a crash only where it takes
 /// nothing else its room. What plays, what is sent and who mentions the user is not said here:
 /// the hints, the messages and the room list do.
-const THINGS: [Thing; 5] = [
+pub(super) const THINGS: [Thing; 5] = [
     Thing::Recording,
     Thing::DoNotDisturb,
     Thing::Reminder,
