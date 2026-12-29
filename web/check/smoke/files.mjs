@@ -13,7 +13,7 @@ import { createRoom, download, newestEvents } from "./driver/server.mjs";
 import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
 import { attachFiles, openRoomOn } from "./driver/chat.mjs";
 
-// --- 5a-5d. Pictures without their metadata (SMOKE_ONLY=picture-metadata) -----------
+// --- Pictures without their metadata (SMOKE_ONLY=picture-metadata) -------------------
 
 // With "Remove picture metadata" on, a photo leaves the page without its place, its camera
 // and what follows the picture (a motion photo's video), still turned the way it was and
@@ -245,7 +245,7 @@ export async function pictureMetadata() {
   }
 }
 
-// --- 6. Files in the shell (step 16): picker, drop, paste, too-large, download -------
+// --- Files in the shell: picker, drop, paste, too-large, download --------------------
 
 export async function files() {
   const page = await Page.open("files", demoUrl);
@@ -282,7 +282,7 @@ export async function files() {
   const avatarPath = join(fixturesDir, "avatar.png");
   const hugePath = join(fixturesDir, "huge.bin");
 
-  // 6a. Clicking the paperclip opens the hidden file picker inside the gesture;
+  // Clicking the paperclip opens the hidden file picker inside the gesture;
   // DOM.setFileInputFiles attaches multiple files to the composer.
   const clip = await page.find("📎");
   const chooser1P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
@@ -315,7 +315,7 @@ export async function files() {
   ));
   ok("file picker: picking the same file a second time still attaches it", repicked);
 
-  // 6b. Cancelling the picker leaves the app and existing chips untouched, and the picker
+  // Cancelling the picker leaves the app and existing chips untouched, and the picker
   // opens cleanly again afterwards.
   const beforeCancel = await page.text();
   const pickerAgain = await attachFiles(page, []);
@@ -373,7 +373,7 @@ export async function files() {
   await page.key("Backspace", "Backspace", 8);
   await page.waitGone("✕", 5000);
 
-  // 6c. Avatar picker: opens with accept="image/*" and multiple=false inside the gesture.
+  // Avatar picker: opens with accept="image/*" and multiple=false inside the gesture.
   await page.key("F2", "F2", 113);
   const profileRow = (await page.waitText("Profile")) ? await page.find("Profile") : null;
   if (profileRow) await page.click(profileRow[0], profileRow[1]);
@@ -396,7 +396,7 @@ export async function files() {
   await page.key("Escape", "Escape", 27);
   await page.waitGone("Avatar file");
 
-  // 6d. Drag and drop: a dropped link (`text/uri-list`) is prevented and ignored (the
+  // Drag and drop: a dropped link (`text/uri-list`) is prevented and ignored (the
   // page stays where it was, nothing attached or pasted); a dropped file sets
   // dropEffect="copy", is prevented, and attaches as a chip in the composer.
   const uriDropResult = await page.eval(`(() => {
@@ -460,8 +460,8 @@ export async function files() {
       dropResult.dropEffects.includes("copy") && dropResult.dropPrevented,
     JSON.stringify(dropResult));
 
-  // 6e. Paste: text-only paste goes to the composer (step 13); a paste carrying a file
-  // (even with accompanying text/plain) attaches only the file as a chip (step 16).
+  // Paste: text-only paste goes to the composer; a paste carrying a file
+  // (even with accompanying text/plain) attaches only the file as a chip.
   const textPastePrevented = await page.eval(`(() => {
     const textDt = new DataTransfer();
     textDt.setData('text/plain', 'plain-pasted-text');
@@ -490,7 +490,7 @@ export async function files() {
     textPasted && textPastePrevented && pastedShown && filePastePrevented && !leakedText,
     `text=${textPasted}, file=${pastedShown}, leakedText=${leakedText}`);
 
-  // 6f. Too-large file (huge.bin, 105,000,000 bytes, just over the 100 MiB the browser
+  // Too-large file (huge.bin, 105,000,000 bytes, just over the 100 MiB the browser
   // sends of one file since 1.6, which a refusal writes as 104 MB): named in UI as too large,
   // NEVER read (0 arrayBuffer calls).
   await page.eval("window.__reads = []");

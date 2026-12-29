@@ -153,7 +153,7 @@ const isWritten = (screen, said) => {
   return below !== undefined && below.includes(said) && !above.includes(said);
 };
 
-// --- 9b. A tab that the browser froze, and that wakes: it runs on, it loads again, or it has stopped ---
+// --- A tab that the browser froze, and that wakes: it runs on, it loads again, or it has stopped ---
 export async function wake() {
   const run = Math.random().toString(36).slice(2, 8);
   const password = `wake-${run}-pass`;
@@ -408,7 +408,7 @@ export async function wake() {
   }
 }
 
-// --- 10. Opt-in (SMOKE_ONLY=store-race, or store-race-<moment> for one): a tab that wakes, and the account in the store ---
+// --- Opt-in (SMOKE_ONLY=store-race, or store-race-<moment> for one): a tab that wakes, and the account in the store ---
 // Tab A is frozen while it handles a sync's answer; tab B takes the session over, moves
 // the account on (a one-time key is claimed, so it uploads a new one) and is closed; A
 // wakes. Whether A then writes its older account over B's shows in the bytes of the
@@ -518,7 +518,7 @@ export async function storeRace() {
   }
 }
 
-// --- 11. Opt-in (SMOKE_ONLY=wake-count, or wake-count-<case> for one): what the gate at the database has to refuse ---
+// --- Opt-in (SMOKE_ONLY=wake-count, or wake-count-<case> for one): what the gate at the database has to refuse ---
 // The page's gate shuts the databases to writing while the page is frozen and until it knows,
 // awake again, that the session is still its own (`on_resume`). A write refused then costs a
 // reload. This counts, on a page nobody takes the session from, how often that is: the page's
@@ -812,7 +812,7 @@ export async function wakeCount() {
   await leaveAndLogOut(sender.access_token);
 }
 
-// --- 12. Opt-in (SMOKE_ONLY=wake-again, wake-again-sync or wake-again-send): what a reload after a refused write keeps ---
+// --- Opt-in (SMOKE_ONLY=wake-again, wake-again-sync or wake-again-send): what a reload after a refused write keeps ---
 // A page in an encrypted room is frozen in the middle of its work, by a script that stays at
 // the chosen place until the order to freeze is there. After waking, its worker lock comes
 // back 0.4 s late, as on a slow device: the work goes on before the page is known to be the

@@ -15,7 +15,7 @@ import { switchToRoom } from "./driver/chat.mjs";
 import { sessionNotifications } from "./session-notifications.mjs";
 import { sessionRooms } from "./session-rooms.mjs";
 
-// --- 5. The session: login, reload, soft logout, logout ------------------------------
+// --- The session: login, reload, soft logout, logout ---------------------------------
 
 export async function session() {
   const page = await Page.open("session", sessionUrl);
@@ -66,7 +66,7 @@ export async function session() {
   await sleep(3000);
   await page.screenshot("9-restored.png");
 
-  // Offline (step 17's worker with step 11's session): the worker keeps the build's files,
+  // Offline: the worker keeps the build's files,
   // the stores keep the rooms: a reload with no network starts the session and lists them.
   const ACTIVE = `navigator.serviceWorker.getRegistration().then((r) => r?.active?.state ?? null)`;
   let workerActive = null;
@@ -111,7 +111,7 @@ export async function session() {
 
   await sessionNotifications({ page, synced });
 
-  // Task 193 live session checks: no "● synced" on bottom bar, Settings Connection shows
+  // The bars of a live session: no "● synced" on bottom bar, Settings Connection shows
   // "● synced", and live @2 across 2 rooms jumps through both on phone.
   {
     const sess = await page.eval(read);
@@ -478,7 +478,7 @@ export async function session() {
     renewed.r?.device === record?.device && renewed.r?.store === record?.store &&
     !renewed.r?.soft_logout && !!renewed.r?.tokens?.access && renewed.p === passphrase);
 
-  // Fix 5 (Report E): /goto YYYY-MM-DD on live Continuwuity via /messages fallback.
+  // /goto YYYY-MM-DD on live Continuwuity via /messages fallback.
   await switchToRoom(page, "Test Lounge");
   await page.key("3", "Digit3", 51, 1); // Alt-3 focus composer
   await sleep(100);
@@ -556,7 +556,7 @@ export async function session() {
   ok("the next start deleted every IndexedDB database of the account", left.length === 0, `${left.length} left`);
   await page.screenshot("9-logged-out.png");
 
-  // Task 163 item 1 (smoke): a planted mr.homeserver with control characters is refused
+  // A planted mr.homeserver with control characters is refused
   // (falls back to matrix.org), and logging in by typing a bare server name (resolved via
   // .well-known to the local homeserver) remembers and prefills that exact bare name after
   // reload and logout (never the resolved client.homeserver() URL).

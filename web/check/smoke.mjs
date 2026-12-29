@@ -7,14 +7,16 @@
 // second page in the same context checks that one page at a time runs the session.
 // Prints only steps, results and the page's console lines (which name kinds only).
 //
-// The session (part 5) runs only with a session page URL: the page served with a proxy
+// The session runs only with a session page URL: the page served with a proxy
 // to the dev homeserver at its own origin (`trunk serve`, web/Trunk.toml), on whose
 // test account it logs in.
 //
 // Below are the parts in the order they run, each a function of a file in check/smoke/. What they
 // drive the browser with is in check/smoke/driver/. SMOKE_ONLY=<part[,part...]> runs some of them.
 
-import { fixturesDir, info, oauthHomeserver, only, part, results, sessionUrl, watch } from "./smoke/driver/run.mjs";
+import {
+  fixturesDir, oauthHomeserver, part, partByName, partWith, results, sessionUrl, watch,
+} from "./smoke/driver/run.mjs";
 import { checkPathSanitizer } from "./smoke/driver/network.mjs";
 import { connect, disconnect } from "./smoke/driver/devtools.mjs";
 import { leftovers, leftoversLive, plain } from "./smoke/start.mjs";
@@ -42,6 +44,9 @@ import { againRuns, raceRuns, storeRace, wake, wakeAgain, wakeCount, wakeRuns } 
 import { phoneLive } from "./smoke/phone-live.mjs";
 import { firstRoom, newChat } from "./smoke/chats.mjs";
 import { wholeRun } from "./smoke/whole-run.mjs";
+
+// A part that logs in: it needs the session page.
+const live = (name) => partWith("a session page URL", sessionUrl, name);
 
 watch("the check's start");
 checkPathSanitizer();
@@ -90,64 +95,49 @@ if (part("framed")) await framed();
 if (part("scheme")) await scheme();
 
 // One login: reload, offline start, notifications, a second tab, soft logout, rooms, logout.
-if (sessionUrl && part("session")) await session();
-else if (part("session")) info("the session (part 5) needs a session page URL: skipped");
+if (live("session")) await session();
 
-// A login on the page of a real account service, with SMOKE_OAUTH_HOMESERVER.
-if (oauthHomeserver && part("oauth")) await oauth();
-else if (oauthHomeserver === "" && only?.has("oauth")) info("the OAuth part needs SMOKE_OAUTH_HOMESERVER (check/oauth-servers.sh): skipped");
+// A login on the page of a real account service.
+if (partWith("SMOKE_OAUTH_HOMESERVER (check/oauth-servers.sh)", oauthHomeserver, "oauth")) await oauth();
 
 // What a test build left of a login is logged out at the server too.
-if (sessionUrl && part("leftovers-live")) await leftoversLive();
-else if (part("leftovers-live")) info("test build leftovers (part 5a) needs a session page URL: skipped");
+if (live("leftovers-live")) await leftoversLive();
 
 // Several logins of one account: the newest stays, the others go after 30 days.
-if (sessionUrl && part("old-logins")) await oldLogins();
-else if (part("old-logins")) info("old-logins needs a session page URL: skipped");
+if (live("old-logins")) await oldLogins();
 
 // The small pictures of people and rooms.
-if (sessionUrl && part("avatars")) await avatars();
-else if (part("avatars")) info("the avatars check (part 5a-2) needs a session page URL: skipped");
+if (live("avatars")) await avatars();
 
 // Pictures from the server: drawn, zoomed, turned the right way, refused when broken or too large.
-if (sessionUrl && part("decode")) await decode();
-else if (part("decode")) info("the browser decode check (part 5a-3) needs a session page URL: skipped");
+if (live("decode")) await decode();
 
 // Voice and audio messages play in the page.
-if (sessionUrl && part("playback")) await playback();
-else if (part("playback")) info("the browser playback check (part 5a-4) needs a session page URL: skipped");
+if (live("playback")) await playback();
 
 // A video that is sent gets its size and a picture that stands for it.
-if (sessionUrl && part("video-poster")) await videoPoster();
-else if (part("video-poster")) info("the browser video-poster check (part 5a-5) needs a session page URL: skipped");
+if (live("video-poster")) await videoPoster();
 
 // Sending large files hardly grows the app's memory.
-if (sessionUrl && part("send-memory")) await sendMemory();
-else if (part("send-memory")) info("the send-memory check (part 5a-5b) needs a session page URL: skipped");
+if (live("send-memory")) await sendMemory();
 
 // A file over 20 MB is read, encrypted and sent in slices.
-if (sessionUrl && part("big-upload")) await bigUpload();
-else if (part("big-upload")) info("the big-upload check (part 5a-5c) needs a session page URL: skipped");
+if (live("big-upload")) await bigUpload();
 
 // A file that is saved or played passes the app in pieces, and is checked.
-if (sessionUrl && part("download-memory")) await downloadMemory();
-else if (part("download-memory")) info("the download-memory check (part 5a-5c2) needs a session page URL: skipped");
+if (live("download-memory")) await downloadMemory();
 
 // A photo leaves without its place and its camera.
-if (sessionUrl && part("picture-metadata")) await pictureMetadata();
-else if (part("picture-metadata")) info("the picture-metadata check (part 5a-5d) needs a session page URL: skipped");
+if (live("picture-metadata")) await pictureMetadata();
 
 // Videos play over the app.
-if (sessionUrl && part("video")) await video();
-else if (part("video")) info("the browser video check (part 5a-6) needs a session page URL: skipped");
+if (live("video")) await video();
 
 // Emoji that are pictures, from a room's own pack.
-if (sessionUrl && part("emoji-web")) await emojiWeb();
-else if (part("emoji-web")) info("the custom emoji web check (part 5a-6b) needs a session page URL: skipped");
+if (live("emoji-web")) await emojiWeb();
 
 // Recording a voice message, and sending it.
-if (sessionUrl && part("voice")) await voice();
-else if (part("voice")) info("the browser voice check (part 5a-7) needs a session page URL: skipped");
+if (live("voice")) await voice();
 
 // The browser's answer about notifications, and copying where it cannot or will not.
 if (part("links")) await notificationsAllowed();
@@ -156,8 +146,7 @@ if (part("links")) await noClipboard();
 if (part("links")) await refusedCopy();
 
 // Files: chosen, dropped, pasted, too large, saved.
-if (fixturesDir && part("files")) await files();
-else if (part("files")) info("the files check (part 6) needs SMOKE_FIXTURES: skipped");
+if (partWith("SMOKE_FIXTURES", fixturesDir, "files")) await files();
 
 // Notifications while the app is closed.
 if (part("push")) await push();
@@ -166,50 +155,43 @@ if (part("push")) await push();
 if (part("worker")) await worker();
 
 // A lost encryption session between two devices heals with the next message.
-if (sessionUrl && part("olm-unwedge")) await olmUnwedge();
-else if (part("olm-unwedge")) info("the Olm unwedge check (part 5d) needs a session page URL: skipped");
+if (live("olm-unwedge")) await olmUnwedge();
 
 // A crash shows its window and keeps a note for the next start.
 if (part("crash-note")) await crashNote();
 
 // The same with a real panic: only by name, and with a page built for it (smoke.sh).
-if (only?.has("crash-note-panic")) await crashNotePanic();
+if (partByName("crash-note-panic")) await crashNotePanic();
 
 // What a tab that crashed or froze lets go of, so that another can start.
 if (part("browser-crash-safety")) await browserCrashSafety();
 
 // The end of a session: a freeze, a logout, and what the other tabs do.
-if (sessionUrl && part("session-end")) await sessionEnd();
-else if (part("session-end")) info("session-end needs a session page URL: skipped");
+if (live("session-end")) await sessionEnd();
 
 // A tab that the browser froze, and that wakes.
-if (sessionUrl && part("wake")) await wake();
-else if (part("wake")) info("the wake check (part 9b) needs a session page URL: skipped");
+if (live("wake")) await wake();
 
-// Only by name: whether a tab that wakes writes its older account over the newer one.
+// Only by name (store-race, store-race-ungated): whether a tab that wakes writes its older account over the newer one.
 if (sessionUrl && raceRuns.length > 0) await storeRace();
 
-// Only by name: how often a tab that wakes would have a write refused.
+// Only by name (wake-count): how often a tab that wakes would have a write refused.
 if (sessionUrl && wakeRuns.some((names) => names.length > 0)) await wakeCount();
 
-// Only by name: what a reload after a refused write keeps.
+// Only by name (wake-again): what a reload after a refused write keeps.
 if (sessionUrl && againRuns.length > 0) await wakeAgain();
 
 // A phone with real accounts: login, find, emoji, sessions, verification.
-if (sessionUrl && part("phone-live")) await phoneLive();
-else if (part("phone-live")) info("the phone live check needs a session page URL: skipped");
+if (live("phone-live")) await phoneLive();
 
 // A new chat, and what is typed while the server still makes it.
-if (sessionUrl && part("new-chat")) await newChat();
-else if (part("new-chat")) info("the new chat check needs a session page URL: skipped");
+if (live("new-chat")) await newChat();
 
 // The room that is open after a login.
-if (sessionUrl && part("first-room")) await firstRoom();
-else if (part("first-room")) info("the first room check needs a session page URL: skipped");
+if (live("first-room")) await firstRoom();
 
 // A key that is held down acts once.
-if (sessionUrl && part("held-keys")) await heldKeys();
-else if (part("held-keys")) info("the held keys check needs a session page URL: skipped");
+if (live("held-keys")) await heldKeys();
 
 // The whole run: no error on the console, no request that failed without a reason, nothing private in either.
 await wholeRun();

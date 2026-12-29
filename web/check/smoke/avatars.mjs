@@ -8,7 +8,7 @@ import { ask, createRoom, joinRoom, sendMessage, upload } from "./driver/server.
 import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
 import { borderedPng } from "./driver/images.mjs";
 
-// --- 5a-2. Browser picture avatars (Task 130): live dev homeserver ------------------
+// --- Browser picture avatars: live dev homeserver ------------------------------------
 
 export async function avatars() {
   // What a room is made with to have a picture from its start.
@@ -20,7 +20,7 @@ export async function avatars() {
   let prevBobAvatar = null;
   let prevDirect = null;
   let dirRoomId = null;
-  let l4Alias = null;
+  let pillAlias = null;
   const createdRooms = [];
   const avPage = await Page.open("avatars", sessionUrl, 1280, 800, "dark");
   await avPage.cmd("Emulation.setDeviceMetricsOverride", {
@@ -118,26 +118,26 @@ export async function avatars() {
     }
 
     // Create a room with a unique random alias (`#g<6 base36>:localhost`) and matching name
-    // (so room completion keeps secondary empty -> 24-col popup width) for the L4 phone
-    // partial-overlap check; retry once on `M_ROOM_IN_USE`.
+    // (so room completion keeps secondary empty -> 24-col popup width) for the
+    // completion popup that covers half of a picture on a phone; retry once on `M_ROOM_IN_USE`.
     const randomBase36 = () => Math.random().toString(36).slice(2, 8).padEnd(6, "0");
-    let l4Local = `g${randomBase36()}`;
-    let l4Room = await ask("POST", "createRoom", bobToken, {
-      name: `#${l4Local}:localhost`,
+    let aliasLocal = `g${randomBase36()}`;
+    let pillRoom = await ask("POST", "createRoom", bobToken, {
+      name: `#${aliasLocal}:localhost`,
       preset: "private_chat",
-      room_alias_name: l4Local,
+      room_alias_name: aliasLocal,
     });
-    if (l4Room.json?.errcode === "M_ROOM_IN_USE") {
-      l4Local = `g${randomBase36()}`;
-      l4Room = await ask("POST", "createRoom", bobToken, {
-        name: `#${l4Local}:localhost`,
+    if (pillRoom.json?.errcode === "M_ROOM_IN_USE") {
+      aliasLocal = `g${randomBase36()}`;
+      pillRoom = await ask("POST", "createRoom", bobToken, {
+        name: `#${aliasLocal}:localhost`,
         preset: "private_chat",
-        room_alias_name: l4Local,
+        room_alias_name: aliasLocal,
       });
     }
-    if (l4Room.json?.room_id) {
-      createdRooms.push(l4Room.json.room_id);
-      l4Alias = `#${l4Local}:localhost`;
+    if (pillRoom.json?.room_id) {
+      createdRooms.push(pillRoom.json.room_id);
+      pillAlias = `#${aliasLocal}:localhost`;
     }
 
     // Create "Avatar Room" (as bob alone) with room avatar + one image message (for viewer
@@ -468,7 +468,7 @@ export async function avatars() {
     await scrollToTargetRooms(true);
     await sleep(150);
 
-    // L1: Theme change to `terminal` (room_active uses REVERSED without bg): verify the open
+    // Theme change to `terminal` (room_active uses REVERSED without bg): verify the open
     // room's cleared avatar cells share the exact same blue effective background as the row's
     // reversed gap cell (no page-dark square behind rounded corners).
     const runPalette = async (query) => {
@@ -575,7 +575,7 @@ export async function avatars() {
       await sleep(100);
     }
     await avPage.screenshot("14-avatars-profile-modal.png");
-    // R3-9 / U-N2 wasm wiring: dropping two image files on an open avatar picker refuses
+    // Dropping two image files on an open avatar picker refuses
     // multi-file picks BEFORE calling `File.prototype.arrayBuffer` (`reads === 0`).
     await avPage.eval(`(() => {
       window.__avMultiDropReads = 0;
@@ -843,7 +843,7 @@ export async function avatars() {
     // One-pane phone layout (390x700 coarse pointer):
     //   1. Rooms bar (the "☰ Rooms" row) renders unread DM avatar aligned within 1 px.
     //   2. Invisible `#field.mr-field-overlay` sits over composer cells within 1 px inside `#term-wrap`.
-    //   3. L4: 2-line draft completion popup over composer's own-profile pill occludes its canvas
+    //   3. 2-line draft completion popup over composer's own-profile pill occludes its canvas
     //      cleanly (and restores it once dismissed).
     //   4. One-pane Rooms list renders phone sidebar avatars aligned within 1 px.
     if (dmRoomId) {
@@ -948,8 +948,8 @@ export async function avatars() {
       !!phoneChat?.ok && phoneChat.fieldOverlay && closeRect(phoneChat.fieldRect, phoneChat.fieldTile),
       `overlay=${phoneChat?.fieldOverlay}, field=${JSON.stringify(phoneChat?.fieldRect)}, tile=${JSON.stringify(phoneChat?.fieldTile)}`);
 
-    // L4 (3.2b phone + narrow fine-pointer):
-    //   1) On phone with 3.2b key bar active, a 2-line draft's completion popup sits ABOVE
+    // The completion popup over the own picture beside the message box:
+    //   1) On a phone with the key bar, a 2-line draft's completion popup sits ABOVE
     //      the top inert margin row so it never occludes the key bar or composer own-profile pill.
     //   2) In narrow one-pane view without a key bar (fine pointer), the 24-col Rooms
     //      completion popup sits on the composer border and partially straddles the 2-cell
@@ -976,12 +976,12 @@ export async function avatars() {
     await avPage.clearField();
     await sleep(100);
 
-    // Narrow one-pane fine-pointer check for L4 partial overlap occlusion over ownPill:
-    let l4Width = 390;
+    // One narrow pane and a mouse: the popup covers a part of the own picture.
+    let narrowWidth = 390;
     if (phoneChat?.ownPillCol >= 0 && phoneChat.ownPillCol < 25) {
-      l4Width = Math.min(500, 390 + (26 - phoneChat.ownPillCol) * 10);
+      narrowWidth = Math.min(500, 390 + (26 - phoneChat.ownPillCol) * 10);
     }
-    const setupL4Viewport = async (widthPx) => {
+    const setUpPillViewport = async (widthPx) => {
       await avPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
       await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: widthPx, height: 700, deviceScaleFactor: 2, mobile: false });
       await sleep(250);
@@ -993,33 +993,33 @@ export async function avatars() {
       }
       return chat;
     };
-    let l4PhoneChat = await setupL4Viewport(l4Width);
-    let l4Check = null;
+    let pillPhoneChat = await setUpPillViewport(narrowWidth);
+    let pillCheck = null;
     const makePadCandidates = (pillCol, popupW) => {
       const base = pillCol >= 0 ? Math.max(0, pillCol - popupW) : 0;
       return [...new Set([base, Math.max(0, base - 1), base + 1, Math.max(0, base - 2), base + 2])];
     };
-    const makeL4Prefix = (pad) => (pad <= 0 ? "" : "a".repeat(pad - 1) + " ");
+    const makePrefix = (pad) => (pad <= 0 ? "" : "a".repeat(pad - 1) + " ");
     const triedPads = new Set();
-    const padQueue = makePadCandidates(l4PhoneChat?.ownPillCol ?? -1, 24);
+    const padQueue = makePadCandidates(pillPhoneChat?.ownPillCol ?? -1, 24);
     let resizedForWidePopup = false;
-    let l4Attempts = 0;
-    while (padQueue.length > 0 && l4Attempts < 12) {
+    let aliasAttempts = 0;
+    while (padQueue.length > 0 && aliasAttempts < 12) {
       const pad = padQueue.shift();
       if (triedPads.has(pad)) continue;
       triedPads.add(pad);
-      if (l4Attempts > 0) {
+      if (aliasAttempts > 0) {
         await avPage.key("Escape", "Escape", 27);
         await sleep(80);
         await avPage.key("c", "KeyC", 67, 2);
         await sleep(80);
       }
-      l4Attempts++;
+      aliasAttempts++;
       await avPage.type("line one");
       await avPage.key("Enter", "Enter", 13, 8);
-      await avPage.type(`${makeL4Prefix(pad)}#g`);
+      await avPage.type(`${makePrefix(pad)}#g`);
       await sleep(250);
-      l4Check = await avPage.eval(`(() => {
+      pillCheck = await avPage.eval(`(() => {
         const box = document.getElementById('avatars');
         const grid = ${GRID};
         const rows = [...grid.children].map((pre, y) => ({ y, pre, text: pre.textContent || '' }));
@@ -1113,26 +1113,26 @@ export async function avatars() {
           pillRowText: pillRow?.text ?? '',
         };
       })()`);
-      if (l4Check?.hasPopup && l4Check.clippedAvatar && l4Check.coveredByPopup && l4Check.uncoveredCell) break;
+      if (pillCheck?.hasPopup && pillCheck.clippedAvatar && pillCheck.coveredByPopup && pillCheck.uncoveredCell) break;
       // complete.rs sizes the #g completion popup dynamically up to 44 cols from matching room
       // names/aliases. If the real rendered popup is wider than our initial 24-col guess, re-aim
       // using its measured width (and widen the one-pane viewport up to 520 px / ~57 cols if
       // needed so ownPill still has room to sit at the popup's right border).
-      if (l4Check?.hasPopup && l4Check.popupWidth > 0) {
-        if (!resizedForWidePopup && l4PhoneChat?.ownPillCol >= 0 && l4Check.popupWidth > l4PhoneChat.ownPillCol) {
+      if (pillCheck?.hasPopup && pillCheck.popupWidth > 0) {
+        if (!resizedForWidePopup && pillPhoneChat?.ownPillCol >= 0 && pillCheck.popupWidth > pillPhoneChat.ownPillCol) {
           resizedForWidePopup = true;
           await avPage.key("Escape", "Escape", 27);
           await sleep(80);
           await avPage.key("c", "KeyC", 67, 2);
           await sleep(80);
-          l4Width = 520;
-          l4PhoneChat = await setupL4Viewport(l4Width);
+          narrowWidth = 520;
+          pillPhoneChat = await setUpPillViewport(narrowWidth);
           triedPads.clear();
           padQueue.length = 0;
-          padQueue.push(...makePadCandidates(l4PhoneChat?.ownPillCol ?? -1, l4Check.popupWidth));
-          l4Attempts = 0;
-        } else if (l4Check.popupWidth !== 24) {
-          for (const nextPad of makePadCandidates(l4PhoneChat?.ownPillCol ?? -1, l4Check.popupWidth)) {
+          padQueue.push(...makePadCandidates(pillPhoneChat?.ownPillCol ?? -1, pillCheck.popupWidth));
+          aliasAttempts = 0;
+        } else if (pillCheck.popupWidth !== 24) {
+          for (const nextPad of makePadCandidates(pillPhoneChat?.ownPillCol ?? -1, pillCheck.popupWidth)) {
             if (!triedPads.has(nextPad) && !padQueue.includes(nextPad)) {
               padQueue.unshift(nextPad);
             }
@@ -1148,15 +1148,15 @@ export async function avatars() {
     await avPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
     await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 390, height: 700, deviceScaleFactor: 2, mobile: true });
     await sleep(250);
-    const afterL4 = await readPhoneChat();
-    const afterL4Clip = await avPage.eval(`getComputedStyle(document.getElementById('avatars')).clipPath`);
+    const afterPill = await readPhoneChat();
+    const afterPillClip = await avPage.eval(`getComputedStyle(document.getElementById('avatars')).clipPath`);
     ok("avatars: 2-line completion popup clips #avatars around cutout keeping own-profile avatar mounted (L4)",
-      !!l4PhoneChat?.ownPill && !!l4Check?.hasPopup && l4Check.canvasesBelowRoomsBar === 1 &&
-        l4Check.clipPath.startsWith("path(") && l4Check.clipPath.includes("evenodd") &&
-        l4Check.clipVarSet && l4Check.clippedAvatar &&
-        l4Check.coveredByPopup && !!l4Check.uncoveredCell &&
-        afterL4Clip === "none" && !!afterL4?.ownPill,
-      `before=${!!l4PhoneChat?.ownPill}, during=${JSON.stringify(l4Check)}, afterClip=${afterL4Clip}, restored=${!!afterL4?.ownPill}`);
+      !!pillPhoneChat?.ownPill && !!pillCheck?.hasPopup && pillCheck.canvasesBelowRoomsBar === 1 &&
+        pillCheck.clipPath.startsWith("path(") && pillCheck.clipPath.includes("evenodd") &&
+        pillCheck.clipVarSet && pillCheck.clippedAvatar &&
+        pillCheck.coveredByPopup && !!pillCheck.uncoveredCell &&
+        afterPillClip === "none" && !!afterPill?.ownPill,
+      `before=${!!pillPhoneChat?.ownPill}, during=${JSON.stringify(pillCheck)}, afterClip=${afterPillClip}, restored=${!!afterPill?.ownPill}`);
 
     // Switch to phone one-pane Rooms list and verify avatars align within 1 px and reuse
     // cached blob: URLs across fast room enter/leave cycles.
@@ -1189,12 +1189,12 @@ export async function avatars() {
 
     // Oversized (600x600 > 512) un-thumbnailed avatar fallbacks exercise the full
     // OsRequest::DownscaleAvatar -> AvatarDownscaleQueue (concurrency = 1) ->
-    // downscale_avatar_blob -> static 96x96 PNG <img> pipeline end-to-end in Chromium
-    // (H1/M3/L5/N1/R3-2). Three distinct 600x600 rooms match the same "Big Av" sidebar filter
+    // downscale_avatar_blob -> static 96x96 PNG <img> pipeline end-to-end in Chromium.
+    // Three distinct 600x600 rooms match the same "Big Av" sidebar filter
     // simultaneously while `window.createImageBitmap` is instrumented with a 60 ms hold
-    // (timing-based concurrency check: concurrent downscales on f3a0c4d overlap and report
+    // (timing-based concurrency check: two at a time overlap and report
     // maxConcurrent > 1) and the first 96x96 encode worker job replies `oversized` once to exercise
-    // `AvatarScaleError::RetryLater` backoff recovery (`R3-2`, `R3-9`).
+    // `AvatarScaleError::RetryLater` backoff recovery.
     const bigAvDefs = [
       { name: "Big Av1", px: [48, 200, 96, 255] },
       { name: "Big Av2", px: [48, 200, 196, 255] },
@@ -1372,8 +1372,8 @@ export async function avatars() {
       if (dirRoomId) {
         await ask("PUT", `directory/list/room/${encodeURIComponent(dirRoomId)}`, bobToken, { visibility: "private" }).catch(() => {});
       }
-      if (l4Alias) {
-        await ask("DELETE", `directory/room/${encodeURIComponent(l4Alias)}`, bobToken).catch(() => {});
+      if (pillAlias) {
+        await ask("DELETE", `directory/room/${encodeURIComponent(pillAlias)}`, bobToken).catch(() => {});
       }
       await leaveAndLogOut(bobToken, createdRooms);
     }

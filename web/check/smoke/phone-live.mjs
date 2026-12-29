@@ -12,8 +12,8 @@ import { switchToRoom } from "./driver/chat.mjs";
 import { borderedPng, gif } from "./driver/images.mjs";
 import { setUpRecoveryOn } from "./driver/recovery.mjs";
 
-// --- Phone live suite (A2.3: F1, F2, F3, F4, F5, F6, F7, F9, F11, F12, F14, F16, R2, R3, R4, R7, R8) ---
-// Omitted here: F8 (scheme), F10 (picture-metadata), F13 (field), F15 (withdrawn), R1/R5 (intended), R6 (deferred to 1.9.1).
+// --- What was once wrong on a phone with real accounts, from the login to a verification ---
+// (More of a phone is in touch.mjs, typing.mjs and text-field.mjs, without an account.)
 
 export async function phoneLive() {
   const runTag = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -181,112 +181,112 @@ export async function phoneLive() {
     ok("phone-live setup: three throwaway accounts and isolated rooms created", setupOk,
       `rooms=${!!alphaId}/${!!betaId}/${!!cLobbyId}`);
 
-    // --- 1. R3: Cancelled in-flight login sends automatic logout and saves no session ---
-    const r3Page = await Page.open("phone-r3-cancel", null, 390, 844);
-    let r3FetchEntry = null;
-    let r3ReqEntry = null;
-    let r3RespEntry = null;
-    let r3PausedId = null;
-    let r3LoginFinishedId = null;
-    let r3LogoutStatus = null;
-    const r3LogoutReqIds = new Set();
-    const r3LoginReqIds = new Set();
+    // --- Cancelled in-flight login sends automatic logout and saves no session -------
+    const cancelPage = await Page.open("phone-phone-cancel", null, 390, 844);
+    let cancelFetchEntry = null;
+    let cancelReqEntry = null;
+    let cancelRespEntry = null;
+    let cancelPausedId = null;
+    let cancelLoginFinishedId = null;
+    let cancelLogoutStatus = null;
+    const cancelLogoutIds = new Set();
+    const cancelLoginIds = new Set();
     try {
-      await setPhoneMetrics(r3Page, 390, 844);
-      await r3Page.navigate(sessionUrl);
-      await r3Page.waitText("Log in to Matrix", 60000);
-      r3ReqEntry = {
+      await setPhoneMetrics(cancelPage, 390, 844);
+      await cancelPage.navigate(sessionUrl);
+      await cancelPage.waitText("Log in to Matrix", 60000);
+      cancelReqEntry = {
         method: "Network.requestWillBeSent",
-        predicate: (data) => data.sessionId === r3Page.sessionId,
+        predicate: (data) => data.sessionId === cancelPage.sessionId,
         resolve: (params) => {
-          eventListeners.push(r3ReqEntry);
+          eventListeners.push(cancelReqEntry);
           try {
             const p = new URL(params.request.url).pathname;
             if (params.request.method === "POST" && p === "/_matrix/client/v3/logout") {
-              r3LogoutReqIds.add(params.requestId);
+              cancelLogoutIds.add(params.requestId);
             } else if (params.request.method === "POST" && p === "/_matrix/client/v3/login") {
-              r3LoginReqIds.add(params.requestId);
+              cancelLoginIds.add(params.requestId);
             }
           } catch {}
         },
       };
-      r3RespEntry = {
+      cancelRespEntry = {
         method: "Network.responseReceived",
-        predicate: (data) => data.sessionId === r3Page.sessionId,
+        predicate: (data) => data.sessionId === cancelPage.sessionId,
         resolve: (params) => {
-          eventListeners.push(r3RespEntry);
-          if (r3LogoutReqIds.has(params.requestId)) {
-            r3LogoutStatus = params.response.status;
-          } else if (r3LoginReqIds.has(params.requestId)) {
-            r3LoginFinishedId = params.requestId;
+          eventListeners.push(cancelRespEntry);
+          if (cancelLogoutIds.has(params.requestId)) {
+            cancelLogoutStatus = params.response.status;
+          } else if (cancelLoginIds.has(params.requestId)) {
+            cancelLoginFinishedId = params.requestId;
           }
         },
       };
-      r3FetchEntry = {
+      cancelFetchEntry = {
         method: "Fetch.requestPaused",
-        predicate: (data) => data.sessionId === r3Page.sessionId,
+        predicate: (data) => data.sessionId === cancelPage.sessionId,
         resolve: (params) => {
-          eventListeners.push(r3FetchEntry);
+          eventListeners.push(cancelFetchEntry);
           let isPostLogin = false;
           try {
             isPostLogin = params.request.method === "POST" &&
               new URL(params.request.url).pathname === "/_matrix/client/v3/login";
           } catch {}
-          if (isPostLogin && !r3PausedId) {
-            r3PausedId = params.requestId;
+          if (isPostLogin && !cancelPausedId) {
+            cancelPausedId = params.requestId;
           } else {
-            r3Page.cmd("Fetch.continueRequest", { requestId: params.requestId }).catch(() => {});
+            cancelPage.cmd("Fetch.continueRequest", { requestId: params.requestId }).catch(() => {});
           }
         },
       };
-      eventListeners.push(r3ReqEntry, r3RespEntry, r3FetchEntry);
-      await r3Page.cmd("Fetch.enable", {
+      eventListeners.push(cancelReqEntry, cancelRespEntry, cancelFetchEntry);
+      await cancelPage.cmd("Fetch.enable", {
         patterns: [{ urlPattern: "*/_matrix/client/v3/login*", requestStage: "Request" }],
       });
-      await fillInLogin(r3Page, aUser, phPass);
-      const captured = await pollEval(() => !!r3PausedId, 20000, 50);
+      await fillInLogin(cancelPage, aUser, phPass);
+      const captured = await pollEval(() => !!cancelPausedId, 20000, 50);
       await sleep(100);
       // Cancel in-flight login with Esc.
-      await r3Page.key("Escape", "Escape", 27);
-      const formBack = await r3Page.waitFor(
+      await cancelPage.key("Escape", "Escape", 27);
+      const formBack = await cancelPage.waitFor(
         (t) => t.includes("Log in to Matrix") && t.includes("Enter continue"),
         "login form usable again after Esc",
         5000,
       );
-      if (r3PausedId) {
+      if (cancelPausedId) {
         // Nothing is asked for an account whose login is not kept: a request that the server
         // refuses after the logout would be a failure of this suite.
-        await r3Page.cmd("Fetch.continueRequest", { requestId: r3PausedId }).catch(() => {});
+        await cancelPage.cmd("Fetch.continueRequest", { requestId: cancelPausedId }).catch(() => {});
       }
-      await r3Page.cmd("Fetch.disable").catch(() => {});
-      const sawLogout = await pollEval(() => r3LogoutStatus !== null, 20000, 50);
-      if (r3LoginFinishedId) {
-        const bodyRes = await r3Page.cmd("Network.getResponseBody", { requestId: r3LoginFinishedId }).catch(() => null);
+      await cancelPage.cmd("Fetch.disable").catch(() => {});
+      const sawLogout = await pollEval(() => cancelLogoutStatus !== null, 20000, 50);
+      if (cancelLoginFinishedId) {
+        const bodyRes = await cancelPage.cmd("Network.getResponseBody", { requestId: cancelLoginFinishedId }).catch(() => null);
         try {
           const parsed = bodyRes?.body ? JSON.parse(bodyRes.body) : null;
           noted.answered(parsed);
         } catch {}
       }
       await sleep(300);
-      await keptBy(r3Page);
-      const r3Saved = (await r3Page.eval(KEPT)).record;
-      const r3Text = await r3Page.text();
+      await keptBy(cancelPage);
+      const cancelSaved = (await cancelPage.eval(KEPT)).record;
+      const cancelText = await cancelPage.text();
       ok("phone-live R3: cancelling in-flight login frees form immediately, auto-logs out server session, and saves nothing",
-        !!captured && !!formBack && !!sawLogout && r3LogoutStatus === 200 &&
-        !r3Saved && r3Text.includes("Log in to Matrix"),
-        `captured=${!!captured}, formBack=${!!formBack}, logoutStatus=${r3LogoutStatus}, saved=${r3Saved}`);
+        !!captured && !!formBack && !!sawLogout && cancelLogoutStatus === 200 &&
+        !cancelSaved && cancelText.includes("Log in to Matrix"),
+        `captured=${!!captured}, formBack=${!!formBack}, logoutStatus=${cancelLogoutStatus}, saved=${cancelSaved}`);
     } finally {
-      for (const entry of [r3FetchEntry, r3ReqEntry, r3RespEntry]) {
+      for (const entry of [cancelFetchEntry, cancelReqEntry, cancelRespEntry]) {
         if (!entry) continue;
         const idx = eventListeners.indexOf(entry);
         if (idx >= 0) eventListeners.splice(idx, 1);
       }
-      await r3Page.cmd("Fetch.disable").catch(() => {});
-      await r3Page.close().catch(() => {});
+      await cancelPage.cmd("Fetch.disable").catch(() => {});
+      await cancelPage.close().catch(() => {});
     }
 
-    // --- 2. F9 + F16: Clean live sync & reload keeps non-topmost room + draft ---
-    info("phone-live: step 2 (F9/F16)");
+    // --- Clean live sync & reload keeps non-topmost room + draft ---------------------
+    info("phone-live: a reload keeps the room and the draft");
     aPage = await Page.open("phone-a", null, 390, 844);
     await aPage.cmd("Page.bringToFront");
     await setPhoneMetrics(aPage, 390, 844);
@@ -295,8 +295,8 @@ export async function phoneLive() {
     const aRecSetup = await setUpRecoveryOn(aPage, phPass, (x, y) => aPage.tap(x, y, touchId()));
 
     // Open "Phone Beta" (older / non-topmost), type a draft, reload while watching every
-    // frame for a "No rooms yet." flash between splash and "Connecting…" (F9), and verify
-    // "Phone Beta" + draft survive reload (F16).
+    // frame for a "No rooms yet." flash between splash and "Connecting…", and verify
+    // "Phone Beta" + draft survive the reload.
     const betaOpened = await switchToRoom(aPage, R_BETA);
     const draft = `ph-draft-${runTag}`;
     await focusComposer(aPage, true);
@@ -356,8 +356,8 @@ export async function phoneLive() {
     await aPage.key("u", "KeyU", 85, 2);
     await sleep(150);
 
-    // --- 3. F2 + R4: Find bar -> Command palette (☰ & Ctrl-P) + "Find a room" focus ---
-    info("phone-live: step 3 (F2/R4)");
+    // --- Find bar -> Command palette (☰ & Ctrl-P) + "Find a room" focus --------------
+    info("phone-live: the find bar and the palette");
     await aPage.cmd("Page.bringToFront");
     const alphaOpened = await switchToRoom(aPage, R_ALPHA);
     await aPage.key("f", "KeyF", 70, 2);
@@ -396,7 +396,7 @@ export async function phoneLive() {
       findOpen2 && palFromCtrlP && hasFindRoom && !!findRoomFocus,
       JSON.stringify({ alphaOpened, findOpen1, palFromBar, palClosed1, alphaStill, findOpen2, palFromCtrlP, hasFindRoom, findRoomFocus }));
 
-    // --- 4. F3 + F4 + F5 + F11 + F12: Live emoji sheet over a real uploaded photo ---
+    // --- Live emoji sheet over a real uploaded photo ---------------------------------
     // An emoji with a skin tone that the font has no picture for is drawn as two, the emoji and a patch
     // of colour, and the sheet leaves it out. Which ones those are depends on the font of the machine.
     // Sequences of several emoji are not looked at: some fonts draw those wider than one emoji.
@@ -406,7 +406,7 @@ export async function phoneLive() {
       const single = pen.measureText('\\u{1F600}').width;
       const uncomposed = (txt) => single > 0 && /[\\u{1F3FB}-\\u{1F3FF}]/u.test(txt) && !txt.includes('\\u{200D}')
         && pen.measureText(txt).width > single * 1.5;`;
-    info("phone-live: step 4 (F3/F4/F5/F11/F12)");
+    info("phone-live: the emoji window");
     const photoPng = borderedPng(64, 64, [36, 130, 224, 255], [240, 200, 64, 255]);
     const photoMxc = await upload(bTmp.access_token, "phone_photo.png", photoPng, "image/png");
     const photoSend = photoMxc ? await sendMessage(bTmp.access_token, alphaId, {
@@ -465,7 +465,7 @@ export async function phoneLive() {
       };
     })()`), 10000, 100);
 
-    // N1: At narrow portrait 320x800, verify all 9 emoji sheet tabs fit without clipping the flags tab.
+    // At narrow portrait 320x800, verify all 9 emoji sheet tabs fit without clipping the flags tab.
     // On headless hosts with narrower fallback emoji glyphs than Android's color emoji font,
     // 0ba1003a's unshrunk tabs can still fit at 320px; with wider color emoji glyphs they clip.
     await setPhoneMetrics(aPage, 320, 800);
@@ -484,7 +484,7 @@ export async function phoneLive() {
       };
     })()`), 6000, 100);
 
-    // F3: Rotate to sideways 844x390 and inspect compact landscape grid.
+    // Rotate to sideways 844x390 and inspect compact landscape grid.
     await setPhoneMetrics(aPage, 844, 390);
     const landState = await pollEval(() => aPage.eval(`(() => {
       const grid = document.querySelector('#emoji-overlay .mr-ep-grid');
@@ -497,10 +497,10 @@ export async function phoneLive() {
       return { cols, cellW: firstRect.width, cellH: firstRect.height, scrollH: sc.clientHeight };
     })()`), 8000, 100);
     if (!landState) {
-      info(`[phone-a] step 4 landState=null: ${await aPage.eval("JSON.stringify({ iw: innerWidth, ih: innerHeight, ovHidden: document.getElementById('emoji-overlay')?.hidden, sheet: document.getElementById('emoji-overlay')?.classList.contains('mr-ep-sheet') })")}`);
+      info(`[phone-a] landState=null: ${await aPage.eval("JSON.stringify({ iw: innerWidth, ih: innerHeight, ovHidden: document.getElementById('emoji-overlay')?.hidden, sheet: document.getElementById('emoji-overlay')?.classList.contains('mr-ep-sheet') })")}`);
     }
 
-    // F12: Scroll down via Animals tab, close, reopen, verify scrollTop === 0 & first tab active.
+    // Scroll down via Animals tab, close, reopen, verify scrollTop === 0 & first tab active.
     await aPage.eval(`(() => {
       const tabs = [...document.querySelectorAll('#emoji-tabs .mr-ep-tab')];
       const target = tabs.find((b) => (b.getAttribute('aria-label') || '').includes('Animals')) || tabs[3];
@@ -525,7 +525,7 @@ export async function phoneLive() {
     await aPage.eval("document.getElementById('emoji-close')?.click()");
     await pollEval(() => aPage.eval("document.getElementById('emoji-overlay')?.hidden === true"), 3000, 50);
 
-    // F5: Switch Skin tone via Palette (cycles Default -> Light immediately with toast),
+    // Switch Skin tone via Palette (cycles Default -> Light immediately with toast),
     // verify emoji sheet renders cleanly with no empty and no uncomposed
     // skin-tone boxes, then restore Default via Settings (ArrowLeft).
     const skinOpened = await openPaletteAndPick(aPage, "Skin tone", "Skin tone", true);
@@ -569,8 +569,8 @@ export async function phoneLive() {
       skinSwitched && !!tonedCheck && tonedCheck.badGlyphs === 0 && tonedCheck.hasToned,
       JSON.stringify({ photoSend: photoSend.status, photoCanvasReady, sheetState, narrowTabFit, landState, scrolledTop, reopenState, skinSwitched, tonedCheck }));
 
-    // --- 5. F6 + F7: Live big emoji beside context menu + animated GIF in viewer on phone ---
-    info("phone-live: step 5 (F6/F7)");
+    // --- Live big emoji beside context menu + animated GIF in viewer on phone --------
+    info("phone-live: a big emoji and an animated picture");
     const gifBuf = gif(16, 16, [[0, 0, 0], [220, 48, 48], [48, 180, 220], [255, 255, 255]], [1, 2]);
     const gifMxc = await upload(bTmp.access_token, "phone_anim.gif", gifBuf, "image/gif");
     const jumboSend = await sendMessage(bTmp.access_token, alphaId, { msgtype: "m.text", body: "🎉" });
@@ -646,7 +646,7 @@ export async function phoneLive() {
           await sleep(150);
         }
         const afterTap = await animState(aPage);
-        info(`[phone-a] step 5 GIF tap did not open viewer (clickViewer=${clickViewer}): rect=${JSON.stringify(r)} hit=${hitGif} anims=${JSON.stringify(afterTap.anims)} canvases=${afterTap.canvases.length} top=${JSON.stringify((await aPage.text()).split("\n").slice(0, 3))}`);
+        info(`[phone-a] GIF tap did not open viewer (clickViewer=${clickViewer}): rect=${JSON.stringify(r)} hit=${hitGif} anims=${JSON.stringify(afterTap.anims)} canvases=${afterTap.canvases.length} top=${JSON.stringify((await aPage.text()).split("\n").slice(0, 3))}`);
       }
       if (viewerGif) {
         await aPage.pressBar("palette", touchId());
@@ -672,8 +672,8 @@ export async function phoneLive() {
       !!inlineGif && !!viewerGif && pausedInPal && resumedAfterPal,
       JSON.stringify({ jumboReady: !!jumboReady, menuOpen, besideCount: beside?.length ?? 0, clip: String(jumboClip).slice(0, 32), inlineGif: !!inlineGif, viewerGif: !!viewerGif, pausedInPal, resumedAfterPal }));
 
-    // --- 6. F1 + R2: Sessions popup upright (390x844) and short sideways (844x260) ---
-    info("phone-live: step 6 (F1/R2)");
+    // --- Sessions popup upright (390x844) and short sideways (844x260) ---------------
+    info("phone-live: the sessions");
     spare = await logInAtServer(aUser, phPass, "Phone Spare");
 
     const sessionsOpened = await openPaletteAndPick(aPage, "Sessions", "Sessions (devices)", true);
@@ -713,8 +713,8 @@ export async function phoneLive() {
       uprightSessOk && shortSessKept && onSpare && signOutNamesSpare,
       JSON.stringify({ sessionsOpened, spareShown, uprightSessOk, selRowIdx, btnRowIdx, onSpare, signOutNamesSpare }));
 
-    // --- 7. R8 #1 & #2 + short sideways Who can join: Room info -> Room settings ---
-    info("phone-live: step 7 (R8)");
+    // --- Room info -> Room settings: addresses, encryption, who can join (sideways too) ---
+    info("phone-live: the room settings");
     const infoOpened = await openPaletteAndPick(aPage, "Room info", "Room info and members", true);
     const hasSettingsToggle = await aPage.waitText("Room settings", 10000);
     if (hasSettingsToggle) {
@@ -722,7 +722,7 @@ export async function phoneLive() {
       await aPage.waitText("Addresses", 8000);
     }
 
-    // Addresses (R8 #1): create local alias, tap Delete once (check stability + whole confirm), tap again.
+    // Addresses: create local alias, tap Delete once (check stability + whole confirm), tap again.
     let addrOk = false;
     let addrDiag = {};
     if (await tapText(aPage, "  Addresses")) {
@@ -780,7 +780,7 @@ export async function phoneLive() {
       await aPage.waitText("Room settings", 6000);
     }
 
-    // Encryption (R8 #2): warning stays whole at upright 390x844 and short 390x240.
+    // Encryption: the warning stays whole at upright 390x844 and short 390x240.
     let encOk = false;
     let encDiag = {};
     const joinBefore = await findCenter(aPage, "  Who can join");
@@ -845,8 +845,8 @@ export async function phoneLive() {
       infoOpened && hasSettingsToggle && addrOk && encOk && joinRuleOk,
       JSON.stringify({ infoOpened, hasSettingsToggle, addrDiag, encDiag, joinRuleOk, joinDiag }));
 
-    // --- 8. R7 + F14 + R2 (verify): First-contact verification with phone as receiver ---
-    info("phone-live: step 8 (R7/F14/R2 verify)");
+    // --- First-contact verification with phone as receiver ---------------------------
+    info("phone-live: a verification at the first contact");
     cPage = await Page.open("phone-c-desktop", null, 1280, 800);
     const cLogin = await loginViaUi(cPage, cUser, phPass, true);
     const cRecSetup = await setUpRecoveryOn(cPage, phPass);
@@ -864,7 +864,7 @@ export async function phoneLive() {
     const verifyBtnPt = await findCenter(cPage, "Verify user");
 
     // Hold aPage's conn_id:"encryption" sliding-sync responses before ph_c clicks "Verify user"
-    // so both F14 (brand-new DM invite) and R7 (encrypted request arrives in the joined DM
+    // so both a brand-new invite and an encrypted request (which arrives in the joined DM
     // before its Megolm room key) are deterministically exercised instead of depending on timing.
     // The order is forced here; room-list sync continues unpaused so invite and request land.
     const readReqPostData = (req) => {
@@ -896,10 +896,10 @@ export async function phoneLive() {
     let sawSyncCount = 0;
     let sawUnknownSyncCount = 0;
     let heldEncSyncCount = 0;
-    let r7ReqEntry = null;
-    let r7FetchEntry = null;
-    const removeR7Listeners = () => {
-      for (const entry of [r7FetchEntry, r7ReqEntry]) {
+    let holdReqEntry = null;
+    let holdFetchEntry = null;
+    const removeHoldListeners = () => {
+      for (const entry of [holdFetchEntry, holdReqEntry]) {
         if (!entry) continue;
         const idx = eventListeners.indexOf(entry);
         if (idx >= 0) eventListeners.splice(idx, 1);
@@ -919,7 +919,7 @@ export async function phoneLive() {
           const batch = heldEncSync.splice(0, heldEncSync.length);
           await Promise.all(batch.map(continuePaused));
         }
-        removeR7Listeners();
+        removeHoldListeners();
       }
     };
 
@@ -942,11 +942,11 @@ export async function phoneLive() {
     const flatOf = (t) => t.replace(/[│╭╮╰╯─]/g, " ").replace(/\s+/g, " ");
 
     try {
-      r7ReqEntry = {
+      holdReqEntry = {
         method: "Network.requestWillBeSent",
         predicate: (data) => data.sessionId === aPage.sessionId,
         resolve: (params) => {
-          if (!encSyncDisabled) eventListeners.push(r7ReqEntry);
+          if (!encSyncDisabled) eventListeners.push(holdReqEntry);
           try {
             const p = new URL(params.request.url).pathname;
             if (params.request.method === "POST" && p.endsWith("/org.matrix.simplified_msc3575/sync")) {
@@ -957,11 +957,11 @@ export async function phoneLive() {
           } catch {}
         },
       };
-      r7FetchEntry = {
+      holdFetchEntry = {
         method: "Fetch.requestPaused",
         predicate: (data) => data.sessionId === aPage.sessionId,
         resolve: (params) => {
-          if (!encSyncDisabled) eventListeners.push(r7FetchEntry);
+          if (!encSyncDisabled) eventListeners.push(holdFetchEntry);
           const item = {
             id: params.requestId,
             isResp: params.responseStatusCode !== undefined || params.responseErrorReason !== undefined,
@@ -978,7 +978,7 @@ export async function phoneLive() {
           }
         },
       };
-      eventListeners.push(r7ReqEntry, r7FetchEntry);
+      eventListeners.push(holdReqEntry, holdFetchEntry);
       await aPage.cmd("Fetch.enable", {
         patterns: [{ urlPattern: "*/org.matrix.simplified_msc3575/sync*", requestStage: "Response" }],
       });
@@ -991,13 +991,13 @@ export async function phoneLive() {
       );
       if (!cRequested) {
         const pickPopup = (t) => t.split("\n").filter((l) => /[╭╰].*User|Verify|Loading|no cross-signing|keys|Error|Cannot|Accept|Decline|Waiting|requested|direct/i.test(l)).join(" | ");
-        info(`[phone-c-desktop] step 8 before=(${pickPopup(whoisBefore)}) click=(${JSON.stringify(verifyBtnPt)}) after=(${pickPopup(await cPage.text())})`);
+        info(`[phone-c-desktop] before=(${pickPopup(whoisBefore)}) click=(${JSON.stringify(verifyBtnPt)}) after=(${pickPopup(await cPage.text())})`);
       }
 
       // On phone (ph_a): bring back to front so headless Chromium stays at 60 Hz, wait for
       // invite from ph_c, open it, accept the invite, wait for the undecrypted verification
       // request event to land while encryption sync is still held, then release the room key
-      // and expect the incoming verification dialog to auto-open (R7 / F14).
+      // and expect the incoming verification dialog to auto-open.
       await aPage.cmd("Page.bringToFront");
       await setPhoneMetrics(aPage, 390, 844);
       await aPage.key("k", "KeyK", 75, 2);
@@ -1040,7 +1040,7 @@ export async function phoneLive() {
         beforeReleaseText.includes("Accept") && beforeReleaseText.includes("Decline");
       if (!utdSeen || heldEncSyncCount === 0 || popupBeforeKey) {
         const pick = (t) => t.split("\n").filter((l) => /Verify|Accept|Decline|invited|Unable|decrypt|encrypted|waiting|direct/i.test(l)).join(" | ");
-        info(`[phone-a] step 8 R7 hold diag: sawSync=${sawSyncCount} unknownSync=${sawUnknownSyncCount} heldEnc=${heldEncSyncCount} utdSeen=${utdSeen} popupBeforeKey=${popupBeforeKey} text=(${pick(beforeReleaseText)})`);
+        info(`[phone-a] while the keys are held: sawSync=${sawSyncCount} unknownSync=${sawUnknownSyncCount} heldEnc=${heldEncSyncCount} utdSeen=${utdSeen} popupBeforeKey=${popupBeforeKey} text=(${pick(beforeReleaseText)})`);
       }
 
       // Now release the held encryption sync response(s) so the Megolm room key arrives after
@@ -1054,10 +1054,10 @@ export async function phoneLive() {
       );
       if (!autoPopup) {
         const pick = (t) => t.split("\n").filter((l) => /Verify|Accept|Decline|invited|asked|waiting|direct/i.test(l)).join(" | ");
-        info(`[phone-a] step 8 no verify popup: ${pick(await aPage.text())}`);
+        info(`[phone-a] no verify popup: ${pick(await aPage.text())}`);
       }
 
-      // R2 (verify): rotate ph_a to short sideways 844x260 and ensure peer name stays visible above Accept/Decline.
+      // Rotate ph_a to short sideways 844x260 and ensure peer name stays visible above Accept/Decline.
       if (autoPopup) {
         await setPhoneMetrics(aPage, 844, 260);
         await sleep(250);
@@ -1147,10 +1147,10 @@ export async function phoneLive() {
       sasMatched && aDone && cDone && postVerifySync && stillVerified,
       JSON.stringify({ cSync: cLogin.synced, cRec: cRecSetup.why, whoisReady, cRequested, inviteListed, sawSyncCount, sawUnknownSyncCount, heldEncSyncCount, utdSeen, popupBeforeKey, autoPopup, verifyShortOk, aCompare, cCompare, aNamesLen: aNames.length, cNamesLen: cNames.length, sasMatched, aDone, cDone, postVerifySync, stillVerified }));
 
-    // --- 9. What is typed goes only where it was meant to go ---
+    // --- What is typed goes only where it was meant to go ----------------------------
     // ph_c logs in on a phone as well and verifies it with emoji. The signing keys its other
     // device sends then are held until half of a recovery key is typed.
-    info("phone-live: step 9 (typing on after the app moved the keys)");
+    info("phone-live: typing on after the app moved the keys");
     const heldKeys = [];
     let holdKeys = true;
     const keysEntry = {
@@ -1209,7 +1209,7 @@ export async function phoneLive() {
       };
       return (await ask("POST", path, cTmp.access_token, { devices, auth })).ok;
     };
-    const step9 = {};
+    const typedOn = {};
     try {
       eventListeners.push(keysEntry);
       await cPage.cmd("Fetch.enable", {
@@ -1219,25 +1219,25 @@ export async function phoneLive() {
       dPage = await Page.open("phone-d", null, 390, 844);
       await setPhoneMetrics(dPage, 390, 844);
       await loginViaUi(dPage, cUser, phPass, false);
-      step9.offered = await dPage.waitText("Unlock encrypted history", 25000);
+      typedOn.offered = await dPage.waitText("Unlock encrypted history", 25000);
       await dPage.key("Escape", "Escape", 27);
       await dPage.waitGone("Unlock encrypted history", 5000);
       // The window opened by itself, over the message box: the key bar rests for 700 ms.
       await sleep(1000);
       // (On a phone the entry is cut after its first word.)
-      step9.asked = await openPaletteAndPick(dPage, "verify device", "Encryption");
-      step9.incoming = await cPage.waitFor(
+      typedOn.asked = await openPaletteAndPick(dPage, "verify device", "Encryption");
+      typedOn.incoming = await cPage.waitFor(
         (t) => t.includes("Accept") && t.includes("Decline"), "the request of the phone", 30000);
       await pressOn(cPage, "Accept", false);
       const emoji = await Promise.all([untilEmoji(dPage, true), untilEmoji(cPage, false)]);
-      step9.emoji = emoji.every(Boolean);
+      typedOn.emoji = emoji.every(Boolean);
       // The buttons, not the words above them, which name the order: the other device first.
       const matched = [await pressOn(cPage, " They match ", false)];
       matched.push(await pressOn(dPage, " They match ", true));
-      step9.verified = await dPage.waitText("is now verified", 30000);
-      if (!step9.verified) {
+      typedOn.verified = await dPage.waitText("is now verified", 30000);
+      if (!typedOn.verified) {
         const lines = (t) => t.split("\n").filter((l) => /verif|match|confirm|Accept|Close/i.test(l)).join(" | ");
-        info(`[phone-d] step 9 not verified: pressed=${matched} d=(${lines(await dPage.text())}) c=(${lines(await cPage.text())})`);
+        info(`[phone-d] not verified: pressed=${matched} d=(${lines(await dPage.text())}) c=(${lines(await cPage.text())})`);
       }
       await dPage.key("Escape", "Escape", 27);
       await cPage.key("Escape", "Escape", 27);
@@ -1248,21 +1248,21 @@ export async function phoneLive() {
         await dPage.waitText("Enter recovery key", 10000);
         await pressOn(dPage, "Enter recovery key", true);
       }
-      step9.window = await dPage.waitText("Unlock encrypted history", 10000);
+      typedOn.window = await dPage.waitText("Unlock encrypted history", 10000);
       const keyField = await dPage.find("Recovery key");
       if (keyField) await dPage.tap(keyField[0] + 40, keyField[1], touchId());
       await sleep(150);
       await insert(dPage, "EsTx 1234 ");
-      step9.typed = (await fieldValues(dPage)).includes("EsTx 1234");
-      step9.held = heldKeys.length;
+      typedOn.typed = (await fieldValues(dPage)).includes("EsTx 1234");
+      typedOn.held = heldKeys.length;
       const sentBefore = sentCount();
       // It is typed on while the keys arrive, and after.
       await releaseKeys();
-      step9.keysHere = false;
-      for (let i = 0; i < 100 && !step9.keysHere; i++) {
+      typedOn.keysHere = false;
+      for (let i = 0; i < 100 && !typedOn.keysHere; i++) {
         await insert(dPage, "q");
         await sleep(120);
-        step9.keysHere = (await dPage.text()).includes(keysHere);
+        typedOn.keysHere = (await dPage.text()).includes(keysHere);
       }
       const activeAfter = await dPage.eval("document.activeElement?.id ?? ''");
       await insert(dPage, "qwqw");
@@ -1272,19 +1272,19 @@ export async function phoneLive() {
       await insert(dPage, "q");
       await dPage.type("q");
       await sleep(200);
-      step9.stays = (await dPage.text()).includes(keysHere);
+      typedOn.stays = (await dPage.text()).includes(keysHere);
       await pressOn(dPage, " Close ", true);
-      step9.closed = await dPage.waitGone(keysHere, 5000);
+      typedOn.closed = await dPage.waitGone(keysHere, 5000);
       await sleep(300);
       const left9 = `${await fieldValues(dPage)}|${await dPage.text()}`;
-      step9.nothingLeft = !/qwqw|EsTx|qqq/.test(left9);
-      step9.sent = sentCount() - sentBefore;
-      step9.activeAfter = activeAfter;
+      typedOn.nothingLeft = !/qwqw|EsTx|qqq/.test(left9);
+      typedOn.sent = sentCount() - sentBefore;
+      typedOn.activeAfter = activeAfter;
       ok(KEYS_CHECK,
-        step9.offered && step9.asked && step9.incoming && step9.emoji && step9.verified && step9.window &&
-        step9.typed && step9.held > 0 && step9.keysHere && activeAfter !== "field-text" && step9.stays &&
-        step9.closed && step9.nothingLeft && step9.sent === 0,
-        JSON.stringify(step9));
+        typedOn.offered && typedOn.asked && typedOn.incoming && typedOn.emoji && typedOn.verified && typedOn.window &&
+        typedOn.typed && typedOn.held > 0 && typedOn.keysHere && activeAfter !== "field-text" && typedOn.stays &&
+        typedOn.closed && typedOn.nothingLeft && typedOn.sent === 0,
+        JSON.stringify(typedOn));
 
       // A message is being written, the last word still open in the keyboard, when another
       // device logs this one out: the login form opens, and the field is another one. Where
@@ -1343,7 +1343,7 @@ export async function phoneLive() {
       ended.sent = sentCount() - sentHere;
       if (!ended.nothingLeft) {
         const lines = (await dPage.text()).split("\n").filter((l) => /meet me|xwxw/.test(l)).map((l) => l.trim());
-        info(`[phone-d] step 9 left: screen=${JSON.stringify(lines)} fields=${JSON.stringify(seen.slice(-16))}`);
+        info(`[phone-d] left: screen=${JSON.stringify(lines)} fields=${JSON.stringify(seen.slice(-16))}`);
       }
       ok("phone-live: a message does not go on in the login form that opens as the session ends, and the page's field holds nothing of it",
         ended.room && ended.focused && ended.written && phones.length === 1 && ended.removed && ended.moved &&

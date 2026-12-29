@@ -34,7 +34,7 @@ async function processPeak() {
   return peak;
 }
 
-// --- 5a-5b. Sending a large video: the page's wasm memory (send-memory) --------------
+// --- Sending a large video: the page's wasm memory (send-memory) ---------------------
 
 // A 50 MB video sent in an encrypted room grew the browser's wasm memory by 27 times its
 // size (1.4.3: the SDK's IndexedDB media store encodes a file it keeps as a JSON array of
@@ -213,7 +213,7 @@ export async function sendMemory() {
     const whole = (counted.uploadBytes ?? []).filter((length) => length >= SIZE).length;
     ok(`send-memory: each video's upload carries all of its ${wholeMb(SIZE)}`, sent2 && whole >= 2,
       `upload bodies ${JSON.stringify((counted.uploadBytes ?? []).map(mb))}`);
-    // 1.4.3: +27 times (and no upload begun after 4 minutes). Now some 5.3 times: the
+    // Some 5.3 times the file (it was 27 times once, before the app sent in pieces): the
     // picked file and the copy handed to the SDK (2 times; both let go before the upload),
     // then the SDK's own for the upload, which do not fit in the room those left: the file
     // read back, its encrypted copy (grown by doubling), the request's body.
@@ -271,11 +271,10 @@ export async function sendMemory() {
       lostHints && notTried && discarded && unblocked && (afterDiscard.uploads ?? -1) === 0,
       `hints=${lostHints} enter=${notTried} discarded=${discarded} sent=${unblocked} uploads=${afterDiscard.uploads}`);
 
-    // A1-2 / H3-1 / H3-2 browser check: picking three 11 MB files (33 MB total, each <= 20 MB)
+    // Picking three 11 MB files (33 MB total, each <= 20 MB)
     // in one batch reads ONLY the first whole into wasm (`File.prototype.arrayBuffer` called
     // once), spills the 2nd and 3rd to `Source::Picked`, uploads the spilled files strictly
-    // one at a time (`maxConcurrentUploads === 1`; fails on f3a0c4d which ran both spilled
-    // big uploads concurrently), and delivers all three in exact pick order.
+    // one at a time (`maxConcurrentUploads === 1`), and delivers all three in exact pick order.
     const SPILL_SIZE = 11_000_000;
     for (const name of ["spill1.bin", "spill2.bin", "spill3.bin"]) {
       writeFileSync(join(dir, name), Buffer.alloc(SPILL_SIZE, 0x41));
@@ -374,7 +373,7 @@ export async function sendMemory() {
   }
 }
 
-// --- 5a-5c. Sending a big file around the send queue (big-upload) -------------------
+// --- Sending a big file around the send queue (big-upload) ---------------------------
 
 // A file over 20 MB (`BIG_FILE`; 50 MB in 1.6.0) is never held whole in the page: its
 // slices are read, encrypted in Rust as they come and gathered in a Blob, which the page
@@ -563,7 +562,7 @@ export async function bigUpload() {
   }
 }
 
-// --- 5a-5c2. A file from the server passes the app in pieces (download-memory) -------
+// --- A file from the server passes the app in pieces (download-memory) ---------------
 
 // A file to save or to play is not held whole in the app's memory, which never shrinks:
 // it goes through it in pieces, and those wait in Blobs until all came and the check sum

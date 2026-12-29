@@ -9,7 +9,7 @@ import { MODULE_GONE } from "./crash-note.mjs";
 
 // --- The console -----------------------------------------------------------------
 export async function wholeRun() {
-  // The network cut on purpose (section 5): the homeserver's request fails, as it should.
+  // The network cut on purpose: the homeserver's request fails, as it should.
   // And the worker SRI-retry check poisons badge-96.png once on purpose so the first install
   // fetch rejects on SRI and recovers via one cache:"reload" retry.
   // And the opt-in crash-note-panic check triggers one real Wasm panic per tab and asserts

@@ -15,7 +15,7 @@ import { switchToRoom } from "./driver/chat.mjs";
 import { uploadEncrypted } from "./driver/encrypted-file.mjs";
 import { borderedPng, gif, gifFrameHead, png, pngAround } from "./driver/images.mjs";
 
-// --- 2a. Animated pictures in the browser (GIF overlay, settings, viewer, reduced motion) ---
+// --- Animated pictures in the browser (GIF overlay, settings, viewer, reduced motion) ---
 
 export async function gifBrowser() {
   const animState = (p) => p.eval(`(() => {
@@ -92,7 +92,7 @@ export async function gifBrowser() {
     await gifPage.waitText("Rooms", 10000);
     await openOffTopic(gifPage);
 
-    // 1. Auto (default): orbit.gif mounts as .mr-picture-anim img[src^="blob:"].
+    // Auto (default): orbit.gif mounts as .mr-picture-anim img[src^="blob:"].
     const autoState = await waitAnim(
       gifPage,
       (s) => s.anims.some((a) => !a.viewer && a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0),
@@ -103,7 +103,7 @@ export async function gifBrowser() {
       !!autoAnim && autoAnim.src.startsWith("blob:") && autoAnim.complete && autoAnim.naturalWidth > 0,
       JSON.stringify(autoState));
 
-    // 2. Switch Settings -> Animated pictures -> on click: unmounts anim, shows still canvas.
+    // Switch Settings -> Animated pictures -> on click: unmounts anim, shows still canvas.
     const setClick = await stepAnimatedSetting(gifPage, "on click");
     const clickStill = await waitAnim(
       gifPage,
@@ -114,7 +114,7 @@ export async function gifBrowser() {
       setClick && clickStill.anims.length === 0 && clickStill.canvases.some((c) => !c.viewer && c.w > 0),
       JSON.stringify({ setClick, clickStill }));
 
-    // 3. First click on orbit.gif plays it inline; second click opens viewer playing at 1x.
+    // First click on orbit.gif plays it inline; second click opens viewer playing at 1x.
     const picRect = clickStill.canvases.find((c) => !c.viewer)?.rect;
     if (picRect) {
       await gifPage.click(picRect.x + picRect.w * 0.5, picRect.y + picRect.h * 0.5);
@@ -160,7 +160,7 @@ export async function gifBrowser() {
     await gifPage.key("Escape", "Escape", 27);
     await sleep(150);
 
-    // 4. Switch Settings -> off: unmounts anim and keeps still canvas.
+    // Switch Settings -> off: unmounts anim and keeps still canvas.
     const setOff = await stepAnimatedSetting(gifPage, "off");
     const offState = await waitAnim(
       gifPage,
@@ -171,7 +171,7 @@ export async function gifBrowser() {
       setOff && offState.anims.length === 0 && offState.canvases.some((c) => !c.viewer && c.w > 0),
       JSON.stringify({ setOff, offState }));
 
-    // 5. Switch back to auto; verify modal cover (F1) and room switch unmount immediately.
+    // Switch back to auto; verify modal cover (F1) and room switch unmount immediately.
     const setAuto = await stepAnimatedSetting(gifPage, "auto");
     const backAuto = await waitAnim(
       gifPage,
@@ -230,7 +230,7 @@ export async function gifBrowser() {
     await gifPage.close();
   }
 
-  // 5b. On a phone the viewer dims the message field below the key bar: that must not stop
+  // On a phone the viewer dims the message field below the key bar: that must not stop
   // the GIF in it (the desktop has no key bar and dims nothing there).
   const gifPhone = await Page.open("gif-phone", null, 390, 844);
   try {
@@ -260,7 +260,7 @@ export async function gifBrowser() {
     await gifPhone.close();
   }
 
-  // 6. prefers-reduced-motion: reduce pauses Auto to still canvas and resumes live when cleared.
+  // prefers-reduced-motion: reduce pauses Auto to still canvas and resumes live when cleared.
   const rmPage = await Page.open("gif-reduced-motion", null, 1280, 800);
   try {
     await rmPage.cmd("Emulation.setEmulatedMedia", {
@@ -293,7 +293,7 @@ export async function gifBrowser() {
   }
 }
 
-// --- 5a-3. Browser createImageBitmap decode + header guard (Step 6): live homeserver ---
+// --- Browser createImageBitmap decode + header guard: live homeserver ----------------
 
 export async function decode() {
   const makeBombJpeg = (w, h) => Buffer.from([
@@ -526,8 +526,8 @@ export async function decode() {
       };
     })()`);
 
-    // 1. Decode Formats Room: PNG and WebP render as real <canvas class="mr-picture">,
-    //    and GIF plays as .mr-picture-anim img[src^="blob:"] with zero half-blocks.
+    // Decode Formats Room: PNG and WebP render as real <canvas class="mr-picture">,
+    // and GIF plays as .mr-picture-anim img[src^="blob:"] with zero half-blocks.
     const openedFormats = await openRoom("Decode Formats Room");
     let formatsReady = false;
     let formatsSnap = null;
@@ -565,8 +565,8 @@ export async function decode() {
       loggedIn && openedFormats && formatsReady,
       `canvases=${formatsSnap?.inlineCount ?? 0}, anims=${formatsAnims.length}, halfblocks=${formatsSnap?.halfblocks ?? -1}${formatsReady ? "" : " text=" + JSON.stringify(lastFormatsTxt)}`);
 
-    // 1b. Plain GIF Room (M2): unencrypted 640x480 GIF (server-thumbnailed) plays inline via
-    //     live StoreAnimBlob AND plays in the viewer (.mr-picture-anim.mr-picture-viewer).
+    // Plain GIF Room: unencrypted 640x480 GIF (server-thumbnailed) plays inline via
+    // live StoreAnimBlob AND plays in the viewer (.mr-picture-anim.mr-picture-viewer).
     const openedPlainGif = await openRoom("Plain GIF Room");
     let plainInlineOk = false;
     let plainInlineAnims = [];
@@ -625,7 +625,7 @@ export async function decode() {
       openedPlainGif && plainInlineOk && plainViewerOk,
       `opened=${openedPlainGif} inline=${JSON.stringify(plainInlineAnims)} viewer=${JSON.stringify(plainViewerAnims)}`);
 
-    // 2. Decode EXIF Room: 240x80 JPEG + Rotate90 renders as 80x240 portrait <canvas> (top red, bottom blue) + viewer canvas + Download original + tap-to-close.
+    // Decode EXIF Room: 240x80 JPEG + Rotate90 renders as 80x240 portrait <canvas> (top red, bottom blue) + viewer canvas + Download original + tap-to-close.
     if (downloadsDir) {
       await send("Browser.setDownloadBehavior", {
         behavior: "allow",
@@ -666,7 +666,7 @@ export async function decode() {
       }
       await sleep(100);
     }
-    // Fix 2 (Report B): while picture viewer is open, #term keeps touch-action: none (NEVER
+    // While the picture viewer is open, #term keeps touch-action: none (NEVER
     // browser page pinch-zoom), two-finger pinch zooms ONLY canvas.mr-picture-viewer (data-zoom
     // > 1.5) with visualViewport.scale === 1, and --mr-font-size stays unchanged.
     const viewerTouchAction = await decPage.eval(`getComputedStyle(document.getElementById("term")).touchAction`);
@@ -693,7 +693,7 @@ export async function decode() {
       viewerFontBefore === "15px" && viewerFontAfter === viewerFontBefore,
       `viewerClass=${viewerCanvasSnap?.viewerClass} touchAction=${viewerTouchAction} dataZoom=${zoomedState.zoom} vvScale=${zoomedState.vvScale} font=${viewerFontBefore}->${viewerFontAfter}`);
 
-    // Task 195 item 2: Ctrl-P (palette) and F1 (help) open over the zoomed viewer, hide the
+    // Ctrl-P (palette) and F1 (help) open over the zoomed viewer, hide the
     // canvas while covered, and preserve exact data-zoom when closed with Esc.
     await decPage.key("p", "KeyP", 80, 2);
     const palOverViewer = await decPage.waitText("Command palette", 5000);
@@ -777,7 +777,7 @@ export async function decode() {
       afterCloseSnap.viewerCount === 0 && !afterCloseSnap.viewerClass && tappedGridAfterViewer,
       `box=${exifItem?.w}x${exifItem?.h} top=${exifItem?.topPx} bot=${exifItem?.botPx} viewer=${viewerCanvasSnap?.viewerCount} closed=${viewerClosed} vv=${vvAfterViewerClose} gridTap=${tappedGridAfterViewer}`);
 
-    // 2b. Real Pictures Room: photo, transparent sticker (zero grid half-blocks/text underneath), video play mark, scroll clip, and popup occlusion.
+    // Real Pictures Room: photo, transparent sticker (zero grid half-blocks/text underneath), video play mark, scroll clip, and popup occlusion.
     const openedReal = await openRoom("Real Pictures Room");
     let realReady = false;
     let realSnap = null;
@@ -914,7 +914,7 @@ export async function decode() {
       behindPicker.items.every((it) => it.bw > 0) && afterPicker.inlineCount === 3,
       `open=${pickerOpen} dims=${dimsBehind} behind=${behindPicker.inlineCount}/${behindPicker.halfblocks} after=${afterPicker.inlineCount}`);
 
-    // 2c. Timeline picture viewer (pictures only, Left=older, Right=newer,
+    // Timeline picture viewer (pictures only, Left=older, Right=newer,
     // ‹/› click, 1x touch swipe vs zoomed pan, Esc back to chat) + flipped gallery viewer.
     const openedSteps = await openRoom("Viewer Steps Room");
     let stepsReady = false;
@@ -1050,7 +1050,7 @@ export async function decode() {
       !!galStepsWalked && !!galTopNewest && !!galLeftVideo && galLeftOldest && galRightVideo && galSwipeOlder && galSwipeNewer && !!galEscToList,
       `walked=${!!galStepsWalked} top=${!!galTopNewest} leftVid=${!!galLeftVideo} oldest=${galLeftOldest} rightVid=${galRightVideo} swipe=${galSwipeOlder}/${galSwipeNewer} esc=${!!galEscToList}`);
 
-    // 3. Decode Refusal Room: 30000x30000 PNG, 30000x30000 JPEG, and corrupt bytes are refused cleanly and Save works.
+    // Decode Refusal Room: 30000x30000 PNG, 30000x30000 JPEG, and corrupt bytes are refused cleanly and Save works.
     if (downloadsDir) {
       await send("Browser.setDownloadBehavior", {
         behavior: "allow",
@@ -1098,7 +1098,7 @@ export async function decode() {
       openedRefuse && bombPngRefused && bombJpgRefused && corruptRefused && corruptGifOk && !!saveDownload,
       `opened=${openedRefuse} bombPng=${bombPngRefused} bombJpg=${bombJpgRefused} corrupt=${corruptRefused} corruptGif=${JSON.stringify(corruptGifState)}/${corruptGifOk} download=${saveDownload?.suggestedFilename ?? "none"}${refuseText ? " text=" + JSON.stringify(refuseText) : ""}`);
 
-    // 4. 50 distinct image decodes: verify bounded wasm linear memory growth.
+    // 50 distinct image decodes: verify bounded wasm linear memory growth.
     const readWasmMem = async () => {
       const proto = await decPage.cmd("Runtime.evaluate", {
         expression: "WebAssembly.Memory.prototype",
@@ -1154,36 +1154,36 @@ export async function decode() {
       openedFifty && fiftyClean && leftFifty && afterLeaveSnap.count === 0 && hbCheck.count === 0 && memBefore > 0 && memDelta <= 4 * 1024 * 1024,
       `before=${(memBefore / 1048576).toFixed(2)} MiB after=${(memAfter / 1048576).toFixed(2)} MiB delta=${(memDelta / 1024).toFixed(1)} KiB stale=${afterLeaveSnap.count}`);
 
-    // 5. M1 regression check: a valid-header PNG whose IDAT fails inside createImageBitmap
+    // A valid-header PNG whose IDAT fails inside createImageBitmap
     // must NOT flip the page into Safari < 17 fallback mode; a subsequent > 12 MP (12.6 MP)
     // encrypted PNG still decodes and displays cleanly as a real <canvas> picture.
-    const m1RoomId = await newRoom("Decode M1 Room");
-    let m1BadFailed = false;
-    let m1HugeDecoded = false;
-    let m1Note = "setup failed";
-    if (m1RoomId) {
-      await sendEncryptedPicture(m1RoomId, "bad-idat.png",
+    const fallbackRoom = await newRoom("Decode Fallback Room");
+    let badRefused = false;
+    let hugeDecoded = false;
+    let fallbackNote = "setup failed";
+    if (fallbackRoom) {
+      await sendEncryptedPicture(fallbackRoom, "bad-idat.png",
         pngAround(64, 64, Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff, 0xfe])), "image/png", { w: 64, h: 64 });
-      const openedM1 = await openRoom("Decode M1 Room");
-      m1BadFailed = openedM1 && (await decPage.waitFor(
+      const openedFallback = await openRoom("Decode Fallback Room");
+      badRefused = openedFallback && (await decPage.waitFor(
         (t) => t.includes("bad-idat.png — could not be loaded") || t.includes("bad-idat.png — the file is damaged"),
         "bad-idat.png decode error",
         15000,
       ));
       const grey = [0x80];
-      await sendEncryptedPicture(m1RoomId, "huge-13mp.png", png(4200, 3000, () => grey), "image/png", { w: 4200, h: 3000 });
-      for (let w = 0; w < 100 && m1BadFailed && !m1HugeDecoded; w++) {
+      await sendEncryptedPicture(fallbackRoom, "huge-13mp.png", png(4200, 3000, () => grey), "image/png", { w: 4200, h: 3000 });
+      for (let w = 0; w < 100 && badRefused && !hugeDecoded; w++) {
         await sleep(150);
         const snap = await scanPictures();
         const txt = await decPage.text();
-        m1Note = `inline=${snap.inlineCount} tooLarge=${txt.includes("too large to display in this browser")}`;
+        fallbackNote = `inline=${snap.inlineCount} tooLarge=${txt.includes("too large to display in this browser")}`;
         if (txt.includes("too large to display in this browser")) break;
-        if (snap.inlineCount >= 1) m1HugeDecoded = true;
+        if (snap.inlineCount >= 1) hugeDecoded = true;
       }
     }
     ok("decode: undecodable image leaves ImageBitmapOptions resize enabled so a >12 MP photo still decodes (M1)",
-      m1BadFailed && m1HugeDecoded,
-      `badFailed=${m1BadFailed} hugeDecoded=${m1HugeDecoded} ${m1Note}`);
+      badRefused && hugeDecoded,
+      `badFailed=${badRefused} hugeDecoded=${hugeDecoded} ${fallbackNote}`);
 
     // Pinch-to-resize in a persisted logged-in session writes text_size into mr.config and survives reload.
     const gPinch = await decPage.geometry();

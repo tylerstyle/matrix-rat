@@ -10,7 +10,7 @@ import { ask, createRoom, ENCRYPTED, newestEvents, sendMessage, upload } from ".
 import { leaveAndLogOut, logInAtServer, newAccount } from "./driver/accounts.mjs";
 import { openRoomOn } from "./driver/chat.mjs";
 
-// --- 5c. OAuth by redirect against a real account service -------------------------
+// --- OAuth by redirect against a real account service --------------------------------
 // With SMOKE_OAUTH_HOMESERVER: check/oauth-servers.sh's Synapse, which delegates its logins
 // to MAS (as matrix.org does), each on an https origin of its own with a self-signed
 // certificate (smoke.sh starts Chromium with --ignore-certificate-errors then). The whole
@@ -109,7 +109,7 @@ export async function oauth() {
   }, "the restored OAuth session", 60000);
   ok("oauth: a reload restores the session", restored && !sawLogin);
 
-  // Logout: the palette's Log out, confirmed (as part 5). Then both tokens are dead at the
+  // Logout: the palette's Log out, confirmed. Then both tokens are dead at the
   // servers: Synapse refuses the access token, MAS the refresh token.
   const tokens = (await page.eval(read))?.tokens ?? record?.tokens ?? {};
   noted.secret("token", tokens.access, tokens.refresh);
@@ -166,7 +166,7 @@ export async function oauth() {
   await page.screenshot("13-oauth-refused.png");
 }
 
-// --- 5a-1. Old logins: the newest of the account stays, the others go after 30 days --
+// --- Old logins: the newest of the account stays, the others go after 30 days --------
 // Three logins of one account (its own, not alice's), each over the one before. Their dates
 // are set back, as after 30 days; the stores are real ones.
 
@@ -403,7 +403,7 @@ export async function oldLogins() {
   }
 }
 
-// --- 9. The end of a session: a freeze, a logout, another tab's --------------------
+// --- The end of a session: a freeze, a logout, another tab's -------------------------
 // Tokens refreshed while the page was frozen are in the record once it runs again; the
 // notifications go with the login (and only with it); a tab that stopped shows nothing of
 // the chat any more, and lets go of all it held when the login ends in the other tab (a
@@ -507,10 +507,10 @@ export async function sessionEnd() {
     await sendMessage(token, roomId, { msgtype: "m.text", body: marker });
     const roomOpen = await openRoom(tabA, roomName, marker);
 
-    // 9a. A message is refused for a token that ran out, the refresh is under way, and
-    //     the page freezes; the answer comes as it wakes, before its worker lock is back. If
-    //     the SDK wants to store something by then, that is refused, and the page loads
-    //     again. Either way the record has the new tokens, and the message is sent once.
+    // A message is refused for a token that ran out, the refresh is under way, and
+    // the page freezes; the answer comes as it wakes, before its worker lock is back. If
+    // the SDK wants to store something by then, that is refused, and the page loads
+    // again. Either way the record has the new tokens, and the message is sent once.
     const refreshOf = (page) => page.eval("JSON.parse(localStorage.getItem('mr.session') || '{}').tokens?.refresh ?? null");
     const refreshBefore = await refreshOf(tabA);
     await tabA.key("3", "Digit3", 51, 1); // Alt-3 focus composer
@@ -567,8 +567,8 @@ export async function sessionEnd() {
         before: refreshBefore === "smoke-refresh-one", after: refreshAfter === "smoke-refresh-two" }));
     await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
 
-    // 9b. The notifications stay while the login does: at another start, at one that
-    //     cannot read the record, and at one that asks to log in again.
+    // The notifications stay while the login does: at another start, at one that
+    // cannot read the record, and at one that asks to log in again.
     await send("Browser.grantPermissions", {
       permissions: ["notifications"],
       origin: homeserver,
@@ -592,8 +592,8 @@ export async function sessionEnd() {
     ok("session-end: notifications stay at a start with the session, with one that cannot be read, and with one to log in to again",
       shown === 3 && Object.values(stay).every((count) => count === 3), JSON.stringify({ shown, ...stay }));
 
-    // 9c. Another tab takes the session over: the stopped tab offers what was being
-    //     written, names what its Reload loses, and holds none of the chat's text.
+    // Another tab takes the session over: the stopped tab offers what was being
+    // written, names what its Reload loses, and holds none of the chat's text.
     await afterStart(tabA, "bob");
     const roomAgain = await openRoom(tabA, roomName, marker);
     await tabA.key("3", "Digit3", 51, 1);
@@ -626,7 +626,7 @@ export async function sessionEnd() {
       JSON.stringify({ fileWaits, text: stopped?.text }));
     await tabA.screenshot("end-stopped.png");
 
-    // 9d. The logout in the other tab. (A third tab waits at "Use here" meanwhile: for 9f.)
+    // The logout in the other tab. (A third tab waits at "Use here" meanwhile: it takes over later.)
     tabC = await Page.open("end-c", sessionUrl, 1280, 800, "dark", tabA.browserContextId);
     const waits = await tabC.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
     const shownAgain = await showNotifications(tabB);
@@ -682,8 +682,8 @@ export async function sessionEnd() {
     ok("session-end: every tab answers the service worker, also the one that says it was logged out",
       answers.length === 3 && answers.every((answer) => answer === "answered"), answers.join(" "));
 
-    // 9e. Notifications that outlived the logout (the page was gone before the browser
-    //     had listed them): the next start without a session closes them.
+    // Notifications that outlived the logout (the page was gone before the browser
+    // had listed them): the next start without a session closes them.
     const shownWithout = await showNotifications(tabB);
     await tabB.navigate(sessionUrl);
     const loginScreen = await tabB.waitText("Log in to Matrix", 60000);
@@ -692,9 +692,9 @@ export async function sessionEnd() {
       shownWithout === 3 && loginScreen && leftAfterStart === 0,
       JSON.stringify({ shownWithout, loginScreen, leftAfterStart }));
 
-    // 9f. The tab that waited at "Use here" during the logout takes over and logs in; then
-    //     it is taken over itself. That login lives: the tab offers its unsent draft, and
-    //     says nothing of a logout.
+    // The tab that waited at "Use here" during the logout takes over and logs in; then
+    // it is taken over itself. That login lives: the tab offers its unsent draft, and
+    // says nothing of a logout.
     await tabC.cmd("Page.bringToFront");
     if (waits?.button === "Use here") await tabC.clickOverlayButton();
     const { loggedIn: loggedInAgain, record: later } = await logInOn(tabC, "bob", "bobpass");
@@ -705,7 +705,7 @@ export async function sessionEnd() {
     await tabC.type(draft);
     const typedAgain = await tabC.waitText(draft, 5000);
     await tabC.eval("window.__endOld = 1");
-    // What this page makes of pictures and lets go of again, for 9g.
+    // What this page makes of pictures and lets go of again, for the end of the login below.
     await tabB.cmd("Page.addScriptToEvaluateOnNewDocument", {
       source: `(() => {
         const held = window.__endHeld = { bitmaps: new Set(), urls: new Set() };
@@ -747,14 +747,14 @@ export async function sessionEnd() {
         afterStopC.term === 0 && !afterStopC.marker && afterStopC.draft,
       JSON.stringify({ loggedInAgain, roomThere, typedAgain, runsInB, sameC, text: stoppedC?.text, ...afterStopC }));
 
-    // 9g. The server ends that login (its device is logged out from elsewhere). A server may
-    //     refuse the refresh of its tokens with a 403 then, as Tuwunel does: the app cannot
-    //     tell that from a login that only has to be confirmed, and asks for the password of
-    //     the same device. That login may live, so the stopped tab stays as it is, with its
-    //     draft; logged out there, it is over for both.
-    //     That tab goes on in the same page. It has a picture, a draft and the emoji picker
-    //     open as its session ends, and the picture was just saved: the page alone keeps the
-    //     address of a download, for a minute.
+    // The server ends that login (its device is logged out from elsewhere). A server may
+    // refuse the refresh of its tokens with a 403 then, as Tuwunel does: the app cannot
+    // tell that from a login that only has to be confirmed, and asks for the password of
+    // the same device. That login may live, so the stopped tab stays as it is, with its
+    // draft; logged out there, it is over for both.
+    // That tab goes on in the same page. It has a picture, a draft and the emoji picker
+    // open as its session ends, and the picture was just saved: the page alone keeps the
+    // address of a download, for a minute.
     const holds = () => tabB.eval(`(() => {
       const hidden = (id) => document.getElementById(id).hidden;
       return {

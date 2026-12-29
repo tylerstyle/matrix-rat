@@ -11,7 +11,7 @@ import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
 import { openRoomOn } from "./driver/chat.mjs";
 import { png } from "./driver/images.mjs";
 
-// --- 2f. The doctor's caches (docs/developers/WEB-PHASE-3.md, B4) ----------------------
+// --- The doctor's caches -------------------------------------------------------------
 
 export async function doctor() {
   // In ?demo: the doctor opens, the site's storage estimate resolves, nothing is missing.
@@ -41,7 +41,7 @@ export async function doctor() {
   await dr.close();
 
   if (!sessionUrl) {
-    info("the doctor with a session (part 2f) needs a session page URL: skipped");
+    info("the doctor with a session needs a session page URL: skipped");
   } else {
     // Logged in: a room with 300 messages and 5 pictures; the doctor under a 4x slower
     // processor shows the stores, the media cache, the site's storage and the cached media,
@@ -188,7 +188,7 @@ export async function doctor() {
   }
 }
 
-// --- 3. In a frame: refused ----------------------------------------------------------
+// --- In a frame: refused -------------------------------------------------------------
 
 export async function framed() {
   // A page of the same origin without the page's content security policy (smoke.sh's
@@ -207,7 +207,7 @@ export async function framed() {
   await page.screenshot("7-framed.png");
 }
 
-// --- 4. Stored settings and the colour scheme ----------------------------------------
+// --- Stored settings and the colour scheme -------------------------------------------
 
 export async function scheme() {
   const chromeColors = `(() => {
@@ -267,7 +267,7 @@ export async function scheme() {
     darkChrome.metaDark === "#16161d" && darkChrome.metaLight === "#16161d",
     `grid=${darkGrid}, bar=${darkChrome.bar}, kbEsc=${darkKb.esc?.bg}, meta=${darkChrome.metaDark}`);
 
-  // Restored S4 case: visible #field bar (mr.text_field=always) follows theme colours for
+  // The visible #field bar (mr.text_field=always) follows theme colours for
   // #field, #field-text, and #field-send (both disabled surface-high and enabled primary)
   // in rat-light and rat-dark.
   await frame.eval("localStorage.setItem('mr.text_field', 'always')");
@@ -385,7 +385,7 @@ export async function scheme() {
   await splash.close();
 }
 
-// --- 5b. The browser's answer about notifications, links and copy (step 18, part 1) --
+// --- The browser's answer about notifications, links and copy ------------------------
 
 const keyC = (page) => page.key("c", "KeyC", 67, 0, "c");
 

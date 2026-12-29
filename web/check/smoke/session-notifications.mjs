@@ -10,7 +10,7 @@ import { ask, createRoom, joinRoom, leaveForGood, sendMessage } from "./driver/s
 import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
 import { switchToRoom } from "./driver/chat.mjs";
 
-// Notifications through the active service worker (step 18 part 2):
+// Notifications through the active service worker:
 // 1) Message in another room calls registration.showNotification with terminal title/body,
 //    icon-192.png and badge-96.png.
 // 2) Clicking the notification (real sw.js notificationclick) closes it, focuses and opens that room.
@@ -556,7 +556,7 @@ export async function sessionNotifications({ page, synced }) {
         `tookOver=${tookOverNotify}, noteReady=${noteReady}, focus(demo=${demoHasFocus2},owner2=${owner2HasFocus2},stopped=${stoppedHasFocus2}), swFocus(demo=${swDemo2?.focused},owner2=${swOwner2?.focused},stopped=${swStopped2?.focused}), actions(focus=${click2?.focusCalls},open=${click2?.openWindowCalls}), owner2Opened=${owner2Opened}, clicks(owner2=${owner2Clicks},stopped=${pageClicks2},demo=${demoClicks2})${takeoverDiag}`,
       );
 
-      // Late-owner case (Task 140/155 item 1): open a "Use here" tab (`staleUseHereTab`) and
+      // Late-owner case: open a "Use here" tab (`staleUseHereTab`) and
       // focus it BEFORE the live owner (`elsewhereTab`), while delaying `elsewhereTab`'s probe
       // reply past PROBE_TIMEOUT_MS (1500 ms > 1000 ms). Because `staleUseHereTab` answers
       // `{ owns: false }` immediately from start.rs, sw.js does NOT focus it or open a second
@@ -642,7 +642,7 @@ export async function sessionNotifications({ page, synced }) {
             .catch(() => {});
         }
 
-        // Stale "Use here" tab + owner closed (Task 155 item 1): close `elsewhereTab` (the
+        // Stale "Use here" tab + owner closed: close `elsewhereTab` (the
         // owner) while keeping `staleUseHereTab` (stale "Use here" overlay, no shell) open
         // and focused alongside `?demo`. Every candidate answers `{ owns: false }` from
         // start.rs, so sw.js takes the single-action `openWindow(SCOPE)` path (0 focus calls,
@@ -746,7 +746,7 @@ export async function sessionNotifications({ page, synced }) {
           }
         }
 
-        // Starting owner held before attach_shell (Task 157 item 1): open a fresh session
+        // Starting owner held before attach_shell: open a fresh session
         // tab and hold its first `mr.page` lock request (after start.rs installs the early
         // listener with `pending: true`, before `attach_shell()`). Even with a focused
         // "Use here" tab in front, sw.js must NOT call `openWindow()`, must focus ONLY the
@@ -972,7 +972,7 @@ export async function sessionNotifications({ page, synced }) {
             })()`,
           );
 
-        // Two pending starting tabs race (Task 159 item 1): hold two fresh session tabs
+        // Two pending starting tabs race: hold two fresh session tabs
         // before `attach_shell`, with `raceLoserTab` focused (index 0 in matchAll) so sw.js
         // spends its single `focus()` on `raceLoserTab`. When `raceWinnerTab` acquires the
         // lock and `raceLoserTab` answers final `{ owns: false, pending: false }`, sw.js
@@ -1063,7 +1063,7 @@ export async function sessionNotifications({ page, synced }) {
           if (raceWinnerTab) await raceWinnerTab.close().catch(() => {});
         }
 
-        // Task 162 nit 1: the focused loser initially answers `{ owns: false, pending: false }`
+        // The focused loser initially answers `{ owns: false, pending: false }`
         // and shows "Use here" while the winner is still restoring (`{ owns: true, ready: false }`);
         // the user clicks "Use here" in the focused loser -> sw.js keeps probing ALL live windows
         // (never shutting out the focused tab) and delivers the click once to the loser once ready.
@@ -1170,7 +1170,7 @@ export async function sessionNotifications({ page, synced }) {
           if (takeoverWinnerTab) await takeoverWinnerTab.close().catch(() => {});
         }
 
-        // Task 162 nit 2: a ready owner in the background while the focused tab stays pending
+        // A ready owner in the background while the focused tab stays pending
         // gets the click at once (<= 2 probe rounds) without waiting for the focused tab to settle.
         let bgOwnerTab = null;
         let stuckPendingTab = null;
@@ -1254,7 +1254,7 @@ export async function sessionNotifications({ page, synced }) {
           if (bgOwnerTab) await bgOwnerTab.close().catch(() => {});
         }
 
-        // Task 164 nit 1: when a frozen/silent tab stalls its probe until PROBE_TIMEOUT_MS (1 s),
+        // When a frozen/silent tab stalls its probe until PROBE_TIMEOUT_MS (1 s),
         // sw.js resolves the Branch 4 round as soon as the ready owner replies (`owns && ready`)
         // instead of waiting for the frozen tab's timeout.
         let fastOwnerTab = null;
@@ -1347,7 +1347,7 @@ export async function sessionNotifications({ page, synced }) {
           if (fastOwnerTab) await fastOwnerTab.close().catch(() => {});
         }
 
-        // Task 168 nit 1: on the FIRST probe round, any live owner (even still restoring,
+        // On the FIRST probe round, any live owner (even still restoring,
         // `{ owns: true, ready: false }`) ends the round immediately and gets `focus()`
         // within < 500 ms without waiting for a frozen/silent tab's 1 s probe timeout,
         // then receives the click once ready with one window action.
@@ -1739,7 +1739,7 @@ export async function sessionNotifications({ page, synced }) {
     if (currentToken) await leaveForGood(currentToken, [secondId, awayId]);
     await leaveAndLogOut(bobToken, [secondId]);
   }
-  // Reload cleanly with service worker restored before the rest of part 5.
+  // Reload cleanly with service worker restored before the rest of the session.
   await page.navigate(sessionUrl);
   await page.waitFor(synced, "clean session reload after notification checks", 60000);
   await afterStart(page, "alice");

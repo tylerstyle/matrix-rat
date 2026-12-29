@@ -60,7 +60,7 @@ async function serverHasCatchPlace() {
 
 // Puts away what follows a saved recovery key. "ok" when the offer came where the server
 // has the place, and only there, also when it came late, and none of the pages is open.
-export async function putAwayKeyPages(page) {
+async function putAwayKeyPages(page) {
   const has = await serverHasCatchPlace();
   let offered = has && (await page.waitText(CATCH_OFFER, 5000));
   let open = null;

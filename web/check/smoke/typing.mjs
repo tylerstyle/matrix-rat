@@ -7,7 +7,7 @@ import { WINDOW_READ } from "./driver/login.mjs";
 import { ask, createRoom } from "./driver/server.mjs";
 import { need, throwaway } from "./driver/accounts.mjs";
 
-// --- 2e. "Enter on phones" (D5) and OnePlus fixes (Task 178) ---
+// --- "Enter on phones", and what a OnePlus showed ------------------------------------
 
 export async function kb() {
   const kb = await Page.open("kb-phone", null, 390, 844);
@@ -24,7 +24,7 @@ export async function kb() {
     await sleep(120);
   };
 
-  // D5: "Enter on phones", flipped at run time through the command palette.
+  // "Enter on phones", flipped at run time through the command palette.
   const flipSetting = async (touchId, toast) => {
     await kb.pressBar("palette", touchId);
     await kb.waitText("Command palette", 5000);
@@ -108,7 +108,7 @@ export async function kb() {
     `alt=${altLatched.alt?.state}->${altSpent.alt?.state}, prevented=${altPrevented}, value=${JSON.stringify(twoLines.ta?.value)}, notSent=${notSent}`);
   await clearField();
 
-  // The OnePlus round (Task 178): the phone's shape there, 384 wide, 725 high and 446 with
+  // The OnePlus round: the phone's shape there, 384 wide, 725 high and 446 with
   // the keyboard up, with Return set to send.
   const fieldNow = () => kb.eval(`(() => { const t = document.getElementById('field-text') || document.getElementById('field-line') || document.getElementById('field-secret');
     return { value: t?.value ?? '', start: t?.selectionStart ?? 0, end: t?.selectionEnd ?? 0,
@@ -489,7 +489,7 @@ export async function kb() {
     o5Question.blurred && o5Question.active === "field-line" && o5Question.placeholder === "Question" && isProse(o5Question),
     `topic=${o5Topic.active}/${o5Topic.placeholder}/${o5Topic.autocorrect}, name=${o5Name.active}/${o5Name.placeholder}/${o5Name.autocorrect}, answer=${o5Answer.active}/${o5Answer.placeholder}, question=${o5Question.active}/${o5Question.placeholder}`);
 
-  // Fix 1 (Report C): at OnePlus geometry (384x725, 15px, 41 cols, 25-col composer box),
+  // At OnePlus geometry (384x725, 15px, 41 cols, 25-col composer box),
   // a full 25-char line "Select these words please" must NOT wrap onto line 2 or scroll
   // scrollTop down, and tapping at chars 5, 12, 20, 8 must move BOTH textarea.selectionStart
   // AND engine cursor to those exact positions (both at 15px and 23px).
@@ -541,8 +541,8 @@ export async function kb() {
     `scroll=${boxMetrics15.scrollTop}/${boxMetrics15.scrollHeight}vs${boxMetrics15.clientHeight}, taps=${JSON.stringify(tapPositions15)}, inserted=${JSON.stringify(afterInsertAt8)}`);
   await clearField();
 
-  // Step text size to 23px via F2 Settings ("Text size") -> check Fix 4 (27-col keybar keeps
-  // ≡ Esc Ctl Alt ↵ ← ↑ ↓ → Pst) AND Fix 1 at 23px (wrapped multi-line tap accuracy).
+  // Step text size to 23px via F2 Settings ("Text size") -> the key bar at 27 columns keeps
+  // ≡ Esc Ctl Alt ↵ ← ↑ ↓ → Pst, and taps on wrapped lines land where they should.
   const stepTextSize = async (steps) => {
     await kb.key("F2", "F2", 113);
     await kb.waitText("Text size", 5000);
@@ -609,7 +609,7 @@ export async function kb() {
   await kb.waitGeometry((x) => x.columns >= 40 && fits(x));
   await sleep(100);
 
-  // Fix 6 (Report F): Room info & "▸ Room settings" on phone viewport (384x725):
+  // Room info & "▸ Room settings" on phone viewport (384x725):
   // - Opening Room info (from Palette AND from closed keyboard) does NOT auto-focus Filter
   // - Tapping "▸ Room settings" keeps keyboard closed
   // - Tapping "Members" filter focuses field-line (type=search, no password input); tapping "▸ Room settings" blurs it again.
@@ -676,7 +676,7 @@ export async function kb() {
     findState.enterHint === "search" && !findState.hasSecret && findState.passwordCount === 0,
     `state=${JSON.stringify(findState)}`);
 
-  // Phone Round 1 F2: "Find a room" from focused composer keeps #field-line focused
+  // "Find a room" from focused composer keeps #field-line focused
   // (Gboard Go / beforeinput insertLineBreak, key bar ↵, and tapping the palette row),
   // typing filters rooms without an extra tap, Palette -> Esc and Palette -> Find in room
   // -> Esc preserve #field-line focus, and blurring #field-line keeps Palette -> Esc blurred.
@@ -767,7 +767,7 @@ export async function kb() {
   await sleep(250);
   await tapComposer(88);
 
-  // Task 188: while the composer draft starts with "/" (a slash command, excluding "//"),
+  // While the composer draft starts with "/" (a slash command, excluding "//"),
   // phone autocorrect / spellcheck / autocapitalize turn off and flip right back on after.
   await clearField();
   const readCorrections = () => kb.eval(`(() => {
@@ -811,7 +811,7 @@ export async function kb() {
     `hint=${backField.ta?.enterHint}, beforeinput=${backPrevented}`);
   await kb.close();
 
-  // 1.4.2 (the user's idea): ↵ (Enter) on the key bar, between Alt and ←. With the keyboard
+  // ↵ (Enter) on the key bar, between Alt and ←. With the keyboard
   // closed, the bar's ↓ reaches a Settings entry and ↵ changes it as Enter does, and the
   // keyboard stays closed; in the message box ↵ does what the phone keyboard's Enter does
   // (Settings → Enter on phones: a line break by default, or send), and Alt then ↵ is a
@@ -1056,7 +1056,7 @@ export async function kb() {
   }
 }
 
-// --- 2g. Typing on a computer: dead keys, input methods, and no difference without them ---
+// --- Typing on a computer: dead keys, input methods, and no difference without them ---
 
 export async function desktopTyping() {
   const opened = new Set();

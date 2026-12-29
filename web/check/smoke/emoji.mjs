@@ -8,7 +8,7 @@ import { ask, createRoom, sendMessage, upload } from "./driver/server.mjs";
 import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
 import { openRoomOn } from "./driver/chat.mjs";
 
-// --- 2a'. The emoji window of a phone answers a tap: the outline, the flash and the line with
+// --- The emoji window of a phone answers a tap: the outline, the flash and the line with
 // the message (demo) ---
 
 export async function emojiTap() {
@@ -507,7 +507,7 @@ export async function emojiTap() {
   }
 }
 
-// --- 5a-6b. Browser custom emoji pictures (m.room.image_pack + inline <img>) ----------
+// --- Browser custom emoji pictures (m.room.image_pack + inline <img>) ----------------
 
 export async function emojiWeb() {
   let bobToken = "";

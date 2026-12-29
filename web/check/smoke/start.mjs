@@ -8,7 +8,7 @@ import { KEPT, timesSaid } from "./driver/login.mjs";
 import { ask } from "./driver/server.mjs";
 import { logInAtServer } from "./driver/accounts.mjs";
 
-// --- 1. Without ?demo: the login screen; answers of a login by the browser --------
+// --- Without ?demo: the login screen; answers of a login by the browser --------------
 
 export async function plain() {
   const page = await Page.open("plain", pageUrl);
@@ -179,7 +179,7 @@ export async function plain() {
   ok("nothing of a login that is not kept stays in the page", !after.record && !after.passphrase && !after.pending);
 }
 
-// --- 1b. The test build's leftovers (step 19): offline / refused / corrupt ----------
+// --- The test build's leftovers: offline / refused / corrupt -------------------------
 
 export async function leftovers() {
   const openDb = (name) => `new Promise((resolve, reject) => {
@@ -677,7 +677,7 @@ export async function leftovers() {
   await page.close();
 }
 
-// --- 5a. The test build's leftovers (step 19): live logout on dev homeserver --------
+// --- The test build's leftovers: live logout on dev homeserver -----------------------
 
 export async function leftoversLive() {
   const { access_token: oldToken = "", device_id: oldDevice = "", user_id: oldUser = "" } =

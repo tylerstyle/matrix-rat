@@ -1575,11 +1575,18 @@ class SmokeScriptTests(unittest.TestCase):
         files = [check / "smoke.mjs", *sorted((check / "smoke").rglob("*.mjs"))]
         return "\n".join(path.read_text(encoding="utf-8") for path in files)
 
+    # How smoke.mjs asks whether a part runs; each of these ways also takes down the part's name.
+    ASKS = re.compile(r'^if \((?:(?P<way>part|live|partByName)\(|partWith\("[^"]*", \w+, )"(?P<name>[^"]+)"\)\) await ', re.MULTILINE)
+
+    @staticmethod
+    def _smoke_file(name: str) -> str:
+        return (REPO_ROOT / "web" / "check" / name).read_text(encoding="utf-8")
+
     def test_parallel_shards_partition_every_smoke_part_exactly_once(self) -> None:
-        smoke_mjs = self._smoke_sources()
-        smoke_sh = (REPO_ROOT / "web" / "check" / "smoke.sh").read_text(encoding="utf-8")
-        all_parts = set(re.findall(r'\bpart\("([^"]+)"\)', smoke_mjs)) - {"oauth"}
-        shard_lists = re.findall(r'^SMOKE_SHARD_[A-Z0-9_]+="([^"]+)"$', smoke_sh, re.MULTILINE)
+        # The parts are listed in smoke.mjs. `oauth` needs a server that no whole run has.
+        by_name = {m["name"] for m in self.ASKS.finditer(self._smoke_file("smoke.mjs")) if m["way"] == "partByName"}
+        all_parts = {m["name"] for m in self.ASKS.finditer(self._smoke_file("smoke.mjs"))} - by_name - {"oauth"}
+        shard_lists = re.findall(r'^SMOKE_SHARD_[A-Z0-9_]+="([^"]+)"$', self._smoke_file("smoke.sh"), re.MULTILINE)
         self.assertGreaterEqual(len(shard_lists), 3, "expected at least 3 parallel smoke shards")
         seen: list[str] = []
         for raw in shard_lists:
@@ -1593,22 +1600,21 @@ class SmokeScriptTests(unittest.TestCase):
             f"missing={sorted(all_parts - shard_set)} extra={sorted(shard_set - all_parts)}",
         )
 
-    def test_every_guarded_smoke_part_registers_when_its_guard_is_unset(self) -> None:
-        smoke_mjs = self._smoke_sources()
-        known_match = re.search(r"const knownParts = new Set\(\[([^\]]*)\]\);", smoke_mjs)
-        self.assertIsNotNone(known_match, "missing initial knownParts set in smoke.mjs")
-        preseeded = set(re.findall(r'"([^"]+)"', known_match.group(1)))
-        guarded = re.findall(r"&&\s*part\(\"([^\"]+)\"\)", smoke_mjs)
-        self.assertGreaterEqual(len(guarded), 20, "expected guarded parts in smoke.mjs")
-        else_parts = set(re.findall(r"else\s+if\s*\(\s*part\(\"([^\"]+)\"\)\s*\)", smoke_mjs))
-        missing = sorted({name for name in guarded if name not in preseeded and name not in else_parts})
-        self.assertEqual(
-            missing,
-            [],
-            f"guarded smoke.mjs parts missing else-if registration or knownParts entry: {missing}",
-        )
-        for fixed in ("leftovers-live", "files", "olm-unwedge", "wake"):
-            self.assertIn(fixed, else_parts)
+    def test_every_smoke_part_is_asked_for_by_its_name(self) -> None:
+        # A part behind a condition of its own (`if (sessionUrl && part("x"))`) would not be known
+        # where the condition fails, and SMOKE_ONLY=x would then say that there is no such part.
+        smoke_mjs = self._smoke_file("smoke.mjs")
+        begun = [line for line in smoke_mjs.splitlines() if re.search(r"\bawait \w+\(\);", line)]
+        asked = [line for line in begun if self.ASKS.match(line)]
+        self.assertGreaterEqual(len(asked), 35, "expected the parts in smoke.mjs")
+        others = [re.search(r"\bawait (\w+)\(\);", line)[1] for line in begun if line not in asked]
+        # The first and the last step, and three parts that have several names: frozen-tab.mjs knows
+        # them. Their first names are in the comments here.
+        self.assertEqual(others, ["connect", "storeRace", "wakeCount", "wakeAgain", "wholeRun"])
+        named = [name for names in re.findall(r"^// Only by name \(([^)]+)\)", smoke_mjs, re.MULTILINE) for name in names.split(", ")]
+        self.assertEqual(named, ["store-race", "store-race-ungated", "wake-count", "wake-again"])
+        for name in named:
+            self.assertIn(f'"{name}"', self._smoke_file("smoke/frozen-tab.mjs"))
 
     def test_what_must_not_come_out_is_found_and_told_without_the_value(self) -> None:
         node = shutil.which("node")

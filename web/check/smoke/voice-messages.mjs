@@ -11,7 +11,7 @@ import { openRoomOn } from "./driver/chat.mjs";
 import { uploadEncrypted } from "./driver/encrypted-file.mjs";
 import { WATCH_BLOB_URLS } from "./driver/watches.mjs";
 
-// --- 5a-4. Voice and audio messages play in the page (1.4) ---------------------------
+// --- Voice and audio messages play in the page ---------------------------------------
 // A small Ogg/Opus voice message (made here: Ogg pages of Opus silence) plays in the
 // page's one <audio> element from a Blob URL: readied inside the key that starts it,
 // its position advances, Space pauses and resumes, the arrows seek, a click on the
@@ -343,7 +343,7 @@ export async function playback() {
   }
 }
 
-// --- 5a-7. Browser voice message recording (Task 236) --------------------------------
+// --- Browser voice message recording -------------------------------------------------
 // Behind the browser-only "Record voice messages" switch (off by default). Requires
 // headless Chromium launched with --use-fake-device-for-media-stream and
 // --use-fake-ui-for-media-stream. Checks:
@@ -530,7 +530,7 @@ export async function voice() {
     bobToken = (await logInAtServer("bob", "bobpass", "smoke voice setup")).access_token;
     roomId = await createRoom(bobToken, "Voice Record Room");
 
-    // 2. Unsupported browser (MediaRecorder removed before load): switch says "not available", stays off, 0 getUserMedia.
+    // Unsupported browser (MediaRecorder removed before load): switch says "not available", stays off, 0 getUserMedia.
     await unsupPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VOICE_WATCH });
     await unsupPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: "delete window.MediaRecorder;" });
     await unsupPage.navigate(demoUrl);
@@ -550,7 +550,7 @@ export async function voice() {
       JSON.stringify({ row: unsupRow.line.trim(), toast: unsupToast, after: unsupAfter.trim(), gum: unsupSt.gumCalls }));
     await unsupPage.close().catch(() => {});
 
-    // 1. Desktop session: default OFF -> hidden in composer, Help, palette; Alt-M is a no-op; 0 getUserMedia.
+    // Desktop session: default OFF -> hidden in composer, Help, palette; Alt-M is a no-op; 0 getUserMedia.
     await deskPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VOICE_WATCH });
     await deskPage.navigate(sessionUrl);
     const { loggedIn } = await logInOn(deskPage, "bob", "bobpass");
@@ -580,7 +580,7 @@ export async function voice() {
       opened && noMicOff && helpOff && paletteOff && offSt.gumCalls === 0 && !(await deskPage.text()).includes("starting…"),
       JSON.stringify({ opened, noMicOff, helpOff, paletteOff, gum: offSt.gumCalls }));
 
-    // 3. Toggle "Record voice messages" ON: setting updates, mic glyph appears, STILL 0 getUserMedia.
+    // Toggle "Record voice messages" ON: setting updates, mic glyph appears, STILL 0 getUserMedia.
     const rowOff = await openVoiceSettingRow(deskPage);
     let rowOnLine = "";
     if (rowOff.found) {
@@ -601,7 +601,7 @@ export async function voice() {
         onSt.gumCalls === 0 && onText.includes("🎤"),
       JSON.stringify({ before: rowOff.line.trim(), after: rowOnLine.trim(), gum: onSt.gumCalls, hasMic: onText.includes("🎤") }));
 
-    // 4. Denied microphone permission shows clear recovery instructions pointing to browser settings.
+    // Denied microphone permission shows clear recovery instructions pointing to browser settings.
     await deskPage.eval(`window.__mrVoice.denyNext = true;`);
     await deskPage.key("m", "KeyM", 77, 1);
     const deniedToast = await deskPage.waitFor(
@@ -614,7 +614,7 @@ export async function voice() {
       deniedToast && deniedSt.gumCalls === 1 && deniedSt.trackCount === 0,
       JSON.stringify({ deniedToast, gum: deniedSt.gumCalls, tracks: deniedSt.trackCount }));
 
-    // 5. Discard with Esc cancels cleanly and stops all MediaStreamTracks ("ended").
+    // Discard with Esc cancels cleanly and stops all MediaStreamTracks ("ended").
     await deskPage.key("m", "KeyM", 77, 1);
     const recStarted1 = await deskPage.waitFor((t) => /● 0:0\d/.test(t), "running recording timer (discard)", 10000);
     await deskPage.key("Escape", "Escape", 27);
@@ -628,7 +628,7 @@ export async function voice() {
         tracks: afterDiscard?.trackStates, stops: afterDiscard?.stopCalls,
       }));
 
-    // 6. Record ~2.5 s -> stop -> listen preview (NO Media Session!) -> send -> inspect Ogg/Opus -> play sent message.
+    // Record ~2.5 s -> stop -> listen preview (NO Media Session!) -> send -> inspect Ogg/Opus -> play sent message.
     const tracksBeforeRec = (await voiceState(deskPage)).trackCount;
     await deskPage.key("m", "KeyM", 77, 1);
     const recRunning = await deskPage.waitFor((t) => /● 0:0[2-9]/.test(t), "recording reaches >= 2 s", 12000);
@@ -757,7 +757,7 @@ export async function voice() {
         t: sentPlaying?.t?.toFixed(2), msTitle: sentPlaying?.msTitle, revoked: sentStopped?.oggRevoked,
       }));
 
-    // 7. Switching rooms while recording stops every MediaStreamTrack.
+    // Switching rooms while recording stops every MediaStreamTrack.
     const tracksBeforeSwitch = (await voiceState(deskPage)).trackCount;
     await deskPage.key("m", "KeyM", 77, 1);
     const recSwitch = await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording before room switch", 10000);
@@ -771,7 +771,7 @@ export async function voice() {
       recSwitch && !!afterSwitch && afterSwitch.allEnded,
       JSON.stringify({ started: recSwitch, tracks: afterSwitch?.trackStates }));
 
-    // 7b. Finding 1 (HIGH) + 7(e): window blur while getUserMedia permission prompt is
+    // Window blur while getUserMedia permission prompt is
     // pending must NOT cancel the first recording; visibilitychange -> hidden stops it
     // cleanly and KEEPS the take as a draft chip.
     const tracksBeforeBlur = (await voiceState(deskPage)).trackCount;
@@ -809,7 +809,7 @@ export async function voice() {
       await deskPage.waitGone("✕", 4000);
     }
 
-    // 7c. Finding 2 (MEDIUM): pagehide (bfcache) releases mic tracks AND clears engine take (never stuck in Saving).
+    // pagehide (bfcache) releases mic tracks AND clears engine take (never stuck in Saving).
     const tracksBeforeHide = (await voiceState(deskPage)).trackCount;
     await deskPage.key("m", "KeyM", 77, 1);
     const recBeforeHide = await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording before pagehide", 10000);
@@ -833,7 +833,7 @@ export async function voice() {
       recBeforeHide && !!afterPagehide && afterPagehide.allEnded && clearedAfterHide && recAfterRestore,
       JSON.stringify({ recBeforeHide, clearedAfterHide, recAfterRestore, tracks: afterPagehide?.trackStates }));
 
-    // 7d. Finding 3 + 7: 2 s stop failsafe salvages collected timeslice chunks when onstop never fires.
+    // 2 s stop failsafe salvages collected timeslice chunks when onstop never fires.
     const tracksBeforeFail = (await voiceState(deskPage)).trackCount;
     await deskPage.key("m", "KeyM", 77, 1);
     await deskPage.waitFor((t) => /● 0:0[1-9]/.test(t), "recording >= 1 s before failsafe", 10000);
@@ -859,7 +859,7 @@ export async function voice() {
       await deskPage.waitGone("✕", 4000);
     }
 
-    // 7e. Finding 7: MediaRecorder.onerror tears down mic tracks and reports error cleanly.
+    // MediaRecorder.onerror tears down mic tracks and reports error cleanly.
     const tracksBeforeErr = (await voiceState(deskPage)).trackCount;
     await deskPage.key("m", "KeyM", 77, 1);
     await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording before onerror", 10000);
@@ -873,7 +873,7 @@ export async function voice() {
       errToast && !!afterErr && afterErr.allEnded,
       JSON.stringify({ errToast, tracks: afterErr?.trackStates }));
 
-    // 7f. Finding 7: live size-cap abort stops mic tracks and reports too large.
+    // Live size-cap abort stops mic tracks and reports too large.
     const tracksBeforeCap = (await voiceState(deskPage)).trackCount;
     await deskPage.key("m", "KeyM", 77, 1);
     await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording before size cap", 10000);
@@ -891,11 +891,11 @@ export async function voice() {
       capToast && !!afterCap && afterCap.allEnded,
       JSON.stringify({ capToast, tracks: afterCap?.trackStates }));
 
-    // 7g-pre (N1): spontaneous onstop awaiting arrayBuffer() followed by Stop (Alt-M)
+    // Spontaneous onstop awaiting arrayBuffer() followed by Stop (Alt-M)
     // must NOT reply Cancelled and lose the finished take.
     const tracksBeforeFin = (await voiceState(deskPage)).trackCount;
     await deskPage.key("m", "KeyM", 77, 1);
-    await deskPage.waitFor((t) => /● 0:0[1-9]/.test(t), "recording >= 1 s before N1 stop-in-finalize", 10000);
+    await deskPage.waitFor((t) => /● 0:0[1-9]/.test(t), "recording >= 1 s before the stop while it ends", 10000);
     await sleep(250);
     await deskPage.eval(`(() => {
       window.__mrVoice.holdNextArrayBuffer = true;
@@ -927,7 +927,7 @@ export async function voice() {
       await deskPage.waitGone("✕", 4000);
     }
 
-    // 7h (7d): suspended AudioContext (Safari/iOS WebKit) never polls AnalyserNode and
+    // A suspended AudioContext (Safari/iOS WebKit) never polls AnalyserNode and
     // never triggers a false "Only silence was recorded" toast.
     await deskPage.eval(`(() => {
       window.__mrVoiceSuspReads = 0;
@@ -972,7 +972,7 @@ export async function voice() {
       await deskPage.waitGone("✕", 4000);
     }
 
-    // 7g. Finding 7: logout while recording stops every mic track before reloading to login.
+    // Logout while recording stops every mic track before reloading to login.
     await deskPage.key("m", "KeyM", 77, 1);
     await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording before logout", 10000);
     await deskPage.eval(`(() => {
@@ -992,7 +992,7 @@ export async function voice() {
       loggedOut && loginAgain && stoppedBeforeReload,
       JSON.stringify({ loggedOut, loginAgain, stoppedBeforeReload }));
 
-    // 8. Phone key bar (390x844, coarse pointer): "Rec" absent when OFF, appears when ON,
+    // Phone key bar (390x844, coarse pointer): "Rec" absent when OFF, appears when ON,
     // tap Rec starts recording and tap " ■ " stops it into a real draft chip (no Esc fallback!).
     await phonePage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
     await phonePage.size(390, 844, true);
@@ -1044,7 +1044,7 @@ export async function voice() {
         recorded: phoneRecorded, stopChipFound, phoneDraftChip, tracks: phoneAfter?.trackStates,
       }));
 
-    // 8b. H3: tapping phone key bar " ■ " stops active recording even while a modal (Palette) is open.
+    // Tapping phone key bar " ■ " stops active recording even while a modal (Palette) is open.
     const phoneDraftX = await phonePage.find("✕");
     if (phoneDraftX) {
       await phonePage.click(phoneDraftX[0], phoneDraftX[1]);

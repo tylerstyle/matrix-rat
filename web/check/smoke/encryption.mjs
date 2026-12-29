@@ -9,7 +9,7 @@ import { leaveAndLogOut, newAccount } from "./driver/accounts.mjs";
 import { switchToRoom } from "./driver/chat.mjs";
 import { setUpRecoveryOn } from "./driver/recovery.mjs";
 
-// --- 5d. Olm unwedge repair (Task 274, Case 6a): lost Olm session heals on sender's next msg ---
+// --- Olm unwedge repair: lost Olm session heals on sender's next msg -----------------
 
 export async function olmUnwedge() {
   // A page logged in, with the windows its account's start offers still open: they are taken up here.

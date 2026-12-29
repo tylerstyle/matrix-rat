@@ -17,7 +17,7 @@ import { WATCH_BLOB_URLS, WATCH_WASM, wasmBytes } from "./driver/watches.mjs";
 
 const isJpeg = (bytes) => bytes.length > 32 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
 
-// --- 5a-5. Video poster frame on upload (Task 199) -----------------------------------
+// --- Video poster frame on upload ----------------------------------------------------
 // A real 960x540 VP8 WebM video (recorded in headless Chromium via canvas.captureStream
 // + MediaRecorder) uploaded from the browser extracts video dimensions and a JPEG poster
 // capped at THUMBNAIL (800x450), revokes its blob: URL and drops the detached <video>.
@@ -371,7 +371,7 @@ export async function videoPoster() {
   }
 }
 
-// --- 5a-6. Browser video playback overlay (Task 235) ---------------------------------
+// --- Browser video playback overlay --------------------------------------------------
 
 export async function video() {
   const makeSilentWav = (ms = 200) => {
@@ -601,7 +601,7 @@ export async function video() {
     }
     return b;
   };
-  // Task 235d (B1): force `count` real app draw()/VideoOut::sync() frames via window
+  // Force `count` real app draw()/VideoOut::sync() frames via window
   // resize (`shell.ask_frame()`) and count executed requestAnimationFrame callbacks so
   // live-region dedupe checks never pass on an idle screen.
   const forceSteadyFrames = async (page, count = 2) => {
@@ -670,7 +670,7 @@ export async function video() {
       rmSync(movDir, { recursive: true, force: true });
     }
 
-    // 10e: watch room name and every video fixture file name in the console privacy sweep.
+    // Watch room name and every video fixture file name in the console privacy sweep.
     noted.named(
       "name",
       "Video Play Room",
@@ -716,7 +716,7 @@ export async function video() {
     const sentAudioOnly = roomId ? await sendVideo("no-track.bin", audioOnlyWav, {
       size: audioOnlyWav.length,
     }) : { ok: false };
-    // 10c: upload VALID WebM bytes labelled video/x-msvideo so removing the pre-fetch refusal
+    // Upload VALID WebM bytes labelled video/x-msvideo so removing the pre-fetch refusal
     // would actually fetch and decode the clip instead of failing on sniff.
     const sentAvi = roomId && webmBytes.length > 256
       ? await sendVideo("legacy.avi", webmBytes, {
@@ -747,7 +747,7 @@ export async function video() {
     await deskPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VIDEO_PLAY_WATCH });
     await loginAndOpen(deskPage);
 
-    // 10a: select demo-clip.webm and open its message menu -> offers "Play video" and
+    // Select demo-clip.webm and open its message menu -> offers "Play video" and
     // "Download original" (never "View picture").
     await deskPage.key("2", "Digit2", 50, 1);
     await sleep(150);
@@ -790,7 +790,7 @@ export async function video() {
       playing?.title === "Video" && playing?.artist === "matrix-rat",
       `title=${playing?.title} artist=${playing?.artist}`);
 
-    // Finding #7 + N2: #video-player gets focus when visible, Tab stays native (not
+    // #video-player gets focus when visible, Tab stays native (not
     // preventDefault'd, so Chromium's <video controls> buttons stay keyboard-reachable),
     // and focusin pulls focus back into #video-overlay when focus escapes outside it.
     await deskPage.eval(`window.__mrVidPlay.tabDefaultPrevented = [];`);
@@ -845,7 +845,7 @@ export async function video() {
         unc: uncovered && { modal: uncovered.ariaModal, hidden: uncovered.ariaHidden, inert: uncovered.inert, active: uncovered.activeId },
       }));
 
-    // 10b: visibilitychange(hidden) pauses an actively playing clip (require before === false).
+    // visibilitychange(hidden) pauses an actively playing clip (require before === false).
     const pausedOnHide = await deskPage.eval(`(async () => {
       const p = document.getElementById("video-player");
       if (p.ended || p.paused || p.currentTime > 1.8) {
@@ -864,7 +864,7 @@ export async function video() {
       pausedOnHide.before === false && pausedOnHide.after === true && pausedOnHide.overlayOpen === true,
       JSON.stringify(pausedOnHide));
 
-    // Esc closes overlay, stops playback, revokes blob URL, clears Media Session, 0 resize events (#5).
+    // Esc closes overlay, stops playback, revokes blob URL, clears Media Session, 0 resize events.
     const beforeEsc = await vidState(deskPage);
     await deskPage.key("Escape", "Escape", 27);
     const afterEsc = await waitVid(deskPage,
@@ -897,7 +897,7 @@ export async function video() {
         afterBtn.resizes === beforeBtn.resizes,
       JSON.stringify({ made: afterBtn?.videoUrlsCreated, rev: afterBtn?.videoUrlsRevoked, resizes: [beforeBtn.resizes, afterBtn?.resizes] }));
 
-    // Reopen: drag starting on #video-title and released on backdrop MUST NOT close (#8);
+    // Reopen: drag starting on #video-title and released on backdrop MUST NOT close;
     // genuine click directly on backdrop closes and revokes blob URL.
     const beforeBackdrop = await vidState(deskPage);
     await deskPage.key("o", "KeyO", 79, 0, "o");
@@ -926,7 +926,7 @@ export async function video() {
         afterBackdrop.videoUrlsRevoked === afterBackdrop.videoUrlsCreated,
       JSON.stringify({ stayedOpenAfterDrag, made: afterBackdrop?.videoUrlsCreated, rev: afterBackdrop?.videoUrlsRevoked }));
 
-    // Finding #2: real H.264/AAC QuickTime .mov (ftypqt  ) plays in Chromium via video/mp4 fallback
+    // Real H.264/AAC QuickTime .mov (ftypqt  ) plays in Chromium via video/mp4 fallback
     // even though canPlayType("video/quicktime") returns "".
     if (movBytes) {
       const qtSupport = await deskPage.eval(`document.getElementById("video-player").canPlayType("video/quicktime")`);
@@ -959,7 +959,7 @@ export async function video() {
     const beforeBad = await vidState(deskPage);
     await selectMsg(deskPage, "broken.webm");
     const badState = await waitVid(deskPage, (s) => s.overlayVisible && s.failed, 12000);
-    // N3 + B1: force real draw()/sync() frames while displaying non-empty Failed card text
+    // Force real draw()/sync() frames while displaying non-empty Failed card text
     // and verify #video-title, #video-message, and #video-notice are NOT rewritten.
     const failMutBefore = {
       title: badState?.titleMutations ?? 0,
@@ -1014,7 +1014,7 @@ export async function video() {
     await deskPage.key("Escape", "Escape", 27);
     await waitVid(deskPage, (s) => !s.overlayVisible, 5000);
 
-    // 10c: valid WebM bytes labelled video/x-msvideo -> refused BEFORE fetch (0 media fetches, 0 new blobs).
+    // Valid WebM bytes labelled video/x-msvideo -> refused BEFORE fetch (0 media fetches, 0 new blobs).
     const beforeAvi = await vidState(deskPage);
     await selectMsg(deskPage, "legacy.avi");
     const aviState = await waitVid(deskPage, (s) => s.overlayVisible && s.failed, 8000);
@@ -1027,7 +1027,7 @@ export async function video() {
     await deskPage.key("Escape", "Escape", 27);
     await waitVid(deskPage, (s) => !s.overlayVisible, 5000);
 
-    // 10d: closing during an in-flight delayed fetch aborts AbortSignal, releases element, and late release does not reopen.
+    // Closing during an in-flight delayed fetch aborts AbortSignal, releases element, and late release does not reopen.
     const beforeCancel = await vidState(deskPage);
     await deskPage.eval(`window.__mrVidPlay.holdNext = true;`);
     await selectMsg(deskPage, "slow-cancel.webm");
@@ -1035,7 +1035,7 @@ export async function video() {
       (s) => s.overlayVisible && !s.failed && s.playerHidden && s.ariaBusy === "true" &&
         s.overlayTitle === "slow-cancel.webm" && s.heldCount === beforeCancel.heldCount + 1,
       10000);
-    // N1 + N3 + B1: while Loading, Download original is hidden, `s` starts no second fetch,
+    // While Loading, Download original is hidden, `s` starts no second fetch,
     // and non-empty title/"Loading video…" text is not rewritten across forced draw frames.
     await deskPage.key("s", "KeyS", 83);
     const loadMutBefore = await vidState(deskPage);
@@ -1080,7 +1080,7 @@ export async function video() {
         lateSrc: afterLate.hasSrc, blobs: [beforeCancel.videoUrlsCreated, afterLate.videoUrlsCreated],
       }));
 
-    // Finding #1: over desktop cap (300 MB > 250 MB) -> refused before fetch, Download original hidden, advises terminal app.
+    // Over desktop cap (300 MB > 250 MB) -> refused before fetch, Download original hidden, advises terminal app.
     const beforeGiant = await vidState(deskPage);
     await selectMsg(deskPage, "giant.webm");
     const giantState = await waitVid(deskPage, (s) => s.overlayVisible && s.failed, 8000);
@@ -1095,7 +1095,7 @@ export async function video() {
     await deskPage.key("Escape", "Escape", 27);
     await waitVid(deskPage, (s) => !s.overlayVisible, 5000);
 
-    // N1: while Playing, Download original / `s` saves from the already-loaded Blob with
+    // While Playing, Download original / `s` saves from the already-loaded Blob with
     // zero extra media fetch (and notice live region stays quiet on steady frames once shown).
     await selectMsg(deskPage, "demo-clip.webm");
     const playForDl = await waitVid(deskPage,
@@ -1147,7 +1147,7 @@ export async function video() {
     await deskPage.key("Escape", "Escape", 27);
     await waitVid(deskPage, (s) => !s.overlayVisible && !s.hasSrc, 5000);
 
-    // 1.5 (polish-15): Play on a video of the gallery ("Media and files") plays it in the
+    // Play on a video of the gallery ("Media and files") plays it in the
     // same player over the chat; Esc comes back to the gallery's viewer on that entry, and
     // Esc again to its list. demo-clip.webm went first: it is the list's last entry.
     await deskPage.key("p", "KeyP", 80, 2);
@@ -1256,7 +1256,7 @@ export async function video() {
     await deskPage.key("Escape", "Escape", 27);
     await deskPage.waitGone("Media and files —", 5000);
 
-    // H1: fullscreen <video> + Ctrl-P exits fullscreen before opening Command Palette.
+    // Fullscreen <video> + Ctrl-P exits fullscreen before opening Command Palette.
     const beforeFsPlay = await vidState(deskPage);
     await selectMsg(deskPage, "demo-clip.webm");
     const fsPlay = await waitVid(deskPage, (s) => s.overlayVisible && !s.failed && s.videoWidth > 0, 15000);
@@ -1291,7 +1291,7 @@ export async function video() {
     await deskPage.key("Escape", "Escape", 27);
     await deskPage.waitGone("Command palette", 5000);
 
-    // M2: pagehide closes both DOM and engine video so a subsequent draw (bfcache restore)
+    // pagehide closes both DOM and engine video so a subsequent draw (bfcache restore)
     // does NOT re-open a dead <video> without a src/Blob.
     await deskPage.eval(`window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));`);
     await sleep(150);
