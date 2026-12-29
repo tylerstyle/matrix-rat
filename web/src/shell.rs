@@ -679,13 +679,8 @@ impl Shell {
         } else {
             false
         };
-        if let Work::AnimLoadFailed(anim_id) = work
-            && let Ok(mut store) = self.bitmaps.try_borrow_mut()
-        {
-            store.remove_anim_blob(anim_id);
-            if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
-                pictures.release_anim_ids(&[anim_id], &mut store);
-            }
+        if let Work::AnimLoadFailed(anim_id) = work {
+            self.drop_failed_anim(anim_id);
         }
         // A key or a paste that the app gets goes for what is selected in the field. Read
         // before the app is borrowed.
@@ -1590,9 +1585,14 @@ impl Shell {
             notify_dom.clear();
         }
         notify_dom::detach_shell();
-        self.release_session_media();
-        // Sound and video stop with the app; their Blobs and the off-DOM `AudioOut` (which
-        // unregisters itself from crash teardown on drop) are released cleanly.
+        self.let_go_of_session();
+        // What a page that stops does otherwise than one where only the session ends
+        // (`on_session_ended`): no login follows here. So the sound and video elements go,
+        // too (the off-DOM `AudioOut` unregisters itself from crash teardown on drop), and
+        // the text field is emptied, for no form is drawn over it any more. What was being
+        // written stays where `written` keeps it: the stopped page offers to copy it. The
+        // notifications of the service worker stay on the screen, and the tab still knows its
+        // room: whoever was logged in still is, and a reload goes on there.
         if let Ok(mut slot) = self.audio.try_borrow_mut()
             && let Some(out) = slot.take()
         {
