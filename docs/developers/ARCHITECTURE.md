@@ -89,7 +89,8 @@ comes back the way that everything comes.
 3. **It sends `MatrixEvent::Timeline`** with the whole list and the generation of the open room. The
    room list goes the same way, as `MatrixEvent::Rooms`.
 4. **The channel keeps only the newest** of such lists (`matrix/channel.rs`, `shell/held_events.rs`).
-   Answers to requests are all kept, in their order.
+   Answers to requests are all kept, in their order. The shell gives the app some of them in one go,
+   then the screen and the user have their turn (`shell/event_batch.rs`).
 5. **`App::on_matrix` takes it in.** A timeline of a room that is no longer open is dropped. If
    something changed, the app is marked as dirty.
 6. **The shell draws a frame** when the app is dirty: `ui::draw` (`ui/mod.rs`), the messages in
@@ -106,6 +107,7 @@ write the rule a second time next to your code.
 |---|---|
 | The end of a session in the app | `App::reset_session`. It names every field of `App`, so a new one does not compile until you say what becomes of it. `app/fresh.rs` compares the result with a new app. |
 | Its end in the worker | `matrix/ended.rs`, and `matrix/waited.rs` for what still waited to be sent |
+| Its end in the browser's page, and what a page that stops lets go of | `Shell::let_go_of_session` in `web/src/shell/session.rs`. It names every field of `Shell`. `web/src/held.rs` finds what the page holds outside of it. |
 | Whether a room may send now | `matrix/outbox/`. Only its `gate.rs` turns a send queue on. Tell the `Outbox` what happened, not what to do. |
 | The order in a room | `matrix/lanes.rs` |
 | What goes to the server past the queue (forwarding, the end of a poll, an agent's message) | the `Door` in `matrix/direct.rs` |
@@ -118,6 +120,8 @@ write the rule a second time next to your code.
 | What may be done to a person in a room | `person.rs` |
 | "Press again to confirm" | `app/question.rs` |
 | Which keys move in a window's list | `App::list_move` in `app/lists.rs` |
+| Changing a text field, and what follows (a list is filtered, an error goes) | `App::edit_line` in `app/text_field/line.rs`. Keys, pastes, clicks and a phone's keyboard all come through it. |
+| What a paste puts into a field, passwords and recovery keys too | `App::on_paste` in `app/text_field/paste.rs` |
 | Rows that change while the user aims at one | `rowguard.rs` |
 
 `clippy.toml` refuses many calls that would go around an owner, and names the owner in the message.

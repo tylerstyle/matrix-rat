@@ -5,10 +5,10 @@ use super::App;
 use crate::devices::Click;
 use crate::grant::{Digits, Modules};
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::EditKeys;
 use crate::matrix::{Left, MatrixCmd, QrLoginEnd, QrLoginStep};
 use crate::modal::{LoginForm, Modal};
 use crate::qr_login::{KeysFocus, QrLogin, Step, may_try_again};
+use crate::ui::hit::InputTarget;
 
 impl App {
     /// The login by a code that is on screen.
@@ -134,10 +134,8 @@ impl App {
             return;
         };
         let armed = qr.armed();
-        if let Some(digits) = qr.digits_mut()
-            && code != KeyCode::Enter
-        {
-            digits.edit(|field| field.handle_key(code, mods, EditKeys::FULL));
+        if qr.digits().is_some() && code != KeyCode::Enter {
+            self.type_in(InputTarget::Devices(0), code, mods);
             return;
         }
         let click = match (&mut qr.step, code) {

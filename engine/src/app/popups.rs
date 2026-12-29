@@ -11,6 +11,7 @@ use crate::lineedit::EditKeys;
 use crate::matrix::MatrixCmd;
 use crate::modal::{LoginForm, Modal, SettingKind};
 use crate::time::Instant;
+use crate::ui::hit::InputTarget;
 
 /// Shared 250 ms search debounce window used by directory & user lookups.
 pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -212,11 +213,8 @@ impl App {
                         }
                     },
                     _ => {
-                        if let Some(field) = form.field_mut()
-                            && field.handle_key(code, mods, EditKeys::FULL).changed()
-                        {
-                            form.clear_attempt_error();
-                        }
+                        let slot = form.focus;
+                        self.type_in(InputTarget::Login(slot), code, mods);
                     }
                 }
             }
@@ -230,7 +228,7 @@ impl App {
                     _ if form.busy => {}
                     KeyCode::Enter => self.submit_recovery(),
                     _ => {
-                        form.key.handle_key(code, mods, EditKeys::FULL);
+                        self.type_in(InputTarget::Recovery, code, mods);
                     }
                 }
             }
@@ -261,9 +259,9 @@ impl App {
                             arrows: false,
                             ..EditKeys::FULL
                         };
-                        if picker.query.handle_key(code, mods, keys).changed() {
-                            picker.refilter();
-                        }
+                        self.edit_line(InputTarget::EmojiQuery, |field| {
+                            field.handle_key(code, mods, keys)
+                        });
                     }
                 }
             }
@@ -282,9 +280,7 @@ impl App {
                         }
                     }
                     _ => {
-                        if let Some(text) = &mut menu.editing {
-                            text.handle_key(code, mods, EditKeys::FULL);
-                        }
+                        self.type_in(InputTarget::DownloadDir, code, mods);
                     }
                 }
             }

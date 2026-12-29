@@ -230,6 +230,11 @@ impl VideoOut {
             self.focus_stage.set(None);
             self.was_interactive.set(false);
             self.overlay.set_hidden(true);
+            // The file's name and what was said about it are of the chat: they do not stay in
+            // the page behind a window that is closed.
+            self.set_title("");
+            self.set_message(None);
+            self.set_notice(None);
             let _ = self.overlay.class_list().remove_3(
                 "mr-video-covered",
                 "mr-video-failed",
