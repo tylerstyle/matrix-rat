@@ -97,8 +97,9 @@ enum Entry {
     Row(usize, InfoRow),
     /// Wrapped continuation line of a join request's reason.
     KnockReason(Line<'static>),
-    /// Tappable pill buttons beneath a selected join request when they do not fit inline.
-    KnockButtons(usize),
+    /// The buttons of the selected row above, a join request's or a room's of a space, where
+    /// they do not fit beside its name: a phone has no other way to what they do.
+    RowButtons(usize),
     /// The heading of the member list, with the filter.
     Members,
 }
@@ -596,7 +597,16 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                 }
             }
             if !buttons.is_empty() && !inline_buttons {
-                entries.push(Entry::KnockButtons(index));
+                entries.push(Entry::RowButtons(index));
+            }
+        }
+        if let Some(child) = info.child(*row)
+            && Some(index) == highlighted
+            && info.busy.is_none()
+        {
+            let buttons = child_buttons(child, app.child_joined(child), info.can_edit_children());
+            if buttons_width(&buttons) + 12 > room.saturating_sub(2) {
+                entries.push(Entry::RowButtons(index));
             }
         }
     }
@@ -642,14 +652,14 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     let selected_line = entries.iter().position(|entry| match entry {
         Entry::Members => typing_blind,
         Entry::Row(index, _) => !typing_blind && *index == info.selected,
-        Entry::Text(_) | Entry::KnockReason(_) | Entry::KnockButtons(_) => false,
+        Entry::Text(_) | Entry::KnockReason(_) | Entry::RowButtons(_) => false,
     });
     let selected_end = selected_line.map_or(0, |start| {
         let mut end = start;
         if !typing_blind {
             while matches!(
                 entries.get(end + 1),
-                Some(Entry::KnockReason(_) | Entry::KnockButtons(_))
+                Some(Entry::KnockReason(_) | Entry::RowButtons(_))
             ) {
                 end += 1;
             }
@@ -804,7 +814,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             continue;
         }
         let rect = Rect::new(inner.x, inner.y + y, inner.width, 1);
-        if let Entry::Row(index, _) | Entry::KnockButtons(index) = entry
+        if let Entry::Row(index, _) | Entry::RowButtons(index) = entry
             && seen
         {
             info.guard.row_at(rect, *index);
@@ -813,34 +823,36 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             Entry::Text(line) | Entry::KnockReason(line) => {
                 crate::ui::draw_line(frame.buffer_mut(), rect, line);
             }
-            Entry::KnockButtons(index) => {
-                if let Some(req) = rows
-                    .get(*index)
-                    .copied()
-                    .and_then(|r| info.knock_request(r))
-                {
-                    let full = knock_buttons(req, false);
-                    let short = knock_buttons(req, true);
-                    let (buttons, pill_rect) =
-                        if 2 + tight_pills_width(&full) <= rect.width as usize {
-                            (
-                                full,
-                                Rect::new(rect.x + 2, rect.y, rect.width.saturating_sub(2), 1),
-                            )
-                        } else if tight_pills_width(&full) <= rect.width as usize {
-                            (full, rect)
-                        } else {
-                            (short, rect)
-                        };
-                    draw_pill_buttons(
-                        frame,
-                        app,
-                        &theme,
-                        pill_rect,
-                        pill_rect.width as usize,
-                        &buttons,
-                    );
-                }
+            Entry::RowButtons(index) => {
+                let Some(row) = rows.get(*index).copied() else {
+                    continue;
+                };
+                let (full, short) = if let Some(req) = info.knock_request(row) {
+                    (knock_buttons(req, false), knock_buttons(req, true))
+                } else if let Some(child) = info.child(row) {
+                    let joined = app.child_joined(child);
+                    let buttons = child_buttons(child, joined, info.can_edit_children());
+                    (buttons.clone(), buttons)
+                } else {
+                    continue;
+                };
+                // Under the name, or from the edge where that takes the room they need.
+                let under = Rect::new(rect.x + 2, rect.y, rect.width.saturating_sub(2), 1);
+                let (buttons, pill_rect) = if tight_pills_width(&full) <= under.width.into() {
+                    (full, under)
+                } else if tight_pills_width(&full) <= rect.width.into() {
+                    (full, rect)
+                } else {
+                    (short, rect)
+                };
+                draw_pill_buttons(
+                    frame,
+                    app,
+                    &theme,
+                    pill_rect,
+                    pill_rect.width as usize,
+                    &buttons,
+                );
             }
             Entry::Members => {
                 let mut spans = vec![
@@ -1796,6 +1808,22 @@ fn notify_row_parts(rect_width: usize, label: &str, text: &str) -> (String, Stri
     (trimmed, truncate(text, final_val_budget))
 }
 
+/// What can be done with a room of a space.
+fn child_buttons(child: &SpaceChild, joined: bool, can_edit: bool) -> Vec<(&'static str, Click)> {
+    let open = if joined { " open " } else { " preview " };
+    let mut buttons = vec![(open, Click::ChildOpen)];
+    if can_edit {
+        let suggest = if child.suggested {
+            " unsuggest "
+        } else {
+            " suggest "
+        };
+        buttons.push((suggest, Click::ChildSuggest));
+        buttons.push((" remove ", Click::ChildRemove));
+    }
+    buttons
+}
+
 /// A room of a space: its name (or id, where nobody could name it), what it is,
 /// and on the selected row what can be done.
 #[expect(clippy::too_many_arguments)]
@@ -1823,24 +1851,11 @@ fn child_row(
         tags.push("not joined");
     }
     let mut tag = tags.join(" · ");
-    let mut buttons: Vec<(&str, Click)> = Vec::new();
-    if with_buttons {
-        buttons.push((
-            if joined { " open " } else { " preview " },
-            Click::ChildOpen,
-        ));
-        if can_edit {
-            buttons.push((
-                if child.suggested {
-                    " unsuggest "
-                } else {
-                    " suggest "
-                },
-                Click::ChildSuggest,
-            ));
-            buttons.push((" remove ", Click::ChildRemove));
-        }
-    }
+    let mut buttons = if with_buttons {
+        child_buttons(child, joined, can_edit)
+    } else {
+        Vec::new()
+    };
     let mut buttons_width: usize = buttons.iter().map(|(label, _)| width(label) + 1).sum();
     let tag_width = width(&tag) + usize::from(!tag.is_empty());
     // What does not fit gives way: first the tag next to the buttons, then the buttons.
