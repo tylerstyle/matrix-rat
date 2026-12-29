@@ -87,12 +87,12 @@ fn the_status_line_says_all_of_it_whole_and_keeps_restart_of_a_stopped_connectio
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The rows of the status line in a window of `width` by 24, without what stands above them.
-fn rows(app: &mut App, width: u16) -> Vec<String> {
+/// The rows of the status line in a window of this size, without what stands above them.
+fn rows(app: &mut App, width: u16, window: u16) -> Vec<String> {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    let height = crate::ui::status::height(app, width, 24);
+    let height = crate::ui::status::height(app, width, window);
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     app.hits.clear();
     terminal
@@ -142,20 +142,24 @@ fn not_verified(app: &mut App) {
     });
 }
 
-/// The reminder took its long words where they fitted by themselves, and what came after it
-/// was cut.
+/// The reminder took its long words where they fitted by themselves. A low window has one row
+/// for the line: there the note after it was cut. In others the line took a second row that it
+/// did not need, and the note was broken in two.
 #[test]
 fn a_reminder_is_said_shorter_before_the_note_after_it_is_cut() {
-    for width in 47..=200 {
+    for (window, width) in [4, 24]
+        .into_iter()
+        .flat_map(|at| (40..=200).map(move |w| (at, w)))
+    {
         let mut app = App::demo();
         app.session_unsaved = true;
         remind(&mut app);
-        let rows = rows(&mut app, width);
+        let rows = rows(&mut app, width, window);
+        let has = |words| rows.iter().any(|row| row.contains(words));
         assert!(
-            rows.concat().contains("session not saved: trying again"),
-            "{width}: {rows:?}"
+            has("session not saved: trying again") && (has("1 due") || has("1 reminder due")),
+            "{width} by {window}: {rows:?}"
         );
-        assert!(rows.concat().contains("1 due") || rows.concat().contains("1 reminder due"));
     }
 }
 
@@ -167,7 +171,7 @@ fn a_reminder_is_said_shorter_before_it_gives_way_to_what_waits() {
         let mut app = App::demo();
         remind(&mut app);
         not_verified(&mut app);
-        let rows = rows(&mut app, width);
+        let rows = rows(&mut app, width, 24);
         for words in ["●", "1 ", " due", "verify"] {
             assert!(rows[0].contains(words), "{width}: {rows:?}");
         }
@@ -183,7 +187,7 @@ fn on_two_rows_only_the_words_of_the_reminder_open_it() {
         app.do_not_disturb = true;
         app.session_unsaved = true;
         remind(&mut app);
-        let rows = rows(&mut app, width);
+        let rows = rows(&mut app, width, 24);
         if rows.len() == 2 {
             two += 1;
             let words = clicked(&app, &rows, HitId::ReminderDue);
@@ -232,7 +236,7 @@ fn nothing_the_status_line_has_to_say_is_cut_where_it_has_room() {
         let short = said.iter().filter(short).map(|at| things[*at].1);
         let short: usize = short.map(|words| 2 + words[words.len() - 1].len()).sum();
         for width in 40..=200 {
-            let rows = rows(&mut app, width);
+            let rows = rows(&mut app, width, 24);
             let all = rows.join(" ");
             let has = |at: usize| things[at].1.iter().any(|words| all.contains(words));
             let alone = here(3) && rows.len() == 2 || !all.contains(['●', '✕']);
