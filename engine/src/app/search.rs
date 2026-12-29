@@ -5,12 +5,13 @@
 use super::App;
 use crate::action::{Action, Pane};
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::{EditKeys, LineEdit};
+use crate::lineedit::LineEdit;
 use crate::matrix::MatrixCmd;
 use crate::modal::Modal;
 use crate::model::MsgKind;
 #[cfg(test)]
 use crate::model::RoomKind;
+use crate::ui::hit::InputTarget;
 
 /// Rounds of loading older history for one "find older" before giving up, so a word
 /// that never occurs does not page through years of a busy room unasked.
@@ -430,17 +431,12 @@ impl App {
             self.perform(action);
             return;
         }
-        let Some(Modal::Search(bar)) = &mut self.modal else {
-            return;
-        };
         match (code, mods) {
             (KeyCode::Enter, m) if m.contains(KeyModifiers::SHIFT) => self.search_step(false),
             (KeyCode::Enter | KeyCode::Up, _) => self.search_step(true),
             (KeyCode::Down, _) => self.search_step(false),
             _ => {
-                if bar.query.handle_key(code, mods, EditKeys::FULL).changed() {
-                    self.search_restart();
-                }
+                self.type_in(InputTarget::SearchQuery, code, mods);
             }
         }
     }

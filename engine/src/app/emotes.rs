@@ -4,9 +4,9 @@
 
 use super::{App, ComposeMode};
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::EditKeys;
 use crate::matrix::{EmoteCatalog, MatrixCmd};
 use crate::modal::{Modal, StickerPicker};
+use crate::ui::hit::InputTarget;
 
 /// The image packs as the UI knows them.
 #[derive(Default)]
@@ -149,15 +149,7 @@ impl App {
                 self.send_sticker_at(selected);
             }
             _ => {
-                let keys = EditKeys {
-                    arrows: true,
-                    home_end: true,
-                    delete: true,
-                    kill_to_end: true,
-                };
-                if picker.filter.handle_key(code, mods, keys).changed() {
-                    picker.refilter();
-                }
+                self.type_in(InputTarget::StickerFilter, code, mods);
             }
         }
     }

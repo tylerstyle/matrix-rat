@@ -6,12 +6,13 @@
 use std::time::Duration;
 
 use super::mouse::ScrollAmount;
+use super::text_field::LineTarget;
 use super::{App, lists, typed};
 use crate::action::{Action, Pane};
 use crate::app::composer::ComposeMode;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::keymap::{self, Context};
-use crate::lineedit::{EditKeys, EditOutcome};
+use crate::lineedit::EditOutcome;
 use crate::matrix::MatrixCmd;
 use crate::modal::Modal;
 use crate::time::Instant;
@@ -563,15 +564,8 @@ impl App {
         match self.focus {
             Pane::Composer => self.edit_composer(code, mods),
             Pane::Sidebar => {
-                let outcome = self.sidebar.filter.handle_key(code, mods, EditKeys::FULL);
-                if !matches!(outcome, EditOutcome::Ignored) {
+                if self.type_in(LineTarget::RoomFilter, code, mods) != EditOutcome::Ignored {
                     self.cancel_pending_jump();
-                }
-                if outcome.changed() {
-                    self.sidebar.filter_active = true;
-                    self.sidebar.filter_opened = false;
-                    self.sidebar.cursor = 0;
-                    self.sidebar.reveal_cursor = true;
                 }
             }
             // Unbound keys do nothing here; they are never typed into the draft.
@@ -584,16 +578,9 @@ impl App {
         match self.focus {
             Pane::Sidebar => {
                 self.cancel_pending_jump();
-                let mut buf = [0u8; 4];
-                if self
-                    .sidebar
-                    .filter
-                    .insert(c.encode_utf8(&mut buf))
-                    .changed()
-                {
-                    self.sidebar.cursor = 0;
-                    self.sidebar.reveal_cursor = true;
-                }
+                self.edit_line(LineTarget::RoomFilter, |field| {
+                    field.insert(c.encode_utf8(&mut [0; 4]))
+                });
             }
             Pane::Composer => {
                 self.cancel_pending_jump();
