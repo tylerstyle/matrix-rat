@@ -2,7 +2,7 @@
 // in its order. For some the order matters (web/src/listen.rs says which), and no other check would
 // notice one that is there twice. Whoever adds a listener in web/src/ adds it here too.
 
-import { ok } from "./driver/run.mjs";
+import { consoleLines, ok } from "./driver/run.mjs";
 import { demoUrl, Page } from "./driver/page.mjs";
 
 // Whose listener, then the kinds in the order they are added. "!" is one that says it is not passive
@@ -79,12 +79,19 @@ const WATCH = `(() => {
   };
 })();`;
 
+// Run before WATCH: a browser that refuses one of the listeners (what the emoji window does while the
+// mouse is over a tile).
+const REFUSED = "#emoji-scroll: pointerover";
+const REFUSE = `(() => {
+  const own = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function (kind, ...rest) {
+    if ("#" + this?.id + ": " + kind === "${REFUSED}") throw new TypeError("refused");
+    return own.call(this, kind, ...rest);
+  };
+})();`;
+
 export async function listeners() {
-  const page = await Page.open("listeners", null, 1280, 800);
-  await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: WATCH });
-  await page.navigate(demoUrl);
-  await page.waitText("Rooms");
-  const all = await page.eval("window.__mrListeners");
+  const all = await listenersOfThePage([WATCH]);
   const wanted = LISTENERS.trim().split("\n").flatMap((line) => {
     const [whose, kinds] = line.split(/: (?=[^:]*$)/);
     return kinds.split(" ").map((kind) => `${whose}: ${kind}`);
@@ -96,5 +103,22 @@ export async function listeners() {
     .find((i) => added[i] !== wanted[i]);
   ok("every listener of the app is added once, with its options and in its order", at === undefined,
     at === undefined ? `${added.length}` : `number ${at + 1} is ${added[at] ?? "none"}, wanted ${wanted[at] ?? "none"}; all: ${added.join(", ")}`);
+
+  const said = () => consoleLines.filter((line) => line.includes("matrix-rat: a listener could not be added: pointerover")).length;
+  const before = said();
+  const others = await listenersOfThePage([REFUSE, WATCH]);
+  ok("a listener that the browser refuses is named in the log, and the others are added",
+    said() === before + 1 && others.join() === all.join(),
+    `said ${said() - before} times, ${others.length} of ${all.length} asked for`);
+}
+
+// All listeners that are added until the demo is on the screen, with `scripts` run before its own.
+async function listenersOfThePage(scripts) {
+  const page = await Page.open("listeners", null, 1280, 800);
+  for (const source of scripts) await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source });
+  await page.navigate(demoUrl);
+  await page.waitText("Rooms");
+  const all = await page.eval("window.__mrListeners");
   await page.close();
+  return all;
 }

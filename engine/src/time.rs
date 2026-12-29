@@ -525,7 +525,7 @@ mod tests {
     /// workspace's rules plus the bans: a rule added to clippy.toml alone would go
     /// unchecked for the browser.
     #[test]
-    fn the_browser_clippy_rules_are_the_workspace_rules_and_the_clock_bans() {
+    fn the_browser_clippy_rules_are_the_workspace_rules_and_its_own_bans() {
         let workspace = rules(include_str!("../../clippy.toml"));
         let browser = without_bans(
             include_str!("../../scripts/wasm32/clippy.toml"),
@@ -534,6 +534,8 @@ mod tests {
                 "std::time::SystemTime::now",
                 "std::time::Instant::elapsed",
                 "std::time::SystemTime::elapsed",
+                "web_sys::EventTarget::add_event_listener_with_callback",
+                "web_sys::EventTarget::add_event_listener_with_callback_and_add_event_listener_options",
             ],
         );
         assert_eq!(browser, Ok(workspace.clone()));

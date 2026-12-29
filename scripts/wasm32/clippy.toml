@@ -1,11 +1,12 @@
 # The browser build's clippy configuration (`cargo clippy --target wasm32-unknown-unknown`
 # in scripts/check.sh and checks.yml, with CLIPPY_CONF_DIR pointing here): the workspace's
-# clippy.toml as it is, and one more rule the terminal cannot have. The browser has no
+# clippy.toml as it is, and two more rules the terminal cannot have. The browser has no
 # clock of std's: `std::time::Instant::now` and `SystemTime::now` panic there, and so do
 # both types' `elapsed`, which reads the clock too (`UNIX_EPOCH.elapsed()` needs no
 # `now`), so the engine takes them from `crate::time` (web-time in the browser). On the
 # terminal those are std's own types, so the same bans in clippy.toml would refuse every
-# clock reading. A test (`time::tests`) keeps this file the workspace's plus the bans.
+# clock reading. And a listener of the page is added in one place, which logs one that the
+# browser did not take. A test (`time::tests`) keeps this file the workspace's plus the bans.
 #
 # The interface thread must never wait: every call that blocks its thread is refused
 # unless the place says, with `#[expect(clippy::disallowed_methods, reason = "…")]`,
@@ -76,11 +77,13 @@ disallowed-methods = [
     { path = "futures_task::noop_waker::noop_waker", reason = "a waker of no task's, which the SDK's room list chains (the stack overflow on quitting); poll with the task's own (`wakers`)" },
     { path = "futures_task::noop_waker::noop_waker_ref", reason = "a waker of no task's, which the SDK's room list chains (the stack overflow on quitting); poll with the task's own (`wakers`)" },
     { path = "std::task::Waker::noop", reason = "a waker of no task's, which the SDK's room list chains (the stack overflow on quitting); poll with the task's own (`wakers`)" },
-    # The browser's own rule (see the top of this file).
+    # The browser's own rules (see the top of this file).
     { path = "std::time::Instant::now", reason = "panics in the browser; use `crate::time::Instant`" },
     { path = "std::time::SystemTime::now", reason = "panics in the browser; use `crate::time::SystemTime`" },
     { path = "std::time::Instant::elapsed", reason = "reads the clock, which panics in the browser; use `crate::time::Instant`" },
     { path = "std::time::SystemTime::elapsed", reason = "reads the clock, which panics in the browser; use `crate::time::SystemTime`" },
+    { path = "web_sys::EventTarget::add_event_listener_with_callback", reason = "whoever forgets the error adds none and nobody knows; use `listener::on` or `listener::Listener`" },
+    { path = "web_sys::EventTarget::add_event_listener_with_callback_and_add_event_listener_options", reason = "whoever forgets the error adds none and nobody knows; use `listener::on_active` or `listener::Listener`" },
 ]
 
 # A `watch::Ref` is a read lock on the channel's value: held across an `.await`, it stops

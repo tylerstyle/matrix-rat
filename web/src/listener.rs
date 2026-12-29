@@ -31,6 +31,7 @@ fn add(
     options: Option<&AddEventListenerOptions>,
 ) -> Result<(), NotAdded> {
     let callback = closure.unchecked_ref();
+    #[expect(clippy::disallowed_methods, reason = "the one place for it")]
     let added = match options {
         None => target.add_event_listener_with_callback(kind, callback),
         Some(options) => target.add_event_listener_with_callback_and_add_event_listener_options(
