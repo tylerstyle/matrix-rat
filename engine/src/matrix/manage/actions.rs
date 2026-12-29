@@ -239,7 +239,6 @@ fn via_names(via: &[String]) -> Vec<&str> {
 /// The room of a direct chat, and whether it was made just now. Of a new one it is still to be found
 /// out who is in it ([`crate::matrix::verify::know_member`]), or the first messages could go out
 /// without a key for the other person.
-#[derive(Debug)]
 pub(super) enum Chat {
     There(String),
     New(Room, OwnedUserId),

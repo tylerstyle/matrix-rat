@@ -373,7 +373,8 @@ async fn chat_with_bob(client: &Client, left: &LeftRooms) -> Option<String> {
     match direct_chat(client, left, &direct, BOB, false).await {
         Ok(Some(Chat::There(id))) => Some(id),
         Ok(None) => None,
-        other => panic!("{other:?}"),
+        Ok(Some(Chat::New(..))) => panic!("one was made"),
+        Err(why) => panic!("{}", why.could_not()),
     }
 }
 
