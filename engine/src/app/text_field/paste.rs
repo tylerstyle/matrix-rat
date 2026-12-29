@@ -9,6 +9,7 @@ use super::kinds::TextKind;
 use crate::action::Pane;
 use crate::app::App;
 use crate::app::fs_query::{DropFileTarget, FsQuery, FsQueryKind, PendingDropFile};
+use crate::app::held::Window;
 use crate::devices::KeysStage;
 use crate::input::InputEvent;
 use crate::manage::SettingSubview;
@@ -21,18 +22,17 @@ use crate::ui::hit::InputTarget;
 /// before the oldest entry is evicted.
 const MAX_PENDING_PASTES: usize = 4;
 
-/// Identifies the exact text target (modal + field + composer room/thread) active when an
+/// Identifies the exact text target (window + field + composer room/thread) active when an
 /// asynchronous `OsRequest::ReadClipboard` was requested, so a late `readText()` answer
 /// cannot paste a secret into another field after Tab, Esc, or navigation.
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::app) struct PasteTarget {
-    pub(super) modal: Option<std::mem::Discriminant<Modal>>,
+    /// The window with the field, and which page of it: two pages can have a field with the same
+    /// name in the same place, as the pages for a new room and a new space do.
+    pub(super) window: Option<Window>,
     pub(super) target: Target,
     pub(super) label: &'static str,
     pub(super) kind: TextKind,
-    /// The page of the keys' window. The passphrase of an export and that of an import have the
-    /// same place there and the same name.
-    pub(super) keys_page: Option<std::mem::Discriminant<KeysStage>>,
     pub(super) room_id: Option<String>,
     pub(super) thread_open: bool,
 }
@@ -41,11 +41,10 @@ pub(in crate::app) struct PasteTarget {
 impl std::fmt::Debug for PasteTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PasteTarget")
-            .field("has_modal", &self.modal.is_some())
+            .field("has_window", &self.window.is_some())
             .field("target", &self.target)
             .field("label", &self.label)
             .field("kind", &self.kind)
-            .field("keys_page", &self.keys_page)
             .field("has_room", &self.room_id.is_some())
             .field("thread_open", &self.thread_open)
             .finish()
@@ -61,10 +60,6 @@ impl PasteTarget {
             TextKind::RECOVERY_KEY | TextKind::Line(_) => text.trim().is_empty(),
             TextKind::Secret { .. } => text.split(['\n', '\r']).all(str::is_empty),
         }
-    }
-
-    pub(in crate::app) fn modal(&self) -> Option<std::mem::Discriminant<Modal>> {
-        self.modal
     }
 }
 
@@ -83,22 +78,16 @@ impl App {
     pub(in crate::app) fn current_paste_target(&self) -> Option<PasteTarget> {
         let (target, label) = self.field_in_focus()?;
         let kind = self.text_focus()?.kind();
-        let modal = self.modal.as_ref().map(std::mem::discriminant);
-        let keys_page = match &self.modal {
-            Some(Modal::Keys(popup)) => Some(std::mem::discriminant(&popup.stage)),
-            _ => None,
-        };
         let (room_id, thread_open) = if matches!(target, Target::Composer { .. }) {
             (self.room_id(), self.thread_open())
         } else {
             (None, false)
         };
         Some(PasteTarget {
-            modal,
+            window: self.window_open(),
             target,
             label,
             kind,
-            keys_page,
             room_id,
             thread_open,
         })
@@ -166,18 +155,16 @@ impl App {
         self.dirty = true;
     }
 
-    /// Clears all pending clipboard reads if a modal that asked for one has closed or
-    /// changed to a different modal.
+    /// Clears all pending clipboard reads if a window that asked for one has closed, or another
+    /// has taken its place. (On another page of it, the answer says that it was cancelled.)
     pub(in crate::app) fn prune_pending_pastes(&mut self) {
         if self.pending_pastes.is_empty() {
             return;
         }
-        let current_modal = self.modal.as_ref().map(std::mem::discriminant);
-        let modal_closed = self
-            .pending_pastes
-            .iter()
-            .any(|(_, target)| target.modal().is_some() && target.modal() != current_modal);
-        if modal_closed {
+        let open = self.window_open();
+        let has_closed = |asked: Window| !open.is_some_and(|open| open.is_the_window_of(asked));
+        let mut asked = self.pending_pastes.iter().filter_map(|(_, it)| it.window);
+        if asked.any(has_closed) {
             self.pending_pastes.clear();
         }
     }

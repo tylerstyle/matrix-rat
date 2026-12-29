@@ -70,6 +70,13 @@ pub(super) struct Window {
     page: Option<Page>,
 }
 
+impl Window {
+    /// Whether this is the window that `other` is, or was: on whichever page.
+    pub(super) fn is_the_window_of(self, other: Self) -> bool {
+        self.kind == other.kind && self.opened == other.opened
+    }
+}
+
 /// A page that takes the place of the window's first one, and what is asked there: to Enter
 /// each is as good as a window of its own.
 #[derive(Clone, Copy, PartialEq, Eq)]
