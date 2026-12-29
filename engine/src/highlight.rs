@@ -536,6 +536,8 @@ static KINDS: LazyLock<Vec<(Scope, Syntax)>> = LazyLock::new(|| {
 pub(crate) fn forget_overruns() {
     if let Ok(mut memory) = MEMORY.lock() {
         memory.overruns = 0;
+        let slow = |found: &Found| matches!(found, Found::Slow { .. });
+        memory.found.retain(|_, (found, _)| !slow(found));
     }
 }
 
