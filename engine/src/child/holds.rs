@@ -322,7 +322,8 @@ mod tests {
         assert!(tokio::runtime::Runtime::new().unwrap().block_on(waits));
         // As `hold(false)` does.
         let back = Instant::now();
-        state.before += back.saturating_duration_since(state.since.take().unwrap());
+        let since = state.since.take().unwrap();
+        state.before += back.saturating_duration_since(since);
         state.back = Some(back);
         drop(state);
         let limit = given.join().unwrap();
