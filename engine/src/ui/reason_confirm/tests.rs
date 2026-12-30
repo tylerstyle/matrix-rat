@@ -3,7 +3,9 @@ use ratatui::backend::TestBackend;
 
 use crate::app::App;
 use crate::modal::{Modal, ReasonConfirmPopup};
+use crate::model::ItemRef;
 use crate::ui::hit::HitId;
+use crate::ui::pills::tests::rows_with;
 
 #[test]
 fn both_buttons_are_there_in_the_narrowest_window() {
@@ -59,4 +61,78 @@ fn whom_it_is_about_is_in_sight_on_a_low_screen() {
             assert!(cancel.is_some_and(|at| at.width >= 6), "{width}\n{screen}");
         }
     }
+}
+
+/// In the longest words that have the room for it, at any height: a second row for one of them
+/// takes the place of whom it is about.
+#[test]
+fn the_buttons_stand_beside_each_other() {
+    let (room, eve) = ("!room:example.org", "@eve:example.org");
+    let user = |make: fn(String, String, String) -> ReasonConfirmPopup| {
+        make(room.into(), eve.into(), "Eve Adams".into())
+    };
+    let message = ReasonConfirmPopup::redact(
+        room.into(),
+        ItemRef::Event("$message".into()),
+        "Eve Adams".into(),
+        "Hello".into(),
+        false,
+    );
+    let mut wrong = Vec::new();
+    // Each with the columns it takes. The blanks around the words of the longest are theirs.
+    for (popup, ways) in [
+        (
+            message,
+            [
+                (22, " [Delete]    [Cancel] "),
+                (18, "[Delete]  [Cancel]"),
+                (16, "[Delete]  [Back]"),
+            ],
+        ),
+        (
+            user(ReasonConfirmPopup::kick),
+            [
+                (22, " [Remove]    [Cancel] "),
+                (18, "[Remove]  [Cancel]"),
+                (16, "[Remove]  [Back]"),
+            ],
+        ),
+        (
+            user(ReasonConfirmPopup::ban),
+            [
+                (19, " [Ban]    [Cancel] "),
+                (15, "[Ban]  [Cancel]"),
+                (13, "[Ban]  [Back]"),
+            ],
+        ),
+        (
+            user(ReasonConfirmPopup::unban),
+            [
+                (21, " [Unban]    [Cancel] "),
+                (17, "[Unban]  [Cancel]"),
+                (15, "[Unban]  [Back]"),
+            ],
+        ),
+    ] {
+        let mut app = App::demo();
+        app.modal = Some(Modal::ReasonConfirm(popup));
+        for (width, height) in
+            (22..=60).flat_map(|width| (8..=24).map(move |height| (width, height)))
+        {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let buttons = [true, false].map(HitId::ReasonConfirmBtn);
+            let rows = rows_with(terminal.backend().buffer(), &app.hits, &buttons);
+            // The window and its frame take six columns.
+            let fits = ways.iter().find(|(columns, _)| *columns <= width - 6);
+            if fits.is_none_or(|(_, words)| rows != [*words]) {
+                wrong.push(format!("{width}x{height}: {rows:?}"));
+            }
+        }
+    }
+    let some = wrong.iter().step_by(wrong.len().div_ceil(40).max(1));
+    let some = some.collect::<Vec<_>>();
+    assert!(wrong.is_empty(), "{} screens: {some:#?}", wrong.len());
 }

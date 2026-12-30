@@ -1,10 +1,26 @@
+use std::collections::BTreeMap;
+
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use super::{Pill, close_rows_of, in_one_row, pill_row, places, rows_of};
 use crate::theme::{Role, Theme};
 use crate::ui::hit::{HitId, HitMap};
+
+/// What stands on the rows of a screen that have these buttons, from the first of them in a row to
+/// the last: one row where all of them stand beside each other.
+pub(in crate::ui) fn rows_with(screen: &Buffer, hits: &HitMap, buttons: &[HitId]) -> Vec<String> {
+    let mut rows = BTreeMap::new();
+    for button in buttons {
+        let at = hits.rect_of(*button).expect("a button to click");
+        let (from, to) = rows.entry(at.y).or_insert((at.x, at.right()));
+        (*from, *to) = ((*from).min(at.x), (*to).max(at.right()));
+    }
+    let row = |(y, (from, to))| (from..to).map(|x| screen[(x, y)].symbol()).collect();
+    rows.into_iter().map(row).collect()
+}
 
 const LABELS: [&str; 3] = [" Copy ", " Hide ", " Clear "];
 const HITS: [HitId; 3] = [
@@ -75,9 +91,12 @@ fn buttons_have_the_longest_words_that_stand_in_one_row() {
             vec![(1, "[Remove]"), (2, "[Back]")],
         ]
     };
-    assert_eq!(in_one_row(ways(), 18), ways()[0]);
-    assert_eq!(in_one_row(ways(), 17), ways()[1]);
-    // Nothing shorter is left to say: they are cut.
+    // Two columns apart: they are drawn like that where the window has a row more to give.
+    assert_eq!(in_one_row(ways(), 19), ways()[0]);
+    assert_eq!(in_one_row(ways(), 18), ways()[1]);
+    assert_eq!(in_one_row(ways(), 16), ways()[1]);
+    // Nothing shorter is left to say: they stand closer, and then they are cut.
+    assert_eq!(in_one_row(ways(), 15), ways()[1]);
     assert_eq!(in_one_row(ways(), 5), ways()[1]);
 }
 

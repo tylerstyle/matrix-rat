@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use crate::lineedit::LineEdit;
 use crate::manage::{Click, SettingSubview};
 use crate::ui::hit::{HitId, InputTarget};
+use crate::ui::pills::tests::rows_with;
 use crate::ui::roominfo::hit;
 use crate::ui::roominfo::tests::{info_of, setting_page, shown};
 
@@ -140,6 +141,73 @@ fn something_of_what_is_asked_can_be_read_in_every_window() {
         }
     }
     let some = wrong.iter().step_by(wrong.len().div_ceil(20).max(1));
+    let some = some.collect::<Vec<_>>();
+    assert!(wrong.is_empty(), "{} screens: {some:#?}", wrong.len());
+}
+
+/// In the longest words that have the room for it, at any height: a second row for one of them
+/// is a row less for what is asked.
+#[test]
+fn the_buttons_stand_beside_each_other() {
+    let encrypt = SettingSubview::EncryptConfirm {
+        confirm: LineEdit::default(),
+        focus: 0,
+        error: None,
+    };
+    let upgrade = SettingSubview::UpgradeConfirm {
+        focus: 1,
+        error: None,
+        scroll: 0,
+    };
+    let list = SettingSubview::ListConfirm {
+        focus: 1,
+        scroll: 0,
+    };
+    // Each with the columns it takes.
+    let encrypting = [
+        (30, "[Turn encryption on]  [Cancel]"),
+        (19, "[Turn on]  [Cancel]"),
+        (17, "[Turn on]  [Back]"),
+    ];
+    let upgrading = [
+        (24, "[Upgrade room]  [Cancel]"),
+        (19, "[Upgrade]  [Cancel]"),
+        (17, "[Upgrade]  [Back]"),
+    ];
+    let short = [(16, "[List]  [Cancel]"), (14, "[List]  [Back]")];
+    let listing = [(21, "[List room]  [Cancel]"), short[0], short[1]];
+    let listing_space = [(22, "[List space]  [Cancel]"), short[0], short[1]];
+    let buttons = [hit(Click::SettingSlot(1)), hit(Click::SettingSlot(2))];
+    let mut wrong = Vec::new();
+    for (page, space, ways) in [
+        (encrypt, false, encrypting),
+        (upgrade, false, upgrading),
+        (list.clone(), false, listing),
+        (list, true, listing_space),
+    ] {
+        for phone in [false, true] {
+            let mut app = setting_page(page.clone(), phone, None);
+            info_of(&mut app).space = space;
+            for size in (20..=60).flat_map(|width| (6..=24).map(move |height| (width, height))) {
+                let Some(shown) = shown(&mut app, size) else {
+                    continue;
+                };
+                let rows = rows_with(&shown.screen, &app.hits, &buttons);
+                let fits = ways
+                    .iter()
+                    .find(|(columns, _)| *columns <= shown.inside.width);
+                let right = match fits {
+                    Some((_, words)) => rows == [*words],
+                    // The shortest ones stand closer where the window is low.
+                    None => rows.concat().replace(' ', "") == ways[2].1.replace(' ', ""),
+                };
+                if !right {
+                    wrong.push(format!("{size:?}, phone {phone}: {rows:?}"));
+                }
+            }
+        }
+    }
+    let some = wrong.iter().step_by(wrong.len().div_ceil(40).max(1));
     let some = some.collect::<Vec<_>>();
     assert!(wrong.is_empty(), "{} screens: {some:#?}", wrong.len());
 }

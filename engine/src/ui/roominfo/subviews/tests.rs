@@ -565,8 +565,13 @@ fn every_room_setting_subview_stays_usable_in_short_windows() {
                     text.contains(label),
                     "Picture({platform:?}) label {ctx}:\n{text}"
                 );
+                // Beside "[Remove]" there is no room for more on a narrow phone.
+                let set = match has_pic && inner.width < 31 {
+                    true => "[Set]",
+                    false => "[Set picture]",
+                };
                 assert!(
-                    text.contains("[Set picture]"),
+                    text.contains(set),
                     "Picture({platform:?}) button {ctx}:\n{text}"
                 );
                 assert!(

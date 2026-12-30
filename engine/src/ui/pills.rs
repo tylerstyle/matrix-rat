@@ -61,8 +61,8 @@ pub(super) fn close_rows_of(labels: &[&str], room: u16) -> u16 {
 }
 
 /// Of these ways to write the same buttons, the longest words first, the first one that has them
-/// beside each other in `room` columns; else the last one. Each button comes with its place in the
-/// order of Tab.
+/// beside each other in `room` columns, as far apart as [`pill_row`] has them where it can; else
+/// the last one. Each button comes with its place in the order of Tab.
 pub(super) fn in_one_row<'a>(
     ways: impl IntoIterator<Item = Vec<(usize, &'a str)>>,
     room: u16,
@@ -71,7 +71,7 @@ pub(super) fn in_one_row<'a>(
     for way in ways {
         buttons = way;
         let labels: Vec<&str> = buttons.iter().map(|(_, label)| *label).collect();
-        if close_rows_of(&labels, room) <= 1 {
+        if rows_of(&labels, room) <= 1 {
             break;
         }
     }
@@ -188,4 +188,4 @@ pub(super) fn button_rows(labels: &[&str], width: usize) -> Vec<(u16, u16)> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
