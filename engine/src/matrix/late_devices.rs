@@ -763,7 +763,8 @@ pub(super) mod tests {
                     answer: match end {
                         // (There is no such moment, which panics.)
                         End::Panic => Duration::MAX,
-                        End::Late => Duration::from_secs(1),
+                        // (Well past the look at what is asked and sent until then.)
+                        End::Late => Duration::from_secs(4),
                         End::Answered | End::Refused | End::Cut => ANSWER,
                     },
                     ..stage.devices.clone()
