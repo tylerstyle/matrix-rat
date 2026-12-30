@@ -384,7 +384,8 @@ async fn a_worker_that_has_nothing_to_tell_says_so() {
         let mut tasks = rt::JoinSet::new();
         tell_in(&mut tasks, &client, untold, &events);
         while tasks.join_next().await.is_some() {}
-        let event = told.recv().await.expect("it is told");
+        // (The task is done, so it is there by now or never.)
+        let event = told.try_recv().expect("it is told");
         assert_eq!(event.describe(), words);
         assert!(told.try_recv().is_err(), "{words}: once");
     }
