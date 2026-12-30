@@ -19,18 +19,18 @@ pub(super) const GAPS_MAX: usize = 32;
 /// until the agent has read it.
 pub(super) struct Gap {
     /// The event that it ends before, to read on from.
-    before: String,
+    pub(super) before: String,
     /// The first message after it. (The same, unless so much stands there that is no
     /// message that a page ended in the middle of it.)
-    first: String,
+    pub(super) first: String,
     /// The message at its far end: the last that was known when it opened, or the oldest
     /// that is owed. It goes on no further, also when that is not remembered as known.
-    far: Option<String>,
+    pub(super) far: Option<String>,
     /// It is more than one gap, and what is known lies between them: only `far` ends it.
-    joined: bool,
+    pub(super) joined: bool,
     /// What is owed and stands in it, oldest first: that is all of it. Empty: nobody
     /// knows what does, and it goes back to what is known.
-    owed: Vec<String>,
+    pub(super) owed: Vec<String>,
 }
 
 impl Gap {
@@ -41,7 +41,7 @@ impl Gap {
     }
 
     /// Where in `messages`, which have no holes, it ends, if they do not reach over it.
-    fn open_in(&self, messages: &[Msg], known: &Bounded<()>) -> Option<usize> {
+    pub(super) fn open_in(&self, messages: &[Msg], known: &Bounded<()>) -> Option<usize> {
         let end = messages.iter().position(|m| m.event_id == self.first)?;
         let before = messages[..end].iter();
         let over = before
@@ -55,7 +55,7 @@ impl Server {
     /// What is `behind` and still owed is a gap from now on, for the agent to read: the
     /// wait that should have handed it over is at its end. What finds no room among the gaps
     /// stays owed, and the next wait tries again.
-    fn give_up(&self, behind: Vec<(String, String)>) {
+    pub(super) fn give_up(&self, behind: Vec<(String, String)>) {
         let mut ledger = lock_or_recover(&self.ledger);
         let Ledger { gaps, owed, .. } = &mut *ledger;
         for (id, next) in behind {
@@ -88,7 +88,7 @@ impl Server {
     /// The agent was shown `page`, the messages before `before`. A gap that this leads
     /// into ends where the page begins from now on, and is closed when the page reaches
     /// its other end, or the room's start. Returns where one is still open.
-    fn read_back(&self, before: &str, page: &Page) -> Option<String> {
+    pub(super) fn read_back(&self, before: &str, page: &Page) -> Option<String> {
         let mut ledger = lock_or_recover(&self.ledger);
         let Ledger { known, gaps, .. } = &mut *ledger;
         let messages = &page.messages[..];
@@ -121,7 +121,7 @@ impl Server {
     /// The messages before `before` were asked for and `err` came. If the server has no such
     /// event (any more), nobody can read on from there: a gap that ends before it is not
     /// named again, so that others are. Whether there was one.
-    fn lose_gap(&self, before: &str, err: &ClientError) -> bool {
+    pub(super) fn lose_gap(&self, before: &str, err: &ClientError) -> bool {
         let gone = matches!(
             err,
             ClientError::Refused(refusal) if refusal.message == proto::NO_SUCH_MESSAGE
@@ -139,7 +139,7 @@ impl Server {
     /// is one: what the agent has not been shown and would not be told of otherwise.
     /// `open`: where the page that is answered with left one open; else the newest is
     /// named. `blank`: the room could not be loaded.
-    fn tell_gap(&self, answer: &mut Value, open: Option<String>, blank: bool) {
+    pub(super) fn tell_gap(&self, answer: &mut Value, open: Option<String>, blank: bool) {
         let before = open.or_else(|| {
             let ledger = lock_or_recover(&self.ledger);
             ledger.gaps.back().map(|gap| gap.before.clone())

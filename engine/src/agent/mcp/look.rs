@@ -16,7 +16,7 @@ use crate::locks::lock_or_recover;
 
 /// How far a look at the room reads back when more came since the last one than one
 /// read holds: so many pages of [`proto::READ_MAX`] messages, and for how long in all.
-const CATCH_UP_PAGES: usize = 5;
+pub(super) const CATCH_UP_PAGES: usize = 5;
 
 pub(super) const CATCH_UP: Duration = Duration::from_secs(20);
 
@@ -31,22 +31,22 @@ const BUSY_PAUSE: Duration = Duration::from_millis(200);
 
 /// The room's newest messages as [`Server::newest`] found them.
 pub(super) struct Newest {
-    room_id: String,
+    pub(super) room_id: String,
     /// Oldest first, without holes.
-    messages: Vec<Msg>,
+    pub(super) messages: Vec<Msg>,
     /// So many of them, the oldest, come from pages of older messages. These do not hold
     /// an edit that was sent later: what each says now has to be looked up.
-    paged: usize,
+    pub(super) paged: usize,
     /// What stands before this event was not looked at. `None`: nothing does.
     left: Option<String>,
     /// The agent has said something in the room, that is all that is known of it, and it is
     /// not among the messages: whether they came before it or after it is not known.
-    unsure: bool,
+    pub(super) unsure: bool,
 }
 
 impl Newest {
     /// The answer to a read, with nothing added yet.
-    fn read(room_id: String, messages: Vec<Msg>) -> Self {
+    pub(super) fn read(room_id: String, messages: Vec<Msg>) -> Self {
         Self {
             room_id,
             paged: 0,
@@ -58,16 +58,16 @@ impl Newest {
 }
 
 /// What a look at the room came to.
-struct Look {
+pub(super) struct Look {
     /// Whether a look had shown anything before this one.
-    ever_before: bool,
+    pub(super) ever_before: bool,
     /// Of each message, whether it came since the last look: it is not known and stands
     /// after one that is (or none is known: all of it came since). Older messages
     /// loaded for the first time stand before all that is known: history. So is all
     /// that the first look shows.
-    came_since: Vec<bool>,
+    pub(super) came_since: Vec<bool>,
     /// The room showed nothing though it had before: it could not be loaded.
-    blank: bool,
+    pub(super) blank: bool,
 }
 
 impl Server {
@@ -76,7 +76,7 @@ impl Server {
     /// them is read as well, page by page: up to something that is known,
     /// [`CATCH_UP_PAGES`] or `until`. Whether that was enough is what [`Self::look`] finds
     /// out.
-    async fn newest(&self, until: Instant) -> Result<Newest, ClientError> {
+    pub(super) async fn newest(&self, until: Instant) -> Result<Newest, ClientError> {
         let (room_id, messages) = Conn::open(&self.config.socket)
             .await?
             .read(&self.room(), proto::READ_MAX)
@@ -148,7 +148,7 @@ impl Server {
 
     /// Of messages that [are not sure](Newest::unsure) to be news, only those from `from` on
     /// are taken, for news. What stands before them is a gap.
-    fn take_from(&self, newest: &mut Newest, from: usize) {
+    pub(super) fn take_from(&self, newest: &mut Newest, from: usize) {
         if let Some(Anchor::After(asked)) = self.seen() {
             lock_or_recover(&self.ledger).known.put(&asked, ());
         }
@@ -163,7 +163,7 @@ impl Server {
     /// The messages before `before`, a page of them. None by `until`, from a server that
     /// fails to give it, or from a `serve` that is too old: what is there without it has
     /// to do.
-    async fn page(&self, room: &str, before: &str, until: Instant) -> Option<Page> {
+    pub(super) async fn page(&self, room: &str, before: &str, until: Instant) -> Option<Page> {
         let page = patiently(|| async move {
             let mut conn = Conn::open(&self.config.socket).await?;
             conn.page(room, before, proto::READ_MAX).await
@@ -176,7 +176,7 @@ impl Server {
     /// of older ones says what it said by then: an edit that was sent later is an event of
     /// its own, further on in the room. Each is asked for on its own, [`LOOK_UPS`] at a time
     /// and in this order; what is not in the answer could not be found out by `until`.
-    async fn looked_up(
+    pub(super) async fn looked_up(
         &self,
         room: &str,
         ids: Vec<String>,
@@ -207,7 +207,7 @@ impl Server {
     /// `messages` come from a page of older ones and are to be shown: those that count as
     /// the user's word are made to say what they say now. One of which that cannot be found
     /// out is not taken as theirs.
-    async fn bring_up_to_date(&self, room: &str, messages: &mut [Msg]) {
+    pub(super) async fn bring_up_to_date(&self, room: &str, messages: &mut [Msg]) {
         // (Without a user nobody's word counts for more than data.)
         if self.config.user().is_none() {
             return;
@@ -232,7 +232,7 @@ impl Server {
 
     /// Whether something may have come between what looks have shown so far and
     /// `messages`, the room's newest: something is known, and none of these.
-    fn passed_over(&self, messages: &[Msg]) -> bool {
+    pub(super) fn passed_over(&self, messages: &[Msg]) -> bool {
         let ledger = lock_or_recover(&self.ledger);
         !ledger.known.kept.is_empty()
             && !messages
@@ -243,7 +243,7 @@ impl Server {
     /// A look at the room showed `newest`: its messages are known from now on. If they do
     /// not reach back to what was known before, there is a gap; and one that they reach
     /// over is none any more.
-    fn look(&self, newest: &Newest) -> Look {
+    pub(super) fn look(&self, newest: &Newest) -> Look {
         let messages = &newest.messages[..];
         let mut ledger = lock_or_recover(&self.ledger);
         let ever_before = !ledger.known.kept.is_empty();
@@ -292,7 +292,7 @@ impl Server {
     }
 
     /// The room showed `message`: it is known.
-    fn know(&self, message: &Msg) {
+    pub(super) fn know(&self, message: &Msg) {
         lock_or_recover(&self.ledger)
             .known
             .put(&message.event_id, ());

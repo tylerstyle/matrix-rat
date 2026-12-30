@@ -109,7 +109,7 @@ fn place_strips_registry_git_checkouts_build_source_nix_store_and_home_paths() {
 #[test]
 fn build_git_watches_head_reflog_and_packed_refs_for_normal_and_worktree_checkouts() {
     mod build_git {
-        include!("../build_git.rs");
+        include!("../../build_git.rs");
     }
 
     let base = std::env::temp_dir().join(format!("mr-build-git-{}", std::process::id()));

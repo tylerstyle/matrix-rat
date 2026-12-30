@@ -6,7 +6,7 @@ use super::super::look::{CATCH_UP_PAGES, Newest};
 use super::GAPS_MAX;
 use crate::agent::mcp::tests::{Session, begin_wait, chatter, flood, ids, lone_server};
 use crate::agent::proto::{self, Msg};
-use crate::agent::testing::{ANN, Dir, EVE, ROOM, World, message, quick};
+use crate::agent::testing::{ANN, Dir, EVE, ROOM, World, message};
 
 /// More came than a look reads: every answer says so, until the agent has read back
 /// from the message that is named, page by page, to what was seen before.

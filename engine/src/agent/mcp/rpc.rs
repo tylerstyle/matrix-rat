@@ -17,7 +17,7 @@ use crate::agent::proto::{LineReader, Read};
 pub const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// The longest line read from the client.
-const MAX_LINE: usize = 1024 * 1024;
+pub(super) const MAX_LINE: usize = 1024 * 1024;
 
 /// Tool calls running at once.
 const MAX_CALLS: usize = 8;

@@ -71,7 +71,10 @@ impl Server {
         json!({ "sent": true, "event_id": event_id })
     }
 
-    async fn send_message(&self, arguments: &Map<String, Value>) -> Result<Value, String> {
+    pub(super) async fn send_message(
+        &self,
+        arguments: &Map<String, Value>,
+    ) -> Result<Value, String> {
         only(arguments, &["text", "reply_to", "retry_key"])?;
         let signed = self.signed("send_message", arguments)?;
         let reply_to = optional_event(arguments, "reply_to")?;
@@ -91,7 +94,7 @@ impl Server {
         Ok(self.sent(event_id))
     }
 
-    async fn send_media(&self, arguments: &Map<String, Value>) -> Result<Value, String> {
+    pub(super) async fn send_media(&self, arguments: &Map<String, Value>) -> Result<Value, String> {
         let Some(folders) = &self.config.send else {
             return Err(
                 "this server is set up without a folder to send files from (--send-dir): it \
@@ -154,7 +157,10 @@ impl Server {
         Ok(self.sent(event_id))
     }
 
-    async fn edit_message(&self, arguments: &Map<String, Value>) -> Result<Value, String> {
+    pub(super) async fn edit_message(
+        &self,
+        arguments: &Map<String, Value>,
+    ) -> Result<Value, String> {
         only(arguments, &["event_id", "text", "retry_key"])?;
         let event_id = event(arguments, "edit_message")?;
         let signed = self.signed("edit_message", arguments)?;
@@ -178,7 +184,7 @@ impl Server {
         Ok(json!({ "edited": true, "event_id": event_id }))
     }
 
-    async fn react(&self, arguments: &Map<String, Value>) -> Result<Value, String> {
+    pub(super) async fn react(&self, arguments: &Map<String, Value>) -> Result<Value, String> {
         only(arguments, &["event_id", "key"])?;
         let event_id = event(arguments, "react")?;
         let Some(key) = arguments.get("key").and_then(Value::as_str) else {

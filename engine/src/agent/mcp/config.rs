@@ -34,7 +34,7 @@ pub struct Config {
 
 impl Config {
     /// The accounts of the user, if one is set up.
-    fn user(&self) -> Option<&[String]> {
+    pub(super) fn user(&self) -> Option<&[String]> {
         (!self.from.is_empty()).then_some(self.from.as_slice())
     }
 }

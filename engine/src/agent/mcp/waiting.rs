@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use super::Server;
 use super::arguments::only;
-use super::ledger::{Anchor, Owed};
+use super::ledger::Anchor;
 use super::look::{CATCH_UP, LOOK_UP, Newest, holds};
 use crate::agent::client::{ClientError, Conn, Told};
 use crate::agent::proto::{self, Code, Msg};
@@ -81,7 +81,7 @@ impl Server {
         }
     }
 
-    async fn wait_for_message(
+    pub(super) async fn wait_for_message(
         &self,
         arguments: &Map<String, Value>,
         progress: &Progress,
@@ -552,14 +552,14 @@ impl Server {
 /// Tells the client that a call is still at work, if it asked to be told. A client
 /// may take that as a reason not to give up on a long wait.
 pub(super) struct Progress {
-    token: Option<Value>,
-    out: mpsc::Sender<String>,
-    every: Duration,
-    began: Instant,
+    pub(super) token: Option<Value>,
+    pub(super) out: mpsc::Sender<String>,
+    pub(super) every: Duration,
+    pub(super) began: Instant,
     /// When to tell next. Kept here, not in the waiting: a wait waits for the next
     /// time anew after every message the room brings, and in a busy room it would
     /// never come.
-    next: Mutex<Instant>,
+    pub(super) next: Mutex<Instant>,
 }
 
 impl Progress {

@@ -3,9 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::checks::{
-    check_caption, check_event, check_key, check_room, check_signed, check_text, signature,
-};
+use super::checks::{check_caption, check_event, check_key, check_room, check_signed, check_text};
 use super::clean::file_name;
 use super::refusal::Refusal;
 use super::{MAX_FILE, READ_DEFAULT, READ_MAX};

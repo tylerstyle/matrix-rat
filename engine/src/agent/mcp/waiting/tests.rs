@@ -10,7 +10,7 @@ use crate::agent::proto::{self, Code, Msg, Trust};
 use crate::agent::serve::Limits;
 use crate::agent::testing::{
     ANN, ANN_TOO, Dir, EVE, OTHER_ROOM, OTHER_ROOM_NAME, ROOM, World, doubted, locked, message,
-    own, room,
+    own, quick, room,
 };
 use crate::matrix::MatrixEvent;
 

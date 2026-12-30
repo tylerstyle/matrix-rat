@@ -84,10 +84,8 @@ pub use checks::{
     signature,
 };
 pub use clean::{
-    Words, bounded_body, clean_file_name, clean_id, clean_line, clean_mime, clean_outgoing,
-    file_name, reactions,
+    Words, clean_file_name, clean_id, clean_line, clean_mime, clean_outgoing, file_name, reactions,
 };
-pub use hidden::without_hidden;
 pub use lines::{LineReader, Read, write_bytes, write_line};
 pub use message::{EDITS_UNKNOWN, MediaHint, Msg, Page, Reaction, RoomInfo, Standing, Trust};
 pub use refusal::{Code, NO_SUCH_MESSAGE, Refusal};

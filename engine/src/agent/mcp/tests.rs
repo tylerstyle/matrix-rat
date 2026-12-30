@@ -13,31 +13,39 @@ use super::look::CATCH_UP_PAGES;
 use crate::agent::client;
 use crate::agent::keep::Folder;
 use crate::agent::proto::{self, LineReader, Msg, Read, Trust};
-use crate::agent::testing::{Dir, EVE, ROOM_NAME, World, message, room};
+use crate::agent::testing::{Dir, EVE, ROOM_NAME, World, message};
 
 /// A client of the MCP server, as the program that starts it would be one.
 pub(super) struct Session {
     input: DuplexStream,
     output: LineReader<DuplexStream>,
     server: tokio::task::JoinHandle<()>,
-    server_ref: Arc<Server>,
+    pub(super) server_ref: Arc<Server>,
     next_id: u64,
 }
 
 impl Session {
     /// A server for the room by its name; with a user, one that takes only what is
     /// verified as that user's.
-    fn start(socket: std::path::PathBuf, from: Option<&str>) -> Self {
+    pub(super) fn start(socket: std::path::PathBuf, from: Option<&str>) -> Self {
         Self::start_trusting(socket, from, Trust::Verified)
     }
 
-    fn start_trusting(socket: std::path::PathBuf, from: Option<&str>, trust: Trust) -> Self {
+    pub(super) fn start_trusting(
+        socket: std::path::PathBuf,
+        from: Option<&str>,
+        trust: Trust,
+    ) -> Self {
         Self::start_with(socket, from, trust, None)
     }
 
     /// A server whose waits read the room again that often (else: once a minute,
     /// which no test waits for).
-    fn start_relooking(socket: std::path::PathBuf, from: Option<&str>, relook: Duration) -> Self {
+    pub(super) fn start_relooking(
+        socket: std::path::PathBuf,
+        from: Option<&str>,
+        relook: Duration,
+    ) -> Self {
         Self::start_with(socket, from, Trust::Verified, Some(relook))
     }
 
@@ -51,7 +59,7 @@ impl Session {
     }
 
     /// A server for the user with these accounts (`--from` once for each).
-    fn start_for(
+    pub(super) fn start_for(
         socket: std::path::PathBuf,
         users: &[&str],
         trust: Trust,
@@ -61,7 +69,7 @@ impl Session {
     }
 
     /// One that has a folder for files as well.
-    fn start_media(
+    pub(super) fn start_media(
         socket: std::path::PathBuf,
         users: &[&str],
         trust: Trust,
@@ -72,7 +80,7 @@ impl Session {
     }
 
     /// One that has folders to send files from as well.
-    fn start_files(
+    pub(super) fn start_files(
         socket: std::path::PathBuf,
         users: &[&str],
         trust: Trust,
@@ -108,19 +116,19 @@ impl Session {
         }
     }
 
-    async fn say_line(&mut self, line: &str) {
+    pub(super) async fn say_line(&mut self, line: &str) {
         self.input
             .write_all(format!("{line}\n").as_bytes())
             .await
             .unwrap();
     }
 
-    async fn say(&mut self, message: Value) {
+    pub(super) async fn say(&mut self, message: Value) {
         self.say_line(&message.to_string()).await;
     }
 
     /// The next line the server writes, if one comes within `limit`.
-    async fn hear_within(&mut self, limit: Duration) -> Option<Value> {
+    pub(super) async fn hear_within(&mut self, limit: Duration) -> Option<Value> {
         match tokio::time::timeout(limit, self.output.next(None, None)).await {
             Ok(Ok(Read::Line(line))) => {
                 Some(serde_json::from_str(&line).expect("the server writes JSON"))
@@ -130,14 +138,14 @@ impl Session {
         }
     }
 
-    async fn hear(&mut self) -> Value {
+    pub(super) async fn hear(&mut self) -> Value {
         self.hear_within(Duration::from_secs(20))
             .await
             .expect("the server answers in time")
     }
 
     /// Sends a request and gives it an id.
-    async fn ask(&mut self, method: &str, params: Value) -> u64 {
+    pub(super) async fn ask(&mut self, method: &str, params: Value) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         self.say(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
@@ -147,7 +155,7 @@ impl Session {
 
     /// The answer to the request `id`; what is told on the way to it (progress) is
     /// collected.
-    async fn answer(&mut self, id: u64) -> (Value, Vec<Value>) {
+    pub(super) async fn answer(&mut self, id: u64) -> (Value, Vec<Value>) {
         let mut told = Vec::new();
         loop {
             let message = self.hear().await;
@@ -163,13 +171,13 @@ impl Session {
         }
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Value {
+    pub(super) async fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.ask(method, params).await;
         self.answer(id).await.0
     }
 
     /// Starts a tool call.
-    async fn begin(&mut self, tool: &str, arguments: Value) -> u64 {
+    pub(super) async fn begin(&mut self, tool: &str, arguments: Value) -> u64 {
         self.ask(
             "tools/call",
             json!({ "name": tool, "arguments": arguments }),
@@ -179,7 +187,7 @@ impl Session {
 
     /// The result of the tool call `id`: whether it is an error, and what it says
     /// (JSON, if it is not an error).
-    async fn result(&mut self, id: u64) -> (bool, Value) {
+    pub(super) async fn result(&mut self, id: u64) -> (bool, Value) {
         let (answer, _) = self.answer(id).await;
         let result = answer
             .get("result")
@@ -201,13 +209,13 @@ impl Session {
         }
     }
 
-    async fn call(&mut self, tool: &str, arguments: Value) -> (bool, Value) {
+    pub(super) async fn call(&mut self, tool: &str, arguments: Value) -> (bool, Value) {
         let id = self.begin(tool, arguments).await;
         self.result(id).await
     }
 
     /// A call that must work.
-    async fn ok(&mut self, tool: &str, arguments: Value) -> Value {
+    pub(super) async fn ok(&mut self, tool: &str, arguments: Value) -> Value {
         match self.call(tool, arguments).await {
             (false, payload) => payload,
             (true, told) => panic!("{tool} failed: {told}"),
@@ -215,7 +223,7 @@ impl Session {
     }
 
     /// A call that the tool must refuse; what it says.
-    async fn refused(&mut self, tool: &str, arguments: Value) -> String {
+    pub(super) async fn refused(&mut self, tool: &str, arguments: Value) -> String {
         match self.call(tool, arguments).await {
             (true, told) => told.as_str().unwrap().to_owned(),
             (false, payload) => panic!("{tool} was not refused: {payload}"),
@@ -223,7 +231,7 @@ impl Session {
     }
 
     /// Closes the input and waits for the server to end, as it must.
-    async fn end(self) {
+    pub(super) async fn end(self) {
         drop(self.input);
         tokio::time::timeout(Duration::from_secs(5), self.server)
             .await

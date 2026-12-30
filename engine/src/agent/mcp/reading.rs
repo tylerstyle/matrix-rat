@@ -20,11 +20,14 @@ const GAP_LOST: &str = ". The part of the room before it that you had not read c
 
 impl Server {
     /// Where files go, and whose: both have to be set up.
-    fn folder(&self) -> Option<(&Arc<Folder>, &[String])> {
+    pub(super) fn folder(&self) -> Option<(&Arc<Folder>, &[String])> {
         self.config.media.as_ref().zip(self.config.user())
     }
 
-    async fn download_media(&self, arguments: &Map<String, Value>) -> Result<Value, String> {
+    pub(super) async fn download_media(
+        &self,
+        arguments: &Map<String, Value>,
+    ) -> Result<Value, String> {
         let Some((folder, users)) = self.folder() else {
             return Err(
                 "this server is set up without a folder for files (--media-dir with --from): \
@@ -69,7 +72,10 @@ impl Server {
         Ok(answer)
     }
 
-    async fn read_messages(&self, arguments: &Map<String, Value>) -> Result<Value, String> {
+    pub(super) async fn read_messages(
+        &self,
+        arguments: &Map<String, Value>,
+    ) -> Result<Value, String> {
         only(arguments, &["limit", "before_event_id"])?;
         let limit = match arguments.get("limit") {
             None | Some(Value::Null) => proto::READ_DEFAULT,

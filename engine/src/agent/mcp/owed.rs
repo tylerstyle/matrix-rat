@@ -12,7 +12,7 @@ use crate::locks::lock_or_recover;
 impl Server {
     /// What would end a wait, is owed to the agent and is not among `read`, the room's
     /// newest messages, oldest first: its id, and that of the message behind it.
-    fn owed_behind(&self, read: &[Msg]) -> Vec<(String, String)> {
+    pub(super) fn owed_behind(&self, read: &[Msg]) -> Vec<(String, String)> {
         // (The room could not be loaded: then nothing is before that.)
         let Some(oldest) = read.first() else {
             return Vec::new();
@@ -28,14 +28,14 @@ impl Server {
     }
 
     /// How many messages would end a wait that the agent has not been shown.
-    fn still_owed(&self) -> usize {
+    pub(super) fn still_owed(&self) -> usize {
         let ledger = lock_or_recover(&self.ledger);
         ledger.owed.kept.values().filter(|owed| owed.counts).count()
     }
 
     /// The messages that name the user as their sender, could not be taken as theirs, and
     /// were not shown to the agent.
-    fn doubted_unshown(&self) -> Vec<String> {
+    pub(super) fn doubted_unshown(&self) -> Vec<String> {
         let ledger = lock_or_recover(&self.ledger);
         let owed = ledger.owed.kept.iter();
         owed.filter(|(_, owed)| !owed.counts && !owed.shown)
@@ -44,7 +44,7 @@ impl Server {
     }
 
     /// Whether the message `id`, which does not count as the user's, was shown to the agent.
-    fn has_been_shown(&self, id: &str) -> bool {
+    pub(super) fn has_been_shown(&self, id: &str) -> bool {
         let ledger = lock_or_recover(&self.ledger);
         ledger.owed.kept.get(id).is_some_and(|owed| owed.shown)
     }
@@ -52,7 +52,7 @@ impl Server {
     /// Says in the answer of a tool how many messages name the user as their sender without
     /// counting as theirs, if there are any: a count, no text, so that nobody wonders why an
     /// answer is not taken.
-    fn tell_doubted(answer: &mut Value, doubted: usize) {
+    pub(super) fn tell_doubted(answer: &mut Value, doubted: usize) {
         if doubted > 0 {
             answer["untrusted_from_user"] = doubted.into();
         }
@@ -60,7 +60,7 @@ impl Server {
 
     /// Whether `message`, wherever it stands, is news: handed over saying something
     /// else, or owed and the user's word (or, with no user set up, anyone's) now.
-    fn reopened(&self, message: &Msg) -> bool {
+    pub(super) fn reopened(&self, message: &Msg) -> bool {
         let ledger = lock_or_recover(&self.ledger);
         ledger.changed(message)
             || (ledger.owed.has(&message.event_id) && self.weigh(message).is_ok())
@@ -68,7 +68,7 @@ impl Server {
 
     /// Whether the agent has `message` saying what it says now, or was told that it was
     /// left out.
-    fn has_as_it_is(&self, message: &Msg) -> bool {
+    pub(super) fn has_as_it_is(&self, message: &Msg) -> bool {
         let ledger = lock_or_recover(&self.ledger);
         ledger.left_out.has(&message.event_id)
             || (ledger.handed.has(&message.event_id) && !ledger.changed(message))
@@ -76,7 +76,7 @@ impl Server {
 
     /// The agent is owed this message, which stands before `next`: it is news until it is
     /// handed over.
-    fn owe(&self, message: &Msg, next: Option<&Msg>) {
+    pub(super) fn owe(&self, message: &Msg, next: Option<&Msg>) {
         let counts = self.weigh(message).is_ok();
         let mut ledger = lock_or_recover(&self.ledger);
         if ledger.handed.has(&message.event_id) || ledger.left_out.has(&message.event_id) {
@@ -98,7 +98,7 @@ impl Server {
     /// `message`, which stands before `next`, would end a wait and is not handed over now: it
     /// was not looked up yet, or a wait with a point of its own had too many. Unless the agent
     /// has it as it is, it is owed, also if a wait left it out before.
-    fn put_off(&self, message: &Msg, next: Option<String>) {
+    pub(super) fn put_off(&self, message: &Msg, next: Option<String>) {
         let mut ledger = lock_or_recover(&self.ledger);
         if ledger.handed.has(&message.event_id) && !ledger.changed(message) {
             return;
@@ -114,13 +114,13 @@ impl Server {
     }
 
     /// `message` says something now that is no news to anyone: nothing of it is owed.
-    fn settle(&self, message: &Msg) {
+    pub(super) fn settle(&self, message: &Msg) {
         lock_or_recover(&self.ledger).owed.take(&message.event_id);
     }
 
     /// The messages `ids` are not owed any more: a wait left them out of a long
     /// backlog, and they count as seen.
-    fn release<'a>(&self, ids: impl IntoIterator<Item = &'a str>) {
+    pub(super) fn release<'a>(&self, ids: impl IntoIterator<Item = &'a str>) {
         let mut ledger = lock_or_recover(&self.ledger);
         for id in ids {
             ledger.owed.take(id);
@@ -132,7 +132,7 @@ impl Server {
     /// agent has (it was the user's when handed over: deleted since, or no longer
     /// trusted) is not told again for what it says now; any other is owed. `shown`: the
     /// agent is shown it now.
-    fn doubt(&self, message: &Msg, shown: bool) {
+    pub(super) fn doubt(&self, message: &Msg, shown: bool) {
         let mut ledger = lock_or_recover(&self.ledger);
         match ledger.handed.kept.get_mut(&message.event_id) {
             Some(said) => *said = said_by(message),
@@ -151,7 +151,7 @@ impl Server {
 
     /// `messages` are shown to the agent as they are now. One that names the user
     /// as its sender without counting as theirs is not taken as handed over.
-    fn hand(&self, messages: &[Msg]) {
+    pub(super) fn hand(&self, messages: &[Msg]) {
         for message in messages {
             if matches!(self.weigh(message), Err(Some(_))) {
                 self.doubt(message, true);
@@ -171,7 +171,7 @@ impl Server {
     /// A page of older messages shows `messages`. That hands over none of them (see
     /// [`Self::older_messages`]), but one that is told of as a count, because it does not
     /// count as the user's, has been seen now.
-    fn shown_back(&self, messages: &[Msg]) {
+    pub(super) fn shown_back(&self, messages: &[Msg]) {
         let mut ledger = lock_or_recover(&self.ledger);
         for message in messages {
             if let Some(owed) = ledger.owed.kept.get_mut(&message.event_id) {

@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{LineReader, Read, write_bytes, write_line};
 use crate::agent::proto::{file_line, parse_header};

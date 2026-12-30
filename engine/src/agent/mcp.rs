@@ -65,8 +65,7 @@ use super::proto::{Msg, Standing};
 use crate::locks::lock_or_recover;
 
 pub use super::proto::MAX_AGENT_NAME;
-pub use config::{Config, NAME_ENV, agent_name, check_name};
-pub use rpc::VERSIONS;
+pub use config::{Config, NAME_ENV, agent_name};
 
 /// Files that are read and sent at once: each is held in memory meanwhile.
 const MAX_FILES: usize = 2;

@@ -17,8 +17,8 @@ pub(super) enum Anchor {
 
 /// The newest so many ids with what is kept of each; the oldest make way.
 pub(super) struct Bounded<V> {
-    kept: HashMap<String, V>,
-    order: VecDeque<String>,
+    pub(super) kept: HashMap<String, V>,
+    pub(super) order: VecDeque<String>,
     most: usize,
 }
 
@@ -31,7 +31,7 @@ impl<V> Bounded<V> {
         }
     }
 
-    fn put(&mut self, id: &str, value: V) {
+    pub(super) fn put(&mut self, id: &str, value: V) {
         if self.kept.insert(id.to_owned(), value).is_none() {
             self.order.push_back(id.to_owned());
             while self.order.len() > self.most {
@@ -42,11 +42,11 @@ impl<V> Bounded<V> {
         }
     }
 
-    fn has(&self, id: &str) -> bool {
+    pub(super) fn has(&self, id: &str) -> bool {
         self.kept.contains_key(id)
     }
 
-    fn take(&mut self, id: &str) {
+    pub(super) fn take(&mut self, id: &str) {
         if self.kept.remove(id).is_some() {
             self.order.retain(|kept| kept != id);
         }
@@ -63,27 +63,27 @@ pub(super) struct Ledger {
     /// is known has no holes but [`Self::gaps`]: a message that is not known but stands
     /// after one that is was not there at the time. (What a wait only hears is not
     /// known by that: something can be missing before it. The next look finds out.)
-    known: Bounded<()>,
+    pub(super) known: Bounded<()>,
     /// Where looks did not reach back to what was known, oldest first; at most
     /// [`GAPS_MAX`].
-    gaps: VecDeque<Gap>,
+    pub(super) gaps: VecDeque<Gap>,
     /// Messages the agent is still owed, wherever they stand: those that turned up
     /// among what was seen (missed in a gap of the sync, loaded later), and those
     /// that named the configured user as their sender without counting as the
     /// user's (not verified, not readable yet). Each stays until it is handed over.
-    owed: Bounded<Owed>,
+    pub(super) owed: Bounded<Owed>,
     /// What was handed to the agent, with a mark of what each said then: one that
     /// says something else now (edited, deleted, readable at last) is news again.
-    handed: Bounded<u64>,
+    pub(super) handed: Bounded<u64>,
     /// What a wait left out of a long backlog, and said so: it counts as seen. (Not one
     /// that was told from where to look: what that leaves out stays owed.)
-    left_out: Bounded<()>,
+    pub(super) left_out: Bounded<()>,
     /// The last message of the last look: up to there the room is known, but for the gaps.
-    last: Option<String>,
+    pub(super) last: Option<String>,
 }
 
 impl Ledger {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             known: Bounded::new(KNOWN_MAX),
             gaps: VecDeque::new(),
@@ -97,7 +97,7 @@ impl Ledger {
     /// There is a gap before `before`, where a look ended that began with the message `first`
     /// and reached nothing that is known. If there are too many, it becomes one with the
     /// last of them, which is older, as all that is known.
-    fn open(&mut self, before: String, first: String) {
+    pub(super) fn open(&mut self, before: String, first: String) {
         if self.gaps.len() >= GAPS_MAX
             && let Some(last) = self.gaps.back_mut()
         {
@@ -122,7 +122,7 @@ impl Ledger {
     /// seen. Usually that is all. But if a gap ends in the middle of them and they do not
     /// reach over it, what stands before its end is a piece of the gap: that is for the
     /// agent to read.
-    fn sound_from(&self, messages: &[Msg]) -> usize {
+    pub(super) fn sound_from(&self, messages: &[Msg]) -> usize {
         let gaps = self.gaps.iter().filter(|gap| gap.owed.is_empty());
         gaps.filter_map(|gap| gap.open_in(messages, &self.known))
             .max()
@@ -130,7 +130,7 @@ impl Ledger {
     }
 
     /// Whether `message` was handed over saying something else than it does now.
-    fn changed(&self, message: &Msg) -> bool {
+    pub(super) fn changed(&self, message: &Msg) -> bool {
         self.handed
             .kept
             .get(&message.event_id)
@@ -160,11 +160,11 @@ const OPEN_MAX: usize = 1000;
 /// What is remembered of a message that the agent is owed.
 pub(super) struct Owed {
     /// It would end a wait as it was when a look showed it last.
-    counts: bool,
+    pub(super) counts: bool,
     /// The message that stood behind it then: it stands before that one, however much came
     /// since.
-    next: Option<String>,
+    pub(super) next: Option<String>,
     /// It does not count (it names the user as its sender and could not be taken as
     /// theirs), and the agent was shown it and why.
-    shown: bool,
+    pub(super) shown: bool,
 }

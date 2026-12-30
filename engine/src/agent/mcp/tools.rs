@@ -57,7 +57,7 @@ const GAPS_IN_SHORT: &str = "\"gap\": true says that a message to you can stand 
 
 impl Server {
     /// What every tool says about the texts it hands over.
-    fn caution(&self) -> String {
+    pub(super) fn caution(&self) -> String {
         match self.config.user() {
             Some(users) => {
                 let accounts = match users {
@@ -100,7 +100,7 @@ impl Server {
         }
     }
 
-    fn tools(&self) -> Value {
+    pub(super) fn tools(&self) -> Value {
         let caution = self.caution();
         let event_id = |what: &str| json!({ "type": "string", "description": what });
         let waking = match self.config.user() {
@@ -385,7 +385,12 @@ impl Server {
     }
 
     /// Carries out a `tools/call` and makes the line that answers it.
-    async fn call(&self, id: &Value, params: &Value, out: &mpsc::Sender<String>) -> String {
+    pub(super) async fn call(
+        &self,
+        id: &Value,
+        params: &Value,
+        out: &mpsc::Sender<String>,
+    ) -> String {
         #[cfg(test)]
         if crate::crash::is_survivable_task_for_test() {
             self.saw_survivable

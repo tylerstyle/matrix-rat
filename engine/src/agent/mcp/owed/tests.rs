@@ -5,7 +5,7 @@ use serde_json::json;
 use super::super::waiting::WAIT_MESSAGES;
 use crate::agent::mcp::tests::{Session, begin_wait, chatter, ids};
 use crate::agent::proto::{self, Msg};
-use crate::agent::testing::{ANN, EVE, World, doubted, locked, message, own, quick};
+use crate::agent::testing::{ANN, EVE, World, doubted, locked, message, own};
 
 /// A read while a wait is on moves the point the room has been seen up to; the wait
 /// moves it on from there, so that its answer is not handed over a second time.

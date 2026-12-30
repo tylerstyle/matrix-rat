@@ -4,7 +4,6 @@ use crate::agent::mcp::tests::{Session, chatter, ids};
 use crate::agent::proto::{self, Msg, Trust};
 use crate::agent::testing::{
     ANN, ANN_TOO, BOT, Dir, EVE, OTHER_ROOM, ROOM, World, doubted, locked, message, own, picture,
-    quick,
 };
 
 /// The tool that puts files on the disk is there when the user has named a folder for
