@@ -168,6 +168,21 @@ pub(super) fn current_rows(app: &mut App, open: usize, width: usize) -> RowCache
         .as_mut()
         .filter(|old| old.key.room == key.room)
         .and_then(|old| old.anchor.take());
+    let cache = lay_out(app, room, key, previous);
+    // Reading older messages (or paging forwards in a detached view): keep the
+    // same bottom row on screen when messages arrive below or change height.
+    let view = &mut app.timeline;
+    if let Some(anchor) = anchor
+        && (view.scroll > 0 || view.detached)
+        && let Some(scroll) = anchor.hold(&cache.rows, &room.messages, view.scroll)
+    {
+        view.scroll = scroll;
+    }
+    cache
+}
+
+/// Lays `room` out as `key` has it. What is right still among the rows of `previous` is kept.
+fn lay_out(app: &App, room: &Room, key: RowKey, previous: Option<RowCache>) -> RowCache {
     let view = PreviewView {
         store: &app.previews,
         mode: app.link_previews,
@@ -179,7 +194,7 @@ pub(super) fn current_rows(app: &mut App, open: usize, width: usize) -> RowCache
         ignored: &app.ignored_users,
     };
     let lay = Lay::new(
-        width,
+        key.width,
         &app.theme,
         key.revealed,
         &app.images,
@@ -194,7 +209,7 @@ pub(super) fn current_rows(app: &mut App, open: usize, width: usize) -> RowCache
         current: &|message, kind, note| app.note_current(message, kind, note),
     };
     // Only the messages that changed are laid out again (see `memo`).
-    let cache = memo::lay_out(
+    memo::lay_out(
         room,
         &lay,
         &notes,
@@ -202,17 +217,42 @@ pub(super) fn current_rows(app: &mut App, open: usize, width: usize) -> RowCache
         app.read_markers,
         key,
         previous,
-    );
-    // Reading older messages (or paging forwards in a detached view): keep the
-    // same bottom row on screen when messages arrive below or change height.
-    let view = &mut app.timeline;
-    if let Some(anchor) = anchor
-        && (view.scroll > 0 || view.detached)
-        && let Some(scroll) = anchor.hold(&cache.rows, &room.messages, view.scroll)
-    {
-        view.scroll = scroll;
+    )
+}
+
+/// The first of the kept rows that is not what the open room would be laid out as now, though by their
+/// key they need not be laid out again: something that they depend on is missing in [`RowKey`], or
+/// changed without its number. The random runs of the whole app ask for it after every step.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn outdated_row(app: &App) -> Option<usize> {
+    let kept = app.row_cache.as_ref()?;
+    let room = app.rooms.get(app.open_index()?)?;
+    let key = RowKey::now(app, room, kept.key.width);
+    if key != kept.key || room.is_pending() {
+        return None;
     }
-    cache
+    let fresh = lay_out(app, room, key, None);
+    let (rows, now) = (&kept.rows, &fresh.rows);
+    // Code that was left without colours for lack of time may have them by now: only its place counts.
+    let same = |row: usize| match (rows.get(row), now.get(row)) {
+        (Some(old), Some(new)) => {
+            let cut_short = kept.memo.cut_short(old.source) || fresh.memo.cut_short(new.source);
+            old == new || (cut_short && old.source == new.source)
+        }
+        (old, new) => old.is_none() && new.is_none(),
+    };
+    let asks = |cache: &RowCache| (cache.wants.clone(), cache.emote_wants.clone());
+    (0..rows.len().max(now.len()))
+        .find(|&row| !same(row))
+        .or_else(|| (asks(kept) != asks(&fresh)).then_some(rows.len()))
+}
+
+/// The rows that are kept, as a test compares them.
+#[cfg(test)]
+pub(crate) fn kept_rows(app: &App) -> Vec<String> {
+    let rows = app.row_cache.iter().flat_map(|cache| &cache.rows);
+    rows.map(|row| format!("{:?} {:?} {:?}", row.line, row.image, row.big))
+        .collect()
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

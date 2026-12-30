@@ -159,6 +159,8 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 - `app/fresh.rs`: the field in `fields!` for `App`, which does not compile without it, and its name in
   the list `STAYS`.
 - `palette/settings.rs`: its entry in `collect_settings`, with the words it is found by.
+- `app/kept_rows.rs`: if messages look different with it, its value in `RowKey` (`ui/timeline/cache.rs`).
+  Otherwise the open room is drawn as before until its next message.
 
 **Nobody asks:**
 

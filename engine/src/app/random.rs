@@ -31,6 +31,8 @@
 //!     is cut.
 //! 12. The text field that has the keys, as it is told to a phone, is the one that a key, a
 //!     paste and a click change ([`App::lost_line`]).
+//! 13. The rows of the messages that were kept from the frame before are what they would be laid
+//!     out as now ([`ui::outdated_row`]).
 //!
 //! `STEPS=1` in the environment prints each step of a run as it is taken, and the frame in
 //! which a rule was broken or the last one, for a case the fuzzer found. All of it is the demo's and this
@@ -193,6 +195,7 @@ pub(crate) enum Rule {
     QuestionShown,
     KeyShown,
     OneField,
+    RowsAsNow,
 }
 
 /// A rule that did not hold.
@@ -303,6 +306,7 @@ pub(crate) fn check(data: &[u8]) {
         Rule::QuestionShown => panic!("a question is open and cannot be read: {at}"),
         Rule::KeyShown => panic!("a recovery key is cut: {at}"),
         Rule::OneField => panic!("the field with the keys is not the one that changes: {at}"),
+        Rule::RowsAsNow => panic!("the messages are drawn as they were before: {at}"),
     }
 }
 
@@ -948,6 +952,10 @@ impl<'a> Run<'a> {
                     format!("{now:?} is there now"),
                 )?;
             }
+        }
+        if let Some(row) = ui::outdated_row(&self.app) {
+            let what = "the messages".to_owned();
+            self.broken(Rule::RowsAsNow, what, format!("row {row}"))?;
         }
         if !self.at_home() && self.window_fits() {
             if self.app.modal.is_some() || self.app.help_open {
@@ -1819,5 +1827,10 @@ mod tests {
             .filter(|(_, id)| !matches!(id, HitId::Palette(_)))
             .collect();
         assert_eq!(rule(run.window_rules(&without_rows)), Some(Rule::ListShown));
+        // A message goes and nobody says so: its rows are still there.
+        assert_eq!(rule(run.rules()), None);
+        let open = run.app.open_index().unwrap();
+        run.app.rooms[open].messages.pop().unwrap();
+        assert_eq!(rule(run.rules()), Some(Rule::RowsAsNow));
     }
 }

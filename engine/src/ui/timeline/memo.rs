@@ -97,6 +97,12 @@ impl Memo {
     pub(super) fn is_cut_short(&self) -> bool {
         self.laid.iter().any(|laid| laid.cut_short)
     }
+
+    /// Whether the message at `i` is one of those.
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(super) fn cut_short(&self, i: usize) -> bool {
+        self.laid.get(i).is_some_and(|laid| laid.cut_short)
+    }
 }
 
 /// Hand-written: the room's id stays out of logs.

@@ -59,6 +59,10 @@ pub(crate) use status::timeline_open_hint;
 #[cfg(test)]
 pub(crate) use timeline::COLOUR_TRIES;
 pub use timeline::RowCache;
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) use timeline::outdated_row;
+#[cfg(test)]
+pub(crate) use timeline::{kept_rows, samples as timeline_samples};
 
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) use asked::question_words;
