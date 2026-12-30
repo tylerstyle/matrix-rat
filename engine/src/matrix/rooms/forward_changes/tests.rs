@@ -1548,6 +1548,22 @@ fn timeline_due_preserves_clear_and_had_start_across_coalesced_batches() {
 #[tokio::test]
 #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
 async fn detached_timeline_reports_new_live_messages() {
+    count_new_below("detached-new", false).await;
+}
+
+/// Six errors in a row have the worker start the sync anew (`sync_retry::SERVER_REPAIR_AFTER`):
+/// the room's list of messages is built again then, with what came meanwhile already in it.
+#[tokio::test]
+#[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
+async fn new_live_messages_count_when_the_sync_starts_anew() {
+    count_new_below("detached-new-gap", true).await;
+}
+
+/// Alice reads far up in a room (`folder` holds her worker's files), and three messages come: one
+/// of her own from elsewhere, two of bob's. Bob's are counted, also if the sync fails (`trouble`)
+/// before they come and has to start anew.
+async fn count_new_below(folder: &str, trouble: bool) {
+    use crate::matrix::chaos::{Fault, Proxy, Rule};
     use matrix_sdk::Client;
     use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
@@ -1602,7 +1618,7 @@ async fn detached_timeline_reports_new_live_messages() {
     }
     let first_event_id = first_event_id.unwrap();
 
-    let root = std::env::temp_dir().join(format!("matrix-rat-detached-new-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("matrix-rat-{folder}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let paths = Paths {
         config_dir: root.join("config"),
@@ -1612,9 +1628,10 @@ async fn detached_timeline_reports_new_live_messages() {
         profile: "it".into(),
     };
     paths.create_dirs().unwrap();
+    let proxy = Proxy::start(&homeserver).await;
     let (handle, mut events) = spawn(paths);
     handle.send(MatrixCmd::LoginPassword {
-        homeserver,
+        homeserver: proxy.url.clone(),
         username: user,
         password: password.into(),
     });
@@ -1681,11 +1698,34 @@ async fn detached_timeline_reports_new_live_messages() {
     .await
     .expect("timed out opening detached timeline");
 
+    if trouble {
+        let error = Fault::Status {
+            code: 500,
+            errcode: "M_UNKNOWN",
+            retry_after: None,
+        };
+        let on_the_room_list = Rule::on("/sync", error)
+            .method("POST")
+            .body("\"room-list\"");
+        proxy.add(on_the_room_list.times(6));
+    }
+
     // Alice sending from another client should NOT increment new count; Bob sending 2 should.
     created
         .send(RoomMessageEventContent::text_plain("own later message"))
         .await
         .unwrap();
+    if trouble {
+        // (Her message ends the question that waited at the server; the next one fails.)
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !matches!(
+                events.recv().await.expect("worker event"),
+                MatrixEvent::SyncTrouble(_)
+            ) {}
+        })
+        .await
+        .expect("timed out waiting for the sync to fail");
+    }
     bob_room
         .send(RoomMessageEventContent::text_plain("bob while detached 1"))
         .await
