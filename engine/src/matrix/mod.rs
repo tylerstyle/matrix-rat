@@ -1334,7 +1334,7 @@ impl Worker {
             ignored.clone(),
             left.clone(),
             read_here.clone(),
-            notices.told(),
+            notices.line(),
             door.clone(),
         ));
 

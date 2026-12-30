@@ -4098,7 +4098,8 @@ pub(super) mod tests {
             .duration_since(crate::time::UNIX_EPOCH)
             .unwrap()
             .as_millis();
-        let name = format!("{prefix}{stamp}");
+        // (Two programs that start together have the same time.)
+        let name = format!("{prefix}{stamp}-{}", std::process::id());
         let password = format!("pw-{stamp}");
         register(&homeserver(), &name, &password, &token).await;
         (name, password)
