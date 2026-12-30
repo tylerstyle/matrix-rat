@@ -157,6 +157,7 @@ impl App {
         {
             tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not remove the saved messages");
         }
+        self.bookmarks.at_login = 0;
         if self.bookmarks.stored
             && let Err(err) = self
                 .storage

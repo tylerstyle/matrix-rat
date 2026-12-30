@@ -4,6 +4,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::action::Action;
 use crate::app::App;
+use crate::app::question::About;
 use crate::app::tests::{commands_sent, connected, drain, key, redraw, test_probes};
 use crate::config::Config;
 use crate::files::{Picked, PickedFile, Source};
@@ -303,5 +304,13 @@ fn the_question_before_a_logout_names_the_saved_messages() {
         nothing_waits(&mut app, 0);
         assert_eq!(app.losses_at_login(), None);
         assert_eq!(storage.names(), ["saved"]);
+        // Once the user has confirmed it they are gone, and nothing more would be lost.
+        app.on_matrix(login_again(ME));
+        nothing_waits(&mut app, 0);
+        assert_eq!(app.losses_at_login().as_deref(), Some(sentence.as_str()));
+        app.set_window_asks(Some(About::LogoutAtLogin));
+        app.logout_from_login();
+        assert!(storage.names().is_empty(), "it was confirmed");
+        assert_eq!(app.losses_at_login(), None);
     }
 }
