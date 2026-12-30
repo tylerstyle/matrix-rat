@@ -197,7 +197,7 @@ impl App {
     /// The older versions that go along when the user leaves room `room_id`, the newest first, by
     /// the same rule as the worker's (`matrix::manage::leaving`): the user is in both rooms, and
     /// each names the other. (The last list is kept where there are any.)
-    pub(super) fn older_versions(&self, room_id: &str) -> Vec<String> {
+    pub(crate) fn older_versions(&self, room_id: &str) -> Vec<String> {
         let last = &self.replaced.last;
         let find = |id: &String| {
             let mut all = last.iter().filter(|summary| joined(summary.category));

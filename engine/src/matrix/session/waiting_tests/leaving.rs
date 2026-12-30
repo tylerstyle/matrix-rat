@@ -20,6 +20,12 @@ fn with_an_older_version() -> Value {
     json!({ ROOM: newer, OTHER: room("Other"), OLD: older })
 }
 
+/// The list has the newer of the two, and the app knows that the older one goes along.
+fn knows_the_older(app: &App) -> bool {
+    let listed = |id: &str| app.rooms.iter().any(|room| room.id == id);
+    listed(ROOM) && listed(OTHER) && !listed(OLD) && app.older_versions(ROOM) == [OLD]
+}
+
 impl Person {
     /// The open room is `room`, and the user asks to leave it.
     fn asks_to_leave(&mut self, room: &str) {
@@ -116,6 +122,7 @@ async fn what_waits_in_an_older_version_that_is_left_too_is_named() {
     let stage = Stage::with_rooms("leaving-older", with_an_older_version()).await;
     let mut alice = Person::starts(&stage.root);
     alice.logs_in(&stage.server).await;
+    alice.until("the older room to go", knows_the_older).await;
     alice.opens(ROOM);
     alice.app.perform(Action::GoToOldRoom);
     assert_eq!(alice.app.open_room_id(), Some(OLD));
@@ -123,7 +130,7 @@ async fn what_waits_in_an_older_version_that_is_left_too_is_named() {
     alice.writes(WRITTEN);
     alice.until_it_waits().await;
     alice.opens(ROOM);
-    alice.until("the older room to go", has_rooms).await;
+    alice.until("the older room to go", knows_the_older).await;
 
     alice.presses_leave(ROOM).await;
     let words = alice.reads(Some(ONE)).await;
