@@ -335,4 +335,9 @@ fn the_name_of_a_picture_that_is_not_there_gives_way_to_the_reason() {
     assert_eq!(words(name, 26), ["could not be loaded"]);
     assert_eq!(words("a.png", 26), ["a.png: could not be loaded"]);
     assert_eq!(words(name, 12), ["could not be", "loaded"]);
+    // One that is empty, or made of characters that nobody sees, does not take a place.
+    for name in ["", "\u{200b}", "\u{200b}\u{2060}\u{feff}"] {
+        assert_eq!(words(name, 80), ["could not be loaded"], "{name:?}");
+        assert_eq!(words(name, 12), ["could not be", "loaded"], "{name:?}");
+    }
 }

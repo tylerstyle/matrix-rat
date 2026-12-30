@@ -241,9 +241,11 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
 fn failed_words(name: &str, reason: &str, room: usize) -> Vec<String> {
     /// Less of a name says nothing.
     const LEAST_NAME: usize = 6;
-    let named = room.saturating_sub(width(reason) + 2);
-    if width(name) <= named || named >= LEAST_NAME {
-        return vec![format!("{}: {reason}", truncate(name, named))];
+    let left = room.saturating_sub(width(reason) + 2);
+    let named = width(name);
+    // (It may be empty, or made of characters that nobody sees.)
+    if named > 0 && (named <= left || left >= LEAST_NAME) {
+        return vec![format!("{}: {reason}", truncate(name, left))];
     }
     wrap_at_spaces(reason, room)
 }
