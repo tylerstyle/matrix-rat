@@ -5,26 +5,33 @@
 use anyhow::Result;
 use matrix_sdk_base::store::DynStateStore;
 
-use super::{UNDER_WAY, UNTOLD, decode};
+use super::{Noted, UNDER_WAY, UNTOLD, decode};
 
 /// How many there are. (Not those whose message was on its way to the send queue: they went, or are
 /// counted there.)
 pub(in crate::matrix) async fn left_in(store: &DynStateStore) -> Result<usize> {
+    let mut named: Vec<Noted> = Vec::new();
     let mut all = 0;
-    for key in [UNDER_WAY, UNTOLD] {
+    for key in [UNTOLD, UNDER_WAY] {
         if let Some(bytes) = store.get_custom_value(key).await? {
             let (noted, more) = decode(&bytes);
-            all += noted.iter().filter(|one| !one.handed).count() + more;
+            // (A start that ended half way may have left one in both: `take_interrupted`.)
+            for one in noted {
+                if !one.handed && !named.contains(&one) {
+                    named.push(one);
+                }
+            }
+            all += more;
         }
     }
-    Ok(all)
+    Ok(all + named.len())
 }
 
 #[cfg(test)]
 mod tests {
     use matrix_sdk_base::store::{IntoStateStore as _, MemoryStore, StateStore as _};
 
-    use super::super::{Noted, encode};
+    use super::super::encode;
     use super::*;
 
     #[tokio::test]
@@ -45,7 +52,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(left_in(&store).await.unwrap(), 6);
-        let untold = encode(&[noted(9, false)], 0);
+        // Another start has found some and was not done: the second is in both.
+        let untold = encode(&[noted(9, false), noted(2, false)], 0);
         store
             .set_custom_value_no_read(UNTOLD, untold)
             .await

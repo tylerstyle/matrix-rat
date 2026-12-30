@@ -11,8 +11,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use super::App;
 use super::attach::lost::Files;
-use super::{App, ComposeMode};
 use crate::matrix::{Unsent, Waited};
 use crate::time::Instant;
 
@@ -24,8 +24,9 @@ const TOLD_BY_THE_STORE: Duration = Duration::from_secs(3);
 pub(crate) struct Ended {
     /// By account, what no store has noted.
     by_account: HashMap<String, Unsent>,
-    /// The files that a send left behind, and the words on the status line that say so. A login
-    /// screen that comes right then takes these away before anybody has read them.
+    /// The files that a send left behind, or several one right after the other, and the words on the
+    /// status line that say so. A login screen that comes right then takes these away before anybody
+    /// has read them.
     cut: Option<(Files, String)>,
     /// When the session there is had its first answer.
     caught_up: Option<Instant>,
@@ -75,15 +76,10 @@ impl App {
         let Some(me) = self.user_id.clone() else {
             return;
         };
-        let read_already = |(_, said): &(Files, String)| {
-            let shown = self.toast.as_ref().map(|(text, _)| text);
-            shown != Some(said)
-        };
-        let cut = cut.filter(|cut| !read_already(cut));
+        let cut = cut.filter(|(_, said)| self.says(said));
         let cut = cut.map_or(Files::default(), |(files, _)| files);
-        let here = self.attach.all_unsent();
-        let written = matches!(self.compose_mode, ComposeMode::Edit(_))
-            && !self.composer.text().trim().is_empty();
+        let here = self.attach.end_with_the_session(&self.big_uploads);
+        let written = self.reload_loses().edit;
         let lost = Unsent {
             files: here.files + cut.files,
             voice: here.voice + cut.voice + usize::from(self.recording().is_some()),
@@ -95,13 +91,30 @@ impl App {
         }
     }
 
-    /// The worker has just said that a send went only in part, and the status line says so:
-    /// `files` of it were not sent, and are not in the message box again.
-    pub(super) fn send_was_cut(&mut self, files: Files) {
-        let said = self.toast.as_ref().map(|(text, _)| text.clone());
-        self.ended.cut = said
-            .filter(|_| files != Files::default())
-            .map(|said| (files, said));
+    /// The worker says that `send` went only in part, and `tells` puts that on the status line: its
+    /// files from the one at `from` on were not sent, and are not in the message box again. (Nothing
+    /// is said where they are, as the worker crashes, or where the user has left their room.)
+    pub(super) fn send_is_cut(&mut self, send: u64, from: usize, tells: impl FnOnce(&mut Self)) {
+        let mut files = self.attach.unsent_of(send, from);
+        let before = self.toast.take();
+        tells(self);
+        let Some((said, _)) = &self.toast else {
+            self.toast = before;
+            return;
+        };
+        // Of another such send that may have been said only a moment ago.
+        if let Some((earlier, words)) = self.ended.cut.take()
+            && before.is_some_and(|(text, _)| text == words)
+        {
+            files.files += earlier.files;
+            files.voice += earlier.voice;
+        }
+        self.ended.cut = Some((files, said.clone()));
+    }
+
+    /// Whether the status line says `words`.
+    fn says(&self, words: &str) -> bool {
+        self.toast.as_ref().is_some_and(|(text, _)| text == words)
     }
 
     /// Every tick: what no store has noted is told once the worker had time to tell the rest.

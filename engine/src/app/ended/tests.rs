@@ -1,3 +1,5 @@
+mod once;
+
 use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -65,16 +67,36 @@ fn ends(app: &mut App, for_good: bool) {
                 kind: crate::matrix::ReauthKind::Password,
                 client_id: None,
             },
-            reason: None,
+            reason: String::new(),
         },
     });
 }
 
+/// Files, voice messages and changes, as numbers. (Nothing else is with the app alone.)
+type Counts = (usize, usize, usize);
+
+fn counts(unsent: Unsent) -> Counts {
+    let Unsent {
+        files,
+        voice,
+        changes,
+        ..
+    } = unsent;
+    let only = Unsent {
+        files,
+        voice,
+        changes,
+        ..Unsent::default()
+    };
+    assert!(unsent == only, "something else is counted");
+    (files, voice, changes)
+}
+
 /// What the store of the session that ended is asked to note.
-fn to_note(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<Unsent> {
+fn to_note(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<Counts> {
     let all = std::iter::from_fn(|| commands.try_recv().ok());
     all.filter_map(|command| match command {
-        MatrixCmd::KeepDrafts { unsent, .. } => Some(unsent),
+        MatrixCmd::KeepDrafts { unsent, .. } => Some(counts(unsent)),
         _ => None,
     })
     .collect()
@@ -118,13 +140,7 @@ fn what_goes_with_a_session_is_counted_and_told_by_the_store_or_by_the_app() {
             app.edit_message(0);
             app.composer.set_text("as it is to be");
             ends(&mut app, for_good);
-            let lost = Unsent {
-                files: 3,
-                voice: 1,
-                changes: 1,
-                ..Unsent::default()
-            };
-            assert_eq!(to_note(&mut commands), [lost], "{what}");
+            assert_eq!(to_note(&mut commands), [(3, 1, 1)], "{what}");
             if noted {
                 app.on_matrix(MatrixEvent::DraftsKept {
                     user_id: ME.into(),
@@ -214,9 +230,56 @@ fn files_that_a_cut_send_left_behind_count_as_long_as_nobody_could_read_of_them(
             app.toast = None;
         }
         ends(&mut app, true);
-        let noted: usize = to_note(&mut commands).iter().map(|it| it.files).sum();
+        let noted: usize = to_note(&mut commands).iter().map(|(files, ..)| files).sum();
         assert_eq!(noted, files, "unsure: {unsure}, read: {read}");
     }
+}
+
+/// As the session ends the worker answers all sends at once. Nobody has read what the first one was
+/// told with by the time that the second takes its place, so the files of both count.
+#[test]
+fn what_several_cut_sends_left_behind_counts_together() {
+    let _clock = GivenClock::start();
+    let (mut app, mut commands) = logged_in();
+    for files in [3, 2] {
+        for _ in 0..files {
+            app.puts_a_file_in_the_box(HERE);
+        }
+        app.perform(Action::Send);
+    }
+    let last = app.attach.last_send();
+    for send in [last - 1, last] {
+        app.on_matrix(MatrixEvent::FilesPartlySent {
+            send,
+            from: 1,
+            reason: "Could not send".into(),
+        });
+    }
+    ends(&mut app, true);
+    assert_eq!(to_note(&mut commands), [(3, 0, 0)]);
+}
+
+/// Whoever leaves a room was told what goes with it, and nothing is said of its files. They do not
+/// count because something else happens to be on the status line.
+#[test]
+fn files_of_a_room_that_was_left_are_nothing_to_tell() {
+    let (mut app, mut commands) = logged_in();
+    for _ in 0..3 {
+        app.puts_a_file_in_the_box(HERE);
+    }
+    app.perform(Action::Send);
+    let send = app.attach.last_send();
+    app.rooms.retain(|room| room.id != HERE);
+    app.show_toast("Something else");
+    app.on_matrix(MatrixEvent::FilesPartlySent {
+        send,
+        from: 1,
+        reason: "Could not send".into(),
+    });
+    let said = app.toast.as_ref().map(|(text, _)| text.as_str());
+    assert_eq!(said, Some("Something else"), "it stays");
+    ends(&mut app, true);
+    assert_eq!(to_note(&mut commands), []);
 }
 
 /// Whoever logs out was asked before, and is told nothing afterwards.

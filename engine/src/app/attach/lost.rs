@@ -3,6 +3,7 @@
 //! a session that the server ends, whatever it is (`app::ended`).
 
 use super::{AttachState, Chosen};
+use crate::app::big_upload::BigUploads;
 use crate::clipboard::TempPicture;
 
 /// So many files, and the voice messages recorded here beside them.
@@ -33,10 +34,16 @@ impl AttachState {
         self.pasted.iter().filter(waits).count()
     }
 
-    /// All of these, and those that are being read. One that is with the worker may have gone, but
-    /// nobody will know.
-    pub(in crate::app) fn all_unsent(&self) -> Files {
-        let mut all = self.count(self.unsent());
+    /// All of these as their session ends, and those that are being read. One that is with the worker
+    /// may have gone, but nobody will know. Not those that the store of the session still names, for
+    /// from there they are told, too (`big_upload::still_noted`).
+    pub(in crate::app) fn end_with_the_session(&self, uploads: &BigUploads) -> Files {
+        let boxes = self.pending.iter();
+        let waiting = boxes.flat_map(|(scope, files)| files.iter().map(move |file| (scope, file)));
+        let handed = self.handed.iter();
+        let handed = handed.filter(|(send, _)| !uploads.still_names(**send));
+        let handed = handed.flat_map(|(_, send)| send.on_their_way());
+        let mut all = self.count(uploads.without_named(waiting).chain(handed));
         all.files += self.reading_files;
         all
     }

@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use super::{App, Rooms};
+use crate::app::attach::lost::Files;
 use crate::app::drafts::Hand;
 
 /// The rooms where something went over into the send queue, and whether the worker was asked since:
@@ -51,13 +52,7 @@ impl App {
     pub(super) fn files_on_their_way(&self, rooms: &Rooms) -> (usize, usize) {
         let all = self.attach.on_their_way().chain(self.big_uploads.behind());
         let all = all.filter(|(scope, _)| rooms.has(&scope.0));
-        let (mut voice, mut files) = (0, 0);
-        for (_, file) in all {
-            match self.attach.voice(file) {
-                Some(_) => voice += 1,
-                None => files += 1,
-            }
-        }
+        let Files { voice, files } = self.attach.count(all.map(|(_, file)| file));
         let large = self.big_uploads.rooms_of_large();
         (voice, files + large.filter(|room| rooms.has(room)).count())
     }

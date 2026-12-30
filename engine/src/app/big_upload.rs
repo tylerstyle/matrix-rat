@@ -26,6 +26,8 @@
 //! an earlier attempt or another session says is dropped. A reload loses the file, and the
 //! failure says to attach it again.
 
+mod still_noted;
+
 use std::collections::HashMap;
 use std::time::Duration;
 

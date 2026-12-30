@@ -657,17 +657,14 @@ impl App {
             }
             MatrixEvent::FilesSent(send) => self.on_files_sent(send),
             MatrixEvent::FilesPartlySent { send, from, reason } => {
-                let left = self.attach.unsent_of(send, from);
-                self.on_files_partly_sent(send, from, &reason);
-                self.send_was_cut(left);
+                self.send_is_cut(send, from, |app| {
+                    app.on_files_partly_sent(send, from, &reason);
+                });
             }
+            // (They all come back into the message box.)
+            MatrixEvent::FilesUnsure { send, from: 0 } => self.on_files_unsure(send, 0),
             MatrixEvent::FilesUnsure { send, from } => {
-                // (With the first of them all come back into the message box.)
-                let left = self.attach.unsent_of(send, from);
-                self.on_files_unsure(send, from);
-                if from > 0 {
-                    self.send_was_cut(left);
-                }
+                self.send_is_cut(send, from, |app| app.on_files_unsure(send, from));
             }
             MatrixEvent::TextQueued(send) => self.draft_queued(drafts::Hand::Text(send)),
             // While the worker crashes, the crash's rescue gives it back with the others.

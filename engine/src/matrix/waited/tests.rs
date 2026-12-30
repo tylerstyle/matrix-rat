@@ -728,6 +728,7 @@ async fn what_cannot_be_a_draft_is_counted() {
     let said = news(&client, taken).await;
     assert_eq!(said.rooms, [(ROOM.to_owned(), 2)]);
     let expected = Unsent {
+        voice: 0,
         files: 3,
         changes: 1,
         deletions: 1,
