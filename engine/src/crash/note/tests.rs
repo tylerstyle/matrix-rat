@@ -1,5 +1,3 @@
-use core::fmt::Write as _;
-
 use super::{
     BuildInfo, CrashNote, CrashPart, StackBuf, format_note, format_note_with_where,
     format_utc_into, is_valid_build, is_valid_target, is_valid_version,

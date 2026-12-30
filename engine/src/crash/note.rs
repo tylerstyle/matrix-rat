@@ -82,7 +82,7 @@ impl CrashPart {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    const fn from_u8(raw: u8) -> Self {
+    pub(super) const fn from_u8(raw: u8) -> Self {
         match raw {
             0 => Self::Ui,
             1 => Self::Worker,
@@ -500,18 +500,18 @@ pub(super) struct StackBuf<const N: usize> {
 }
 
 impl<const N: usize> StackBuf<N> {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             buf: [0u8; N],
             len: 0,
         }
     }
 
-    fn as_bytes(&self) -> &[u8] {
+    pub(super) fn as_bytes(&self) -> &[u8] {
         &self.buf[..self.len]
     }
 
-    fn as_str(&self) -> &str {
+    pub(super) fn as_str(&self) -> &str {
         // Only valid UTF-8 `&str` slices are ever written through `fmt::Write`.
         core::str::from_utf8(self.as_bytes()).unwrap_or("")
     }

@@ -4,9 +4,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
-use super::super::rpc::MAX_LINE;
+use crate::agent::mcp::rpc::{MAX_LINE, VERSIONS};
 use crate::agent::mcp::tests::Session;
-use crate::agent::mcp::{Config, Server, VERSIONS};
+use crate::agent::mcp::{Config, Server};
 use crate::agent::proto::{self, LineReader, Read, Trust};
 use crate::agent::testing::{ANN, ANN_TOO, Dir, ROOM, ROOM_NAME, World};
 

@@ -1,54 +1,32 @@
 //! Crashes of the terminal program: the panic hook, and the note it writes to the disk. In the hook
 //! nothing takes a lock and nothing asks for memory: the thread that failed may hold either.
+//!
+//! `note_file.rs` has the note on the disk, `worker_slot.rs` the place where a thread in the
+//! background failed.
+
+mod note_file;
+mod worker_slot;
 
 use core::fmt::Write as _;
 use std::cell::Cell;
-use std::ffi::{CStr, CString};
-use std::fs::OpenOptions;
-use std::io::Read as _;
-use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+#[cfg(test)]
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+
+use note_file::{NotePaths, write_all_fd, write_note_file_raw};
+use worker_slot::WORKER_PANIC_SLOT;
 
 use super::note::{StackBuf, format_location_into, format_note_into};
-use super::{
-    CrashNote, CrashPart, MAX_NOTE_READ_BYTES, MAX_NOTE_WRITE_BYTES, MAX_WHERE_LEN, RAW_PANIC_ENV,
-    now_utc_secs,
-};
+use super::{CrashPart, MAX_NOTE_WRITE_BYTES, MAX_WHERE_LEN, RAW_PANIC_ENV, now_utc_secs};
 use crate::paths::Paths;
 use crate::platform::Platform;
 
-struct NotePaths {
-    path: CString,
-    /// Per-PID temp sibling for the fatal panic hook (`last-crash.txt.<pid>.hook.tmp`).
-    tmp_hook: CString,
-    /// Per-PID temp sibling for `record_worker_panic` (`last-crash.txt.<pid>.worker.tmp`).
-    tmp_worker: CString,
-}
-
-impl NotePaths {
-    pub(super) fn from_file(file: &Path) -> Option<Self> {
-        let pid = std::process::id();
-        Self::from_file_with_tag(file, &pid.to_string())
-    }
-
-    pub(super) fn from_file_with_tag(file: &Path, tag: &str) -> Option<Self> {
-        let mut hook_os = file.as_os_str().to_os_string();
-        hook_os.push(format!(".{tag}.hook.tmp"));
-        let mut worker_os = file.as_os_str().to_os_string();
-        worker_os.push(format!(".{tag}.worker.tmp"));
-        let path = CString::new(file.as_os_str().as_bytes()).ok()?;
-        let tmp_hook = CString::new(hook_os.as_bytes()).ok()?;
-        let tmp_worker = CString::new(worker_os.as_bytes()).ok()?;
-        Some(Self {
-            path,
-            tmp_hook,
-            tmp_worker,
-        })
-    }
-}
+#[cfg(test)]
+pub(super) use note_file::{
+    note_tmp_names_for_test, write_note_file_for_test, write_note_file_with_tag_for_test,
+};
+pub use note_file::{read_note_file, remove_note_file};
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_PART: AtomicU8 = AtomicU8::new(CrashPart::Cli as u8);
@@ -105,125 +83,6 @@ fn in_supervised_worker() -> bool {
 fn in_survivable_task() -> bool {
     SURVIVABLE_TASK.try_with(|()| true).unwrap_or(false)
 }
-
-/// Lock-free, heap-free single-slot stash for the most recent uncaught background-thread
-/// panic location (`place:line` + UTC unix seconds). Zero `Mutex`es so it can never
-/// poison or deadlock inside the panic hook, and never writes `last-crash.txt` directly —
-/// a worker supervisor calls [`record_worker_panic`] only on uncaught
-/// `JoinError::is_panic()`, preventing false notes from `catch_unwind` (`#5416`).
-struct WorkerPanicSlot {
-    /// `0` = empty; even `> 0` = published snapshot; odd = writer in progress.
-    seq: AtomicU64,
-    len: AtomicUsize,
-    when_secs: AtomicU64,
-    has_when: AtomicBool,
-    supervised: AtomicBool,
-    location: [AtomicU8; MAX_WHERE_LEN],
-}
-
-impl WorkerPanicSlot {
-    const fn new() -> Self {
-        Self {
-            seq: AtomicU64::new(0),
-            len: AtomicUsize::new(0),
-            when_secs: AtomicU64::new(0),
-            has_when: AtomicBool::new(false),
-            supervised: AtomicBool::new(false),
-            location: [const { AtomicU8::new(0) }; MAX_WHERE_LEN],
-        }
-    }
-
-    fn store(&self, location: &[u8], when_secs: Option<u64>, supervised: bool) {
-        let cur = self.seq.load(Ordering::Acquire);
-        if cur & 1 != 0 {
-            // Another thread is mid-write; never spin inside a panic hook.
-            return;
-        }
-        // Never let an unsupervised background panic clobber an undrained supervised
-        // worker panic (or any already-occupied slot from an earlier uncaught panic).
-        if cur != 0 && (!supervised || self.supervised.load(Ordering::Acquire)) {
-            return;
-        }
-        let writing = cur.wrapping_add(1);
-        if self
-            .seq
-            .compare_exchange(cur, writing, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
-        let n = location.len().min(MAX_WHERE_LEN);
-        for (dst, &byte) in self.location.iter().zip(location.iter()).take(n) {
-            dst.store(byte, Ordering::Relaxed);
-        }
-        self.len.store(n, Ordering::Relaxed);
-        self.supervised.store(supervised, Ordering::Relaxed);
-        match when_secs {
-            Some(secs) => {
-                self.when_secs.store(secs, Ordering::Relaxed);
-                self.has_when.store(true, Ordering::Relaxed);
-            }
-            None => {
-                self.when_secs.store(0, Ordering::Relaxed);
-                self.has_when.store(false, Ordering::Relaxed);
-            }
-        }
-        // Guarantee even non-zero sequence number so `0` remains reserved for "empty".
-        let published = writing.wrapping_add(1);
-        let published = if published == 0 { 2 } else { published };
-        self.seq.store(published, Ordering::Release);
-    }
-
-    fn take_into(&self, dst: &mut [u8; MAX_WHERE_LEN]) -> Option<(usize, Option<u64>)> {
-        for _ in 0..4 {
-            let s1 = self.seq.load(Ordering::Acquire);
-            if s1 == 0 || (s1 & 1) != 0 {
-                return None;
-            }
-            let n = self.len.load(Ordering::Relaxed).min(MAX_WHERE_LEN);
-            for (out, src) in dst.iter_mut().zip(self.location.iter()).take(n) {
-                *out = src.load(Ordering::Relaxed);
-            }
-            let when = self
-                .has_when
-                .load(Ordering::Relaxed)
-                .then(|| self.when_secs.load(Ordering::Relaxed));
-            fence(Ordering::Acquire);
-            let s2 = self.seq.load(Ordering::Relaxed);
-            if s1 == s2
-                && self
-                    .seq
-                    .compare_exchange(s1, 0, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-            {
-                // Do not write `self.supervised = false` after resetting `seq` to 0:
-                // a concurrent supervised `store` could already have claimed `seq == 0`
-                // and set `supervised = true`, and every subsequent `store` overwrites
-                // `supervised` before publishing (N4).
-                return Some((n, when));
-            }
-        }
-        None
-    }
-
-    #[cfg(test)]
-    fn clear(&self) {
-        let mut scratch = [0u8; MAX_WHERE_LEN];
-        let _ = self.take_into(&mut scratch);
-    }
-
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.seq.load(Ordering::Acquire) == 0
-    }
-
-    #[cfg(test)]
-    fn is_supervised(&self) -> bool {
-        self.seq.load(Ordering::Acquire) != 0 && self.supervised.load(Ordering::Acquire)
-    }
-}
-
-static WORKER_PANIC_SLOT: WorkerPanicSlot = WorkerPanicSlot::new();
 
 thread_local! {
     /// Marks the thread that installed the panic hook (main/interface thread), read via
@@ -613,161 +472,5 @@ fn write_stderr_push_gateway_handler(location: &str) {
     write_all_fd(libc::STDERR_FILENO, line.as_bytes());
 }
 
-fn write_all_fd(fd: libc::c_int, bytes: &[u8]) -> bool {
-    let mut written = 0usize;
-    while written < bytes.len() {
-        let slice = &bytes[written..];
-        // SAFETY: `slice.as_ptr()` is valid for `slice.len()` bytes; `write(2)` only
-        // reads from it.
-        let n = unsafe { libc::write(fd, slice.as_ptr().cast(), slice.len()) };
-        if n > 0 {
-            written += n as usize;
-        } else if n < 0 && last_errno() == libc::EINTR {
-            continue;
-        } else {
-            return false;
-        }
-    }
-    true
-}
-
-fn last_errno() -> libc::c_int {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
-/// Writes `bytes` atomically with raw POSIX syscalls:
-/// `unlink(tmp)` -> `open(tmp, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0o600)` ->
-/// write loop -> `close` -> `rename(tmp, path)`.
-///
-/// Never allocates, never panics, never follows symlinks at `tmp` or `path` (`rename`
-/// atomically replaces any symlink at `path`), and enforces owner-only `0o600` mode.
-pub(super) fn write_note_file_raw(path: &CStr, tmp: &CStr, bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.len() > MAX_NOTE_WRITE_BYTES {
-        return false;
-    }
-    // SAFETY: `tmp` and `path` are valid NUL-terminated C strings.
-    unsafe {
-        let _ = libc::unlink(tmp.as_ptr());
-        let flags =
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        let mode: libc::c_uint = 0o600;
-        let fd = libc::open(tmp.as_ptr(), flags, mode);
-        if fd < 0 {
-            return false;
-        }
-        let wrote = write_all_fd(fd, bytes);
-        let closed = libc::close(fd) == 0;
-        if !wrote || !closed {
-            let _ = libc::unlink(tmp.as_ptr());
-            return false;
-        }
-        if libc::rename(tmp.as_ptr(), path.as_ptr()) != 0 {
-            let _ = libc::unlink(tmp.as_ptr());
-            return false;
-        }
-    }
-    true
-}
-
-/// Reads and validates `<log_dir>/last-crash.txt` on startup or in `doctor`.
-/// Strictly read-only, refuses symlinks (`O_NOFOLLOW`), FIFOs (`O_NONBLOCK` + regular
-/// file check), and non-regular files, caps read at [`MAX_NOTE_READ_BYTES`], and
-/// rejects anything failing [`CrashNote::parse`].
-pub fn read_note_file(path: &Path) -> Option<CrashNote> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_NOTE_READ_BYTES as u64 {
-        return None;
-    }
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_NOTE_READ_BYTES));
-    let mut limited = file.take(MAX_NOTE_READ_BYTES as u64 + 1);
-    limited.read_to_end(&mut buf).ok()?;
-    if buf.len() > MAX_NOTE_READ_BYTES {
-        return None;
-    }
-    let text = std::str::from_utf8(&buf).ok()?;
-    CrashNote::parse(text)
-}
-
-/// Removes `<log_dir>/last-crash.txt` without following symlinks, and sweeps any
-/// orphaned per-PID temp siblings (`last-crash.txt.*.tmp`) that are regular files owned
-/// by our effective UID (N6).
-/// Returns `Ok(())` if the file was deleted or already absent; returns `Err` if removal
-/// failed (e.g. read-only directory) or the path is a directory.
-pub fn remove_note_file(path: &Path) -> std::io::Result<()> {
-    let res = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => Err(std::io::Error::new(
-            std::io::ErrorKind::IsADirectory,
-            "crash note path is a directory",
-        )),
-        Ok(_) => std::fs::remove_file(path),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    };
-    if res.is_ok() {
-        sweep_stale_tmp_files(path);
-    }
-    res
-}
-
-fn sweep_stale_tmp_files(path: &Path) {
-    let (Some(dir), Some(base)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    // SAFETY: `geteuid()` is always safe to call.
-    let uid = unsafe { libc::geteuid() };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        let Some(rest) = name_str.strip_prefix(base) else {
-            continue;
-        };
-        if !rest.starts_with('.') || !rest.ends_with(".tmp") {
-            continue;
-        }
-        let candidate = entry.path();
-        if let Ok(meta) = std::fs::symlink_metadata(&candidate)
-            && meta.is_file()
-            && !meta.file_type().is_symlink()
-            && meta.uid() == uid
-        {
-            let _ = std::fs::remove_file(&candidate);
-        }
-    }
-}
-
-/// Test helper: writes raw bytes via [`write_note_file_raw`] for unit tests.
 #[cfg(test)]
-pub(super) fn write_note_file_for_test(path: &Path, bytes: &[u8]) -> bool {
-    let Some(paths) = NotePaths::from_file(path) else {
-        return false;
-    };
-    write_note_file_raw(&paths.path, &paths.tmp_hook, bytes)
-}
-
-/// Test helper: writes raw bytes with an explicit temp suffix (simulating distinct PIDs).
-#[cfg(test)]
-pub(super) fn write_note_file_with_tag_for_test(path: &Path, tag: &str, bytes: &[u8]) -> bool {
-    let Some(paths) = NotePaths::from_file_with_tag(path, tag) else {
-        return false;
-    };
-    write_note_file_raw(&paths.path, &paths.tmp_hook, bytes)
-}
-
-#[cfg(test)]
-pub(super) fn note_tmp_names_for_test(path: &Path) -> Option<(String, String)> {
-    let paths = NotePaths::from_file(path)?;
-    Some((
-        paths.tmp_hook.to_str().ok()?.to_owned(),
-        paths.tmp_worker.to_str().ok()?.to_owned(),
-    ))
-}
+mod tests;
