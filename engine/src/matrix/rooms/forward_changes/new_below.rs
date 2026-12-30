@@ -8,15 +8,18 @@
 //! it anew, which it does when the server left some out in between (after an outage, or when a
 //! sync has to begin again): there, too, the end of the list is what came in.
 //!
-//! What stands before a known message is older and never counts: a page of older messages, or one
-//! that reached the server late and was put in between. Messages the server left out are not
+//! What stands before a known message is older and never counts, nor does a page of older messages,
+//! or one that reached the server late and was put in between. Messages the server left out are not
 //! counted either, as nobody knows how many there are.
+//!
+//! The kind of a change says nothing about that: with nothing in the list but a message of our own
+//! that is on its way out, the SDK puts a new message in front of it, as it does with an older one.
 
 use std::collections::{HashMap, HashSet};
 
 use matrix_sdk::ruma::{OwnedEventId, OwnedUserId};
 use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
-use matrix_sdk_ui::timeline::{MsgLikeKind, TimelineItem, TimelineItemContent};
+use matrix_sdk_ui::timeline::{EventItemOrigin, MsgLikeKind, TimelineItem, TimelineItemContent};
 
 use crate::matrix::safety::IgnoredSet;
 
@@ -27,6 +30,8 @@ pub(super) struct Entry {
     id: Option<OwnedEventId>,
     /// Who wrote it, if it is a message of somebody else that is not deleted.
     from: Option<OwnedUserId>,
+    /// It came with a page of older messages.
+    older: bool,
 }
 
 impl Entry {
@@ -40,6 +45,7 @@ impl Entry {
         Self {
             id: event.and_then(|event| Some(event.event_id()?.to_owned())),
             from: message.map(|event| event.sender().to_owned()),
+            older: event.and_then(|event| event.origin()) == Some(EventItemOrigin::Pagination),
         }
     }
 }
@@ -71,26 +77,25 @@ impl NewBelow {
     ) -> Option<u32> {
         let before = self.counted.len();
         for change in changes {
-            // Deleted since.
-            if let VectorDiff::Set { value, .. } = &change
-                && let Entry { id: Some(id), from } = value
-                && from.is_none()
-            {
-                self.counted.remove(id);
-            }
-            // Put in front: older, also in a list that has nothing known in it.
-            if let VectorDiff::PushFront { value } = &change {
-                self.known.extend(value.id.clone());
-            }
             change.apply(&mut self.entries);
         }
-        let is_known =
-            |entry: &Entry| (entry.id.as_ref()).is_some_and(|id| self.known.contains(id));
+        let is_known = |entry: &Entry| {
+            entry.older || (entry.id.as_ref()).is_some_and(|id| self.known.contains(id))
+        };
         let new_from = (self.entries.iter().rposition(is_known)).map_or(0, |last| last + 1);
-        for entry in self.entries.iter().skip(new_from) {
+        for (place, entry) in self.entries.iter().enumerate() {
             let Some(id) = &entry.id else { continue };
+            let Some(from) = &entry.from else {
+                // Deleted since, if it counted.
+                self.counted.remove(id);
+                self.known.insert(id.clone());
+                continue;
+            };
+            if self.known.contains(id) {
+                continue;
+            }
             self.known.insert(id.clone());
-            if let Some(from) = entry.from.as_ref().filter(|from| !ignored.contains(*from)) {
+            if place >= new_from && !ignored.contains(from) {
                 self.counted.insert(id.clone(), from.clone());
             }
         }

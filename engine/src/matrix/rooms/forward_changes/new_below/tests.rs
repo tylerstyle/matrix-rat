@@ -22,13 +22,23 @@ fn other(id: &str) -> Entry {
     Entry {
         id: Some(EventId::parse(format!("${id}:localhost")).unwrap()),
         from: None,
+        older: false,
     }
 }
 
-/// The line of a day.
+/// The line of a day, or a message of our own that is on its way out.
 fn day() -> Entry {
-    let (id, from) = (None, None);
-    Entry { id, from }
+    Entry {
+        id: None,
+        from: None,
+        older: false,
+    }
+}
+
+/// The same with a page of older messages.
+fn paged(mut entry: Entry) -> Entry {
+    entry.older = true;
+    entry
 }
 
 fn list(entries: &[Entry]) -> Vector<Entry> {
@@ -131,15 +141,42 @@ fn older_messages_never_count() {
 /// A page of older messages comes from the newest to the oldest, each in front of the one before.
 #[test]
 fn older_messages_do_not_count_in_an_empty_list_either() {
-    let front = |id| VectorDiff::PushFront { value: bob(id) };
-    let mut never_filled = NewBelow::new(list(&[]));
-    let mut emptied = opened();
-    assert_eq!(emptied.apply([VectorDiff::Clear], &nobody()), None);
-    for below in [&mut never_filled, &mut emptied] {
-        let page = [front("older-2"), front("older-1")];
-        assert_eq!(below.apply(page, &nobody()), None);
-        assert_eq!(below.apply([added(&[bob("a")])], &nobody()), Some(1));
+    let older = || [paged(bob("older-1")), paged(bob("older-2"))];
+    let front = |value| VectorDiff::PushFront { value };
+    let [first, second] = older();
+    let ways = [
+        ("one by one", vec![front(second), front(first)]),
+        ("together", vec![added(&older())]),
+    ];
+    for (way, page) in ways {
+        let mut never_filled = NewBelow::new(list(&[]));
+        let mut emptied = opened();
+        assert_eq!(emptied.apply([VectorDiff::Clear], &nobody()), None);
+        for below in [&mut never_filled, &mut emptied] {
+            assert_eq!(below.apply(page.clone(), &nobody()), None, "{way}");
+            let new = [added(&[bob("a")])];
+            assert_eq!(below.apply(new, &nobody()), Some(1), "{way}");
+            // The list comes anew, and does not say of any message that it is older.
+            let all = [bob("older-1"), bob("older-2"), bob("a")];
+            let anew = [VectorDiff::Clear, added(&all)];
+            assert_eq!(below.apply(anew, &nobody()), None, "{way}");
+        }
     }
+}
+
+/// What is on its way out stays when the SDK drops the list. A new message comes to stand in front
+/// of it then, and that is a change like the one that brings an older message.
+#[test]
+fn a_new_message_in_front_of_one_on_its_way_out_counts() {
+    let mut below = opened();
+    let on_its_way = [day(), day()];
+    let dropped = [VectorDiff::Clear, added(&on_its_way)];
+    assert_eq!(below.apply(dropped, &nobody()), None);
+    let new = VectorDiff::PushFront { value: bob("a") };
+    assert_eq!(below.apply([new], &nobody()), Some(1));
+    let older = paged(bob("older"));
+    let page = VectorDiff::PushFront { value: older };
+    assert_eq!(below.apply([page], &nobody()), None);
 }
 
 #[test]
@@ -151,8 +188,12 @@ fn deleted_and_ignored_messages_count_no_more() {
     let (index, value) = (3, other("a"));
     let deleted = VectorDiff::Set { index, value };
     assert_eq!(below.apply([deleted], &nobody()), Some(2));
+    // Deleted while the sync was down: the list comes anew with what is left of it.
+    let anew = [other("a"), eve("b"), other("c")];
+    let anew = [VectorDiff::Clear, added(&anew)];
+    assert_eq!(below.apply(anew, &nobody()), Some(1));
 
     let ignored: IgnoredSet = Arc::new([UserId::parse("@eve:localhost").unwrap()].into());
-    assert_eq!(below.ignored_changed(&ignored), Some(1));
+    assert_eq!(below.ignored_changed(&ignored), Some(0));
     assert_eq!(below.apply([added(&[eve("d")])], &ignored), None);
 }
