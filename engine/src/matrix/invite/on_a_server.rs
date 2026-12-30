@@ -5,20 +5,28 @@
 //! `cargo test matrix::invite -- --ignored --test-threads=1`. Each test makes accounts of its
 //! own.
 
-use futures::StreamExt as _;
+use std::pin::Pin;
+use std::time::Duration;
+
+use futures::{Stream, StreamExt as _};
 use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
-use matrix_sdk::ruma::events::room::history_visibility::RoomHistoryVisibilityEventContent;
+use matrix_sdk::ruma::events::room::history_visibility::{
+    HistoryVisibility, RoomHistoryVisibilityEventContent,
+};
 use matrix_sdk::ruma::events::{EmptyStateKey, InitialStateEvent};
-use matrix_sdk::ruma::{OwnedRoomId, RoomId};
+use matrix_sdk::ruma::{OwnedRoomId, RoomId, UserId};
+use matrix_sdk::{Client, Room, RoomState};
 use matrix_sdk_ui::timeline::{RoomExt as _, Timeline};
 use tokio::task::JoinHandle;
 
 use super::tests::{invite, say};
-use super::*;
+use super::{Asked, Doubt, InviteFailed, PastMessages, PastShared, doubt, join, past_messages};
+use crate::matrix::direct::Door;
 use crate::matrix::identity::tests::new_identity;
 use crate::matrix::invited;
 use crate::matrix::manage::{Change, ManageCmd, ManageEvent, RoomJoinRule};
+use crate::matrix::own_lists::DirectChats;
 use crate::matrix::verify::tests::{first_device, new_account, plain_login, wait_for};
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle};
 
