@@ -842,6 +842,16 @@ pub(crate) fn is_mac() -> bool {
     })
 }
 
+/// Whether the browser runs on an iPhone or iPad ([`crate::push::is_ios`]).
+pub(crate) fn is_ios() -> bool {
+    window().is_some_and(|window| {
+        let nav = window.navigator();
+        let agent = nav.user_agent().unwrap_or_default();
+        let touch_points = u32::try_from(nav.max_touch_points()).unwrap_or(0);
+        crate::push::is_ios(&agent, touch_points)
+    })
+}
+
 /// Positions the invisible phone text-field overlay (`#field.mr-field-overlay`) over the
 /// focused text's grid cells using CSSOM custom properties scoped to `#field` (avoiding
 /// inherited custom-property invalidation across `#term_ratzilla_grid`).

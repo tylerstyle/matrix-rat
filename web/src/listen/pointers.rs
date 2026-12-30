@@ -93,6 +93,17 @@ pub(super) fn install(
             }
         }),
     )?;
+    // Nothing is to happen on this one: it is there for Chrome, which moves a touch by up to some
+    // 15 px onto the nearest thing that it takes for one to tap: a text field, a button, or what
+    // listens for the mouse. The grid listens for pointers only, which does not count, and so a
+    // finger on the cross of an attached file came down in the text field right below it. With this
+    // the grid counts as well, and a touch on it stays where the finger is.
+    // iPhones and iPads move no touch, but they may make a mouse click of a finger that rests on
+    // what listens for the mouse, and a click on the grid takes the focus from the text field, and
+    // the keyboard goes with it. They do without.
+    if !dom::is_ios() {
+        on(term, "mousedown", |_| {})?;
+    }
     // Window fallback for touch pointerup/pointercancel: catches pointers whose target
     // <span> was replaced mid-gesture by ratzilla's resize rebuild or that lifted outside #term.
     for kind in ["pointerup", "pointercancel"] {
