@@ -2,14 +2,15 @@
 // A faked crash first, then a real one, for which the page must be built with `test-crash-hook`
 // (smoke.sh does it). What a crash must let go of is in crash-safety.mjs.
 
-import { consoleLines, info, noted, ok, pageUrl, sessionUrl, sleep, watch } from "./driver/run.mjs";
+import { consoleLines, homeserver, info, noted, ok, pageUrl, sessionUrl, sleep } from "./driver/run.mjs";
 import { expectedFailures } from "./driver/network.mjs";
 import { eventListeners, send } from "./driver/devtools.mjs";
 import { demoUrl, Page } from "./driver/page.mjs";
-import { afterLogin, afterStart, isSyncedScreen } from "./driver/login.mjs";
+import { afterStart, isSyncedScreen, logInOn } from "./driver/login.mjs";
+import { leaveAndLogOut } from "./driver/accounts.mjs";
 import { stoppedItsSyncs, stopWhileSyncing, syncWords, WATCH_SYNCS } from "./driver/syncs.mjs";
 
-// --- H10: Local crash note (#overlay pure-JS scaffold + next-start surfacing + Doctor) ---
+// --- Local crash note (#overlay pure-JS scaffold + next-start surfacing + Doctor) ---
 
 // Where a word still stands in a page: in its text (also cut into the grid's cells), in any
 // attribute (labels, titles, alternatives) or in a field. Each place by the elements around it.
@@ -200,7 +201,7 @@ export async function crashNote() {
       browserContextId: page.browserContextId,
     });
 
-    // 1. Static hidden #overlay crash-note elements, role="alert", & frozen pure-JS scaffold.
+    // Static hidden #overlay crash-note elements, role="alert", & frozen pure-JS scaffold.
     const initial = await page.eval(`(() => {
       const o = document.getElementById('overlay');
       const note = document.getElementById('overlay-note');
@@ -237,11 +238,11 @@ export async function crashNote() {
       initial.hintText.includes("closes the tab for memory"),
       JSON.stringify(initial));
 
-    // 2. Pure-JS allowlist, closed recordTrap (N3 / Nit 1), first-note-wins, Copy & Clear,
-    //    L5 (#overlay-reset-cache shown for session crashes and kept after Clear), and focus (#4, #21).
+    // Pure-JS allowlist, closed recordTrap, first-note-wins, Copy & Clear,
+    // #overlay-reset-cache (shown for session crashes and kept after Clear), and focus.
     const shown = await page.eval(`(() => {
       const api = window.__mrCrashOverlay;
-      // Simulate a saved session so L5 session-crash reset button is offered and kept after Clear.
+      // Simulate a saved session so that the reset button of a session crash is offered and kept after Clear.
       localStorage.setItem('mr.session', '{"version":1}');
       const hostileRejected =
         !api.isValidNote("draft: secret") &&
@@ -304,7 +305,7 @@ export async function crashNote() {
       afterClear.activeAfterClear === "overlay-link",
       `hostile=${shown.hostileRejected}, lock=${shown.secondBlocked}, resetKept=${!afterClear.resetHidden}, focus=${shown.activeAfterShow}->${afterClear.activeAfterClear}, copy=${afterCopy.btnText}/${afterCopy.clip === shown.stored}`);
 
-    // 3. Finding #19: corrupt/unparseable mr.crash_note is purged on non-demo startup.
+    // Corrupt/unparseable mr.crash_note is purged on non-demo startup.
     await page.eval(`localStorage.setItem('mr.crash_note', 'corrupt @alice:secret.org')`);
     await page.navigate(pageUrl);
     await page.waitText("Log in to Matrix", 30000);
@@ -314,7 +315,7 @@ export async function crashNote() {
       corruptPurged === null && !corruptScreen.includes("Last run crashed"),
       `stored=${corruptPurged}`);
 
-    // 4. ?demo skips loading mr.crash_note without deleting it; non-demo login shows the pill without hijacking Login.
+    // ?demo skips loading mr.crash_note without deleting it; non-demo login shows the pill without hijacking Login.
     await page.eval(`localStorage.setItem('mr.crash_note', ${JSON.stringify(sampleNote)})`);
     await page.navigate(demoUrl);
     await page.waitText("Rooms", 30000);
@@ -331,7 +332,7 @@ export async function crashNote() {
     ok("crash-note: non-demo startup surfaces status pill without hijacking the Login modal",
       loginShown && pillOnLogin);
 
-    // 4b. Failed Wasm load takes #splash away and shows unobstructed #bar + #overlay.
+    // Failed Wasm load takes #splash away and shows unobstructed #bar + #overlay.
     const noWasmPage = await Page.open("crash-note-no-wasm", null, 1280, 800);
     const wasmBlocked = [];
     const onWasmPaused = (params) => {
@@ -402,7 +403,7 @@ export async function crashNote() {
     await page.close().catch(() => {});
   }
 
-  // 4c. The module is gone (what the page asks of it throws) while the emoji window is open.
+  // The module is gone (what the page asks of it throws) while the emoji window is open.
   {
     const it = await crashWithEmojiWindow("crash-note-emoji", `(() => {
       window.__mrCrashOverlay.registerStop(() => { throw new WebAssembly.RuntimeError("unreachable"); });
@@ -412,7 +413,7 @@ export async function crashNote() {
     ok("crash-note: a trap with the emoji window open leaves nothing on the page but the crash window, which has the focus", it.ok, it.told);
   }
 
-  // 4d. The module is gone while a phone's keyboard is open.
+  // The module is gone while a phone's keyboard is open.
   for (const [way, size, open] of [["upright", [390, 844], 440], ["sideways", [844, 390], 150]]) {
     const it = await crashWithKeyboard(`crash-note-keyboard-${way}`, size, open, `(() => {
       window.__gone = true;
@@ -422,12 +423,11 @@ export async function crashNote() {
     ok(`crash-note: a trap with a phone's keyboard open (${way}) leaves the crash window the whole screen once the keyboard is gone`, it.ok, it.told);
   }
 
-  // 5. Logged-in session: click View pill -> Modal::CrashNote (Copy + Esc) -> Doctor read-only ->
-  //    Palette -> Clear -> non-crash show_overlay hiding a stale crash note (#5).
+  // Logged-in session: click View pill -> Modal::CrashNote (Copy + Esc) -> Doctor read-only ->
+  // Palette -> Clear -> non-crash show_overlay hiding a stale crash note.
   if (!sessionUrl) {
     info("crash-note live session check needs a session page URL: skipped");
   } else {
-    const homeserver = new URL(sessionUrl).origin;
     const live = await Page.open("crash-note-session", sessionUrl, 1280, 800);
     let secondTab = null;
     let sessionToken = "";
@@ -437,22 +437,8 @@ export async function crashNote() {
         origin: homeserver,
         browserContextId: live.browserContextId,
       });
-      await live.waitText("Log in to Matrix", 60000);
-      noted.secret("password", "bobpass");
-      await live.clearField();
-      await live.type(homeserver);
-      await live.key("Tab", "Tab", 9);
-      await live.type("bob");
-      await live.key("Tab", "Tab", 9);
-      await live.type("bobpass");
-      await live.key("Enter", "Enter", 13);
-      const syncedFirst = await live.waitFor((t) => isSyncedScreen(t), "crash-note session login", 60000) &&
-        (await afterLogin(live, "bob"));
-      const rec = await live.eval(`(() => { try { return JSON.parse(localStorage.getItem('mr.session')); } catch (e) { return null; } })()`);
-      if (rec) {
-        noted.kept(rec);
-        sessionToken = rec.tokens?.access ?? "";
-      }
+      const { loggedIn: syncedFirst, record } = await logInOn(live, "bob", "bobpass");
+      sessionToken = record?.tokens?.access ?? "";
 
       // Seed mr.crash_note and reload the logged-in session to simulate next start after a crash.
       await live.eval(`localStorage.setItem('mr.crash_note', ${JSON.stringify(sampleNote)})`);
@@ -532,7 +518,7 @@ export async function crashNote() {
         palHasEntry && reopened && clearedClosed && pillGone && clearedStorage === null,
         `pal=${palHasEntry}, reopen=${reopened}, closed=${clearedClosed}, pillGone=${pillGone}, stored=${clearedStorage}`);
 
-      // Finding #5: non-crash `dom::show_overlay` (session takeover by a second tab) hides
+      // Non-crash `dom::show_overlay` (session takeover by a second tab) hides
       // any stale crash note on `#overlay`.
       await live.eval(`(() => {
         const note = document.getElementById('overlay-note');
@@ -602,30 +588,22 @@ export async function crashNote() {
         `bg=${overlayBg} ${JSON.stringify(afterTakeoverErr)}`);
     } finally {
       if (secondTab) await secondTab.close().catch(() => {});
-      if (sessionToken) {
-        await fetch(`${homeserver}/_matrix/client/v3/logout`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${sessionToken}`, "Content-Type": "application/json" },
-          body: "{}",
-          signal: AbortSignal.timeout(10000),
-        }).catch(() => {});
-      }
+      await leaveAndLogOut(sessionToken);
       await live.close().catch(() => {});
     }
   }
 }
 
-// --- H10 opt-in: REAL Rust panic inside Wasm (--features test-crash-hook, SMOKE_ONLY=crash-note-panic) ---
+// --- Only by name: a REAL Rust panic inside Wasm (--features test-crash-hook, SMOKE_ONLY=crash-note-panic) ---
 
 export async function crashNotePanic() {
-  watch('the part "crash-note-panic"');
   noted.secret("text", "CANARY_WASM_PANIC_SECRET");
   noted.secret("user", "@alice:secret.org");
   noted.secret("path", "/home/alice/private.key");
 
-  // 1. Real Wasm panic with working localStorage: overlay note === mr.crash_note,
-  //    Copy and Clear work after the Wasm trap, focus moves Copy -> Reload, and console
-  //    shows ONLY the sanitized location line.
+  // Real Wasm panic with working localStorage: overlay note === mr.crash_note,
+  // Copy and Clear work after the Wasm trap, focus moves Copy -> Reload, and console
+  // shows ONLY the sanitized location line.
   const page = await Page.open("crash-note-panic", null, 1280, 800);
   try {
     await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
@@ -661,7 +639,7 @@ export async function crashNotePanic() {
       })()`);
       await sleep(150);
       const firstStored = await page.eval("localStorage.getItem('mr.crash_note')");
-      // Finding #3 (browser): wait >1s so `when:` would advance, then trigger a SECOND
+      // Wait >1s so `when:` would advance, then trigger a SECOND
       // Rust panic in the same tab. `PANICKED` latch must keep the first note byte-for-byte
       // unchanged and emit zero extra panic console lines.
       await sleep(1100);
@@ -753,8 +731,8 @@ export async function crashNotePanic() {
     await page.close().catch(() => {});
   }
 
-  // 2. Browser N4 symmetric first-note-wins (JS -> Rust): a JS trap recorded FIRST is
-  //    preserved byte-for-byte when a subsequent Rust panic runs, while Rust STILL wipes #field-secret.
+  // The first note wins here too (JS -> Rust): a JS trap recorded FIRST is
+  // preserved byte-for-byte when a subsequent Rust panic runs, while Rust STILL wipes #field-secret.
   const jsFirstPage = await Page.open("crash-note-js-then-rust", null, 1280, 800);
   try {
     await jsFirstPage.cmd("Page.addScriptToEvaluateOnNewDocument", {
@@ -804,7 +782,7 @@ export async function crashNotePanic() {
     await jsFirstPage.close().catch(() => {});
   }
 
-  // 2b. A panic with the emoji window open. (The module's last act offers the unsent draft.)
+  // A panic with the emoji window open. (The module's last act offers the unsent draft.)
   {
     const it = await crashWithEmojiWindow("crash-note-panic-emoji", `(() => {
       try { window.wasmBindings.test_crash_hook_panic(); } catch (_) { return true; }
@@ -814,7 +792,7 @@ export async function crashNotePanic() {
       it.ok && it.draftCopied, it.told);
   }
 
-  // 2c. A panic with a phone's keyboard open: what still lives of the module follows the page.
+  // A panic with a phone's keyboard open: what still lives of the module follows the page.
   {
     const it = await crashWithKeyboard("crash-note-panic-keyboard", [390, 844], 440, `(() => {
       try { window.wasmBindings.test_crash_hook_panic(); } catch (_) { return true; }
@@ -823,7 +801,7 @@ export async function crashNotePanic() {
     ok("crash-note-panic: a panic with a phone's keyboard open leaves the crash window the whole screen once the keyboard is gone", it.ok, it.told);
   }
 
-  // 2d. A page without the loader's script, as `trunk serve` has it: the module empties it itself.
+  // A page without the loader's script, as `trunk serve` has it: the module empties it itself.
   const alonePage = await Page.open("crash-note-panic-alone", pageUrl, 1280, 800);
   try {
     await alonePage.waitText("Log in to Matrix", 30000);
@@ -852,8 +830,8 @@ export async function crashNotePanic() {
     await alonePage.close().catch(() => {});
   }
 
-  // 3. Real Wasm panic when localStorage.setItem throws (quota / private mode, Finding #18):
-  //    overlay still displays the sanitized note with honest "Not saved locally ... copy it now" hint.
+  // Real Wasm panic when localStorage.setItem throws (quota / private mode):
+  // overlay still displays the sanitized note with honest "Not saved locally ... copy it now" hint.
   const quotaPage = await Page.open("crash-note-panic-quota", pageUrl, 1280, 800);
   try {
     await quotaPage.waitText("Log in to Matrix", 30000);
@@ -890,10 +868,10 @@ export async function crashNotePanic() {
     await quotaPage.close().catch(() => {});
   }
 
-  // 4. Browser N1 / L2: a panic occurring AFTER `STOPPED` was already set (e.g. during
-  //    worker shutdown after a failed startup) must STILL record `mr.crash_note` and
-  //    release all Web Locks (`lock::let_go_of_all()`) so a second tab can take over
-  //    without hanging on unreleased `mr.page`/`mr.worker` locks.
+  // A panic occurring AFTER `STOPPED` was already set (e.g. during
+  // worker shutdown after a failed startup) must STILL record `mr.crash_note` and
+  // release all Web Locks (`lock::let_go_of_all()`) so a second tab can take over
+  // without hanging on unreleased `mr.page`/`mr.worker` locks.
   const stoppedPage = await Page.open("crash-note-panic-stopped", pageUrl, 1280, 800);
   let secondTab = null;
   try {
@@ -965,9 +943,9 @@ export async function crashNotePanic() {
     await stoppedPage.close().catch(() => {});
   }
 
-  // 4b. A tab whose session went to another one ("Use here") had stopped as it should: a panic
-  //     of a task left over in it writes neither mr.crash_note nor mr.crash_loop, keeps the
-  //     overlay's words, and leaves the other tab alone.
+  // A tab whose session went to another one ("Use here") had stopped as it should: a panic
+  // of a task left over in it writes neither mr.crash_note nor mr.crash_loop, keeps the
+  // overlay's words, and leaves the other tab alone.
   const leftTab = await Page.open("crash-note-panic-left", pageUrl, 1280, 800);
   let takingTab = null;
   try {
@@ -1011,9 +989,9 @@ export async function crashNotePanic() {
     await leftTab.close().catch(() => {});
   }
 
-  // 4c. A panic over a write that was refused while the page was frozen is no crash: the page
-  //     loads again by itself, twice within half a minute, and then says "Reload to continue".
-  //     Neither mr.crash_note nor mr.crash_loop is written, and no lock is left behind.
+  // A panic over a write that was refused while the page was frozen is no crash: the page
+  // loads again by itself, twice within half a minute, and then says "Reload to continue".
+  // Neither mr.crash_note nor mr.crash_loop is written, and no lock is left behind.
   const refusedPage = await Page.open("crash-note-panic-refused", pageUrl, 1280, 800);
   try {
     await refusedPage.waitText("Log in to Matrix", 30000);
@@ -1062,11 +1040,11 @@ export async function crashNotePanic() {
     await refusedPage.close().catch(() => {});
   }
 
-  // 4d. The same in a browser without Web Locks, where the tab has the session by its entry in
-  //     mr.tab_owner. The page loads again before its worker has ended, with nothing of the
-  //     module's running any more (here the loader never hears of the worker's end, and the
-  //     module not of `pagehide`, so that it is always so). The entry must be gone by then, or
-  //     the new start takes it for another tab's. It goes behind a gate that is shut for good.
+  // The same in a browser without Web Locks, where the tab has the session by its entry in
+  // mr.tab_owner. The page loads again before its worker has ended, with nothing of the
+  // module's running any more (here the loader never hears of the worker's end, and the
+  // module not of `pagehide`, so that it is always so). The entry must be gone by then, or
+  // the new start takes it for another tab's. It goes behind a gate that is shut for good.
   const peerPage = await Page.open("crash-note-panic-peer", null, 1280, 800);
   try {
     await peerPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
@@ -1104,9 +1082,9 @@ export async function crashNotePanic() {
     await peerPage.close().catch(() => {});
   }
 
-  // 5. L4: Real non-panic Wasm `unreachable` trap from a requestAnimationFrame callback
-  //    (bypasses Rust's panic hook completely): pure-JS window "error" guard must catch it,
-  //    write `where: wasm-oom-or-trap`, and release Web Locks so a second tab starts cleanly!
+  // Real non-panic Wasm `unreachable` trap from a requestAnimationFrame callback
+  // (bypasses Rust's panic hook completely): pure-JS window "error" guard must catch it,
+  // write `where: wasm-oom-or-trap`, and release Web Locks so a second tab starts cleanly!
   const trapPage = await Page.open("crash-note-panic-unreachable", pageUrl, 1280, 800);
   let trapTab2 = null;
   try {
@@ -1162,37 +1140,22 @@ export async function crashNotePanic() {
     await trapPage.close().catch(() => {});
   }
 
-  // 6. Real Rust panic in a UI handler of a logged-in tab: the worker must obey the
-  //    process-wide panic fence, abort its active `/sync` fetch, and stop BEFORE
-  //    `mr.page`/`mr.worker` Web Locks are released for another tab.
-  //    Uses `pageUrl` (the `--features test-crash-hook` `dist-crash/` build served by
-  //    `check/serve.py` with `SMOKE_MATRIX_PROXY` forwarding `/_matrix/*` to the dev
-  //    homeserver) rather than `sessionUrl` (which serves the normal non-hooked `dist/`).
+  // Real Rust panic in a UI handler of a logged-in tab: the worker must obey the
+  // process-wide panic fence, abort its active `/sync` fetch, and stop BEFORE
+  // `mr.page`/`mr.worker` Web Locks are released for another tab.
+  // Uses `pageUrl` (the `--features test-crash-hook` `dist-crash/` build served by
+  // `check/serve.py` with `SMOKE_MATRIX_PROXY` forwarding `/_matrix/*` to the dev
+  // homeserver) rather than `sessionUrl` (which serves the normal non-hooked `dist/`).
   if (sessionUrl) {
     const liveUrl = pageUrl;
-    const homeserver = new URL(liveUrl).origin;
     const panicLive = await Page.open("crash-note-panic-live", null, 1280, 800);
     let panicTab2 = null;
     let panicToken = "";
     try {
       await panicLive.cmd("Page.addScriptToEvaluateOnNewDocument", { source: WATCH_SYNCS });
       await panicLive.navigate(liveUrl);
-      await panicLive.waitText("Log in to Matrix", 60000);
-      noted.secret("password", "bobpass");
-      await panicLive.clearField();
-      await panicLive.type(homeserver);
-      await panicLive.key("Tab", "Tab", 9);
-      await panicLive.type("bob");
-      await panicLive.key("Tab", "Tab", 9);
-      await panicLive.type("bobpass");
-      await panicLive.key("Enter", "Enter", 13);
-      const synced = await panicLive.waitFor((t) => isSyncedScreen(t), "logged-in panic tab synced", 60000) &&
-        (await afterLogin(panicLive, "bob"));
-      const rec = await panicLive.eval("JSON.parse(localStorage.getItem('mr.session') || 'null')");
-      if (rec) {
-        noted.kept(rec);
-        panicToken = rec.tokens?.access ?? "";
-      }
+      const { loggedIn: synced, record } = await logInOn(panicLive, "bob", "bobpass");
+      panicToken = record?.tokens?.access ?? "";
       const panicRes = await stopWhileSyncing(panicLive, `(() => {
         const hasHook = typeof window.wasmBindings?.test_crash_hook_panic === "function";
         const btn = document.createElement("button");
@@ -1222,14 +1185,7 @@ export async function crashNotePanic() {
         JSON.stringify({ synced, ...panicRes.did, ...syncWords(panicRes), tab2Synced }));
     } finally {
       if (panicTab2) await panicTab2.close().catch(() => {});
-      if (panicToken) {
-        await fetch(`${homeserver}/_matrix/client/v3/logout`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${panicToken}`, "Content-Type": "application/json" },
-          body: "{}",
-          signal: AbortSignal.timeout(10000),
-        }).catch(() => {});
-      }
+      await leaveAndLogOut(panicToken);
       await panicLive.close().catch(() => {});
     }
   } else {

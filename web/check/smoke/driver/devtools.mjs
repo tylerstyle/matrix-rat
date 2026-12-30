@@ -2,18 +2,25 @@
 // and the listener that writes down every page's console and requests. Also the service worker,
 // asked from here (`evalInWorker`). A single page has its own file, page.mjs.
 
-import { consoleLines, DEBUG, results } from "./run.mjs";
+import { consoleLines, DEBUG, homeserver, results } from "./run.mjs";
 import {
-  leftRooms, mediaOf, networkLines, networkUrls, responses, roomOf, sanitizeNetworkPath, sessionOrigin,
-  state,
+  leftRooms, mediaOf, networkLines, networkUrls, responses, roomOf, sanitizeNetworkPath, state,
 } from "./network.mjs";
 
-const version = await (await fetch(`${DEBUG}/json/version`)).json();
-export const ws = new WebSocket(version.webSocketDebuggerUrl);
-await new Promise((resolve, reject) => {
-  ws.onopen = resolve;
-  ws.onerror = reject;
-});
+let ws = null;
+// Before the first part. The browser is started by smoke.sh.
+export async function connect() {
+  const version = await (await fetch(`${DEBUG}/json/version`)).json();
+  ws = new WebSocket(version.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    ws.onopen = resolve;
+    ws.onerror = reject;
+  });
+  ws.onmessage = heard;
+  await send("Target.setDiscoverTargets", { discover: true });
+}
+export const disconnect = () => ws.close();
+
 let nextId = 1;
 const pending = new Map();
 export const eventListeners = [];
@@ -36,7 +43,7 @@ export function waitEvent(method, predicate = () => true, timeout = 10000) {
     eventListeners.push(entry);
   });
 }
-ws.onmessage = (message) => {
+function heard(message) {
   const data = JSON.parse(message.data);
   const mark = state.cut ? "[offline] " : "";
   const from = workers.has(data.sessionId) ? "[worker] " : "";
@@ -60,7 +67,7 @@ ws.onmessage = (message) => {
     if (entry.source === "network") {
       // Matrix API paths carry user, room, alias, event, session, device and media IDs: redact them.
       const shown = sanitizeNetworkPath(pathname);
-      const media = sessionOrigin && pathname && new URL(url).origin === sessionOrigin ? mediaOf(pathname) : null;
+      const media = homeserver && pathname && new URL(url).origin === homeserver ? mediaOf(pathname) : null;
       // Rooms are only compared here, at once, and never kept or printed.
       const room = roomOf(pathname);
       const left = room !== null && leftRooms.has(room);
@@ -113,7 +120,7 @@ ws.onmessage = (message) => {
       }
     }
   }
-};
+}
 const workers = new Set();
 const workerTargets = new Map();
 export async function evalInWorker(browserContextId, urlPrefix, expression) {
@@ -145,5 +152,3 @@ export function send(method, params = {}, sessionId) {
   ws.send(JSON.stringify({ id, method, params, sessionId }));
   return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
 }
-
-await send("Target.setDiscoverTargets", { discover: true });

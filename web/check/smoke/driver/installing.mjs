@@ -1,3 +1,17 @@
+// Browsers in which the app's notifications cannot go their usual way, as scripts to load before
+// the page's own.
+
+// `new Notification` throws, as Chrome's does on Android. `counter` counts the tries.
+export const notificationThrows = (counter, words) => `
+  window.${counter} = 0;
+  function ThrowingNotification() {
+    window.${counter}++;
+    throw new TypeError("${words}");
+  }
+  ThrowingNotification.permission = "granted";
+  ThrowingNotification.requestPermission = () => Promise.resolve("granted");
+  window.Notification = ThrowingNotification;`;
+
 // A page whose service worker is still being installed, as on a first visit: a script to load
 // before the page's own. The app's notifications wait for the worker then. `__resolveSwReady()`
 // says that it is ready; `__readyAsked` counts who waits, `__pendingShown` holds what was shown
@@ -6,7 +20,6 @@
 
 export const WORKER_INSTALLING = `(() => {
   window.__pendingShown = [];
-  window.__pendingThrows = 0;
   window.__readyAsked = 0;
   let resolveReady = null;
   const readyPromise = new Promise((r) => { resolveReady = r; });
@@ -33,11 +46,5 @@ export const WORKER_INSTALLING = `(() => {
     },
   });
   ServiceWorkerContainer.prototype.register = () => Promise.resolve(installingReg);
-  function ThrowingNotification() {
-    window.__pendingThrows++;
-    throw new TypeError("Illegal constructor");
-  }
-  ThrowingNotification.permission = "granted";
-  ThrowingNotification.requestPermission = () => Promise.resolve("granted");
-  window.Notification = ThrowingNotification;
+  ${notificationThrows("__pendingThrows", "Illegal constructor")}
 })();`;

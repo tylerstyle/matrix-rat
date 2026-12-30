@@ -1,13 +1,17 @@
 // Sound: playing voice and audio messages, and recording a voice message. The browser runs with a
 // made-up microphone (see smoke.sh).
 
-import { createCipheriv, createHash, randomBytes } from "node:crypto";
-import { noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
+import { noted, ok, sessionUrl, sleep, until } from "./driver/run.mjs";
 import { waitEvent } from "./driver/devtools.mjs";
+import { WATCH_BLOB_URLS } from "./driver/watches.mjs";
 import { demoUrl, Page } from "./driver/page.mjs";
-import { afterLogin, afterStart, isSyncedScreen, logOut } from "./driver/login.mjs";
+import { logInOn, logOut, startAgain } from "./driver/login.mjs";
+import { createRoom, download, newestEvents, sendMessage } from "./driver/server.mjs";
+import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
+import { openRoomOn } from "./driver/chat.mjs";
+import { uploadEncrypted } from "./driver/encrypted-file.mjs";
 
-// --- 5a-4. Voice and audio messages play in the page (1.4) ---------------------------
+// --- Voice and audio messages play in the page ---------------------------------------
 // A small Ogg/Opus voice message (made here: Ogg pages of Opus silence) plays in the
 // page's one <audio> element from a Blob URL: readied inside the key that starts it,
 // its position advances, Space pauses and resumes, the arrows seek, a click on the
@@ -19,7 +23,6 @@ import { afterLogin, afterStart, isSyncedScreen, logOut } from "./driver/login.m
 // says it cannot play Ogg/Opus (a faked canPlayType) gets the toast and no fetch.
 
 export async function playback() {
-  const homeserver = new URL(sessionUrl).origin;
   const oggCrcTable = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
     let r = i << 24;
@@ -75,36 +78,12 @@ export async function playback() {
     }
     return Buffer.concat(pages);
   };
-  const b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  const b64std = (buf) => buf.toString("base64").replace(/=+$/, "");
-  const cs = async (method, path, token, body, contentType = "application/json") => {
-    const headers = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (body !== undefined) headers["Content-Type"] = contentType;
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
-    });
-    const json = await res.json().catch(() => null);
-    return { ok: res.ok, status: res.status, json };
-  };
   // What the page's sound does, seen from the page: every play() (the Blob's type, and
   // whether the user's gesture was active), the object URLs made and revoked, and the
   // element's ends. Kept in the page; only counts and kinds are printed.
-  const AUDIO_WATCH = `(() => {
-    const log = window.__mrAudio = { plays: [], created: [], revoked: [], ended: 0, element: null };
-    const create = URL.createObjectURL;
-    URL.createObjectURL = function (object) {
-      const url = create.call(URL, object);
-      log.created.push({ url, type: (object && object.type) || "" });
-      return url;
-    };
-    const revoke = URL.revokeObjectURL;
-    URL.revokeObjectURL = function (url) {
-      log.revoked.push(url);
-      return revoke.call(URL, url);
-    };
+  const AUDIO_WATCH = `${WATCH_BLOB_URLS}
+  (() => {
+    const log = window.__mrAudio = { ...window.__blobUrls, plays: [], ended: 0, element: null };
     const play = HTMLMediaElement.prototype.play;
     HTMLMediaElement.prototype.play = function () {
       if (log.element !== this) {
@@ -178,81 +157,27 @@ export async function playback() {
     return m ? { icon: m[1], at: m[2] } : null;
   };
 
-  let bobAuth = null;
-  let roomId = null;
+  let bobToken = "";
+  let roomId = "";
   const playPage = await Page.open("playback", null, 1280, 800, "dark");
   try {
     await playPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: AUDIO_WATCH });
-    noted.secret("password", "bobpass");
-    bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
-      type: "m.login.password",
-      identifier: { type: "m.id.user", user: "bob" },
-      password: "bobpass",
-      initial_device_display_name: "smoke playback setup",
-    })).json;
-    const bobToken = bobAuth?.access_token;
-    noted.answered(bobAuth);
+    bobToken = (await logInAtServer("bob", "bobpass", "smoke playback setup")).access_token;
+    roomId = await createRoom(bobToken, "Playback Room");
     const opus = makeOpus(12);
-    const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Playback Room",
-      preset: "private_chat",
+    // Encrypted as a file, as Element sends one.
+    const sent = await sendMessage(bobToken, roomId, {
+      msgtype: "m.audio",
+      body: "Voice message",
+      file: await uploadEncrypted(bobToken, "voice.ogg", opus),
+      info: { mimetype: "audio/ogg", size: opus.length, duration: 12000 },
+      "org.matrix.msc1767.audio": { duration: 12000, waveform: [100, 400, 800, 1000, 600, 300, 900, 200] },
+      "org.matrix.msc3245.voice": {},
     });
-    roomId = created.json?.room_id;
-    if (roomId) noted.named("room", roomId);
-    // The voice message, encrypted as a file (AES-256-CTR), as Element sends one.
-    const keyBytes = randomBytes(32);
-    const ivBytes = Buffer.concat([randomBytes(8), Buffer.alloc(8)]);
-    const cipher = createCipheriv("aes-256-ctr", keyBytes, ivBytes);
-    const ciphertext = Buffer.concat([cipher.update(opus), cipher.final()]);
-    const upload = await cs("POST", "/_matrix/media/v3/upload?filename=voice.ogg", bobToken, ciphertext,
-      "application/octet-stream");
-    const mxc = upload.json?.content_uri;
-    // The media ID is in the address the page downloads it from: kept off the console only.
-    if (mxc) noted.named("medium", mxc.replace(/^mxc:\/\/[^/]+\//, ""));
-    noted.secret("key", b64url(keyBytes));
-    const sent = roomId && mxc ? await cs("PUT",
-      `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/play-voice`, bobToken, {
-        msgtype: "m.audio",
-        body: "Voice message",
-        file: {
-          url: mxc,
-          key: { kty: "oct", key_ops: ["encrypt", "decrypt"], alg: "A256CTR", k: b64url(keyBytes), ext: true },
-          iv: b64std(ivBytes),
-          hashes: { sha256: b64std(createHash("sha256").update(ciphertext).digest()) },
-          v: "v2",
-        },
-        info: { mimetype: "audio/ogg", size: opus.length, duration: 12000 },
-        "org.matrix.msc1767.audio": { duration: 12000, waveform: [100, 400, 800, 1000, 600, 300, 900, 200] },
-        "org.matrix.msc3245.voice": {},
-      }) : { ok: false };
     ok("playback: the test room has an encrypted Ogg/Opus voice message", !!sent.ok, `${opus.length} B`);
 
-    const logIn = async () => {
-      await playPage.waitText("Log in to Matrix", 60000);
-      await playPage.clearField();
-      await playPage.type(homeserver);
-      await playPage.key("Tab", "Tab", 9);
-      await playPage.type("bob");
-      await playPage.key("Tab", "Tab", 9);
-      await playPage.type("bobpass");
-      await playPage.key("Enter", "Enter", 13);
-      // The bar says nothing of a sync that is fine (web4-bars): the rooms are there and
-      // no connection trouble is shown.
-      // What bob's account puts over everything by itself (OFFERS) goes away first,
-      // or it takes the room filter's keys.
-      return (await playPage.waitFor((t) => isSyncedScreen(t), "synced session for playback", 60000)) &&
-        (await afterLogin(playPage, "bob"));
-    };
     const openRoom = async () => {
-      await playPage.key("k", "KeyK", 75, 2);
-      await playPage.type("playback");
-      await playPage.waitFor(
-        (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("playback")),
-        "filtered playback room",
-        15000,
-      );
-      await playPage.key("Enter", "Enter", 13);
-      const opened = await playPage.waitFor((t) => t.split("\n")[0].includes("#Playback Room"), "opened playback room", 15000);
+      const opened = await openRoomOn(playPage, "Playback Room");
       await playPage.waitText("Voice message", 15000);
       // The timeline, its newest message: the voice message.
       await playPage.key("2", "Digit2", 50, 1);
@@ -262,16 +187,8 @@ export async function playback() {
       return opened;
     };
     await playPage.navigate(sessionUrl);
-    const synced = await logIn();
-    const sess = await playPage.eval(`(() => {
-      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
-      return { r, p: localStorage.getItem('mr.passphrase') };
-    })()`);
-    if (sess?.r) {
-      noted.kept(sess.r);
-    }
-    if (sess?.p) noted.secret("passphrase", sess.p);
-    const opened = synced && (await openRoom());
+    const { loggedIn } = await logInOn(playPage, "bob", "bobpass");
+    const opened = loggedIn && (await openRoom());
     const idleRow = await voiceRow(playPage);
     const idleBar = await statusLine(playPage);
     ok("playback: the voice message is offered to play in the browser (its ▶ mark, no playback item in the bar)",
@@ -351,13 +268,18 @@ export async function playback() {
     await playPage.key("ArrowRight", "ArrowRight", 39);
     await playPage.key("ArrowRight", "ArrowRight", 39);
     const endState = await waitAudio(playPage, (s) => s.ended >= 1 && !s.src, 12000);
-    await sleep(300);
-    const endLine = await statusLine(playPage);
-    const endRow = await voiceRow(playPage);
+    let endLine = "";
+    let endRow = null;
+    let cleared = null;
+    await until(async () => {
+      endLine = await statusLine(playPage);
+      endRow = await voiceRow(playPage);
+      cleared = await audioState(playPage);
+      return endRow.idle && !barItem(endLine) && cleared.title === null && cleared.playback === "none";
+    }, 5000);
     ok("playback: at its end the app resets (the ▶ mark again, no playback item in the bar), the element lets its source go and the Blob URL is revoked",
       endState?.ended >= 1 && !endState?.src && endState?.oggRevoked === 1 && endRow.idle && !barItem(endLine),
       `ended=${endState?.ended} src=${endState?.src} revoked=${endState?.oggRevoked}/${endState?.oggMade} row=${JSON.stringify(endRow)} bar=${endLine.trim()}`);
-    const cleared = await audioState(playPage);
     ok("playback: the lock screen is cleared once it ended", cleared.title === null && cleared.playback === "none",
       `title=${cleared.title} state=${cleared.playback}`);
 
@@ -365,9 +287,7 @@ export async function playback() {
     // press x (a fresh Blob on the reloaded page) — remembered speed (1.5x) still applies;
     // X cycles 1.5x -> 2x -> 1x live; a click on the bar's playback item pauses it in the
     // page (App::click_status_playback -> OsRequest::AudioControl); x again stops it.
-    await playPage.navigate(sessionUrl);
-    const speedReloaded = await playPage.waitFor((t) => isSyncedScreen(t), "reloaded session for playback speed", 30000) &&
-      (await afterStart(playPage, "bob"));
+    const speedReloaded = await startAgain(playPage, "bob", "reloaded session for playback speed", 30000);
     const speedReopened = speedReloaded && (await openRoom());
     const storedCfg = await playPage.eval(`localStorage.getItem('mr.config') || ''`);
     await playPage.key("x", "KeyX", 88);
@@ -409,9 +329,7 @@ export async function playback() {
 
     // A browser that cannot play Ogg/Opus (an iPhone before iOS 18.4): told so, nothing fetched.
     await playPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: NO_OGG });
-    await playPage.navigate(sessionUrl);
-    const resynced = await playPage.waitFor((t) => isSyncedScreen(t), "reloaded session for playback", 30000) &&
-      (await afterStart(playPage, "bob"));
+    const resynced = await startAgain(playPage, "bob", "reloaded session for playback", 30000);
     const reopened = resynced && (await openRoom());
     await playPage.key("x", "KeyX", 88);
     const toast = await playPage.waitText("This browser can't play Ogg/Opus; use Download original", 5000);
@@ -421,19 +339,12 @@ export async function playback() {
       reopened && toast && refused.oggMade === 0 && refused.plays.length === 0,
       `toast=${toast} blobs=${refused.oggMade} plays=${refused.plays.length}`);
   } finally {
-    const bobToken = bobAuth?.access_token;
-    if (bobToken) {
-      if (roomId) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
-      }
-      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
-    }
+    await leaveAndLogOut(bobToken, [roomId]);
     await playPage.close().catch(() => {});
   }
 }
 
-// --- 5a-7. Browser voice message recording (Task 236) --------------------------------
+// --- Browser voice message recording -------------------------------------------------
 // Behind the browser-only "Record voice messages" switch (off by default). Requires
 // headless Chromium launched with --use-fake-device-for-media-stream and
 // --use-fake-ui-for-media-stream. Checks:
@@ -449,21 +360,10 @@ export async function playback() {
 //  8. Phone key bar (390x844, coarse pointer): "Rec" absent when OFF, shown when ON, tap to record/stop.
 
 export async function voice() {
-  const homeserver = new URL(sessionUrl).origin;
-  const cs = async (method, path, token, body, contentType = "application/json") => {
-    const headers = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (body !== undefined) headers["Content-Type"] = contentType;
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
-    });
-    const json = await res.json().catch(() => null);
-    return { ok: res.ok, status: res.status, json };
-  };
-  const VOICE_WATCH = `(() => {
+  const VOICE_WATCH = `${WATCH_BLOB_URLS}
+  (() => {
     const log = window.__mrVoice = {
+      ...window.__blobUrls,
       gumCalls: 0,
       gumConstraints: [],
       mrOptions: [],
@@ -477,8 +377,6 @@ export async function voice() {
       tracks: [],
       stopCalls: 0,
       markStopKey: null,
-      created: [],
-      revoked: [],
       plays: [],
       element: null,
     };
@@ -560,17 +458,6 @@ export async function voice() {
         return origArrayBuffer.call(this);
       };
     }
-    const create = URL.createObjectURL;
-    URL.createObjectURL = function (object) {
-      const url = create.call(URL, object);
-      log.created.push({ url, type: (object && object.type) || "" });
-      return url;
-    };
-    const revoke = URL.revokeObjectURL;
-    URL.revokeObjectURL = function (url) {
-      log.revoked.push(url);
-      return revoke.call(URL, url);
-    };
     const play = HTMLMediaElement.prototype.play;
     HTMLMediaElement.prototype.play = function () {
       if (this.tagName === "AUDIO") {
@@ -635,29 +522,16 @@ export async function voice() {
   };
 
   noted.named("name", "Voice Record Room");
-  let bobAuth = null;
-  let roomId = null;
+  let bobToken = "";
+  let roomId = "";
   const deskPage = await Page.open("voice-desktop", null, 1280, 800, "dark");
   const unsupPage = await Page.open("voice-unsupported", null, 1280, 800, "dark");
   const phonePage = await Page.open("voice-phone", null, 390, 844, "dark");
   try {
-    noted.secret("password", "bobpass");
-    bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
-      type: "m.login.password",
-      identifier: { type: "m.id.user", user: "bob" },
-      password: "bobpass",
-      initial_device_display_name: "smoke voice setup",
-    })).json;
-    const bobToken = bobAuth?.access_token;
-    noted.answered(bobAuth);
-    const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Voice Record Room",
-      preset: "private_chat",
-    });
-    roomId = created.json?.room_id;
-    if (roomId) noted.named("room", roomId);
+    bobToken = (await logInAtServer("bob", "bobpass", "smoke voice setup")).access_token;
+    roomId = await createRoom(bobToken, "Voice Record Room");
 
-    // 2. Unsupported browser (MediaRecorder removed before load): switch says "not available", stays off, 0 getUserMedia.
+    // Unsupported browser (MediaRecorder removed before load): switch says "not available", stays off, 0 getUserMedia.
     await unsupPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VOICE_WATCH });
     await unsupPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: "delete window.MediaRecorder;" });
     await unsupPage.navigate(demoUrl);
@@ -677,43 +551,11 @@ export async function voice() {
       JSON.stringify({ row: unsupRow.line.trim(), toast: unsupToast, after: unsupAfter.trim(), gum: unsupSt.gumCalls }));
     await unsupPage.close().catch(() => {});
 
-    // 1. Desktop session: default OFF -> hidden in composer, Help, palette; Alt-M is a no-op; 0 getUserMedia.
+    // Desktop session: default OFF -> hidden in composer, Help, palette; Alt-M is a no-op; 0 getUserMedia.
     await deskPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VOICE_WATCH });
     await deskPage.navigate(sessionUrl);
-    await deskPage.waitText("Log in to Matrix", 60000);
-    await deskPage.clearField();
-    await deskPage.type(homeserver);
-    await deskPage.key("Tab", "Tab", 9);
-    await deskPage.type("bob");
-    await deskPage.key("Tab", "Tab", 9);
-    await deskPage.type("bobpass");
-    await deskPage.key("Enter", "Enter", 13);
-    // What bob's account puts over everything by itself (OFFERS) goes away first,
-    // or it takes the room filter's keys.
-    const synced = await deskPage.waitFor((t) => isSyncedScreen(t), "synced session for voice", 60000) &&
-      (await afterLogin(deskPage, "bob"));
-    const sess = await deskPage.eval(`(() => {
-      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
-      return { r, p: localStorage.getItem('mr.passphrase') };
-    })()`);
-    if (sess?.r) {
-      noted.kept(sess.r);
-    }
-    if (sess?.p) noted.secret("passphrase", sess.p);
-
-    await deskPage.key("k", "KeyK", 75, 2);
-    await deskPage.type("voice record");
-    await deskPage.waitFor(
-      (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("voice record")),
-      "filtered voice record room",
-      15000,
-    );
-    await deskPage.key("Enter", "Enter", 13);
-    const opened = synced && (await deskPage.waitFor(
-      (t) => t.split("\n")[0].includes("#Voice Record Room"),
-      "opened voice record room",
-      15000,
-    ));
+    const { loggedIn } = await logInOn(deskPage, "bob", "bobpass");
+    const opened = loggedIn && (await openRoomOn(deskPage, "Voice Record Room"));
 
     const offText = await deskPage.text();
     const noMicOff = !offText.includes("🎤");
@@ -739,7 +581,7 @@ export async function voice() {
       opened && noMicOff && helpOff && paletteOff && offSt.gumCalls === 0 && !(await deskPage.text()).includes("starting…"),
       JSON.stringify({ opened, noMicOff, helpOff, paletteOff, gum: offSt.gumCalls }));
 
-    // 3. Toggle "Record voice messages" ON: setting updates, mic glyph appears, STILL 0 getUserMedia.
+    // Toggle "Record voice messages" ON: setting updates, mic glyph appears, STILL 0 getUserMedia.
     const rowOff = await openVoiceSettingRow(deskPage);
     let rowOnLine = "";
     if (rowOff.found) {
@@ -760,7 +602,7 @@ export async function voice() {
         onSt.gumCalls === 0 && onText.includes("🎤"),
       JSON.stringify({ before: rowOff.line.trim(), after: rowOnLine.trim(), gum: onSt.gumCalls, hasMic: onText.includes("🎤") }));
 
-    // 4. Denied microphone permission shows clear recovery instructions pointing to browser settings.
+    // Denied microphone permission shows clear recovery instructions pointing to browser settings.
     await deskPage.eval(`window.__mrVoice.denyNext = true;`);
     await deskPage.key("m", "KeyM", 77, 1);
     const deniedToast = await deskPage.waitFor(
@@ -773,7 +615,7 @@ export async function voice() {
       deniedToast && deniedSt.gumCalls === 1 && deniedSt.trackCount === 0,
       JSON.stringify({ deniedToast, gum: deniedSt.gumCalls, tracks: deniedSt.trackCount }));
 
-    // 5. Discard with Esc cancels cleanly and stops all MediaStreamTracks ("ended").
+    // Discard with Esc cancels cleanly and stops all MediaStreamTracks ("ended").
     await deskPage.key("m", "KeyM", 77, 1);
     const recStarted1 = await deskPage.waitFor((t) => /● 0:0\d/.test(t), "running recording timer (discard)", 10000);
     await deskPage.key("Escape", "Escape", 27);
@@ -787,7 +629,7 @@ export async function voice() {
         tracks: afterDiscard?.trackStates, stops: afterDiscard?.stopCalls,
       }));
 
-    // 6. Record ~2.5 s -> stop -> listen preview (NO Media Session!) -> send -> inspect Ogg/Opus -> play sent message.
+    // Record ~2.5 s -> stop -> listen preview (NO Media Session!) -> send -> inspect Ogg/Opus -> play sent message.
     const tracksBeforeRec = (await voiceState(deskPage)).trackCount;
     await deskPage.key("m", "KeyM", 77, 1);
     const recRunning = await deskPage.waitFor((t) => /● 0:0[2-9]/.test(t), "recording reaches >= 2 s", 12000);
@@ -866,12 +708,7 @@ export async function voice() {
     let voiceEv = null;
     const endPoll = Date.now() + 20000;
     while (Date.now() < endPoll && roomId && bobToken) {
-      const res = await cs(
-        "GET",
-        `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages?dir=b&limit=10`,
-        bobToken,
-      );
-      const found = (res.json?.chunk || []).find(
+      const found = (await newestEvents(bobToken, roomId, 10)).find(
         (e) => e.type === "m.room.message" && e.content?.msgtype === "m.audio",
       );
       if (found) {
@@ -886,28 +723,10 @@ export async function voice() {
     const hasVoiceFlag = vContent["org.matrix.msc3245.voice"] !== undefined;
     const waveform = Array.isArray(mscAudio.waveform) ? mscAudio.waveform : [];
     const waveformOk = waveform.length > 0 && waveform.every((v) => Number.isInteger(v) && v >= 0 && v <= 1024);
-    const mxc = vContent.url || "";
-    let oggHeaderOk = false;
-    let opusHeadOk = false;
-    let oggLen = 0;
-    let leakedChrome = false;
-    if (mxc.startsWith("mxc://") && bobToken) {
-      const mxcParts = mxc.slice("mxc://".length).split("/");
-      if (mxcParts.length === 2) {
-        noted.named("medium", mxcParts[1]);
-        const dl = await fetch(
-          `${homeserver}/_matrix/client/v1/media/download/${encodeURIComponent(mxcParts[0])}/${encodeURIComponent(mxcParts[1])}`,
-          { headers: { Authorization: `Bearer ${bobToken}` } },
-        );
-        if (dl.ok) {
-          const bytes = Buffer.from(await dl.arrayBuffer());
-          oggLen = bytes.length;
-          oggHeaderOk = bytes.length >= 47 && bytes.subarray(0, 4).toString("ascii") === "OggS";
-          opusHeadOk = bytes.length >= 36 && bytes.subarray(28, 36).toString("ascii") === "OpusHead";
-          leakedChrome = bytes.includes(Buffer.from("Chrome"));
-        }
-      }
-    }
+    const ogg = await download(bobToken, vContent.url);
+    const oggHeaderOk = ogg.length >= 47 && ogg.subarray(0, 4).toString("ascii") === "OggS";
+    const opusHeadOk = ogg.length >= 36 && ogg.subarray(28, 36).toString("ascii") === "OpusHead";
+    const leakedChrome = ogg.includes(Buffer.from("Chrome"));
     ok("voice: sent Matrix event is m.audio voice message (audio/ogg, OggS/OpusHead, duration, waveform, no browser tag)",
       chipSent && vContent.msgtype === "m.audio" && vContent.body === "voice-message.ogg" &&
         hasVoiceFlag && vInfo.mimetype === "audio/ogg" && Number(vInfo.duration) >= 1500 &&
@@ -915,7 +734,7 @@ export async function voice() {
       JSON.stringify({
         chipSent, msgtype: vContent.msgtype, body: vContent.body, voice: hasVoiceFlag,
         mime: vInfo.mimetype, duration: vInfo.duration, waveLen: waveform.length,
-        oggLen, oggHeaderOk, opusHeadOk, leakedChrome,
+        oggLen: ogg.length, oggHeaderOk, opusHeadOk, leakedChrome,
       }));
 
     // Existing audio playback (`x`) plays back our remuxed Ogg/Opus voice message cleanly.
@@ -939,19 +758,11 @@ export async function voice() {
         t: sentPlaying?.t?.toFixed(2), msTitle: sentPlaying?.msTitle, revoked: sentStopped?.oggRevoked,
       }));
 
-    // 7. Switching rooms while recording stops every MediaStreamTrack.
+    // Switching rooms while recording stops every MediaStreamTrack.
     const tracksBeforeSwitch = (await voiceState(deskPage)).trackCount;
     await deskPage.key("m", "KeyM", 77, 1);
     const recSwitch = await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording before room switch", 10000);
-    await deskPage.key("k", "KeyK", 75, 2);
-    await deskPage.type("test lounge");
-    await deskPage.waitFor(
-      (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("test lounge")),
-      "filtered Test Lounge",
-      10000,
-    );
-    await deskPage.key("Enter", "Enter", 13);
-    await deskPage.waitFor((t) => t.split("\n")[0].includes("Test Lounge"), "switched to Test Lounge", 10000);
+    await openRoomOn(deskPage, "Test Lounge");
     const afterSwitch = await waitVoice(
       deskPage,
       (s) => s.trackCount > tracksBeforeSwitch && s.allEnded,
@@ -961,7 +772,7 @@ export async function voice() {
       recSwitch && !!afterSwitch && afterSwitch.allEnded,
       JSON.stringify({ started: recSwitch, tracks: afterSwitch?.trackStates }));
 
-    // 7b. Finding 1 (HIGH) + 7(e): window blur while getUserMedia permission prompt is
+    // Window blur while getUserMedia permission prompt is
     // pending must NOT cancel the first recording; visibilitychange -> hidden stops it
     // cleanly and KEEPS the take as a draft chip.
     const tracksBeforeBlur = (await voiceState(deskPage)).trackCount;
@@ -999,7 +810,7 @@ export async function voice() {
       await deskPage.waitGone("✕", 4000);
     }
 
-    // 7c. Finding 2 (MEDIUM): pagehide (bfcache) releases mic tracks AND clears engine take (never stuck in Saving).
+    // pagehide (bfcache) releases mic tracks AND clears engine take (never stuck in Saving).
     const tracksBeforeHide = (await voiceState(deskPage)).trackCount;
     await deskPage.key("m", "KeyM", 77, 1);
     const recBeforeHide = await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording before pagehide", 10000);
@@ -1023,7 +834,7 @@ export async function voice() {
       recBeforeHide && !!afterPagehide && afterPagehide.allEnded && clearedAfterHide && recAfterRestore,
       JSON.stringify({ recBeforeHide, clearedAfterHide, recAfterRestore, tracks: afterPagehide?.trackStates }));
 
-    // 7d. Finding 3 + 7: 2 s stop failsafe salvages collected timeslice chunks when onstop never fires.
+    // 2 s stop failsafe salvages collected timeslice chunks when onstop never fires.
     const tracksBeforeFail = (await voiceState(deskPage)).trackCount;
     await deskPage.key("m", "KeyM", 77, 1);
     await deskPage.waitFor((t) => /● 0:0[1-9]/.test(t), "recording >= 1 s before failsafe", 10000);
@@ -1049,7 +860,7 @@ export async function voice() {
       await deskPage.waitGone("✕", 4000);
     }
 
-    // 7e. Finding 7: MediaRecorder.onerror tears down mic tracks and reports error cleanly.
+    // MediaRecorder.onerror tears down mic tracks and reports error cleanly.
     const tracksBeforeErr = (await voiceState(deskPage)).trackCount;
     await deskPage.key("m", "KeyM", 77, 1);
     await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording before onerror", 10000);
@@ -1063,7 +874,7 @@ export async function voice() {
       errToast && !!afterErr && afterErr.allEnded,
       JSON.stringify({ errToast, tracks: afterErr?.trackStates }));
 
-    // 7f. Finding 7: live size-cap abort stops mic tracks and reports too large.
+    // Live size-cap abort stops mic tracks and reports too large.
     const tracksBeforeCap = (await voiceState(deskPage)).trackCount;
     await deskPage.key("m", "KeyM", 77, 1);
     await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording before size cap", 10000);
@@ -1081,11 +892,11 @@ export async function voice() {
       capToast && !!afterCap && afterCap.allEnded,
       JSON.stringify({ capToast, tracks: afterCap?.trackStates }));
 
-    // 7g-pre (N1): spontaneous onstop awaiting arrayBuffer() followed by Stop (Alt-M)
+    // Spontaneous onstop awaiting arrayBuffer() followed by Stop (Alt-M)
     // must NOT reply Cancelled and lose the finished take.
     const tracksBeforeFin = (await voiceState(deskPage)).trackCount;
     await deskPage.key("m", "KeyM", 77, 1);
-    await deskPage.waitFor((t) => /● 0:0[1-9]/.test(t), "recording >= 1 s before N1 stop-in-finalize", 10000);
+    await deskPage.waitFor((t) => /● 0:0[1-9]/.test(t), "recording >= 1 s before the stop while it ends", 10000);
     await sleep(250);
     await deskPage.eval(`(() => {
       window.__mrVoice.holdNextArrayBuffer = true;
@@ -1117,7 +928,7 @@ export async function voice() {
       await deskPage.waitGone("✕", 4000);
     }
 
-    // 7h (7d): suspended AudioContext (Safari/iOS WebKit) never polls AnalyserNode and
+    // A suspended AudioContext (Safari/iOS WebKit) never polls AnalyserNode and
     // never triggers a false "Only silence was recorded" toast.
     await deskPage.eval(`(() => {
       window.__mrVoiceSuspReads = 0;
@@ -1162,7 +973,7 @@ export async function voice() {
       await deskPage.waitGone("✕", 4000);
     }
 
-    // 7g. Finding 7: logout while recording stops every mic track before reloading to login.
+    // Logout while recording stops every mic track before reloading to login.
     await deskPage.key("m", "KeyM", 77, 1);
     await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording before logout", 10000);
     await deskPage.eval(`(() => {
@@ -1182,7 +993,7 @@ export async function voice() {
       loggedOut && loginAgain && stoppedBeforeReload,
       JSON.stringify({ loggedOut, loginAgain, stoppedBeforeReload }));
 
-    // 8. Phone key bar (390x844, coarse pointer): "Rec" absent when OFF, appears when ON,
+    // Phone key bar (390x844, coarse pointer): "Rec" absent when OFF, appears when ON,
     // tap Rec starts recording and tap " ■ " stops it into a real draft chip (no Esc fallback!).
     await phonePage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
     await phonePage.size(390, 844, true);
@@ -1234,7 +1045,7 @@ export async function voice() {
         recorded: phoneRecorded, stopChipFound, phoneDraftChip, tracks: phoneAfter?.trackStates,
       }));
 
-    // 8b. H3: tapping phone key bar " ■ " stops active recording even while a modal (Palette) is open.
+    // Tapping phone key bar " ■ " stops active recording even while a modal (Palette) is open.
     const phoneDraftX = await phonePage.find("✕");
     if (phoneDraftX) {
       await phonePage.click(phoneDraftX[0], phoneDraftX[1]);
@@ -1270,13 +1081,6 @@ export async function voice() {
     await unsupPage.close().catch(() => {});
     await deskPage.close().catch(() => {});
     await phonePage.close().catch(() => {});
-    const bobToken = bobAuth?.access_token;
-    if (bobToken) {
-      if (roomId) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
-      }
-      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
-    }
+    await leaveAndLogOut(bobToken, [roomId]);
   }
 }

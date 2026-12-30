@@ -4,10 +4,14 @@
 
 import { LookedFor } from "../../looked-for.mjs";
 
-export const [pageUrl, debugPort, shotsArg, sessionUrl] = process.argv.slice(2);
+export const [pageUrl, , , sessionUrl] = process.argv.slice(2);
+const [, debugPort, shotsArg] = process.argv.slice(2);
 export const shots = shotsArg || "";
 export const fixturesDir = process.env.SMOKE_FIXTURES || "";
 export const downloadsDir = process.env.SMOKE_DOWNLOADS || "";
+// The address the test homeserver is reached at: the session page's own, which passes its
+// requests on. "" without a session page.
+export const homeserver = sessionUrl ? new URL(sessionUrl).origin : "";
 
 export const oauthHomeserver = process.env.SMOKE_OAUTH_HOMESERVER || "";
 
@@ -51,23 +55,29 @@ export function watch(what) {
   }, 480000);
   watchdog.unref();
 }
-watch("the check's start");
 
-// SMOKE_ONLY=<part[,part...]>: one or more comma-separated parts (plain, leftovers, old-logins, demo,
-// emoji-tap, gif-browser, touch, keybar, viewport, field, kb, desktop-typing, doctor, listeners, framed, scheme,
-// session, leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
-// download-memory, picture-metadata, video, emoji-web, voice, links, files, push, worker,
-// olm-unwedge, crash-note, browser-crash-safety, session-end, wake, phone-live, new-chat,
-// first-room, held-keys; opt-in oauth, store-race, store-race-ungated, wake-count, wake-again and
-// crash-note-panic).
+// SMOKE_ONLY=<part[,part...]>: some of the parts, by the names they have in smoke.mjs.
 const onlyList = process.env.SMOKE_ONLY
   ? process.env.SMOKE_ONLY.split(",").map((s) => s.trim()).filter(Boolean)
   : [];
 export const only = onlyList.length ? new Set(onlyList) : null;
-export const knownParts = new Set(["oauth", "crash-note-panic"]);
-export const part = (name) => {
+// Every part that this run was asked about: at its end, SMOKE_ONLY must have named no other.
+export const knownParts = new Set();
+// Whether a part runs: all of them do, or those that were named.
+export function part(name) {
   knownParts.add(name);
   const on = !only || only.has(name);
   if (on) watch(`the part "${name}"`);
   return on;
-};
+}
+// The same for a part that needs `what`: without it the part is skipped, and says so.
+export function partWith(what, has, name) {
+  const on = part(name);
+  if (on && !has) info(`${name} needs ${what}: skipped`);
+  return on && !!has;
+}
+// The same for a part that never runs by itself.
+export function partByName(name) {
+  knownParts.add(name);
+  return !!only && part(name);
+}
