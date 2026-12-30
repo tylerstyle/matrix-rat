@@ -282,6 +282,7 @@ impl App {
         self.push.reset_session();
         self.grant_restarted();
         self.qr_login_restarted();
+        self.queued.stop_waiting();
 
         let why = self.offline_or_demo_reason();
         if let Some(modal) = &mut self.modal {
