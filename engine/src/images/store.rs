@@ -436,6 +436,12 @@ impl ImageStore {
         self.previews.get(hash, size)
     }
 
+    /// Whether the picture waited in vain for another download to end ([`crate::matrix::BUSY_DOWNLOAD`],
+    /// in the browser). Then [`Self::request`] asks for it again once its pause is over.
+    pub(crate) fn is_put_off(&self, key: &str) -> bool {
+        self.busy_picture_retries.contains_key(key)
+    }
+
     /// Makes sure the picture is in the cache or on its way. Called for every picture
     /// on screen or near it.
     pub fn request(&mut self, info: &ImageInfo) {
@@ -455,6 +461,8 @@ impl ImageStore {
                         .is_some_and(|retry_at| retry_at.is_none_or(|at| Instant::now() >= at))
                     {
                         self.busy_picture_retries.remove(&info.key);
+                        // The line that says why becomes space for a picture again: lay out anew.
+                        self.layout_rev += 1;
                     } else {
                         return;
                     }

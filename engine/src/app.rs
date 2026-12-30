@@ -41,6 +41,8 @@ mod identity;
 mod input;
 #[cfg(any(test, feature = "fuzzing"))]
 mod inventory;
+#[cfg(test)]
+mod kept_rows;
 mod keybinds;
 mod keywords;
 #[cfg(test)]

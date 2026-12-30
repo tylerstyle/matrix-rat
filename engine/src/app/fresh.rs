@@ -1949,6 +1949,8 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "row_cache.anchor",
             "row_cache.colour_tries",
             "row_cache.emote_wants",
+            "row_cache.just_drawn",
+            "row_cache.key.direct",
             "row_cache.key.emotes",
             "row_cache.key.revealed",
             "row_cache.key.room",

@@ -3,6 +3,9 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+#[cfg(any(test, feature = "fuzzing"))]
+use ratatui::text::Span;
+
 use super::lay::{EmoteView, Lay, PreviewView};
 use super::memo;
 use super::place::Anchor;
@@ -36,6 +39,9 @@ pub(super) struct RowKey {
     pub(super) notes: u64,
     /// Changes when the room is found to continue an older one (see `Lay::way_back`).
     pub(super) way_back: bool,
+    /// Changes when the room becomes a chat with one person, or stops being one: who has read a message
+    /// is "read" there, not a name.
+    pub(super) direct: bool,
     /// The style of the dates beside the times, and today: changes at midnight.
     pub(super) dates: Dates,
     /// Whether messages of a few emoji are drawn big: the setting, and what can.
@@ -69,6 +75,7 @@ impl RowKey {
             emote_pictures: app.images.emote_rev(),
             notes: app.notes().rev,
             way_back: room.lineage.predecessor.is_some(),
+            direct: memo::one_person(room),
             dates: app.dates(),
             big: jumbo::Support::of(app),
         }
@@ -88,6 +95,7 @@ impl std::fmt::Debug for RowKey {
             .field("emote_pictures", &self.emote_pictures)
             .field("notes", &self.notes)
             .field("way_back", &self.way_back)
+            .field("direct", &self.direct)
             .field("dates", &self.dates)
             .field("big", &self.big)
             .finish_non_exhaustive()
@@ -114,6 +122,8 @@ pub struct RowCache {
     pub(super) colour_tries: u8,
     /// What was at the bottom of the view when it was last drawn scrolled up.
     pub(super) anchor: Option<Anchor>,
+    /// Whether the last frame drew them, until [`outdated_by_drawing`] was asked after it.
+    pub(super) just_drawn: bool,
 }
 
 impl RowCache {
@@ -146,6 +156,7 @@ impl std::fmt::Debug for RowCache {
             .field("colour_tries", &self.colour_tries)
             .field("memo", &self.memo)
             .field("anchor", &self.anchor)
+            .field("just_drawn", &self.just_drawn)
             .finish_non_exhaustive()
     }
 }
@@ -163,6 +174,35 @@ pub(super) fn current_rows(app: &mut App, open: usize, width: usize) -> RowCache
         .as_mut()
         .filter(|old| old.key.room == key.room)
         .and_then(|old| old.anchor.take());
+    let cache = lay_out(app, room, key, previous);
+    // Reading older messages (or paging forwards in a detached view): keep the
+    // same bottom row on screen when messages arrive below or change height.
+    let view = &mut app.timeline;
+    if let Some(anchor) = anchor
+        && (view.scroll > 0 || view.detached)
+        && let Some(scroll) = anchor.hold(&cache.rows, &room.messages, view.scroll)
+    {
+        view.scroll = scroll;
+    }
+    cache
+}
+
+/// Whether the rows that the last frame drew are of before already. What is drawn asks for pictures, ends
+/// the pauses of those that failed, and drops what was not used for long: each may change what the rows
+/// are laid out from, after they were. Only another frame shows it then. Asked once after every frame.
+/// Rows that were not drawn in it ask for nothing: the next one may not draw them either, and so on.
+pub(crate) fn outdated_by_drawing(app: &mut App) -> bool {
+    let drawn = |cache: &mut RowCache| std::mem::take(&mut cache.just_drawn);
+    if !app.row_cache.as_mut().is_some_and(drawn) {
+        return false;
+    }
+    let room = app.open_index().and_then(|open| app.rooms.get(open));
+    room.zip(app.row_cache.as_ref())
+        .is_some_and(|(room, kept)| RowKey::now(app, room, kept.key.width) != kept.key)
+}
+
+/// Lays `room` out as `key` has it. What is right still among the rows of `previous` is kept.
+fn lay_out(app: &App, room: &Room, key: RowKey, previous: Option<RowCache>) -> RowCache {
     let view = PreviewView {
         store: &app.previews,
         mode: app.link_previews,
@@ -174,7 +214,7 @@ pub(super) fn current_rows(app: &mut App, open: usize, width: usize) -> RowCache
         ignored: &app.ignored_users,
     };
     let lay = Lay::new(
-        width,
+        key.width,
         &app.theme,
         key.revealed,
         &app.images,
@@ -189,7 +229,7 @@ pub(super) fn current_rows(app: &mut App, open: usize, width: usize) -> RowCache
         current: &|message, kind, note| app.note_current(message, kind, note),
     };
     // Only the messages that changed are laid out again (see `memo`).
-    let cache = memo::lay_out(
+    memo::lay_out(
         room,
         &lay,
         &notes,
@@ -197,17 +237,50 @@ pub(super) fn current_rows(app: &mut App, open: usize, width: usize) -> RowCache
         app.read_markers,
         key,
         previous,
-    );
-    // Reading older messages (or paging forwards in a detached view): keep the
-    // same bottom row on screen when messages arrive below or change height.
-    let view = &mut app.timeline;
-    if let Some(anchor) = anchor
-        && (view.scroll > 0 || view.detached)
-        && let Some(scroll) = anchor.hold(&cache.rows, &room.messages, view.scroll)
-    {
-        view.scroll = scroll;
+    )
+}
+
+/// The first of the kept rows that is not what the open room would be laid out as now, though by their
+/// key they need not be laid out again: something that they depend on is missing in [`RowKey`], or
+/// changed without its number. The random runs of the whole app ask for it after every step.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn outdated_row(app: &App) -> Option<usize> {
+    let kept = app.row_cache.as_ref()?;
+    let room = app.rooms.get(app.open_index()?)?;
+    let key = RowKey::now(app, room, kept.key.width);
+    if key != kept.key || room.is_pending() {
+        return None;
     }
-    cache
+    let fresh = lay_out(app, room, key, None);
+    let (rows, now) = (&kept.rows, &fresh.rows);
+    // Code that was left without colours for lack of time may have them by now. Nothing else may differ.
+    let same = |row: usize| match (rows.get(row), now.get(row)) {
+        (Some(old), Some(new)) => {
+            let cut_short = kept.memo.cut_short(old.source) || fresh.memo.cut_short(new.source);
+            old == new || (cut_short && without_colours(old) == without_colours(new))
+        }
+        (old, new) => old.is_none() && new.is_none(),
+    };
+    let asks = |cache: &RowCache| (cache.wants.clone(), cache.emote_wants.clone());
+    (0..rows.len().max(now.len()))
+        .find(|&row| !same(row))
+        .or_else(|| (asks(kept) != asks(&fresh)).then_some(rows.len()))
+}
+
+/// `row` with what it says in one piece: colours divide a line of code, and change nothing else of it.
+#[cfg(any(test, feature = "fuzzing"))]
+fn without_colours(row: &Row) -> Row {
+    let mut plain = row.clone();
+    plain.line.spans = vec![Span::raw(row.line.to_string())];
+    plain
+}
+
+/// The rows that are kept, as a test compares them.
+#[cfg(test)]
+pub(crate) fn kept_rows(app: &App) -> Vec<String> {
+    let rows = app.row_cache.iter().flat_map(|cache| &cache.rows);
+    rows.map(|row| format!("{:?} {:?} {:?}", row.line, row.image, row.big))
+        .collect()
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -219,6 +292,7 @@ crate::app::fresh::fields!(RowCache {
     memo,
     colour_tries,
     anchor,
+    just_drawn,
 });
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -234,6 +308,10 @@ crate::app::fresh::fields!(RowKey {
     emote_pictures,
     notes,
     way_back,
+    direct,
     dates,
     big,
 });
+
+#[cfg(test)]
+mod tests;
