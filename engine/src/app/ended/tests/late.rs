@@ -114,6 +114,9 @@ fn a_worker_that_starts_again_makes_no_second_notice() {
         app.on_tick();
         app.is_seen();
     }
+    // (A third one cannot read its store, and says that there is nothing.)
+    app.on_matrix(MatrixEvent::CaughtUp);
+    app.on_matrix(MatrixEvent::NothingWaited);
     app.help_open = false;
     let told = is_told(&mut app, &mut commands);
     let words = "Still waiting when the session ended, and not sent: 1 file, 1 change, 2 votes.";
