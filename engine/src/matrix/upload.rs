@@ -45,7 +45,7 @@ pub(super) use ready::{blurhash_text, caption_content, prepare};
 /// How long sending waits to learn the server's size limit before going without.
 const LIMIT_WAIT: Duration = Duration::from_secs(5);
 const LIMIT_RETRY: Duration = Duration::from_secs(60);
-/// How long quitting waits for files already handed to `Uploads::send` to reach the
+/// How long quitting waits for files already handed to [`Uploads::batch`] to reach the
 /// SDK's send queue before giving up on them.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 

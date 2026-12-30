@@ -19,7 +19,7 @@
 //!    target), and the link itself is remembered ([`LinkAliases`]) so a later path under
 //!    the same link is checked against its target's key without touching the disk.
 //! 3. [`run_user_path_read_progress`]: bounded detached-thread execution for the Matrix
-//!    worker's user-path reads (`matrix/upload.rs` and `matrix/people/own_profile.rs`),
+//!    worker's user-path reads (`matrix/upload/batch.rs` and `matrix/people/own_profile.rs`),
 //!    separating a short open/metadata hang timeout (the only phase that marks a mount hung) from a
 //!    progress-based chunk-read idle bound and decode bound so slow-but-moving reads of
 //!    large files on healthy network mounts succeed. A read the waiter gave up on is
