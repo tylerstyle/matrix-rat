@@ -36,6 +36,9 @@ pub(super) struct RowKey {
     pub(super) notes: u64,
     /// Changes when the room is found to continue an older one (see `Lay::way_back`).
     pub(super) way_back: bool,
+    /// Changes when the room becomes a chat with one person, or stops being one: who has read a message
+    /// is "read" there, not a name.
+    pub(super) direct: bool,
     /// The style of the dates beside the times, and today: changes at midnight.
     pub(super) dates: Dates,
     /// Whether messages of a few emoji are drawn big: the setting, and what can.
@@ -69,6 +72,7 @@ impl RowKey {
             emote_pictures: app.images.emote_rev(),
             notes: app.notes().rev,
             way_back: room.lineage.predecessor.is_some(),
+            direct: memo::one_person(room),
             dates: app.dates(),
             big: jumbo::Support::of(app),
         }
@@ -88,6 +92,7 @@ impl std::fmt::Debug for RowKey {
             .field("emote_pictures", &self.emote_pictures)
             .field("notes", &self.notes)
             .field("way_back", &self.way_back)
+            .field("direct", &self.direct)
             .field("dates", &self.dates)
             .field("big", &self.big)
             .finish_non_exhaustive()
@@ -234,6 +239,7 @@ crate::app::fresh::fields!(RowKey {
     emote_pictures,
     notes,
     way_back,
+    direct,
     dates,
     big,
 });
