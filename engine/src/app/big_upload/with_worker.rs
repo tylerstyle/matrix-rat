@@ -31,7 +31,7 @@ pub(super) struct ReadNow {
 }
 
 /// One file of a [`ReadNow`].
-struct FileOut {
+pub(super) struct FileOut {
     /// Its place in the send, and in the order of all.
     pub(super) at: usize,
     pub(super) order: u64,

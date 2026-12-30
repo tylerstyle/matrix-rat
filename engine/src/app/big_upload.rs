@@ -61,7 +61,7 @@ pub(crate) struct BigUploads {
     /// send is answered by then.
     asked: Vec<Asked>,
     /// Known from a restart of the connection until the rooms of the next session come: what
-    /// that found noted is told of before them ([`App::on_big_uploads_interrupted`]).
+    /// that found noted is told of before them (`App::on_big_uploads_interrupted`, in `noted.rs`).
     not_lost: Vec<NotLost>,
     /// Uploads numbered so far; kept by `clear`, so an answer from before a logout is
     /// never taken for one of the next session.
@@ -295,7 +295,7 @@ enum Phase {
     },
     /// Why not, in a few words (maybe the server's).
     Failed(String),
-    /// The session ended in the middle of handing over its message ([`BigUploadState::Unsure`]).
+    /// The session ended in the middle of handing over its message (`BigUploadState::Unsure`).
     /// It can be tried again as a failed one, once the user has looked.
     Unsure,
     /// Cancelled: no longer shown, waiting for the worker to say whether its message had
