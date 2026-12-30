@@ -206,7 +206,9 @@ mod tests {
         for run in &mut wrong {
             run.push_str(&format!(
                 " opens its window by a number past the end of `WINDOWS`, which changes with the \
-                 next window. Take {} from its first byte until it is not greater than that",
+                 next window. Take the length of the list from its first byte until it is not \
+                 greater than that: the length as the run was found, which may have been less than \
+                 the {} of today. The name of the case tells whether it is the right window",
                 WINDOWS.len()
             ));
         }
