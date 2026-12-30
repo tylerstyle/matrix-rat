@@ -1242,7 +1242,7 @@ impl Worker {
         )
         .telling(keeper.outbox(), client);
         let late_devices =
-            late_devices::LateDevices::new(active.crypto.clone(), self.fenced.clone());
+            late_devices::LateDevices::new(active.crypto.clone(), self.fence_is_up.subscribe());
         // What does not go through the send queue asks here before it goes out.
         let door = direct::Door::new(
             keeper.outbox(),

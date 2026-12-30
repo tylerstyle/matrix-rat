@@ -388,11 +388,11 @@ impl Door {
         };
         // Both at once, as for the queues.
         let for_members = late_devices::ANSWER.min(until.saturating_duration_since(Instant::now()));
-        let (looked, ()) = futures::join!(
+        let (looked, asked) = futures::join!(
             self.see_to_the_members(room, number, blind, for_members),
             self.ask_for_devices(room, until),
         );
-        looked
+        looked.and(asked)
     }
 
     /// Waits until it is known again who is in which room, for as long as the queues wait for that
@@ -421,15 +421,16 @@ impl Door {
 
     /// Asks for the devices of the people in `room`, until `until` at the latest, unless the
     /// server told of them in this outage already. (Without an answer they are asked for again
-    /// before the next message. But if the server was silent, nobody waits for it any more.)
-    async fn ask_for_devices(&self, room: &Room, until: Instant) {
+    /// before the next message. But if the server was silent, nobody waits for it any more.) Says so if
+    /// the write fence has cut that short: whoever wants to know has to ask again.
+    async fn ask_for_devices(&self, room: &Room, until: Instant) -> Result<(), Blocked> {
         let session = self.0.outbox.session();
         let (outage, is_waited_for) = {
             let session = session.borrow();
             (session.outage(), session.waits_for_devices())
         };
         if !is_waited_for || self.with_told(outage, |rooms| rooms.contains(room.room_id())) {
-            return;
+            return Ok(());
         }
         let id = room.room_id().to_owned();
         match self.0.late_devices.ask_room(room, until).await {
@@ -444,7 +445,9 @@ impl Door {
                 answer: Devices::Silent,
             }),
             Devices::Known | Devices::LeftOut | Devices::NoNetwork => {}
+            Devices::Fenced => return Err(Blocked::Fenced),
         }
+        Ok(())
     }
 
     /// The rooms of which the server told the devices in `outage`.

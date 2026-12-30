@@ -291,6 +291,46 @@ fn a_question_that_did_not_get_out_is_asked_again_after_the_outage() {
     assert_eq!(world.asked_for_devices().len(), 1);
 }
 
+/// Its answer is not kept, so the devices are not known, and it is not the server's fault. Nobody asks
+/// before the fence is down.
+#[test]
+fn a_question_that_the_write_fence_cut_short_is_asked_again_once_it_is_down() {
+    for up_for in [Duration::ZERO, ANSWER * 2] {
+        let mut world = after_an_outage();
+        let (number, rooms) = world.asked_for_devices().remove(0);
+        world.fenced = !up_for.is_zero();
+        world.hear(Input::Devices {
+            number,
+            rooms: rooms.clone(),
+            answer: Devices::Fenced,
+        });
+        if world.fenced {
+            world.wait(up_for);
+            assert_eq!(world.asked, []);
+            world.fenced = false;
+            world.turn();
+        }
+        assert_eq!(world.says(), "people");
+        assert_eq!(world.asked_for_devices(), [(number, rooms)]);
+        assert!(world.rules.session.waits_for_devices());
+    }
+}
+
+/// One room may have been answered by then.
+#[test]
+fn a_question_that_was_cut_short_takes_back_no_answer() {
+    let mut world = after_an_outage();
+    let (number, rooms) = world.asked_for_devices().remove(0);
+    for answer in [Devices::Known, Devices::Fenced] {
+        world.hear(Input::Devices {
+            number,
+            rooms: rooms.clone(),
+            answer,
+        });
+        assert!(world.is_on(&here()), "{answer:?}");
+    }
+}
+
 /// A thousand people are asked for at once, and no more.
 #[test]
 fn a_room_that_was_left_out_goes_on_without_an_answer() {

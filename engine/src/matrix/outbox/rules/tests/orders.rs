@@ -400,7 +400,8 @@ impl Play {
                     Devices::LeftOut,
                     Devices::NoNetwork,
                     Devices::Silent,
-                ][self.dice.below(6)];
+                    Devices::Fenced,
+                ][self.dice.below(7)];
                 let rooms = if self.dice.one_in(4) {
                     self.dice.some_of(&rooms)
                 } else {

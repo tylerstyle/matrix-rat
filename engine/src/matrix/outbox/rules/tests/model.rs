@@ -94,6 +94,19 @@ enum People {
     Members,
 }
 
+/// How a question for people ended in a room.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Where in the history, and whether the answer lasts.
+    Answered(usize, bool),
+    /// It is still under way.
+    NotYet,
+    /// Nobody answered it.
+    Silent,
+    /// The write fence cut it short, and it is as if it had not been asked.
+    CutShort,
+}
+
 impl Model {
     pub(super) fn new(now: Instant) -> Self {
         Self {
@@ -435,15 +448,14 @@ impl Model {
             })
     }
 
-    /// How the question at `asked` ended for `room` by `now`: where in the history, and whether the
-    /// answer lasts. `Err`: it is still under way, or nobody answered it (`true`).
+    /// How the question at `asked` ended for `room` by `now`.
     fn end_of(
         &self,
         room: &RoomId,
         people: People,
         (asked, asked_at, number): (usize, Instant, u64),
         now: Instant,
-    ) -> Result<(usize, bool), bool> {
+    ) -> End {
         let mut no_network = false;
         let mut end = self.history.len();
         for (index, at, event) in self.events().skip(asked + 1) {
@@ -460,24 +472,25 @@ impl Model {
                     rooms,
                     answer,
                 }) if people == People::Devices && is_it(number, rooms) => match answer {
-                    Devices::Known => return Ok((index, true)),
-                    Devices::LeftOut | Devices::Silent => return Ok((index, false)),
+                    Devices::Known => return End::Answered(index, true),
+                    Devices::LeftOut | Devices::Silent => return End::Answered(index, false),
                     Devices::NoNetwork => no_network = true,
+                    Devices::Fenced => return End::CutShort,
                 },
                 Event::Heard(Input::Members { number, rooms })
                     if people == People::Members && is_it(number, rooms) =>
                 {
-                    return Ok((index, true));
+                    return End::Answered(index, true);
                 }
                 _ => {}
             }
         }
         if now < asked_at + ANSWER {
-            Err(false)
+            End::NotYet
         } else if no_network {
-            Ok((end, false))
+            End::Answered(end, false)
         } else {
-            Err(true)
+            End::Silent
         }
     }
 
@@ -493,7 +506,7 @@ impl Model {
                     let mut meanwhile = self.events().skip(asked);
                     let is_gone = meanwhile
                         .any(|(_, later, event)| later < at + ANSWER && event.is_end_of(room));
-                    !is_gone && self.end_of(room, People::Devices, (asked, at, number), now) == Err(true)
+                    !is_gone && self.end_of(room, People::Devices, (asked, at, number), now) == End::Silent
                 })
         })
     }
@@ -530,16 +543,17 @@ impl Model {
                 continue;
             }
             let (end, lasts) = match self.end_of(room, people, (asked, at, number), now) {
-                Ok(end) => end,
-                Err(true) => {
+                End::Answered(end, lasts) => (end, lasts),
+                End::Silent => {
                     let is_later = |(_, later, _): &(usize, Instant, &Event)| *later >= at + ANSWER;
                     let end = self.events().find(is_later);
                     (end.map_or(self.history.len(), |(index, ..)| index), false)
                 }
-                Err(false) => {
+                End::NotYet => {
                     is_under_way = true;
                     continue;
                 }
+                End::CutShort => continue,
             };
             // It counts for as long as somebody would tell of a change. Without that, for the messages
             // that go now, and those that wait for it: until the room is switched off or comes to rest.

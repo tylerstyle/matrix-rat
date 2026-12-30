@@ -123,6 +123,11 @@ impl Need {
         }
     }
 
+    /// The question `number` was given up, and has said nothing: it is as if it had not been asked.
+    pub(super) fn was_cut_short(&mut self, number: u64) {
+        self.asked.take_if(|asked| asked.number == number);
+    }
+
     /// The question `number` did not get out. It is not asked again before its time is up or the
     /// number rises: without a network it would fail again at once, and again.
     pub(super) fn has_no_network(&mut self, number: u64) {

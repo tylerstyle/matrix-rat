@@ -208,6 +208,8 @@ impl Rules {
                         Devices::Known => room.devices.answered(number),
                         Devices::LeftOut | Devices::Silent => room.devices.left_out(number),
                         Devices::NoNetwork => room.devices.has_no_network(number),
+                        // (While the fence is up nobody asks, so that cannot go round.)
+                        Devices::Fenced => room.devices.was_cut_short(number),
                     }
                 }
             }
