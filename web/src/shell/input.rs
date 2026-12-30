@@ -16,11 +16,10 @@ impl Shell {
         &self.field
     }
 
-    /// What a finger comes down on at grid cell `(col, row)`.
-    pub(crate) fn touched_at(&self, col: u16, row: u16) -> Touched {
-        self.app
-            .try_borrow()
-            .map_or(Touched::NoRoom, |app| app.touched_at(col, row))
+    /// What a finger comes down on at grid cell `(col, row)`. `None` while the app cannot say.
+    pub(crate) fn touched_at(&self, col: u16, row: u16) -> Option<Touched> {
+        let app = self.app.try_borrow().ok()?;
+        Some(app.touched_at(col, row))
     }
 
     /// Whether grid cell `(col, row)` sits on a text input or the composer pane.

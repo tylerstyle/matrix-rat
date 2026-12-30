@@ -62,8 +62,8 @@ pub(crate) static STOPPED: AtomicBool = AtomicBool::new(false);
 /// Something that happened, for the app.
 pub(crate) enum Work {
     Input(InputEvent),
-    /// The click that a touch became, with what the finger had come down on.
-    Touch(MouseEvent, Touched),
+    /// The click that a touch became, with what the finger had come down on, if that is known.
+    Touch(MouseEvent, Option<Touched>),
     /// Mirrors a non-collapsed DOM selection (or clears it) in the focused composer.
     ComposerSelection(Option<(usize, usize)>),
     /// The shell's native text control lost DOM focus: clear active room-filter focus

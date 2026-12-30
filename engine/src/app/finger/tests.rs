@@ -5,15 +5,17 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::super::samples::room;
 use super::super::*;
 use super::Touched;
-use crate::input::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
 use crate::menu::Target;
+use crate::rowguard::JUST_CHANGED;
 use crate::ui;
+use crate::ui::hit::HitId;
 
 /// A finger on the screen: where it came down, and on what.
 struct Finger {
     at: (u16, u16),
-    touched: Touched,
+    touched: Option<Touched>,
 }
 
 struct Seat {
@@ -67,10 +69,12 @@ impl Seat {
         let place = self.app.hits.rect_of(on).expect("it is drawn");
         let at = (place.x + place.width / 2, place.y);
         assert_eq!(self.app.hits.at(at.0, at.1), Some(on));
-        Finger {
-            at,
-            touched: self.app.touched_at(at.0, at.1),
-        }
+        self.down_at(at)
+    }
+
+    fn down_at(&self, at: (u16, u16)) -> Finger {
+        let touched = Some(self.app.touched_at(at.0, at.1));
+        Finger { at, touched }
     }
 
     fn down_on_room(&self, name: &str) -> Finger {
@@ -215,7 +219,7 @@ fn a_tap_in_the_rooms_bar_opens_the_room_that_the_finger_came_down_on() {
     seat.app.open_room(seat.at("Alpha"));
     seat.draw();
     let finger = seat.down(HitId::BarRoom(seat.at("Beta")));
-    assert_eq!(finger.touched, Touched::BarRoom("!Beta".into()));
+    assert_eq!(finger.touched, Some(Touched::BarRoom("!Beta".into())));
     seat.rooms(&["Delta", "Beta", "Gamma", "Alpha"]);
     seat.draw();
     assert_eq!(seat.under(&finger), Some("Delta"));
@@ -231,11 +235,8 @@ fn a_tap_beside_the_rooms_opens_none_that_has_come_there() {
     seat.draw();
     let below = seat.down_on_room("Beta").at;
     let at = (below.0, below.1 + 1);
-    let finger = Finger {
-        at,
-        touched: seat.app.touched_at(at.0, at.1),
-    };
-    assert_eq!(finger.touched, Touched::NoRoom);
+    let finger = seat.down_at(at);
+    assert_eq!(finger.touched, Some(Touched::Else));
     seat.rooms(&["Gamma", "Alpha", "Beta"]);
     seat.draw();
     assert_eq!(seat.under(&finger), Some("Beta"));
@@ -256,17 +257,120 @@ fn a_tap_beside_the_rooms_does_what_it_did() {
     assert!(seat.app.sidebar.filter_active);
 }
 
-/// A window that came up under the finger covers the room: nothing is opened behind it, and
-/// nothing is pressed in it either.
+/// Where the page could not ask what is there, the room at the place is opened, as by a mouse.
 #[test]
-fn a_tap_on_a_room_does_nothing_to_a_window_that_has_come_over_it() {
+fn a_tap_of_which_nothing_is_known_opens_what_is_there() {
     let mut seat = Seat::new(&ROOMS);
-    let finger = seat.down_on_room("Beta");
-    seat.app.perform(Action::OpenSettings);
+    let mut finger = seat.down_on_room("Beta");
+    finger.touched = None;
+    seat.rooms(&["Delta", "Alpha", "Beta", "Gamma"]);
     seat.draw();
     seat.tap(&finger);
-    assert!(matches!(seat.app.modal, Some(Modal::Settings(_))));
-    assert_eq!(seat.open(), None);
+    assert_eq!(seat.open(), Some("Alpha"));
+}
+
+/// Something else has come over the room: nothing is opened behind it, nothing is pressed in it,
+/// it is not closed, and nobody is told that a list has changed.
+#[test]
+fn a_touch_on_a_room_does_nothing_to_what_has_come_over_it() {
+    type Cover = fn(&mut Seat);
+    let window: Cover = |seat| seat.app.perform(Action::OpenPalette);
+    let menu: Cover = |seat| {
+        let mut above = seat.down_on_room("Alpha");
+        above.touched = None;
+        seat.click(&above, MouseButton::Right);
+    };
+    for (what, cover) in [("window", window), ("menu", menu)] {
+        for button in [MouseButton::Left, MouseButton::Right] {
+            let mut seat = Seat::new(&ROOMS);
+            let finger = seat.down_on_room("Beta");
+            cover(&mut seat);
+            seat.draw();
+            assert_eq!(seat.under(&finger), None, "{what}");
+            let before = seat.terminal.backend().to_string();
+            // The rows of the window change, and are not drawn yet.
+            if let Some(Modal::Palette(palette)) = &mut seat.app.modal {
+                palette.filtered.reverse();
+            }
+            seat.click(&finger, button);
+            assert_eq!((seat.open(), seat.toast()), (None, None), "{what}");
+            if let Some(Modal::Palette(palette)) = &mut seat.app.modal {
+                palette.filtered.reverse();
+            }
+            seat.draw();
+            assert_eq!(seat.terminal.backend().to_string(), before, "{what}");
+        }
+    }
+
+    // (A click that is no touch is told.)
+    let mut seat = Seat::new(&ROOMS);
+    seat.app.perform(Action::OpenPalette);
+    seat.draw();
+    let entry = seat.app.hits.rect_of(HitId::Palette(0)).unwrap();
+    if let Some(Modal::Palette(palette)) = &mut seat.app.modal {
+        palette.filtered.reverse();
+    }
+    let mut finger = seat.down_at((entry.x, entry.y));
+    finger.touched = None;
+    seat.tap(&finger);
+    assert_eq!(seat.toast(), Some(JUST_CHANGED));
+}
+
+/// On a phone a chat takes the place of the room list, and the rooms bar goes with the chat: what
+/// is there then has nothing to do with the room that the finger was put on.
+#[test]
+fn a_touch_on_a_room_does_nothing_once_its_list_has_gone() {
+    for button in [MouseButton::Left, MouseButton::Right] {
+        let mut seat = Seat::new(&ROOMS);
+        let finger = seat.down_on_room("Beta");
+        seat.app.open_room(seat.at("Alpha"));
+        seat.draw();
+        seat.click(&finger, button);
+        assert_eq!((seat.open(), seat.toast()), (Some("Alpha"), None));
+        assert!(seat.app.modal.is_none());
+
+        let mut seat = Seat::new(&ROOMS);
+        seat.app.rooms_bar = true;
+        seat.app.open_room(seat.at("Alpha"));
+        seat.draw();
+        let finger = seat.down(HitId::BarRoom(seat.at("Beta")));
+        seat.app.close_chat();
+        seat.draw();
+        seat.click(&finger, button);
+        assert_eq!((seat.open(), seat.toast()), (None, None));
+        assert!(seat.app.modal.is_none());
+    }
+}
+
+/// The message box may come under a finger, and the key bar: Send would send what is written there,
+/// and so would Enter.
+#[test]
+fn send_and_the_bars_keys_are_known_and_only_a_finger_put_on_them_presses_them() {
+    let mut seat = Seat::new(&ROOMS);
+    seat.app.set_platform(crate::platform::Platform::Browser);
+    seat.app.set_key_bar(true);
+    seat.app.open_room(seat.at("Alpha"));
+    seat.app.composer.set_text("not finished yet");
+    seat.draw();
+    let enter = HitId::KeyBar(crate::keybar::BarKey::Enter);
+    let send = seat.down(HitId::ComposerSend);
+    let key = seat.down(enter);
+    assert_eq!(send.touched, Some(Touched::Send));
+    assert_eq!(key.touched, Some(Touched::Key));
+    for at in [send.at, key.at] {
+        for touched in [Touched::Else, Touched::Room("!Beta".into())] {
+            let touched = Some(touched);
+            seat.tap(&Finger { at, touched });
+            assert_eq!(seat.app.composer.text(), "not finished yet", "{at:?}");
+            assert_eq!(seat.open(), Some("Alpha"));
+        }
+    }
+    // (So it would be.)
+    seat.tap(&Finger {
+        at: send.at,
+        touched: None,
+    });
+    assert_eq!(seat.app.composer.text(), "");
 }
 
 /// Which room it is stays out of the logs.
@@ -275,7 +379,9 @@ fn what_a_finger_touched_is_not_printed() {
     let touched = [
         Touched::Room("!secret:example.org".into()),
         Touched::BarRoom("!secret:example.org".into()),
-        Touched::NoRoom,
+        Touched::Key,
+        Touched::Send,
+        Touched::Else,
     ];
-    assert_eq!(format!("{touched:?}"), "[Room, BarRoom, NoRoom]");
+    assert_eq!(format!("{touched:?}"), "[Room, BarRoom, Key, Send, Else]");
 }

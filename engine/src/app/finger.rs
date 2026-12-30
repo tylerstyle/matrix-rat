@@ -1,16 +1,21 @@
-//! A finger means the room it came down on.
+//! A finger means what it came down on.
 //!
 //! In the browser a tap is one only as the finger leaves, and a long press only half a second after
 //! it came. Until then the room list may have been drawn anew several times with its rooms at other
 //! places, and what lies under the finger by now is a room that nobody aimed at. So the page asks
 //! what is there as the finger comes down ([`App::touched_at`]), and says it with the click it makes
-//! of the touch ([`App::on_touch`]): that goes to the same room, wherever it stands by then. (A
-//! mouse, a pen and a terminal click as the button goes down. What changes between a frame and that
-//! moment is followed in [`super::drawn`].)
+//! of the touch ([`App::on_touch`]): that goes to the same room, wherever it stands by then, as long
+//! as the room list is what lies there. (A mouse, a pen and a terminal click as the button goes
+//! down. What changes between a frame and that moment is followed in [`super::drawn`].)
+//!
+//! The keys of the key bar and Send the page presses itself: only for a finger that came down on them.
 
 use std::fmt;
 
+use ratatui::layout::Rect;
+
 use super::App;
+use crate::action::{Action, Pane};
 use crate::input::{InputEvent, MouseEvent};
 use crate::ui::hit::HitId;
 
@@ -21,8 +26,18 @@ pub enum Touched {
     Room(String),
     /// A room of the rooms bar, by its id.
     BarRoom(String),
+    /// A key of the key bar.
+    Key,
+    /// Send beside the message box.
+    Send,
     /// Anything else, or nothing.
-    NoRoom,
+    Else,
+}
+
+impl Touched {
+    pub fn is_room(&self) -> bool {
+        matches!(self, Self::Room(_) | Self::BarRoom(_))
+    }
 }
 
 /// Never prints which room it is.
@@ -31,10 +46,16 @@ impl fmt::Debug for Touched {
         f.write_str(match self {
             Self::Room(_) => "Room",
             Self::BarRoom(_) => "BarRoom",
-            Self::NoRoom => "NoRoom",
+            Self::Key => "Key",
+            Self::Send => "Send",
+            Self::Else => "Else",
         })
     }
 }
+
+/// The finger came down on something else than what is there now: the touch does nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct NotMeant;
 
 impl App {
     /// What a finger comes down on at this place.
@@ -45,33 +66,68 @@ impl App {
             id(at).map(Touched::Room)
         } else if let Some(HitId::BarRoom(at)) = hit {
             id(at).map(Touched::BarRoom)
+        } else if let Some(HitId::KeyBar(_)) = hit {
+            Some(Touched::Key)
+        } else if hit == Some(HitId::ComposerSend) {
+            Some(Touched::Send)
         } else {
             None
         };
-        touched.unwrap_or(Touched::NoRoom)
+        touched.unwrap_or(Touched::Else)
     }
 
-    /// A click that a touch became, which had begun on `touched`.
-    pub fn on_touch(&mut self, mouse: MouseEvent, touched: Touched) {
-        self.touched = Some(touched);
+    /// A click that a touch became, which had begun on `touched`. Where that is not known, the
+    /// click is for what is at its place now, as every other one.
+    pub fn on_touch(&mut self, mouse: MouseEvent, touched: Option<Touched>) {
+        self.touched = touched;
         self.on_event(InputEvent::Mouse(mouse));
         self.touched = None;
     }
 
     /// What `mouse` is for, with `hit` at its place now. A finger that came down on a room means
-    /// that one: nothing at all if it is gone from the list, or if a window has come over it. And one
-    /// that came down elsewhere means no room that has come under it since.
-    pub(super) fn is_meant_for(&self, mouse: &MouseEvent, hit: Option<HitId>) -> Option<HitId> {
+    /// that one, as long as the room list or the rooms bar is still what lies there: not if a window
+    /// has come over it or a chat has taken its place, nor if the room is gone. And one that came
+    /// down elsewhere means no room that has come under it since, nor Send or a key of the bar.
+    pub(super) fn is_meant_for(
+        &self,
+        mouse: &MouseEvent,
+        hit: Option<HitId>,
+    ) -> Result<Option<HitId>, NotMeant> {
         let at = |id: &str| self.rooms.iter().position(|room| room.id == id);
-        let now = match self.touched.as_ref() {
-            None => return hit,
-            Some(Touched::NoRoom) => {
-                return hit.filter(|hit| !matches!(hit, HitId::Room(_) | HitId::BarRoom(_)));
+        let now = match &self.touched {
+            None => return Ok(hit),
+            Some(Touched::Room(id)) => {
+                let is_list = matches!(hit, Some(HitId::Room(_) | HitId::Pane(Pane::Sidebar)));
+                at(id).filter(|_| is_list).map(HitId::Room)
             }
-            Some(Touched::Room(id)) => at(id).map(HitId::Room),
-            Some(Touched::BarRoom(id)) => at(id).map(HitId::BarRoom),
+            Some(Touched::BarRoom(id)) => {
+                let is_bar = self.is_rooms_bar(mouse.row, hit);
+                at(id).filter(|_| is_bar).map(HitId::BarRoom)
+            }
+            Some(Touched::Key | Touched::Send | Touched::Else) => {
+                let has_come = matches!(
+                    hit,
+                    Some(
+                        HitId::Room(_) | HitId::BarRoom(_) | HitId::KeyBar(_) | HitId::ComposerSend
+                    )
+                );
+                if !has_come {
+                    return Ok(hit);
+                }
+                None
+            }
         };
-        now.filter(|_| !self.hits.is_covered(mouse.column, mouse.row))
+        now.map(Some).ok_or(NotMeant)
+    }
+
+    /// Whether the rooms bar is drawn in this row, with nothing over it where `hit` is. (Between
+    /// and behind its rooms there may be nothing.)
+    fn is_rooms_bar(&self, row: u16, hit: Option<HitId>) -> bool {
+        let is_room = |(at, id): &(Rect, HitId)| matches!(id, HitId::BarRoom(_)) && at.y == row;
+        matches!(
+            hit,
+            None | Some(HitId::BarRoom(_) | HitId::Do(Action::CloseChat))
+        ) && self.hits.entries().iter().any(is_room)
     }
 }
 

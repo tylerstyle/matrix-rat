@@ -219,13 +219,15 @@ export async function touch() {
   await sleep(120);
   const before = await page.text();
   const held = await page.find(" design", 0, 25);
-  let during = "";
+  let during = before;
   if (held) {
     const at = { x: held[0] + g.cellW * 2, y: held[1], id: 8 };
     await page.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [at] });
     await page.type("de");
-    await sleep(100);
-    during = await page.text();
+    for (let i = 0; i < 15 && lineOf(during, " design") === lineOf(before, " design"); i++) {
+      await sleep(15);
+      during = await page.text();
+    }
     await page.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   }
   const [stood, stands] = [lineOf(before, " design"), lineOf(during, " design")];
