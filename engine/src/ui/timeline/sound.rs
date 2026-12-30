@@ -6,7 +6,7 @@ use ratatui::text::Line;
 use super::row::{AudioPart, INDENT, put_dot};
 use crate::images::ImageStore;
 use crate::model::Message;
-use crate::rich::Rich;
+use crate::rich::{Rich, WrappedRow};
 use crate::theme::Theme;
 
 /// What a row of the sound's message shows while it loads or plays, in `width`
@@ -58,9 +58,55 @@ pub(super) fn sound_row(
     out
 }
 
+/// Which rows of a voice or audio message change while it loads or plays: those of the first line of
+/// its text, and those of its waveform.
+pub(super) struct SoundRows {
+    /// How many rows the first line takes.
+    head: u16,
+    /// The first row of the waveform, if it has one.
+    wave: Option<usize>,
+}
+
+impl SoundRows {
+    /// `None` for any other message. `wrapped`: the rows of its text.
+    pub(super) fn of(message: &Message, rich: &Rich, wrapped: &[WrappedRow]) -> Option<Self> {
+        let waveform = sound_rows(message, rich)?;
+        Some(Self {
+            head: wrapped.iter().filter(|row| row.line == 0).count() as u16,
+            wave: waveform
+                .then(|| wrapped.iter().position(|row| row.line == 1))
+                .flatten(),
+        })
+    }
+
+    /// What of the sound row `n` of the text shows, which is of its line `line`.
+    pub(super) fn part(&self, n: usize, line: usize) -> Option<AudioPart> {
+        let head = AudioPart {
+            head: true,
+            first: n == 0,
+            nth: n as u16,
+            of: self.head,
+            // Both are set by who puts them there (see `receipts` and `put_dot`).
+            marker: 0,
+            dot: false,
+        };
+        match (line, self.wave) {
+            (0, _) => Some(head),
+            (1, Some(first)) => Some(AudioPart {
+                head: false,
+                first: n == first,
+                nth: 0,
+                of: 1,
+                ..head
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// For a voice or audio message that can be played here: whether the second line of its
 /// text is its waveform (as `matrix::convert` writes it). `None` for any other message.
-pub(super) fn sound_rows(message: &Message, rich: &Rich) -> Option<bool> {
+fn sound_rows(message: &Message, rich: &Rich) -> Option<bool> {
     if !message.is_sound() {
         return None;
     }

@@ -4,25 +4,30 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::lay::Lay;
 use super::marker::{marker, marker_lines, marker_width, push_marker};
 use super::row::{INDENT, Row};
-use crate::model::{Message, SendState};
+use crate::model::{Message, PollInfo, SendState};
 use crate::text::{truncate, width, wrap};
-use crate::theme::{Role, Theme};
+use crate::theme::Role;
 use crate::ui::hit::HitId;
 
-#[allow(clippy::too_many_arguments)]
+/// Adds the rows of the poll of the message at `i` to `rows`.
 pub(super) fn push_poll_rows(
     rows: &mut Vec<Row>,
     i: usize,
     message: &Message,
-    poll: &crate::model::PollInfo,
-    body_width: usize,
-    max_width: usize,
-    theme: &Theme,
-    text_style: Style,
+    poll: &PollInfo,
     repeated_shield: bool,
+    lay: &Lay,
 ) {
+    let Lay {
+        max_width,
+        body_width,
+        theme,
+        text_style,
+        ..
+    } = *lay;
     let fg_only = |role: Role| Style {
         fg: theme.style(role).fg,
         ..Style::new()

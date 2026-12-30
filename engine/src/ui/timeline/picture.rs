@@ -10,13 +10,67 @@ use ratatui::text::{Line, Span};
 
 use super::lay::Lay;
 use super::marker::{marker_lines, marker_width, push_marker};
-use super::row::{BigRow, INDENT, Row};
+use super::row::{BigRow, INDENT, ImageRow, Row};
 use super::view::InView;
 use crate::app::App;
-use crate::images::{EMOTE_CELLS, ImageStore};
+use crate::images::{EMOTE_CELLS, ImageStore, Slot};
 use crate::model::{Message, MsgKind, SendState};
+use crate::text::{truncate, width};
 use crate::theme::Role;
+use crate::ui::hit::HitId;
 use crate::ui::{image, jumbo};
+
+/// The rows of a message's picture, if it has one: they are kept free here, and painted over when
+/// drawn. Gives what is to be said under them: its caption, and without pictures the text, which
+/// names the file. `None`: nothing.
+pub(super) fn picture_rows<'m>(
+    i: usize,
+    message: &'m Message,
+    lay: &Lay,
+    rows: &mut Vec<Row>,
+) -> Option<&'m str> {
+    let Some(image) = &message.image else {
+        return Some(&message.body);
+    };
+    let slot = lay.images.slot(image, lay.body_width);
+    let start = INDENT.len() as u16;
+    match &slot {
+        Slot::Cells(cols, count) => {
+            rows.extend((0..*count).map(|row| Row {
+                hits: vec![(start, start + cols, HitId::Image(i))],
+                image: Some(ImageRow {
+                    row,
+                    cols: *cols,
+                    rows: *count,
+                }),
+                ..Row::plain(Line::from(Span::raw(INDENT)), Some(i))
+            }));
+        }
+        Slot::Failed(reason) if message.file.is_none() => {
+            let text = truncate(&format!("🖼  {} — {reason}", image.name), lay.body_width);
+            let end = start + width(&text) as u16;
+            rows.push(Row {
+                // Clicking tries again, through the viewer.
+                hits: vec![(start, end, HitId::Image(i))],
+                ..Row::plain(
+                    Line::from(vec![
+                        Span::raw(INDENT),
+                        Span::styled(text, lay.theme.style(Role::Muted)),
+                    ]),
+                    Some(i),
+                )
+            });
+        }
+        Slot::Failed(_) | Slot::Off => {}
+    }
+    if slot == Slot::Off || message.file.is_some() {
+        return Some(&message.body);
+    }
+    image
+        .caption
+        .as_deref()
+        .filter(|caption| !caption.is_empty())
+}
 
 /// The rows of a message drawn big: blank, as wide as the emoji of `block`, which are
 /// drawn over them at the end of the frame (see [`jumbo`]). What is shown after a
