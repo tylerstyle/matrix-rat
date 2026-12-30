@@ -28,11 +28,11 @@ code has been divided into small parts by subject, so that others can find their
 - **Join a lively room, and you are told only of what is written from then on.** On some servers (Continuwuity) and a busy computer,
   notifications could also come for messages from before you joined.
 - **New messages are counted after a short outage, too,** while you read further up.
-- **A click in a window whose list has just changed** goes to the entry you saw there, or matrix-rat asks you to try again.
 - **The mark "(pinned)" beside a message** comes and goes at once when somebody pins or unpins it. Until now it did so only with the
   next change in the room.
 
 ### Lists and windows
+- **A click in a window whose list has just changed** goes to the entry you saw there, or matrix-rat asks you to try again.
 - **After the connection had to start again, open windows ask once more by themselves:** details of a message, the gallery, the preview of
   a room, emoji and stickers, a search in all messages. Until now they waited for good.
 - **The windows for the archive and for the summary say that `Esc` closes them,** at every step.
@@ -81,7 +81,7 @@ code has been divided into small parts by subject, so that others can find their
 - One request less for a new room: matrix-rat asks for its members only if the sync did not already say that you are in it.
 - `matrix-sdk` stays at `=0.21.0`. The minimum Rust version (1.99), the content security policy and the supported browsers are
   unchanged.
-- The first visit loads @SIZE@.
+- The first visit loads 5.34 MiB (5.30 MiB with 1.9.5).
 
 ## Good to know
 - **Known:** the first login with thousands of rooms still takes its time, in the browser about 75 seconds for 5,000 rooms on a
@@ -97,4 +97,7 @@ code has been divided into small parts by subject, so that others can find their
   out and in again.
 - **Known:** on a phone, a key of the key bar that you hold longer than half a second does nothing, apart from `Ctrl` and `Alt`: tap it.
   The cross of an attached file with a short name is hard to hit: touch its upper edge.
-- **Tests:** @TESTS@
+- **Tests:** 6,713 unit tests, 170 tests against a real homeserver, all of them on Continuwuity and on
+  Tuwunel, 671 checks in a headless Chromium, 215 in Firefox on Linux, 8 scenarios of the part that
+  talks to the server in a real browser on both servers, 18 fuzz targets for 30 minutes each, and a round on an
+  Android phone.
