@@ -11,8 +11,8 @@
 //! All other files go through the send queue, in the browser and in the terminal app: the worker
 //! gets such a send at once, so that what is written after it goes out after it. Before a file is
 //! in the queue it is read and made ready, and what was sent before it in its room goes first. If
-//! that takes longer than a second ([`with_worker::SHOWN_AFTER`]) the files not there yet have stand-ins as
-//! well, which say `"◌ sending"` and can be taken back (Del), also while they are read. A small
+//! that takes longer than a second (`SHOWN_AFTER` in `with_worker.rs`) the files not there yet have
+//! stand-ins as well, which say `"◌ sending"` and can be taken back (Del), also while they are read. A small
 //! picture is there sooner, and nothing flickers. Such a stand-in stays until the conversation
 //! shows the message itself, which Del takes back as any that is on its way.
 //!
