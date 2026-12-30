@@ -93,6 +93,6 @@ code has been divided into small parts by subject, so that others can find their
 - **Known:** (Continuwuity) if a session asks you to log in again, and you delete just that device from another one
   before you do, the server brings its old keys back and tells nobody. New messages then stay unreadable until you log
   out and in again.
-- **Known:** on a phone, a key of the key bar that you hold longer than half a second does nothing, apart from `Ctl` and `Alt`: tap it.
+- **Known:** on a phone, a key of the key bar that you hold longer than half a second does nothing, apart from `Ctrl` and `Alt`: tap it.
   The cross of an attached file with a short name is hard to hit: touch its upper edge.
 - **Tests:** @TESTS@
