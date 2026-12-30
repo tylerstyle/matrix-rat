@@ -10,7 +10,7 @@ use super::text_field::LineTarget;
 use super::{App, lists, typed};
 use crate::action::{Action, Pane};
 use crate::app::composer::ComposeMode;
-use crate::input::{InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crate::input::{InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use crate::keymap::{self, Context};
 use crate::lineedit::EditOutcome;
 use crate::matrix::MatrixCmd;
@@ -111,6 +111,10 @@ impl App {
 
     pub fn on_event(&mut self, event: InputEvent) {
         self.check_question();
+        self.rows_before_input();
+        // (The mouse on its way to a row does nothing, and what others change meanwhile is theirs.)
+        let only_moves =
+            matches!(&event, InputEvent::Mouse(mouse) if mouse.kind == MouseEventKind::Moved);
         if let InputEvent::Mouse(mouse) = &event
             && self.is_second_click(mouse)
         {
@@ -255,6 +259,9 @@ impl App {
         self.hide_left_replaced();
         self.typing_from = None;
         self.input_done(input, &before);
+        if !only_moves {
+            self.rows_after_input();
+        }
     }
 
     /// Whether what is typed goes into the message box: it has the focus, and nothing is over

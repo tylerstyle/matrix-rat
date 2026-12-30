@@ -264,7 +264,10 @@ impl Seat {
             Some(Modal::RoomInfo(_)) => self.press(KeyCode::Char('r'), KeyModifiers::ALT),
             Some(Modal::UserInfo(_)) => {
                 let row = UserInfoRow::Action(UserAction::Role);
+                // (As an event of the user's does it.)
+                self.app.rows_before_input();
                 self.app.activate_user_info_row(row);
+                self.app.rows_after_input();
                 self.draw();
             }
             other => panic!("no window about a person: {other:?}"),
