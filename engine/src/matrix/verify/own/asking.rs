@@ -14,7 +14,8 @@ use crate::matrix::MatrixEvent;
 use crate::matrix::crypto_handle::tests::{FLOW, event, person};
 use crate::matrix::direct::Door;
 use crate::matrix::spaces::fake;
-use crate::matrix::verify::{Answer, TWO_AT_ONCE, Target, Verifier, VerifyCmd, VerifyStage};
+use crate::matrix::verify::flow::{TWO_AT_ONCE, Target};
+use crate::matrix::verify::{Answer, Verifier, VerifyCmd, VerifyStage};
 
 /// The other side begins the comparison, too, as ours does or together with its yes.
 #[derive(Clone, Copy, Debug)]
@@ -69,7 +70,9 @@ async fn two_devices_that_both_begin_compare() {
         let ours = ours
             .get_verification_request(me(), request.flow_id().as_str())
             .await;
-        crate::matrix::verify::begin(&ours.unwrap()).await.unwrap();
+        crate::matrix::verify::flow::begin(&ours.unwrap())
+            .await
+            .unwrap();
         let expected = usize::from(matches!(begins, Begins::AtTheSameTime));
         assert_eq!(pair.beginnings(), expected, "{case}");
         pair.both_confirm(&sas).await;
@@ -100,7 +103,7 @@ async fn a_comparison_does_not_begin_after_the_end() {
         .await;
         assert!(!pair.is_busy());
         pair.until("both know", |_| request.is_cancelled()).await;
-        tokio::time::sleep(crate::matrix::verify::BEGIN_AFTER * 2).await;
+        tokio::time::sleep(crate::matrix::verify::flow::BEGIN_AFTER * 2).await;
         assert_eq!(pair.beginnings(), 0, "ours: {ours}");
         assert!(pair.failed.is_empty(), "{:?}", pair.failed);
         pair.verifier.abandon().await;

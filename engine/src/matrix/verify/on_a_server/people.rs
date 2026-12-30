@@ -18,8 +18,9 @@ use super::{Order, Pair, pair};
 use crate::matrix::testing::{
     accept_invitations, first_device, homeserver, new_account, plain_login, trace, wait_for,
 };
+use crate::matrix::verify::flow::ANSWERED_ELSEWHERE;
 use crate::matrix::verify::tests::next_update;
-use crate::matrix::verify::{ANSWERED_ELSEWHERE, Answer, VerifyCmd, VerifyStage};
+use crate::matrix::verify::{Answer, VerifyCmd, VerifyStage};
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
 use crate::rt::JoinHandle;
 

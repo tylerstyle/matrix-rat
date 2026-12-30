@@ -13,9 +13,10 @@ use matrix_sdk::ruma::events::{
 };
 use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedUserId, UserId};
 
+use super::flow::Target;
 use super::own_identity::own_identity_verified;
 use super::signing_keys::has_signing_keys;
-use super::{Incoming, Target, Verifier};
+use super::{Incoming, Verifier};
 use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::{MatrixEvent, requests};
 use crate::text::sanitize_line;

@@ -99,10 +99,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::super::late::tests::{Chat, is_asked, message, said};
-    use super::super::{ANSWERED_ELSEWHERE, Answer, Verifier, VerifyCmd, VerifyStage};
+    use super::super::{Answer, Verifier, VerifyCmd, VerifyStage};
     use super::*;
     use crate::matrix::crypto_handle::tests::FLOW;
     use crate::matrix::direct::Door;
+    use crate::matrix::verify::flow::ANSWERED_ELSEWHERE;
     use crate::matrix::{MatrixEvent, MatrixEventRx};
 
     /// A step that another device of ours took in the request `flow`.
