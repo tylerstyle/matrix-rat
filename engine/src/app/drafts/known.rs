@@ -56,3 +56,6 @@ impl App {
         here.chain(refused).collect()
     }
 }
+
+#[cfg(test)]
+mod tests;

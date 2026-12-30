@@ -603,6 +603,38 @@ mod tests {
         assert!(!app.edits.any(), "it goes with the room");
     }
 
+    /// A text on its way comes back into its room if it is not sent. So the old room stays until
+    /// it is with the send queue.
+    #[test]
+    fn an_old_room_stays_listed_while_a_text_is_on_its_way_there() {
+        for is_sent in [true, false] {
+            let (mut app, _commands) = connected();
+            let there = summary(OTHER, "Other", RoomCategory::Room);
+            app.on_matrix(MatrixEvent::Rooms(vec![old_room(), there.clone()]));
+            open(&mut app, OLD);
+            app.set_focus(crate::action::Pane::Composer);
+            app.composer.set_text("on its way");
+            app.perform(Action::Send);
+            let send = app.drafts.last_send();
+            let new = new_room(RoomCategory::Room);
+            app.on_matrix(MatrixEvent::Rooms(vec![old_room(), there, new]));
+            open(&mut app, OTHER);
+            app.on_tick();
+            assert_eq!(listed(&app), [OLD, OTHER, NEW]);
+            app.on_matrix(match is_sent {
+                true => MatrixEvent::TextQueued(send),
+                false => MatrixEvent::TextNotSent {
+                    send,
+                    reason: "Could not send: no answer".into(),
+                },
+            });
+            app.on_tick();
+            assert_eq!(listed(&app), [OTHER, NEW]);
+            let back = app.left_out_draft(OLD);
+            assert_eq!(back, Some(if is_sent { "" } else { "on its way" }));
+        }
+    }
+
     /// Leaving a kept old room any other way than to the new room (a key for the next
     /// room, here) takes it out of the list too.
     #[test]
@@ -979,6 +1011,27 @@ mod tests {
         app.perform(Action::GoToNewRoom);
         assert_eq!(app.room().map(|room| room.id.as_str()), Some(NEW));
         assert_eq!(listed(&app), [NEW]);
+    }
+
+    /// The app had kept a draft of the old room for the next connection, and that room was left out
+    /// of the first list that came. Whoever goes there finds it.
+    #[test]
+    fn go_to_old_room_brings_the_draft_that_was_kept_for_it() {
+        let (mut app, _commands) = connected();
+        app.user_id = Some("@me:example.org".into());
+        let kept = app.offline_drafts.by_owner.entry("@me:example.org".into());
+        let kept = kept.or_default();
+        kept.pending_restore
+            .insert((OLD.into(), None), "abc".into());
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            old_room(),
+            new_room(RoomCategory::Room),
+        ]));
+        open(&mut app, NEW);
+        app.perform(Action::GoToOldRoom);
+        assert_eq!(app.room().map(|room| room.id.as_str()), Some(OLD));
+        assert_eq!(app.composer.text(), "abc");
+        assert_eq!(app.drafts_here(None).len(), 1, "it is there once");
     }
 
     #[test]

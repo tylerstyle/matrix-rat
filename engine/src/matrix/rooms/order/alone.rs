@@ -3,6 +3,8 @@
 use matrix_sdk::ruma::RoomId;
 
 use super::*;
+use crate::matrix::home::tests::one_of_each;
+use crate::matrix::outbox::sdk_tests::ways::{Knows, knows};
 use crate::matrix::waited::Which;
 use crate::picture_metadata::Metadata;
 use crate::upload::tests::bytes;
@@ -140,12 +142,18 @@ async fn a_sticker_a_poll_and_a_vote_that_were_not_sent_at_the_end_say_so() {
     assert!(stage.taken.lock().unwrap().is_empty());
 }
 
-/// What goes out without a turn in the lane of its room is not sent yet either: a reaction and a
-/// deletion before the send queue has them, and the end of a poll, which goes to the server past
-/// it once the votes before it are out. (On one thread: nothing goes on before the test waits.)
-#[tokio::test]
-async fn a_reaction_a_deletion_and_the_end_of_a_poll_are_known_to_wait() {
+/// All that the worker alone can say of that it is not sent yet, one of each kind, with the room it
+/// is for.
+fn only_the_worker_knows() -> Vec<(&'static str, MatrixCmd, &'static str)> {
     let came = || ItemRef::Event(CAME.0.to_owned());
+    let new_poll = MatrixCmd::EditPoll {
+        room_id: ROOM.to_owned(),
+        item: came(),
+        question: "When?".to_owned(),
+        answers: vec!["now".to_owned(), "later".to_owned()],
+        disclosed: true,
+        max_selections: 1,
+    };
     let reaction = MatrixCmd::ToggleReaction {
         room_id: ROOM.to_owned(),
         item: came(),
@@ -157,18 +165,39 @@ async fn a_reaction_a_deletion_and_the_end_of_a_poll_are_known_to_wait() {
         poll_event_id: "$poll:localhost".to_owned(),
         number: None,
     };
-    for (what, command) in [
-        ("a reaction", reaction),
-        ("a deletion", deletes(came())),
-        ("the end of a poll", end),
-    ] {
+    let forward = MatrixCmd::Forward {
+        from_room_id: ROOM.to_owned(),
+        event_id: CAME.0.to_owned(),
+        to_room_id: THERE.to_owned(),
+        number: None,
+    };
+    vec![
+        ("a sticker", sticker(), ROOM),
+        ("a poll", poll(), ROOM),
+        ("a change of a poll", new_poll, ROOM),
+        ("a vote", vote(), ROOM),
+        ("a reaction", reaction, ROOM),
+        ("a deletion", deletes(came()), ROOM),
+        ("the end of a poll", end, ROOM),
+        ("a forwarded message", forward, THERE),
+    ]
+}
+
+/// What the app has neither the text nor the files of is known to wait as soon as the worker has it,
+/// in the room that it is for, and no longer once it is with the send queue or the server. (On one
+/// thread: nothing goes on before the test waits.)
+#[tokio::test]
+async fn what_only_the_worker_knows_of_is_known_to_wait() {
+    for (what, command, room) in only_the_worker_knows() {
         let mut stage = Stage::open().await;
         assert!(!stage.timelines.alone_waits(&Which::All), "{what}");
         stage.timelines.handle_in_session(command).await;
         assert!(stage.timelines.alone_waits(&Which::All), "{what}");
-        let only = |room: &str| Which::These(vec![RoomId::parse(room).unwrap()]);
-        assert!(stage.timelines.alone_waits(&only(ROOM)), "{what}");
-        assert!(!stage.timelines.alone_waits(&only(THERE)), "{what}");
+        for other in [ROOM, THERE] {
+            let only = Which::These(vec![RoomId::parse(other).unwrap()]);
+            let waits = stage.timelines.alone_waits(&only);
+            assert_eq!(waits, other == room, "{what}, asked of {other}");
+        }
         let out = async {
             while stage.timelines.alone_waits(&Which::All) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -176,6 +205,25 @@ async fn a_reaction_a_deletion_and_the_end_of_a_poll_are_known_to_wait() {
         };
         let out = tokio::time::timeout(Duration::from_secs(20), out).await;
         assert!(out.is_ok(), "{what} is said to wait for good");
+    }
+}
+
+/// Whoever adds a command that writes into a room says who knows that it is not sent yet
+/// (`matrix::outbox::sdk_tests::ways::goes`), and where only the worker does, it is tried here.
+#[test]
+fn every_command_that_only_the_worker_knows_of_is_tried_here() {
+    use std::mem::discriminant;
+    let tried: Vec<_> = only_the_worker_knows()
+        .iter()
+        .map(|(_, command, _)| discriminant(command))
+        .collect();
+    for command in one_of_each() {
+        let alone = knows(&command) == Some(Knows::Worker);
+        assert_eq!(
+            tried.contains(&discriminant(&command)),
+            alone,
+            "{command:?}"
+        );
     }
 }
 

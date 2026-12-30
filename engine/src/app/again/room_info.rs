@@ -68,7 +68,11 @@ fn nobody_leaves_a_room_without_having_read_what_is_lost() {
     );
     let _clock = GivenClock::start();
     let mut refused = Vec::new();
-    for (all, older) in [(true, true), (true, false), (false, true), (false, false)] {
+    // (In the terminal it is "Enter again", which is wider than "Tap again".)
+    let platforms = [Platform::Browser, Platform::Terminal].into_iter();
+    let each = platforms.flat_map(|on| [(on, true), (on, false)]);
+    let each = each.flat_map(|(on, all)| [(on, all, true), (on, all, false)]);
+    for (on, all, older) in each {
         let (full, short) = match all {
             true => (everything, everything_in_short),
             false => (unknown, unknown_in_short),
@@ -76,14 +80,14 @@ fn nobody_leaves_a_room_without_having_read_what_is_lost() {
         for width in (20..=48).chain([56, 60, 64, 72, 80, 100]) {
             for height in (6..=16).chain([20, 24, 30]) {
                 let size = (width, height);
-                let mut screen = asks_to_leave(size, all, older);
+                let mut screen = asks_to_leave(on, size, all, older);
                 let words = super::words_in_window(&screen);
                 let keys = format!("{}, Esc to stay", screen.asks("to leave"));
                 let reads = [full, short].map(|lost| words.contains(&format!("{keys} · {lost}")));
                 let asks = screen.app.window_asks().is_some();
                 assert_eq!(asks, reads != [false; 2], "{size:?}\n{}", screen.text());
                 if !asks {
-                    refused.push(size);
+                    refused.push((on, size));
                     let told = screen.app.toast.as_ref().map(|(text, _)| text.as_str());
                     assert_eq!(told, Some(NO_ROOM), "{size:?}\n{}", screen.text());
                 }
@@ -105,16 +109,73 @@ fn nobody_leaves_a_room_without_having_read_what_is_lost() {
     }
     // Only where there is hardly a window at all, or a narrow one of three rows. (That is with the
     // longest words: fewer need less.)
-    let small =
-        |(width, height): &(u16, u16)| *width < 24 || *height < 8 || (*width < 37 && *height < 20);
+    let small = |(_, (width, height)): &(Platform, (u16, u16))| {
+        *width < 24 || *height < 8 || (*width < 37 && *height < 20)
+    };
     let others: Vec<_> = refused.iter().filter(|size| !small(size)).collect();
     assert!(others.is_empty(), "{others:?}");
 }
 
+/// The window gets another size while the question stands, as when the keyboard of a phone opens. It
+/// stands on only where all that is lost can be read there, too. Else no Enter leaves; and in a large
+/// window again, Enter asks as if nothing had been.
+#[test]
+fn a_question_to_leave_stands_in_another_size_only_if_it_can_be_read_there() {
+    let _clock = GivenClock::start();
+    let reads = |screen: &Screen| {
+        let words = super::words_in_window(screen);
+        let keys = format!("{}, Esc to stay", screen.asks("to leave"));
+        let full = "128 messages, 12 voice messages, 34 files and 56 drafts not sent yet are lost";
+        let lost = [full, "lost: 174 unsent, 56 drafts"];
+        let mut lost = lost.map(|lost| format!("{keys} \u{b7} {lost}")).into_iter();
+        lost.any(|said| words.contains(&said))
+    };
+    let leaves = |screen: &mut Screen| {
+        screen.sent();
+        screen.app.after_a_pause();
+        screen.key(KeyCode::Enter);
+        let is_it = |it: &MatrixCmd| matches!(it, MatrixCmd::Manage(ManageCmd::Leave { .. }));
+        screen.sent().iter().any(is_it)
+    };
+    let (mut stood, mut went) = (0, 0);
+    for on in [Platform::Browser, Platform::Terminal] {
+        for width in [20, 22, 24, 30, 36, 41, 48, 60, 80] {
+            for height in [6, 7, 8, 10, 12, 16, 24] {
+                let size = (width, height);
+                let mut screen = asks_to_leave(on, (80, 24), true, true);
+                assert!(screen.app.window_asks().is_some() && reads(&screen));
+                screen.resize(size);
+                let stands = screen.app.window_asks().is_some();
+                if stands {
+                    stood += 1;
+                    assert!(reads(&screen), "{on:?}, {size:?}\n{}", screen.text());
+                    assert!(leaves(&mut screen), "{on:?}, {size:?}\n{}", screen.text());
+                    continue;
+                }
+                went += 1;
+                assert!(!leaves(&mut screen), "{on:?}, {size:?}\n{}", screen.text());
+                let asks = screen.app.window_asks().is_some();
+                assert_eq!(asks, reads(&screen), "{on:?}, {size:?}\n{}", screen.text());
+                screen.resize((80, 24));
+                if screen.app.window_asks().is_none() {
+                    assert!(!leaves(&mut screen), "{on:?}, {size:?}\n{}", screen.text());
+                }
+                assert!(reads(&screen), "{on:?}, {size:?}\n{}", screen.text());
+                assert!(leaves(&mut screen), "{on:?}, {size:?}\n{}", screen.text());
+            }
+        }
+    }
+    assert!(stood > 0 && went > 0, "{stood}, {went}");
+}
+
 /// The window about a room in which `all` kinds of things wait, or nobody knows of any, with the
 /// question whether to leave it, as it is drawn. `older`: other versions of it are left, too.
-fn asks_to_leave(size: (u16, u16), all: bool, older: bool) -> Screen {
+fn asks_to_leave(on: Platform, size: (u16, u16), all: bool, older: bool) -> Screen {
     let mut screen = Screen::open(size, "extra: room info populated", |app| {
+        if on == Platform::Terminal {
+            app.set_platform(on);
+            app.set_key_bar(false);
+        }
         let Some(Modal::RoomInfo(info)) = &mut app.modal else {
             panic!("room info");
         };

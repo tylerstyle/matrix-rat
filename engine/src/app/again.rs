@@ -143,7 +143,9 @@ impl Screen {
 
     /// The window has another size now, as when a phone's keyboard opens.
     fn resize(&mut self, (width, height): (u16, u16)) {
-        self.app.set_key_bar(width < 60 || height <= 12);
+        let touched = self.app.platform.is_browser();
+        self.app
+            .set_key_bar(touched && (width < 60 || height <= 12));
         self.terminal.backend_mut().resize(width, height);
         self.app.on_event(InputEvent::Resize(width, height));
         self.draw();

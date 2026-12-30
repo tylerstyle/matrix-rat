@@ -625,9 +625,19 @@ mod tests {
             app.hand_draft(hand, open.clone(), "on its way".to_owned());
             hears(&mut app, Queued::Nothing, stored);
             assert_eq!(app.drafts_unsent(&Rooms::All), 1, "{hand:?}");
+            // The same of that room alone, before it is left.
             let left = Rooms::These(vec![open.0.clone()]);
-            app.queued.room = Some(open.0.clone());
-            hears(&mut app, Queued::Nothing, vec![open.clone()]);
+            app.ask_queued_anew(left.asked());
+            app.on_matrix(MatrixEvent::Queued {
+                request: app.queued_request(),
+                queued: Queued::Nothing,
+                drafts: vec![open.clone()],
+            });
+            assert!(
+                app.queued
+                    .of(&left)
+                    .is_some_and(|said| !said.drafts.is_empty())
+            );
             assert_eq!(app.drafts_unsent(&left), 0, "{hand:?}");
             // What is written there since is one.
             app.composer.set_text("and this");
