@@ -2136,19 +2136,19 @@ fn draw_slot_buttons(
     busy: bool,
     buttons: &[(usize, &str)],
 ) {
-    let pills: Vec<Pill> = buttons
-        .iter()
-        .map(|&(slot, label)| Pill {
-            label,
-            role: if focus == slot {
-                Role::Pill
-            } else {
-                Role::StatusKey
-            },
-            hit: (!busy).then(|| hit(Click::SettingSlot(slot))),
-        })
-        .collect();
+    let pills = slot_pills(focus, busy, buttons);
     pill_row(frame, &mut app.hits, theme, rect, &pills);
+}
+
+fn slot_pills<'a>(focus: usize, busy: bool, buttons: &[(usize, &'a str)]) -> Vec<Pill<'a>> {
+    let pill = |&(slot, label): &(usize, &'a str)| {
+        let pill = Pill::with_focus(label, hit(Click::SettingSlot(slot)), focus == slot);
+        Pill {
+            hit: pill.hit.filter(|_| !busy),
+            ..pill
+        }
+    };
+    buttons.iter().map(pill).collect()
 }
 
 fn draw_subview_status(

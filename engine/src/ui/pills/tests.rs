@@ -85,6 +85,7 @@ fn a_button_that_does_nothing_now_is_not_clicked() {
     let pill = Pill {
         label: "[Save]",
         role: Role::StatusKey,
+        focused: false,
         hit: None,
     };
     let mut terminal = Terminal::new(TestBackend::new(20, 1)).unwrap();

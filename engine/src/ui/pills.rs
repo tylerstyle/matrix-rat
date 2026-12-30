@@ -12,6 +12,8 @@ use crate::theme::{Role, Theme};
 pub(super) struct Pill<'a> {
     pub(super) label: &'a str,
     pub(super) role: Role,
+    /// Whether Enter presses it.
+    pub(super) focused: bool,
     /// What a click does; `None` while it does nothing.
     pub(super) hit: Option<HitId>,
 }
@@ -21,7 +23,19 @@ impl<'a> Pill<'a> {
         Self {
             label,
             role: Role::Pill,
+            focused: false,
             hit: Some(hit),
+        }
+    }
+
+    /// One of several that the keys go through: the one that Enter presses stands out.
+    pub(super) fn with_focus(label: &'a str, hit: HitId, focused: bool) -> Self {
+        let role = if focused { Role::Pill } else { Role::StatusKey };
+        let pill = Self::new(label, hit);
+        Self {
+            role,
+            focused,
+            ..pill
         }
     }
 }
