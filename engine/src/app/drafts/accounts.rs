@@ -10,9 +10,7 @@
 use std::io;
 use std::path::Path;
 
-use serde::Deserialize;
-
-use super::PENDING_DRAFTS_VERSION;
+use super::file::{Content, content_of};
 use super::limits::{MAX_BYTES, beside};
 use crate::storage;
 
@@ -20,20 +18,16 @@ use crate::storage;
 const OTHERS: &str = "other-account";
 
 /// Whose drafts are in the file at `path`, if it is one that a start would read: that sets one
-/// aside that names nobody, and so it is nobody's here either. (No link is followed.)
+/// aside that is damaged or names nobody, and so it is nobody's here either. (No link is followed.)
 pub(super) fn owner_of(path: &Path) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Whose {
-        version: u32,
-        owner: String,
-    }
     let found = std::fs::symlink_metadata(path).ok()?;
     if !found.is_file() || found.len() > MAX_BYTES as u64 {
         return None;
     }
-    let whose: Whose = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    let is_read = whose.version == PENDING_DRAFTS_VERSION && !whose.owner.is_empty();
-    is_read.then_some(whose.owner)
+    match content_of(&std::fs::read(path).ok()?) {
+        Content::Whole(file) => Some(file.owner),
+        Content::OfALaterVersion | Content::Damaged => None,
+    }
 }
 
 /// Before `path` is written for `owner`: a file of another account there goes beside it.

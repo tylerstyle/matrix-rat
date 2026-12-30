@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use super::super::file::PENDING_DRAFTS_VERSION;
 use super::super::{
     PendingDraft, PendingDraftsFile, PendingDraftsLoad, load_pending_drafts_for_user,
     write_pending_drafts,
@@ -111,12 +112,13 @@ fn no_file_beside_it_is_written_over() {
     assert_eq!(read(&file, EVE).as_deref(), Some("of eve"));
 }
 
-/// A file that nobody can read, or that names nobody, is set aside as such, and the account's own
-/// is there at the next start. One of a later version stays where it is.
+/// A file that nobody can read, wholly or in part, or that names nobody, is set aside as such, and
+/// the account's own is there at the next start. One of a later version stays where it is.
 #[test]
 fn only_a_file_that_can_be_read_is_put_aside_for_its_account() {
     let of_nobody = serde_json::to_vec(&draft_of("", "of nobody")).unwrap();
-    for unreadable in [b"{".to_vec(), of_nobody] {
+    let broken = br#"{"version":1,"owner":"@bob:x","drafts":[{}]}"#.to_vec();
+    for unreadable in [b"{".to_vec(), of_nobody, broken] {
         let (_dir, file) = folder("unreadable");
         write(&file, ANN, "of ann");
         write(&file, BOB, "of bob");
