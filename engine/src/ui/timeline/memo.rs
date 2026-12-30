@@ -38,10 +38,13 @@ use std::ops::Range;
 use matrix_sdk::ruma::events::room::MediaSource;
 use ratatui::text::Line;
 
-use super::{
-    Before, EmoteView, Flow, Lay, Layout, PreviewView, Row, RowCache, RowKey, is_mxc_key,
-    message_rows, notes, reaction_label, receipts,
-};
+use super::cache::{RowCache, RowKey};
+use super::flow::{Before, Flow};
+use super::lay::{EmoteView, Lay, Layout, PreviewView};
+use super::message::message_rows;
+use super::reactions::{is_mxc_key, reaction_label};
+use super::row::Row;
+use super::{notes, receipts};
 use crate::dates::Dates;
 use crate::images::Slot;
 use crate::model::{

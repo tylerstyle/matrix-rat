@@ -15,7 +15,7 @@
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::{Free, INDENT, Row};
+use super::row::{Free, INDENT, Row};
 use crate::images::EMOTE_CELLS;
 use crate::model::{ReadBy, fit_name};
 use crate::text::{line_width, width};

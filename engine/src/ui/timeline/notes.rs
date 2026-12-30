@@ -12,7 +12,7 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::{Free, INDENT, Row};
+use super::row::{Free, INDENT, Row};
 use crate::app::App;
 use crate::model::Message;
 use crate::notes::{Note, NoteKind, NoteState, Notes};

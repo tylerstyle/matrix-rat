@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::{ItemRef, Room, RoomKind};
-use crate::ui::timeline::build_rows;
+use crate::ui::timeline::lay::build_rows;
 
 fn message(id: &str, body: &str) -> Message {
     Message {

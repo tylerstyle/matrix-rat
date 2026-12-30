@@ -1,4 +1,4 @@
-use super::super::build_rows;
+use super::super::lay::build_rows;
 use super::*;
 use crate::images::{Graphics, ImageStore};
 use crate::model::{Message, Reader, Room, RoomKind};
@@ -365,7 +365,7 @@ fn a_row_cut_for_a_marker_is_not_clicked_under_it() {
 /// its box is left before the "…", and the marker stays.
 #[test]
 fn a_picture_split_by_the_marker_leaves_no_half_box() {
-    use crate::ui::timeline::EmoteSpot;
+    use crate::ui::timeline::row::EmoteSpot;
     let theme = Theme::builtin(DEFAULT_THEME).unwrap();
     // Wide 40: the marker's "…" is at column 37, the picture on columns 36 and 37.
     let mut row = Row {
@@ -386,7 +386,7 @@ fn a_picture_split_by_the_marker_leaves_no_half_box() {
 fn a_big_emoji_is_not_cut_for_the_marker() {
     use crate::rich::Rich;
     use crate::ui::jumbo::{Block, Support};
-    use crate::ui::timeline::BigRow;
+    use crate::ui::timeline::row::BigRow;
     let theme = Theme::builtin(DEFAULT_THEME).unwrap();
     let party = message("alice", "🎉");
     let block = Block::of(&party, &Rich::of(None, "🎉"), Support::all(), 80).unwrap();
@@ -410,7 +410,7 @@ fn a_big_emoji_is_not_cut_for_the_marker() {
 /// it, and one after a wide character.
 #[test]
 fn a_picture_at_the_edge_of_the_marker_is_dropped_or_kept_whole() {
-    use crate::ui::timeline::EmoteSpot;
+    use crate::ui::timeline::row::EmoteSpot;
     let theme = Theme::builtin(DEFAULT_THEME).unwrap();
     let marked = |line: String, col: u16| {
         let mut row = Row {

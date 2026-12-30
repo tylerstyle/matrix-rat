@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use matrix_sdk::ruma::OwnedMxcUri;
 
+use super::super::lay::lay_all;
 use super::*;
 use crate::config::LinkPreviews;
 use crate::images::ImageStore;
@@ -11,7 +12,6 @@ use crate::model::{MediaKind, MsgKind, SendState, Shield};
 use crate::previews::{PreviewStore, Raw};
 use crate::theme::{DEFAULT_THEME, Theme};
 use crate::ui::hit::HitId;
-use crate::ui::timeline::lay_all;
 
 const BLOB: &str = "mxc://example.org/blob";
 const PARTY: &str = "mxc://example.org/party";
