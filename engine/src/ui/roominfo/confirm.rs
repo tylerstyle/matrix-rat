@@ -14,7 +14,7 @@ use crate::theme::Role;
 use crate::ui::field::Field;
 use crate::ui::form::{Form, Part, draw_form, fit_lines, most_rows};
 use crate::ui::hit::InputTarget;
-use crate::ui::pills::close_rows_of;
+use crate::ui::pills::in_one_row;
 use crate::ui::text_popup::room_for_text;
 
 /// The widest such a page gets.
@@ -30,26 +30,36 @@ pub(super) fn draw_encrypt(
     error: Option<&str>,
 ) {
     const WARNING: &str = "Turning on encryption cannot be undone.";
-    const SHORTER: &str = "This cannot be undone.";
+    // One line of the narrowest window has no more than 16 columns.
+    const SHORTER: [&str; 2] = ["This cannot be undone.", "Can't be undone."];
     const AFTER: &str = "You will not be able to turn encryption off later.";
-    const BUTTONS: [(usize, &str); 2] = [(1, "[Turn encryption on]"), (2, "[Cancel]")];
+    // In shorter words on a narrow screen: a second row for them is one less for what has to be
+    // said.
+    const BUTTONS: [(&str, &str); 3] = [
+        ("[Turn encryption on]", "[Cancel]"),
+        ("[Turn on]", "[Cancel]"),
+        ("[Turn on]", "[Back]"),
+    ];
 
     let room = usize::from(room_for_text(area, WIDTH)).max(1);
     let lines = |text: &str| wrap_at_spaces(text, room).len();
-    let buttons = usize::from(close_rows_of(&BUTTONS.map(|(_, label)| label), room as u16));
-    // The rows for something to read, beside the field and the buttons. That it cannot be undone
-    // is said whole in every window: in shorter words where the long ones have no room beside a
-    // line of the news, and where there is a single row, in place of the hint.
-    let rows = usize::from(most_rows(area)).saturating_sub(1 + buttons);
+    let buttons = BUTTONS.map(|(go, back)| vec![(1, go), (2, back)]);
+    let buttons = in_one_row(buttons, room as u16);
+    // The rows for something to read, beside the one of the field and the one of the buttons.
+    // That it cannot be undone is said whole in every window: in one short line where the long
+    // words have no room beside a line of the news, and in place of the hint where there is a
+    // single row. (An error has that row for itself.)
+    let rows = usize::from(most_rows(area)).saturating_sub(2);
     let fits = |text: &str, rest: usize| lines(text) + rest <= rows;
+    let shorter = SHORTER[usize::from(lines(SHORTER[0]) > 1)];
     let hint = if rows > 1 {
         "Type ENCRYPT in capitals, then press Enter."
     } else if fits(WARNING, 0) {
         WARNING
     } else {
-        SHORTER
+        shorter
     };
-    let warning = if fits(WARNING, 1) { WARNING } else { SHORTER };
+    let warning = if fits(WARNING, 1) { WARNING } else { shorter };
     let mut news = subview_news(info, error, None, hint);
     let said = wrap_at_spaces(&sanitize_line(&news.text), room);
     let said = said.into_iter().map(|line| (line, ())).collect();
@@ -75,7 +85,7 @@ pub(super) fn draw_encrypt(
         Part::Gap,
         Part::Field(word.focused(focus == 0).waiting(busy)),
         Part::Gap,
-        Part::Buttons(slot_pills(focus, busy, &BUTTONS)),
+        Part::Buttons(slot_pills(focus, busy, &buttons)),
     ];
     // Short words make no lower window.
     let blank = 5usize.saturating_sub(lines(WARNING) + lines(AFTER));
@@ -224,3 +234,6 @@ fn draw_question(
     };
     draw_form(frame, app, area, form);
 }
+
+#[cfg(test)]
+mod tests;

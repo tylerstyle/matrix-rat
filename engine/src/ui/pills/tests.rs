@@ -2,7 +2,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 
-use super::{Pill, close_rows_of, pill_row, places, rows_of};
+use super::{Pill, close_rows_of, in_one_row, pill_row, places, rows_of};
 use crate::theme::{Role, Theme};
 use crate::ui::hit::{HitId, HitMap};
 
@@ -61,6 +61,20 @@ fn buttons_take_the_rows_there_are_before_one_is_cut() {
         drawn(13, 3).0,
         [" Copy        ", " Hide        ", " Clear       "]
     );
+}
+
+#[test]
+fn buttons_have_the_longest_words_that_stand_in_one_row() {
+    let ways = || {
+        [
+            vec![(1, "[Remove it]"), (2, "[Back]")],
+            vec![(1, "[Remove]"), (2, "[Back]")],
+        ]
+    };
+    assert_eq!(in_one_row(ways(), 18), ways()[0]);
+    assert_eq!(in_one_row(ways(), 17), ways()[1]);
+    // Nothing shorter is left to say: they are cut.
+    assert_eq!(in_one_row(ways(), 5), ways()[1]);
 }
 
 /// A button that is not there leaves a phone without the way to what it does.

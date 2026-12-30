@@ -9,12 +9,13 @@ use crate::images::AvatarKind;
 use crate::lineedit::LineEdit;
 use crate::manage::InfoPopup;
 use crate::model::RoomKind;
-use crate::text::{sanitize_line, truncate, width};
+use crate::text::{sanitize_line, truncate};
 use crate::theme::Role;
 use crate::ui::field::Field;
 use crate::ui::form::{Form, Part, draw_form};
 use crate::ui::hit::InputTarget;
 use crate::ui::image::{Avatar, avatar_tile, draw_avatar};
+use crate::ui::pills::in_one_row;
 use crate::ui::text_popup::room_for_text;
 
 const WIDTH: u16 = 68;
@@ -105,14 +106,10 @@ fn buttons(set_already: bool, room: usize) -> Vec<(usize, &'static str)> {
         ("[Set picture]", "[Remove]"),
         ("[Set]", "[Remove]"),
     ];
-    let mut buttons = Vec::new();
-    for (set, remove) in words {
-        buttons = vec![(1, set), (2, remove), (3, "[Back]")];
+    let words = words.map(|(set, remove)| {
+        let mut buttons = vec![(1, set), (2, remove), (3, "[Back]")];
         buttons.retain(|(slot, _)| set_already || *slot != 2);
-        let wide: usize = buttons.iter().map(|(_, label)| width(label) + 1).sum();
-        if wide <= room + 1 {
-            break;
-        }
-    }
-    buttons
+        buttons
+    });
+    in_one_row(words, room as u16)
 }

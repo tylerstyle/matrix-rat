@@ -60,6 +60,24 @@ pub(super) fn close_rows_of(labels: &[&str], room: u16) -> u16 {
     places.last().map_or(0, |last| last.y + 1)
 }
 
+/// Of these ways to write the same buttons, the longest words first, the first one that has them
+/// beside each other in `room` columns; else the last one. Each button comes with its place in the
+/// order of Tab.
+pub(super) fn in_one_row<'a>(
+    ways: impl IntoIterator<Item = Vec<(usize, &'a str)>>,
+    room: u16,
+) -> Vec<(usize, &'a str)> {
+    let mut buttons = Vec::new();
+    for way in ways {
+        buttons = way;
+        let labels: Vec<&str> = buttons.iter().map(|(_, label)| *label).collect();
+        if close_rows_of(&labels, room) <= 1 {
+            break;
+        }
+    }
+    buttons
+}
+
 /// Draws `pills` from the left on the rows of `area`, and returns the columns that are left
 /// beside the last of them.
 ///
