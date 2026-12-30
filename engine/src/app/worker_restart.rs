@@ -500,6 +500,8 @@ mod on_its_way;
 #[cfg(test)]
 mod open_window;
 #[cfg(test)]
+mod refusals;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod ways;

@@ -73,15 +73,18 @@ impl App {
     /// refuses what it was asked before the app knew of that, and some of these refusals look like
     /// an answer: nothing found, nothing measured, an error. The open window waits no longer by then
     /// (`clear_in_flight_for_restart`): it asks again once there is a session, or says already that
-    /// the answer does not come.
-    fn is_refusal(&self, event: &MatrixEvent) -> bool {
+    /// the answer does not come. Every other refusal has somebody who has to hear it: they are
+    /// named in `app/worker_restart/refusals.rs`.
+    pub(super) fn is_refusal(&self, event: &MatrixEvent) -> bool {
         self.worker_restarting()
             && matches!(
                 event,
                 MatrixEvent::SearchResults { .. }
                     | MatrixEvent::UserSearchResults { .. }
-                    | MatrixEvent::DirectoryResults(_)
                     | MatrixEvent::DirectoryError { .. }
+                    | MatrixEvent::UserProfile { .. }
+                    | MatrixEvent::PinnedList { .. }
+                    | MatrixEvent::ThreadsFailed { .. }
                     | MatrixEvent::Source { .. }
                     | MatrixEvent::EditHistory { .. }
                     | MatrixEvent::DoctorStoreSizes { .. }

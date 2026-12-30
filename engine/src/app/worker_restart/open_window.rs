@@ -19,7 +19,7 @@ use super::ways::{
     Way, actions, asked, clicks, meanwhile, pause, refused, restart, rows, told, windows,
 };
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
-use crate::matrix::MatrixEvent;
+use crate::matrix::{MatrixEvent, RESTARTING};
 use crate::shell::held_events::HeldEvents;
 use crate::ui::rows_in_view::none;
 
@@ -280,6 +280,7 @@ impl Found {
 fn every_window_asks_again(then: Then) -> Found {
     let mut needed = BTreeSet::new();
     let mut wrong = BTreeSet::new();
+    let mut refusals = BTreeSet::new();
     let mut all = BTreeSet::new();
     for way in &*OPENED {
         let way: &dyn Way = &**way;
@@ -322,6 +323,15 @@ fn every_window_asks_again(then: Then) -> Found {
             then.does(way, &mut seat);
             let commands = told(&mut seat);
             refused(&mut seat, commands);
+            if then == Then::Nothing && seat.window_text().contains(RESTARTING) {
+                refusals.insert(format!(
+                    "`Modal::{window}` still says \"{RESTARTING}\" once the worker has a session \
+                     again (opened by {}), although nobody has pressed a button in it. That is \
+                     what the worker answers to a command that it refuses: name the event in \
+                     `App::is_refusal` in engine/src/app/matrix_events.rs.",
+                    way.name()
+                ));
+            }
             look(
                 seat,
                 "The worker began its session anew instead, and refused",
@@ -332,6 +342,7 @@ fn every_window_asks_again(then: Then) -> Found {
             look(seat, "The worker was just beginning its session anew");
         }
     }
+    wrong.append(&mut refusals);
     Found { all, needed, wrong }
 }
 

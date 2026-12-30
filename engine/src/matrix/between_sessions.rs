@@ -32,6 +32,10 @@ pub(super) enum ErrorRetryAction {
 /// `Client` drop fence so no user-intent command or in-flight request is dropped silently.
 /// Idempotent/background commands that `LoggedIn` re-issues anyway
 /// are skipped quietly without spamming toasts.
+///
+/// Who hears each answer, and which of them the app drops, is asked by a test in
+/// `app/worker_restart/refusals.rs`. A subject whose commands are told apart here has all of them
+/// in `every_command` in `matrix/home.rs`.
 pub(crate) fn refuse_command_during_restart(
     command: MatrixCmd,
     events: &crate::matrix::MatrixEventTx,
@@ -581,7 +585,7 @@ pub(super) const NOT_CONNECTED: &str = "Could not send: not connected";
 
 /// Why any command is refused while a session that failed starts again: one wording for
 /// all, whatever the toast it ends in.
-const RESTARTING: &str = "Connection is restarting";
+pub(crate) const RESTARTING: &str = "Connection is restarting";
 
 /// Why a message or files are answered as not sent when they come while this tab is
 /// paused (frozen) and too much waits already.

@@ -218,12 +218,12 @@ pub use verify::{
 };
 pub use waited::{Queued, Unsent, Waited};
 
-#[cfg(test)]
-pub(crate) use between_sessions::refuse_command_during_restart;
 use between_sessions::{
     ErrorRetryAction, FenceOutcome, NOT_CONNECTED, PAUSED_FULL, refuse_send,
     wait_client_drop_fence, wait_session_error_retry,
 };
+#[cfg(test)]
+pub(crate) use between_sessions::{RESTARTING, refuse_command_during_restart};
 #[cfg(not(target_family = "wasm"))]
 pub use handle::ActiveClientSlot;
 use handle::LIST_PATIENCE;
@@ -236,6 +236,8 @@ pub(crate) use handle::spawn_app;
 pub use handle::{MatrixHandle, WorkerOptions, spawn_with};
 #[cfg(test)]
 use handle::{SUPERVISOR_CLOSE_MOST, until_answers_given};
+#[cfg(test)]
+pub(crate) use home::tests::every_command;
 use keep_tokens::{
     TOKENS_RETRY, TokenSave, TokenWrites, keep_tokens_saved_with_initial, save_unless_fenced,
 };

@@ -206,7 +206,7 @@ Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUN
 |---|---|
 | `name_and_parts` in `matrix/protocol/commands.rs` | what `Debug` and the logs may say of it |
 | `home` in `matrix/home.rs` | which part of the worker handles it |
-| `refuse_command_during_restart` in `matrix/between_sessions.rs` | what becomes of it while the worker starts anew: the user is told, or it is dropped because it is asked again anyway. A refusal that looks like an answer to the window that asked (nothing found, say) is named in `App::is_refusal` in `app/matrix_events.rs`. |
+| `refuse_command_during_restart` in `matrix/between_sessions.rs` | what becomes of it while the worker starts anew: the user is told, or it is dropped because it is asked again anyway |
 | `App::in_thread` in `app/thread.rs` | whether it is about a message, which can be in the open thread |
 
 **And for an event:**
@@ -230,6 +230,12 @@ Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUN
   waits for the answer. After a restart of the worker the answer never comes, and what waits for it
   waits for good. The test asks for everything twice, with a restart between, and once more where the
   first time was during a restart. It goes through all actions, rows of the palette and buttons.
+- `app/worker_restart/refusals.rs`: who hears the refusal while the worker starts anew. Where the
+  window that asked asks again by itself, it has to miss the refusal, which would look like an answer
+  (nothing found, or an error that stays): name the event in `App::is_refusal` in
+  `app/matrix_events.rs`. Where nobody asks again, name it in `HEARD` in the test with who tells the
+  user. For a subject with commands of its own that are refused each in its own way, `every_command` in
+  `matrix/home.rs` needs all of them.
 - `app/late_news.rs`: whether the app has to hear the event although no session is there
   (`App::heard_while_logged_out`). Every other one is dropped then. That is right for most; add such a
   one to `by_hand` there. An event of a subject that has enums of its own is asked about too: its name

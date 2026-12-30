@@ -12,10 +12,11 @@ use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::manage::{Click, NewPopup, PreviewButton, Stage};
 use crate::matrix::{
     DirectoryPage, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, PastMessages, PublicRoom,
-    SavedCmd, ThreadPage, UserMatch,
+    SavedCmd, ThreadPage, UserMatch, UserProfile,
 };
 use crate::modal::Modal;
-use crate::model::ItemRef;
+use crate::model::{ItemRef, PinnedMessage};
+use crate::people::UserInfoPopup;
 use crate::saved::SavedItem;
 
 /// Longer than any search waits for the next letter.
@@ -815,4 +816,109 @@ fn an_error_of_a_button_stays_while_the_room_is_previewed_again() {
     restart(&mut seat);
     assert_eq!(previews(&told(&mut seat)), ["!public:example.org"]);
     assert_eq!(new_popup(&seat).error.as_deref(), Some(banned));
+}
+
+const BOB: &str = "@bob:example.org";
+
+/// The window of a person is open: what the worker was asked for it.
+fn looks_at_a_person(seat: &mut Seat) -> Vec<MatrixCmd> {
+    seat.app.open_user_info(BOB.into(), None, None);
+    let commands = told(seat);
+    assert_eq!(people_looked_up(&commands), [BOB]);
+    commands
+}
+
+fn people_looked_up(commands: &[MatrixCmd]) -> Vec<&str> {
+    let people = commands.iter().filter_map(|command| match command {
+        MatrixCmd::FetchUserProfile { user_id, .. } => Some(user_id.as_str()),
+        _ => None,
+    });
+    people.collect()
+}
+
+fn person(seat: &mut Seat) -> &mut UserInfoPopup {
+    match &mut seat.app.modal {
+        Some(Modal::UserInfo(popup)) => popup,
+        _ => panic!("the window stays"),
+    }
+}
+
+/// The answer to the last question who that is.
+fn looked_up(seat: &mut Seat, result: Result<UserProfile, String>) {
+    let request = person(seat).request;
+    seat.app.on_matrix(MatrixEvent::UserProfile {
+        request,
+        result: result.map(Box::new),
+    });
+}
+
+/// They were found, and there is something to say of it.
+fn known(note: &str) -> Result<UserProfile, String> {
+    Ok(UserProfile {
+        user_id: BOB.into(),
+        display_name: Some("Bob".into()),
+        note: Some(note.into()),
+        ..UserProfile::default()
+    })
+}
+
+#[test]
+fn a_person_whom_the_worker_refused_to_look_up_is_looked_up_again() {
+    let note = "Their profile could not be loaded";
+    let mut seat = Seat::new();
+    let commands = looks_at_a_person(&mut seat);
+    refused(&mut seat, commands);
+    assert_eq!(person(&mut seat).error, None);
+    assert_eq!(people_looked_up(&told(&mut seat)), [BOB]);
+
+    looked_up(&mut seat, known(note));
+    assert_eq!(person(&mut seat).error, None);
+    assert_eq!(person(&mut seat).notice.as_deref(), Some(note));
+}
+
+fn pinned(id: &str) -> PinnedMessage {
+    PinnedMessage {
+        event_id: id.into(),
+        sender: "Bob".into(),
+        sender_id: Some(BOB.into()),
+        day: "Today".into(),
+        date: None,
+        time: "12:00".into(),
+        snippet: "Lunch at one".into(),
+        redacted: false,
+        undecryptable: false,
+        ignored: false,
+    }
+}
+
+/// They are asked for again whenever one is pinned or unpinned.
+#[test]
+fn the_pinned_messages_stay_where_the_worker_refused_to_look_again() {
+    let mut seat = Seat::new();
+    seat.app.perform(Action::OpenPinned);
+    let commands = told(&mut seat);
+    let is_asked = |commands: &[MatrixCmd]| {
+        let mut asked = commands.iter();
+        asked.any(|command| matches!(command, MatrixCmd::FetchPinned { .. }))
+    };
+    assert!(is_asked(&commands));
+    seat.app.on_matrix(MatrixEvent::PinnedList {
+        room_id: ROOM.into(),
+        items: vec![pinned("$one"), pinned("$two")],
+        error: None,
+    });
+    match &mut seat.app.modal {
+        Some(Modal::Pinned(popup)) => popup.point_at(1),
+        _ => panic!("the window stays"),
+    }
+
+    refused(&mut seat, commands);
+    match &seat.app.modal {
+        Some(Modal::Pinned(popup)) => {
+            assert_eq!((popup.items.len(), popup.place.selected), (2, 1));
+            assert_eq!(popup.error, None);
+        }
+        _ => panic!("the window stays"),
+    }
+    assert!(is_asked(&told(&mut seat)));
 }
