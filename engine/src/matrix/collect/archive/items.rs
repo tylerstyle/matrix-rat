@@ -213,7 +213,7 @@ pub(super) enum AggKind {
     ProfileChange,
     OtherState {
         what: StateEventType,
-        /// See [`convert::leads_back`].
+        /// See [`convert::leads_back`](crate::matrix::convert::leads_back).
         continues: bool,
     },
     Call,

@@ -12,7 +12,7 @@
 //!    fallback to the first two path components when only `/` matches or on non-Linux
 //!    systems. Note: after a lazy unmount (`umount -l`), a hung key stays active until its
 //!    parked OS thread eventually exits.
-//! 2. Bounded component-by-component symlink resolution ([`resolve_symlinks_bounded`]) run
+//! 2. Bounded component-by-component symlink resolution ([`resolve_symlinks_bounded_with`]) run
 //!    only on detached OS threads so a symlink into a dead mount keys the target mount
 //!    rather than the home folder.
 //!    Each hop records its key at once (a walk that hangs inside a dead target marks the
@@ -59,7 +59,7 @@ pub(crate) const MAX_IN_LINE: usize = 4 * MAX_WORKER_USER_FS;
 /// waited for as long as that work may take.)
 const GIVEN_UP_WAIT: Duration = Duration::from_secs(5);
 
-/// Maximum symlink hops followed by [`resolve_symlinks_bounded`].
+/// Maximum symlink hops followed by [`resolve_symlinks_bounded_with`].
 const MAX_SYMLINK_HOPS: usize = 16;
 
 /// Size of one chunk a worker read asks for (`upload::prepare_as_with_progress`). One
@@ -358,19 +358,20 @@ pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     }
 }
 
-/// Resolves symlinks along `path` component-by-component (up to [`MAX_SYMLINK_HOPS`]) so a
-/// symlink pointing onto a network mount keys the target mount rather than the link's
-/// folder. Call ONLY from a detached OS thread, AFTER recording the lexical fallback key.
+/// [`resolve_symlinks_bounded_with`], to its end.
 #[cfg(test)]
 pub(crate) fn resolve_symlinks_bounded(path: &Path) -> PathBuf {
     resolve_symlinks_bounded_with(path, |_, _, _| ControlFlow::Continue(()))
 }
 
-/// [`resolve_symlinks_bounded`], calling `on_hop(link, target, now)` after each link is
-/// read and before the walk goes on into its target: `link` is the link's own path,
-/// `target` where it points, `now` the path as far as it is resolved (the target with
-/// the rest of `path` after it). A `Break` from `on_hop` ends the walk there, before it
-/// goes into the target: what it returns is then `now`.
+/// Resolves symlinks along `path` component-by-component (up to [`MAX_SYMLINK_HOPS`]) so a
+/// symlink pointing onto a network mount keys the target mount rather than the link's
+/// folder. Call ONLY from a detached OS thread, AFTER recording the lexical fallback key.
+///
+/// Calls `on_hop(link, target, now)` after each link is read and before the walk goes on into
+/// its target: `link` is the link's own path, `target` where it points, `now` the path as far
+/// as it is resolved (the target with the rest of `path` after it). A `Break` from `on_hop`
+/// ends the walk there, before it goes into the target: what it returns is then `now`.
 fn resolve_symlinks_bounded_with(
     path: &Path,
     mut on_hop: impl FnMut(&Path, &Path, &Path) -> ControlFlow<()>,
@@ -422,7 +423,7 @@ fn resolve_symlinks_bounded_with(
     current
 }
 
-/// Resolves `path`'s symlinks ([`resolve_symlinks_bounded`]) and keys where it leads, for
+/// Resolves `path`'s symlinks ([`resolve_symlinks_bounded_with`]) and keys where it leads, for
 /// a runner's hung tracking. After each hop, before the walk goes into the target,
 /// `on_step(Some((link, target)), key)` gets the link, where it points and the key of
 /// where the path now leads, so a walk that hangs inside a dead target has marked the

@@ -545,7 +545,7 @@ impl App {
 
     /// Unified vertical scroll dispatch shared by terminal wheel notches
     /// ([`MouseEventKind::ScrollUp`] / [`MouseEventKind::ScrollDown`]) and exact browser
-    /// line-counted scrolls ([`InputEvent::Scroll`]).
+    /// line-counted scrolls ([`InputEvent::Scroll`](crate::input::InputEvent::Scroll)).
     pub(super) fn scroll_at(&mut self, column: u16, row: u16, amount: ScrollAmount) {
         if matches!(amount, ScrollAmount::Lines(0)) {
             return;

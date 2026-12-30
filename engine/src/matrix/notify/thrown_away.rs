@@ -8,11 +8,11 @@
 //! notification rules to the messages, tells of each, and throws them away, as an invitation has no
 //! messages: the room's cache never gets them. So it goes with every answer until the SDK knows.
 //!
-//! Whether a message is news goes by the order in the room ([`notice`](super::notice)): what was
-//! written before the join is not, nor what was read elsewhere. Of these messages the server alone
-//! has the order. So they wait here, while it is asked for the newest messages of their room. What
-//! comes into the room meanwhile waits behind them, so all of it is told in its order. Without an
-//! answer they are told: one too many rather than one missed.
+//! Whether a message is news goes by the order in the room ([`notice`](mod@super::notice)): what
+//! was written before the join is not, nor what was read elsewhere. Of these messages the server
+//! alone has the order. So they wait here, while it is asked for the newest messages of their room.
+//! What comes into the room meanwhile waits behind them, so all of it is told in its order. Without
+//! an answer they are told: one too many rather than one missed.
 //!
 //! The SDK tells of one message after the other, and the server can have answered before it is
 //! through. So what the server said is kept for a moment: it is asked once for all that came with

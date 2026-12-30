@@ -42,7 +42,7 @@ pub(crate) fn backoff_for(attempt: usize) -> Duration {
         .unwrap_or(Duration::from_secs(30))
 }
 
-/// Runs a fallback closure on drop unless disarmed via [`Self::disarm`].
+/// Runs a fallback closure on drop.
 ///
 /// Use for local busy-set cleanup (which must run on normal completion, panic, and abort
 /// alike) and for synchronous threads where unwinding drops stack locals directly.

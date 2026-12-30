@@ -218,7 +218,7 @@ pub enum MatrixEvent {
     Security(Security),
     /// A device verification moved on.
     Verification(VerifyUpdate),
-    /// Outcome of [`VerifyCmd::SetUp`].
+    /// Outcome of [`VerifyCmd::SetUp`](crate::matrix::verify::VerifyCmd::SetUp).
     CrossSigningSetUp(SetUpOutcome),
     /// The spaces the user is in, with the rooms in each. Replaces the previous list.
     Spaces(Vec<SpaceSummary>),
@@ -409,7 +409,8 @@ pub enum MatrixEvent {
         uploads: Vec<Interrupted>,
         more: usize,
     },
-    /// What waited to be sent when an earlier session ended for good ([`waited`]).
+    /// What waited to be sent when an earlier session ended for good
+    /// ([`waited`](crate::matrix::waited)).
     Waited(Waited),
     /// Joined members and `@room` permission for a room, used for `@` completions.
     /// The members come in the order of their names (see `App::on_room_members`).
@@ -616,10 +617,10 @@ pub enum MatrixEvent {
         result: Result<String, DateJumpError>,
     },
     /// The background Matrix worker task panicked and unwound; its event channel closes
-    /// right after this. On unwind [`SyncStopGuard`] triggers an asynchronous
-    /// `SyncService::stop()`; callers must fence any respawn against [`ActiveClientSlot`]
-    /// so a second `Client` is never opened while the previous `Client` and its SQLite
-    /// stores are still shutting down.
+    /// right after this. On unwind [`SyncStopGuard`](crate::matrix::sync_start_stop::SyncStopGuard)
+    /// triggers an asynchronous `SyncService::stop()`; callers must fence any respawn against
+    /// [`ActiveClientSlot`](crate::matrix::ActiveClientSlot) so a second `Client` is never opened
+    /// while the previous `Client` and its SQLite stores are still shutting down.
     WorkerCrashed,
     /// The worker's session unwinds from a panic: sent as its timelines, which hold all
     /// the work that owes an answer, are dropped, before that work answers. What follows

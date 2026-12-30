@@ -46,8 +46,8 @@ fn free_aside(_: &OnDisk, paths: &Paths) -> Option<std::path::PathBuf> {
 }
 
 /// The stores set aside at earlier logins, as data folders of their own: a store there
-/// opens with [`super::stores::offline_client`] and the passphrase its session file holds (or
-/// names).
+/// opens with [`offline_client_tracked`](super::stores::offline_client_tracked) and the passphrase
+/// its session file holds (or names).
 pub(super) fn set_aside_paths(_: &OnDisk, paths: &Paths) -> Vec<Paths> {
     (1..=crate::storage::ASIDE_MOST)
         .map(|n| aside_dir(paths, n))

@@ -1,11 +1,42 @@
-//! The demo's pictures that move, made in code: a ball that goes round. One plays, one is
-//! so large that it plays at a lower resolution, and one has more frames than a picture may
-//! have, to show what that looks like.
+//! The demo's pictures, made in code. The still one is a palette. Those that move show a ball
+//! that goes round: one plays, one is so large that it plays at a lower resolution, and one has more
+//! frames than a picture may have, to show what that looks like.
 
 use image::{DynamicImage, Rgba, RgbaImage};
 
-use super::demo_picture;
 use crate::model::{DEMO_ANIMATION, DEMO_LARGE_ANIMATION, DEMO_LONG_ANIMATION};
+
+/// The picture of the demo data: a palette, warm to cool, light at the top.
+pub fn demo_picture(width: u32, height: u32) -> DynamicImage {
+    let (width, height) = (width.max(1), height.max(1));
+    let image = RgbaImage::from_fn(width, height, |x, y| {
+        let across = x as f32 / width as f32;
+        let down = y as f32 / height as f32;
+        // Eight hard-edged swatches, shaded smoothly from top to bottom.
+        let swatch = (across * 8.0).floor() / 8.0;
+        let hue = 20.0 + swatch * 230.0;
+        let lightness = 0.78 - down * 0.5;
+        let [r, g, b] = hsl(hue, 0.62, lightness);
+        Rgba([r, g, b, 255])
+    });
+    DynamicImage::ImageRgba8(image)
+}
+
+fn hsl(hue: f32, saturation: f32, lightness: f32) -> [u8; 3] {
+    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+    let sector = (hue.rem_euclid(360.0)) / 60.0;
+    let x = chroma * (1.0 - (sector % 2.0 - 1.0).abs());
+    let (r, g, b) = match sector as u32 {
+        0 => (chroma, x, 0.0),
+        1 => (x, chroma, 0.0),
+        2 => (0.0, chroma, x),
+        3 => (0.0, x, chroma),
+        4 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    let lift = lightness - chroma / 2.0;
+    [r, g, b].map(|value| ((value + lift).clamp(0.0, 1.0) * 255.0).round() as u8)
+}
 
 /// Frames of a round: a little over a second.
 #[cfg(not(target_family = "wasm"))]
@@ -280,6 +311,19 @@ mod tests {
     use image::AnimationDecoder;
     use image::codecs::gif::GifDecoder;
     use std::io::Cursor;
+
+    #[test]
+    fn demo_picture_has_colour() {
+        let picture = demo_picture(80, 40).into_rgba8();
+        let left = picture.get_pixel(2, 2);
+        let right = picture.get_pixel(77, 2);
+        let bottom = picture.get_pixel(2, 38);
+        assert_ne!(left, right);
+        assert_ne!(left, bottom);
+        // Warm on the left, cool on the right.
+        assert!(left[0] > left[2]);
+        assert!(right[2] > right[0]);
+    }
 
     #[test]
     fn wasm_demo_orbit_gif_is_valid_looping_two_frame_gif() {

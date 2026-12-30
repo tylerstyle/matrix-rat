@@ -17,8 +17,9 @@ use crate::rt;
 /// Only restart a `Running` sync on `NudgeSync` if no sync response landed for this long.
 pub(super) const SYNC_NUDGE_STALE: Duration = Duration::from_secs(10);
 
-/// The same for [`MatrixCmd::NudgeSyncAfterFocus`]: longer than a long poll of a quiet
-/// account (30 s), so that switching windows does not stop a sync that is fine.
+/// The same for [`MatrixCmd::NudgeSyncAfterFocus`](crate::matrix::MatrixCmd::NudgeSyncAfterFocus):
+/// longer than a long poll of a quiet account (30 s), so that switching windows does not stop a
+/// sync that is fine.
 pub(super) const SYNC_FOCUS_STALE: Duration = Duration::from_secs(40);
 
 /// How long after a start the sync is stopped at the soonest (on the terminal), and how

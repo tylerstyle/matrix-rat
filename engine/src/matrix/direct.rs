@@ -38,8 +38,9 @@
 //! - Nor does the door look again after that upload. Who logs in on a new device meanwhile is told by
 //!   the sync, which runs then.
 //! - The devices of the people in a room are asked for once as an outage of the sync begins and once
-//!   as it ends ([`Session::outage`]), not for each message. And if the server was silent when they
-//!   were asked for, here or for the queues, nobody waits for another answer in that outage.
+//!   as it ends (`Session::outage`), not for each
+//!   message. And if the server was silent when they were asked for, here or for the queues, nobody
+//!   waits for another answer in that outage.
 //! - For a reaction the door does not ask whether it has gone out yet: while nothing may go out, one
 //!   that waits in the send queue still is not taken back either.
 

@@ -39,7 +39,7 @@ impl App {
     /// A tap on `key` of the key bar: the event it stands for, for [`Self::on_event`]. None
     /// for `Ctrl` and `Alt`, which wait for the next key, for any key just after the app
     /// took the text field away ([`Self::key_bar_rests`]), and for the second one of a double
-    /// tap whose first one asked something ([`super::twice`]).
+    /// tap whose first one asked something ([`twice`](crate::app::twice)).
     pub fn press_bar_key(&mut self, key: crate::keybar::BarKey) -> Option<InputEvent> {
         if self.key_bar_rests() || self.is_second_tap(key) {
             return None;

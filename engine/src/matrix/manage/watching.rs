@@ -784,7 +784,7 @@ async fn fetch_effective_retention(room: &Room) -> Option<RoomRetention> {
     (!retention.is_empty()).then_some(retention)
 }
 
-/// The changes of `room`'s info for [`watch`], polled only when they woke: an eyeball
+/// The changes of `room`'s info for [`watch()`], polled only when they woke: an eyeball
 /// subscriber, which keeps a waker on every poll that finds nothing new until the info
 /// changes, so the watch's turns for a refresh or a postponed fetch left it one each
 /// (`wakers`).

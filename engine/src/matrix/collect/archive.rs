@@ -16,7 +16,7 @@
 //!
 //! On `wasm32` (single-threaded browser page), work yields to the browser event loop via
 //! `Yielder` (backed by `MessageChannel`, never throttled `setTimeout(0)` or
-//! `scheduler.yield()`) whenever [`YIELD_INTERVAL`] (~30 ms) has elapsed since the previous
+//! `scheduler.yield()`) whenever `YIELD_INTERVAL` (~30 ms) has elapsed since the previous
 //! yield or awaited fetch across paging, UTD decryption retries, deduplication,
 //! aggregation, profile/member loading, message conversion, and writing so queued timers,
 //! sync fetches, progress paints, and `Esc` cancellation stay responsive without hidden-tab
@@ -102,8 +102,8 @@ pub(super) const YIELD_CHECK_STRIDE: usize = 64;
 
 /// Elapsed-time yield helper for `wasm32` (no-op on native).
 ///
-/// Yields via [`rt::yield_turn`] (`MessageChannel`) only when [`YIELD_INTERVAL`] (~30 ms)
-/// of synchronous work has passed since the last yield or awaited fetch.
+/// Yields via [`rt::yield_turn`](crate::rt::yield_turn) (`MessageChannel`) only when
+/// `YIELD_INTERVAL` (~30 ms) of synchronous work has passed since the last yield or awaited fetch.
 pub(super) struct Yielder {
     #[cfg(target_family = "wasm")]
     last: crate::time::Instant,
@@ -126,7 +126,7 @@ impl Yielder {
         }
     }
 
-    /// Yields to the browser event loop on `wasm32` if [`YIELD_INTERVAL`] has elapsed.
+    /// Yields to the browser event loop on `wasm32` if `YIELD_INTERVAL` has elapsed.
     pub(super) async fn maybe_yield(&mut self) {
         #[cfg(target_family = "wasm")]
         if self.last.elapsed() >= YIELD_INTERVAL {

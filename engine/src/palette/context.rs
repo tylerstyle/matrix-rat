@@ -281,7 +281,8 @@ pub struct PaletteContext {
     pub update_offer: bool,
     /// Whether a validated local crash note from a previous run is available to view.
     pub has_crash_note: bool,
-    /// Something that has to be read waits ([`Action::ReadNotice`]).
+    /// Something that has to be read waits
+    /// ([`Action::ReadNotice`](crate::action::Action::ReadNotice)).
     pub notice_waits: bool,
     /// Whether the Matrix worker stopped unexpectedly and can be restarted manually.
     pub worker_can_restart: bool,

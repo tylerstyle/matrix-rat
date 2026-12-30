@@ -26,7 +26,8 @@ impl App {
         self.images.avatar_bytes(id)
     }
 
-    /// Outcome of [`OsRequest::DownscaleAvatar`] from the browser shell.
+    /// Outcome of [`OsRequest::DownscaleAvatar`](super::OsRequest::DownscaleAvatar) from the
+    /// browser shell.
     pub fn on_browser_avatar_scaled(
         &mut self,
         id: u64,
@@ -57,7 +58,7 @@ impl App {
     }
 
     /// Whether `id` still corresponds to an active, non-evicted, non-superseded
-    /// [`OsRequest::DownscaleAvatar`] job (`images N1`).
+    /// [`OsRequest::DownscaleAvatar`](super::OsRequest::DownscaleAvatar) job (`images N1`).
     pub fn has_pending_avatar_rescale(&self, id: u64) -> bool {
         self.images.has_pending_avatar_rescale(id)
     }

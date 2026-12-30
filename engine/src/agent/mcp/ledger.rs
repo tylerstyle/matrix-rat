@@ -59,9 +59,9 @@ impl<V> Bounded<V> {
 /// seen long ago, and a message handed over can change afterwards.
 pub(super) struct Ledger {
     /// Every message a look at the room has shown. A look takes the room's newest
-    /// [`proto::READ_MAX`], and reads further back when none of them is known, so what
-    /// is known has no holes but [`Self::gaps`]: a message that is not known but stands
-    /// after one that is was not there at the time. (What a wait only hears is not
+    /// [`proto::READ_MAX`](crate::agent::proto::READ_MAX), and reads further back when none of them
+    /// is known, so what is known has no holes but [`Self::gaps`]: a message that is not known but
+    /// stands after one that is was not there at the time. (What a wait only hears is not
     /// known by that: something can be missing before it. The next look finds out.)
     pub(super) known: Bounded<()>,
     /// Where looks did not reach back to what was known, oldest first; at most
