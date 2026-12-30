@@ -17,9 +17,11 @@ use crate::text::{is_blank, sanitize_line, truncate};
 /// The most of a tombstone's own words that are kept, in columns: someone else's text,
 /// shown on one line.
 pub const REASON_MAX: usize = 160;
-/// The most rooms followed from one room to the room it continues in, and on. A longer
-/// chain than this is made up.
-const CHAIN_MAX: usize = 64;
+/// The most rooms followed from one room to the room it continues in, and on, or back the same
+/// way. So many older versions of a room the room list leaves out, and as many are left together
+/// with it (`matrix::manage::leaving`): nobody leaves a room along with another one that the list
+/// shows beside it. A longer chain than this is made up.
+pub const CHAIN_MAX: usize = 64;
 
 /// How a room is linked to the room that replaced it and to the room it replaced.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -131,7 +133,7 @@ pub fn superseded<'a>(
             if !follows {
                 break;
             }
-            if !seen.insert(next) || seen.len() > CHAIN_MAX {
+            if seen.len() > CHAIN_MAX || !seen.insert(next) {
                 ends = false;
                 break;
             }

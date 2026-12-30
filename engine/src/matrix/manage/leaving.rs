@@ -19,14 +19,12 @@ use super::{Failed, STEPS, failed};
 use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::left::LeftRooms;
 use crate::matrix::requests;
+use crate::replaced::CHAIN_MAX;
 use crate::rt;
 use crate::way_out::WayOut;
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
-
-/// The most older rooms that go along with one.
-const OLDER: usize = 100;
 
 /// The rooms that go along when `room` is left, the newest first.
 pub(super) fn older_rooms(room: &Room) -> Vec<Room> {
@@ -50,11 +48,11 @@ fn replaced_by_it(newer: &Room) -> Option<OwnedRoomId> {
 }
 
 /// Goes back from the room `newest` to the one `before` it, and so on: to each room once, and
-/// not to more than [`OLDER`].
+/// not to more than [`CHAIN_MAX`]: those are the ones that the room list leaves out.
 fn back_from(newest: &RoomId, before: impl Fn(&RoomId) -> Option<OwnedRoomId>) -> Vec<OwnedRoomId> {
     let mut seen = HashSet::from([newest.to_owned()]);
     let mut older: Vec<OwnedRoomId> = Vec::new();
-    while older.len() < OLDER {
+    while older.len() < CHAIN_MAX {
         let at = older.last().map_or(newest, |last| last);
         match before(at) {
             Some(next) if seen.insert(next.clone()) => older.push(next),

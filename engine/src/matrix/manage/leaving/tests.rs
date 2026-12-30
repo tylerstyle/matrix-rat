@@ -5,12 +5,13 @@ use matrix_sdk::RoomState;
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use serde_json::{Value, json};
 
-use super::{OLDER, back_from};
+use super::back_from;
 use crate::matrix::direct::Door;
 use crate::matrix::left::LeftRooms;
 use crate::matrix::manage::tests::{commands, next_manage, told, unanswered};
 use crate::matrix::manage::{ManageCmd, ManageEvent, head};
 use crate::matrix::spaces::fake::{self, Reply};
+use crate::replaced::{CHAIN_MAX, Lineage, superseded};
 use crate::way_out::WayOut;
 
 mod server;
@@ -357,8 +358,8 @@ fn the_way_back_goes_to_each_room_once_and_not_on_for_ever() {
         (2, Some(0), 1),
         (3, Some(0), 2),
         (3, Some(1), 2),
-        (OLDER + 1, None, OLDER),
-        (OLDER + 3, None, OLDER),
+        (CHAIN_MAX + 1, None, CHAIN_MAX),
+        (CHAIN_MAX + 3, None, CHAIN_MAX),
     ] {
         // (Each is asked about by its name alone.)
         let before = |room: &RoomId| {
@@ -374,6 +375,33 @@ fn the_way_back_goes_to_each_room_once_and_not_on_for_ever() {
             expected,
             "{rooms} rooms, the oldest after {oldest_after:?}"
         );
+    }
+}
+
+/// However often a room was replaced: one that the list still shows is not left with another.
+#[test]
+fn the_rooms_left_with_one_are_those_that_the_room_list_leaves_out_for_it() {
+    // Room 0 is the newest.
+    let name = |n: usize| format!("!r{n}:localhost");
+    for rooms in [1, 2, 50, CHAIN_MAX, CHAIN_MAX + 1, CHAIN_MAX + 2, 101, 120] {
+        let lineage = |n: usize| Lineage {
+            tombstoned: n > 0,
+            successor: n.checked_sub(1).map(name),
+            predecessor: (n + 1 < rooms).then(|| name(n + 1)),
+            ..Lineage::default()
+        };
+        let all: Vec<(String, Lineage)> = (0..rooms).map(|n| (name(n), lineage(n))).collect();
+        let hidden = superseded(all.iter().map(|(id, lineage)| (id.as_str(), lineage, true)));
+        let before = |room: &RoomId| {
+            let (_, lineage) = all.iter().find(|(id, _)| id == room.as_str()).unwrap();
+            lineage
+                .predecessor
+                .as_deref()
+                .map(|id| id.try_into().unwrap())
+        };
+        let go = back_from(&OwnedRoomId::try_from(name(0)).unwrap(), before);
+        let go = go.iter().map(ToString::to_string).collect();
+        assert_eq!(hidden, go, "{rooms} rooms");
     }
 }
 
