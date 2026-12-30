@@ -415,6 +415,13 @@ impl HitMap {
             .copied()
     }
 
+    /// Whether a window lies over what else is at this place.
+    pub(crate) fn is_covered(&self, column: u16, row: u16) -> bool {
+        let position = Position::new(column, row);
+        let covers = |(rect, id): &(Rect, HitId)| *id == HitId::Backdrop && rect.contains(position);
+        self.entries.iter().any(covers)
+    }
+
     /// Where something was drawn in the last frame: the smallest rectangle around
     /// everything registered for it (a message is registered row by row).
     pub fn rect_of(&self, id: HitId) -> Option<Rect> {

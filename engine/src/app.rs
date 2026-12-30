@@ -31,6 +31,7 @@ mod emoji_picker;
 mod emotes;
 mod external_editor;
 mod files;
+mod finger;
 mod first_room;
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) mod fresh;
@@ -138,6 +139,7 @@ pub use drafts::{
 pub use emoji_browser::{
     BrowserDraftLine, BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
 };
+pub use finger::Touched;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use fs_query::AVATAR_PREPARE_TIMEOUT;
 #[cfg(not(target_family = "wasm"))]
@@ -256,6 +258,8 @@ pub struct App {
     clicks: twice::Clicks,
     /// Which entries stand in the rows of the last frame (see `rows_seen`).
     rows_seen: rows_seen::RowsSeen,
+    /// What the finger came down on whose touch is handled as a click now (see `finger`).
+    touched: Option<finger::Touched>,
     /// What the open window asks to be pressed again (see `question`).
     asking: question::Asking,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
@@ -936,6 +940,7 @@ impl App {
             asked: None,
             clicks: twice::Clicks::default(),
             rows_seen: rows_seen::RowsSeen::default(),
+            touched: None,
             asking: question::Asking::default(),
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
@@ -1259,6 +1264,7 @@ impl App {
             ringing_call,
             clicks,
             rows_seen,
+            touched,
             os_requests,
             audio,
             video,
@@ -1407,6 +1413,7 @@ impl App {
         // They stand for the rooms and messages by their positions (see `drawn`).
         hits.clear();
         *rows_seen = Default::default();
+        *touched = None;
         // The whole list kept for a replaced room that was open would list them again.
         *replaced = Default::default();
         *active = 0;

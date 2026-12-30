@@ -39,10 +39,10 @@ use grid::{DefaultCellColors, GridBackend};
 use matrix_rat_engine::engine::{
     App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, CursorHint, EmojiCategory, EventBatch,
     FilePlace, HeldEvents, InputEvent, Instant, KeyEventKind, MatrixEvent, MatrixHandle,
-    MissedTickBehavior, NotificationFailure, NotificationPermission, OsRequest, Picked,
+    MissedTickBehavior, MouseEvent, NotificationFailure, NotificationPermission, OsRequest, Picked,
     PictureKind, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
-    RecordUpdate, ShellCommand, StorageEstimate, SyncStatus, UpdateBanner, VideoEvent, VideoUpdate,
-    WorkerStop, Zeroizing, draw, interval, sleep_until,
+    RecordUpdate, ShellCommand, StorageEstimate, SyncStatus, Touched, UpdateBanner, VideoEvent,
+    VideoUpdate, WorkerStop, Zeroizing, draw, interval, sleep_until,
 };
 use ratzilla::ratatui::Terminal;
 use ratzilla::ratatui::layout::Size;
@@ -62,6 +62,8 @@ pub(crate) static STOPPED: AtomicBool = AtomicBool::new(false);
 /// Something that happened, for the app.
 pub(crate) enum Work {
     Input(InputEvent),
+    /// The click that a touch became, with what the finger had come down on.
+    Touch(MouseEvent, Touched),
     /// Mirrors a non-collapsed DOM selection (or clears it) in the focused composer.
     ComposerSelection(Option<(usize, usize)>),
     /// The shell's native text control lost DOM focus: clear active room-filter focus
@@ -213,7 +215,8 @@ impl Work {
             Self::Input(event) => {
                 !matches!(event, InputEvent::Edit { .. } | InputEvent::Scroll { .. })
             }
-            Self::Files(..)
+            Self::Touch(..)
+            | Self::Files(..)
             | Self::ReadingFiles(_)
             | Self::OpenRefused
             | Self::CrashNoteCleared(_)
@@ -697,6 +700,7 @@ impl Shell {
                         app.on_notification_permission(dom::notification_permission());
                     }
                 }
+                Work::Touch(mouse, touched) => app.on_touch(mouse, touched),
                 Work::ComposerSelection(range) => app.set_composer_selection(range),
                 Work::ClearRoomFilterActive => {
                     let _ = app.clear_room_filter_active();

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use matrix_rat_engine::engine::{
     BarKey, InputEvent, Instant, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-    ShellCommand, sleep_until,
+    ShellCommand, Touched, sleep_until,
 };
 use web_sys::{Document, Element, Event, PointerEvent, WheelEvent, Window};
 
@@ -50,6 +50,8 @@ pub(super) struct Pointers {
     bar_hold_gen: Cell<u64>,
     /// The active touch gesture; other pointers (and mouse) wait until it ends.
     pub(super) touch: RefCell<TouchGesture>,
+    /// What the finger of that gesture came down on: the rooms may move while it is there.
+    touched: RefCell<Touched>,
     /// Two-pointer / iOS Safari pinch-to-resize state over `#term`.
     pub(super) pinch: RefCell<PinchZoom>,
     wheel: Cell<WheelScroll>,
@@ -68,6 +70,7 @@ pub(super) fn install(
         bar_hold: Cell::new(None),
         bar_hold_gen: Cell::new(0),
         touch: RefCell::new(TouchGesture::default()),
+        touched: RefCell::new(Touched::NoRoom),
         pinch: RefCell::new(PinchZoom::default()),
         wheel: Cell::new(WheelScroll::default()),
     });
@@ -124,14 +127,22 @@ fn mouse(kind: MouseEventKind, (column, row): (u16, u16), event: &web_sys::Mouse
     }))
 }
 
-/// A touch-synthesized mouse event (no keyboard modifiers).
-fn touch_mouse(kind: MouseEventKind, (column, row): (u16, u16)) -> Work {
-    Work::Input(InputEvent::Mouse(MouseEvent {
+/// The click that a touch at `cell` becomes: the button goes down, for what the finger came down
+/// on, and up again. (No keyboard modifiers.)
+fn touch_click(button: MouseButton, cell: (u16, u16), touched: &RefCell<Touched>) -> [Work; 2] {
+    let mouse = |kind| MouseEvent {
         kind,
-        column,
-        row,
+        column: cell.0,
+        row: cell.1,
         modifiers: KeyModifiers::NONE,
-    }))
+    };
+    [
+        Work::Touch(
+            mouse(MouseEventKind::Down(button)),
+            touched.borrow().clone(),
+        ),
+        Work::Input(InputEvent::Mouse(mouse(MouseEventKind::Up(button)))),
+    ]
 }
 
 /// What a tap or a click at `cell` does with the focus of the page's text field.
@@ -145,8 +156,8 @@ fn tap_focus(shell: &Shell, cell: (u16, u16)) -> GestureFocus {
     }
 }
 
-/// Delivers the engine input events produced by a touch gesture.
-fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect, time_ms: f64) {
+/// Delivers the engine input events produced by a touch gesture that began on `touched`.
+fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect, touched: &RefCell<Touched>, time_ms: f64) {
     match effect {
         TouchEffect::Tap { cell } => {
             if let Some(key) = shell.key_bar_hit(cell.0, cell.1) {
@@ -157,11 +168,9 @@ fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect, time_ms: f64) {
                 shell.press_composer_send();
                 return;
             }
-            shell.run_gesture(
-                touch_mouse(MouseEventKind::Down(MouseButton::Left), cell),
-                tap_focus(shell, cell),
-            );
-            shell.run(touch_mouse(MouseEventKind::Up(MouseButton::Left), cell));
+            let [down, up] = touch_click(MouseButton::Left, cell, touched);
+            shell.run_gesture(down, tap_focus(shell, cell));
+            shell.run(up);
         }
         TouchEffect::LongPress { cell } => {
             if let Some(key) = shell.key_bar_hit(cell.0, cell.1) {
@@ -173,8 +182,9 @@ fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect, time_ms: f64) {
             if shell.is_composer_send_hit(cell.0, cell.1) {
                 return;
             }
-            shell.run(touch_mouse(MouseEventKind::Down(MouseButton::Right), cell));
-            shell.run(touch_mouse(MouseEventKind::Up(MouseButton::Right), cell));
+            let [down, up] = touch_click(MouseButton::Right, cell, touched);
+            shell.run(down);
+            shell.run(up);
         }
         TouchEffect::Swipe { lines, cell } => {
             shell.run(Work::Input(InputEvent::Scroll {
@@ -305,7 +315,7 @@ impl Pointers {
         self.after(delay_ms, move |this| {
             let effect = this.touch.borrow_mut().long_press(pointer, generation);
             if let Some(effect) = effect {
-                emit_touch(&this.shell, effect, 0.0);
+                emit_touch(&this.shell, effect, &this.touched, 0.0);
             }
         });
     }
@@ -401,6 +411,9 @@ impl Pointers {
         let Some(generation) = generation else {
             return;
         };
+        if let Some((column, row)) = start_cell {
+            *self.touched.borrow_mut() = self.shell.touched_at(column, row);
+        }
         if keep {
             self.keep(event);
         }
@@ -562,7 +575,7 @@ impl Pointers {
             .borrow_mut()
             .move_to(pointer, x, y, time_ms, &grid);
         if let Some(effect) = effect {
-            emit_touch(shell, effect, time_ms);
+            emit_touch(shell, effect, &self.touched, time_ms);
         }
     }
 
@@ -618,7 +631,7 @@ impl Pointers {
                 older,
             ))));
         } else if let Some(effect) = effect {
-            emit_touch(shell, effect, time_ms);
+            emit_touch(shell, effect, &self.touched, time_ms);
         }
     }
 

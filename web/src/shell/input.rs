@@ -8,12 +8,19 @@ use crate::keybar::{self, BarKey, KeyBarMode, ModifierLatch};
 use crate::keys::KeyDown;
 use crate::typing::{self, Step, Wanted};
 use crate::{bitmaps, dom, field_dom};
-use matrix_rat_engine::engine::{InputEvent, KeyEvent, LineKind, TextKind};
+use matrix_rat_engine::engine::{InputEvent, KeyEvent, LineKind, TextKind, Touched};
 use std::rc::Rc;
 
 impl Shell {
     pub(crate) fn field(&self) -> &field_dom::TextField {
         &self.field
+    }
+
+    /// What a finger comes down on at grid cell `(col, row)`.
+    pub(crate) fn touched_at(&self, col: u16, row: u16) -> Touched {
+        self.app
+            .try_borrow()
+            .map_or(Touched::NoRoom, |app| app.touched_at(col, row))
     }
 
     /// Whether grid cell `(col, row)` sits on a text input or the composer pane.

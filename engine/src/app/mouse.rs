@@ -190,7 +190,7 @@ impl App {
 
     pub(super) fn on_mouse(&mut self, mouse: MouseEvent) {
         let hit_rect = self.hits.at_rect(mouse.column, mouse.row);
-        let hit = hit_rect.map(|(_, id)| id);
+        let hit = self.is_meant_for(&mouse, hit_rect.map(|(_, id)| id));
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && hit != Some(HitId::Do(Action::RecordVoice))
         {
