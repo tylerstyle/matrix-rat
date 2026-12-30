@@ -19,8 +19,8 @@
 //!    target), and the link itself is remembered ([`LinkAliases`]) so a later path under
 //!    the same link is checked against its target's key without touching the disk.
 //! 3. [`run_user_path_read_progress`]: bounded detached-thread execution for the Matrix
-//!    worker's user-path reads (`matrix/upload.rs` and `matrix/people.rs`), separating a
-//!    short open/metadata hang timeout (the only phase that marks a mount hung) from a
+//!    worker's user-path reads (`matrix/upload.rs` and `matrix/people/own_profile.rs`),
+//!    separating a short open/metadata hang timeout (the only phase that marks a mount hung) from a
 //!    progress-based chunk-read idle bound and decode bound so slow-but-moving reads of
 //!    large files on healthy network mounts succeed. A read the waiter gave up on is
 //!    told to stop ([`ReadProgress`] returns `false`), so it frees its slot at its next
@@ -111,7 +111,8 @@ impl ReadBounds {
         }
     }
 
-    /// Bounds for reading and decoding an avatar image from disk (`matrix/people.rs`):
+    /// Bounds for reading and decoding an avatar image from disk
+    /// (`matrix/people/own_profile.rs`):
     /// 5 s open/stat hang check; then one 64 KiB chunk every 30 s at least, and the whole
     /// file within 10 min; 15 s to decode the picture.
     pub(crate) const fn for_avatar() -> Self {
