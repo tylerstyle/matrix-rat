@@ -391,9 +391,9 @@ impl PhoneKeyboard {
 ///    break), then an open completion takes it, then the setting "Enter on phones" sends
 ///    ([`BeforeInputAction::Submit`], on a phone's own keyboard only); otherwise the
 ///    break is inserted. One-line and secret fields submit.
-/// 2. When step 14's Ctrl/Alt latch is armed and a single character is inserted
+/// 2. When the key bar's Ctrl/Alt latch is armed and a single character is inserted
 ///    (`insertText` or `insertCompositionText`), consumes the latch via
-///    [`ModifierLatch::apply_text`] and returns [`BeforeInputAction::Key`].
+///    [`keybar::apply_text`] and returns [`BeforeInputAction::Key`].
 /// 3. Everything else (including `insertFromPaste`, autocorrect, dictation, deletions)
 ///    is allowed natively.
 pub fn beforeinput_action_for(
