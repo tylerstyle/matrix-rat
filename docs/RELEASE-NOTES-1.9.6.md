@@ -29,6 +29,8 @@ code has been divided into small parts by subject, so that others can find their
   notifications could also come for messages from before you joined.
 - **New messages are counted after a short outage, too,** while you read further up.
 - **A click on a list that has just changed** goes to the entry you saw there, or matrix-rat asks you to try again.
+- **The mark "(pinned)" beside a message** comes and goes at once when somebody pins or unpins it. Until now it did so only with the
+  next change in the room.
 
 ### Lists and windows
 - **After the connection had to start again, open windows ask once more by themselves:** details of a message, the gallery, the preview of
