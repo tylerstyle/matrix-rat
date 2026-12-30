@@ -1280,7 +1280,7 @@ async fn an_agent_answers_edits_reacts_reads_back_and_downloads_a_verified_users
     use crate::matrix::testing::{
         accept_invitations, first_device, homeserver, new_account, plain_login, worker_paths,
     };
-    use crate::matrix::verify::tests::verify_each_other;
+    use crate::matrix::verify::on_a_server::verify_each_other;
     use crate::matrix::{MatrixCmd, SecretStoreMode};
 
     fn png(width: u32) -> Vec<u8> {

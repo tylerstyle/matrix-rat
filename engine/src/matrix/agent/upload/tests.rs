@@ -343,7 +343,7 @@ async fn a_verified_user_reads_the_files_that_an_agent_sends() {
     use crate::matrix::testing::{
         accept_invitations, first_device, new_account, plain_login, worker_paths,
     };
-    use crate::matrix::verify::tests::verify_each_other;
+    use crate::matrix::verify::on_a_server::verify_each_other;
     use crate::matrix::{MatrixCmd, SecretStoreMode};
 
     // The account that `serve` runs as, and the person, who verify each other.

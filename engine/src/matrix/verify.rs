@@ -3333,4 +3333,7 @@ pub(super) async fn recovery_to_ask(client: &Client) -> RecoveryStatus {
 }
 
 #[cfg(test)]
+pub(super) mod on_a_server;
+
+#[cfg(test)]
 pub(super) mod tests;
