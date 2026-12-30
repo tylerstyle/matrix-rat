@@ -85,7 +85,7 @@ impl Waits {
 }
 
 /// `1 file`, `2 files`; nothing for none.
-fn so_many(n: usize, what: &str) -> Option<String> {
+pub(in crate::app) fn so_many(n: usize, what: &str) -> Option<String> {
     match n {
         0 => None,
         1 => Some(format!("1 {what}")),

@@ -126,6 +126,7 @@ impl App {
                 self.first_room.login_again_asked(room_open);
                 self.devices.pending_key = shown_key;
                 self.note_whose_login_ended(&target.user_id);
+                self.count_saved_at_login(&target.user_id);
                 let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
             }

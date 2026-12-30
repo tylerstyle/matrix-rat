@@ -271,7 +271,7 @@ fn the_question_before_a_logout_names_the_saved_messages() {
                 drafts: drafts.collect(),
             });
         };
-        let sentence = format!("Logging out also deletes your {saved}.");
+        let sentence = format!("Logging out also deletes {saved}.");
         // (The second time after a new login: they are not counted twice.)
         for _ in 0..2 {
             app.modal = None;

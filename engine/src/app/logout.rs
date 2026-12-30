@@ -1,8 +1,9 @@
-//! What a logout loses: keys without a backup, messages not sent yet, drafts, older stores. The
-//! sentences for its question are made here, and what the account kept on this machine is
-//! removed. The login screen with its own "Log out" is another subject.
+//! What a logout loses: keys without a backup, messages not sent yet, drafts, saved messages, older
+//! stores. The sentences for its question are made here, and what the account kept on this machine
+//! is removed. The login screen with its own "Log out" is another subject.
 
 use super::App;
+use super::queued::so_many;
 use crate::modal::LoginForm;
 use crate::storage::Key;
 
@@ -38,7 +39,8 @@ impl App {
     /// The same in few words, for where these have no room.
     pub(crate) fn logout_offer_in_short(&self) -> String {
         let mut offer = LoginForm::LOGOUT_OFFER_SHORT.to_owned();
-        for lost in [self.unsent_in_short(), self.old_stores_lost()]
+        let [unsent, saved] = self.unsent_and_saved_in_short();
+        for lost in [unsent, saved, self.old_stores_lost()]
             .into_iter()
             .flatten()
         {
@@ -53,9 +55,27 @@ impl App {
     pub(crate) fn losses_at_login(&self) -> Option<String> {
         let unsent = self.unsent_words();
         let unsent = unsent.map(|(some, them)| format!("{some}: logging out drops {them}."));
-        let lost = [unsent, self.earlier_stores_lost()];
+        let lost = [unsent, self.saved_lost(), self.earlier_stores_lost()];
         let lost: Vec<String> = lost.into_iter().flatten().collect();
         (!lost.is_empty()).then(|| lost.join(" "))
+    }
+
+    /// The saved messages go with a logout: they are on this device only.
+    fn saved_lost(&self) -> Option<String> {
+        let saved = so_many(self.bookmarks.go_with_a_logout(), "saved message")?;
+        Some(format!("Logging out also deletes {saved}."))
+    }
+
+    /// What is not sent and what is saved, in few words. (Beside what is not sent, "12 saved" says
+    /// enough.)
+    fn unsent_and_saved_in_short(&self) -> [Option<String>; 2] {
+        let saved = self.bookmarks.go_with_a_logout();
+        let unsent = self.unsent_in_short();
+        let saved = match unsent {
+            Some(_) => (saved > 0).then(|| format!("{saved} saved")),
+            None => so_many(saved, "saved message"),
+        };
+        [unsent, saved]
     }
 
     /// The stores that go with a logout, in few words.
@@ -82,8 +102,8 @@ impl App {
 
     /// What a logout loses that the user may not know of, for its confirmation:
     /// messages not sent yet (or a change to one, or a file on its way), drafts, where key
-    /// backup is known not to be on, the keys of what can be read here, and the stores
-    /// set aside at earlier logins of the account. None when it loses only what the
+    /// backup is known not to be on, the keys of what can be read here, the saved messages, and
+    /// the stores set aside at earlier logins of the account. None when it loses only what the
     /// setting's hint says.
     pub(crate) fn logout_losses(&self) -> Option<String> {
         let lost = match (self.unsent_words(), self.loses_keys()) {
@@ -95,19 +115,18 @@ impl App {
                  messages read here may not open again."
             )),
         };
-        match (lost, self.earlier_stores_lost()) {
-            (None, None) => None,
-            (Some(lost), None) => Some(lost),
-            (None, Some(earlier)) => Some(earlier),
-            (Some(lost), Some(earlier)) => Some(format!("{lost} {earlier}")),
-        }
+        let lost = [lost, self.saved_lost(), self.earlier_stores_lost()];
+        let lost: Vec<String> = lost.into_iter().flatten().collect();
+        (!lost.is_empty()).then(|| lost.join(" "))
     }
 
     /// The same losses as [`App::logout_losses`] names, in few words, for where its
     /// sentences have no room.
     pub(crate) fn logout_losses_in_short(&self) -> Option<String> {
+        let [unsent, saved] = self.unsent_and_saved_in_short();
         let lost = [
-            self.unsent_in_short(),
+            unsent,
+            saved,
             self.loses_keys().then(|| "keys (no backup)".to_owned()),
             self.old_stores_lost(),
         ];

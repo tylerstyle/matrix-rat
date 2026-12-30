@@ -1964,6 +1964,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "audio.record_start",
             "audio.shown",
             "audio.start",
+            "bookmarks.at_login",
             "bookmarks.confirm",
             "bookmarks.notices",
             "bookmarks.store.announced",

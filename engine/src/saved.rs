@@ -278,6 +278,18 @@ impl SavedStore {
         (store, problem)
     }
 
+    /// How many messages of the account `owner` the storage has, as long as its list is not loaded.
+    /// (Whatever else is there stays where it is.)
+    pub fn kept_of(storage: &dyn Storage, owner: &str) -> usize {
+        match crate::storage::read_text(storage, &Key::Saved) {
+            Ok(Some(text)) => match parse(&text, owner) {
+                Parsed::Items(items, _) => items.len(),
+                Parsed::NotOurs | Parsed::OtherAccount | Parsed::Newer => 0,
+            },
+            Ok(None) | Err(_) => 0,
+        }
+    }
+
     pub fn items(&self) -> &[SavedItem] {
         &self.items
     }
@@ -1017,6 +1029,8 @@ pub struct SavedState {
     /// The list is kept in the storage. Read when a session is up and its account
     /// known; not for the demo and in tests, which keep the list in memory.
     pub stored: bool,
+    /// At the login form, how many the account has there that is to log in again.
+    pub at_login: usize,
     /// Numbers the questions to the worker.
     pub next_request: u64,
     pub waiting: Vec<Waiting>,
@@ -1036,6 +1050,7 @@ impl SavedState {
             waiting,
             notices,
             confirm,
+            at_login,
             // Where the time comes from, and whether the list is kept at all.
             clock: _,
             stored: _,
@@ -1046,6 +1061,12 @@ impl SavedState {
         waiting.clear();
         notices.clear();
         *confirm = None;
+        *at_login = 0;
+    }
+
+    /// How many a logout deletes: they are nowhere but in this list.
+    pub fn go_with_a_logout(&self) -> usize {
+        self.store.len() + self.at_login
     }
 }
 

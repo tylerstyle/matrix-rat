@@ -17,6 +17,7 @@ use crate::time::Instant;
 
 mod leaving;
 mod words;
+pub(super) use words::so_many;
 
 use words::Waits;
 

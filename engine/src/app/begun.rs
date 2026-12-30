@@ -761,8 +761,6 @@ mod tests {
     /// has kept this one from opening again.
     #[test]
     fn the_question_before_a_logout_counts_a_message_that_is_kept() {
-        let (mut app, _commands) = begun("see you");
-        app.on_matrix(login_again());
         let store_has = |app: &mut App, drafts: &[&str]| {
             let drafts = drafts.iter().map(|room| ((*room).to_owned(), None));
             app.on_matrix(MatrixEvent::Queued {
@@ -783,19 +781,21 @@ mod tests {
                 "2 drafts",
             ),
         ] {
-            store_has(&mut app, in_store);
-            assert_eq!(app.losses_at_login().as_deref(), Some(full));
-            assert!(app.logout_offer_in_short().ends_with(&format!(", {short}")));
             for size in [(80, 24), (41, 12)] {
+                let (mut app, _commands) = begun("see you");
+                app.on_matrix(login_again());
+                store_has(&mut app, in_store);
+                assert_eq!(app.losses_at_login().as_deref(), Some(full));
+                assert!(app.logout_offer_in_short().ends_with(&format!(", {short}")));
                 app.perform(Action::LoginLogout);
                 let screen = drawn_at(&mut app, size);
                 assert!(screen.contains(short), "{size:?}\n{screen}");
-                assert!(screen.contains("Log out "), "{size:?}\n{screen}");
-                press(&mut app, KeyCode::Esc);
-                app.after_a_pause();
+                assert_eq!(app.window_asks(), Some(About::LogoutAtLogin), "{size:?}");
             }
         }
 
+        let (mut app, _commands) = begun("see you");
+        app.on_matrix(login_again());
         // The window that is open as the login comes stays, and the message waits on.
         let other = crate::modal::ToastPopup::unasked("Something else");
         app.modal = Some(Modal::Toast(other));
