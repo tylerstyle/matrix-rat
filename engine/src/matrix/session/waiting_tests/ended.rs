@@ -4,33 +4,28 @@
 use super::*;
 
 /// What the user reads after the login, in the window that stays until it is closed; nothing if the
-/// rooms are there, the server has answered, and nothing comes for a while.
+/// worker has said that there is nothing to tell.
 async fn reads(alice: &mut Person) -> String {
-    let read = |app: &App| match &app.modal {
-        Some(Modal::Toast(popup)) => popup.text.clone(),
-        _ => String::new(),
-    };
-    let end = tokio::time::Instant::now() + Duration::from_secs(8);
-    loop {
-        alice
-            .until("the end of the wait", |app| {
-                !read(app).is_empty() || tokio::time::Instant::now() > end
-            })
-            .await;
-        // (The server of the test gives out no keys, which the app says sooner or later.)
-        if read(&alice.app) != crate::verify::KEYS_LOST {
-            break;
-        }
-        alice.app.modal = None;
-    }
+    alice
+        .until("what there is to tell", |app| {
+            has_rooms(app) && app.has_heard_what_ended()
+        })
+        .await;
+    assert!(alice.has_told, "the worker said nothing");
     // (Once it was on the screen it counts as told.)
     let me = alice.app.user_id.clone().unwrap();
     alice.app.no_pending_drafts_file(&me);
-    alice.screen();
-    alice.app.on_tick();
-    let text = read(&alice.app);
-    alice.app.modal = None;
-    text
+    loop {
+        alice.app.on_tick();
+        alice.screen();
+        alice.app.on_tick();
+        match alice.app.modal.take() {
+            // (The server of the test gives out no keys, which the app says sooner or later.)
+            Some(Modal::Toast(popup)) if popup.text == crate::verify::KEYS_LOST => {}
+            Some(Modal::Toast(popup)) => return popup.text,
+            _ => return String::new(),
+        }
+    }
 }
 
 /// Two files in the message box, and a message that waits, as the server ends the session: for good,

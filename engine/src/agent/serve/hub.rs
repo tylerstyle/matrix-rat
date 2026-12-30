@@ -276,6 +276,7 @@ impl Hub {
             | MatrixEvent::BigUpload(_)
             | MatrixEvent::BigUploadsInterrupted { .. }
             | MatrixEvent::Waited(_)
+            | MatrixEvent::NothingWaited
             | MatrixEvent::DraftsCameBack { .. }
             | MatrixEvent::DraftsKept { .. }
             | MatrixEvent::RoomMembers { .. }

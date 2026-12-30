@@ -374,6 +374,22 @@ async fn news(client: &Client, untold: Option<Untold>) -> Waited {
     }
 }
 
+/// The app waits for the worker's part, to tell its own with it. So it hears of it where there is
+/// nothing, too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_has_nothing_to_tell_says_so() {
+    let client = session_in(&[ROOM]).await;
+    for (untold, words) in [(None, "NothingWaited"), (Some(Untold::default()), "Waited")] {
+        let (events, mut told) = crate::matrix::matrix_event_channel();
+        let mut tasks = rt::JoinSet::new();
+        tell_in(&mut tasks, &client, untold, &events);
+        while tasks.join_next().await.is_some() {}
+        let event = told.recv().await.expect("it is told");
+        assert_eq!(event.describe(), words);
+        assert!(told.try_recv().is_err(), "{words}: once");
+    }
+}
+
 /// Every text goes into the draft of its room or thread, in the order it was written, above what
 /// is there; the old store keeps its own; and it is done once.
 #[tokio::test(flavor = "multi_thread")]

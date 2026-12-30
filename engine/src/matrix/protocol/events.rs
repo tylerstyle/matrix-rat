@@ -411,8 +411,12 @@ pub enum MatrixEvent {
         uploads: Vec<Interrupted>,
         more: usize,
     },
-    /// What waited to be sent when an earlier session ended for good ([`waited`]).
+    /// What waited to be sent when an earlier session ended for good ([`waited`]). Either this or
+    /// [`Self::NothingWaited`] follows [`Self::CaughtUp`], after up to 20 seconds if the server has
+    /// to be asked for its rooms.
     Waited(Waited),
+    /// The store has nothing to tell of an earlier session.
+    NothingWaited,
     /// Joined members and `@room` permission for a room, used for `@` completions.
     /// The members come in the order of their names (see `App::on_room_members`).
     RoomMembers {
@@ -906,6 +910,7 @@ impl MatrixEvent {
             ),
             // Neither the rooms nor how much it was.
             Self::Waited(_) => ("Waited", vec![]),
+            Self::NothingWaited => ("NothingWaited", vec![]),
             Self::DraftsCameBack { .. } => ("DraftsCameBack", vec![]),
             Self::DraftsKept { places, .. } => {
                 ("DraftsKept", vec![Some(format!("{} places", places.len()))])

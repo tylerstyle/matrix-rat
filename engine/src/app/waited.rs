@@ -59,6 +59,7 @@ impl ToTell {
 impl App {
     /// The worker says what its store has noted.
     pub(super) fn on_waited(&mut self, mut waited: Waited) {
+        self.ended.worker_has_told();
         // (With what it could not note.)
         if let Some(me) = &self.user_id {
             waited.unsent.add(&self.ended.of(me));
@@ -80,7 +81,11 @@ impl App {
     }
 
     /// The same of what no store has noted.
-    pub(super) fn tell_what_ended(&mut self, waited: Waited) {
+    pub(super) fn tell_unnoted(&mut self, unsent: Unsent) {
+        let waited = Waited {
+            unsent,
+            ..Waited::default()
+        };
         self.waited.noted = false;
         self.waited.waits = Some((waited, Instant::now()));
         self.tell_waited();

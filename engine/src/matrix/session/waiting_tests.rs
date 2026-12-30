@@ -225,6 +225,9 @@ struct Person {
     events: MatrixEventRx,
     /// Where the worker said that there are drafts again, each time it did.
     came_back: Vec<Option<Vec<Place>>>,
+    /// Whether the worker has said in this session what of earlier ones is to be told, or that
+    /// nothing is.
+    has_told: bool,
 }
 
 impl Person {
@@ -247,12 +250,16 @@ impl Person {
             worker,
             events,
             came_back: Vec::new(),
+            has_told: false,
         }
     }
 
     fn takes(&mut self, event: MatrixEvent) {
-        if let MatrixEvent::DraftsCameBack { places, .. } = &event {
-            self.came_back.push(places.clone());
+        match &event {
+            MatrixEvent::DraftsCameBack { places, .. } => self.came_back.push(places.clone()),
+            MatrixEvent::LoggedIn { .. } => self.has_told = false,
+            MatrixEvent::Waited(_) | MatrixEvent::NothingWaited => self.has_told = true,
+            _ => {}
         }
         self.app.on_matrix(event);
     }

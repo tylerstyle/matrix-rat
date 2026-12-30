@@ -20,8 +20,8 @@ fn leaves_a_file_and_a_change(app: &mut App) {
 }
 
 /// The app would tell it now. Something else keeps it from the screen, which is drawn all the same.
-fn would_be_told(app: &mut App, clock: &GivenClock) {
-    clock.pass(TOLD_BY_THE_STORE);
+fn would_be_told(app: &mut App) {
+    app.on_matrix(MatrixEvent::NothingWaited);
     for _ in 0..3 {
         app.on_tick();
         app.is_seen();
@@ -34,13 +34,12 @@ const BOTH: &str = "Still waiting when the session ended, and not sent: 2 files,
 /// the next one, together with what went with this one, and then never again.
 #[test]
 fn what_a_window_kept_from_the_screen_is_told_after_the_next_session() {
-    let clock = GivenClock::start();
     for (how, ends_so) in ENDS {
         let (mut app, mut commands) = logged_in();
         leaves_a_file_and_a_change(&mut app);
         logs_in(&mut app, ME);
         app.help_open = true;
-        would_be_told(&mut app, &clock);
+        would_be_told(&mut app);
         assert!(app.modal.is_none(), "{how}: the help is open");
         app.puts_a_file_in_the_box(HERE);
         to_note(&mut commands);
@@ -52,14 +51,14 @@ fn what_a_window_kept_from_the_screen_is_told_after_the_next_session() {
         assert_eq!(to_note(&mut commands), asked, "{how}");
         app.help_open = false;
         logs_in(&mut app, ME);
-        let told = is_told(&mut app, &clock, &mut commands);
+        let told = is_told(&mut app, &mut commands);
         assert_eq!(told, (BOTH.to_owned(), false), "{how}");
 
         // It was on the screen, so it is over, also if the session ends while it still is.
         ends_so(&mut app);
         assert!(to_note(&mut commands).is_empty(), "{how}: it was read");
         logs_in(&mut app, ME);
-        let told = is_told(&mut app, &clock, &mut commands);
+        let told = is_told(&mut app, &mut commands);
         assert_eq!(told.0, "", "{how}: once");
     }
 }
@@ -89,7 +88,7 @@ fn what_waits_for_the_names_of_rooms_is_told_after_the_next_session() {
         app.on_matrix(waited());
         clock.pass(Duration::from_secs(10));
         to_note(&mut commands);
-        let told = is_told(&mut app, &clock, &mut commands);
+        let told = is_told(&mut app, &mut commands);
         let words = "A message was still waiting when the session ended: it is back as a draft in \
                      1 room. Not sent: 2 files, 1 change.";
         assert_eq!(told, (words.to_owned(), true), "{how}");
@@ -100,7 +99,6 @@ fn what_waits_for_the_names_of_rooms_is_told_after_the_next_session() {
 /// notice, with what only the app knows in it.
 #[test]
 fn a_worker_that_starts_again_makes_no_second_notice() {
-    let clock = GivenClock::start();
     let (mut app, mut commands) = logged_in();
     leaves_a_file_and_a_change(&mut app);
     logs_in(&mut app, ME);
@@ -117,9 +115,54 @@ fn a_worker_that_starts_again_makes_no_second_notice() {
         app.is_seen();
     }
     app.help_open = false;
-    let told = is_told(&mut app, &clock, &mut commands);
+    let told = is_told(&mut app, &mut commands);
     let words = "Still waiting when the session ended, and not sent: 1 file, 1 change, 2 votes.";
     assert_eq!(told, (words.to_owned(), true));
     app.modal = None;
-    assert_eq!(is_told(&mut app, &clock, &mut commands).0, "", "once");
+    assert_eq!(is_told(&mut app, &mut commands).0, "", "once");
+}
+
+/// The worker says nothing at all: after a while the app tells its part alone. Should the worker say
+/// something after all, that is told with it as long as nobody could read it, and else for itself.
+#[test]
+fn without_a_word_of_the_worker_the_app_tells_its_part_after_a_while() {
+    const ALONE: &str = "Still waiting when the session ended, and not sent: 1 file, 1 change.";
+    let clock = GivenClock::start();
+    for (read, late) in [
+        (
+            true,
+            "Still waiting when the session ended, and not sent: 1 vote.",
+        ),
+        (
+            false,
+            "Still waiting when the session ended, and not sent: 1 file, 1 change, 1 vote.",
+        ),
+    ] {
+        let (mut app, mut commands) = logged_in();
+        leaves_a_file_and_a_change(&mut app);
+        logs_in(&mut app, ME);
+        app.help_open = !read;
+        clock.pass(WORKER_IS_SILENT - Duration::from_secs(1));
+        app.on_tick();
+        assert!(app.modal.is_none() && !app.waited.is_busy(), "{read}");
+        clock.pass(Duration::from_secs(1));
+        app.on_tick();
+        assert!(app.waited.is_busy(), "{read}");
+        if read {
+            assert_eq!(is_told(&mut app, &mut commands), (ALONE.to_owned(), false));
+            app.modal = None;
+        }
+        app.on_matrix(MatrixEvent::Waited(Waited {
+            unsent: Unsent {
+                votes: 1,
+                ..Unsent::default()
+            },
+            ..Waited::default()
+        }));
+        app.help_open = false;
+        let told = is_told(&mut app, &mut commands);
+        assert_eq!(told, (late.to_owned(), true), "{read}");
+        app.modal = None;
+        assert_eq!(is_told(&mut app, &mut commands).0, "", "{read}: once");
+    }
 }

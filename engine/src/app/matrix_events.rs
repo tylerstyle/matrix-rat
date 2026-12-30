@@ -692,6 +692,7 @@ impl App {
                 self.on_big_uploads_interrupted(uploads, more);
             }
             MatrixEvent::Waited(waited) => self.on_waited(waited),
+            MatrixEvent::NothingWaited => self.tell_what_ended(),
             MatrixEvent::RoomMembers {
                 room_id,
                 members,

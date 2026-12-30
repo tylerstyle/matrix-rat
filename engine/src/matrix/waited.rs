@@ -674,9 +674,27 @@ pub(super) async fn told(client: &Client, fence: &AtomicBool) {
     }
 }
 
-/// Tells the app what waited, once the first answer of the server is in. The room list may
-/// still be coming then: of a room that is not in it, the server is asked.
-pub(super) async fn tell(client: Client, untold: Untold, events: MatrixEventTx) {
+/// Once the first answer of the server is in: tells the app what waited, by one of `tasks`, or that
+/// nothing did.
+pub(super) fn tell_in(
+    tasks: &mut rt::JoinSet<()>,
+    client: &Client,
+    untold: Option<Untold>,
+    events: &MatrixEventTx,
+) {
+    match untold {
+        Some(untold) => {
+            tasks.spawn(tell(client.clone(), untold, events.clone()));
+        }
+        None => {
+            let _ = events.send(MatrixEvent::NothingWaited);
+        }
+    }
+}
+
+/// Tells the app what waited. The room list may still be coming: of a room that is not in it, the
+/// server is asked.
+async fn tell(client: Client, untold: Untold, events: MatrixEventTx) {
     let joined = |room: &str| {
         left::known_room(&client, room).is_ok_and(|room| room.state() == RoomState::Joined)
     };

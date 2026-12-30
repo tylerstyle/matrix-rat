@@ -13,12 +13,13 @@ use std::time::Duration;
 
 use super::App;
 use super::attach::lost::Files;
-use crate::matrix::{Unsent, Waited};
+use crate::matrix::Unsent;
 use crate::time::Instant;
 
-/// So long after the server's first answer the worker may still say what its store has noted: then
-/// both are told together.
-const TOLD_BY_THE_STORE: Duration = Duration::from_secs(3);
+/// After the server's first answer the worker says what its store has noted, or that it has nothing:
+/// what the app knows is told together with that. It may ask the server something first, for up to 20
+/// seconds. Should it say nothing for so long, the app tells its part alone.
+const WORKER_IS_SILENT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(crate) struct Ended {
@@ -26,7 +27,8 @@ pub(crate) struct Ended {
     /// ([`App::notice_is_drawn`]).
     by_account: HashMap<String, Unsent>,
     cut: Cut,
-    /// When the session there is had its first answer.
+    /// When the session there is had its first answer, until the worker has said what of earlier
+    /// ones is to be told.
     caught_up: Option<Instant>,
 }
 
@@ -101,6 +103,11 @@ impl Ended {
         self.caught_up = Some(Instant::now());
     }
 
+    /// The worker has said what its store has noted, or that it has nothing.
+    pub(super) fn worker_has_told(&mut self) {
+        self.caught_up = None;
+    }
+
     /// The session is over, and counted (`App::count_what_ends`): the next one has an answer of its
     /// own to wait for.
     pub(super) fn reset_session(&mut self) {
@@ -165,29 +172,38 @@ impl App {
         }
     }
 
-    /// Every tick: what no store has noted is told once the worker had time to tell the rest.
-    pub(super) fn ended_tick(&mut self) {
-        let is_time = |since: &Instant| since.elapsed() >= TOLD_BY_THE_STORE;
-        if !self.ended.caught_up.as_ref().is_some_and(is_time) || self.waited.is_busy() {
+    /// The worker has nothing to tell: what no store has noted is all there is.
+    pub(super) fn tell_what_ended(&mut self) {
+        self.ended.worker_has_told();
+        // (A worker that has stopped since may have told something. Then it is said with that.)
+        if self.waited.is_busy() {
             return;
         }
-        self.ended.caught_up = None;
-        let Some(me) = self.user_id.clone() else {
+        let Some(me) = &self.user_id else {
             return;
         };
-        let unsent = self.ended.of(&me);
+        let unsent = self.ended.of(me);
         if !unsent.is_empty() {
-            let waited = Waited {
-                unsent,
-                ..Waited::default()
-            };
-            self.tell_what_ended(waited);
+            self.tell_unnoted(unsent);
+        }
+    }
+
+    /// Every tick: the worker should have said something by now.
+    pub(super) fn ended_tick(&mut self) {
+        let is_late = |since: &Instant| since.elapsed() >= WORKER_IS_SILENT;
+        if self.ended.caught_up.as_ref().is_some_and(is_late) {
+            self.tell_what_ended();
         }
     }
 }
 
 #[cfg(test)]
 impl App {
+    /// Whether nothing more is waited for that the worker could tell of earlier sessions.
+    pub(crate) fn has_heard_what_ended(&self) -> bool {
+        self.caught_up && self.ended.caught_up.is_none()
+    }
+
     /// A file waits in the message box of `room`, as if the user had attached it.
     pub(crate) fn puts_a_file_in_the_box(&mut self, room: &str) {
         let file = crate::upload::Chosen {

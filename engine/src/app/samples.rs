@@ -350,6 +350,7 @@ samples! {
         rooms: vec![(text("!waited:example.org"), 2)],
         ..Waited::default()
     })];
+    NothingWaited => |_| vec![MatrixEvent::NothingWaited];
     Rooms => |_| vec![MatrixEvent::Rooms(vec![
         room(ROOM, "Lunch", RoomCategory::Room),
         room(OTHER_ROOM, "Other", RoomCategory::Favourite),

@@ -1689,10 +1689,7 @@ impl Worker {
         let mut session_tasks = rt::JoinSet::new();
         if caught_up_at_start {
             session_tasks.spawn(latest::make_up(client.clone()));
-            if let Some(untold) = waited.take() {
-                let events = self.events.clone();
-                session_tasks.spawn(waited::tell(client.clone(), untold, events));
-            }
+            waited::tell_in(&mut session_tasks, client, waited.take(), &self.events);
         }
         // Once a session: whether the server has this device's keys, and they are signed
         // ([`own_keys::after_start`]), and in the browser the old logins (`auth::old_logins`).
@@ -2201,10 +2198,12 @@ impl Worker {
                             calls.set_caught_up();
                             session_tasks.spawn(latest::make_up(client.clone()));
                             self.emit(MatrixEvent::CaughtUp);
-                            if let Some(untold) = waited.take() {
-                                let events = self.events.clone();
-                                session_tasks.spawn(waited::tell(client.clone(), untold, events));
-                            }
+                            waited::tell_in(
+                                &mut session_tasks,
+                                client,
+                                waited.take(),
+                                &self.events,
+                            );
                         }
                     }
                     report = history.next() => history.on_report(report),

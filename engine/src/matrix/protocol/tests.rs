@@ -291,6 +291,9 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
     });
     assert_eq!(format!("{event:?}"), "Waited");
     assert_eq!(event.describe(), "Waited");
+    let event = MatrixEvent::NothingWaited;
+    assert_eq!(format!("{event:?}"), "NothingWaited");
+    assert_eq!(event.describe(), "NothingWaited");
     assert_eq!(format!("{:?}", MatrixCmd::WaitedTold), "WaitedTold");
     let last = LastDraft {
         room_id: "!room:example.org".into(),

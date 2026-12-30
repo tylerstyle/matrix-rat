@@ -10,7 +10,7 @@ use super::*;
 use crate::action::{Action, Pane};
 use crate::app::drafts::late::listed;
 use crate::app::voice::VoiceNote;
-use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
+use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, Waited};
 use crate::modal::Modal;
 use crate::model::{ItemRef, Message};
 use crate::time::given::GivenClock;
@@ -112,16 +112,13 @@ fn to_note(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<Counts> {
     .collect()
 }
 
-/// What the user reads, once the worker had time to tell its part, and whether it was told that
-/// they did.
-fn is_told(
-    app: &mut App,
-    clock: &GivenClock,
-    commands: &mut UnboundedReceiver<MatrixCmd>,
-) -> (String, bool) {
+/// What the user reads, and whether the worker hears that they did. It has told its part by then, or
+/// says now that it has nothing to tell.
+fn is_told(app: &mut App, commands: &mut UnboundedReceiver<MatrixCmd>) -> (String, bool) {
     app.on_tick();
-    clock.pass(TOLD_BY_THE_STORE);
-    app.on_tick();
+    if app.ended.caught_up.is_some() {
+        app.on_matrix(MatrixEvent::NothingWaited);
+    }
     let text = match &app.modal {
         Some(Modal::Toast(popup)) => popup.text.clone(),
         _ => String::new(),
@@ -138,7 +135,6 @@ fn is_told(
 /// itself after the next login of that account, and only once.
 #[test]
 fn what_goes_with_a_session_is_counted_and_told_by_the_store_or_by_the_app() {
-    let clock = GivenClock::start();
     for for_good in [true, false] {
         for noted in [true, false] {
             let what = format!("for good: {for_good}, noted: {noted}");
@@ -160,10 +156,7 @@ fn what_goes_with_a_session_is_counted_and_told_by_the_store_or_by_the_app() {
             }
             // Another account hears nothing of it.
             logs_in(&mut app, "@bob:x");
-            assert_eq!(
-                is_told(&mut app, &clock, &mut commands),
-                (String::new(), false)
-            );
+            assert_eq!(is_told(&mut app, &mut commands), (String::new(), false));
             ends(&mut app, true);
             assert_eq!(to_note(&mut commands), [], "{what}");
             logs_in(&mut app, ME);
@@ -175,11 +168,11 @@ fn what_goes_with_a_session_is_counted_and_told_by_the_store_or_by_the_app() {
                 }
             };
             // (The worker has nothing noted that it would have to hear of.)
-            let told = is_told(&mut app, &clock, &mut commands);
+            let told = is_told(&mut app, &mut commands);
             assert_eq!(told, (words.to_owned(), false), "{what}");
             app.modal = None;
             app.on_matrix(MatrixEvent::CaughtUp);
-            let told = is_told(&mut app, &clock, &mut commands);
+            let told = is_told(&mut app, &mut commands);
             assert_eq!(told, (String::new(), false), "{what}: once");
         }
     }
@@ -195,6 +188,8 @@ fn what_the_worker_tells_and_what_only_the_app_knows_is_one_sentence() {
     ends(&mut app, true);
     to_note(&mut commands);
     logs_in(&mut app, ME);
+    // (It may have to ask the server first.)
+    clock.pass(Duration::from_secs(20));
     app.on_tick();
     assert!(app.modal.is_none(), "it waits for the worker's part");
     app.on_matrix(MatrixEvent::Waited(Waited {
@@ -206,10 +201,10 @@ fn what_the_worker_tells_and_what_only_the_app_knows_is_one_sentence() {
         ..Waited::default()
     }));
     let words = "Still waiting when the session ended, and not sent: 2 files, 2 votes.";
-    let told = is_told(&mut app, &clock, &mut commands);
+    let told = is_told(&mut app, &mut commands);
     assert_eq!(told, (words.to_owned(), true));
     app.modal = None;
-    assert_eq!(is_told(&mut app, &clock, &mut commands).0, "");
+    assert_eq!(is_told(&mut app, &mut commands).0, "");
 }
 
 /// One that the worker has not answered for may have gone, but nobody will know. One that is in the
@@ -236,21 +231,19 @@ fn files_with_the_worker_are_lost_but_for_those_in_the_send_queue() {
 /// store is asked to note it, so the app says it itself.
 #[test]
 fn a_recording_counts_also_where_no_store_is_there_to_note_it() {
-    let clock = GivenClock::start();
     let (mut app, mut commands) = logged_in();
     let _control = app.start_test_recording(Duration::from_secs(5));
     is_blocked(&mut app);
     assert_eq!(to_note(&mut commands), []);
     logs_in(&mut app, ME);
     let words = "Still waiting when the session ended, and not sent: 1 voice message.";
-    let told = is_told(&mut app, &clock, &mut commands);
+    let told = is_told(&mut app, &mut commands);
     assert_eq!(told, (words.to_owned(), false));
 }
 
 /// Whoever logs out was asked before, and is told nothing afterwards.
 #[test]
 fn a_logout_leaves_nothing_to_tell() {
-    let clock = GivenClock::start();
     let (mut app, mut commands) = logged_in();
     app.puts_a_file_in_the_box(HERE);
     app.explicit_logout = true;
@@ -258,7 +251,7 @@ fn a_logout_leaves_nothing_to_tell() {
     ends(&mut app, true);
     assert_eq!(to_note(&mut commands), []);
     logs_in(&mut app, ME);
-    assert_eq!(is_told(&mut app, &clock, &mut commands).0, "");
+    assert_eq!(is_told(&mut app, &mut commands).0, "");
 
     // At the login screen that a session left behind, too.
     app.puts_a_file_in_the_box(HERE);
@@ -266,7 +259,7 @@ fn a_logout_leaves_nothing_to_tell() {
     app.on_matrix(MatrixEvent::LoggedOut);
     ends(&mut app, true);
     logs_in(&mut app, ME);
-    assert_eq!(is_told(&mut app, &clock, &mut commands).0, "");
+    assert_eq!(is_told(&mut app, &mut commands).0, "");
 }
 
 #[test]
