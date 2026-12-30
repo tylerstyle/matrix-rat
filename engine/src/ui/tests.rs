@@ -3829,7 +3829,7 @@ fn phone_round3_clipboard_guard_anchored_menu_and_paste_nits() {
     rec_ok.on_clipboard_paste(rec_empty_id, "   \n  ".into());
     assert_eq!(
         rec_ok.toast.as_ref().map(|(t, _)| t.as_str()),
-        Some("The clipboard is empty")
+        Some("No text in the clipboard")
     );
     rec_ok.on_event(InputEvent::Shell(ShellCommand::Paste));
     let &[crate::app::OsRequest::ReadClipboard { id: rec_multi_id }] =
@@ -4121,7 +4121,7 @@ fn phone_round4_dimmed_paste_placeholders_paste_queue_and_dynamic_popups() {
     assert!(tl.toast.is_none());
 
     // Item 5 & Item 9: empty "" clipboard paste consumes pending target and toasts
-    // "The clipboard is empty"; double-tapping Paste on the same field allows both
+    // "No text in the clipboard"; double-tapping Paste on the same field allows both
     // reads to paste cleanly; tapping Paste on Password -> switching to Username ->
     // tapping Paste on Username cancels the first read and pastes the second.
     let mut p_app = make_phone();
@@ -4135,7 +4135,7 @@ fn phone_round4_dimmed_paste_placeholders_paste_queue_and_dynamic_popups() {
     p_app.on_clipboard_paste(empty_id, String::new());
     assert_eq!(
         p_app.toast.as_ref().map(|(t, _)| t.as_str()),
-        Some("The clipboard is empty")
+        Some("No text in the clipboard")
     );
     // Tap Paste twice on Recovery before either promise resolves.
     p_app.on_event(InputEvent::Shell(ShellCommand::Paste));
@@ -9036,6 +9036,9 @@ fn empty_account_shows_connecting_until_synced_and_keeps_login_text() {
     app.sidebar.filter.set("zzz");
     let filtered = render(&mut app, 100, 30);
     assert!(filtered.contains("│ no rooms match"), "{filtered}");
+    app.sidebar.filter.set("  ");
+    let only_spaces = render(&mut app, 100, 30);
+    assert!(!only_spaces.contains("no rooms match"), "{only_spaces}");
     app.sidebar.filter.clear();
     app.space = Some("!space:example.org".to_owned());
     let scoped = render(&mut app, 100, 30);

@@ -57,6 +57,12 @@ impl SidebarState {
         self.filter_opened || !self.filter.is_empty()
     }
 
+    /// The rooms are looked for with this: what stands in the filter, without the spaces around it.
+    /// (A phone's keyboard puts one after a word that it offers.)
+    pub(crate) fn looks_for(&self) -> &str {
+        self.filter.trim()
+    }
+
     /// The session ended: what was looked for in the list, and the place in it, are not the
     /// next one's. The look of the list stays.
     pub(super) fn reset_session(&mut self) {
@@ -87,7 +93,8 @@ impl SidebarState {
 impl App {
     /// Rooms that pass the filter, in the order the sidebar shows them.
     pub(crate) fn visible_rooms(&self) -> Vec<usize> {
-        let needle = (!self.sidebar.filter.is_empty()).then(|| self.sidebar.filter.to_lowercase());
+        let wanted = self.sidebar.looks_for();
+        let needle = (!wanted.is_empty()).then(|| wanted.to_lowercase());
         let open = self.open_index();
         let mut out = Vec::with_capacity(if needle.is_none() {
             self.rooms.len()

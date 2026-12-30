@@ -112,7 +112,8 @@ impl App {
     /// Delivers text returned asynchronously by `OsRequest::ReadClipboard { id }`. Matches
     /// `id` against `pending_pastes`: an unknown/evicted/cleared `id` is wiped and dropped
     /// silently; a matched `id` whose active text target changed shows a cancellation toast;
-    /// an empty clipboard shows an empty toast.
+    /// that there is no text is said of an empty clipboard and of one with a picture alike, as only
+    /// text was asked for.
     pub fn on_clipboard_paste(&mut self, id: u64, text: String) {
         let mut text = zeroize::Zeroizing::new(text);
         let Some(pos) = self
@@ -132,7 +133,7 @@ impl App {
             return;
         }
         if expected.pastes_nothing(&text) {
-            self.show_toast("The clipboard is empty");
+            self.show_toast("No text in the clipboard");
             self.dirty = true;
             return;
         }

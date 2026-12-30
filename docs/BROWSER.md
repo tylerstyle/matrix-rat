@@ -101,7 +101,7 @@ You type with your phone's own keyboard. The square **➤** beside the message b
 | `Esc`, `Tab`, arrows | as on a keyboard |
 | `Ctrl`, `Alt` | a tap holds it for the next key, a long press until you tap it again |
 | `↵` | Enter: opens or switches what the arrows reached. In the message box it makes a new line |
-| `Paste`, `Rec` | pastes; records, once that is switched on |
+| `Paste`, `Rec` | pastes text; records, once that is switched on |
 
 **Enter** makes a new line, unless you set **Settings → Enter on phones** to `send`. Then `Alt` and Enter, or **Line break** in `☰`, make
 one.

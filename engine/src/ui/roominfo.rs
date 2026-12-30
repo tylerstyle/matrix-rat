@@ -622,7 +622,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     {
         entries.push(Entry::Text(Line::default()));
         entries.push(Entry::Members);
-        if !info.filter.is_empty() {
+        if !info.looks_for().is_empty() {
             entries.push(Entry::Text(Line::from(Span::styled(
                 "  no member matches",
                 theme.style(Role::Muted),
