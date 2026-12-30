@@ -138,7 +138,7 @@ all of this, on a phone in a row beneath it. The menu of a room has **Add to a s
 
 A room that was replaced says `This room continues in …`. **Go to new room** joins the new one, and
 nothing else does. The old room then leaves the list. **Go to old room**, in the first line of the new one,
-brings it back. If you leave the new room, you leave the old one with it.
+brings it back, with the drafts you have there. If you leave the new room, you leave the old one with it.
 
 ### Calls
 

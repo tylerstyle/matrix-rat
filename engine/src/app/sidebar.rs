@@ -443,7 +443,11 @@ impl App {
                 }
                 let had_call = known.as_ref().is_some_and(|r| r.call_participants > 0);
                 chat_came |= summary.direct && !known.as_ref().is_some_and(|r| r.direct);
-                let mut room = known.unwrap_or_else(|| Room::new(&summary.id, &summary.name, kind));
+                let mut room = known.unwrap_or_else(|| {
+                    let mut room = Room::new(&summary.id, &summary.name, kind);
+                    room.draft = self.take_left_out_draft(&summary.id).unwrap_or_default();
+                    room
+                });
                 room.server_count = summary.server_notifications;
                 room.name = summary.name;
                 room.kind = kind;
@@ -475,9 +479,11 @@ impl App {
         // What is left over is gone from the list, and its drafts with it. An old room
         // left out as replaced is not gone: it keeps its drafts. The gallery of either
         // closes, and a recording for a room that is gone ends (see `end_work_in`).
-        for room_id in old.keys() {
+        for (room_id, room) in &mut old {
             let replaced = self.is_left_out(room_id);
-            if !replaced {
+            if replaced {
+                self.keep_draft_of(room_id, std::mem::take(&mut room.draft));
+            } else {
                 self.forget_what_is_written_in(room_id);
             }
             self.end_work_in(room_id, replaced);

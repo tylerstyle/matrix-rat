@@ -251,7 +251,7 @@ impl App {
             return Back::Dropped;
         }
         // A room that was left meanwhile has no conversation for it to go back to.
-        if !self.rooms.iter().any(|room| room.id == scope.0) {
+        if !self.has_drafts_of(&scope.0) {
             return Back::Nowhere;
         }
         if self.draft_scope().as_ref() == Some(&scope) {

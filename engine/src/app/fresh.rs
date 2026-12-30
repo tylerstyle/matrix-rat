@@ -2041,6 +2041,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "notes.wavs",
             "push.active",
             "push.trouble",
+            "replaced.drafts",
             "replaced.following",
             "replaced.hidden",
             "replaced.kept",

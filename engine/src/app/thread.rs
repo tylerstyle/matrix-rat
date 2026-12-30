@@ -496,10 +496,18 @@ impl App {
 
     /// The draft of a conversation that is not the one being written in, as it is to be
     /// stored: its unsent text, or the caption an `/upload` command waiting there will
-    /// take. `None` once its room is gone.
+    /// take. `None` once its room is gone; one that was replaced by a newer one is not gone,
+    /// though it is not listed.
     pub(super) fn waiting_draft(&self, scope: &super::attach::Scope) -> Option<String> {
         let (room_id, thread) = scope;
-        let index = self.rooms.iter().position(|room| room.id == *room_id)?;
+        let of_the_room = match self.rooms.iter().position(|room| room.id == *room_id) {
+            // The open room's draft is put aside while one of its threads is shown.
+            Some(index) => match &self.threads.open {
+                Some(view) if Some(index) == self.open_index() => view.room_draft.as_str(),
+                _ => self.rooms[index].draft.as_str(),
+            },
+            None => self.left_out_draft(room_id)?,
+        };
         let text = match thread {
             Some(root) => self
                 .threads
@@ -507,28 +515,28 @@ impl App {
                 .get(&(room_id.clone(), root.clone()))
                 .map(String::as_str)
                 .unwrap_or_default(),
-            // The open room's draft is put aside while one of its threads is shown.
-            None => match &self.threads.open {
-                Some(view) if Some(index) == self.open_index() => view.room_draft.as_str(),
-                _ => self.rooms[index].draft.as_str(),
-            },
+            None => of_the_room,
         };
         // With what waits there for a command being written.
         Some(self.with_waiting(scope, text))
     }
 
     /// What waits to be written on in a conversation that is not the one being written in: a
-    /// text, or a command. `None` where its room is not listed.
+    /// text, or a command. `None` where its room is not at hand ([`Self::has_drafts_of`]).
     pub(super) fn waiting_text(&mut self, scope: &super::attach::Scope) -> Option<&mut String> {
-        let index = self.rooms.iter().position(|room| room.id == scope.0)?;
-        match &scope.1 {
-            Some(root) => Some(
+        if !self.has_drafts_of(&scope.0) {
+            return None;
+        }
+        let index = self.rooms.iter().position(|room| room.id == scope.0);
+        match (&scope.1, index) {
+            (Some(root), _) => Some(
                 self.threads
                     .drafts
                     .entry((scope.0.clone(), root.clone()))
                     .or_default(),
             ),
-            None => {
+            (None, None) => self.left_out_draft_mut(&scope.0),
+            (None, Some(index)) => {
                 // The open room's draft is put aside while one of its threads is shown.
                 let open = self.open_index();
                 Some(self.room_draft_mut(index, open))
