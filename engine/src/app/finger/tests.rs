@@ -227,6 +227,31 @@ fn a_tap_in_the_rooms_bar_opens_the_room_that_the_finger_came_down_on() {
     assert_eq!(seat.open(), Some("Beta"));
 }
 
+/// The room is read on another device while the finger is on it, and was the last one in the bar: the
+/// bar is still there, and the finger still means that room.
+#[test]
+fn a_tap_on_the_last_room_of_the_bar_opens_it_also_when_it_has_just_been_read() {
+    let mut seat = Seat::new(&["Alpha", "Beta"]);
+    seat.app.rooms_bar = true;
+    seat.app.open_room(seat.at("Alpha"));
+    seat.draw();
+    let finger = seat.down(HitId::BarRoom(seat.at("Beta")));
+    let read = ["Alpha", "Beta"].map(|name| RoomSummary {
+        notifications: 0,
+        server_notifications: 0,
+        mention: false,
+        mentions: 0,
+        unread: false,
+        ..listed(name)
+    });
+    seat.app.on_matrix(MatrixEvent::Rooms(read.into()));
+    seat.draw();
+    assert_eq!(seat.app.active_rooms(), Vec::<usize>::new());
+    assert_eq!(seat.app.hits.at(finger.at.0, finger.at.1), None);
+    seat.tap(&finger);
+    assert_eq!(seat.open(), Some("Beta"));
+}
+
 /// A finger that came down beside the rooms opens none that has come under it.
 #[test]
 fn a_tap_beside_the_rooms_opens_none_that_has_come_there() {
@@ -371,6 +396,18 @@ fn send_and_the_bars_keys_are_known_and_only_a_finger_put_on_them_presses_them()
         touched: None,
     });
     assert_eq!(seat.app.composer.text(), "");
+}
+
+/// Nor does a finger that was put on them do anything to what is there once they have gone.
+#[test]
+fn a_finger_put_on_send_or_on_a_key_does_nothing_else() {
+    for touched in [Touched::Key, Touched::Send] {
+        let mut seat = Seat::new(&ROOMS);
+        let mut finger = seat.down(HitId::RoomFilter);
+        finger.touched = Some(touched);
+        seat.tap(&finger);
+        assert!(!seat.app.sidebar.filter_active, "{:?}", finger.touched);
+    }
 }
 
 /// Which room it is stays out of the logs.

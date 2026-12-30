@@ -12,8 +12,6 @@
 
 use std::fmt;
 
-use ratatui::layout::Rect;
-
 use super::App;
 use crate::action::{Action, Pane};
 use crate::input::{InputEvent, MouseEvent};
@@ -86,8 +84,9 @@ impl App {
 
     /// What `mouse` is for, with `hit` at its place now. A finger that came down on a room means
     /// that one, as long as the room list or the rooms bar is still what lies there: not if a window
-    /// has come over it or a chat has taken its place, nor if the room is gone. And one that came
-    /// down elsewhere means no room that has come under it since, nor Send or a key of the bar.
+    /// has come over it or a chat has taken its place, nor if the room is gone. One that came down
+    /// on Send or on a key of the bar means nothing else. And one that came down elsewhere means no
+    /// room that has come under it since, nor those two.
     pub(super) fn is_meant_for(
         &self,
         mouse: &MouseEvent,
@@ -104,7 +103,9 @@ impl App {
                 let is_bar = self.is_rooms_bar(mouse.row, hit);
                 at(id).filter(|_| is_bar).map(HitId::BarRoom)
             }
-            Some(Touched::Key | Touched::Send | Touched::Else) => {
+            // (Those the page presses itself, if they are still there.)
+            Some(Touched::Key | Touched::Send) => None,
+            Some(Touched::Else) => {
                 let has_come = matches!(
                     hit,
                     Some(
@@ -120,14 +121,17 @@ impl App {
         now.map(Some).ok_or(NotMeant)
     }
 
-    /// Whether the rooms bar is drawn in this row, with nothing over it where `hit` is. (Between
-    /// and behind its rooms there may be nothing.)
+    /// Whether the rooms bar is drawn in this row, with nothing over it where `hit` is. (Its way back
+    /// to the list is there also without a room, and behind that there may be nothing.)
     fn is_rooms_bar(&self, row: u16, hit: Option<HitId>) -> bool {
-        let is_room = |(at, id): &(Rect, HitId)| matches!(id, HitId::BarRoom(_)) && at.y == row;
-        matches!(
-            hit,
-            None | Some(HitId::BarRoom(_) | HitId::Do(Action::CloseChat))
-        ) && self.hits.entries().iter().any(is_room)
+        const TO_LIST: HitId = HitId::Do(Action::CloseChat);
+        let is_free = matches!(hit, None | Some(HitId::BarRoom(_) | TO_LIST));
+        is_free
+            && self
+                .hits
+                .entries()
+                .iter()
+                .any(|(at, id)| *id == TO_LIST && at.y == row)
     }
 }
 
