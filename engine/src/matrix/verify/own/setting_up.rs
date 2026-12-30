@@ -18,9 +18,10 @@ use crate::matrix::crypto_handle::tests::session;
 use crate::matrix::direct::Door;
 use crate::matrix::recovery::tests::uploads;
 use crate::matrix::spaces::fake;
+use crate::matrix::verify::own_identity::UNPUBLISHED;
 use crate::matrix::verify::{
-    DeviceTrust, Identity, IdentityChecks, SET_UP_ELSEWHERE, Security, SetUpOutcome, UNPUBLISHED,
-    security, set_up_cross_signing, watch_security,
+    DeviceTrust, Identity, IdentityChecks, SET_UP_ELSEWHERE, Security, SetUpOutcome, security,
+    set_up_cross_signing, watch_security,
 };
 use crate::matrix::{MatrixEvent, RecoveryOutcome, recovery};
 

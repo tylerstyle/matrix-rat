@@ -24,9 +24,9 @@ use crate::matrix::testing::{
     another_login, came_within, homeserver, new_account, plain_login, register, syncing, trace,
     wait_for, worker_paths,
 };
+use crate::matrix::verify::own_identity::set_up_cross_signing;
 use crate::matrix::verify::{
     Answer, BackupStatus, DeviceTrust, Identity, Security, SetUpOutcome, VerifyCmd, VerifyStage,
-    set_up_cross_signing,
 };
 use crate::matrix::{
     DevicesCmd, DevicesEvent, MatrixCmd, MatrixEvent, MatrixHandle, RecoveryStatus, SessionTrust,

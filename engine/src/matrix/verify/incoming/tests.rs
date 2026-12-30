@@ -9,10 +9,9 @@ use matrix_sdk::ruma::events::room::message::MessageType;
 use super::{FRESH_MS, addressed_to, in_room_step, is_fresh_at};
 use crate::matrix::MatrixEvent;
 use crate::matrix::direct::Door;
+use crate::matrix::verify::own_identity::own_identity_verified;
 use crate::matrix::verify::tests::next_update;
-use crate::matrix::verify::{
-    Answer, Incoming, Verifier, VerifyCmd, VerifyStage, own_identity_verified,
-};
+use crate::matrix::verify::{Answer, Incoming, Verifier, VerifyCmd, VerifyStage};
 
 #[test]
 fn only_requests_addressed_to_us_count() {
