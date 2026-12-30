@@ -121,6 +121,13 @@ impl App {
 }
 
 impl Seen {
+    /// The worker has stopped, and with it the answer: the question at Log out asks the next one
+    /// at once.
+    pub(super) fn stop_waiting(&mut self) {
+        self.request = None;
+        self.asked_at = None;
+    }
+
     /// Itself, if it is about `rooms`. What was said of others does not count for them.
     fn of(&self, rooms: &Rooms) -> Option<&Self> {
         (self.room == rooms.asked()).then_some(self)
@@ -758,6 +765,24 @@ mod tests {
         clock.pass(UNANSWERED);
         app.on_tick();
         assert_eq!(asked(&mut commands).len(), 1, "that one got no answer");
+    }
+
+    /// Not only when the answer that does not come is late.
+    #[test]
+    fn a_worker_with_a_new_session_is_asked_at_once_while_the_question_stands() {
+        let _clock = GivenClock::start();
+        let (mut app, mut commands) = connected();
+        app.perform(Action::OpenSettings);
+        app.set_window_asks(Some(About::Logout));
+        assert_eq!(asked(&mut commands).len(), 1);
+        app.on_matrix(MatrixEvent::SessionRestarting);
+        app.on_tick();
+        assert_eq!(asked(&mut commands).len(), 0, "it would refuse");
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".to_owned(),
+        });
+        app.on_tick();
+        assert_eq!(asked(&mut commands).len(), 1);
     }
 
     /// The login form of a session that waits for a login again has "Log out", too. Of an

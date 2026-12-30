@@ -145,7 +145,7 @@ pub(super) mod tests {
     use super::super::spaces::fake;
     use super::super::*;
     use super::*;
-    use crate::files::{SaveTo, Source};
+    use crate::files::{PickedFile, SaveTo, Source};
     use crate::model::{Attachment, ItemRef, MediaKind, MediaRef};
     use crate::picture_metadata::Metadata;
 
@@ -154,11 +154,12 @@ pub(super) mod tests {
     const PICTURE: &str = "mxc://localhost/nothing";
 
     /// `one_of_each()`: every command there is, once. The compiler asks for a line for each:
-    /// its pattern (one command each) and a sample, which does no harm where it is sent.
+    /// its pattern (one command each) and a sample, which does no harm where it is sent. The same
+    /// for the commands of some subjects, below.
     macro_rules! one_of_each {
-        ($($command:pat_param => $sample:expr,)*) => {
-            pub(in crate::matrix) fn one_of_each() -> Vec<MatrixCmd> {
-                let _complete = |command: MatrixCmd| match command {
+        ($seen:vis $all:ident: $kind:ty; $($command:pat_param => $sample:expr,)*) => {
+            $seen fn $all() -> Vec<$kind> {
+                let _complete = |command: $kind| match command {
                     $($command => {})*
                 };
                 vec![$({
@@ -171,6 +172,7 @@ pub(super) mod tests {
     }
 
     one_of_each! {
+        pub(in crate::matrix) one_of_each: MatrixCmd;
         MatrixCmd::LoginPassword { .. } => MatrixCmd::LoginPassword {
             homeserver: String::new(),
             username: "alice".into(),
@@ -463,6 +465,129 @@ pub(super) mod tests {
             room_id: ROOM.into(),
             ts_ms: 1,
         },
+    }
+
+    one_of_each! {
+        one_of_each_big_upload: BigUploadCmd;
+        BigUploadCmd::Start { .. } => BigUploadCmd::Start {
+            upload: 1,
+            attempt: 1,
+            room_id: ROOM.into(),
+            file: PickedFile::from_bytes("film.mp4", "video/mp4", vec![7; 10]),
+            caption: None,
+            reply_to: None,
+            metadata: Metadata::Keep,
+        },
+        BigUploadCmd::Cancel { .. } => BigUploadCmd::Cancel { upload: 1 },
+        BigUploadCmd::Waiting { .. } => BigUploadCmd::Waiting {
+            room_id: ROOM.into(),
+            files: Vec::new(),
+        },
+        BigUploadCmd::Forget { .. } => BigUploadCmd::Forget { uploads: Vec::new() },
+        BigUploadCmd::Told => BigUploadCmd::Told,
+        BigUploadCmd::Keep { .. } => BigUploadCmd::Keep { uploads: Vec::new() },
+    }
+
+    one_of_each! {
+        one_of_each_collection: CollectCmd;
+        CollectCmd::Unread { .. } => CollectCmd::Unread {
+            request: 1,
+            room_id: ROOM.into(),
+            from: None,
+            newest: 1,
+        },
+        CollectCmd::Last { .. } => CollectCmd::Last { request: 1, room_id: ROOM.into(), count: 1 },
+        CollectCmd::Archive { .. } => CollectCmd::Archive {
+            request: 1,
+            room_id: ROOM.into(),
+            span: crate::collect::Span::Loaded,
+            to: SaveTo::Download,
+            room_name: "Lunch".into(),
+            file_name: "lunch.md".into(),
+        },
+        CollectCmd::Gallery { .. } => CollectCmd::Gallery {
+            request: 1,
+            room_id: ROOM.into(),
+            from: None,
+            most: 1,
+            memory: None,
+        },
+        CollectCmd::Cancel => CollectCmd::Cancel,
+    }
+
+    one_of_each! {
+        one_of_each_for_an_agent: AgentCmd;
+        AgentCmd::Send { .. } => AgentCmd::Send {
+            request: 1,
+            room_id: ROOM.into(),
+            text: "hello".into(),
+            key: None,
+        },
+        AgentCmd::Read { .. } => AgentCmd::Read { request: 1, room_id: ROOM.into(), limit: 1 },
+        AgentCmd::Watch { .. } => AgentCmd::Watch { room_id: ROOM.into() },
+        AgentCmd::Unwatch { .. } => AgentCmd::Unwatch { room_id: ROOM.into() },
+        AgentCmd::Reply { .. } => AgentCmd::Reply {
+            request: 1,
+            room_id: ROOM.into(),
+            event_id: EVENT.into(),
+            text: "hello".into(),
+            key: None,
+        },
+        AgentCmd::Page { .. } => AgentCmd::Page {
+            request: 1,
+            room_id: ROOM.into(),
+            before: EVENT.into(),
+            limit: 1,
+        },
+        AgentCmd::Edit { .. } => AgentCmd::Edit {
+            request: 1,
+            room_id: ROOM.into(),
+            event_id: EVENT.into(),
+            signature: "[a] ".into(),
+            text: "hello".into(),
+            key: None,
+        },
+        AgentCmd::React { .. } => AgentCmd::React {
+            request: 1,
+            room_id: ROOM.into(),
+            event_id: EVENT.into(),
+            key: "+".into(),
+        },
+        AgentCmd::Find { .. } => AgentCmd::Find {
+            request: 1,
+            room_id: ROOM.into(),
+            event_id: EVENT.into(),
+        },
+        AgentCmd::Fetch { .. } => AgentCmd::Fetch { request: 1, file: HeldFile::for_test("it") },
+        AgentCmd::Upload { .. } => AgentCmd::Upload {
+            request: 1,
+            room_id: ROOM.into(),
+            file: Box::new(FileToSend {
+                name: "a.txt".into(),
+                bytes: b"abc".to_vec(),
+                signature: None,
+                caption: None,
+                reply_to: None,
+                key: None,
+                place: std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+                    .try_acquire_owned()
+                    .unwrap(),
+            }),
+        },
+        AgentCmd::GiveUp { .. } => AgentCmd::GiveUp { request: 1 },
+    }
+
+    /// Every command there is, and of the subjects whose commands are refused each in its own way
+    /// while the worker begins its session anew (`refuse_command_during_restart`) every one of
+    /// theirs. Of the other subjects one is enough: all of theirs are refused in the same way.
+    pub(crate) fn every_command() -> Vec<MatrixCmd> {
+        let uploads = one_of_each_big_upload()
+            .into_iter()
+            .map(MatrixCmd::BigUpload);
+        let collections = one_of_each_collection().into_iter().map(MatrixCmd::Collect);
+        let agents = one_of_each_for_an_agent().into_iter().map(MatrixCmd::Agent);
+        let all = one_of_each().into_iter().chain(uploads);
+        all.chain(collections).chain(agents).collect()
     }
 
     fn no_folder() -> PathBuf {

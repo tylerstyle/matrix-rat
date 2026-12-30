@@ -38,6 +38,8 @@
 //! which a rule was broken or the last one, for a case the fuzzer found. All of it is the demo's and this
 //! file's, nothing private.
 
+mod windows;
+
 use std::time::Duration;
 
 use ratatui::Terminal;
@@ -46,10 +48,7 @@ use ratatui::layout::Rect;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::App;
-use super::inventory::{
-    Fixture, extra_sweep_fixtures, fixtures, is_bordered_popup, modal_variant, popup_hits_slice,
-    popup_state,
-};
+use super::inventory::{is_bordered_popup, modal_variant, popup_hits_slice, popup_state};
 use super::question::{About, NO_ROOM};
 use super::samples::{self, Asked as AskedOfWorker};
 use super::twice::Question;
@@ -127,10 +126,6 @@ const WAITS: [Duration; 8] = [
     Duration::from_secs(3_700),
     Duration::from_secs(86_500),
 ];
-
-/// Windows of the inventory in a state the app does not get into by itself: they edit a
-/// row that has no field. The runs get to the real ones with their keys.
-const NEVER_SO: [&str; 2] = ["settings editing", "room info editing"];
 
 /// Keys that move, choose, delete and step back, more often than the rest of the keymap.
 const MOVES: [KeyCode; 16] = [
@@ -424,19 +419,12 @@ impl<'a> Run<'a> {
                 "the demo"
             }
         ));
-        if let Some(window) = usize::from(window).checked_sub(1) {
+        if let Some(window) = windows::by_number(window) {
             // Drawn once before, as a window opens over a screen that is there: some are
             // placed by what was drawn.
             run.draw();
-            let windows: Vec<Fixture> = fixtures()
-                .into_iter()
-                .chain(extra_sweep_fixtures())
-                .filter(|window| !NEVER_SO.contains(&window.name))
-                .collect();
-            if let Some(window) = windows.get(window % windows.len()) {
-                run.say(format_args!("open: {}", window.name));
-                (window.setup)(&mut run.app);
-            }
+            run.say(format_args!("open: {}", window.name));
+            (window.setup)(&mut run.app);
         }
         run
     }
@@ -1540,7 +1528,7 @@ mod tests {
         data.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    fn from_hex(text: &str) -> Vec<u8> {
+    pub(super) fn from_hex(text: &str) -> Vec<u8> {
         (0..text.len())
             .step_by(2)
             .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
@@ -1674,7 +1662,7 @@ mod tests {
 
     /// Runs that broke a rule once, by where: they keep to all of them now.
     #[rustfmt::skip]
-    const SETTLED: &[(&str, &[&str])] = &[
+    pub(super) const SETTLED: &[(&str, &[&str])] = &[
         ("a button that moved as it asked again", &[
             "580005000500010a9601", "58004d000070630a0701", "5e06ca190a0000050900121e59",
             "580b01000500000ae903", "5b1842000011be0a02360901000a4b82", "171807000a038c",
@@ -1727,6 +1715,7 @@ mod tests {
 
     /// A run with this window open from its start, in the terminal at 80x24, and drawn.
     fn with_window(name: &str) -> Run<'static> {
+        use crate::app::inventory::extra_sweep_fixtures;
         // (In an account: the demo asks nobody about what it cannot do.)
         let mut run = Run::new(&[0, 4 | 8, 80 - 20, 24 - 6], KNOWN);
         let windows = extra_sweep_fixtures();

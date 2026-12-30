@@ -123,23 +123,12 @@ impl App {
                     && popup.stage == Stage::Preview
                     && popup.preview_request == Some(request)
                 {
-                    popup.preview_loading = false;
-                    popup.preview_request = None;
-                    match result {
-                        Ok(mut preview) => {
-                            if let Some(m) = membership_override {
-                                preview.membership = m;
-                            }
-                            popup.preview = Some(*preview);
-                            popup.error = None;
-                            popup.focus = popup.default_preview_focus();
+                    popup.preview_came(result.map(|mut preview| {
+                        if let Some(m) = membership_override {
+                            preview.membership = m;
                         }
-                        Err(error) => {
-                            popup.preview = None;
-                            popup.error = Some(error);
-                            popup.focus = popup.default_preview_focus();
-                        }
-                    }
+                        *preview
+                    }));
                 }
             }
             ManageEvent::NoDirectChat { request, user_id } => {

@@ -205,6 +205,12 @@ impl NewPopup {
         });
     }
 
+    /// The answer about the person does not come, because the connection stopped: they can be
+    /// asked about again.
+    pub fn stop_checking(&mut self) {
+        self.check.take_if(|check| check.request.is_some());
+    }
+
     /// The worker's answer to the question `request`. One about somebody who is no longer in
     /// the field is dropped, and so is one that comes when the invitation is on its way: the
     /// worker has looked again for that.

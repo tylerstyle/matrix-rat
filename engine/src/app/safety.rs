@@ -341,6 +341,7 @@ impl super::App {
             !ignored.contains(&person.user_id) && own != Some(person.user_id.as_str())
         });
         popup.user_searching = false;
+        popup.user_search_gen = None;
         popup.user_results = results;
         popup.user_more = more;
         popup.user_selected = None;

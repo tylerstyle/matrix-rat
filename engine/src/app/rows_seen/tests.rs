@@ -125,11 +125,6 @@ const MORE: &[Opened] = &[
             PollVotePopup::from_poll("!room:example.org".into(), "$poll".into(), &answers());
         app.modal = Some(Modal::PollVote(popup));
     }),
-    ("quick reactions", |app| {
-        app.set_focus(Pane::Timeline);
-        app.timeline.selected = Some(app.messages().len() - 1);
-        app.perform(Action::React);
-    }),
     ("a message with a poll and reactions", |app| {
         let active = app.active;
         let message = app.rooms[active].messages.last_mut().unwrap();

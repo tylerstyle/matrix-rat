@@ -11,10 +11,11 @@
 //! | `people.rs` | something about a person |
 //! | `room_info.rs` | Room info and the settings of a room |
 //! | `log_out.rs`, `login.rs` | logging out, in the settings and on the login screen |
-//! | `everywhere.rs` | every question there is, by one rule |
+//! | `everywhere.rs`, `every_kind.rs` | every question there is, by one rule |
 //! | `soon_after.rs`, `held_down.rs`, `message_box.rs` | presses by accident answer nothing |
 
 mod chats;
+mod every_kind;
 mod everywhere;
 mod held_down;
 mod log_out;

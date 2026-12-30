@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use super::everywhere::asking_rows;
+use super::everywhere::everything_that_asks;
 use super::room_info::at_setting;
 use super::soon_after::sending_windows;
 use super::{HELD, Open, Screen, acts, answer, hold, hold_enter, moderated, moderated_on};
@@ -193,7 +193,11 @@ fn an_enter_that_is_held_down_does_nothing_in_the_window_it_opened() {
 /// said to be held.
 #[test]
 fn a_key_that_is_held_down_on_a_row_asks_and_does_not_answer() {
-    for (what, mut screen, key) in asking_rows() {
+    for (what, mut screen, key) in everything_that_asks() {
+        // (To Enter it does not come at all: see the tests of that.)
+        if key.code == KeyCode::Enter {
+            continue;
+        }
         let clock = GivenClock::start();
         screen.sent();
         screen.app.on_event(InputEvent::Key(key));
@@ -201,7 +205,12 @@ fn a_key_that_is_held_down_on_a_row_asks_and_does_not_answer() {
         let kind = KeyEventKind::Repeat;
         hold(&mut screen, &clock, KeyEvent { kind, ..key });
         let sent = screen.sent();
-        assert!(sent.is_empty(), "{what}: {sent:?}");
+        assert!(
+            sent.is_empty(),
+            "{what}: the key that asked goes on to answer while it is held. By `App::pressed` in \
+             engine/src/app/question.rs none does. What asks in its own way is named in \
+             `key_answers` in engine/src/app/held.rs. {sent:?}"
+        );
         screen.app.on_event(InputEvent::Key(key));
         let sent = screen.sent();
         assert_eq!(sent.len(), 1, "{what}: {sent:?}\n{}", screen.text());

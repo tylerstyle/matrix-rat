@@ -113,6 +113,9 @@ pub struct UserInfoPopup {
     pub overtaken: bool,
     pub profile: Option<UserProfile>,
     pub error: Option<String>,
+    /// Why they could not be looked up the last time. What `error` says of that is over once they
+    /// are, and what it says of something else is not.
+    pub not_loaded: Option<String>,
     pub notice: Option<String>,
     pub selected: usize,
     pub scroll: usize,
@@ -166,6 +169,7 @@ impl UserInfoPopup {
             overtaken: false,
             profile: None,
             error: None,
+            not_loaded: None,
             notice: None,
             selected: 0,
             scroll: 0,

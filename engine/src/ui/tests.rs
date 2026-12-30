@@ -784,10 +784,10 @@ fn every_settings_hint_is_whole_in_its_two_lines() {
         }
     }
     // The terminal hides the rows only the browser offers.
-    assert_eq!(
-        checked,
-        (Setting::ALL.len() - crate::platform::BROWSER_ONLY_SETTINGS.len()) * 2 - 2
-    );
+    let of_the_terminal = Setting::ALL
+        .iter()
+        .filter(|setting| setting.available_on(crate::platform::Platform::Terminal));
+    assert_eq!(checked, of_the_terminal.count() * 2 - 2);
     assert!(Setting::SummaryCommand.hint().contains("(/catchup N)"));
     // Also verify browser-specific hints fit cleanly inside the two hint lines.
     for setting in [
@@ -2001,7 +2001,7 @@ fn tiny_size_modals() -> Vec<Option<crate::modal::Modal>> {
                 unread: true,
                 mine: false,
             }],
-            false,
+            crate::modal::ThreadsLoad::Done,
         ))),
         Some(Modal::ReasonConfirm(
             crate::modal::ReasonConfirmPopup::redact(
