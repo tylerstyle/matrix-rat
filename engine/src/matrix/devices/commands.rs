@@ -1,6 +1,8 @@
-//! What the app asks for: each [`DevicesCmd`] is done in a task of its own and answered in every
-//! case, also when the task panics. What changes something has the list looked at again. All of it
-//! ends with the session.
+//! What the app asks for ([`DevicesCmd`]). What it waits for is done in a task of its own and
+//! answered, also when that panics; only adding a device with a QR code is not, once it was ended.
+//! The rest needs no answer: a list that is closed, the digits of a new device, a hint that was
+//! seen. What changes the sessions, their keys or the recovery has the list looked at again. All
+//! tasks end with the session.
 
 use std::future::{Future, pending};
 use std::sync::Arc;

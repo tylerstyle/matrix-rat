@@ -1,7 +1,8 @@
 //! What a comparison leaves behind is a signature, and only that counts. In here is whether the
-//! account's identity has signed this device, the wait for it after a comparison (it is the other
-//! device that signs, a moment later), whether the store has the signatures made here, and why none
-//! was made.
+//! account's identity has signed this device, and the wait for it after a comparison (it is the
+//! other device that signs, a moment later). Also whether a signature made here has arrived: on a
+//! device of ours by this device's own store, on another person by what the server answers. And why
+//! none was made.
 
 use std::future::Future;
 use std::time::Duration;

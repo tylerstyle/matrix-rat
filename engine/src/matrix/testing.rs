@@ -20,7 +20,7 @@ use crate::rt::JoinHandle;
 
 /// Creates a new account, so the test never touches the cross-signing keys of an
 /// account someone else uses. Needs the server's registration token.
-pub(super) async fn register(homeserver: &str, name: &str, password: &str, token: &str) {
+pub(in crate::matrix) async fn register(homeserver: &str, name: &str, password: &str, token: &str) {
     let client = Client::builder()
         .homeserver_url(homeserver)
         .build()
@@ -71,7 +71,7 @@ pub(in crate::matrix) async fn came(
 }
 
 /// As [`came`], with a time limit of its own.
-pub(super) async fn came_within(
+pub(in crate::matrix) async fn came_within(
     events: &mut crate::matrix::MatrixEventRx,
     what: &str,
     limit: Duration,
@@ -187,7 +187,7 @@ pub(in crate::matrix) async fn plain_login(name: &str, password: &str) -> (Clien
     (client, syncing)
 }
 
-pub(super) fn syncing(client: &Client) -> JoinHandle<()> {
+pub(in crate::matrix) fn syncing(client: &Client) -> JoinHandle<()> {
     let client = client.clone();
     tokio::spawn(async move {
         let _ = client.sync(SyncSettings::default()).await;

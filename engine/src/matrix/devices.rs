@@ -6,7 +6,7 @@
 //!
 //! | File | Holds |
 //! |---|---|
-//! | `commands.rs` | what the app asks for: every command in a task of its own, with its answer |
+//! | `commands.rs` | what the app asks for, and the answers |
 //! | `list.rs` | the list of sessions and the backup, kept up to date while the popup is open |
 //! | `sign_out.rs` | signing out another session, and what the server wants for it |
 //! | `recovery_key.rs` | making a recovery key, and the hint that one can be made |
