@@ -103,6 +103,8 @@ pub enum MatrixEvent {
     DraftsKept {
         user_id: String,
         places: Vec<(String, Option<String>)>,
+        /// It has noted how much else was not sent, too, and the next one tells it.
+        noted: bool,
     },
     /// After `LoggedIn`: how many stores set aside at earlier logins of the same account
     /// are kept here. A logout deletes them with the session, so its confirmation says

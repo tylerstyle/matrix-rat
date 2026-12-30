@@ -556,7 +556,7 @@ fn no_change_stays_after_its_room_or_the_login_is_gone_nor_shows_in_the_log() {
     changes(&mut app, &mut commands, 1, "a secret");
     assert_eq!(
         format!("{:?}", app.edits),
-        "EditsOut { out: 1, kept: 1, lost: 0, .. }"
+        "EditsOut { out: 1, kept: 1, .. }"
     );
     assert!(app.reload_loses().message);
     app.edits.forget_room("!a");
@@ -566,24 +566,20 @@ fn no_change_stays_after_its_room_or_the_login_is_gone_nor_shows_in_the_log() {
 /// There is no message left that they could change.
 #[test]
 fn the_changes_that_a_session_ended_with_are_counted_unless_the_user_logged_out() {
-    let told = |by_user: bool, out: usize| {
+    let lost = |by_user: bool, out: usize| {
         let (mut app, mut commands) = connected();
+        app.user_id = Some("@me:x".into());
         for index in 1..=out {
             changes(&mut app, &mut commands, index, "better");
         }
         app.explicit_logout = by_user;
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         assert!(!app.edits.any());
-        app.toast = None;
-        app.on_tick();
-        app.on_tick();
-        (toast(&app).to_owned(), app.tell_later.len())
+        app.ended.of("@me:x").changes
     };
-    assert_eq!(told(true, 1), (String::new(), 0));
-    let one = "A change of a message was not sent when the session ended";
-    assert_eq!(told(false, 1), (one.to_owned(), 1));
-    let two = "2 changes of messages were not sent when the session ended";
-    assert_eq!(told(false, 2), (two.to_owned(), 1));
+    assert_eq!(lost(true, 1), 0);
+    assert_eq!(lost(false, 1), 1);
+    assert_eq!(lost(false, 2), 2);
 }
 
 /// A logout ends what is kept here, too.

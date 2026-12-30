@@ -2,6 +2,7 @@
 //! at a stand-in for a server with the sliding sync.
 
 mod drafts;
+mod ended;
 mod leaving;
 mod old_token;
 mod on_a_server;
@@ -43,7 +44,7 @@ const AFTER_IT: &str = "written after the login";
 const ROUNDS: usize = 10;
 
 /// What the server says of the session it has made.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Ended {
     /// Its device was signed out, from another client say: a login makes a new one.
     ForGood,

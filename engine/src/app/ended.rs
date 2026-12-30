@@ -1,0 +1,156 @@
+//! What goes with a session that the server has ended, and that the next one does not bring back:
+//! files and voice messages that were not sent, and changes of messages. Nobody could be asked
+//! before, so the user hears it after the next login of the same account, once: how much it was and
+//! of what kind, never what or where.
+//!
+//! The store of that session keeps the numbers until then, with those of what waited in its send
+//! queue (`matrix::waited`), and all of it is told in one sentence (`app::waited`). Where they could
+//! not be noted there, for want of a worker or of a store that opens, they stay here for as long as
+//! the app runs.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use super::attach::lost::Files;
+use super::{App, ComposeMode};
+use crate::matrix::{Unsent, Waited};
+use crate::time::Instant;
+
+/// So long after the server's first answer the worker may still say what its store has noted: then
+/// both are told together.
+const TOLD_BY_THE_STORE: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+pub(crate) struct Ended {
+    /// By account, what no store has noted.
+    by_account: HashMap<String, Unsent>,
+    /// The files that a send left behind, and the words on the status line that say so. A login
+    /// screen that comes right then takes these away before anybody has read them.
+    cut: Option<(Files, String)>,
+    /// When the session there is had its first answer.
+    caught_up: Option<Instant>,
+}
+
+/// Hand-written: whose accounts they are is told to nobody, nor how much it was.
+impl std::fmt::Debug for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ended")
+            .field("accounts", &self.by_account.len())
+            .field("cut", &self.cut.is_some())
+            .field("caught_up", &self.caught_up.is_some())
+            .finish()
+    }
+}
+
+impl Ended {
+    /// What is to be told of `account`, as far as no store has it.
+    pub(super) fn of(&self, account: &str) -> Unsent {
+        self.by_account.get(account).copied().unwrap_or_default()
+    }
+
+    /// It is told, or somebody else sees to it.
+    pub(super) fn take(&mut self, account: &str) -> Unsent {
+        self.by_account.remove(account).unwrap_or_default()
+    }
+
+    /// The server's first answer is there.
+    pub(super) fn caught_up(&mut self) {
+        self.caught_up = Some(Instant::now());
+    }
+
+    /// The user logs out, and was told what that loses.
+    pub(super) fn forget(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl App {
+    /// The session is about to go with all that the app has of it: counts what is lost with it.
+    pub(super) fn count_what_ends(&mut self) {
+        let cut = self.ended.cut.take();
+        self.ended.caught_up = None;
+        if self.is_demo() || self.explicit_logout || self.logged_out {
+            return;
+        }
+        let Some(me) = self.user_id.clone() else {
+            return;
+        };
+        let read_already = |(_, said): &(Files, String)| {
+            let shown = self.toast.as_ref().map(|(text, _)| text);
+            shown != Some(said)
+        };
+        let cut = cut.filter(|cut| !read_already(cut));
+        let cut = cut.map_or(Files::default(), |(files, _)| files);
+        let here = self.attach.all_unsent();
+        let written = matches!(self.compose_mode, ComposeMode::Edit(_))
+            && !self.composer.text().trim().is_empty();
+        let lost = Unsent {
+            files: here.files + cut.files,
+            voice: here.voice + cut.voice + usize::from(self.recording().is_some()),
+            changes: self.edits.count() + usize::from(written),
+            ..Unsent::default()
+        };
+        if !lost.is_empty() {
+            self.ended.by_account.entry(me).or_default().add(&lost);
+        }
+    }
+
+    /// The worker has just said that a send went only in part, and the status line says so:
+    /// `files` of it were not sent, and are not in the message box again.
+    pub(super) fn send_was_cut(&mut self, files: Files) {
+        let said = self.toast.as_ref().map(|(text, _)| text.clone());
+        self.ended.cut = said
+            .filter(|_| files != Files::default())
+            .map(|said| (files, said));
+    }
+
+    /// Every tick: what no store has noted is told once the worker had time to tell the rest.
+    pub(super) fn ended_tick(&mut self) {
+        let is_time = |since: &Instant| since.elapsed() >= TOLD_BY_THE_STORE;
+        if !self.ended.caught_up.as_ref().is_some_and(is_time) || self.waited.is_busy() {
+            return;
+        }
+        self.ended.caught_up = None;
+        let Some(me) = self.user_id.clone() else {
+            return;
+        };
+        let unsent = self.ended.take(&me);
+        if !unsent.is_empty() {
+            let waited = Waited {
+                unsent,
+                ..Waited::default()
+            };
+            self.tell_what_ended(waited);
+        }
+    }
+}
+
+#[cfg(test)]
+impl App {
+    /// A file waits in the message box of `room`, as if the user had attached it.
+    pub(crate) fn puts_a_file_in_the_box(&mut self, room: &str) {
+        let file = crate::upload::Chosen {
+            source: crate::files::Source::Bytes {
+                name: "notes.txt".to_owned(),
+                mime: String::new(),
+                data: std::sync::Arc::from(&b"abc"[..]),
+                video: None,
+                small: None,
+            },
+            name: "notes.txt".to_owned(),
+            size: 3,
+        };
+        let waiting = self.attach.pending.entry((room.to_owned(), None));
+        waiting.or_default().push(file);
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(Ended {
+    by_account,
+    cut,
+    caught_up,
+});
+
+#[cfg(test)]
+mod tests;

@@ -14,7 +14,10 @@ impl Run {
     fn last_drafts(&mut self) -> Vec<LastDraft> {
         let mut last = Vec::new();
         while let Ok(command) = self.commands.try_recv() {
-            if let MatrixCmd::KeepDrafts { user_id, drafts } = command {
+            if let MatrixCmd::KeepDrafts {
+                user_id, drafts, ..
+            } = command
+            {
                 assert_eq!(user_id, ME);
                 last.extend(drafts);
             }
@@ -40,6 +43,7 @@ impl Run {
         self.app.on_matrix(MatrixEvent::DraftsKept {
             user_id: ME.to_owned(),
             places: places.collect(),
+            noted: false,
         });
         last
     }
@@ -252,6 +256,7 @@ fn the_app_lets_go_only_of_drafts_that_the_store_has_kept() {
             run.app.on_matrix(MatrixEvent::DraftsKept {
                 user_id: user_id.to_owned(),
                 places: places.collect(),
+                noted: false,
             });
         };
         kept(&mut run, "@bob:x", &["!a:x", "!b:x"]);

@@ -119,13 +119,14 @@ impl App {
 
     /// The server has ended the session: the worker writes the last of its drafts into its
     /// store ([`MatrixCmd::KeepDrafts`]), so that whatever brings them back from there, on a
-    /// new device or once the page is loaded anew, does not bring back what was before.
+    /// new device or once the page is loaded anew, does not bring back what was before. With them
+    /// goes how much else is lost (`app::ended`).
     pub(in crate::app) fn tell_last_drafts(&mut self, drafts: Vec<LastDraft>) {
         // (If it still had to answer for an earlier end, that is not heard any more: those drafts
         // stay here.)
         self.offline_drafts.given = None;
         if let (Some(matrix), Some(owner)) = (&self.matrix, &self.user_id)
-            && !drafts.is_empty()
+            && (!drafts.is_empty() || !self.ended.of(owner).is_empty())
         {
             let given = drafts.iter().map(|draft| {
                 let scope = (draft.room_id.clone(), draft.thread.clone());
@@ -135,6 +136,7 @@ impl App {
             matrix.send(MatrixCmd::KeepDrafts {
                 user_id: owner.clone(),
                 drafts,
+                unsent: self.ended.of(owner),
             });
         }
     }

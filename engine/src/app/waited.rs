@@ -24,12 +24,16 @@ const LISTED: Duration = Duration::from_secs(10);
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct ToTell {
     pub(super) waits: Option<(Waited, Instant)>,
+    /// The store has noted it.
+    noted: bool,
     said: Option<Said>,
 }
 
 #[derive(PartialEq)]
 struct Said {
     text: String,
+    /// The store has it noted, and says it again until it hears that the user knows.
+    noted: bool,
     /// In a window that stays, which may have to wait for its turn ([`App::tell_until_read`]).
     until_read: bool,
     drawn: bool,
@@ -45,18 +49,39 @@ impl std::fmt::Debug for Said {
     }
 }
 
+impl ToTell {
+    /// Whether something waits to be told, or to be read.
+    pub(super) fn is_busy(&self) -> bool {
+        self.waits.is_some() || self.said.is_some()
+    }
+}
+
 impl App {
-    pub(super) fn on_waited(&mut self, waited: Waited) {
+    /// The worker says what its store has noted.
+    pub(super) fn on_waited(&mut self, mut waited: Waited) {
+        // (With what it could not note.)
+        if let Some(me) = &self.user_id {
+            waited.unsent.add(&self.ended.take(me));
+        }
+        self.waited.noted = true;
         if waited.is_empty() {
             // There is nothing to see. The worker is answered all the same, once the drafts
             // file is done with ([`Self::waited_tick`]).
             self.waited.said = Some(Said {
                 text: String::new(),
+                noted: true,
                 until_read: false,
                 drawn: true,
             });
             return;
         }
+        self.waited.waits = Some((waited, Instant::now()));
+        self.tell_waited();
+    }
+
+    /// The same of what no store has noted.
+    pub(super) fn tell_what_ended(&mut self, waited: Waited) {
+        self.waited.noted = false;
         self.waited.waits = Some((waited, Instant::now()));
         self.tell_waited();
     }
@@ -89,6 +114,7 @@ impl App {
         }
         self.waited.said = Some(Said {
             text,
+            noted: self.waited.noted,
             until_read,
             drawn: false,
         });
@@ -123,7 +149,9 @@ impl App {
             return;
         };
         if said.drawn {
-            if self.offline_drafts.file_is_settled() {
+            if !said.noted {
+                self.waited.said = None;
+            } else if self.offline_drafts.file_is_settled() {
                 self.waited.said = None;
                 self.send_matrix(MatrixCmd::WaitedTold);
             }
@@ -217,6 +245,7 @@ fn places(waited: &Waited, name: impl Fn(&str) -> Option<String>) -> String {
 fn unsent(unsent: &Unsent) -> String {
     // Every field is named, so that a new one is not left out.
     let Unsent {
+        voice,
         files,
         changes,
         deletions,
@@ -228,6 +257,7 @@ fn unsent(unsent: &Unsent) -> String {
         texts,
     } = *unsent;
     [
+        (voice, "voice message", "voice messages"),
         (files, "file", "files"),
         (changes, "change", "changes"),
         (deletions, "deletion", "deletions"),

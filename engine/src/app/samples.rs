@@ -323,6 +323,7 @@ samples! {
     DraftsKept => |_| vec![MatrixEvent::DraftsKept {
         user_id: text(ME),
         places: vec![(text("!waited:example.org"), None)],
+        noted: true,
     }];
     Queued => |asked| {
         let request = asked.last(|command| match command {

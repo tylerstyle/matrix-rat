@@ -1,6 +1,8 @@
 //! The uploads under way, noted in the store of the login: a page can be closed or killed at any
 //! moment, and the next start tells what did not finish.
 
+pub(in crate::matrix) mod left;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

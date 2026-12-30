@@ -27,6 +27,7 @@ mod edits_out;
 mod emoji_browser;
 mod emoji_picker;
 mod emotes;
+mod ended;
 mod external_editor;
 mod files;
 mod first_room;
@@ -499,6 +500,8 @@ pub struct App {
     pub(crate) big_uploads: big_upload::BigUploads,
     /// What waited to be sent when an earlier session ended.
     pub(crate) waited: waited::ToTell,
+    /// What went with an earlier session, and is not told yet.
+    pub(crate) ended: ended::Ended,
     /// What waits to be sent now, in whichever room.
     pub(crate) queued: queued::Seen,
     /// What waits before it is in the send queue, for longer than a moment.
@@ -693,6 +696,7 @@ impl std::fmt::Debug for App {
             .field("explicit_logout", &self.explicit_logout)
             .field("offline_drafts", &self.offline_drafts)
             .field("waited", &self.waited)
+            .field("ended", &self.ended)
             .field("queued", &self.queued)
             .field("saving", &self.saving.len())
             .field("saved", &self.saved.len())
@@ -1056,6 +1060,7 @@ impl App {
             attach: Default::default(),
             big_uploads: Default::default(),
             waited: Default::default(),
+            ended: Default::default(),
             queued: Default::default(),
             sends_wait: Default::default(),
             edits: Default::default(),
@@ -1365,7 +1370,7 @@ impl App {
 
             // Set by a logout and by the worker's end, and taken back by the next login
             // (`explicit_logout`) or by the next worker ([`Self::attach_worker`]).
-            explicit_logout,
+            explicit_logout: _,
             worker_crashing: _,
             crash_unsure,
             direct_retries,
@@ -1382,6 +1387,9 @@ impl App {
             reopen_room: _,
             // Written with the first room that the next list of rooms opens.
             auto_opened: _,
+            // What went with this session, for the next login of its account to tell. A logout
+            // empties it (`Ended::forget`).
+            ended: _,
         } = self;
         // What ran of them was stopped above.
         audio.reset_session();
@@ -1456,7 +1464,7 @@ impl App {
         crash_unsure.clear();
         direct_retries.clear();
         sends_wait.clear();
-        edits.end(*explicit_logout);
+        *edits = Default::default();
         drafts.clear();
         offline_drafts.clear_owner_if_empty();
         *unread = Default::default();

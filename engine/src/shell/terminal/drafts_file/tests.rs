@@ -701,12 +701,21 @@ async fn a_quit_at_the_login_screen_leaves_only_drafts_the_store_does_not_have()
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         let (events, received) = matrix_event_channel();
         while let Ok(command) = commands.try_recv() {
-            if let MatrixCmd::KeepDrafts { user_id, drafts } = command {
+            if let MatrixCmd::KeepDrafts {
+                user_id, drafts, ..
+            } = command
+            {
                 assert_eq!(drafts.len(), 1);
                 let places = drafts.into_iter().map(|it| (it.room_id, it.thread));
                 let places = places.collect();
                 if kept {
-                    let _ = events.send(MatrixEvent::DraftsKept { user_id, places });
+                    let noted = false;
+                    let kept = MatrixEvent::DraftsKept {
+                        user_id,
+                        places,
+                        noted,
+                    };
+                    let _ = events.send(kept);
                 }
             }
         }

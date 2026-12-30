@@ -426,6 +426,7 @@ pub(super) mod tests {
         MatrixCmd::KeepDrafts { .. } => MatrixCmd::KeepDrafts {
             user_id: "@alice:localhost".into(),
             drafts: Vec::new(),
+            unsent: Default::default(),
         },
         MatrixCmd::SaveDraft { .. } => MatrixCmd::SaveDraft {
             room_id: ROOM.into(),

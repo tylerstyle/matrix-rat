@@ -410,6 +410,7 @@ fields!(App {
     drafts,
     offline_drafts,
     waited,
+    ended,
     queued,
     sends_wait,
     edits,
@@ -1773,6 +1774,11 @@ const STAYS: &[Stays] = &[
             "storage: saved",
             "storage: saved.other-account",
         ],
+    },
+    Stays {
+        when: When::ForItsAccount,
+        why: "how many files, voice messages and changes went with its session, until it is told",
+        fields: &["ended.by_account"],
     },
     Stays {
         when: When::ForItsAccount,

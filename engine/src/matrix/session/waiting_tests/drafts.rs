@@ -120,7 +120,10 @@ async fn drafts_of_conversations_that_were_not_opened_come_back_after_the_end() 
         alice.until("the rooms", has_rooms).await;
         alice.has_drafted(ROOM, BEGUN).await;
         alice.sends().await;
-        alice.until("it to go out", |_| stage.has(BEGUN)).await;
+        // (Until the app hears that it is queued, the text is its draft as well.)
+        alice
+            .until("it to go out", |app| stage.has(BEGUN) && !app.texts_out())
+            .await;
         alice.is_logged_out(&stage).await;
         alice.logs_in(&stage.server).await;
         alice.has_drafted(OTHER, ELSEWHERE).await;

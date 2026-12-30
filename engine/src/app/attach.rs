@@ -2,6 +2,8 @@
 //! Tab completion (in the browser: its file picker, and the files it hands over,
 //! `App::on_files`), and the files waiting in the composer until Enter sends them.
 
+pub(super) mod lost;
+
 use std::collections::HashMap;
 
 use super::{App, ComposeMode};

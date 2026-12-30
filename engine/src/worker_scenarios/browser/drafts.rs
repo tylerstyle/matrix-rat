@@ -143,6 +143,7 @@ pub(super) async fn ends_unopened(cast: &Cast, app: &mut App) -> Result<String, 
             text: CHANGED.to_owned(),
             below_stored: false,
         }],
+        unsent: Default::default(),
     });
     let kept = |event| match event {
         MatrixEvent::DraftsKept { places, .. } => Some(places),

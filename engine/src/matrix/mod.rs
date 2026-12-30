@@ -924,12 +924,22 @@ impl Worker {
                     refuse_send(events, &command, NOT_CONNECTED);
                     continue;
                 }
-                MatrixCmd::KeepDrafts { user_id, drafts } => {
-                    let places = ended.keep(paths, &user_id, drafts, fenced).await;
-                    if places.is_empty() {
+                MatrixCmd::KeepDrafts {
+                    user_id,
+                    drafts,
+                    unsent,
+                } => {
+                    let kept = ended.keep(paths, &user_id, drafts, &unsent, fenced).await;
+                    let ended::Kept { places, noted } = kept;
+                    if places.is_empty() && !noted {
                         continue;
                     }
-                    let _ = events.send(MatrixEvent::DraftsKept { user_id, places });
+                    let kept = MatrixEvent::DraftsKept {
+                        user_id,
+                        places,
+                        noted,
+                    };
+                    let _ = events.send(kept);
                     // What the form's "Log out" loses was counted before the store had these.
                     if let Some((_, passphrase, ..)) =
                         reauth.as_ref().filter(|_| options.take_waited)

@@ -312,6 +312,7 @@ impl World {
         self.told(MatrixEvent::DraftsKept {
             user_id: BOB.to_owned(),
             places: Self::scopes().into(),
+            noted: false,
         });
         self.queue.clear();
         self.app.modal = None;
@@ -404,6 +405,7 @@ impl World {
             self.events.push_back(MatrixEvent::DraftsKept {
                 user_id: ME.to_owned(),
                 places: confirmed.keys().cloned().collect(),
+                noted: false,
             });
         }
         self.confirmed = confirmed;
