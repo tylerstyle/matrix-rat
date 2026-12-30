@@ -26,3 +26,21 @@ fn both_buttons_are_there_in_the_narrowest_window() {
         }
     }
 }
+
+/// On a phone with its keyboard open the question takes two lines, and there is room for one.
+#[test]
+fn whom_it_is_about_is_in_sight_on_a_low_screen() {
+    for width in 24..=60 {
+        let mut app = App::demo();
+        let room = "!room:example.org".to_owned();
+        let popup = ReasonConfirmPopup::kick(room, "@eve:example.org".into(), "Eve Adams".into());
+        app.modal = Some(Modal::ReasonConfirm(popup));
+        let mut terminal = Terminal::new(TestBackend::new(width, 7)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("Eve Adams"), "{width}\n{screen}");
+        assert!(screen.contains("Remove this"), "{width}\n{screen}");
+    }
+}

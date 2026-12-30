@@ -93,13 +93,50 @@ fn a_blank_row_never_takes_the_place_of_something_to_read() {
 }
 
 #[test]
-fn words_the_button_that_pastes_and_news_give_way_in_turn() {
+fn words_news_and_the_button_that_pastes_give_way_in_turn() {
     let needs = usual(0, 2);
     assert_eq!(share(&needs, 9), [0, 2, 0, 1, 1, 0, 2, 0, 2, 1]);
     assert_eq!(share(&needs, 8), [0, 1, 0, 1, 1, 0, 2, 0, 2, 1]);
-    assert_eq!(share(&needs, 7), [0, 1, 0, 1, 1, 0, 2, 0, 2, 0]);
-    assert_eq!(share(&needs, 6), [0, 0, 0, 1, 1, 0, 2, 0, 2, 0]);
+    assert_eq!(share(&needs, 7), [0, 0, 0, 1, 1, 0, 2, 0, 2, 1]);
+    assert_eq!(share(&needs, 6), [0, 0, 0, 1, 1, 0, 2, 0, 1, 1]);
     assert_eq!(share(&needs, 5), [0, 0, 0, 1, 1, 0, 2, 0, 1, 0]);
+    // Without news a line of the words comes before the button.
+    assert_eq!(share(&usual(0, 0), 6), [0, 1, 0, 1, 1, 0, 2, 0, 0, 1]);
+    assert_eq!(share(&usual(0, 0), 5), [0, 1, 0, 1, 1, 0, 2, 0, 0, 0]);
+}
+
+#[test]
+fn a_hint_gives_way_to_the_words_and_what_went_wrong_does_not() {
+    let hint = Need {
+        kind: Kind::Hint,
+        ..news(2, 0)
+    };
+    let needs = [words(2, 0), control(1, true), hint];
+    assert_eq!(share(&needs, 2), [0, 1, 1]);
+    assert_eq!(share(&needs, 4), [2, 1, 1]);
+    assert_eq!(share(&needs, 5), [2, 1, 2]);
+    let needs = [words(2, 0), control(1, true), news(2, 0)];
+    assert_eq!(share(&needs, 4), [1, 1, 2]);
+}
+
+#[test]
+fn each_group_of_words_has_a_line_before_one_has_two() {
+    let needs = [words(2, 0), words(1, 0), control(1, true)];
+    assert_eq!(share(&needs, 2), [1, 0, 1]);
+    assert_eq!(share(&needs, 3), [1, 1, 1]);
+    assert_eq!(share(&needs, 4), [2, 1, 1]);
+}
+
+#[test]
+fn buttons_stand_close_before_they_take_a_row_from_the_words() {
+    let buttons = Need {
+        rows: 2,
+        ..control(1, true)
+    };
+    let needs = [words(2, 0), GAP, buttons];
+    assert_eq!(share(&needs, 3), [2, 0, 1]);
+    assert_eq!(share(&needs, 4), [2, 0, 2]);
+    assert_eq!(share(&needs, 5), [2, 1, 2]);
 }
 
 /// Without a line of its own nobody could scroll to what it asks.

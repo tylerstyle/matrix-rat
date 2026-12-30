@@ -14,7 +14,7 @@ use crate::theme::Role;
 use crate::ui::field::Field;
 use crate::ui::form::{Form, Part, draw_form, fit_lines, most_rows};
 use crate::ui::hit::InputTarget;
-use crate::ui::pills::rows_of;
+use crate::ui::pills::close_rows_of;
 use crate::ui::text_popup::room_for_text;
 
 /// The widest such a page gets.
@@ -36,7 +36,7 @@ pub(super) fn draw_encrypt(
 
     let room = usize::from(room_for_text(area, WIDTH)).max(1);
     let lines = |text: &str| wrap_at_spaces(text, room).len();
-    let buttons = usize::from(rows_of(&BUTTONS.map(|(_, label)| label), room as u16));
+    let buttons = usize::from(close_rows_of(&BUTTONS.map(|(_, label)| label), room as u16));
     // The rows for something to read, beside the field and the buttons. That it cannot be undone
     // is said whole in every window: in shorter words where the long ones have no room beside a
     // line of the news, and where there is a single row, in place of the hint.
@@ -56,10 +56,16 @@ pub(super) fn draw_encrypt(
     let said = fit_lines(said, rows.saturating_sub(lines(warning)).max(1), room);
     let said: Vec<String> = said.into_iter().map(|(line, ())| line).collect();
     news.text = said.join(" ");
+    // A hint gives way to the words, all but its first line.
+    let beside = if news.role == Role::Muted {
+        1
+    } else {
+        said.len()
+    };
     let red = app.theme.style(Role::Error).add_modifier(Modifier::BOLD);
     let plain = app.theme.style(Role::Text);
     let mut words = vec![(warning.to_owned(), red), (AFTER.to_owned(), plain)];
-    if !fits(warning, said.len() + lines(AFTER)) {
+    if !fits(warning, beside + lines(AFTER)) {
         words.truncate(1);
     }
     let busy = info.busy.is_some();

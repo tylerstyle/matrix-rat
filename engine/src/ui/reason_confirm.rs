@@ -40,10 +40,12 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reas
     }
     let cancel = button(" [Cancel] ", ReasonConfirmPopup::CANCEL);
     let parts = vec![
-        Part::Words(vec![
-            (question.to_owned(), plain.add_modifier(Modifier::BOLD)),
-            (about, app.theme.style(Role::Muted)),
-        ]),
+        // Two groups: whom or what it is about is in sight also where the question is cut.
+        Part::Words(vec![(
+            question.to_owned(),
+            plain.add_modifier(Modifier::BOLD),
+        )]),
+        Part::Words(vec![(about, app.theme.style(Role::Muted))]),
         Part::Gap,
         Part::Field(reason),
         Part::News(News {

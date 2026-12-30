@@ -52,6 +52,14 @@ pub(super) fn rows_of(labels: &[&str], room: u16) -> u16 {
     places.last().map_or(0, |(row, _)| row + 1)
 }
 
+/// How many rows they take where they stand close, one column apart.
+pub(super) fn close_rows_of(labels: &[&str], room: u16) -> u16 {
+    let widths = labels.iter().map(|label| (width(label) as u16).min(room));
+    let widths: Vec<u16> = widths.collect();
+    let places = flow(&widths, 1, Rect::new(0, 0, room, u16::MAX));
+    places.last().map_or(0, |last| last.y + 1)
+}
+
 /// Draws `pills` from the left on the rows of `area`, and returns the columns that are left
 /// beside the last of them.
 ///

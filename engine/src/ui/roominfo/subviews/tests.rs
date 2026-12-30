@@ -1449,3 +1449,25 @@ fn that_encryption_stays_on_is_said_beside_a_long_error() {
         assert!(said || inner.height == 3, "{w}x{h}: {words}");
     }
 }
+
+/// In these windows there is room for it, or for the second line of the hint.
+#[test]
+fn that_encryption_stays_on_is_said_before_the_rest_of_the_hint() {
+    use crate::lineedit::LineEdit;
+    use crate::platform::Platform;
+
+    for (w, h) in [(48, 9), (35, 10)] {
+        let page = SettingSubview::EncryptConfirm {
+            confirm: LineEdit::default(),
+            focus: 0,
+            error: None,
+        };
+        let details = full_settings_details();
+        let (_, _, lines) = render_setting_subview(details, page, Platform::Terminal, w, h);
+        let text = lines.join(" ");
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let after = "You will not be able to turn encryption off later.";
+        assert!(words.contains(after), "{w}x{h}: {words}");
+        assert!(words.contains("Type ENCRYPT in"), "{w}x{h}: {words}");
+    }
+}

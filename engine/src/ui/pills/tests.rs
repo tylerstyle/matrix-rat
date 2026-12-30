@@ -2,7 +2,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 
-use super::{Pill, pill_row, places, rows_of};
+use super::{Pill, close_rows_of, pill_row, places, rows_of};
 use crate::theme::{Role, Theme};
 use crate::ui::hit::{HitId, HitMap};
 
@@ -51,6 +51,8 @@ fn buttons_take_the_rows_there_are_before_one_is_cut() {
     assert_eq!(rows_of(&LABELS, 23), 1);
     assert_eq!(rows_of(&LABELS, 22), 2);
     assert_eq!(rows_of(&LABELS, 13), 3);
+    assert_eq!(close_rows_of(&LABELS, 21), 1);
+    assert_eq!(close_rows_of(&LABELS, 20), 2);
     assert_eq!(
         drawn(22, 2).0,
         [" Copy    Hide         ", " Clear                "]

@@ -6,12 +6,11 @@ use ratatui::layout::Rect;
 use super::field::Field;
 use super::form::{Form, News, Part, draw_form, most_rows};
 use super::hit::{HitId, InputTarget};
-use super::pills::{Pill, rows_of};
+use super::pills::{Pill, close_rows_of};
 use super::text_popup::room_for_text;
 use crate::action::Action;
 use crate::app::App;
 use crate::modal::RecoveryForm;
-use crate::text::{sanitize_line, wrap_at_spaces};
 use crate::theme::Role;
 
 const WIDTH: u16 = 70;
@@ -35,14 +34,9 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reco
     };
     // On the lowest screen of a phone the button that pastes has more use than the first words of
     // a sentence, and the title says what it is for.
-    let room = room_for_text(area, WIDTH);
-    let news = match text.is_empty() {
-        true => 0,
-        false => wrap_at_spaces(&sanitize_line(&text), room.into()).len(),
-    };
-    let others = 1 + usize::from(rows_of(&[UNLOCK, LATER], room)) + news + 1;
+    let others = 1 + close_rows_of(&[UNLOCK, LATER], room_for_text(area, WIDTH)) + 1;
     let mut words = vec![(explanation.to_owned(), app.theme.style(Role::Muted))];
-    if paste && usize::from(most_rows(area)) <= others {
+    if paste && most_rows(area) <= others {
         words.clear();
     }
     let key = Field::new("Recovery key", &mut form.key, InputTarget::Recovery);

@@ -8,16 +8,19 @@
 //!
 //! 1. the field or button with the focus,
 //! 2. a line of the news: an error that nobody sees is worse than a button that Tab brings
-//!    into sight,
-//! 3. the other fields and buttons. Where they have no room, the buttons close up into fewer
-//!    rows; where that does not do, all of them scroll to the one with the focus,
+//!    into sight. A hint has this line where there is no news,
+//! 3. the other fields and buttons, these close together. Where they have no room, the buttons
+//!    are cut to fit into fewer rows; where that does not do, all of them scroll to the one with
+//!    the focus,
 //! 4. a line of words that scroll: in one line all of them can still be read,
-//! 5. the rest of the news: what the window is for its title says, too, but not what went wrong,
-//! 6. the first line of the words: it often names what this is about, a device or a user,
-//! 7. the button that pastes: there are other ways to paste,
-//! 8. the rest of the words,
-//! 9. blank rows: none of them takes the place of something to read. Those kept free for news come
-//!    late, and the one above it all comes last.
+//! 5. beside news, the button that pastes: whoever pasted something wrong pastes again,
+//! 6. the rest of the news: what the window is for its title says, too, but not what went wrong,
+//! 7. the first line of each group of words: what is asked, and whom or what it is about,
+//! 8. without news, the button that pastes: there are other ways to paste,
+//! 9. the rest of the words, and then that of a hint,
+//! 10. the rows that buttons need to stand further apart,
+//! 11. blank rows: none of them takes the place of something to read. Those kept free for news
+//!     come late, and the one above it all comes last.
 //!
 //! What is cut ends with "…".
 //!
@@ -33,7 +36,7 @@ use ratatui::text::{Line, Span};
 use super::field::{Field, form_field};
 use super::hit::{HitId, HitMap};
 use super::modal::{centered, draw_paste_text, popup};
-use super::pills::{Pill, pill_row, rows_of};
+use super::pills::{Pill, close_rows_of, pill_row, rows_of};
 use super::text_popup::room_for_text;
 use crate::app::App;
 use crate::scroll;
@@ -79,6 +82,7 @@ pub(super) struct Switch<'a> {
 pub(super) struct News {
     /// Often what a server said. Empty while there is nothing to tell.
     pub(super) text: String,
+    /// `Role::Muted` for a hint, or for what is being done: that gives way to the words.
     pub(super) role: Role,
     /// The rows that are free for it from the start, so that the window does not move when it
     /// comes.
@@ -105,7 +109,10 @@ enum Kind {
     Scrolled,
     /// A field, a switch, or buttons.
     Control,
+    /// What went wrong, or what became of it.
     News,
+    /// What stands in the place of news while there is none.
+    Hint,
     Paste,
 }
 
@@ -167,8 +174,8 @@ enum Written<'a> {
     Scrolled(Vec<(String, Style)>, Vec<(String, Style)>, &'a mut usize),
     Field(Field<'a>),
     Switch(Switch<'a>),
-    /// And the rows they need.
-    Buttons(Vec<Pill<'a>>, usize),
+    /// And the rows they need, close together and further apart.
+    Buttons(Vec<Pill<'a>>, usize, usize),
     /// And the rows kept for it.
     News(Vec<String>, Role, usize),
     Paste,
@@ -184,8 +191,9 @@ impl<'a> Written<'a> {
             Part::Switch(switch) => Self::Switch(switch),
             Part::Buttons(pills) => {
                 let labels: Vec<&str> = pills.iter().map(|pill| pill.label).collect();
+                let close = close_rows_of(&labels, room as u16).into();
                 let rows = rows_of(&labels, room as u16).into();
-                Self::Buttons(pills, rows)
+                Self::Buttons(pills, close, rows)
             }
             Part::News(News { text, role, kept }) => {
                 let lines = match text.is_empty() {
@@ -205,18 +213,27 @@ impl<'a> Written<'a> {
             lines,
             rows,
         };
-        let control = |rows, focused| Need {
+        let control = |lines, rows, focused| Need {
             focused,
-            ..need(Kind::Control, rows, rows)
+            ..need(Kind::Control, lines, rows)
         };
         match self {
             Self::Gap => need(Kind::Gap, 0, 1),
             Self::Words(lines) => need(Kind::Words, written(lines), lines.len()),
             Self::Scrolled(lines, ..) => need(Kind::Scrolled, written(lines), lines.len()),
-            Self::Field(field) => control(1, field.has_focus()),
-            Self::Switch(switch) => control(1, switch.focused),
-            Self::Buttons(pills, rows) => control(*rows, pills.iter().any(|pill| pill.focused)),
-            Self::News(lines, _, kept) => need(Kind::News, lines.len(), lines.len().max(*kept)),
+            Self::Field(field) => control(1, 1, field.has_focus()),
+            Self::Switch(switch) => control(1, 1, switch.focused),
+            Self::Buttons(pills, close, rows) => {
+                control(*close, *rows, pills.iter().any(|pill| pill.focused))
+            }
+            Self::News(lines, role, kept) => {
+                let kind = if *role == Role::Muted {
+                    Kind::Hint
+                } else {
+                    Kind::News
+                };
+                need(kind, lines.len(), lines.len().max(*kept))
+            }
             Self::Paste => need(Kind::Paste, 1, 1),
         }
     }
@@ -231,7 +248,7 @@ impl<'a> Written<'a> {
             }
             Self::Field(field) => form_field(frame, &mut app.hits, theme, at, field),
             Self::Switch(switch) => draw_switch(frame, &mut app.hits, theme, at, &switch),
-            Self::Buttons(pills, _) => {
+            Self::Buttons(pills, ..) => {
                 pill_row(frame, &mut app.hits, theme, at, &pills);
             }
             Self::News(lines, role, _) => {
@@ -272,26 +289,32 @@ fn claims(needs: &[Need], room: usize) -> Vec<(usize, usize)> {
         .collect();
     let focus = controls.iter().position(|(_, need)| need.focused);
     let focus = focus.unwrap_or(0);
-    let news = of(Kind::News).any(|(_, need)| need.lines > 0);
-    let shown = room.saturating_sub(news.into()).min(controls.len());
+    let said = |kind: Kind| of(kind).any(|(_, need)| need.lines > 0);
+    let (news, hint) = (said(Kind::News), said(Kind::Hint));
+    let shown = room.saturating_sub((news || hint).into());
+    let shown = shown.min(controls.len());
     let first = scroll::to_show(0, focus..focus + 1, shown, controls.len());
 
     let mut claims = Vec::new();
     claims.extend(controls.get(focus).copied().map(line));
-    claims.extend(of(Kind::News).map(line));
+    let told = [Kind::News, Kind::Hint];
+    claims.extend(told.into_iter().flat_map(of).map(line));
     claims.extend(controls.iter().copied().skip(first).take(shown).map(line));
     claims.extend(controls.iter().copied().map(lines));
     claims.extend(of(Kind::Scrolled).map(line));
+    claims.extend(of(Kind::Paste).filter(|_| news).map(line));
     claims.extend(of(Kind::News).map(lines));
-    claims.extend(of(Kind::Words).find(|(_, need)| need.lines > 0).map(line));
+    claims.extend(of(Kind::Words).map(line));
     claims.extend(of(Kind::Paste).map(line));
     let words = [Kind::Words, Kind::Scrolled];
     claims.extend(words.into_iter().flat_map(of).map(lines));
+    claims.extend(of(Kind::Hint).map(lines));
+    claims.extend(of(Kind::Control).map(rows));
     // The blank rows: those between the parts from the top, those between paragraphs, those kept
     // for news (nothing moves when it comes), and the one above it all.
     claims.extend(of(Kind::Gap).filter(|(part, _)| *part > 0).map(rows));
     claims.extend(words.into_iter().flat_map(of).map(rows));
-    claims.extend(of(Kind::News).map(rows));
+    claims.extend(told.into_iter().flat_map(of).map(rows));
     claims.extend(of(Kind::Gap).map(rows));
     claims
 }
