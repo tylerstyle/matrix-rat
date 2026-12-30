@@ -718,6 +718,8 @@ async fn what_cannot_be_a_draft_is_counted() {
     let place = json!({ "msgtype": "m.location", "body": "here", "geo_uri": "geo:1,2" });
     old.event(ROOM, MESSAGE, place).await;
     old.event(ROOM, "org.example.unknown", json!({})).await;
+    // Two that went around the queue, as big ones do in the browser.
+    crate::matrix::big_upload::notes::left::leave_in(&old.store, 2).await;
     // Before a logout: the three pictures, the poll, the sticker and the place are messages.
     let queued = Queued::of(&old.store, &Which::All).await.unwrap();
     assert_eq!(queued, Queued::Something(6));
@@ -729,7 +731,7 @@ async fn what_cannot_be_a_draft_is_counted() {
     assert_eq!(said.rooms, [(ROOM.to_owned(), 2)]);
     let expected = Unsent {
         voice: 0,
-        files: 3,
+        files: 5,
         changes: 1,
         deletions: 1,
         reactions: 1,

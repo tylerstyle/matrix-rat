@@ -27,6 +27,16 @@ pub(in crate::matrix) async fn left_in(store: &DynStateStore) -> Result<usize> {
     Ok(all + named.len())
 }
 
+/// For tests: the session of this store ends with `files` big uploads under way.
+#[cfg(test)]
+pub(in crate::matrix) async fn leave_in(store: &DynStateStore, files: usize) {
+    let noted = super::encode(&[], files);
+    store
+        .set_custom_value_no_read(UNDER_WAY, noted)
+        .await
+        .unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use matrix_sdk_base::store::{IntoStateStore as _, MemoryStore, StateStore as _};

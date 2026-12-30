@@ -790,8 +790,7 @@ mod tests {
                 app.perform(Action::LoginLogout);
                 let screen = drawn_at(&mut app, size);
                 // (On a phone it goes on in the next row of the window, past the borders.)
-                let is_border = |c| ('\u{2500}'..='\u{257f}').contains(&c);
-                let words = screen.split(|c: char| c.is_whitespace() || is_border(c));
+                let words = screen.split(|c: char| !c.is_alphanumeric());
                 let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
                 assert!(words.join(" ").contains(short), "{size:?}\n{screen}");
                 assert_eq!(app.window_asks(), Some(About::LogoutAtLogin), "{size:?}");
@@ -808,6 +807,14 @@ mod tests {
             app.logout_losses_in_short().as_deref(),
             Some("Lost: 1 draft, maybe more")
         );
+        // With a room goes only what is written there.
+        app.modal = None;
+        app.perform(Action::OpenRoom(0));
+        app.perform(Action::LeaveRoom);
+        let lost = app
+            .leaving_loses()
+            .expect("nobody has said that nothing waits");
+        assert!(!lost.contains("draft"), "{lost}");
 
         // It is not the other account's.
         let (mut app, _commands) = begun("see you");

@@ -185,6 +185,8 @@ fn what_the_worker_tells_and_what_only_the_app_knows_is_one_sentence() {
     ends(&mut app, true);
     to_note(&mut commands);
     logs_in(&mut app, ME);
+    app.on_tick();
+    assert!(app.modal.is_none(), "it waits for the worker's part");
     app.on_matrix(MatrixEvent::Waited(Waited {
         unsent: Unsent {
             files: 1,
