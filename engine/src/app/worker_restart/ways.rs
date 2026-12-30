@@ -1,0 +1,297 @@
+//! What the tests of a restart do: whatever asks the worker for something, by an action, by a
+//! button of a window or as a window opens. And how the worker stops: before it has answered, or
+//! before it is asked.
+
+use std::collections::BTreeSet;
+
+use super::super::held::Window;
+use super::super::inventory::{Fixture, extra_sweep_fixtures, fixtures};
+use super::super::needs::{self, SELECTED, SITUATIONS, Seat};
+use super::super::samples::ME;
+use crate::action::Pane;
+use crate::action::table::{ACTIONS, About, ActionSpec};
+use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crate::matrix::{
+    MatrixEvent, MatrixHandle, SyncStatus, matrix_event_channel, refuse_command_during_restart,
+};
+use crate::ui::hit::HitId;
+use crate::verify::GUARD;
+
+/// What needs no second try after a restart: news to which there is no answer, a draft, which the
+/// app keeps until it is stored, and previews of links, which are asked for once more where no
+/// answer has come after a while.
+const NO_ANSWER: [&str; 5] = [
+    "Typing(",
+    "SaveDraft(",
+    "LinkPreview",
+    "Manage(StopInfo",
+    "Devices(KeyConfirmed",
+];
+
+/// What the worker was asked since the last call, by the kinds of the commands: without the
+/// numbers, which differ each time.
+pub(super) fn asked(seat: &mut Seat) -> BTreeSet<String> {
+    let mut kinds = BTreeSet::new();
+    while let Ok(command) = seat.commands.try_recv() {
+        let shown = format!("{command:?}");
+        if !NO_ANSWER.iter().any(|news| shown.starts_with(news)) {
+            kinds.insert(shown.chars().filter(|it| !it.is_ascii_digit()).collect());
+        }
+    }
+    kinds
+}
+
+/// The worker crashes, and another one takes its place and has logged in.
+pub(super) fn restart(seat: &mut Seat) {
+    seat.app.on_worker_crashed(true);
+    another_worker(seat);
+}
+
+/// Another worker takes the place of the one that is gone, and has logged in.
+pub(super) fn another_worker(seat: &mut Seat) {
+    let (handle, commands) = MatrixHandle::for_test();
+    seat.commands = commands;
+    seat.app.attach_worker(handle);
+    logged_in(seat);
+}
+
+/// Something is done while the worker begins its session anew. It refuses all that it is asked,
+/// at once and in its own words, and then it has logged in.
+pub(super) fn meanwhile<T>(seat: &mut Seat, does: impl FnOnce(&mut Seat) -> T) -> T {
+    seat.app.on_matrix(MatrixEvent::SessionRestarting);
+    let done = does(seat);
+    let (events, mut refusals) = matrix_event_channel();
+    while let Ok(command) = seat.commands.try_recv() {
+        refuse_command_during_restart(command, &events);
+    }
+    while let Ok(event) = refusals.try_recv() {
+        seat.app.on_matrix(event);
+    }
+    logged_in(seat);
+    done
+}
+
+/// Time passes in which nothing is done: a search begins, and a question can be answered.
+pub(super) fn pause(seat: &mut Seat) {
+    seat.clock.pass(GUARD * 2);
+    seat.app.tick_user_search();
+    seat.app.tick_dir_search();
+    seat.app.on_tick();
+    seat.seen();
+}
+
+fn logged_in(seat: &mut Seat) {
+    seat.app.on_matrix(MatrixEvent::LoggedIn {
+        user_id: ME.to_owned(),
+    });
+    seat.app.on_matrix(needs::rooms());
+    seat.app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+    seat.app.on_matrix(MatrixEvent::CaughtUp);
+    if seat.app.room_id().is_some() {
+        seat.say(needs::messages());
+    }
+    seat.app.on_tick();
+    seat.app.toast = None;
+    seat.seen();
+}
+
+/// Something that asks the worker, and can be done again: an action, or a click in a window.
+pub(super) trait Way {
+    fn name(&self) -> String;
+    /// Before it is done.
+    fn begin(&self) -> Seat;
+    /// The window in which it is done, if there is one.
+    fn stands_in(&self) -> Option<Window>;
+    /// Whether it could be done.
+    fn go(&self, seat: &mut Seat) -> bool;
+}
+
+pub(super) struct Does {
+    pub(super) spec: &'static ActionSpec,
+    situation: &'static str,
+    set_up: fn(&mut Seat),
+    selected: Option<usize>,
+}
+
+impl Does {
+    fn select(&self, seat: &mut Seat) {
+        if self.selected.is_some() {
+            seat.app.set_focus(Pane::Timeline);
+            seat.app.timeline.selected = self.selected;
+        }
+    }
+}
+
+impl Way for Does {
+    fn name(&self) -> String {
+        format!("`{}` ({})", self.spec.name, self.situation)
+    }
+
+    fn begin(&self) -> Seat {
+        let mut seat = Seat::new();
+        (self.set_up)(&mut seat);
+        self.select(&mut seat);
+        seat.seen();
+        asked(&mut seat);
+        seat
+    }
+
+    fn stands_in(&self) -> Option<Window> {
+        None
+    }
+
+    fn go(&self, seat: &mut Seat) -> bool {
+        seat.clock.pass(GUARD * 2);
+        self.select(seat);
+        seat.app.modal = None;
+        seat.app.carry_out(self.spec.action);
+        true
+    }
+}
+
+pub(super) struct Clicks {
+    window: Fixture,
+    page: Option<Window>,
+    target: HitId,
+}
+
+impl Clicks {
+    fn open(window: &Fixture) -> Seat {
+        let mut seat = Seat::new();
+        (window.setup)(&mut seat.app);
+        seat.seen();
+        asked(&mut seat);
+        seat
+    }
+
+    fn click(&self, seat: &mut Seat) -> bool {
+        seat.seen();
+        seat.clock.pass(GUARD * 2);
+        seat.app.clicks_apart();
+        let Some((column, row)) = uncovered(seat, self.target) else {
+            return false;
+        };
+        seat.app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
+        true
+    }
+}
+
+impl Way for Clicks {
+    fn name(&self) -> String {
+        format!("{:?} in the window `{}`", self.target, self.window.name)
+    }
+
+    fn begin(&self) -> Seat {
+        Self::open(&self.window)
+    }
+
+    fn stands_in(&self) -> Option<Window> {
+        self.page
+    }
+
+    fn go(&self, seat: &mut Seat) -> bool {
+        // (A click before may have opened another one.)
+        let there = same_page(seat.app.window_open(), self.page) && self.click(seat);
+        if there && seat.app.question().is_some() {
+            self.click(seat);
+        }
+        there
+    }
+}
+
+/// A window as the inventory opens it.
+pub(super) struct Opens(Fixture);
+
+impl Way for Opens {
+    fn name(&self) -> String {
+        format!("the inventory, as `{}`", self.0.name)
+    }
+
+    fn begin(&self) -> Seat {
+        let mut seat = Seat::new();
+        seat.seen();
+        asked(&mut seat);
+        seat
+    }
+
+    fn stands_in(&self) -> Option<Window> {
+        None
+    }
+
+    fn go(&self, seat: &mut Seat) -> bool {
+        (self.0.setup)(&mut seat.app);
+        true
+    }
+}
+
+fn same_page(one: Option<Window>, other: Option<Window>) -> bool {
+    match (one, other) {
+        (Some(one), Some(other)) => one.same_page(other),
+        (one, other) => one.is_none() && other.is_none(),
+    }
+}
+
+/// Where this can be clicked: not behind something else.
+fn uncovered(seat: &Seat, target: HitId) -> Option<(u16, u16)> {
+    let hits = &seat.app.hits;
+    let at = hits.last_rect_of(target)?;
+    let middle = (at.x + at.width / 2, at.y + at.height / 2);
+    (hits.at(middle.0, middle.1) == Some(target)).then_some(middle)
+}
+
+pub(super) fn actions() -> Vec<Does> {
+    let mut all = Vec::new();
+    for spec in ACTIONS {
+        let selected: Vec<Option<usize>> = match spec.action.facts().about {
+            About::App | About::Chat => vec![None],
+            About::Message => (0..SELECTED).map(Some).collect(),
+        };
+        for (situation, set_up) in SITUATIONS {
+            for selected in selected.iter().copied() {
+                all.push(Does {
+                    spec,
+                    situation,
+                    set_up: *set_up,
+                    selected,
+                });
+            }
+        }
+    }
+    all
+}
+
+pub(super) fn clicks() -> Vec<Clicks> {
+    let mut all = Vec::new();
+    for number in 0..fixtures().len() + extra_sweep_fixtures().len() {
+        let window = || {
+            let mut windows = fixtures().into_iter().chain(extra_sweep_fixtures());
+            windows.nth(number).unwrap()
+        };
+        let seat = Clicks::open(&window());
+        let mut targets: Vec<HitId> = Vec::new();
+        for (_, target) in seat.app.hits.entries() {
+            if !targets.contains(target) && uncovered(&seat, *target).is_some() {
+                targets.push(*target);
+            }
+        }
+        let page = seat.app.window_open();
+        all.extend(targets.into_iter().map(|target| Clicks {
+            window: window(),
+            page,
+            target,
+        }));
+    }
+    all
+}
+
+pub(super) fn windows() -> impl Iterator<Item = Opens> {
+    fixtures()
+        .into_iter()
+        .chain(extra_sweep_fixtures())
+        .map(Opens)
+}

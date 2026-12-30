@@ -32,7 +32,10 @@ pub(super) enum ErrorRetryAction {
 /// `Client` drop fence so no user-intent command or in-flight request is dropped silently.
 /// Idempotent/background commands that `LoggedIn` re-issues anyway
 /// are skipped quietly without spamming toasts.
-fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::MatrixEventTx) {
+pub(crate) fn refuse_command_during_restart(
+    command: MatrixCmd,
+    events: &crate::matrix::MatrixEventTx,
+) {
     match command {
         MatrixCmd::InThread { command, .. } => refuse_command_during_restart(*command, events),
         MatrixCmd::SendFiles { send, .. } => {

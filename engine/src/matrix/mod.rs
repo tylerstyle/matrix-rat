@@ -217,6 +217,8 @@ pub use verify::{
 };
 pub use waited::{Queued, Unsent, Waited};
 
+#[cfg(test)]
+pub(crate) use between_sessions::refuse_command_during_restart;
 use between_sessions::{
     ErrorRetryAction, FenceOutcome, NOT_CONNECTED, PAUSED_FULL, refuse_send,
     wait_client_drop_fence, wait_session_error_retry,

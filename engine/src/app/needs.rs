@@ -142,6 +142,7 @@ pub(super) fn messages() -> Vec<Message> {
     code.item = Some(crate::model::ItemRef::Event(code.id.clone()));
     code.html = Some("<pre><code>cargo test</code></pre>".into());
     code.reply_event = Some(messages[0].id.clone());
+    code.edited = true;
     for message in &mut messages {
         if message.kind == crate::model::MsgKind::Undecryptable {
             message.utd = Some(UtdWhy::NoKey);
@@ -364,6 +365,17 @@ pub(super) const SITUATIONS: &[Situation] = &[
             let done = NoteState::Done("Lunch at one?".into());
             seat.app.notes.notes.set_from(event, kind, done, 0);
         }
+    }),
+    ("a message is saved", |seat| {
+        let saved = crate::saved::SavedItem {
+            room_id: ROOM.to_owned(),
+            event_id: samples::messages()[0].id.clone(),
+            thread: None,
+            saved_at: 1,
+            remind_at: None,
+            done: false,
+        };
+        seat.app.bookmarks.store.add(saved).unwrap();
     }),
     ("the app crashed, and its worker", |seat| {
         let note = crate::crash::format_note(

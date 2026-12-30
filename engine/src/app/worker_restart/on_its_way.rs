@@ -1,9 +1,9 @@
 //! The worker stops while an answer is on its way, in the windows where that has a page of its own
-//! or more to it than being asked again: `every_request` goes through all of them.
+//! or more to it than being asked again: `open_window` goes through all of them.
 
 use super::super::needs::{SELECTED, Seat};
 use super::super::samples::{ME, ROOM};
-use super::every_request::{another_worker, restart};
+use super::ways::{another_worker, restart};
 use crate::action::{Action, Pane};
 use crate::app::tests::type_text;
 use crate::details::{EditHistoryState, SourceState};
