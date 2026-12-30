@@ -356,8 +356,12 @@ impl Person {
             .join("\n")
     }
 
-    /// As the app does it: what is in the composer goes to the store before the worker stops.
+    /// As the app does it: what is in the composer goes to the store before the worker stops, and
+    /// before that the answer to what was sent just now is waited for (`wait_for_text_answers` in
+    /// `shell/terminal.rs`). Until it is there the text is a draft in the store as well, and the
+    /// next start would find both.
     async fn quits(mut self) {
+        self.until("the answers", |app| !app.texts_out()).await;
         self.app.shut_down_worker();
         while self.events.recv().await.is_some() {}
     }
@@ -526,7 +530,7 @@ async fn a_logout_warns_of_what_waits_in_a_room_that_was_not_opened_since_the_st
     alice
         .until("the answer", |app| app.queued.is_answered())
         .await;
-    assert!(warns(&alice.app));
+    assert!(warns(&alice.app), "{}", alice.app.unsent_in_parts());
 
     stage.connected(true);
     alice.worker.send(MatrixCmd::NudgeSync);
