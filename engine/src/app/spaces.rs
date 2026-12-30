@@ -979,6 +979,41 @@ mod tests {
         }
     }
 
+    /// That an entry is gone is said where one was highlighted, and not where none has been yet.
+    #[test]
+    fn the_info_of_a_space_does_not_say_of_an_entry_that_never_was_that_it_is_gone() {
+        let says = |app: &mut App, terminal: &mut _, highlighted: Option<InfoRow>| {
+            let text = screen(app, terminal);
+            assert!(!text.contains("gone"), "{text}");
+            assert_eq!(info(app).current(), highlighted, "{text}");
+        };
+        let come = |app: &mut App| {
+            let result = Ok(Box::new(details(true)));
+            let room_id = SPACE.into();
+            answer(app, ManageEvent::Info { room_id, result });
+        };
+        // Somebody is looked for who is not there, and then not any more.
+        let (mut app, mut terminal, _commands) = connected();
+        app.select_space(Some(0));
+        app.perform(Action::SpaceInfo);
+        type_text(&mut app, "zo");
+        says(&mut app, &mut terminal, None);
+        come(&mut app);
+        says(&mut app, &mut terminal, None);
+        app.on_event(key(KeyCode::Backspace));
+        says(&mut app, &mut terminal, None);
+        app.on_event(key(KeyCode::Backspace));
+        says(&mut app, &mut terminal, Some(InfoRow::Name));
+        // The window comes back for a row that is not there yet, or not any more.
+        for (row, highlighted) in [(0, InfoRow::Child(0)), (70, InfoRow::Name)] {
+            let (mut app, mut terminal, _commands) = connected();
+            app.open_space_info(SPACE, "", Some(InfoRow::Child(row)));
+            says(&mut app, &mut terminal, None);
+            come(&mut app);
+            says(&mut app, &mut terminal, Some(highlighted));
+        }
+    }
+
     /// "Leave space" asks as "Leave room" does: what the worker knows of the space is asked for as
     /// its info opens, and what was said of the room before is not said of it.
     #[test]

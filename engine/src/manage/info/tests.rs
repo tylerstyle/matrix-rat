@@ -144,10 +144,24 @@ fn a_space_opens_on_the_first_row_that_changes_nothing() {
     assert_eq!(popup.current(), Some(InfoRow::Member(0)));
     let mut popup = opened();
     popup.set_filter("zoe".to_owned());
-    popup.set_details(ours);
+    popup.set_details(ours.clone());
     assert_eq!(popup.current(), None);
+    // Nobody is looked for any more: as where nobody was.
+    popup.set_filter(String::new());
+    assert_eq!(popup.current(), Some(InfoRow::Name));
+    // Not before the details are in.
+    let mut popup = opened();
+    popup.set_filter("zoe".to_owned());
     popup.set_filter(String::new());
     assert_eq!(popup.current(), None);
+    popup.set_details(ours.clone());
+    assert_eq!(popup.current(), Some(InfoRow::Name));
+    // The row that the window was opened for may not be there.
+    let mut popup = opened();
+    popup.select(InfoRow::Child(7));
+    assert_eq!(popup.current(), None);
+    popup.set_details(ours);
+    assert_eq!(popup.current(), Some(InfoRow::Name));
 }
 
 #[test]

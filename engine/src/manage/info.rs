@@ -329,9 +329,9 @@ impl InfoPopup {
         popup
     }
 
-    /// Nothing is highlighted yet, because the details are still to come.
+    /// The details are still to come, and with them what is to be highlighted.
     pub fn opening(&self) -> bool {
-        self.wanted == Some(Wanted::Harmless)
+        self.wanted.is_some()
     }
 
     /// What the room list says about this room and the spaces. The selection stays on its
@@ -742,6 +742,25 @@ impl InfoPopup {
         self.blind = !all && wanted.is_none();
         self.selected = wanted.unwrap_or(self.selected.min(rows.len().saturating_sub(1)));
         self.reveal = true;
+        if all && !self.opening() {
+            self.highlight_somebody();
+        }
+    }
+
+    /// Where nobody is highlighted: the first one that is looked for, or, where nobody is, the first
+    /// row that changes nothing.
+    fn highlight_somebody(&mut self) {
+        if !self.guard.nobody() {
+            return;
+        }
+        let looked_for = !self.looks_for().is_empty();
+        let first = self.rows().iter().position(|row| match looked_for {
+            true => matches!(row, InfoRow::Member(_)),
+            false => row.changes_nothing(),
+        });
+        if let Some(at) = first {
+            self.point_at(at);
+        }
     }
 
     /// Whether the filter's line is in view rather than the selected row: see `blind`.
@@ -873,20 +892,11 @@ impl InfoPopup {
             // They were loaded: what stood there before was no list of the room's yet.
             self.guard.loaded();
         }
-        let row = match self.wanted.take() {
-            Some(Wanted::Row(row)) => Some(row),
-            Some(Wanted::Harmless) => {
-                let looked_for = !self.looks_for().is_empty();
-                let mut rows = self.rows().into_iter();
-                rows.find(|row| match looked_for {
-                    true => matches!(row, InfoRow::Member(_)),
-                    false => row.changes_nothing(),
-                })
+        if let Some(wanted) = self.wanted.take() {
+            if let Wanted::Row(row) = wanted {
+                self.select(row);
             }
-            None => None,
-        };
-        if let Some(row) = row {
-            self.select(row);
+            self.highlight_somebody();
         }
     }
 
