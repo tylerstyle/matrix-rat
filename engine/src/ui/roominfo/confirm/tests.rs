@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
@@ -71,7 +73,7 @@ fn said(app: &mut App, (width, height): (u16, u16)) -> Option<(String, Rect)> {
 #[test]
 fn that_encryption_cannot_be_undone_is_said_whole_in_every_window() {
     let long = ["The homeserver could not turn it on just now"; 4].join(": ");
-    let mut wrong = Vec::new();
+    let mut wrong: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (error, busy) in [
         (None, None),
         (Some("The homeserver said no."), None),
@@ -87,25 +89,32 @@ fn that_encryption_cannot_be_undone_is_said_whole_in_every_window() {
                     continue;
                 };
                 drawn += 1;
-                let tells = error.is_some() || busy.is_some();
-                let no_room = tells && inside.height == 3;
+                let news = error.or(busy);
+                let no_room = news.is_some() && inside.height == 3;
                 let warned = ["cannot be undone.", "Can't be undone."];
                 let warned = warned.iter().any(|warning| words.contains(warning));
-                let mut must = |what: &str, is: bool| {
+                let mut must = |what: &'static str, is: bool| {
                     if !is {
-                        wrong.push(format!("{what} on {size:?}, phone {phone}: {words}"));
+                        let shown = format!("{size:?}, phone {phone}, {news:?}: {words}");
+                        wrong.entry(what).or_default().push(shown);
                     }
                 };
-                must("undone", no_room || warned);
-                must("error", error.is_none() || words.contains("The homeserver"));
-                must("busy", busy.is_none_or(|busy| words.contains(busy)));
+                must("the warning", no_room || warned);
+                must(
+                    "the error",
+                    error.is_none() || words.contains("The homeserver"),
+                );
+                must(
+                    "what is being done",
+                    busy.is_none_or(|busy| words.contains(busy)),
+                );
                 // Both buttons whole, beside each other.
                 must(
-                    "buttons",
+                    "a button",
                     words.contains(" [Turn ") && words.contains("on] ["),
                 );
                 must(
-                    "way out",
+                    "the way out",
                     words.contains("[Cancel]") || words.contains("[Back]"),
                 );
                 let field = HitId::Input(InputTarget::RoomSettingEncrypt);
@@ -117,12 +126,20 @@ fn that_encryption_cannot_be_undone_is_said_whole_in_every_window() {
                 for click in clicks {
                     let at = app.hits.rect_of(click);
                     let inside = at.is_some_and(|at| !at.is_empty() && inside.union(at) == inside);
-                    must("click", inside == busy.is_none());
+                    must("a click", inside == busy.is_none());
                 }
             }
             assert!(drawn > 300, "{drawn} windows");
         }
     }
-    let (first, all) = (wrong.iter().take(40).collect::<Vec<_>>(), wrong.len());
-    assert!(wrong.is_empty(), "{all} times: {first:#?}");
+    for (what, screens) in &wrong {
+        // From all over the sizes: the narrowest ones alone would hide the others.
+        let some = screens.iter().step_by(screens.len().div_ceil(20));
+        let some = some.map(String::as_str).collect::<Vec<_>>().join("\n");
+        println!(
+            "{what} is wrong on {} screens, among them\n{some}\n",
+            screens.len()
+        );
+    }
+    assert!(wrong.is_empty(), "{:?}", wrong.keys());
 }

@@ -81,7 +81,7 @@ Read `doctor.rs`, `app/doctor.rs` and `ui/doctor.rs` for a small one, and the th
    - Anything else, a list for example: `centered` and `popup` from `ui/modal.rs` draw the frame and the
      hint line, whose `Esc` can be tapped. A text field is drawn by `form_field` (`ui/field.rs`), which
      takes its clicks and sets the cursor, and a row of buttons by `pill_row` (`ui/pills.rs`): it leaves
-     none out where it is narrow.
+     none out where it is narrow. If they have shorter words for that, `in_one_row` picks them.
 
 A window scrolls when it does not fit, keeps its hint line, and works at 80x24 and in the 40 columns of
 a phone.
