@@ -1,4 +1,4 @@
-use super::MAX_VIEWER_DIG;
+use super::MAX_DIG;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{
@@ -551,10 +551,10 @@ fn timeline_viewer_pages_back_on_demand_at_oldest_loaded_picture_and_stops_at_st
         Some((1, 3, true))
     );
 
-    // Exhausting MAX_VIEWER_DIG text-only pages pauses digging without looping forever.
+    // Exhausting MAX_DIG text-only pages pauses digging without looping forever.
     app.on_event(key(KeyCode::Left));
     assert_eq!(count_paginates(&mut commands), 1);
-    for round in 1..MAX_VIEWER_DIG {
+    for round in 1..MAX_DIG {
         app.on_matrix(MatrixEvent::Paginated {
             generation,
             reached_start: false,

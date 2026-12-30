@@ -14,8 +14,9 @@ use crate::model::RoomKind;
 use crate::ui::hit::InputTarget;
 
 /// Rounds of loading older history for one "find older" before giving up, so a word
-/// that never occurs does not page through years of a busy room unasked.
-const MAX_DIG: u8 = 15;
+/// that never occurs does not page through years of a busy room unasked. The picture
+/// viewer looks as far back for the next older picture (`media/stepping.rs`).
+pub(super) const MAX_DIG: u8 = 15;
 
 #[derive(Clone, Default)]
 struct SearchCache {
