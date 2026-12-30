@@ -406,10 +406,10 @@ fn draw_scrolled(
     };
     let lines = lines_of(text, usize::from(beside.width).max(1));
     *scroll = (*scroll).min(lines.len().saturating_sub(rows));
-    let marks = [
-        (*scroll > 0, at.y, "▲"),
-        (*scroll + rows < lines.len(), at.bottom() - 1, "▼"),
-    ];
+    let (above, below) = (*scroll > 0, *scroll + rows < lines.len());
+    // A single row has one place for both.
+    let down = if above && rows == 1 { "↕" } else { "▼" };
+    let marks = [(above, at.y, "▲"), (below, at.bottom() - 1, down)];
     let shown = lines.into_iter().skip(*scroll).take(rows).collect();
     draw_lines(frame, beside, shown);
     for (more, y, mark) in marks {

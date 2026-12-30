@@ -159,14 +159,20 @@ fn the_upgrade_confirmation_can_be_read_whole_at_any_size() {
     // The marks that say there is more are not of the text.
     let words = |rows: &[String]| {
         rows.iter()
-            .map(|row| row.replace(['▲', '▼'], " "))
+            .map(|row| row.replace(['▲', '▼', '↕'], " "))
             .collect::<Vec<_>>()
             .join(" ")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
     };
-    for (width, height, scrolls) in [(80, 24, false), (41, 24, false), (41, 14, true)] {
+    for (width, height, scrolls) in [
+        (80, 24, false),
+        (41, 24, false),
+        (41, 14, true),
+        // One row for the text.
+        (41, 7, true),
+    ] {
         let (mut app, _, mut commands) = connected();
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         app.open_room(0);
@@ -212,7 +218,7 @@ fn the_upgrade_confirmation_can_be_read_whole_at_any_size() {
                 rows.last().unwrap().contains("The new room opens when"),
                 "{size}"
             );
-            if !rows[shown - 1].contains('▼') {
+            if !rows[shown - 1].contains(['▼', '↕']) {
                 break;
             }
             app.on_event(key(KeyCode::Down));
@@ -247,7 +253,7 @@ fn the_upgrade_confirmation_can_be_read_whole_at_any_size() {
             app.on_event(key(KeyCode::PageUp));
             let back = upgrade_rows(&screen(&mut app, &mut terminal));
             assert!(back[0].contains("This makes a new room"), "{size}");
-            assert!(!back[0].contains('▲'), "{size}");
+            assert!(!back[0].contains(['▲', '↕']), "{size}");
         }
     }
 }

@@ -404,24 +404,32 @@ fn scrolling(from: &mut usize) -> Form<'_> {
     }
 }
 
+/// The rows of that window on a screen of this height, and how far its words are then.
+fn scrolled(height: u16, mut from: usize, news: &str) -> (Vec<String>, usize) {
+    let mut app = App::demo();
+    let mut terminal = Terminal::new(TestBackend::new(60, height)).unwrap();
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            let mut form = scrolling(&mut from);
+            form.parts.push(Part::News(News {
+                text: news.to_owned(),
+                role: Role::Muted,
+                kept: 0,
+            }));
+            draw_form(frame, &mut app, area, form);
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let rows = (0..height)
+        .map(|y| (0..60).map(|x| buffer[(x, y)].symbol()).collect())
+        .collect();
+    (rows, from)
+}
+
 #[test]
 fn words_with_no_room_scroll_line_by_line_and_say_so() {
-    // The rows of the window on a screen of this height, and how far its words are then.
-    let at = |height: u16, mut from: usize| {
-        let mut app = App::demo();
-        let mut terminal = Terminal::new(TestBackend::new(60, height)).unwrap();
-        terminal
-            .draw(|frame| {
-                let area = frame.area();
-                draw_form(frame, &mut app, area, scrolling(&mut from));
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        let rows: Vec<String> = (0..height)
-            .map(|y| (0..60).map(|x| buffer[(x, y)].symbol()).collect())
-            .collect();
-        (rows, from)
-    };
+    let at = |height, from| scrolled(height, from, "");
     let (rows, from) = at(20, 7);
     let whole = [
         " one and two and",
@@ -450,4 +458,23 @@ fn words_with_no_room_scroll_line_by_line_and_say_so() {
     let (rows, from) = at(6, 9);
     let shown = [" five and six and   ▲", " seven and eight", " [Go]"];
     assert_eq!((inside(&rows), from), (shown.to_vec(), 3));
+}
+
+/// With one row for them there is one place for the marks, and both ways to go.
+#[test]
+fn words_that_scroll_on_a_single_row_say_where_there_are_more() {
+    for (from, shown, stays) in [
+        (0, " one and two and    ▼", 0),
+        (1, " three and four     ↕", 1),
+        (3, " five and six and   ↕", 3),
+        (4, " seven and eight    ▲", 4),
+        (9, " seven and eight    ▲", 4),
+    ] {
+        let (rows, from) = scrolled(6, from, "Really?");
+        let rows = inside(&rows);
+        assert_eq!(
+            (&rows[..], from),
+            (&[shown, " [Go]", " Really?"][..], stays)
+        );
+    }
 }
