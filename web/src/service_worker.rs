@@ -15,15 +15,15 @@ use std::time::Duration;
 
 use js_sys::Reflect;
 use matrix_rat_engine::engine::{MissedTickBehavior, UpdateBanner, interval, timeout};
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    Event, EventTarget, RegistrationOptions, ServiceWorker, ServiceWorkerContainer,
-    ServiceWorkerRegistration, ServiceWorkerState, ServiceWorkerUpdateViaCache,
+    Event, RegistrationOptions, ServiceWorker, ServiceWorkerContainer, ServiceWorkerRegistration,
+    ServiceWorkerState, ServiceWorkerUpdateViaCache,
 };
 
 use crate::dom;
+use crate::listener::{NotAdded, on};
 use crate::update::{
     CHECK_EVERY, Prompt, Step, Update, check_due, is_waiting_update, should_reload_uncontrolled,
 };
@@ -133,7 +133,7 @@ pub(crate) fn register() {
         on(&container, "controllerchange", |_| act(Update::taken_over)).and_then(|()| {
             match dom::element("bar-reload") {
                 Some(button) => on(&button, "click", |_| act(Update::choose)),
-                None => Err(()),
+                None => Err(NotAdded),
             }
         });
     if installed.is_err() {
@@ -337,16 +337,6 @@ pub(crate) fn is_our_worker(source: &JsValue) -> bool {
         return sw.script_url() == expected;
     }
     false
-}
-
-/// Adds `handler` as the listener of `kind` on `target`, for the page's whole life.
-fn on(target: &EventTarget, kind: &str, handler: impl FnMut(Event) + 'static) -> Result<(), ()> {
-    let closure = Closure::<dyn FnMut(Event)>::new(handler);
-    target
-        .add_event_listener_with_callback(kind, closure.as_ref().unchecked_ref())
-        .map_err(|_| ())?;
-    closure.forget();
-    Ok(())
 }
 
 /// Follows the registration's new builds: one that waits already, one still installing

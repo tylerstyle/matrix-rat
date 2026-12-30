@@ -26,7 +26,7 @@ Send nothing to `matrix-rust-sdk` that an AI wrote ([DECISIONS.md](DECISIONS.md#
   `fuzz/Cargo.lock`).
 - `grep -rn '0\.21' engine/src --include='*.rs'` finds the places that were written for one version.
 - Tests that are about the SDK and not about us: `dehydrated_sdk.rs`, `outbox/sdk_tests.rs` (what the
-  rules of sending count on) and, in `session.rs`,
+  rules of sending count on) and, in `session/stores/tests.rs`,
   `the_state_store_keeps_custom_values_in_the_clear_and_the_crypto_store_does_not`. If one fails, do not
   just make it fit. Its head says what has to be thought over.
 - Run the tests against both homeservers, and the browser's scenarios ([TESTING.md](TESTING.md)).

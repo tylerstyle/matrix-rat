@@ -6,18 +6,27 @@ use std::sync::{Arc, Mutex};
 use matrix_sdk::authentication::oauth::qrcode::{
     GrantLoginProgress, QRCodeGrantLoginError, QrAuthMessage, QrCodeData, QrProgress,
 };
+use matrix_sdk::authentication::oauth::{ClientId, OAuthSession, UserSession};
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use super::super::caches::CACHE_DBS;
+use super::super::ending::clear_with;
+use super::super::new_login::commit_fresh_session;
+use super::super::restore::restore_with;
+use super::super::saved::read_saved;
+use super::super::set_aside::aside_dir;
+use super::super::stores::CRYPTO_DB;
 use super::super::tests::{
     DISK, TestKeyring, at_an_earlier_start, end, held_a_moment, identity_in, logged_in, temp_paths,
 };
 use super::super::tls_front::Front;
 use super::*;
+use crate::matrix::auth::{ReauthKind, RestoreOutcome};
 use crate::matrix::grant::tests::{State, client as phone, client_at as phone_at, server};
-use crate::matrix::keyring::KeyringError;
+use crate::matrix::keyring::{KeyringError, SecretStoreMode};
 use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, spawn_with};
 

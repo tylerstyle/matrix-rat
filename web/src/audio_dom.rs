@@ -31,6 +31,7 @@ use web_sys::{Blob, BlobPropertyBag, HtmlAudioElement, Url};
 
 use crate::audio::{self, Act, Element, Event, Out};
 use crate::dom;
+use crate::listener::on;
 use crate::shell::{Shell, Work};
 
 /// What the lock screen asks.
@@ -107,19 +108,11 @@ impl AudioOut {
             ("error", Event::Error),
         ] {
             let weak = Rc::downgrade(shell);
-            let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            let _ = on(&out.element, kind, move |_| {
                 if let Some(shell) = weak.upgrade() {
                     shell.on_audio_event(event);
                 }
             });
-            if out
-                .element
-                .add_event_listener_with_callback(kind, closure.as_ref().unchecked_ref())
-                .is_err()
-            {
-                dom::log_kind("a sound's listener could not be added");
-            }
-            closure.forget();
         }
     }
 

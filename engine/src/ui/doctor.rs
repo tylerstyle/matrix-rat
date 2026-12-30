@@ -8,7 +8,8 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
 use super::hit::HitId;
-use super::modal::{centered, popup};
+use super::pills::Pill;
+use super::text_popup::{TextPopup, room_for_text, text_popup};
 use crate::app::App;
 use crate::doctor::{Level, Popup};
 use crate::text::{truncate, width, wrap_at_spaces};
@@ -26,42 +27,25 @@ const COPY: &str = " Copy as text ";
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, doctor: &mut Popup) {
     let theme = app.theme.clone();
-    // Inside the border and its padding.
-    let room = WIDTH.min(area.width.saturating_sub(2)).saturating_sub(4) as usize;
-    let lines = report_lines(&theme, doctor, room);
-    // The report, then a blank line and the buttons, inside the border: as high as that
-    // needs, as far as the screen allows. The report scrolls; the buttons stay.
-    let height = u16::try_from(lines.len())
-        .unwrap_or(u16::MAX)
-        .saturating_add(4);
-    let Some(rect) = centered(
-        area,
-        WIDTH,
-        height.min(area.height.saturating_sub(2).max(5)),
-    ) else {
+    let show = TextPopup {
+        width: WIDTH,
+        title: TITLE,
+        footer: FOOTER,
+        text: report_lines(&theme, doctor, room_for_text(area, WIDTH).into()),
+        pills: vec![Pill::new(COPY, HitId::DoctorCopy)],
+        ..TextPopup::default()
+    };
+    let Some((_, rest)) = text_popup(frame, app, area, &mut doctor.lines, show) else {
         return;
     };
-    let page = (rect.height.saturating_sub(4) as usize).max(1);
-    let title = doctor.lines.drawn(page, lines.len(), TITLE);
-    let inner = popup(frame, app, area, rect, &title, FOOTER);
-    if inner.width < 10 || inner.height == 0 {
-        return;
-    }
-    let rows = inner.height.saturating_sub(2) as usize;
-    for (n, line) in lines
-        .into_iter()
-        .skip(doctor.lines.scroll)
-        .take(rows)
-        .enumerate()
-    {
-        crate::ui::draw_line(
-            frame.buffer_mut(),
-            Rect::new(inner.x, inner.y + n as u16, inner.width, 1),
-            &line,
-        );
-    }
-    let buttons_row = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
-    buttons(frame, app, &theme, doctor, buttons_row);
+    // Beside the button how much is missing.
+    let (summary, role) = match doctor.report.missing() {
+        0 => ("Nothing is missing".to_owned(), Role::StatusOk),
+        1 => ("1 thing is missing".to_owned(), Role::Error),
+        n => (format!("{n} things are missing"), Role::Error),
+    };
+    let summary = truncate(&summary, rest.width.into());
+    frame.render_widget(Line::from(Span::styled(summary, theme.style(role))), rest);
 }
 
 /// The report as screen lines for `room` columns.
@@ -119,34 +103,4 @@ fn report_lines(theme: &Theme, doctor: &Popup, room: usize) -> Vec<Line<'static>
         }
     }
     out
-}
-
-/// "Copy as text" as a clickable pill, and how much is missing.
-fn buttons(frame: &mut Frame, app: &mut App, theme: &Theme, doctor: &Popup, row: Rect) {
-    let pill = (width(COPY) as u16).min(row.width);
-    let rect = Rect::new(row.x, row.y, pill, 1);
-    frame.render_widget(
-        Line::from(Span::styled(
-            truncate(COPY, pill as usize),
-            theme.style(Role::Pill),
-        )),
-        rect,
-    );
-    app.hits.add(rect, HitId::DoctorCopy);
-    let (summary, role) = match doctor.report.missing() {
-        0 => ("Nothing is missing".to_owned(), Role::StatusOk),
-        1 => ("1 thing is missing".to_owned(), Role::Error),
-        n => (format!("{n} things are missing"), Role::Error),
-    };
-    let x = row.x.saturating_add(pill + 2);
-    let left = row.right().saturating_sub(x);
-    if left > 0 {
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(&summary, left as usize),
-                theme.style(role),
-            )),
-            Rect::new(x, row.y, left, 1),
-        );
-    }
 }

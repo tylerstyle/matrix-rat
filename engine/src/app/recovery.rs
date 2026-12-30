@@ -6,13 +6,14 @@ use super::{App, OsRequest};
 use crate::catching::CatchForm;
 use crate::devices::{Click, KeysPopup, KeysStage, key_file_path};
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::{EditKeys, LineEdit};
+use crate::lineedit::LineEdit;
 use crate::matrix::{DevicesCmd, MatrixCmd, RecoveryOutcome, RecoveryStatus};
 use crate::modal::{Modal, RecoveryForm};
 use crate::recovery::{
     KEY_BUTTONS, LEAVE_AGAIN, Leave, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey,
     key_file_name, key_file_text, reset_refusal, set_up_refusal,
 };
+use crate::ui::hit::InputTarget;
 
 /// What the user is told on trying to leave the recovery key before saying it is saved.
 pub(super) const SAVE_FIRST: &str =
@@ -471,11 +472,7 @@ impl App {
                 _ if form.request.is_some() => None,
                 KeyCode::Enter if form.typing() => Some(Click::Confirm),
                 _ if form.typing() => {
-                    if let SetUpStep::Password { field, rejected } = &mut form.step
-                        && field.handle_key(code, mods, EditKeys::FULL).changed()
-                    {
-                        *rejected = false;
-                    }
+                    self.type_in(InputTarget::Devices(0), code, mods);
                     None
                 }
                 KeyCode::Tab | KeyCode::Right | KeyCode::Down => {
@@ -517,9 +514,7 @@ impl App {
                     KeyCode::Enter if save.focus == SaveForm::CANCEL => Some(Click::Cancel),
                     KeyCode::Enter => Some(Click::Confirm),
                     _ if save.focus == 0 => {
-                        if save.path.handle_key(code, mods, EditKeys::FULL).changed() {
-                            save.error = None;
-                        }
+                        self.type_in(InputTarget::Devices(0), code, mods);
                         None
                     }
                     _ => None,

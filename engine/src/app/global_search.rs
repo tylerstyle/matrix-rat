@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::{App, TimelineState};
 use crate::action::Pane;
 use crate::input::{KeyCode, KeyModifiers};
-use crate::lineedit::{EditKeys, LineEdit};
+use crate::lineedit::LineEdit;
 use crate::lists::Place;
 use crate::matrix::search::{query_terms, window_snippet};
 use crate::matrix::{DetachedTimeline, MatrixCmd, SearchHit};
@@ -15,6 +15,7 @@ use crate::modal::Modal;
 use crate::model::RoomKind;
 use crate::model::{ItemRef, Message, MsgKind};
 use crate::time::Instant;
+use crate::ui::hit::InputTarget;
 
 /// Pause after typing before sending a search query to the index worker.
 pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -104,14 +105,14 @@ impl App {
         }
     }
 
-    pub fn search_debounce_deadline(&self) -> Option<Instant> {
+    pub(super) fn global_search_deadline(&self) -> Option<Instant> {
         match &self.modal {
             Some(Modal::GlobalSearch(state)) => state.pending_at.map(|at| at + SEARCH_DEBOUNCE),
             _ => None,
         }
     }
 
-    pub fn tick_global_search(&mut self) {
+    pub(super) fn tick_global_search(&mut self) {
         let due = matches!(
             &self.modal,
             Some(Modal::GlobalSearch(state))
@@ -138,19 +139,8 @@ impl App {
                 self.activate_global_search(selected);
             }
             _ => {
-                if state.query.handle_key(code, mods, EditKeys::FULL).changed() {
-                    self.on_global_search_query_changed();
-                }
+                self.type_in(InputTarget::GlobalSearchQuery, code, mods);
             }
-        }
-    }
-
-    pub(super) fn global_search_paste(&mut self, text: &str) {
-        let Some(Modal::GlobalSearch(state)) = &mut self.modal else {
-            return;
-        };
-        if state.query.paste(text).changed() {
-            self.on_global_search_query_changed();
         }
     }
 

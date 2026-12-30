@@ -48,8 +48,8 @@ When updating `ratzilla`, walk every entry below, drop any whose upstream condit
 - **Drop when:** Upstream renders `Modifier::DIM` by color mixing against the cell/default background instead of `opacity: 0.5` and allows configuring default `fg`/`bg` colors for `REVERSED`/`DIM`.
 
 ## 5. Clippy & doc lint cleanups for workspace `-D warnings`
-- **Files:** `src/backend/dom.rs` (line 56), `src/backend/utils.rs` (line 367), `src/error.rs` (line 54), `src/render.rs` (lines 51, 64)
-- **What:** Fixed over-indented doc list item in `DomBackendOptions::grid_id`, replaced `io::Error::new(ErrorKind::Other, ...)` with `io::Error::other(...)`, and added `#[allow(clippy::unwrap_used)]` on upstream `get_raw_screen_size` and `WebRenderer::request_animation_frame` / `draw_web`.
+- **Files:** `src/backend/dom.rs` (line 56), `src/backend/event_callback.rs` (line 46), `src/backend/utils.rs` (line 367), `src/error.rs` (line 54), `src/render.rs` (lines 51, 64)
+- **What:** Fixed over-indented doc list item in `DomBackendOptions::grid_id`, replaced `io::Error::new(ErrorKind::Other, ...)` with `io::Error::other(...)`, and added `#[allow(clippy::unwrap_used)]` on upstream `get_raw_screen_size` and `WebRenderer::request_animation_frame` / `draw_web`. `EventCallback::new` has `#[allow(clippy::disallowed_methods)]`: matrix-rat's `scripts/wasm32/clippy.toml` lets only its own `web/src/listener.rs` add listeners, and ratzilla hands the error on.
 - **Why:** Path dependencies inside the repository are linted with `-D warnings` by `cargo clippy --workspace --all-targets -- -D warnings`.
 - **Upstream issue:** None tracked.
 - **Drop when:** Upstream passes `cargo clippy --all-targets -- -D warnings` with no `unwrap_used` or doc/style warnings.

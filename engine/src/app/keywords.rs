@@ -8,6 +8,7 @@ use crate::keywords::{KeywordsPopup, Pending, check_keyword};
 use crate::lineedit::EditKeys;
 use crate::matrix::{KeywordsCmd, KeywordsEvent, MatrixCmd, shown_keywords};
 use crate::modal::Modal;
+use crate::ui::hit::InputTarget;
 
 impl App {
     /// Opens the popup. With an account, the worker is asked to send the list (under
@@ -54,9 +55,6 @@ impl App {
     }
 
     pub(super) fn on_keywords_key(&mut self, code: KeyCode, mods: KeyModifiers) {
-        let Some(Modal::Keywords(popup)) = &mut self.modal else {
-            return;
-        };
         let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match (code, mods) {
             (KeyCode::Enter, _) => self.add_keyword(),
@@ -67,26 +65,10 @@ impl App {
                     delete: false,
                     ..EditKeys::FULL
                 };
-                if popup.input.handle_key(code, mods, keys).changed() {
-                    popup.error = None;
-                }
+                self.edit_line(InputTarget::Keyword, |field| {
+                    field.handle_key(code, mods, keys)
+                });
             }
-        }
-    }
-
-    pub(super) fn on_keywords_paste(&mut self, first_line: &str) {
-        if let Some(Modal::Keywords(popup)) = &mut self.modal
-            && popup.input.paste(first_line).changed()
-        {
-            popup.error = None;
-        }
-    }
-
-    pub(super) fn click_keywords_input(&mut self, column: Option<usize>) {
-        if let Some(Modal::Keywords(popup)) = &mut self.modal
-            && let Some(column) = column
-        {
-            popup.input.place(column, false);
         }
     }
 

@@ -2390,26 +2390,33 @@ fn write_and_write_bytes_iterate_messages_only_once() {
 
 #[test]
 fn archive_module_never_opens_a_live_timeline() {
-    let code: String = include_str!("archive.rs")
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    for forbidden in [
-        "TimelineFocus::",
-        "TimelineBuilder",
-        "super::open(",
-        "collect::open(",
-        "room.timeline(",
-        ".timeline(",
-        "timeline_builder",
-        ".pagination(",
-        ".subscribe(",
-    ] {
-        assert!(
-            !code.contains(forbidden),
-            "archive.rs must not contain `{forbidden}`"
-        );
+    let files: Vec<_> = crate::sources::of_the_program()
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("matrix/collect/archive"))
+        .collect();
+    assert!(!files.is_empty());
+    for (name, code) in files {
+        let code: String = code
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in [
+            "TimelineFocus::",
+            "TimelineBuilder",
+            "super::open(",
+            "collect::open(",
+            "room.timeline(",
+            ".timeline(",
+            "timeline_builder",
+            ".pagination(",
+            ".subscribe(",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "{name} must not contain `{forbidden}`"
+            );
+        }
     }
 }
 

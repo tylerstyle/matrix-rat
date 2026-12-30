@@ -1195,7 +1195,7 @@ fn browser_hides_login_quit_catchup_completion_viewer_external_and_status_play()
     assert!(!web_last.contains("play"), "{web_last}");
     // Video with a thumbnail: "play" (never "view") on Terminal and from
     // `timeline_open_hint` on Browser once the page registers its `<video>` element
-    // (`draw_browser` intentionally omits per-message hints on the browser bottom bar).
+    // (the browser's status line itself has no hints).
     let vid_msg = video_with_thumbnail("vid1");
     let term_vid = status_bar_for_msg(Platform::Terminal, vid_msg.clone());
     assert!(term_vid.contains("play"), "{term_vid}");

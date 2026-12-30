@@ -26,8 +26,10 @@ import { desktopTyping, heldKeys, kb } from "./smoke/typing.mjs";
 import {
   doctor, framed, noClipboard, noNotifications, notificationsAllowed, refusedCopy, scheme,
 } from "./smoke/browser.mjs";
+import { listeners } from "./smoke/listeners.mjs";
 import { session } from "./smoke/session.mjs";
 import { oauth, oldLogins, sessionEnd } from "./smoke/logins.mjs";
+import { lateNotice } from "./smoke/late-notice.mjs";
 import { avatars } from "./smoke/avatars.mjs";
 import { playback, voice } from "./smoke/voice-messages.mjs";
 import { video, videoPoster } from "./smoke/video.mjs";
@@ -77,6 +79,9 @@ if (part("desktop-typing")) await desktopTyping();
 
 // The app's doctor shows what the browser keeps of it: caches and storage.
 if (part("doctor")) await doctor();
+
+// Every listener of the page is there once, and in its order.
+if (part("listeners")) await listeners();
 
 // In another page's frame the app refuses to start.
 if (part("framed")) await framed();
@@ -175,6 +180,7 @@ if (part("browser-crash-safety")) await browserCrashSafety();
 
 // The end of a session: a freeze, a logout, and what the other tabs do.
 if (sessionUrl && part("session-end")) await sessionEnd();
+if (sessionUrl && part("session-end")) await lateNotice();
 else if (part("session-end")) info("session-end needs a session page URL: skipped");
 
 // A tab that the browser froze, and that wakes.

@@ -27,8 +27,9 @@ use matrix_rat_engine::engine::{NotificationPermission, ReadyNotices};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Event, MessageEvent, ServiceWorkerRegistration, Url};
+use web_sys::{MessageEvent, ServiceWorkerRegistration, Url};
 
+use crate::listener::on;
 use crate::notify::{
     self, NOTICE_KEY_BYTES, NOTICE_KEY_STORAGE, NoticeData, NoticeKeyStore, PreparedNotice,
     StorageRead,
@@ -70,17 +71,11 @@ pub(crate) fn install_worker_message_listener() {
     let Some(container) = service_worker::container() else {
         return;
     };
-    let closure = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+    let _ = on(&container, "message", |event| {
         if let Some(msg) = event.dyn_ref::<MessageEvent>() {
             on_worker_message(msg);
         }
     });
-    if container
-        .add_event_listener_with_callback("message", closure.as_ref().unchecked_ref())
-        .is_ok()
-    {
-        closure.forget();
-    }
 }
 
 /// Attaches the active `Shell` to the page-wide `serviceWorker` listener.
@@ -181,6 +176,9 @@ pub(crate) struct NotifyDom {
     on_close: Option<Closure<dyn FnMut(JsValue)>>,
     fallback_by_tag: HashMap<String, JsValue>,
     fallback_untagged: VecDeque<JsValue>,
+    /// How often they were all taken away: nobody was logged in any more, or the page stopped.
+    /// One that has waited since before the last time ([`deliver`]) is of a login that is over.
+    cleared: u64,
 }
 
 impl NotifyDom {
@@ -198,6 +196,11 @@ impl NotifyDom {
         }
         self.on_click = None;
         self.on_close = None;
+        self.cleared = self.cleared.wrapping_add(1);
+    }
+
+    pub(crate) fn times_cleared(&self) -> u64 {
+        self.cleared
     }
 
     fn ensure_handlers(&mut self, shell: &Rc<Shell>) {
@@ -322,12 +325,16 @@ pub(crate) fn deliver(shell: &Rc<Shell>, ready: ReadyNotices) {
         // First visit while `sw.js` is installing: wait for `navigator.serviceWorker.ready`
         // (bounded to 10 s) so Android Chrome shows the notification instead of dropping it.
         let weak = Rc::downgrade(shell);
+        let cleared = shell.notifications_cleared();
         wasm_bindgen_futures::spawn_local(async move {
             let registration = service_worker::wait_ready(WORKER_READY_TIMEOUT).await;
             let Some(shell) = weak.upgrade() else {
                 return;
             };
-            if shell.stopped() {
+            // Nor if all notifications were taken away meanwhile, for nobody is logged in here
+            // any more (`page::nobody_logged_in`): whoever sits here now is not to read it. A
+            // login that only has to be confirmed with its password goes on, and so does this.
+            if shell.stopped() || shell.notifications_cleared() != cleared {
                 return;
             }
             let permission = dom::notification_permission();
