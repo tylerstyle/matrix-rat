@@ -1,29 +1,24 @@
-//! In which rooms the account's own membership is known, and the fetching of the members where it
-//! is not: without it the SDK applies no notification rules ([`OwnMembers`]). It checks the store
-//! for the rooms of the list, a few at a time, asks the server where nothing is known, and names
-//! the rooms in which messages came too early for the rules.
+//! Our own membership of each room, without which the SDK applies no notification rules: the
+//! members of a room where it is missing are fetched, a few rooms at a time.
 //!
 //! What is to be done in a room is found by a walk over the list ([`OwnMembers::ensure`]), which
 //! goes on by itself from there ([`OwnMembers::go_on`]): each task that ends starts the next one
 //! from a queue. While an account's rooms come in, the list changes many times a second and
 //! thousands of checks end. A walk for each would be rooms times rooms, and took most of the time
 //! of the first login of a big account.
-//!
-//! How many of those messages are still unread is counted in `late_counts.rs`, and what of them is
-//! still news is announced by the `Announcer` in `notify.rs`.
+
+mod late_counts;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
-use matrix_sdk::deserialized_responses::TimelineEvent;
-use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId};
-use matrix_sdk::sync::RoomUpdates;
+use self::late_counts::{Late, LateCountOutcome, LateCounts, LateStamp};
+use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, RoomId};
 use matrix_sdk::{Client, Room};
-use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 
-use super::late_counts::{Late, LateCountOutcome, LateCounts, LateStamp, counted, is_message};
-use super::{Announcer, ReadHere, Told};
+use super::Told;
+use super::late_news::{Announcer, ReadHere, members_came, name_rooms_without_rules, next_named};
 use crate::matrix::direct::Door;
 use crate::matrix::late_members::Saved;
 use crate::matrix::left::LeftRooms;
@@ -31,61 +26,6 @@ use crate::matrix::room_queue::RoomQueue;
 use crate::matrix::safety::IgnoredSet;
 use crate::rt;
 use crate::time::Instant;
-
-/// Names the rooms in which somebody wrote a message that the SDK took in without
-/// notification rules, one at least for each answer that has such a message: it applies none
-/// while our own membership is not known. (Of an answer missed here, a room is not named: it
-/// is counted and announced only if its members are fetched by [`OwnMembers`].)
-async fn name_rooms_without_rules(
-    own: OwnedUserId,
-    mut updates: broadcast::Receiver<RoomUpdates>,
-    rooms: mpsc::UnboundedSender<OwnedRoomId>,
-) {
-    loop {
-        let updates = match updates.recv().await {
-            Ok(updates) => updates,
-            Err(RecvError::Lagged(_)) => continue,
-            Err(RecvError::Closed) => return,
-        };
-        for (id, update) in updates.joined {
-            let mut events = update.timeline.events.iter();
-            if events.any(|event| came_without_rules(event, &own)) && rooms.send(id).is_err() {
-                return;
-            }
-        }
-    }
-}
-
-/// Whether `event`, as an answer of the server brought it, is a message of somebody else that
-/// the SDK applied no rules to. (To one that cannot be read it applies none either, wherever it
-/// comes.)
-fn came_without_rules(event: &TimelineEvent, own: &UserId) -> bool {
-    event.push_actions().is_none()
-        && is_message(event.raw())
-        && event
-            .raw()
-            .deserialize()
-            .is_ok_and(|event| event.sender() != own)
-}
-
-/// Resolves once the whole list of `room`'s members is there, whoever asked for it (`false`:
-/// nobody will ever tell, or we are no longer in the room).
-async fn members_came(room: Room) -> bool {
-    let mut changes = room.subscribe_info();
-    while !room.are_members_synced() {
-        if room.state() != matrix_sdk::RoomState::Joined || changes.next().await.is_none() {
-            return false;
-        }
-    }
-    true
-}
-
-/// The next room that is named.
-async fn next_named(
-    named: &mut Option<mpsc::UnboundedReceiver<OwnedRoomId>>,
-) -> Option<OwnedRoomId> {
-    named.as_mut()?.recv().await
-}
 
 /// One task that [`OwnMembers`] started for a room; its answer comes with this.
 struct Task {
@@ -222,23 +162,22 @@ pub struct OwnMembers {
 
 impl OwnMembers {
     const AT_ONCE: usize = 2;
-
     /// How long one fetch of a room's members (of `AT_ONCE` at a time) may take in all.
     const FETCH_BUDGET: Duration = Duration::from_secs(120);
-
     /// Bounded concurrent local store checks so a large account neither blocks startup
     /// nor floods the store with hundreds of reads at once.
     const CHECKS_AT_ONCE: usize = 4;
-
     /// A safety net for odd servers, not a crawler: after this many rooms it stops.
     const MOST: usize = 500;
-
     /// Cooldown after a local membership check panics so a broken store entry never
     /// respawns in a tight 100% CPU loop.
     const PANIC_COOLDOWN: Duration = Duration::from_secs(5 * 60);
-
     /// After this many panics on the same room's check, stop retrying it for the session.
     const MAX_CHECK_PANICS: u8 = 3;
+    /// How far [`Self::counted_events`] goes back, in pages of [`Self::PAGE`] messages: as
+    /// far as the SDK does for what was read last.
+    const MOST_PAGES: usize = 20;
+    const PAGE: u16 = 30;
 
     /// To be made before the sync is started: what comes earlier is not heard of here.
     pub(in crate::matrix) fn new(
@@ -283,7 +222,7 @@ impl OwnMembers {
     /// browser, one that never answers) holds it no longer. The list of a big room is a
     /// big answer, so not `requests::STEP`. Answers whether the room has unread messages.
     /// Cut short by the write fence, it asks again after that: nobody else does.
-    pub(super) async fn fetch(room: Room, door: Door, budget: Duration) -> Option<bool> {
+    async fn fetch(room: Room, door: Door, budget: Duration) -> Option<bool> {
         match door.load_members_whenever(&room, budget).await {
             Ok(()) => Some(room.num_unread_messages() > 0),
             Err(unsaid) => {
@@ -492,39 +431,6 @@ impl OwnMembers {
         unread
     }
 
-    /// Applies one completed background late-count task; returns `true` when cached counts
-    /// changed so `summarize()` should re-emit the room list.
-    fn took_late<E>(&mut self, ended: Option<Result<(Task, Option<LateCountOutcome>), E>>) -> bool {
-        let Some(Ok((task, outcome))) = ended else {
-            return false;
-        };
-        if !self.late_counting.ended(&task) {
-            return false;
-        }
-        // It can have changed while it was counted. (If not, that is seen when its turn comes.)
-        if !outcome.as_ref().is_some_and(|outcome| outcome.done) {
-            self.to_count.push(task.room_id.clone(), ());
-        }
-        let Some(outcome) = outcome else {
-            return false;
-        };
-        if outcome.done {
-            self.late.remove(&task.room_id);
-            self.late_stamp.remove(&task.room_id);
-            let prev = self.late_cached.remove(&task.room_id);
-            return prev.is_some_and(|prev| prev.late != (0, 0));
-        }
-        let Some(known) = self.late.get_mut(&task.room_id) else {
-            return false;
-        };
-        *known = outcome.known;
-        let prev = self
-            .late_cached
-            .insert(task.room_id, outcome.counts)
-            .unwrap_or_default();
-        prev != outcome.counts
-    }
-
     /// Records a room whose local check panicked, keeping `failed_checks` bounded by
     /// [`Self::MOST`] and moving permanently panicking rooms to [`Self::tried`] after
     /// [`Self::MAX_CHECK_PANICS`].
@@ -588,60 +494,6 @@ impl OwnMembers {
             Some(false) => {}
             None => self.mark_check_panicked(room_id, Instant::now()),
         }
-    }
-
-    /// Returns the last precomputed `(notifications, mentions)` among `room`'s unread
-    /// messages that arrived before our membership was known. Pure in-memory lookup so
-    /// `summarize()` never awaits SQLite or event-cache reads on the hot session loop.
-    pub fn cached_late_counts(&self, room: &Room) -> (u64, u64) {
-        if room.num_unread_messages() == 0 {
-            return (0, 0);
-        }
-        self.late_cached
-            .get(room.room_id())
-            .map(|counts| counts.to_add(counted(room)))
-            .unwrap_or_default()
-    }
-
-    /// Counts the messages without rules in `room` again, in the background, if it is one of
-    /// [`Self::late`] and its unread count or read receipt changed.
-    fn count_again(&mut self, room: &Room) {
-        let id = room.room_id();
-        // (One that is being counted has its turn again after that: see `Self::took_late`.)
-        if self.late_counting.rooms.contains_key(id) {
-            return;
-        }
-        let Some(known) = self.late.get(id) else {
-            return;
-        };
-        let unread = room.num_unread_messages();
-        if unread == 0 {
-            self.late_cached.remove(id);
-            self.late_stamp.remove(id);
-            return;
-        }
-        let stamp: LateStamp = (
-            unread,
-            counted(room),
-            room.read_receipts()
-                .latest_active
-                .map(|receipt| receipt.event_id),
-        );
-        if self.late_stamp.get(id) == Some(&stamp) {
-            return;
-        }
-        let known = known.clone();
-        self.late_stamp.insert(id.to_owned(), stamp);
-        let task = self.late_counting.start(id.to_owned());
-        let room = room.clone();
-        self.late_tasks.spawn(async move {
-            let work = Self::compute_late_counts(room, known);
-            let outcome = crate::crash::catch_unwind_future(work).await.ok();
-            if outcome.is_none() {
-                tracing::warn!("own-member late-count task panicked");
-            }
-            (task, outcome)
-        });
     }
 
     /// Whether our membership in `room`, one we are in, is to be looked up in the store.

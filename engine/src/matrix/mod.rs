@@ -951,9 +951,9 @@ impl Worker {
             };
             // A copy: the setting may change while the login goes on.
             let login_options = *options;
-            // Thin adapter for `session::login_browser` / `reauth_browser` (keeps
-            // `session.rs` and `auth/browser.rs` untouched while forwarding the single
-            // `BrowserLoginUrl` event onto the coalescing `MatrixEventTx`).
+            // A login in the browser says on this channel which page is to be opened
+            // (`BrowserLoginUrl`); `saving::see_through` hands that on to the app while the
+            // login goes on.
             let (oauth_tx, oauth_rx) = unbounded_channel::<MatrixEvent>();
             let saving = saving::Saving::default();
             let login = async {

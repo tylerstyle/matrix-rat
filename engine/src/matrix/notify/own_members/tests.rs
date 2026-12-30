@@ -2,20 +2,17 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use matrix_sdk::Client;
-use matrix_sdk::deserialized_responses::TimelineEvent;
-use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::room_list_service::RoomListItem;
 use tokio::sync::mpsc;
 
-use super::{OwnMembers, Running, Task, came_without_rules, members_came};
+use super::super::late_news::members_came;
+use super::{LateCountOutcome, LateCounts, OwnMembers, Running, Task};
 use crate::matrix::direct::Door;
 use crate::matrix::left::LeftRooms;
 use crate::matrix::left::testing::Server;
 use crate::matrix::names::Names;
-use crate::matrix::notify::late_counts::{LateCountOutcome, LateCounts};
-use crate::matrix::notify::tests::cached;
 use crate::matrix::room_list::read_for_the_list;
 use crate::matrix::room_list_previews::Previews;
 use crate::matrix::safety::IgnoredSet;
@@ -63,36 +60,6 @@ async fn fetches_that_end_together_are_all_taken_in() {
     assert!(own.fetches.is_empty() && own.fetching.rooms.is_empty());
     assert_eq!(own.late.len(), 2);
     assert!(own.late.contains_key(&quiet) && own.late.contains_key(&unread));
-}
-
-/// A message the SDK applied no rules to is one that came before our membership was known;
-/// one that it cannot read never has any, and what is no message or our own is no news.
-#[test]
-fn only_a_message_of_somebody_else_that_can_be_read_came_without_rules() {
-    use serde_json::json;
-
-    let own = matrix_sdk::ruma::user_id!("@alice:localhost");
-    let text = json!({ "msgtype": "m.text", "body": "hi" });
-    let came = |sender: &str, content: &serde_json::Value, rules: bool| {
-        came_without_rules(&cached("$1", sender, content.clone(), rules), own)
-    };
-    assert!(came("@bob:localhost", &text, false));
-    assert!(!came("@bob:localhost", &text, true));
-    assert!(!came("@alice:localhost", &text, false));
-    assert!(!came("@bob:localhost", &json!({ "msgtype": 1 }), false));
-    let joined = json!({
-        "type": "m.room.member",
-        "state_key": "@bob:localhost",
-        "event_id": "$2",
-        "sender": "@bob:localhost",
-        "origin_server_ts": 1,
-        "content": { "membership": "join" },
-    });
-    let joined = Raw::from_json_string(joined.to_string()).unwrap();
-    assert!(!came_without_rules(
-        &TimelineEvent::from_plaintext(joined),
-        own
-    ));
 }
 
 #[tokio::test]
