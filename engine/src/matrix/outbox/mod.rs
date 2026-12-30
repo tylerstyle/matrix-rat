@@ -81,7 +81,7 @@ mod looks;
 mod owner;
 mod rules;
 #[cfg(all(test, not(target_family = "wasm")))]
-mod sdk_tests;
+pub(super) mod sdk_tests;
 mod seen;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod stage;

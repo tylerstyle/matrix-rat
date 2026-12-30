@@ -1,7 +1,8 @@
 //! What goes out without a turn in the lane of its room: a reaction and a deletion, until the send
-//! queue or the server has them, and the end of a poll, which goes to the server past the queue. The
-//! app has nothing of them that it could show as not sent, so the question before a logout, or
-//! before a room is left, hears of them from here.
+//! queue or the server has them, and what goes to the server past the queue, the end of a poll and a
+//! message that is forwarded (whose file may be on its way for minutes). The app has nothing of them
+//! that it could show as not sent, so the question before a logout, or before a room is left, hears
+//! of them from here.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -43,10 +44,11 @@ impl Beside {
 impl Drop for OnItsWay {
     fn drop(&mut self) {
         let mut rooms = lock_or_recover(&self.beside.0);
-        let left = rooms.get(&self.room_id).map_or(0, |n| n.saturating_sub(1));
-        match left {
-            0 => rooms.remove(&self.room_id),
-            left => rooms.insert(self.room_id.clone(), left),
-        };
+        match rooms.get_mut(&self.room_id) {
+            Some(n) if *n > 1 => *n -= 1,
+            _ => {
+                rooms.remove(&self.room_id);
+            }
+        }
     }
 }

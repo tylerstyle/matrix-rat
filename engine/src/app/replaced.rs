@@ -140,22 +140,25 @@ impl App {
     /// Something of the user's is on its way to room `room_id`: a voice message being
     /// recorded for it, files waiting there to be sent (a saved voice message among
     /// them), a send from there not answered yet (a failed one gives its files back
-    /// to the room's list of waiting files, which a room left out would drop), a big
-    /// upload there, running or failed (a failed one in a room no longer listed would
-    /// be dropped, with no way to try it again), or a change of a message there, on its way
-    /// or kept as it was not sent. An old room stays listed until it is sent or discarded,
-    /// so that nothing is lost.
+    /// to the room's list of waiting files, which a room left out would drop, and its
+    /// text to the message box there, where nobody would see it), a big upload there,
+    /// running or failed (a failed one in a room no longer listed would be dropped, with
+    /// no way to try it again), or a change of a message there, on its way or kept as it
+    /// was not sent. An old room stays listed until it is sent or discarded, so that
+    /// nothing is lost.
     pub(super) fn outgoing_for(&self, room_id: &str) -> bool {
         self.recording_in(room_id)
             || self.attach.outgoing_in(room_id)
             || self.on_its_way_from(room_id)
     }
 
-    /// The part of it that has left the message box: a send from there not answered yet, a big
-    /// upload, a change of a message. (While a send from another room is out, files that wait in
-    /// the box here pass for one: that lasts a moment, and nothing is kept silent about.)
+    /// The part of it that has left the message box: a text or files that the send queue does not
+    /// have yet, a big upload, a change of a message. (While a send from another room is out, files
+    /// that wait in the box here pass for one: that lasts a moment, and nothing is kept silent
+    /// about.)
     pub(super) fn on_its_way_from(&self, room_id: &str) -> bool {
-        (self.attach.outgoing_in(room_id) && self.attach.sends_out())
+        self.drafts.texts_out_in(room_id)
+            || (self.attach.outgoing_in(room_id) && self.attach.sends_out())
             || self.big_uploads.in_room(room_id)
             || self.edits.in_room(room_id)
     }
@@ -181,6 +184,11 @@ impl App {
     /// The draft of the room `room_id`, while that is left out of the list and was in it before.
     pub(super) fn left_out_draft(&self, room_id: &str) -> Option<&str> {
         self.replaced.drafts.get(room_id).map(String::as_str)
+    }
+
+    /// The rooms that left the list so, whose draft is here: it may be empty.
+    pub(super) fn left_out_drafts(&self) -> impl Iterator<Item = &String> {
+        self.replaced.drafts.keys()
     }
 
     pub(super) fn left_out_draft_mut(&mut self, room_id: &str) -> Option<&mut String> {
@@ -230,6 +238,8 @@ impl App {
         self.replaced.shown = Some(id.clone());
         let last = self.replaced.last.clone();
         self.apply_rooms(last);
+        // What was kept for it since before it was first listed, too.
+        self.apply_pending_restored_drafts();
         self.replaced.shown = None;
         self.rooms.iter().position(|room| room.id == id)
     }
@@ -601,6 +611,38 @@ mod tests {
         app.left_out_for_test(OLD);
         app.on_matrix(MatrixEvent::Rooms(vec![there]));
         assert!(!app.edits.any(), "it goes with the room");
+    }
+
+    /// A text on its way comes back into its room if it is not sent. So the old room stays until
+    /// it is with the send queue.
+    #[test]
+    fn an_old_room_stays_listed_while_a_text_is_on_its_way_there() {
+        for is_sent in [true, false] {
+            let (mut app, _commands) = connected();
+            let there = summary(OTHER, "Other", RoomCategory::Room);
+            app.on_matrix(MatrixEvent::Rooms(vec![old_room(), there.clone()]));
+            open(&mut app, OLD);
+            app.set_focus(crate::action::Pane::Composer);
+            app.composer.set_text("on its way");
+            app.perform(Action::Send);
+            let send = app.drafts.last_send();
+            let new = new_room(RoomCategory::Room);
+            app.on_matrix(MatrixEvent::Rooms(vec![old_room(), there, new]));
+            open(&mut app, OTHER);
+            app.on_tick();
+            assert_eq!(listed(&app), [OLD, OTHER, NEW]);
+            app.on_matrix(match is_sent {
+                true => MatrixEvent::TextQueued(send),
+                false => MatrixEvent::TextNotSent {
+                    send,
+                    reason: "Could not send: no answer".into(),
+                },
+            });
+            app.on_tick();
+            assert_eq!(listed(&app), [OTHER, NEW]);
+            let back = app.left_out_draft(OLD);
+            assert_eq!(back, Some(if is_sent { "" } else { "on its way" }));
+        }
     }
 
     /// Leaving a kept old room any other way than to the new room (a key for the next
