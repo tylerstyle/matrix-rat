@@ -2,13 +2,10 @@
 # Runs the CPU-throttled half-block picture benchmark (rates 1x, 4x, 6x) in headless
 # Chromium over CDP against a `dist/` built with `--features bench-pictures`.
 #
-# `bench-pictures` is opt-in and excluded from `scripts/check.sh`. When changing
-# `engine/src/images/` or `web/src/shell.rs`, check and run it with:
+# `bench-pictures` is in no build of the app; `scripts/check.sh` only looks that it compiles. Run it
+# after a change to `engine/src/images/`, to `web/src/shell/pictures.rs` (the pictures that wait to
+# be decoded) or to the loop in `web/src/shell.rs`, from web/ in web/shell.nix:
 #
-#   # 1. Wasm clippy with the bench feature enabled (run from repo root in shell.nix):
-#   cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --features bench-pictures --lib -- -D warnings
-#
-#   # 2. Build and run the headless Chromium benchmark (run from web/ in web/shell.nix):
 #   nix-shell --run 'trunk build --release --cargo-profile web --locked --features bench-pictures'
 #   nix-shell --run 'SMOKE_HTTP_PORT=8095 SMOKE_DEBUG_PORT=9235 check/bench-pictures.sh [output dir]'
 #

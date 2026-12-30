@@ -4,126 +4,59 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { downloadsDir, info, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
+import { downloadsDir, homeserver, info, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { send, waitEvent } from "./driver/devtools.mjs";
-import { fits, Page, sizeNote } from "./driver/page.mjs";
-import { afterLogin, afterStart, isSyncedScreen, logOut } from "./driver/login.mjs";
+import { fits, keepDownloads, Page, sizeNote } from "./driver/page.mjs";
+import { isSyncedScreen, logInOn, logOut, startAgain } from "./driver/login.mjs";
+import { ask, createRoom, joinRoom, leaveForGood, newestEvents, sendMessage, upload } from "./driver/server.mjs";
+import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
+import { openRoomOn } from "./driver/chat.mjs";
 
-// Step 12 live room checks (after reload/offline/reauth so Step 12 Check never sits above
-// Test Lounge in IndexedDB during the offline check): pre-seed 65 messages, log in, open
-// room, send with desktop keys, receive live from bob, Save file download + delayed revoke,
-// scroll back via server back-pagination, resize keeping selected message visible, and
-// log out cleanly leaving zero mr.*/mrw.* keys or IndexedDB databases behind.
-export async function sessionRooms({ homeserver, page, read, synced }) {
-  const cs = async (method, path, token, body = undefined, contentType = "application/json") => {
-    const headers = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (body !== undefined) headers["Content-Type"] = contentType;
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : (contentType === "application/json" ? JSON.stringify(body) : body),
-    });
-    const data = await res.json().catch(() => null);
-    return { status: res.status, ok: res.ok, data };
-  };
-  const bobLogin = await cs("POST", "/_matrix/client/v3/login", null, {
-    type: "m.login.password",
-    identifier: { type: "m.id.user", user: "bob" },
-    password: "bobpass",
-    initial_device_display_name: "step12-smoke-bob",
-  });
-  const bobToken = bobLogin.data?.access_token ?? "";
-  if (bobToken) noted.secret("token", bobToken);
-  if (bobLogin.data?.device_id) noted.named("device", bobLogin.data.device_id);
-  let step12Room = null;
-  let step12AliceToken = "";
+// A room in a live session. This comes after the reload, the start offline and the new login, so
+// that "Live Room Check" never stands above Test Lounge while the page is offline. 65 messages are
+// there before the login; then a message is sent with desktop keys, one comes from bob, a file is
+// saved, older messages are loaded by scrolling back, the size changes with a message selected, and
+// the logout leaves no mr.*/mrw.* key and no IndexedDB database behind.
+export async function sessionRooms(page) {
+  const { access_token: bobToken = "", user_id: bobUserId = "" } =
+    await logInAtServer("bob", "bobpass", "smoke live-room bob");
+  const bobSays = (room, body) => sendMessage(bobToken, room, { msgtype: "m.text", body });
+  let chatRoom = "";
+  let aliceToken = "";
   try {
     if (bobToken) {
-      const alicePre = await cs("POST", "/_matrix/client/v3/login", null, {
-        type: "m.login.password",
-        identifier: { type: "m.id.user", user: "alice" },
-        password: "alicepass",
-        initial_device_display_name: "step12-smoke-alice-seed",
-      });
-      const alicePreToken = alicePre.data?.access_token ?? "";
-      if (alicePreToken) noted.secret("token", alicePreToken);
-      if (alicePre.data?.device_id) noted.named("device", alicePre.data.device_id);
-      const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-        name: "Step 12 Check",
-        preset: "public_chat",
-      });
-      step12Room = created.data?.room_id ?? null;
-      if (step12Room && alicePreToken) {
-        const encRoom = encodeURIComponent(step12Room);
-        const seedTag = Date.now();
+      const { access_token: seedToken = "" } = await logInAtServer("alice", "alicepass", "smoke live-room alice");
+      chatRoom = await createRoom(bobToken, "Live Room Check", { preset: "public_chat" });
+      if (chatRoom && seedToken) {
         for (let start = 1; start <= 64; start += 10) {
           const batch = [];
           for (let i = start; i < Math.min(start + 10, 65); i++) {
-            const tag = String(i).padStart(2, "0");
-            batch.push(cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12h-${seedTag}-${i}`, bobToken, {
-              msgtype: "m.text",
-              body: `step12-hist-${tag}`,
-            }));
+            batch.push(bobSays(chatRoom, `live-hist-${String(i).padStart(2, "0")}`));
           }
           await Promise.all(batch);
         }
-        const joined = await cs("POST", `/_matrix/client/v3/join/${encRoom}`, alicePreToken, {});
-        if (!joined.ok) info(`step12 join failed: status=${joined.status}`);
-        await cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12h-${seedTag}-65`, bobToken, {
-          msgtype: "m.text",
-          body: "step12-hist-65",
-        });
+        const joined = await joinRoom(seedToken, chatRoom);
+        if (!joined.ok) info(`alice could not join the room: status=${joined.status}`);
+        await bobSays(chatRoom, "live-hist-65");
       }
-      if (alicePreToken) {
-        await cs("POST", "/_matrix/client/v3/logout", alicePreToken, {}).catch(() => {});
-      }
+      await leaveAndLogOut(seedToken);
     }
 
-    await page.clearField();
-    await page.type(homeserver);
-    await page.key("Tab", "Tab", 9);
-    await page.type("alice");
-    await page.key("Tab", "Tab", 9);
-    await page.type("alicepass");
-    await page.key("Enter", "Enter", 13);
-    await page.waitFor(synced, "Step 12 live synced room list", 60000);
-    // A fresh login again (the stores went with the logout): what the account offers by
-    // itself (OFFERS) comes once more, and would take the room filter's keys or, after
-    // the reloads below, the palette's "log out".
-    await afterLogin(page, "alice");
-    const s12Rec = (await page.eval(read)).r;
-    if (s12Rec) {
-      step12AliceToken = s12Rec.tokens?.access ?? "";
-      noted.kept(s12Rec);
-    }
+    // A fresh login again (the stores went with the logout).
+    const { record } = await logInOn(page, "alice", "alicepass");
+    aliceToken = record?.tokens?.access ?? "";
 
-    // Filter the live room list via Ctrl-K (alice may hold many pending invites above Rooms)
-    // and open "Step 12 Check".
-    await page.key("k", "KeyK", 75, 2);
-    await sleep(100);
-    await page.type("Step 12 Check");
-    const roomInList = !!step12Room && (await page.waitFor(
-      (t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Step 12 Check")),
-      "Step 12 Check in filtered room list",
-      30000,
-    ));
-    if (roomInList) {
-      await page.key("Enter", "Enter", 13);
-    }
-    const roomOpened = roomInList && (await page.waitFor(
-      (t) => t.split("\n")[0].includes("Step 12 Check") && t.includes("step12-hist-65"),
-      "Step 12 Check opened with newest seeded message",
-      30000,
-    ));
-    const oldestHiddenInitially = roomOpened && !(await page.text()).includes("step12-hist-01");
+    // Open "Live Room Check" through the filter: alice may hold many invites above her rooms.
+    const roomOpened = !!chatRoom && (await openRoomOn(page, "Live Room Check")) &&
+      (await page.waitText("live-hist-65", 30000));
+    const oldestHiddenInitially = roomOpened && !(await page.text()).includes("live-hist-01");
     ok("live session: opening a room shows its newest messages", roomOpened && oldestHiddenInitially,
       `opened=${roomOpened}, hist01NotYetLoaded=${oldestHiddenInitially}`);
 
     // Send a message with desktop keys and verify it reaches both timeline (above composer) and server.
     await page.key("3", "Digit3", 51, 1);
     await sleep(50);
-    const sentText = `step12-sent-${Date.now()}`;
+    const sentText = `live-sent-${Date.now()}`;
     await page.type(sentText);
     await page.key("Enter", "Enter", 13);
     const sentInGrid = await page.waitFor(
@@ -137,11 +70,9 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
       30000,
     );
     let sentOnServer = false;
-    if (step12Room && bobToken) {
-      const encRoom = encodeURIComponent(step12Room);
+    if (chatRoom && bobToken) {
       for (let i = 0; i < 30 && !sentOnServer; i++) {
-        const recent = await cs("GET", `/_matrix/client/v3/rooms/${encRoom}/messages?dir=b&limit=5`, bobToken);
-        sentOnServer = (recent.data?.chunk ?? []).some((e) => e.content?.body === sentText);
+        sentOnServer = (await newestEvents(bobToken, chatRoom, 5)).some((e) => e.content?.body === sentText);
         if (!sentOnServer) await sleep(200);
       }
     }
@@ -150,26 +81,15 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
       `grid=${sentInGrid}, server=${sentOnServer}`);
 
     // Receive a message posted by the second test account (bob) without a reload.
-    const recvText = `step12-recv-${Date.now()}`;
-    if (step12Room && bobToken) {
-      const encRoom = encodeURIComponent(step12Room);
-      await cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12r-${Date.now()}`, bobToken, {
-        msgtype: "m.text",
-        body: recvText,
-      });
-    }
+    const recvText = `live-recv-${Date.now()}`;
+    if (chatRoom && bobToken) await bobSays(chatRoom, recvText);
     const receivedLive = await page.waitText(recvText, 30000);
     ok("live session: receiving a message from another account appears without reload", receivedLive);
 
     // Real file download (replaces smoke-download): bob uploads a small binary file and posts
     // it; alice opens the message's context menu -> Save; CDP captures exact name and bytes.
-    if (downloadsDir && step12Room && bobToken) {
-      await send("Browser.setDownloadBehavior", {
-        behavior: "allow",
-        browserContextId: page.browserContextId,
-        downloadPath: downloadsDir,
-        eventsEnabled: true,
-      });
+    if (downloadsDir && chatRoom && bobToken) {
+      await keepDownloads(page);
       await page.eval(`(() => {
         window.__dl = { created: [], revoked: [], timers: [], expectTimer: false };
         window.__dlOrig = {
@@ -203,17 +123,9 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
         Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0x42]),
         Buffer.from("matrix-rat live browser download check\n", "utf8"),
       ]);
-      const up = await cs(
-        "POST",
-        `/_matrix/media/v3/upload?filename=${encodeURIComponent(fileName)}`,
-        bobToken,
-        payload,
-        "application/octet-stream",
-      );
-      const mxc = up.data?.content_uri ?? "";
+      const mxc = await upload(bobToken, fileName, payload);
       if (mxc) {
-        const encRoom = encodeURIComponent(step12Room);
-        await cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12f-${Date.now()}`, bobToken, {
+        await sendMessage(bobToken, chatRoom, {
           msgtype: "m.file",
           body: fileName,
           filename: fileName,
@@ -287,7 +199,7 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
     for (let step = 0; step < 25 && !loadedOldest; step++) {
       await page.key("PageUp", "PageUp", 33);
       await sleep(250);
-      loadedOldest = (await page.text()).includes("step12-hist-01");
+      loadedOldest = (await page.text()).includes("live-hist-01");
     }
     ok("live session: scrolling back loads older messages from the server", loadedOldest);
 
@@ -312,26 +224,10 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
       gSmall.columns < gBefore.columns && gSmall.rows < gBefore.rows && fits(gSmall) && keptSmall &&
       gRestored.columns === gBefore.columns && gRestored.rows === gBefore.rows && fits(gRestored) && keptRestored,
       `${sizeNote(gBefore)} -> ${sizeNote(gSmall)} -> ${sizeNote(gRestored)}, kept=${keptSmall}/${keptRestored}`);
-    await page.screenshot("9b-step12-live.png");
+    await page.screenshot("9b-live-room.png");
 
-    // Step 10 (Candidate 3 parts 3, 4, 5, 7):
-    // 1. Draft flushed immediately on visibilitychange(hidden) (before the idle save) and survives reload.
-    const openStep12Room = async () => {
-      await page.key("k", "KeyK", 75, 2);
-      await sleep(100);
-      await page.type("Step 12 Check");
-      const foundRoom = await page.waitFor(
-        (t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Step 12 Check")),
-        "Step 12 Check after reload",
-        30000,
-      );
-      if (foundRoom) await page.key("Enter", "Enter", 13);
-      return foundRoom && await page.waitFor(
-        (t) => t.split("\n")[0].includes("Step 12 Check"),
-        "Step 12 Check opened after reload",
-        30000,
-      );
-    };
+    // Draft flushed immediately on visibilitychange(hidden) (before the idle save) and survives reload.
+    const openChatRoom = () => openRoomOn(page, "Live Room Check");
     await page.key("3", "Digit3", 51, 1);
     await sleep(50);
     const visDraft = `s10vis-${Date.now()}`;
@@ -343,15 +239,13 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
       return true;
     })()`);
     await sleep(200);
-    await page.navigate(sessionUrl);
-    await page.waitFor(synced, "synced after visibilitychange draft flush", 60000);
-    await afterStart(page, "alice");
-    const visRoomReopened = await openStep12Room();
+    await startAgain(page, "alice", "synced after visibilitychange draft flush");
+    const visRoomReopened = await openChatRoom();
     const visDraftRestored = visRoomReopened && await page.waitText(visDraft, 10000);
     ok("visibilitychange(hidden) flushes typed draft immediately (survives reload before the idle save)",
       visDraftRestored, `draft=${visDraft}`);
 
-    // 2. Draft flushed immediately on pagehide (before the idle save) and survives reload.
+    // Draft flushed immediately on pagehide (before the idle save) and survives reload.
     await page.key("3", "Digit3", 51, 1);
     await sleep(50);
     const phSuffix = "-ph";
@@ -360,15 +254,13 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
     await page.waitText(phDraft, 5000);
     await page.eval(`window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: false }))`);
     await sleep(200);
-    await page.navigate(sessionUrl);
-    await page.waitFor(synced, "synced after pagehide draft flush", 60000);
-    await afterStart(page, "alice");
-    const phRoomReopened = await openStep12Room();
+    await startAgain(page, "alice", "synced after pagehide draft flush");
+    const phRoomReopened = await openChatRoom();
     const phDraftRestored = phRoomReopened && await page.waitText(phDraft, 10000);
     ok("pagehide flushes typed draft immediately (survives reload before the idle save)",
       phDraftRestored, `draft=${phDraft}`);
 
-    // 2b. A real reload a moment after typing, before the idle save and with no
+    // A real reload a moment after typing, before the idle save and with no
     // pause after the page's own beforeunload and pagehide: the draft is still there.
     await page.key("3", "Digit3", 51, 1);
     await sleep(50);
@@ -376,28 +268,18 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
     await page.type(reloadSuffix);
     const reloadDraft = `${phDraft}${reloadSuffix}`;
     await page.waitText(reloadDraft, 5000);
-    await page.navigate(sessionUrl);
-    await page.waitFor(synced, "synced after a reload right after typing", 60000);
-    await afterStart(page, "alice");
-    const reloadRoomReopened = await openStep12Room();
+    await startAgain(page, "alice", "synced after a reload right after typing");
+    const reloadRoomReopened = await openChatRoom();
     const reloadDraftRestored = reloadRoomReopened && await page.waitText(reloadDraft, 10000);
     ok("a draft typed a moment before a reload survives it (stored at beforeunload)",
       reloadDraftRestored, `draft=${reloadDraft}`);
 
-    // 2c. A reload opens the room that was open, whichever has the newest message (phone
-    // finding F16): two rooms, of which one at most is on top of the list.
+    // A reload opens the room that was open, whichever has the newest message: two rooms, of
+    // which one at most is on top of the list.
     const reopened = [];
-    for (const name of ["Test Lounge", "Step 12 Check"]) {
-      await page.key("k", "KeyK", 75, 2);
-      await sleep(100);
-      await page.type(name);
-      await page.waitFor((t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes(name)),
-        `${name} in the filtered list`, 30000);
-      await page.key("Enter", "Enter", 13);
-      const opened = await page.waitFor((t) => t.split("\n")[0].includes(name), `${name} opened`, 30000);
-      await page.navigate(sessionUrl);
-      await page.waitFor(synced, `synced after a reload in ${name}`, 60000);
-      await afterStart(page, "alice");
+    for (const name of ["Test Lounge", "Live Room Check"]) {
+      const opened = await openRoomOn(page, name);
+      await startAgain(page, "alice", `synced after a reload in ${name}`);
       reopened.push(opened && await page.waitFor((t) => t.split("\n")[0].includes(name),
         `${name} open again after the reload`, 10000));
     }
@@ -411,16 +293,16 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
     await page.waitGone(phDraft, 5000);
     await sleep(1600);
 
-    // 3. Sync nudge on return from background (visibilitychange visible, online, pageshow non-persisted):
-    //    leaves a healthy running sync (< 10 s since last response) alone, restarts a stale sync
-    //    (>= 10 s without a response), and rate-limits bursts.
-    //    One SyncService stop+start keeps `pos` on both sliding-sync connections and puts
-    //    RoomListService (`conn_id: "room-list"`) through Terminated -> Recovering (timeout=0,
-    //    Selective 0..=19) -> Running (timeout=0 Growing(100) batch(es), then steady timeout=30000),
-    //    while EncryptionSyncService (`conn_id: "encryption"`, no lists) always uses timeout=30000.
-    //    Steady-state server replies only trigger timeout=30000 follow-ups, so counting room-list
-    //    recovery starts and in-flight AbortErrors distinguishes 0 / 1 / 2+ restarts regardless of
-    //    how quickly the homeserver answers long-polls.
+    // Sync nudge on return from background (visibilitychange visible, online, pageshow non-persisted):
+    // leaves a healthy running sync (< 10 s since last response) alone, restarts a stale sync
+    // (>= 10 s without a response), and rate-limits bursts.
+    // One SyncService stop+start keeps `pos` on both sliding-sync connections and puts
+    // RoomListService (`conn_id: "room-list"`) through Terminated -> Recovering (timeout=0,
+    // Selective 0..=19) -> Running (timeout=0 Growing(100) batch(es), then steady timeout=30000),
+    // while EncryptionSyncService (`conn_id: "encryption"`, no lists) always uses timeout=30000.
+    // Steady-state server replies only trigger timeout=30000 follow-ups, so counting room-list
+    // recovery starts and in-flight AbortErrors distinguishes 0 / 1 / 2+ restarts regardless of
+    // how quickly the homeserver answers long-polls.
     const summarizeSyncPhase = (log, phase) => {
       const started = log.filter((e) => e.phase === phase);
       const abortedInPhase = log.filter((e) => e.abortedInPhase === phase).length;
@@ -656,46 +538,36 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
       second.steadyRoomList && second.encLongPolls >= 1 && second.allHavePos,
       `encPos=${encPos} (waited ${encPosWait} ms, ${encPosSinceLoad} ms after the load), fresh(${fmtPhase(fresh)}), burst(${fmtPhase(burst)}, steady=${burst.steadyRoomList}, enc=${burst.encLongPolls}, pos=${burst.allHavePos} [${burst.noPos}]), cooldown(${fmtPhase(cooldown)}), second(${fmtPhase(second)}, steady=${second.steadyRoomList}, enc=${second.encLongPolls}, pos=${second.allHavePos} [${second.noPos}])`);
 
-    // Leave & forget Step 12 Check before logging out so the token is still valid, then
+    // Leave & forget the rooms before logging out so the token is still valid, then
     // trigger an unread message in Test Lounge (so BadgeSync goes > 0) and cleanly log
-    // out the Step 12 live session (verifying setAppBadge > 0 and clearAppBadge on logout).
+    // out (verifying setAppBadge > 0 and clearAppBadge on logout).
     await page.eval(`(() => {
-      window.__s12Logout = 1;
-      window.__s12Badges = [];
-      sessionStorage.removeItem("__s12_badge_cleared");
+      window.__loggingOut = 1;
+      window.__badges = [];
+      sessionStorage.removeItem("__badge_cleared");
       navigator.setAppBadge = (n) => {
-        window.__s12Badges.push(n);
+        window.__badges.push(n);
         return Promise.resolve();
       };
       navigator.clearAppBadge = () => {
-        sessionStorage.setItem("__s12_badge_cleared", "1");
+        sessionStorage.setItem("__badge_cleared", "1");
         return Promise.resolve();
       };
       return true;
     })()`);
-    let badgeRoomId = null;
+    let badgeRoomId = "";
     let badgeDiag = { roomMade: false, joinOk: null, sendOk: null, title: "" };
-    if (bobToken && step12AliceToken) {
-      const createdBadge = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-        name: "Step 10 Badge Check",
-        preset: "public_chat",
-      });
-      badgeRoomId = createdBadge.data?.room_id ?? null;
-      badgeDiag.roomMade = badgeRoomId !== null;
+    if (bobToken && aliceToken) {
+      badgeRoomId = await createRoom(bobToken, "Badge Check", { preset: "public_chat" });
+      badgeDiag.roomMade = !!badgeRoomId;
       if (badgeRoomId) {
-        const encBadge = encodeURIComponent(badgeRoomId);
-        const j = await cs("POST", `/_matrix/client/v3/join/${encBadge}`, step12AliceToken, {}).catch(() => ({ ok: false }));
-        badgeDiag.joinOk = j.ok;
-        const s = await cs("PUT", `/_matrix/client/v3/rooms/${encBadge}/send/m.room.message/s12badge-${Date.now()}`, bobToken, {
-          msgtype: "m.text",
-          body: "badge-unread-ping",
-        });
-        badgeDiag.sendOk = s.ok;
+        badgeDiag.joinOk = (await joinRoom(aliceToken, badgeRoomId).catch(() => ({ ok: false }))).ok;
+        badgeDiag.sendOk = (await bobSays(badgeRoomId, "badge-unread-ping")).ok;
       }
     }
     let gotUnreadBadge = false;
     for (let i = 0; i < 200; i++) {
-      const badges = await page.eval("window.__s12Badges.slice()");
+      const badges = await page.eval("window.__badges.slice()");
       if (badges.some((n) => n > 0)) {
         gotUnreadBadge = true;
         break;
@@ -703,33 +575,21 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
       await sleep(100);
     }
     badgeDiag.title = await page.title();
-    if (badgeRoomId && step12AliceToken) {
-      const encBadge = encodeURIComponent(badgeRoomId);
-      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/leave`, step12AliceToken, {}).catch(() => {});
-      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/forget`, step12AliceToken, {}).catch(() => {});
-    }
-    if (badgeRoomId && bobToken) {
-      const encBadge = encodeURIComponent(badgeRoomId);
-      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/leave`, bobToken, {}).catch(() => {});
-      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/forget`, bobToken, {}).catch(() => {});
-    }
-    if (step12Room && step12AliceToken) {
-      const encRoom = encodeURIComponent(step12Room);
-      await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, step12AliceToken, {}).catch(() => {});
-      await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, step12AliceToken, {}).catch(() => {});
-      step12AliceToken = "";
-    }
+    if (aliceToken) await leaveForGood(aliceToken, [badgeRoomId, chatRoom]);
+    if (bobToken) await leaveForGood(bobToken, [badgeRoomId]);
+    // The logout ends this login: the end below has nothing left to do for it.
+    aliceToken = "";
     await logOut(page);
     for (let i = 0; i < 300; i++) {
       await sleep(100);
-      if ((await page.eval("document.readyState === 'complete' && window.__s12Logout === undefined").catch(() => false)) === true) {
+      if ((await page.eval("document.readyState === 'complete' && window.__loggingOut === undefined").catch(() => false)) === true) {
         break;
       }
     }
     await page.waitText("Log in to Matrix", 60000);
     const logoutClearedBadge = await page.eval(`(() => {
-      const v = sessionStorage.getItem("__s12_badge_cleared");
-      sessionStorage.removeItem("__s12_badge_cleared");
+      const v = sessionStorage.getItem("__badge_cleared");
+      sessionStorage.removeItem("__badge_cleared");
       return { cleared: v === "1", note: sessionStorage.getItem("mr.note"), hs: localStorage.getItem("mr.homeserver") };
     })()`);
     ok("live session calls setAppBadge on unread and clearAppBadge before reload on logout (mr.note null, mr.homeserver kept)",
@@ -737,18 +597,14 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
       typeof logoutClearedBadge.hs === "string" && logoutClearedBadge.hs.length > 0,
       JSON.stringify({ gotUnreadBadge, ...logoutClearedBadge, ...badgeDiag }));
 
-    // Task 144 item 8(a): Recovery key field on a phone — tapping the key bar's Paste key
+    // Recovery key field on a phone — tapping the key bar's Paste key
     // with clipboard permission granted pastes the recovery key into #field-secret.
-    const bobUserId = bobLogin.data?.user_id ?? "";
     let setFakeRecKey = false;
-    if (bobToken && bobUserId) {
-      const encBob = encodeURIComponent(bobUserId);
-      const prevRec = await cs("GET", `/_matrix/client/v3/user/${encBob}/account_data/m.secret_storage.default_key`, bobToken);
-      if (!prevRec.data?.key) {
-        const putRes = await cs("PUT", `/_matrix/client/v3/user/${encBob}/account_data/m.secret_storage.default_key`, bobToken, {
-          key: "smoke-task144-rec-key",
-        });
-        setFakeRecKey = putRes.ok;
+    const defaultKey = `user/${encodeURIComponent(bobUserId)}/account_data/m.secret_storage.default_key`;
+    if (bobToken) {
+      const before = await ask("GET", defaultKey, bobToken);
+      if (!before.json?.key) {
+        setFakeRecKey = (await ask("PUT", defaultKey, bobToken, { key: "smoke-recovery-key" })).ok;
       }
     }
     const recPhone = await Page.open("phone-recovery-paste", null, 390, 844);
@@ -762,6 +618,7 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
       });
       await recPhone.navigate(sessionUrl);
       await recPhone.waitText("Log in to Matrix", 20000);
+      // By hand, for the mark between the password and Enter.
       await recPhone.clearField();
       await recPhone.type(homeserver);
       await recPhone.key("Tab", "Tab", 9);
@@ -836,9 +693,9 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
           recField?.sec?.dataLpIgnore === "true" && recField?.sec?.dataBwIgnore === "true" &&
           pastedVal === sampleKey && gridHasKey,
           `opened=${openedRecovery}, pasteKey=${recKb.paste?.label}, gap=${recKb.pasteGap}, sec=${JSON.stringify(recField?.sec)}, secretMatched=${pastedVal === sampleKey}, gridHasKey=${gridHasKey}`);
-        // Task 181: "Paste text" button at the bottom of the Recovery key popup runs
+        // "Paste text" button at the bottom of the Recovery key popup runs
         // navigator.clipboard.readText() inside the tap's user activation, fills the field,
-        // and keeps #field-secret focused (A3).
+        // and keeps #field-secret focused.
         const sampleKey2 = "EsTx 5678 WXYZ";
         noted.recoveryKey(sampleKey2);
         let pasteBtnFound = false;
@@ -885,7 +742,8 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
           openedRecovery && pasteBtnFound && pasteBtnActive && pasteBtnVal === sampleKey2 && pasteBtnGrid &&
           pasteBtnFocusBefore === "field-secret" && pasteBtnFocusAfter === "field-secret",
           `found=${pasteBtnFound}, active=${pasteBtnActive}, matched=${pasteBtnVal === sampleKey2}, grid=${pasteBtnGrid}, focus=${pasteBtnFocusBefore}->${pasteBtnFocusAfter}`);
-        // Step 10 bfcache audit: pagehide immediately wipes #field-secret in the DOM.
+        // The browser may keep the page to come back to (bfcache): pagehide wipes #field-secret
+        // in the DOM at once.
         let secretWipedOnHide = false;
         if (openedRecovery && pasteBtnVal === sampleKey2) {
           secretWipedOnHide = (await recPhone.eval(`(() => {
@@ -913,25 +771,10 @@ export async function sessionRooms({ homeserver, page, read, synced }) {
       }
     } finally {
       await recPhone.close();
-      if (setFakeRecKey && bobToken && bobUserId) {
-        const encBob = encodeURIComponent(bobUserId);
-        await cs("PUT", `/_matrix/client/v3/user/${encBob}/account_data/m.secret_storage.default_key`, bobToken, {}).catch(() => {});
-      }
+      if (setFakeRecKey) await ask("PUT", defaultKey, bobToken, {}).catch(() => {});
     }
   } finally {
-    if (step12Room) {
-      const encRoom = encodeURIComponent(step12Room);
-      if (step12AliceToken) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, step12AliceToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, step12AliceToken, {}).catch(() => {});
-      }
-      if (bobToken) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, bobToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, bobToken, {}).catch(() => {});
-      }
-    }
-    if (bobToken) {
-      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
-    }
+    if (aliceToken) await leaveForGood(aliceToken, [chatRoom]);
+    await leaveAndLogOut(bobToken, [chatRoom]);
   }
 }

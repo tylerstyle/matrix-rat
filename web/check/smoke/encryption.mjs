@@ -1,93 +1,24 @@
 // Encryption between two devices whose shared session was lost: the next message mends it.
 
-import { noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
+import { homeserver, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { networkUrls } from "./driver/network.mjs";
 import { Page } from "./driver/page.mjs";
-import { isSyncedScreen, putAwayKeyPages } from "./driver/login.mjs";
+import { fillInLogin, isSyncedScreen, keptBy } from "./driver/login.mjs";
+import { ask, createRoom, ENCRYPTED, joinRoom, newestEvents } from "./driver/server.mjs";
+import { leaveAndLogOut, newAccount } from "./driver/accounts.mjs";
+import { switchToRoom } from "./driver/chat.mjs";
+import { setUpRecoveryOn } from "./driver/recovery.mjs";
 
-// --- 5d. Olm unwedge repair (Task 274, Case 6a): lost Olm session heals on sender's next msg ---
+// --- Olm unwedge repair: lost Olm session heals on sender's next msg -----------------
 
 export async function olmUnwedge() {
-  const homeserver = new URL(sessionUrl).origin;
-  const cs = async (method, path, token, body) => {
-    const headers = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (body !== undefined) headers["Content-Type"] = "application/json";
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    const text = await res.text();
-    let json = null;
-    try { json = JSON.parse(text); } catch {}
-    return { ok: res.ok, status: res.status, json };
-  };
-  const readKept = async (page) => {
-    const kept = await page.eval(`(() => {
-      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
-      return { r, p: localStorage.getItem('mr.passphrase') };
-    })()`);
-    if (kept?.r) {
-      noted.kept(kept.r);
-    }
-    if (kept?.p) noted.secret("passphrase", kept.p);
-    return kept?.r ?? null;
-  };
+  // A page logged in, with the windows its account's start offers still open: they are taken up here.
   const loginPage = async (name, user, password, context = null) => {
-    noted.secret("password", password);
     const page = await Page.open(name, null, 1280, 800, "dark", context, true);
     await page.navigate(sessionUrl);
-    await page.waitText("Log in to Matrix", 60000);
-    await page.clearField();
-    await page.type(homeserver);
-    await page.key("Tab", "Tab", 9);
-    await page.type(user);
-    await page.key("Tab", "Tab", 9);
-    await page.type(password);
-    await page.key("Enter", "Enter", 13);
+    await fillInLogin(page, user, password);
     const synced = await page.waitFor((t) => isSyncedScreen(t), `synced session for ${name}`, 60000);
-    const rec = await readKept(page);
-    return { page, synced, rec };
-  };
-  const setUpRecoveryOn = async (page, password) => {
-    const offered = await page.waitText("Set up recovery", 25000);
-    if (!offered) return { ok: false, key: null, why: "no Set up recovery offer" };
-    await sleep(1000);
-    await page.key("Enter", "Enter", 13);
-    const next = await page.waitFor(
-      (t) => t.includes("Your recovery key") || t.includes("account password"),
-      "UIAA password or recovery key",
-      30000,
-    );
-    if (!next) return { ok: false, key: null, why: "timed out after Set up" };
-    let t = await page.text();
-    if (t.includes("account password")) {
-      await sleep(900);
-      await page.type(password);
-      await page.key("Enter", "Enter", 13);
-      const gotKey = await page.waitText("Your recovery key", 30000);
-      if (!gotKey) return { ok: false, key: null, why: "timed out after password" };
-      t = await page.text();
-    }
-    const flat = t.replace(/[│╭╮╰╯─]/g, " ").replace(/\s+/g, " ");
-    const m = /\b(Es[1-9A-HJ-NP-Za-km-z]{2}(?:\s+[1-9A-HJ-NP-Za-km-z]{4}){11})\b/.exec(flat);
-    const key = m ? m[1] : null;
-    if (key) {
-      noted.recoveryKey(key);
-    }
-    await sleep(1300);
-    const savedBtn = await page.find("I've saved it");
-    if (savedBtn) {
-      await page.click(savedBtn[0], savedBtn[1]);
-    } else {
-      await page.key("Tab", "Tab", 9);
-      await page.key("Tab", "Tab", 9);
-      await page.key("Enter", "Enter", 13);
-    }
-    const closedKey = await page.waitGone("Your recovery key", 10000);
-    const after = await putAwayKeyPages(page, homeserver);
-    return { ok: !!key && closedKey && after === "ok", key, why: key ? (closedKey ? after : "key dialog stayed open") : "key not parsed" };
+    return { page, synced, rec: await keptBy(page) };
   };
   const unlockHistoryOn = async (page, recoveryKey) => {
     const offered = await page.waitText("Unlock encrypted history", 25000);
@@ -103,25 +34,6 @@ export async function olmUnwedge() {
     await page.key("Enter", "Enter", 13);
     const gone = await page.waitGone("Unlock encrypted history", 30000);
     return { ok: gone, why: gone ? "ok" : "unlock dialog stayed open" };
-  };
-  const openRoomOn = async (page, roomName) => {
-    await page.key("k", "KeyK", 75, 2);
-    await page.type(roomName.toLowerCase());
-    const listed = await page.waitFor(
-      (t) => t.split("\n").slice(2).some((l) => l.slice(0, 28).toLowerCase().includes(roomName.toLowerCase())),
-      `filtered ${roomName}`,
-      30000,
-    );
-    if (!listed) return false;
-    await page.key("Enter", "Enter", 13);
-    const opened = await page.waitFor(
-      (t) => t.split("\n")[0].includes(roomName),
-      `${roomName} header`,
-      15000,
-    );
-    await page.key("k", "KeyK", 75, 2);
-    await page.key("Escape", "Escape", 27);
-    return opened;
   };
   const sendMessageOn = async (page, body) => {
     const g = await page.geometry();
@@ -177,12 +89,7 @@ export async function olmUnwedge() {
   const waitEncSessionId = async (token, targetRoomId, senderUserId, timeoutMs = 15000) => {
     const end = Date.now() + timeoutMs;
     while (Date.now() < end) {
-      const res = await cs(
-        "GET",
-        `/_matrix/client/v3/rooms/${encodeURIComponent(targetRoomId)}/messages?dir=b&limit=20`,
-        token,
-      );
-      for (const ev of res.json?.chunk ?? []) {
+      for (const ev of await newestEvents(token, targetRoomId, 20)) {
         if (ev.type === "m.room.encrypted" && ev.sender === senderUserId && ev.content?.session_id) {
           noted.named("session", ev.content.session_id);
           if (ev.event_id) noted.named("event", ev.event_id);
@@ -197,12 +104,12 @@ export async function olmUnwedge() {
     if (!sessionId) return false;
     const end = Date.now() + timeoutMs;
     while (Date.now() < end) {
-      const ver = await cs("GET", "/_matrix/client/v3/room_keys/version", r1Token);
+      const ver = await ask("GET", "room_keys/version", r1Token);
       const version = ver.json?.version ?? null;
       if (version) {
-        const keys = await cs(
+        const keys = await ask(
           "GET",
-          `/_matrix/client/v3/room_keys/keys/${encodeURIComponent(targetRoomId)}/${encodeURIComponent(sessionId)}?version=${encodeURIComponent(version)}`,
+          `room_keys/keys/${encodeURIComponent(targetRoomId)}/${encodeURIComponent(sessionId)}?version=${encodeURIComponent(version)}`,
           r1Token,
         );
         if (keys.ok && keys.json?.session_data) return true;
@@ -266,58 +173,23 @@ export async function olmUnwedge() {
   const sUser = `unw_s_${runTag}`;
   const rUser = `unw_r_${runTag}`;
   const testPass = "unwedgepass123";
-  noted.secret("password", testPass);
-  noted.named("user", sUser, rUser);
 
   const R_WARM = "UnwWarm";
   const R_LOST = "UnwLost";
   const R_AWAY = "UnwAway";
 
   try {
-    const regToken = process.env.MATRIX_RAT_TEST_REG_TOKEN || "devtoken";
-    const registerAndLogin = async (user, password) => {
-      const body = { username: user, password, inhibit_login: true };
-      let reg = await cs("POST", "/_matrix/client/v3/register", null, body);
-      if (reg.status === 401 && reg.json?.session) {
-        body.auth = { type: "m.login.registration_token", token: regToken, session: reg.json.session };
-        reg = await cs("POST", "/_matrix/client/v3/register", null, body);
-      }
-      if (!reg.ok) return null;
-      const auth = (await cs("POST", "/_matrix/client/v3/login", null, {
-        type: "m.login.password",
-        identifier: { type: "m.id.user", user },
-        password,
-        initial_device_display_name: "smoke olm-unwedge setup",
-      })).json;
-      noted.answered(auth);
-      return auth;
-    };
-    const sTmp = await registerAndLogin(sUser, testPass);
-    const rTmp = await registerAndLogin(rUser, testPass);
+    const sTmp = await newAccount(sUser, testPass, "smoke olm-unwedge setup");
+    const rTmp = await newAccount(rUser, testPass, "smoke olm-unwedge setup");
     const makeEncRoom = async (name) => {
-      const rid = (await cs("POST", "/_matrix/client/v3/createRoom", sTmp?.access_token, {
-        name,
-        preset: "private_chat",
-        invite: rTmp?.user_id ? [rTmp.user_id] : [],
-        initial_state: [{
-          type: "m.room.encryption",
-          state_key: "",
-          content: { algorithm: "m.megolm.v1.aes-sha2" },
-        }],
-      })).json?.room_id ?? null;
-      if (rid) noted.named("room", rid);
-      const joined = !!rid && (await cs("POST", `/_matrix/client/v3/join/${encodeURIComponent(rid)}`, rTmp?.access_token, {})).ok;
-      return joined ? rid : null;
+      const room = await createRoom(sTmp.access_token, name, { ...ENCRYPTED, invite: [rTmp.user_id] });
+      return room && (await joinRoom(rTmp.access_token, room)).ok ? room : "";
     };
     const warmId = await makeEncRoom(R_WARM);
     const lostId = await makeEncRoom(R_LOST);
-    const awayId = (await cs("POST", "/_matrix/client/v3/createRoom", rTmp?.access_token, {
-      name: R_AWAY,
-      preset: "private_chat",
-    })).json?.room_id ?? null;
-    if (awayId) noted.named("room", awayId);
-    if (sTmp?.access_token) await cs("POST", "/_matrix/client/v3/logout", sTmp.access_token, {});
-    if (rTmp?.access_token) await cs("POST", "/_matrix/client/v3/logout", rTmp.access_token, {});
+    const awayId = await createRoom(rTmp.access_token, R_AWAY);
+    await leaveAndLogOut(sTmp.access_token);
+    await leaveAndLogOut(rTmp.access_token);
 
     const s = await loginPage("unw-S", sUser, testPass);
     sPage = s.page;
@@ -331,9 +203,9 @@ export async function olmUnwedge() {
     const r2Unlock = await unlockHistoryOn(r2Page, r1Rec.key);
 
     // 1. Warmup: establish a real Olm session between S and R2 so S uses Existing Olm later.
-    await openRoomOn(sPage, R_WARM);
-    await openRoomOn(r1Page, R_WARM);
-    await openRoomOn(r2Page, R_WARM);
+    await switchToRoom(sPage, R_WARM);
+    await switchToRoom(r1Page, R_WARM);
+    await switchToRoom(r2Page, R_WARM);
     await sleep(2500);
     await sendMessageOn(sPage, "unw-warm-1");
     await r1Page.waitText("unw-warm-1", 25000);
@@ -346,7 +218,7 @@ export async function olmUnwedge() {
       `warmUnconf=${warmSt.unconfirmed}, recovery S: ${sRec.why}, R1: ${r1Rec.why}, R2: ${r2Unlock.why}`);
 
     // 2. Close R2 and clear its IndexedDB `session` store (simulating lost Olm session).
-    await openRoomOn(r2Page, R_AWAY);
+    await switchToRoom(r2Page, R_AWAY);
     await sleep(500);
     await r2Page.close();
     r2Page = null;
@@ -354,8 +226,8 @@ export async function olmUnwedge() {
 
     // 3. While R2 is closed, S sends m1 in UnwLost (new Megolm session S1); R1 backs S1 up
     //    and closes so R1 cannot gossip/forward the key.
-    await openRoomOn(r1Page, R_LOST);
-    await openRoomOn(sPage, R_LOST);
+    await switchToRoom(r1Page, R_LOST);
+    await switchToRoom(sPage, R_LOST);
     await sendMessageOn(sPage, "unw-lost-m1");
     await r1Page.waitText("unw-lost-m1", 25000);
     const m1Sid = await waitEncSessionId(s.rec?.tokens?.access, lostId, s.rec?.user);
@@ -369,7 +241,7 @@ export async function olmUnwedge() {
     r2Page = await Page.open("unw-R2-reopen", null, 1280, 800, "dark", r2Ctx, true);
     await r2Page.navigate(sessionUrl);
     await r2Page.waitFor((t) => isSyncedScreen(t), "R2 reopened synced", 60000);
-    await openRoomOn(r2Page, R_LOST);
+    await switchToRoom(r2Page, R_LOST);
     const sawM1 = await r2Page.waitText("unw-lost-m1", 25000);
     await sleep(2500);
     const m1Initial = shieldStateFor(await r2Page.text(), "unw-lost-m1");
@@ -394,12 +266,7 @@ export async function olmUnwedge() {
     const sawM2 = await r2Page.waitText("unw-lost-m2", 25000);
 
     // Verify S used the exact same Megolm session_id for m1 and m2.
-    const encRes = await cs(
-      "GET",
-      `/_matrix/client/v3/rooms/${encodeURIComponent(lostId)}/messages?dir=b&limit=20`,
-      s.rec?.tokens?.access,
-    );
-    const sSids = (encRes.json?.chunk ?? [])
+    const sSids = (await newestEvents(s.rec?.tokens?.access, lostId, 20))
       .filter((e) => e.type === "m.room.encrypted" && e.sender === s.rec?.user && e.content?.session_id)
       .map((e) => e.content.session_id);
     for (const sid of sSids) noted.named("session", sid);
@@ -418,7 +285,7 @@ export async function olmUnwedge() {
     // 6. Reload R2 (same IndexedDB) and confirm both m1 and m2 stay clean.
     await r2Page.navigate(sessionUrl);
     await r2Page.waitFor((t) => isSyncedScreen(t), "R2 reloaded synced", 60000);
-    await openRoomOn(r2Page, R_LOST);
+    await switchToRoom(r2Page, R_LOST);
     const sawAfterReload = await r2Page.waitText("unw-lost-m2", 25000);
     await sleep(2500);
     const m1Reload = shieldStateFor(await r2Page.text(), "unw-lost-m1");
