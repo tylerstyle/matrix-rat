@@ -147,14 +147,19 @@ fn a_draft_is_counted_wherever_it_lies() {
             app.offline_drafts.unmerged_file = Some(("@alice:x".to_owned(), vec![draft]));
         }),
     ];
+    let mut wrong = Vec::new();
     for (place, scope, writes) in places {
         let (mut app, _commands) = logged_in_to_a_and_b();
         opens(&mut app, HERE);
         app.perform(Action::Focus(Pane::Composer));
         assert_eq!(app.drafts_here(None), [], "{place}");
         writes(&mut app);
-        assert_eq!(app.drafts_here(None), [(scope, true)], "{place}");
+        let here = app.drafts_here(None);
+        if here != [(scope, true)] {
+            wrong.push((place, here));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// What is kept for the account whose session ended counts at the login screen, too.
