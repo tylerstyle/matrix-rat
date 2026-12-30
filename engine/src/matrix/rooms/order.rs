@@ -1,12 +1,14 @@
 //! What is written in a room goes out in the order it was written in, whatever each piece needs
 //! on its way into the send queue: at a stand-in server that notes what comes when.
 
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use matrix_sdk::send_queue::{LocalEchoContent, SendQueueRoomError};
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, broadcast};
 
 use super::tests::{fake_client_with_cache, live_timelines_of, timeline_where};
 use crate::format::Outgoing;
@@ -64,6 +66,8 @@ struct Stage {
     taken: Arc<Mutex<Vec<String>>>,
     /// Each lets the server answer one message that has [`HELD_BACK`] in it.
     permits: Arc<Semaphore>,
+    /// What the send queue of the SDK could not do.
+    errors: broadcast::Receiver<SendQueueRoomError>,
 }
 
 impl Stage {
@@ -156,6 +160,7 @@ impl Stage {
         }, "invite": { ASKED: fake::invited(false) } });
         let server = fake::Server::answering(rooms, Box::new(answer)).await;
         let client = signs_in(&server).await;
+        let errors = client.send_queue().subscribe_errors();
         let (timelines, events, watches) =
             live_timelines_of(client, &crate::matrix::left::LeftRooms::default());
         Self {
@@ -165,6 +170,7 @@ impl Stage {
             _watches: watches,
             taken,
             permits,
+            errors,
         }
     }
 
@@ -218,13 +224,73 @@ impl Stage {
                 }
             }
             for request in self.server.requests() {
-                eprintln!("{} {} {}", request.method, request.path, request.query);
+                let (method, path) = (request.method, request.path);
+                eprintln!(
+                    "{:?} ago: {method} {path} {}",
+                    request.at.elapsed(),
+                    request.query
+                );
             }
-            panic!("not all went out, only {came} of {n}: {why:?}");
+            let how_far = self.how_far().await;
+            panic!("not all went out, only {came} of {n}: {why:?}\n{how_far}");
         }
         let taken = self.taken.lock().unwrap();
         let parsed = taken.iter().map(|body| serde_json::from_str(body).unwrap());
         parsed.collect()
+    }
+
+    /// How far everything is that is to be sent, and when it last went on: whether the sending is
+    /// slow or stands still, and at what.
+    async fn how_far(&mut self) -> String {
+        let requests = self.server.requests();
+        let is_sending =
+            |it: &&fake::Request| it.path.ends_with("/upload") || it.path.contains("/send/");
+        let steps: Vec<_> = requests.iter().filter(is_sending).collect();
+        let pauses = steps.windows(2).map(|two| two[1].at - two[0].at);
+        let (longest, last) = (pauses.max(), steps.last().map(|it| it.at.elapsed()));
+        let mut said = format!(
+            "{} files and messages came, the last {last:?} ago; the longest pause between two was \
+             {longest:?}",
+            steps.len()
+        );
+        for room in self.timelines.client.rooms() {
+            let queue = room.send_queue();
+            let works = if queue.is_enabled() { "on" } else { "off" };
+            let waiting = queue.subscribe();
+            let waiting = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+            let Ok(Ok((waiting, _))) = waiting else {
+                let _ = write!(said, "\n{}: the store does not answer", room.room_id());
+                continue;
+            };
+            let _ = write!(
+                said,
+                "\n{}: the send queue is {works}, {} in it",
+                room.room_id(),
+                waiting.len()
+            );
+            for echo in waiting {
+                let id = echo.transaction_id;
+                let came = steps.iter().find(|it| it.path.contains(id.as_str()));
+                let came = came.map(|it| it.at.elapsed());
+                let what = match echo.content {
+                    LocalEchoContent::Event {
+                        serialized_event,
+                        send_error,
+                        ..
+                    } => {
+                        let text = serialized_event.raw().0.json().get();
+                        format!("{text}, error: {send_error:?}")
+                    }
+                    LocalEchoContent::React { .. } => "a reaction".to_owned(),
+                    LocalEchoContent::Redaction { .. } => "a deletion".to_owned(),
+                };
+                let _ = write!(said, "\n  {id}, at the server {came:?} ago: {what}");
+            }
+        }
+        while let Ok(error) = self.errors.try_recv() {
+            let _ = write!(said, "\nthe send queue had an error: {error:?}");
+        }
+        said
     }
 
     /// The next answers on `n` texts and files: the number, and why it was not sent.

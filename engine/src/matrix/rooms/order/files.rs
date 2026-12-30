@@ -443,7 +443,7 @@ impl Stage {
         self.timelines.lanes.empty().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         let taken = self.took(n).await;
-        assert_eq!(taken.len(), n);
+        assert_eq!(taken.len(), n, "{taken:?}");
         taken
     }
 }
