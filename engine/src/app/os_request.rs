@@ -75,10 +75,10 @@ pub enum OsRequest {
     ApplyUpdate,
     /// The browser's: decode compressed message image bytes off wasm linear memory via
     /// `createImageBitmap`, scaled to fit `target`; answered with
-    /// [`App::on_browser_image_decoded`]. `original` carries the header-parsed dimensions
-    /// so browsers lacking `ImageBitmapOptions` resize support (Safari < 17) can enforce a
-    /// safe unresized pixel cap before decoding. When `anim_id` is `Some(aid)`, the
-    /// compressed `Blob` is also kept in the JS animation store (outside wasm memory)
+    /// [`App::on_browser_image_decoded`](super::App::on_browser_image_decoded). `original` carries
+    /// the header-parsed dimensions so browsers lacking `ImageBitmapOptions` resize support (Safari
+    /// < 17) can enforce a safe unresized pixel cap before decoding. When `anim_id` is `Some(aid)`,
+    /// the compressed `Blob` is also kept in the JS animation store (outside wasm memory)
     /// under the stable per-key `aid` (independent of the still bitmap `id`).
     /// The terminal never gets it.
     DecodeImage {
@@ -99,7 +99,8 @@ pub enum OsRequest {
     },
     /// The browser's: decode and downscale an oversized (`> 512×512`) fallback avatar off
     /// wasm linear memory via `createImageBitmap` + offscreen `<canvas>`; answered with
-    /// [`App::on_browser_avatar_scaled`]. The terminal never gets it.
+    /// [`App::on_browser_avatar_scaled`](super::App::on_browser_avatar_scaled). The terminal never
+    /// gets it.
     DownscaleAvatar {
         id: u64,
         bytes: Vec<u8>,
@@ -110,8 +111,9 @@ pub enum OsRequest {
         crop: bool,
     },
     /// The browser's: sample a small RGBA buffer (`max` ceiling) from a decoded
-    /// `ImageBitmap` for half-block rendering; answered with [`App::on_browser_image_rgba`].
-    /// The terminal never gets it.
+    /// `ImageBitmap` for half-block rendering; answered with
+    /// [`App::on_browser_image_rgba`](super::App::on_browser_image_rgba). The terminal never gets
+    /// it.
     SampleBitmapRgba { id: u64, max: (u32, u32) },
     /// The browser's: `.close()` and drop decoded `ImageBitmap`s that were evicted,
     /// replaced, closed, or cleared. The terminal never gets it.
@@ -129,8 +131,8 @@ pub enum OsRequest {
     ReleaseAudio,
     /// The browser's: play `bytes` (a `Blob` of type `mime`; empty: the browser looks) as
     /// sound `id`, in place of any other. What the element does comes back through
-    /// [`App::on_audio`]. `voice`: a voice message, for the lock screen's generic words.
-    /// The terminal never gets it.
+    /// [`App::on_audio`](super::App::on_audio). `voice`: a voice message, for the lock screen's
+    /// generic words. The terminal never gets it.
     PlayAudio {
         id: u64,
         bytes: Vec<u8>,
@@ -163,7 +165,7 @@ pub enum OsRequest {
     ReleaseVideo,
     /// The browser's: load `content` into the `<video>` overlay as a `Blob` of static type
     /// `mime` (empty: let the browser probe) for attempt `id` and start playback. Outcomes
-    /// come back through [`App::on_video`]. The terminal never gets it.
+    /// come back through [`App::on_video`](super::App::on_video). The terminal never gets it.
     PlayVideo {
         id: u64,
         content: crate::files::Content,
@@ -180,7 +182,7 @@ pub enum OsRequest {
     CloseVideo,
     /// The browser's: ask for the microphone (only on user action, when the opt-in
     /// setting is on) and record WebM/Opus as recording `id` within `limits`. Answers go
-    /// through [`App::on_recording`]. The terminal never gets it.
+    /// through [`App::on_recording`](super::App::on_recording). The terminal never gets it.
     StartRecording {
         id: u64,
         limits: crate::audio::record::Limits,
@@ -195,8 +197,9 @@ pub enum OsRequest {
 
 impl OsRequest {
     /// Whether the shell still does it where the session ended before it came to it
-    /// ([`App::forget_os_requests`]). What the user asked to have, and what takes something
-    /// down, is done; what would begin something of a session that is over is not.
+    /// ([`App::forget_os_requests`](super::App::forget_os_requests)). What the user asked to have,
+    /// and what takes something down, is done; what would begin something of a session that is over
+    /// is not.
     pub(super) fn outlives_the_session(&self) -> bool {
         match self {
             // The user asked to have it, and it is whole without the session. A recovery key

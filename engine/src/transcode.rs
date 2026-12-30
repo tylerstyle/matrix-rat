@@ -26,7 +26,7 @@
 //!
 //! What is looked at, ffmpeg's arguments, its progress lines and what the app and the
 //! job tell each other are here; finding ffmpeg is in [`find`], the temporary file and the
-//! job itself are in [`run`].
+//! job itself are in [`run`](mod@run).
 
 #[cfg(not(target_family = "wasm"))]
 mod find;
@@ -395,7 +395,7 @@ pub struct Converted {
 /// A converted video in a file of its own: under the name the room sees, alone in a
 /// private folder (`video-<random>`) of the profile's folder for videos (with its data,
 /// on disk), owner-only; the file and its folder are gone when this is dropped (made
-/// and removed in [`run`]).
+/// and removed in [`run()`]).
 #[cfg_attr(
     target_family = "wasm",
     expect(

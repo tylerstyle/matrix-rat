@@ -2673,9 +2673,9 @@ fn emit_session_started(
     let _ = events.send(MatrixEvent::Sync(SyncStatus::Connecting));
 }
 
-/// The answer a piece of work owes the UI, given once: by [`Self::give`], or, if the
-/// work ends without it (the session stopped it, or it was dropped), the one it was
-/// made with. So a message or a file whose task is stopped half-way is still answered
+/// The answer a piece of work owes the UI, given once, as it ends: the one last named with
+/// [`Self::owe`], or, if none was (the session stopped the work, or it was dropped), the one
+/// it was made with. So a message or a file whose task is stopped half-way is still answered
 /// as not sent, and its text goes back to its conversation instead of waiting for an
 /// answer that never comes. The channel counts the answers owed, so that a crash is
 /// told only after those of the work it stopped ([`MatrixEventTx::answers_owed`]).

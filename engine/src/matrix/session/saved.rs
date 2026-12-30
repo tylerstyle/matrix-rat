@@ -51,7 +51,7 @@ pub(super) struct Saved {
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) gives_drafts: bool,
     /// When it was set aside, in milliseconds since 1970: later than any other here
-    /// ([`super::set_aside::date_aside`]). None if an older build did it.
+    /// (`set_aside::date_aside`). None if an older build did it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) set_aside_at: Option<u64>,
 }
@@ -232,7 +232,7 @@ pub(super) fn remove_halves(_: &OnDisk, path: &Path) {
     crate::storage::remove_written_halves(path);
 }
 
-/// matrix-rat's own mark of the form the profile is kept in ([`format`]).
+/// matrix-rat's own mark of the form the profile is kept in ([`format`](mod@crate::format)).
 pub(super) fn format_file(paths: &Paths) -> PathBuf {
     paths.data_dir.join("format")
 }

@@ -1,7 +1,7 @@
 //! What `serve` can ask of the worker, and what the worker tells it: each request has a number,
 //! which its answer quotes. Neither shows a room, a text or a reason in `Debug`.
 //!
-//! How a request is carried out is in the [`Agent`] and in the files beside this one.
+//! How a request is carried out is in the [`Agent`](super::Agent) and in the files beside this one.
 
 use anyhow::Result;
 
@@ -12,7 +12,7 @@ use crate::agent::retry::RetryKey;
 use crate::logsafe;
 
 /// What `serve` asks for. A `key`: the client may ask for the same again, and it is to be
-/// in the room once ([`number`]).
+/// in the room once ([`number`](super::number)).
 pub enum AgentCmd {
     /// Send a text to a joined room, without the send queue: the answer
     /// ([`AgentEvent::Sent`]) says whether the server has it.
@@ -196,8 +196,8 @@ pub enum AgentEvent {
         request: u64,
         result: Result<Page, String>,
     },
-    /// The newest messages of a watched room (at most [`WATCH_TAIL`]), oldest first:
-    /// sent once when the watch begins and again whenever its timeline changes.
+    /// The newest messages of a watched room (at most [`WATCH_TAIL`](super::watching::WATCH_TAIL)),
+    /// oldest first: sent once when the watch begins and again whenever its timeline changes.
     Watched { room_id: String, messages: Vec<Msg> },
     /// The room is not watched (any more); the reason is for the caller.
     WatchEnded { room_id: String, reason: String },
@@ -212,7 +212,7 @@ pub enum AgentEvent {
         result: Result<Box<Found>, String>,
     },
     /// Outcome of [`AgentCmd::Fetch`]: the file, decrypted and checked, of at most
-    /// [`proto::MAX_FILE`] bytes.
+    /// [`proto::MAX_FILE`](crate::agent::proto::MAX_FILE) bytes.
     Fetched {
         request: u64,
         result: Result<Vec<u8>, String>,

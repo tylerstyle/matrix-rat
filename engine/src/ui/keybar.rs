@@ -192,7 +192,7 @@ impl Sizing {
     }
 }
 
-/// The shrink cascade, tried in this order until the bar fits (see [`layout_keys`]).
+/// The shrink cascade, tried in this order until the bar fits (see [`layout_keys_with_record`]).
 const SHRINK_STEPS: [fn(&mut Sizing); 15] = [
     |s| {
         s.group_gap = 1;
@@ -231,6 +231,25 @@ fn sizing(avail: usize) -> Sizing {
     s
 }
 
+/// [`layout_keys_with_record`], without the chip of a voice recording.
+#[cfg(test)]
+fn layout_keys(
+    area: Rect,
+    paste_enabled: bool,
+    theme: &Theme,
+    latch: crate::keybar::ModifierLatch,
+) -> Vec<PlacedKey> {
+    layout_keys_with_record(area, paste_enabled, None, theme, latch)
+}
+
+/// Optional state of the opt-in voice-recording key bar chip (`None` when the browser's
+/// `"Record voice messages"` setting is off and no recording runs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordChip {
+    recording: bool,
+    interactive: bool,
+}
+
 /// Computes horizontal placement for all visible keys inside `area` (`width` columns).
 ///
 /// The layout and shrink cascade always assume `Paste` is present so keys never shift
@@ -261,24 +280,6 @@ fn sizing(avail: usize) -> Sizing {
 /// 15. Drop `↵` (`< 15` cols; the arrows stay).
 ///
 /// `Paste`/`Pst` sits flush at the right edge when present.
-#[cfg(test)]
-fn layout_keys(
-    area: Rect,
-    paste_enabled: bool,
-    theme: &Theme,
-    latch: crate::keybar::ModifierLatch,
-) -> Vec<PlacedKey> {
-    layout_keys_with_record(area, paste_enabled, None, theme, latch)
-}
-
-/// Optional state of the opt-in voice-recording key bar chip (`None` when the browser's
-/// `"Record voice messages"` setting is off and no recording runs).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RecordChip {
-    recording: bool,
-    interactive: bool,
-}
-
 fn layout_keys_with_record(
     area: Rect,
     paste_enabled: bool,

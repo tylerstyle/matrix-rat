@@ -12,11 +12,11 @@ use crate::app::{App, ComposeMode};
 use crate::matrix::below_stored;
 use crate::time::Instant;
 
-/// So long after the last change in the shell's own text field ([`InputEvent::Edit`]) a stored
-/// draft stays away from what is written there ([`App::draft_told`]). A phone's keyboard
-/// corrects a word by its place in the text, which it knows from a moment before: a text put
-/// above just then would be written over. Longer than anybody pauses between two keys, and
-/// shorter than [`super::IDLE`].
+/// So long after the last change in the shell's own text field
+/// ([`InputEvent::Edit`](crate::input::InputEvent::Edit)) a stored draft stays away from what is
+/// written there ([`App::draft_told`]). A phone's keyboard corrects a word by its place in the
+/// text, which it knows from a moment before: a text put above just then would be written over.
+/// Longer than anybody pauses between two keys, and shorter than [`super::IDLE`].
 const TYPING_PAUSE: Duration = Duration::from_millis(700);
 
 impl Drafts {

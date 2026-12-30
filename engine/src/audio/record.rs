@@ -23,7 +23,7 @@
 //! Neither program outlives the app: see `crate::child`.
 //!
 //! What is asked and told, and the counting of the sound, are here; running the two
-//! programs is in [`run`].
+//! programs is in [`run`](mod@run).
 
 #[cfg(not(target_family = "wasm"))]
 mod run;

@@ -274,8 +274,8 @@ impl AttachState {
         self.sweep_with(None);
     }
 
-    /// Like [`Self::forget_room`], preserving temporary files/voice notes still waiting in
-    /// other rooms' deferred sends (`uploads N3`).
+    /// Drops what waits in a room and its threads: the room is gone. Temporary files and voice
+    /// notes that still wait in other rooms' deferred sends stay (`uploads N3`).
     pub(super) fn forget_room_with(
         &mut self,
         room_id: &str,

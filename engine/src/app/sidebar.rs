@@ -37,7 +37,7 @@ pub struct SidebarState {
     pub filter_active: bool,
     /// Whether the room filter was opened to type into (`Action::FocusRoomFilter`, a click on
     /// it) and nothing was typed there since. After that its text says whether the keys are
-    /// the filter's or the list's ([`TextPlace::RoomList`]).
+    /// the filter's or the list's ([`TextPlace::RoomList`](super::TextPlace::RoomList)).
     pub filter_opened: bool,
     /// Session-only quick filter: only show unread rooms (plus the open room).
     pub unread_only: bool,

@@ -30,7 +30,7 @@ const TRANSFER_CEILING: Duration = SAVE_CEILING;
 
 /// What counts as progress: this much since the last time it was counted. A server that
 /// sends a byte now and then, or empty pieces, holds a download no longer than one that
-/// sends nothing; any real connection, however slow, brings this much in [`IDLE`].
+/// sends nothing; any real connection, however slow, brings this much in [`IDLE`](super::IDLE).
 const PROGRESS: u64 = 4 * 1024;
 
 /// Buffer capacity past which [`grow_bounded`] switches from doubling to fixed linear
@@ -42,7 +42,7 @@ const LINEAR_GROW_THRESHOLD: usize = 16 * 1024 * 1024;
 
 const LINEAR_GROW_STEP: usize = 8 * 1024 * 1024;
 
-/// When a download that is still coming is given up: [`IDLE`] (or a test's own) after
+/// When a download that is still coming is given up: [`IDLE`](super::IDLE) (or a test's own) after
 /// it last made progress, which is [`PROGRESS`] bytes since the time before.
 pub(super) struct Progress {
     idle: Duration,
@@ -118,12 +118,7 @@ impl Refused {
     }
 }
 
-/// Reads the body of `url` into memory, but never more than `limit` bytes: a larger
-/// `Content-Length` is refused before the body is read, and a body that turns out
-/// longer is dropped as soon as it passes the limit. `Ok(None)`: the server does not
-/// know this address (an older server without authenticated media). Given up after
-/// [`IDLE`] without a byte; what it may take in all is the caller's budget. (The app
-/// reaches it through [`get_within`], which says how long a download may stall.)
+/// [`bounded_get_idle`] with [`IDLE`](super::IDLE).
 #[cfg(test)]
 async fn bounded_get(
     client: &Client,
@@ -135,7 +130,12 @@ async fn bounded_get(
     bounded_get_idle(client, url, authenticated, limit, size_hint, IDLE).await
 }
 
-/// [`bounded_get`], given up after `idle` without a byte.
+/// Reads the body of `url` into memory, but never more than `limit` bytes: a larger
+/// `Content-Length` is refused before the body is read, and a body that turns out
+/// longer is dropped as soon as it passes the limit. `Ok(None)`: the server does not
+/// know this address (an older server without authenticated media). Given up after
+/// `idle` without a byte; what it may take in all is the caller's budget. (The app
+/// reaches it through [`get_within`], which says how long a download may stall.)
 #[cfg(not(target_family = "wasm"))]
 pub(super) async fn bounded_get_idle(
     client: &Client,
@@ -169,7 +169,7 @@ pub(super) fn download_failed(err: reqwest::Error) -> Refused {
 
 /// The answer to a download of `url`, its body not read yet: refused if it says it is
 /// longer than `limit`, `Ok(None)` if the server does not know the address (see
-/// [`bounded_get`]), given up after `idle` without an answer.
+/// [`bounded_get_idle`]), given up after `idle` without an answer.
 #[cfg(not(target_family = "wasm"))]
 pub(super) async fn open_get(
     client: &Client,
@@ -222,7 +222,7 @@ pub(super) async fn open_get(
     Ok(Some(response))
 }
 
-/// A download that went [`IDLE`] without progress.
+/// A download that went [`IDLE`](super::IDLE) without progress.
 pub(super) fn stalled() -> Refused {
     tracing::debug!("media download stalled");
     Refused::Failed
