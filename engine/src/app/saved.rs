@@ -806,8 +806,11 @@ impl App {
     /// where it is known and may be shown. The notification knows its message: a
     /// click on it goes there.
     fn notify_reminder(&mut self, item: &SavedItem, details: Option<&SavedDetails>) {
-        // Do not disturb may have been turned on while the text was waited for.
-        if !self.reminders_notify() {
+        // While the text was waited for, do not disturb may have been turned on, and the
+        // reminder set to another time or taken away.
+        let kept = self.bookmarks.store.get(&item.room_id, &item.event_id);
+        let holds = kept.is_some_and(|kept| !kept.done && kept.remind_at == item.remind_at);
+        if !holds || !self.reminders_notify() {
             return;
         }
         let room = match self.saved_room_label(&item.room_id) {
@@ -1555,6 +1558,41 @@ mod tests {
         app.do_not_disturb = true;
         answer(&mut app, asked[0].0, vec![text_of("$e1", "Bob", "text")]);
         assert!(app.bookmarks.notices.is_empty());
+    }
+
+    /// The status line and the list of saved messages tell of it at once, so it can be dealt
+    /// with before the notification is out.
+    #[test]
+    fn a_reminder_dealt_with_while_its_text_is_awaited_is_not_notified_of() {
+        type Deals = fn(&mut SavedStore);
+        let due = friday().timestamp().as_second() + 3600;
+        let deals: [(&str, Deals); 3] = [
+            ("removed", |store| {
+                store.remove(ROOM, "$e1");
+            }),
+            ("set to another time", |store| {
+                store.set_reminder(ROOM, "$e1", Some(friday().timestamp().as_second() + 7200));
+            }),
+            ("done", |store| {
+                store.visited(ROOM, "$e1", friday().timestamp().as_second() + 3600);
+            }),
+        ];
+        for (what, deal) in deals {
+            for comes in [true, false] {
+                let (mut app, _terminal, mut commands) = with_reminder();
+                later(&mut app, 3600);
+                app.saved_tick(TEXT_WAIT);
+                let asked = fetches(&mut commands);
+                assert_eq!(app.bookmarks.store.due(due).count(), 1);
+                deal(&mut app.bookmarks.store);
+                assert_eq!(app.bookmarks.store.due(due).count(), 0, "{what}");
+                if comes {
+                    answer(&mut app, asked[0].0, vec![text_of("$e1", "Bob", "text")]);
+                }
+                app.saved_tick(Duration::ZERO);
+                assert!(app.bookmarks.notices.is_empty(), "{what}, text: {comes}");
+            }
+        }
     }
 
     #[test]
