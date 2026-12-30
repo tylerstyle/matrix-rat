@@ -573,13 +573,40 @@ impl BigUploads {
             .any(|file| voice.matches_source(&file.chosen.source))
     }
 
+    /// The small files that wait behind a large one, each with its conversation.
+    pub(super) fn behind(&self) -> impl Iterator<Item = (&Scope, &Chosen)> {
+        self.deferred.iter().flat_map(|send| {
+            let files = send.files.iter();
+            files.map(|file| (&send.scope, &file.chosen))
+        })
+    }
+
+    /// Whether those of `send` do.
+    pub(super) fn is_behind(&self, send: u64) -> bool {
+        self.deferred.iter().any(|waits| waits.send_id == send)
+    }
+
+    /// The large files that are on their way or wait to be tried again. Not one that was cancelled.
+    fn not_cancelled(&self) -> impl Iterator<Item = &BigUpload> {
+        let all = self.list.iter();
+        all.filter(|upload| upload.phase != Phase::Cancelling)
+    }
+
+    /// The room of each of these.
+    pub(super) fn rooms_of_large(&self) -> impl Iterator<Item = &str> {
+        self.not_cancelled().map(|upload| upload.scope.0.as_str())
+    }
+
+    /// Whether `upload` is one of these.
+    pub(super) fn is_on_its_way(&self, upload: u64) -> bool {
+        self.not_cancelled().any(|it| it.id == upload)
+    }
+
     /// Some upload to room `room_id` is on its way or waits to be tried again: the room
     /// stays listed, where its stand-in and its bar lead. A cancelled one does not
     /// count: it is no longer shown.
     pub(super) fn in_room(&self, room_id: &str) -> bool {
-        self.list
-            .iter()
-            .any(|upload| upload.scope.0 == room_id && upload.phase != Phase::Cancelling)
+        self.rooms_of_large().any(|room| room == room_id)
             || self.deferred.iter().any(|d| d.scope.0 == room_id)
             || self.read_now.iter().any(|send| send.scope.0 == room_id)
     }
@@ -1189,7 +1216,10 @@ impl App {
             };
             let hand = Hand::Big(upload.id);
             let finished_id = upload.id;
-            self.big_uploads.list.remove(at);
+            let room = self.big_uploads.list.remove(at).scope.0;
+            if update.state != (BigUploadState::Cancelled { sent: false }) {
+                self.queued.went_over(&room);
+            }
             if update.state == (BigUploadState::Cancelled { sent: true }) {
                 self.draft_queued(hand);
                 self.show_toast(said);
@@ -1213,6 +1243,7 @@ impl App {
             // caption is no draft any more.
             BigUploadState::Sent => {
                 let upload = self.big_uploads.list.remove(at);
+                self.queued.went_over(&upload.scope.0);
                 self.draft_queued(Hand::Big(upload.id));
                 finished_id = Some(upload.id);
             }

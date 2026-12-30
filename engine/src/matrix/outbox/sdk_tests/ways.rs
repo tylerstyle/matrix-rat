@@ -58,7 +58,7 @@ enum Goes {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::matrix) enum Knows {
     /// The app, which keeps its text or its files until it hears that it is queued
-    /// (`App::has_unsent`).
+    /// (`App::not_sent_in`).
     App,
     /// The worker alone (`Timelines::alone_waits`).
     Worker,

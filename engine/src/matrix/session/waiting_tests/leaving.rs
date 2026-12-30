@@ -3,6 +3,9 @@
 
 use super::drafts::has_begun_three;
 use super::*;
+use crate::app::question::About;
+use crate::files::{Picked, Source};
+use crate::manage::Confirm;
 
 /// The version of [`ROOM`] before it was replaced.
 const OLD: &str = "!older:localhost";
@@ -113,6 +116,47 @@ async fn whoever_leaves_a_room_reads_what_waits_there_until_it_is_sent() {
         "{words}"
     );
     assert!(!words.contains("lost"), "{words}");
+    alice.quits().await;
+}
+
+/// Two files are sent without a connection, and the user asks to leave right after. Whatever the
+/// worker is at, reading them, writing them into the send queue or telling of that, the question
+/// says that something is lost; in the end, what. Once they are sent, nothing is.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_on_their_way_are_named_at_every_moment_until_they_are_sent() {
+    let stage = Stage::new("leaving-files").await;
+    let mut alice = Person::starts(&stage.root);
+    alice.logs_in(&stage.server).await;
+    alice.opens(ROOM);
+    stage.connected(false);
+    let file = |name: &str| {
+        Picked::Read(Source::Bytes {
+            name: name.to_owned(),
+            mime: "text/plain".to_owned(),
+            data: b"to the left"[..].into(),
+            video: None,
+            small: None,
+        })
+    };
+    alice.app.on_files(vec![file("way.txt"), file("back.txt")]);
+    assert_eq!(alice.app.attachments().len(), 2);
+    alice.writes("look");
+    assert!(alice.app.attachments().is_empty());
+
+    alice.app.perform(Action::LeaveRoom);
+    let is_told = |app: &App| {
+        let lost = app.leaving_loses();
+        let lost = lost.expect("something is lost with the room");
+        lost == "2 messages not sent yet are lost"
+    };
+    alice.app.set_window_asks(Some(About::Row(Confirm::Leave)));
+    alice.until("both to be in the queue", is_told).await;
+
+    stage.connected(true);
+    alice.worker.send(MatrixCmd::NudgeSync);
+    let sent = |_: &App| stage.has("way.txt") && stage.has("back.txt");
+    alice.until("both to go out", sent).await;
+    alice.reads(None).await;
     alice.quits().await;
 }
 
