@@ -782,10 +782,12 @@ async fn send_queued(client: Client, wake: Arc<Notify>, bound: Duration) {
 }
 
 impl Verifier {
-    pub fn start(
+    /// `door` is the session's.
+    pub(super) fn start(
         client: &Client,
         crypto: &CryptoHandle,
         events: crate::matrix::MatrixEventTx,
+        door: Door,
     ) -> Self {
         let (tx, incoming) = unbounded_channel();
         let to_device = tx.clone();
@@ -882,7 +884,7 @@ impl Verifier {
         let own_keys = own_keys::Found::new(refresh.clone(), wake.clone());
         let mut tasks = JoinSet::new();
         {
-            let client = client.clone();
+            let (client, door) = (client.clone(), door.clone());
             let events = events.clone();
             let refresh = refresh.clone();
             let askable = askable.clone();
@@ -893,6 +895,7 @@ impl Verifier {
                     move || {
                         watch_security(
                             client.clone(),
+                            door.clone(),
                             events.clone(),
                             refresh.clone(),
                             askable.clone(),
@@ -934,7 +937,7 @@ impl Verifier {
             looks: Looks::default(),
             elsewhere,
             direct_chats: DirectChats::default(),
-            door: Door::default(),
+            door,
             handlers: vec![from_device, in_room, steps, secrets, undecrypted],
             next_flow: 0,
             running: None,
@@ -956,11 +959,6 @@ impl Verifier {
     /// With what the whole session changes its direct chats by.
     pub(super) fn with_direct_chats(mut self, direct_chats: DirectChats) -> Self {
         self.direct_chats = direct_chats;
-        self
-    }
-
-    pub(super) fn with_door(mut self, door: Door) -> Self {
-        self.door = door;
         self
     }
 
@@ -1089,7 +1087,8 @@ impl Verifier {
 
     /// Hands the SDK the request `incoming`, which it did not take in when the sync brought
     /// it: it could not be read then, or the sender's device was not known. In that case
-    /// their keys are fetched first, also where there is no message to hand over.
+    /// their keys are fetched first, also where there is no message to hand over. What the write
+    /// fence cuts short is fetched after it: the request may still wait for its answer.
     ///
     /// One look per person at a time, which goes by their last request: the SDK ends both
     /// when it is told of two. And not at more than a few people at once.
@@ -1098,7 +1097,7 @@ impl Verifier {
             return;
         };
         let (client, crypto) = (self.client.clone(), self.crypto.clone());
-        let requests = self.requests.clone();
+        let (requests, door) = (self.requests.clone(), self.door.clone());
         self.spawn(async move {
             let sender = &look.sender;
             let Some((mut flow_id, mut event)) = look.last() else {
@@ -1114,19 +1113,9 @@ impl Verifier {
                 .is_none()
             {
                 tracing::info!(own, "verification request from an unknown device");
-                let fetched = keys.request_user_identity(sender);
-                match rt::timeout(requests::STEP, fetched).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(err)) => tracing::warn!(
-                        own,
-                        why = %crate::logsafe::kind(&err),
-                        "could not fetch the sender's keys"
-                    ),
-                    Err(_) => tracing::warn!(
-                        own,
-                        why = %crate::logsafe::TIMED_OUT,
-                        "could not fetch the sender's keys"
-                    ),
+                let fetched = door.ask_for_identity_whenever(&client, sender, requests::STEP);
+                if let Err(unsaid) = fetched.await {
+                    tracing::warn!(own, why = %unsaid.why(), "could not fetch the sender's keys");
                 }
                 let Some(last) = look.last() else {
                     return;
@@ -1199,10 +1188,10 @@ impl Verifier {
             VerifyCmd::SetUp { password } => {
                 let client = self.client.clone();
                 let events = self.events.clone();
-                let refresh = self.refresh.clone();
+                let (refresh, door) = (self.refresh.clone(), self.door.clone());
                 self.spawn(async move {
-                    let making = own_identity_there(&client, password);
-                    set_up(events, refresh, making, refresh_own_keys(&client)).await;
+                    let making = own_identity_there(&client, &door, password);
+                    set_up(events, refresh, making, refresh_own_keys(&client, &door)).await;
                 });
             }
         }
@@ -1434,8 +1423,15 @@ pub(super) async fn set_up_cross_signing(
     password: Option<Secret>,
 ) -> SetUpOutcome {
     let (events, mut told) = crate::matrix::matrix_event_channel();
-    let making = own_identity_there(client, password);
-    set_up(events, Arc::default(), making, refresh_own_keys(client)).await;
+    let door = Door::default();
+    let making = own_identity_there(client, &door, password);
+    set_up(
+        events,
+        Arc::default(),
+        making,
+        refresh_own_keys(client, &door),
+    )
+    .await;
     match told.try_recv() {
         Ok(MatrixEvent::CrossSigningSetUp(outcome)) => outcome,
         other => panic!("not told: {other:?}"),
@@ -1445,7 +1441,11 @@ pub(super) async fn set_up_cross_signing(
 /// Creates the account's cross-signing identity unless it has one ([`publish`]). Servers that
 /// follow MSC3967 allow the first upload without a password; others ask for it, or for an
 /// approval on the account's web page.
-async fn own_identity_there(client: &Client, password: Option<Secret>) -> SetUpOutcome {
+async fn own_identity_there(
+    client: &Client,
+    door: &Door,
+    password: Option<Secret>,
+) -> SetUpOutcome {
     let failed =
         |err: matrix_sdk::Error| SetUpOutcome::Failed(could_not("set up encryption", &err));
     let Some(user_id) = client.user_id() else {
@@ -1453,8 +1453,8 @@ async fn own_identity_there(client: &Client, password: Option<Secret>) -> SetUpO
     };
     let there = match &password {
         // Nothing more to ask, the first time: the SDK looks itself whether there is one.
-        None => made_here(client).await,
-        Some(_) => on_server(client, user_id).await.map(Some),
+        None => made_here(client, door).await,
+        Some(_) => on_server(client, door, user_id).await.map(Some),
     };
     let asked = match there {
         Ok(None) => false,
@@ -1520,10 +1520,10 @@ pub const SET_UP_ELSEWHERE: &str = "Verify this device with your other app: it h
 
 /// Asks the server about the identity that was made here, if it is not known to have reached
 /// it. `None`: it is, or none was made here.
-async fn made_here(client: &Client) -> matrix_sdk::Result<Option<OnServer>> {
+async fn made_here(client: &Client, door: &Door) -> matrix_sdk::Result<Option<OnServer>> {
     match client.user_id() {
         Some(user_id) if identity_unpublished(client).await => {
-            on_server(client, user_id).await.map(Some)
+            on_server(client, door, user_id).await.map(Some)
         }
         _ => Ok(None),
     }
@@ -1532,7 +1532,11 @@ async fn made_here(client: &Client) -> matrix_sdk::Result<Option<OnServer>> {
 /// Asks the server for the account's identity, also before one is uploaded: never over another
 /// one, nor while it does not answer. Told apart by the key: that there is one does not say
 /// whose it is.
-pub(super) async fn on_server(client: &Client, user_id: &UserId) -> matrix_sdk::Result<OnServer> {
+pub(super) async fn on_server(
+    client: &Client,
+    door: &Door,
+    user_id: &UserId,
+) -> matrix_sdk::Result<OnServer> {
     let Some(theirs) = published_master_key(client, user_id).await? else {
         return Ok(OnServer::Nothing);
     };
@@ -1545,7 +1549,7 @@ pub(super) async fn on_server(client: &Client, user_id: &UserId) -> matrix_sdk::
         identity_is_out(client).await;
         return Ok(OnServer::Ours);
     }
-    refresh_own_keys(client).await;
+    refresh_own_keys(client, door).await;
     Ok(OnServer::Another)
 }
 
@@ -1567,12 +1571,15 @@ async fn identity_unpublished(client: &Client) -> bool {
 
 /// Fetches this account's devices and identity from the server now. New signatures on
 /// our own device otherwise only show up when the server next mentions a change, which
-/// can take a minute while nothing else happens.
-async fn refresh_own_keys(client: &Client) {
+/// can take a minute while nothing else happens. While another page has the stores, this waits
+/// until they are ours again.
+async fn refresh_own_keys(client: &Client, door: &Door) {
     if let Some(user_id) = client.user_id()
-        && let Err(err) = client.encryption().request_user_identity(user_id).await
+        && let Err(unsaid) = door
+            .ask_for_identity_whenever(client, user_id, BOTH_TRIES)
+            .await
     {
-        tracing::warn!(why = %crate::logsafe::kind(&err), "could not fetch our own keys");
+        tracing::warn!(why = %unsaid.why(), "could not fetch our own keys");
     }
 }
 
@@ -1629,12 +1636,12 @@ const SIGNED_WITHIN: Duration = Duration::from_secs(12);
 /// Waits for the signature that makes this device verified ([`SIGNED_WITHIN`]), as long as the
 /// identity stays the confirmed one. The server is asked again and again: the signature
 /// otherwise shows up when it next mentions a change.
-async fn signed_in_time(client: &Client) -> Signature {
+async fn signed_in_time(client: &Client, door: &Door) -> Signature {
     let asking = async {
         for delay in [300, 700, 1000, 2000, 3000, 4000] {
             rt::sleep(Duration::from_millis(delay)).await;
             if own_signature(client).await == Signature::Missing {
-                refresh_own_keys(client).await;
+                refresh_own_keys(client, door).await;
             }
             let signature = own_signature(client).await;
             if signature != Signature::Missing {
@@ -1659,7 +1666,7 @@ const ASK_FOR_SIGNATURE: [u64; 4] = if cfg!(test) {
 
 /// Goes on waiting for it while it can still come: until the last of [`ASK_FOR_SIGNATURE`]. A
 /// sync can bring it in between, and later than that the status says so ([`watch_security`]).
-async fn signed_at_last(client: &Client) -> Signature {
+async fn signed_at_last(client: &Client, door: &Door) -> Signature {
     let encryption = client.encryption();
     let mut states = verification_states(&encryption);
     for delay in ASK_FOR_SIGNATURE {
@@ -1675,7 +1682,7 @@ async fn signed_at_last(client: &Client) -> Signature {
                 () = &mut ask => break,
             }
         }
-        refresh_own_keys(client).await;
+        refresh_own_keys(client, door).await;
     }
     own_signature(client).await
 }
@@ -1932,7 +1939,8 @@ impl Flow {
             return Err(THIS_DEVICE_FIRST.to_owned());
         }
         // Before anybody is invited: whether there is something to verify at all.
-        let mut identity = unless_cancelled(answers, identity_of(client, user_id)).await??;
+        let mut identity =
+            unless_cancelled(answers, identity_of(client, &self.door, user_id)).await??;
         let (chat, made) = match client.get_dm_room(user_id) {
             Some(chat) => (chat, false),
             // Encrypted, marked as direct, and the other person is invited. Not given up
@@ -1955,20 +1963,20 @@ impl Flow {
             .await?
         {
             // Some time went by: they may have logged in only now.
-            identity = unless_cancelled(answers, identity_of(client, user_id)).await??;
+            identity =
+                unless_cancelled(answers, identity_of(client, &self.door, user_id)).await??;
         }
         unless_cancelled(answers, know_member(&chat, user_id, &self.door)).await?;
         self.show(VerifyStage::Waiting);
         // (If the chat was forgotten or unmarked meanwhile, the SDK starts another, without its
         // turn in `direct_chats`, but in the list that the server has.)
-        let what = "send the verification request";
         self.door
             .check_live(&chat)
-            .map_err(|blocked| format!("Could not {what}: {blocked}"))?;
+            .map_err(|blocked| format!("Could not {ASK}: {blocked}"))?;
         let methods = vec![VerificationMethod::SasV1];
         let asking = identity.request_verification_with_methods(methods);
         match self.door.send(super::manage::STEPS, asking).await {
-            Ok(asked) => asked.map_err(|err| could_not(what, &err)),
+            Ok(asked) => asked.map_err(|err| could_not(ASK, &err)),
             Err(given_up) => Err(given_up.in_words("the verification request was sent")),
         }
     }
@@ -2098,7 +2106,7 @@ impl Flow {
             request = new;
         }
         if self.last == Some(VerifyStage::Unsigned) {
-            match signed_at_last(&client).await {
+            match signed_at_last(&client, &self.door).await {
                 Signature::There => self.show(VerifyStage::Done),
                 Signature::Unconfirmed => self.show(VerifyStage::Unconfirmed),
                 Signature::Missing => {}
@@ -2481,7 +2489,7 @@ impl Flow {
             signature = own_signature(client).await;
             if signature == Signature::Missing {
                 self.show(VerifyStage::Saving);
-                signature = signed_in_time(client).await;
+                signature = signed_in_time(client, &self.door).await;
             }
         }
         if signature == Signature::Missing {
@@ -2514,7 +2522,7 @@ impl Flow {
             return;
         }
         self.show(VerifyStage::Saving);
-        let stage = if signature_arrived(client, user, &self.hurry).await {
+        let stage = if signature_arrived(client, &self.door, user, &self.hurry).await {
             super::identity::verified_here(client, user).await;
             VerifyStage::Done
         } else {
@@ -2691,13 +2699,12 @@ const STORED: Duration = Duration::from_secs(25);
 /// Asks the server for the identity of `user` until our signature is on it, for as long
 /// as [`STORED`]. This also teaches this device's own store that they are verified: the
 /// SDK goes by what the server answers here, too.
-async fn signature_arrived(client: &Client, user: &UserId, hurry: &Notify) -> bool {
-    let encryption = client.encryption();
+async fn signature_arrived(client: &Client, door: &Door, user: &UserId, hurry: &Notify) -> bool {
     let asking = async {
         for delay in [0, 200, 400, 800, 1600, 3000, 6000, 8000] {
             rt::sleep(Duration::from_millis(delay)).await;
-            let answer = rt::timeout(HURRY, encryption.request_user_identity(user)).await;
-            if matches!(answer, Ok(Ok(Some(them))) if them.is_verified()) {
+            let answer = door.ask_for_identity_whenever(client, user, HURRY).await;
+            if matches!(answer, Ok(Some(them)) if them.is_verified()) {
                 return true;
             }
             // The last nudge was for a step of the other side; the signature may have been
@@ -2814,17 +2821,23 @@ async fn unless_cancelled<T>(
     }
 }
 
+/// What the user wanted, for the words of why it came to nothing.
+const ASK: &str = "send the verification request";
+
 /// The cryptographic identity of another person as their server has it now, and with it
 /// their devices: the SDK drops the answer of a device it does not know without a word.
-async fn identity_of(client: &Client, user_id: &UserId) -> Result<UserIdentity, String> {
-    rt::timeout(
-        Duration::from_secs(15),
-        client.encryption().request_user_identity(user_id),
-    )
-    .await
-    .map_err(|_| "Looking up that user's encryption keys timed out.".to_owned())?
-    .map_err(|err| could_not("fetch that user's encryption keys", &err))?
-    .ok_or_else(|| {
+pub(super) async fn identity_of(
+    client: &Client,
+    door: &Door,
+    user_id: &UserId,
+) -> Result<UserIdentity, String> {
+    let asking = door.ask_for_identity(client, user_id, Duration::from_secs(15));
+    let identity = asking.await.map_err(|unsaid| match unsaid {
+        Unsaid::Blocked(blocked) => format!("Could not {ASK}: {blocked}"),
+        Unsaid::Late => "Looking up that user's encryption keys timed out.".to_owned(),
+        Unsaid::Failed(err) => could_not("fetch that user's encryption keys", &err),
+    })?;
+    identity.ok_or_else(|| {
         "That user has no encryption keys yet, so there is nothing to verify.".to_owned()
     })
 }
@@ -3013,6 +3026,7 @@ pub(super) fn recovery_states(
 /// Sends [`Security`] at the start and whenever it changes, for the whole session.
 async fn watch_security(
     client: Client,
+    door: Door,
     events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     askable: Arc<AtomicBool>,
@@ -3036,7 +3050,7 @@ async fn watch_security(
     let mut checks = IdentityChecks::default();
     let mut last = None;
     loop {
-        let mut now = security(&client, &user_id, &mut checks).await;
+        let mut now = security(&client, &door, &user_id, &mut checks).await;
         now.own_keys = own_keys.get();
         askable.store(can_ask_for_keys(&client).await, Ordering::Relaxed);
         if last != Some(now) {
@@ -3150,6 +3164,7 @@ async fn signed_device(client: &Client) -> DeviceTrust {
 /// this device has the signing keys of one, and is not signed by it.
 async fn known_identity(
     client: &Client,
+    door: &Door,
     user_id: &UserId,
     holds_keys: bool,
     checks: &mut IdentityChecks,
@@ -3174,8 +3189,12 @@ async fn known_identity(
             Identity::Present
         }
         Ok(None) if checks.confirmed_missing => Identity::Missing,
-        // Not known locally (yet): ask the server.
-        Ok(None) => match encryption.request_user_identity(user_id).await {
+        // Not known locally (yet): ask the server. (Behind the write fence that waits: nothing else
+        // comes after it that would have this looked at again.)
+        Ok(None) => match door
+            .ask_for_identity_whenever(client, user_id, BOTH_TRIES)
+            .await
+        {
             Ok(Some(_)) => Identity::Present,
             Ok(None) => {
                 checks.confirmed_missing = true;
@@ -3190,7 +3209,12 @@ async fn known_identity(
     }
 }
 
-async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks) -> Security {
+async fn security(
+    client: &Client,
+    door: &Door,
+    user_id: &UserId,
+    checks: &mut IdentityChecks,
+) -> Security {
     let encryption = client.encryption();
     let device = match encryption.get_own_device().await {
         Ok(Some(device)) if device.is_cross_signed_by_owner() => signed_device(client).await,
@@ -3214,7 +3238,7 @@ async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks
         DeviceTrust::Unverified | DeviceTrust::Unknown => signing_keys && !checks.published,
     };
     let made = if to_ask {
-        made_here(client).await
+        made_here(client, door).await
     } else {
         Ok(None)
     };
@@ -3244,7 +3268,7 @@ async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks
         Err(_) => Identity::Unknown,
         Ok(None) => {
             let holds_keys = signing_keys && device != DeviceTrust::Verified;
-            known_identity(client, user_id, holds_keys, checks).await
+            known_identity(client, door, user_id, holds_keys, checks).await
         }
     };
     let backup = match encryption.backups().state() {
@@ -3759,7 +3783,7 @@ pub(super) mod tests {
         assert!(request.is_done(), "the SDK calls the request done");
 
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        let mut verifier = Verifier::start(&two.client, &two.handle, tx);
+        let mut verifier = Verifier::start(&two.client, &two.handle, tx, Door::default());
         verifier.launch(Some(request), Target::User(them.to_owned()));
         let stage = next_update(&mut rx, "U").await.stage;
         assert!(matches!(stage, VerifyStage::Compare { .. }), "{stage:?}");
@@ -3782,7 +3806,7 @@ pub(super) mod tests {
         let request = encryption.get_verification_request(them, FLOW).await;
         let request = request.expect("the request");
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        let mut verifier = Verifier::start(&two.client, &two.handle, tx);
+        let mut verifier = Verifier::start(&two.client, &two.handle, tx, Door::default());
         verifier.launch(Some(request), Target::User(them.to_owned()));
         let stage = next_update(&mut rx, "U").await.stage;
         assert!(matches!(stage, VerifyStage::Compare { .. }), "{stage:?}");
@@ -3810,7 +3834,7 @@ pub(super) mod tests {
         let (_, asked) = theirs.asks_for_real(&ours).await;
         ours.gets(&asked).await;
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        let mut verifier = Verifier::start(&client, &handle, tx);
+        let mut verifier = Verifier::start(&client, &handle, tx, Door::default());
         verifier
             .on_incoming(Incoming {
                 sender: theirs.user.to_owned(),
@@ -3855,7 +3879,7 @@ pub(super) mod tests {
             let (_, asked) = theirs.asks_for_real(&ours).await;
             ours.gets(&asked).await;
             let (tx, mut rx) = crate::matrix::matrix_event_channel();
-            let mut verifier = Verifier::start(&client, &handle, tx);
+            let mut verifier = Verifier::start(&client, &handle, tx, Door::default());
             if runs {
                 verifier.launch_for_test(std::future::pending());
                 let running = verifier.running.as_ref().unwrap();
@@ -3912,7 +3936,8 @@ pub(super) mod tests {
         let address = format!("http://{}", server.local_addr().unwrap());
         let two = crate::matrix::crypto_handle::tests::up_to_the_emoji_at(&address).await;
         let began = tokio::time::Instant::now();
-        assert!(!signature_arrived(&two.client, two.theirs.user, &Notify::new()).await);
+        let (door, hurry) = (Door::default(), Notify::new());
+        assert!(!signature_arrived(&two.client, &door, two.theirs.user, &hurry).await);
         assert!(began.elapsed() < STORED * 2, "{:?}", began.elapsed());
     }
 
@@ -3924,7 +3949,7 @@ pub(super) mod tests {
             .await
             .expect("client");
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        let verifier = Verifier::start(&client, &CryptoHandle::default(), tx);
+        let verifier = Verifier::start(&client, &CryptoHandle::default(), tx, Door::default());
         let refresh = Arc::downgrade(&verifier.refresh);
 
         drop(verifier);
@@ -4646,7 +4671,9 @@ pub(super) mod tests {
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     // Its sync may tell of B's keys much later.
-                    encryption.request_user_identity(user_id).await.unwrap();
+                    crate::matrix::direct::identity_now(client, user_id)
+                        .await
+                        .unwrap();
                     let device = encryption.get_device(user_id, &device_id).await;
                     if let Some(device) = device.unwrap() {
                         return device;
@@ -4821,7 +4848,9 @@ pub(super) mod tests {
             async move {
                 let c = another_login(&name, &password).await;
                 let user_id = c.user_id().unwrap();
-                let identity = c.encryption().request_user_identity(user_id).await.unwrap();
+                let identity = crate::matrix::direct::identity_now(&c, user_id)
+                    .await
+                    .unwrap();
                 let identity = identity.expect("the identity on C");
                 identity.verify().await.expect("C trusts the identity");
                 let status = c.encryption().cross_signing_status().await.unwrap();
@@ -5208,9 +5237,7 @@ pub(super) mod tests {
     /// Asks `user` for verification (in the direct chat), as Element would.
     async fn request_user(client: &Client, user: &UserId) -> VerificationRequest {
         let identity = loop {
-            if let Some(identity) = client
-                .encryption()
-                .request_user_identity(user)
+            if let Some(identity) = crate::matrix::direct::identity_now(client, user)
                 .await
                 .expect("keys")
             {
@@ -5387,9 +5414,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         let signed = async || {
-            witness
-                .encryption()
-                .request_user_identity(&v_id)
+            crate::matrix::direct::identity_now(&witness, &v_id)
                 .await
                 .unwrap()
                 .expect("V has an identity")
@@ -5597,7 +5622,7 @@ pub(super) mod tests {
         // V signed U's identity; it shows once V fetches it back from the server.
         let trusted = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                let identity = v.encryption().request_user_identity(&u_id).await;
+                let identity = crate::matrix::direct::identity_now(&v, &u_id).await;
                 if identity.ok().flatten().is_some_and(|i| i.is_verified()) {
                     return;
                 }
@@ -5816,8 +5841,7 @@ pub(super) mod tests {
                 })
                 .await;
             let (tx, events) = crate::matrix::matrix_event_channel();
-            let mut verifier =
-                Verifier::start(&client, &CryptoHandle::default(), tx).with_door(door);
+            let mut verifier = Verifier::start(&client, &CryptoHandle::default(), tx, door);
             verifier
                 .handle(VerifyCmd::RequestUser {
                     user_id: inviting::BOB.to_owned(),
@@ -6124,7 +6148,8 @@ pub(super) mod tests {
                 .await
                 .unwrap();
             let (events, _rx) = crate::matrix::matrix_event_channel();
-            let mut verifier = Verifier::start(&client, &CryptoHandle::default(), events);
+            let mut verifier =
+                Verifier::start(&client, &CryptoHandle::default(), events, Door::default());
             let (answers, mut answer_rx) = tokio::sync::mpsc::unbounded_channel();
             let told = Arc::new(AtomicBool::new(false));
             let told_task = told.clone();
@@ -6173,7 +6198,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        let mut verifier = Verifier::start(&client, &CryptoHandle::default(), tx);
+        let mut verifier = Verifier::start(&client, &CryptoHandle::default(), tx, Door::default());
         let flow_id = verifier.launch_for_test(async {
             panic!("synthetic verification flow panic");
         });

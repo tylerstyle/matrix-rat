@@ -45,6 +45,7 @@ use crate::matrix::crypto_handle::tests::{
     FLOW, Side, Two, client_at, client_on, event, ours_at, person, room, session, them, them_on,
     up_to_the_emoji_with,
 };
+use crate::matrix::direct::Door;
 use crate::matrix::identity::{
     Identities, IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch, kept, seen,
 };
@@ -62,7 +63,9 @@ fn me() -> &'static UserId {
 }
 
 async fn lookup_verify_status(client: &Client, user: &UserId) -> UserVerifyStatus {
-    people::lookup_verify_status(client, user).await.0
+    people::lookup_verify_status(client, &Door::default(), user)
+        .await
+        .0
 }
 
 const OURS: &str = "OURS";
@@ -500,7 +503,7 @@ impl Pair {
             .unwrap();
         makes_the_identity(owner, &home).await;
         let (tx, events) = crate::matrix::matrix_event_channel();
-        let verifier = Verifier::start(&client, &crypto, tx);
+        let verifier = Verifier::start(&client, &crypto, tx, Door::default());
         let mut pair = Self {
             client,
             home,
@@ -781,8 +784,7 @@ impl Pair {
     }
 
     async fn they_are_looked_up(&self) -> UserIdentity {
-        let keys = self.client.encryption();
-        let them = keys.request_user_identity(room_with().1).await;
+        let them = crate::matrix::direct::identity_now(&self.client, room_with().1).await;
         them.unwrap().expect("their identity")
     }
 
@@ -2123,7 +2125,7 @@ async fn two_people_who_both_begin_compare() {
         let (kind, yes) = theirs.accepts(&ours, &asked).await;
         let yes = event(them, &kind, "$yes:localhost", yes);
         let (tx, mut events) = crate::matrix::matrix_event_channel();
-        let mut verifier = Verifier::start(&client, &handle, tx);
+        let mut verifier = Verifier::start(&client, &handle, tx, Door::default());
         let request = client
             .encryption()
             .get_verification_request(them, FLOW)
@@ -2661,7 +2663,7 @@ async fn a_decision_counts_only_for_the_identity_it_was_about() {
         for _ in 0..2 {
             pair.home.lock().unwrap().them = them().await.published();
             pair.they_are_looked_up().await;
-            let now = people::lookup_verify_status(&pair.client, user).await;
+            let now = people::lookup_verify_status(&pair.client, &Door::default(), user).await;
             assert_eq!(now.0, status);
             // The list says so, too, of the same identity.
             while pair.told != now.1 {
@@ -2673,7 +2675,7 @@ async fn a_decision_counts_only_for_the_identity_it_was_about() {
         pair.told = Some(told[0]);
         let refused = pair.decides(&mut people, &mut warnings, warning).await;
         assert!(refused.unwrap_err().contains("changed again"));
-        let now = people::lookup_verify_status(&pair.client, user).await;
+        let now = people::lookup_verify_status(&pair.client, &Door::default(), user).await;
         assert_eq!(now, (status, Some(told[1])), "the warning stays");
         pair.told = Some(told[1]);
         let decided = pair.decides(&mut people, &mut warnings, warning).await;
@@ -2793,8 +2795,17 @@ async fn a_recovery_key_without_the_main_key_does_not_verify_this_device() {
         } else {
             Recovered::NotTheMainKey
         };
-        assert_eq!(recovery::recovered(&pair.client).await, expected);
-        let now = security(&pair.client, me(), &mut IdentityChecks::default()).await;
+        assert_eq!(
+            recovery::recovered(&pair.client, &Door::default()).await,
+            expected
+        );
+        let now = security(
+            &pair.client,
+            &Door::default(),
+            me(),
+            &mut IdentityChecks::default(),
+        )
+        .await;
         assert_eq!(now.device == DeviceTrust::Verified, with_main_key);
         pair.verifier.abandon().await;
     }
@@ -3012,7 +3023,7 @@ async fn ends_with_them(two: &Two) -> VerifyStage {
     let encryption = two.client.encryption();
     let request = encryption.get_verification_request(them, FLOW).await;
     let (tx, mut events) = crate::matrix::matrix_event_channel();
-    let mut verifier = Verifier::start(&two.client, &two.handle, tx);
+    let mut verifier = Verifier::start(&two.client, &two.handle, tx, Door::default());
     verifier.launch(
         Some(request.expect("the request")),
         Target::User(them.to_owned()),
@@ -3048,8 +3059,10 @@ async fn the_identity_that_was_compared_is_the_one_a_change_is_measured_by() {
     assert_eq!(ends_with_them(&two).await, VerifyStage::Done);
     home.lock().unwrap().them = first;
     let them = two.theirs.user;
-    let keys = two.client.encryption();
-    let back = keys.request_user_identity(them).await.unwrap().unwrap();
+    let back = crate::matrix::direct::identity_now(&two.client, them)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!back.is_verified());
     assert_eq!(
         lookup_verify_status(&two.client, them).await,
@@ -3121,14 +3134,15 @@ async fn kept_in(dir: &std::path::Path, server: &str, known: bool) -> Client {
 
 /// How this device stands as it starts, the account's keys just fetched.
 async fn stands(client: &Client) -> (Identity, DeviceTrust, bool) {
-    let keys = client.encryption();
-    keys.request_user_identity(me()).await.unwrap();
+    crate::matrix::direct::identity_now(client, me())
+        .await
+        .unwrap();
     says(client, &mut IdentityChecks::default()).await
 }
 
 /// What is said of it now.
 async fn says(client: &Client, checks: &mut IdentityChecks) -> (Identity, DeviceTrust, bool) {
-    let now = security(client, me(), checks).await;
+    let now = security(client, &Door::default(), me(), checks).await;
     (now.identity, now.device, now.replaced)
 }
 
@@ -3582,6 +3596,7 @@ async fn hears(
     let (tx, mut events) = crate::matrix::matrix_event_channel();
     let watching = tokio::spawn(watch_security(
         client,
+        Door::default(),
         tx,
         Arc::default(),
         Arc::default(),
@@ -3817,7 +3832,7 @@ async fn one_answer_says_how_the_device_and_the_identity_stand() {
 
         let once = async |checks: &mut IdentityChecks| {
             let before = asked(&server, "/keys/query");
-            let now = security(&client, me(), checks).await;
+            let now = security(&client, &Door::default(), me(), checks).await;
             let asked = asked(&server, "/keys/query") - before;
             (now, asked)
         };
@@ -3942,8 +3957,9 @@ async fn changes_while_our_own_identity_is_another(open: bool) {
     }
 
     pair.home.lock().unwrap().identity = ours;
-    let keys = pair.client.encryption();
-    keys.request_user_identity(me()).await.unwrap();
+    crate::matrix::direct::identity_now(&pair.client, me())
+        .await
+        .unwrap();
     pair.knows_our_own().await;
     assert!(pair.they_are_looked_up().await.is_verified());
     if !open {

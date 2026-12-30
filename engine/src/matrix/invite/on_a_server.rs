@@ -490,12 +490,15 @@ async fn bob_who_asks_to_join_with_a_new_identity_is_let_in_once_alice_was_told_
 /// `ann` compares keys with `bob`, or says that she did, and the server knows.
 async fn verify(ann: &Person, bob: &Person) {
     let id = UserId::parse(&bob.id).unwrap();
-    let encryption = ann.client.encryption();
-    let identity = encryption.request_user_identity(&id).await.unwrap();
+    let identity = crate::matrix::direct::identity_now(&ann.client, &id)
+        .await
+        .unwrap();
     identity.unwrap().verify().await.unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let identity = encryption.request_user_identity(&id).await.unwrap();
+            let identity = crate::matrix::direct::identity_now(&ann.client, &id)
+                .await
+                .unwrap();
             if identity.unwrap().is_verified() {
                 return;
             }
@@ -508,7 +511,10 @@ async fn verify(ann: &Person, bob: &Person) {
 
 /// `ann` had verified `bob`, which counts no longer: whatever she says, he is sent nothing.
 async fn is_refused(ann: &Person, room: &Room, bob: &mut Person) {
-    assert_eq!(doubt(room, &bob.id).await, Some(Doubt::NoLongerVerified));
+    assert_eq!(
+        doubt(room, &Door::default(), &bob.id).await,
+        Some(Doubt::NoLongerVerified)
+    );
     for (despite, text) in [
         (
             None,
@@ -549,7 +555,7 @@ async fn invite_with_the_past(
 
 /// Without a word more, the invitation goes out and he reads the past.
 async fn goes_through(ann: &Person, room: &Room, bob: &Person) {
-    assert_eq!(doubt(room, &bob.id).await, None);
+    assert_eq!(doubt(room, &Door::default(), &bob.id).await, None);
     assert_eq!(
         invite_with_the_past(ann, room, bob, None).await,
         Ok(PastShared::Given)
@@ -565,7 +571,7 @@ async fn bob_who_was_verified_and_reset_his_identity_reads_the_past_by_either_wa
     let first = room_with_a_past(&ann.client).await;
     let second = room_with_a_past(&ann.client).await;
     verify(&ann, &bob).await;
-    assert_eq!(doubt(&first, &bob.id).await, None);
+    assert_eq!(doubt(&first, &Door::default(), &bob.id).await, None);
 
     bob.resets().await;
     is_refused(&ann, &first, &mut bob).await;
@@ -593,7 +599,7 @@ async fn after_a_reset_of_her_own_identity_ann_verifies_bob_anew_before_he_reads
     let mut bob = Person::new("ratpastp").await;
     let room = room_with_a_past(&ann.client).await;
     verify(&ann, &bob).await;
-    assert_eq!(doubt(&room, &bob.id).await, None);
+    assert_eq!(doubt(&room, &Door::default(), &bob.id).await, None);
 
     ann.resets().await;
     assert_eq!(

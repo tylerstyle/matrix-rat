@@ -61,6 +61,7 @@ use self::drain::{Drain, Limits, Stored};
 use super::MatrixEvent;
 use super::crypto_handle::CryptoHandle;
 use super::devices::DevicesEvent;
+use super::direct::Door;
 use super::recovery::RecoveryKey;
 use crate::rt;
 use crate::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -509,6 +510,7 @@ const GONE: &str = "Nothing is caught now: the place for messages is gone from y
 #[derive(Clone)]
 pub(super) struct Catcher {
     client: Client,
+    door: Door,
     crypto: CryptoHandle,
     events: crate::matrix::MatrixEventTx,
     /// Held by whatever changes the stored device.
@@ -530,6 +532,7 @@ pub(super) struct Catcher {
 impl Catcher {
     pub(super) fn new(
         client: Client,
+        door: Door,
         crypto: CryptoHandle,
         events: crate::matrix::MatrixEventTx,
         refresh: Arc<Notify>,
@@ -537,6 +540,7 @@ impl Catcher {
     ) -> Self {
         Self {
             client,
+            door,
             crypto,
             events,
             lane: Arc::default(),
@@ -659,7 +663,8 @@ impl Catcher {
     async fn may_create(&self) -> Result<(), Stopped> {
         let limit = self.limits.request;
         if self.signs().await
-            && super::recovery::signed_here(&self.client, &[Duration::ZERO], limit).await
+            && super::recovery::signed_here(&self.client, &self.door, &[Duration::ZERO], limit)
+                .await
         {
             Ok(())
         } else {

@@ -18,7 +18,8 @@ use super::{Blocked, Door, GivenUp, PATIENCE};
 use crate::logsafe::{self, Why};
 use crate::matrix::{manage, requests};
 
-/// Why it is not known whether a room is encrypted, or who is in it (`super::members`).
+/// Why it is not known whether a room is encrypted, who is in it (`super::members`), or which identity
+/// somebody has (`super::identities`).
 pub(in crate::matrix) enum Unsaid {
     /// Nothing may go there now, or it was given up.
     Blocked(Blocked),

@@ -4,6 +4,7 @@ mod answers;
 mod big_file;
 mod door;
 mod fence;
+mod identities;
 mod members;
 mod offline;
 mod pause;

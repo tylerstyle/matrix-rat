@@ -108,8 +108,4 @@ impl Door {
             self.while_fenced().await;
         }
     }
-
-    async fn while_fenced(&self) {
-        self.0.outbox.while_fenced().await;
-    }
 }

@@ -363,7 +363,7 @@ async fn a_recovery_key_that_is_faster_than_this_devices_keys_leaves_it_signed_a
         });
         let mut phone = house.another("SECOND", &recovery_key).await;
         assert!(!phone.is_signed().await, "the signature was dropped");
-        let brought = recovery::recovered(&phone.client).await;
+        let brought = recovery::recovered(&phone.client, &Door::default()).await;
         assert_eq!(brought, recovery::Recovered::All);
         assert!(phone.is_signed().await && house.has_signed("SECOND"));
         phone.catcher.after_recovery(&recovery_key).await;
@@ -418,13 +418,13 @@ async fn a_device_that_cannot_be_signed_is_refused_after_a_few_tries_and_signed_
     let (signatures, queries) = house.asked_about_keys();
     let limit = Duration::from_secs(20);
     let tries = [Duration::ZERO; 3];
-    assert!(!recovery::signed_here(&phone.client, &tries, limit).await);
+    assert!(!recovery::signed_here(&phone.client, &Door::default(), &tries, limit).await);
     // (Once more, for whether the account's identity is there at all.)
     assert_eq!(house.asked_about_keys(), (signatures + 3, queries + 7));
     // Not longer than it may take.
     let long = [Duration::from_secs(600)];
     let limit = Duration::from_millis(50);
-    assert!(!recovery::signed_here(&phone.client, &long, limit).await);
+    assert!(!recovery::signed_here(&phone.client, &Door::default(), &long, limit).await);
     house.log();
     phone.catcher.after_recovery(&recovery_key).await;
     assert_eq!(house.log(), ["read", "read"], "nothing was replaced");
@@ -1689,7 +1689,7 @@ async fn the_stored_device_never_counts_as_another_device_of_the_account() {
             .is_none()
     );
     // The server lists it with the logins; the list of sessions does not.
-    let list = devices::list(&phone.client, &mut Default::default())
+    let list = devices::list(&phone.client, &Door::default(), &mut Default::default())
         .await
         .unwrap();
     assert_eq!(list.sessions.len(), 1);

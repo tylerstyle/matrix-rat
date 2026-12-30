@@ -391,7 +391,7 @@ async fn known(room: &Room, user: &UserId) -> Result<Standing, CryptoStoreError>
 }
 
 /// [`known`], after the server was asked for the identity `user` has now; it gets `limit`
-/// to answer.
+/// to answer. While the write fence of `door` is up nobody asks, and the identity is not checked.
 ///
 /// Somebody never met is not asked about: there is nothing to compare theirs with, and the
 /// SDK gets it before it sends them anything.
@@ -399,7 +399,7 @@ async fn known(room: &Room, user: &UserId) -> Result<Standing, CryptoStoreError>
 /// A server that answers at once that it cannot reach the person's own server counts as an
 /// answer: the SDK keeps that part to itself. Then the identity known here stands, and the
 /// keys go to that one's devices, if to any.
-async fn standing(room: &Room, user: &UserId, limit: Duration) -> Standing {
+async fn standing(room: &Room, door: &Door, user: &UserId, limit: Duration) -> Standing {
     let unchecked = |err: &CryptoStoreError| {
         tracing::debug!(why = %crate::logsafe::kind(err), "could not read a person's identity");
         Standing {
@@ -412,12 +412,8 @@ async fn standing(room: &Room, user: &UserId, limit: Duration) -> Standing {
         Ok(_) => {}
         Err(err) => return unchecked(&err),
     }
-    let encryption = room.client().encryption();
-    let why = match rt::timeout(limit, encryption.request_user_identity(user)).await {
-        Ok(Ok(_)) => None,
-        Ok(Err(err)) => Some(crate::logsafe::kind(&err)),
-        Err(_) => Some(crate::logsafe::TIMED_OUT),
-    };
+    let asked = door.ask_for_identity(&room.client(), user, limit).await;
+    let why = asked.err().map(|unsaid| unsaid.why());
     let mut now = match known(room, user).await {
         Ok(now) => now,
         Err(err) => return unchecked(&err),
@@ -431,10 +427,10 @@ async fn standing(room: &Room, user: &UserId, limit: Duration) -> Standing {
 }
 
 /// What there is to tell the user before `user_id` is sent the keys to the past of `room`.
-pub(super) async fn doubt(room: &Room, user_id: &str) -> Option<Doubt> {
+pub(super) async fn doubt(room: &Room, door: &Door, user_id: &str) -> Option<Doubt> {
     // What is not a user ID is said when it is invited.
     let user = UserId::parse(user_id).ok()?;
-    standing(room, &user, LOOK).await.doubt
+    standing(room, door, &user, LOOK).await.doubt
 }
 
 /// Invites `user_id`, with the keys to past messages if `share` and if the room is one
@@ -476,8 +472,10 @@ pub(super) async fn invite(
         };
         // Looked at again too: the popup may have said nothing about them yet. Somebody can be
         // invited a second time, to be given the past.
-        let (before, was_in) =
-            futures::join!(standing(&room, &user, limit), is_in(&room, &user, limit));
+        let (before, was_in) = futures::join!(
+            standing(&room, door, &user, limit),
+            is_in(&room, &user, limit)
+        );
         if let Some(doubt) = before.doubt
             && despite != Some(&doubt)
         {
@@ -1398,7 +1396,9 @@ pub(in crate::matrix) mod tests {
         })
         .await;
         let me = <&UserId>::try_from(fake::ME).unwrap();
-        client.encryption().request_user_identity(me).await.unwrap();
+        crate::matrix::direct::identity_now(&client, me)
+            .await
+            .unwrap();
         say(&room, "before").await;
         assert_eq!(
             past_messages(&room, &Door::default()).await,
@@ -1895,7 +1895,7 @@ pub(in crate::matrix) mod tests {
 
     pub(in crate::matrix) async fn meet_bob(client: &Client) {
         let bob = <&UserId>::try_from(BOB).unwrap();
-        let met = client.encryption().request_user_identity(bob).await;
+        let met = crate::matrix::direct::identity_now(client, bob).await;
         assert!(met.unwrap().is_some());
     }
 
@@ -1907,7 +1907,7 @@ pub(in crate::matrix) mod tests {
         let (server, client, room) =
             alice_with_a_past(None, move |request| answering.answer(request)).await;
         meet_bob(&client).await;
-        assert_eq!(doubt(&room, BOB).await, None);
+        assert_eq!(doubt(&room, &Door::default(), BOB).await, None);
         (server, client, room, bobs)
     }
 
@@ -1936,7 +1936,10 @@ pub(in crate::matrix) mod tests {
         );
         let told = failed.doubt.unwrap();
         assert!(matches!(told, Doubt::Changed(_)));
-        assert_eq!(doubt(&room, BOB).await, Some(told.clone()));
+        assert_eq!(
+            doubt(&room, &Door::default(), BOB).await,
+            Some(told.clone())
+        );
         // It could not be checked, or that is all that was said: not the same thing.
         let less = Some(&Doubt::Unchecked);
         let failed = invite(&client, ROOM, BOB, Asked::Invite, true, less, BUDGET)
@@ -1966,7 +1969,7 @@ pub(in crate::matrix) mod tests {
     async fn an_identity_that_changed_once_more_is_told_once_more() {
         let (server, client, room, bobs) = alice_who_met_bob(3).await;
         bobs.now_has(1);
-        let told = doubt(&room, BOB).await.unwrap();
+        let told = doubt(&room, &Door::default(), BOB).await.unwrap();
         bobs.now_has(2);
         let failed = invite(&client, ROOM, BOB, Asked::Invite, true, Some(&told), BUDGET)
             .await
@@ -1981,11 +1984,11 @@ pub(in crate::matrix) mod tests {
     async fn an_identity_that_was_accepted_is_no_news_any_more() {
         let (_server, client, room, bobs) = alice_who_met_bob(2).await;
         bobs.now_has(1);
-        assert!(doubt(&room, BOB).await.is_some());
+        assert!(doubt(&room, &Door::default(), BOB).await.is_some());
         let bob = <&UserId>::try_from(BOB).unwrap();
         let identity = client.encryption().get_user_identity(bob).await;
         identity.unwrap().unwrap().pin().await.unwrap();
-        assert_eq!(doubt(&room, BOB).await, None);
+        assert_eq!(doubt(&room, &Door::default(), BOB).await, None);
         let result = invite(&client, ROOM, BOB, Asked::Invite, true, None, BUDGET).await;
         assert_eq!(result, Ok(PastShared::Given));
     }
@@ -2252,23 +2255,22 @@ pub(in crate::matrix) mod tests {
         let sharing = invite(&client, ROOM, BOB, Asked::Invite, true, None, BUDGET);
         let syncing = async {
             until(|| count(&server, is_upload) > 0).await;
-            let encryption = client.encryption();
             let carol = <&UserId>::try_from(CAROL).unwrap();
             for _ in 0..2 {
-                let met = encryption.request_user_identity(carol).await;
+                let met = crate::matrix::direct::identity_now(&client, carol).await;
                 assert!(met.unwrap().is_some());
             }
             let changed = super::super::identity::changed_unaccepted(&client, carol).await;
             assert_eq!(changed, Some(true));
             // Stored anew, which the SDK tells as a change.
             let bob = <&UserId>::try_from(BOB).unwrap();
-            let identity = encryption.get_user_identity(bob).await;
+            let identity = client.encryption().get_user_identity(bob).await;
             identity.unwrap().unwrap().pin().await.unwrap();
         };
         let (result, ()) = tokio::join!(sharing, syncing);
         assert_eq!(result, Ok(PastShared::Given));
         assert_eq!(count(&server, is_to_device), 1);
-        assert_eq!(doubt(&room, BOB).await, None);
+        assert_eq!(doubt(&room, &Door::default(), BOB).await, None);
     }
 
     /// The store can have an identity and not say whether it changed: that is no word of its
@@ -2296,7 +2298,7 @@ pub(in crate::matrix) mod tests {
             PastShared::Changed
         );
         bobs.now_has(1);
-        assert!(doubt(&room, BOB).await.is_some());
+        assert!(doubt(&room, &Door::default(), BOB).await.is_some());
         let changed = given(&room, bob, key.as_ref(), false).await;
         assert_eq!(changed, PastShared::Changed);
         assert_eq!(keys_out(changed), Some(KEYS_OUT_CHANGED));
@@ -2442,7 +2444,10 @@ pub(in crate::matrix) mod tests {
         // Known now, a server that goes quiet does not make it less.
         bobs.quiet.store(usize::MAX, Ordering::SeqCst);
         let bob = <&UserId>::try_from(BOB).unwrap();
-        assert_eq!(standing(&room, bob, short).await.doubt, failed.doubt);
+        assert_eq!(
+            standing(&room, &Door::default(), bob, short).await.doubt,
+            failed.doubt
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2471,7 +2476,7 @@ pub(in crate::matrix) mod tests {
         let answering = bobs.clone();
         let (server, client, room) =
             alice_with_a_past(None, move |request| answering.answer(request)).await;
-        assert_eq!(doubt(&room, BOB).await, None);
+        assert_eq!(doubt(&room, &Door::default(), BOB).await, None);
         assert_eq!(count(&server, is_asking_for_bob), 0);
         let result = invite(&client, ROOM, BOB, Asked::Invite, true, None, BUDGET).await;
         assert_eq!(result, Ok(PastShared::Given));
@@ -2507,11 +2512,16 @@ pub(in crate::matrix) mod tests {
         let encryption = client.encryption();
         let identity = encryption.get_user_identity(bob).await.unwrap().unwrap();
         identity.verify().await.unwrap();
-        let identity = encryption.request_user_identity(bob).await.unwrap();
+        let identity = crate::matrix::direct::identity_now(&client, bob)
+            .await
+            .unwrap();
         assert!(identity.unwrap().is_verified());
-        assert_eq!(doubt(&room, BOB).await, None);
+        assert_eq!(doubt(&room, &Door::default(), BOB).await, None);
         bobs.now_has(1);
-        assert_eq!(doubt(&room, BOB).await, Some(Doubt::NoLongerVerified));
+        assert_eq!(
+            doubt(&room, &Door::default(), BOB).await,
+            Some(Doubt::NoLongerVerified)
+        );
         let failed = invite(&client, ROOM, BOB, Asked::Invite, true, None, BUDGET)
             .await
             .unwrap_err();
@@ -2534,7 +2544,7 @@ pub(in crate::matrix) mod tests {
         // is, without being verified.
         let identity = encryption.get_user_identity(bob).await.unwrap().unwrap();
         identity.withdraw_verification().await.unwrap();
-        assert_eq!(doubt(&room, BOB).await, None);
+        assert_eq!(doubt(&room, &Door::default(), BOB).await, None);
         let result = invite(&client, ROOM, BOB, Asked::Invite, true, None, BUDGET).await;
         assert_eq!(result, Ok(PastShared::Given));
     }

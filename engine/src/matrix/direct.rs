@@ -24,7 +24,8 @@
 //!
 //! What the user is told if it fails, and what a second try needs then, is in `tries`. Whether a room
 //! is encrypted has to be known before all that, and is asked behind the door, too (`encrypted`). So
-//! is who is in it, for whoever wants to know (`members`).
+//! is who is in it, for whoever wants to know (`members`), and which identity somebody has
+//! (`identities`).
 //!
 //! The bytes of a big file in the browser go up beside the queue as well (`big_upload`), but not the
 //! message about them. They are not for anybody yet, so they only wait until the door
@@ -59,12 +60,15 @@ use crate::rt;
 use crate::time::Instant;
 
 mod encrypted;
+mod identities;
 mod members;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
 mod tries;
 
 pub(super) use encrypted::Unsaid;
+#[cfg(test)]
+pub(super) use identities::identity_now;
 pub use tries::{Attempt, DirectSend};
 pub(super) use tries::{NotSent, Try, Way};
 
@@ -476,5 +480,9 @@ impl Door {
             () = self.0.outbox.until_fenced() => Err(GivenUp::Fenced),
             sent = rt::timeout(limit, sending) => sent.map_err(|_| GivenUp::TimedOut),
         }
+    }
+
+    async fn while_fenced(&self) {
+        self.0.outbox.while_fenced().await;
     }
 }

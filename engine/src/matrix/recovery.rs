@@ -44,6 +44,7 @@ use zeroize::Zeroizing;
 
 use super::answer::{self, Listener as _, Missed, caught_within};
 use super::devices::{offered, password_offered};
+use super::direct::Door;
 use super::requests::{self, BOTH_TRIES, MANY_REQUESTS};
 use super::verify::{
     OnServer, SET_UP_ELSEWHERE, identity_is_out, identity_not_made, making_identity, on_server,
@@ -168,14 +169,20 @@ pub(super) const SIGN_TIME: Duration = Duration::from_secs(15);
 
 /// Whether this device is signed by the account's identity, as other people see it. Where
 /// it is not, but holds the self-signing key, it is signed now: one try after each of
-/// `pauses`, all within `limit`. Costs nothing on a device that is signed, or cannot sign.
+/// `pauses`, all within `limit`. Costs nothing on a device that is signed, or cannot sign. What the
+/// write fence of `door` cuts short is asked again after it, in the same time.
 ///
 /// `Recovery::recover` signs this device too, but takes no notice of what the server says
 /// to that (matrix-sdk 0.21, `SecretStore::import_secrets`). A server that does not have
 /// this device's keys yet has nothing to put the signature on, and drops it. They go up
 /// with the first sync; a recovery key that is entered next to it can be faster. The SDK does
 /// not make the signature again by itself then.
-pub(super) async fn signed_here(client: &Client, pauses: &[Duration], limit: Duration) -> bool {
+pub(super) async fn signed_here(
+    client: &Client,
+    door: &Door,
+    pauses: &[Duration],
+    limit: Duration,
+) -> bool {
     let encryption = client.encryption();
     let Some(user) = client.user_id() else {
         return false;
@@ -189,9 +196,9 @@ pub(super) async fn signed_here(client: &Client, pauses: &[Duration], limit: Dur
     // What the server has of this account's keys goes into the store. The SDK lets go of the
     // signing keys here that are not those of the account's identity then.
     let ask = async || {
-        let asked = encryption.request_user_identity(user).await;
-        if let Err(err) = &asked {
-            tracing::warn!(why = %crate::logsafe::kind(err), "could not fetch our own keys");
+        let asked = door.ask_for_identity_whenever(client, user, limit).await;
+        if let Err(unsaid) = &asked {
+            tracing::warn!(why = %unsaid.why(), "could not fetch our own keys");
         }
         asked.is_ok()
     };
@@ -211,7 +218,7 @@ pub(super) async fn signed_here(client: &Client, pauses: &[Duration], limit: Dur
             }
             // An identity that was made here and is not on the server signs nothing yet.
             if !out {
-                match on_server(client, user).await {
+                match on_server(client, door, user).await {
                     Ok(OnServer::Nothing) => return false,
                     Ok(OnServer::Ours | OnServer::Another) => out = true,
                     Err(err) => {
@@ -253,9 +260,9 @@ pub(super) async fn signed_here(client: &Client, pauses: &[Duration], limit: Dur
 /// the server dropped the one that was made with the recovery key, or while encryption was
 /// set up. Nothing is asked of the server on a device that is signed, or lacks the key.
 /// `pauses` as in [`signed_here`] ([`SIGN_PAUSES`]; the tests' are shorter).
-pub(super) async fn sign_after_start(client: Client, pauses: &[Duration]) {
+pub(super) async fn sign_after_start(client: Client, door: Door, pauses: &[Duration]) {
     let work = async move {
-        if !signed_here(&client, pauses, SIGN_TIME).await {
+        if !signed_here(&client, &door, pauses, SIGN_TIME).await {
             tracing::info!("the account's identity has not signed this device");
         }
     };
@@ -263,8 +270,8 @@ pub(super) async fn sign_after_start(client: Client, pauses: &[Duration]) {
 }
 
 /// To be asked once the recovery key was accepted. Sees to it that this device is signed.
-pub(super) async fn recovered(client: &Client) -> Recovered {
-    if !signed_here(client, &SIGN_PAUSES, SIGN_TIME).await {
+pub(super) async fn recovered(client: &Client, door: &Door) -> Recovered {
+    if !signed_here(client, door, &SIGN_PAUSES, SIGN_TIME).await {
         tracing::warn!("this device is not signed after the recovery");
     }
     let status = client.encryption().cross_signing_status().await;
@@ -391,6 +398,7 @@ const SET_UP_FAILED: &str = "Could not set up recovery";
 /// a cross-signing identity. If it has none it gets it here.
 pub(super) async fn ready_to_set_up(
     client: &Client,
+    door: &Door,
     password: Option<Zeroizing<String>>,
 ) -> Result<(), RecoveryOutcome> {
     let encryption = client.encryption();
@@ -419,7 +427,7 @@ pub(super) async fn ready_to_set_up(
             Err(err) => return Err(failed(SET_UP_FAILED, &err)),
         }
     }
-    publish_identity(client, &user_id, password).await?;
+    publish_identity(client, door, &user_id, password).await?;
     // Recovery stores the three private signing keys; with one missing it would stay
     // incomplete on every device. (Some apps keep the master key to themselves.)
     if !encryption
@@ -443,7 +451,8 @@ pub(super) async fn set_up(
     client: &Client,
     password: Option<Zeroizing<String>>,
 ) -> RecoveryOutcome {
-    let made = super::devices::set_up_recovery(client, None, password);
+    let door = Door::default();
+    let made = super::devices::set_up_recovery(client, &door, None, password);
     made.await.told().0
 }
 
@@ -460,10 +469,11 @@ pub(super) async fn reset_key(client: &Client) -> RecoveryOutcome {
 /// account's identity, which is not done here.
 async fn publish_identity(
     client: &Client,
+    door: &Door,
     user_id: &UserId,
     password: Option<Zeroizing<String>>,
 ) -> Result<(), RecoveryOutcome> {
-    match on_server(client, user_id).await {
+    match on_server(client, door, user_id).await {
         Ok(OnServer::Nothing) => {}
         Ok(OnServer::Ours) => return Ok(()),
         Ok(OnServer::Another) => {

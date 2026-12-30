@@ -1080,7 +1080,7 @@ async fn fetch_user_profile(
     let ctx_asked_at = Instant::now();
     let account = client.account();
     let profile_fut = rt::timeout(PROFILE_TIMEOUT, account.fetch_user_profile_of(&parsed));
-    let verify_fut = lookup_verify_status(client, &parsed);
+    let verify_fut = lookup_verify_status(client, &cooldown.door, &parsed);
     let now_fut = async {
         let room = resolve_room(client, room_id?).ok()?;
         let joined = room.state() == RoomState::Joined && !left.gone(&room);
@@ -1907,19 +1907,20 @@ async fn find_member_avatar(
         .1
 }
 
-/// How the person stands, and with which identity.
+/// How the person stands, and with which identity. Not known where the server would have to be asked
+/// while the write fence of `door` is up.
 pub(super) async fn lookup_verify_status(
     client: &Client,
+    door: &Door,
     target: &UserId,
 ) -> (UserVerifyStatus, Option<IdentityKey>) {
     let enc = client.encryption();
     let existing = match enc.get_user_identity(target).await {
         Ok(Some(identity)) => Some(identity),
-        Ok(None) => rt::timeout(KEYS_TIMEOUT, enc.request_user_identity(target))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten(),
+        Ok(None) => match door.ask_for_identity(client, target, KEYS_TIMEOUT).await {
+            Err(Unsaid::Blocked(_)) => return (UserVerifyStatus::Unknown, None),
+            asked => asked.ok().flatten(),
+        },
         Err(_) => return (UserVerifyStatus::Unknown, None),
     };
     let Some(identity) = existing else {

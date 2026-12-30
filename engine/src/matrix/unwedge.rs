@@ -47,6 +47,7 @@ use matrix_sdk::ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use matrix_sdk_base::crypto::CollectStrategy;
 use tokio::sync::mpsc;
 
+use super::direct::Door;
 use crate::logsafe;
 use crate::rt;
 use crate::time::Instant;
@@ -96,7 +97,7 @@ pub(crate) struct Unwedge {
 impl Unwedge {
     /// Registers the to-device UTD listener and starts the bounded background repair task.
     /// Call once per logged-in client before starting sync.
-    pub(crate) async fn start(client: Client) -> Self {
+    pub(super) async fn start(client: Client, door: Door) -> Self {
         let own_curve_key = client
             .encryption()
             .curve25519_key()
@@ -119,6 +120,7 @@ impl Unwedge {
         let mut tasks = rt::JoinSet::new();
         tasks.spawn(run_worker(
             client.clone(),
+            door,
             rx,
             own_curve_key,
             own_user,
@@ -433,37 +435,33 @@ trait PeerLookup {
     async fn query_user(&self, sender: &UserId) -> bool;
 }
 
-struct ClientPeerLookup<'a>(&'a Client);
+struct ClientPeerLookup<'a> {
+    client: &'a Client,
+    /// The session's: behind its write fence nobody is asked.
+    door: &'a Door,
+}
 
 impl PeerLookup for ClientPeerLookup<'_> {
     type Device = Device;
 
     async fn local_device(&self, candidate: &Candidate) -> Option<Self::Device> {
-        resolve_local_device(self.0, candidate).await
+        resolve_local_device(self.client, candidate).await
     }
 
     async fn shares_encrypted_room(&self, sender: &UserId) -> bool {
-        shares_encrypted_room(self.0, sender).await
+        shares_encrypted_room(self.client, sender).await
     }
 
     async fn query_user(&self, sender: &UserId) -> bool {
-        match rt::timeout(
-            KEYS_QUERY_TIMEOUT,
-            self.0.encryption().request_user_identity(sender),
-        )
-        .await
-        {
-            Ok(Ok(_)) => true,
-            Ok(Err(err)) => {
+        // (Asked again after the fence: the limiter lets nobody ask for them a second time soon.)
+        let asking = self
+            .door
+            .ask_for_identity_whenever(self.client, sender, KEYS_QUERY_TIMEOUT);
+        match asking.await {
+            Ok(_) => true,
+            Err(unsaid) => {
                 tracing::warn!(
-                    why = %logsafe::kind(&err),
-                    "could not query room peer devices for unwedge"
-                );
-                false
-            }
-            Err(_) => {
-                tracing::warn!(
-                    why = %logsafe::TIMED_OUT,
+                    why = %unsaid.why(),
                     "could not query room peer devices for unwedge"
                 );
                 false
@@ -540,6 +538,7 @@ where
 
 async fn run_worker(
     client: Client,
+    door: Door,
     mut rx: mpsc::Receiver<Candidate>,
     own_curve_key: Option<String>,
     own_user: Option<OwnedUserId>,
@@ -586,6 +585,7 @@ async fn run_worker(
                 };
                 Box::pin(handle_candidate(
                     &client,
+                    &door,
                     candidate,
                     &mut cached_curve_key,
                     own_user.as_deref(),
@@ -622,7 +622,10 @@ async fn run_worker(
             }
             () = rt::until(next_recheck) => {
                 next_recheck = None;
-                let lookup = ClientPeerLookup(&client);
+                let lookup = ClientPeerLookup {
+                    client: &client,
+                    door: &door,
+                };
                 let resolved = Box::pin(recheck_pending(
                     &lookup,
                     Instant::now(),
@@ -650,6 +653,7 @@ async fn run_worker(
 )]
 async fn handle_candidate(
     client: &Client,
+    door: &Door,
     candidate: Candidate,
     cached_curve_key: &mut Option<String>,
     own_user: Option<&UserId>,
@@ -677,7 +681,7 @@ async fn handle_candidate(
         return;
     }
 
-    let lookup = ClientPeerLookup(client);
+    let lookup = ClientPeerLookup { client, door };
     let Some(device) = Box::pin(resolve_initial(
         &lookup,
         candidate,
@@ -1583,8 +1587,8 @@ mod tests {
         let r2_dev = r2.device_id().expect("R2 device id").to_owned();
         let mut keys_ready = false;
         for _ in 0..40 {
-            let _ = s.encryption().request_user_identity(&r_uid).await;
-            let _ = r2.encryption().request_user_identity(&s_uid).await;
+            let _ = crate::matrix::direct::identity_now(&s, &r_uid).await;
+            let _ = crate::matrix::direct::identity_now(&r2, &s_uid).await;
             let s_sees_r2 = s
                 .encryption()
                 .get_device(&r_uid, &r2_dev)
@@ -1748,7 +1752,7 @@ mod tests {
         // 8. Reopen R2 with Unwedge registered BEFORE sync starts so the wedged Olm
         //    to-device event in the first sync response triggers repair.
         let r2 = open_r2().await;
-        let unwedge = Unwedge::start(r2.clone()).await;
+        let unwedge = Unwedge::start(r2.clone(), Door::default()).await;
         let r2_sync = SyncService::builder(r2.clone())
             .build()
             .await
@@ -2047,6 +2051,7 @@ mod tests {
         let mut pending = PendingDevices::default();
         handle_candidate(
             &r2,
+            &Door::default(),
             Candidate {
                 sender: s_uid.clone(),
                 sender_key: s_curve_key,

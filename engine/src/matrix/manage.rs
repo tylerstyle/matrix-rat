@@ -644,13 +644,14 @@ impl Manager {
                 room_id,
                 user_id,
             } => {
+                let door = self.door.clone();
                 self.look(
                     "manage::check_person",
                     move |doubt| ManageEvent::PersonChecked { request, doubt },
                     Some(Doubt::Unchecked),
                     async move {
                         match room(&client, &room_id) {
-                            Ok(room) => super::invite::doubt(&room, &user_id).await,
+                            Ok(room) => super::invite::doubt(&room, &door, &user_id).await,
                             Err(_) => Some(Doubt::Unchecked),
                         }
                     },

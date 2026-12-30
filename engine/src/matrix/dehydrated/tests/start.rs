@@ -201,7 +201,12 @@ async fn whose_identity_it_is_now_is_asked_before_this_device_is_signed() {
     assert!(!phone.is_signed().await);
     house.identity_made_anew().await;
     let (signatures, _) = house.asked_about_keys();
-    recovery::sign_after_start(phone.client.clone(), &recovery::SIGN_PAUSES).await;
+    recovery::sign_after_start(
+        phone.client.clone(),
+        Door::default(),
+        &recovery::SIGN_PAUSES,
+    )
+    .await;
     assert_eq!(house.asked_about_keys().0, signatures);
     assert!(!house.has_signed("FIRST"));
     assert!(!phone.is_signed().await);
@@ -288,8 +293,18 @@ async fn a_start_asks_nothing_for_a_device_that_is_signed_or_cannot_sign() {
     without_keys.look_around().await;
     assert!(!without_keys.is_signed().await);
     let before = house.requests();
-    recovery::sign_after_start(signed.client.clone(), &recovery::SIGN_PAUSES).await;
-    recovery::sign_after_start(without_keys.client.clone(), &recovery::SIGN_PAUSES).await;
+    recovery::sign_after_start(
+        signed.client.clone(),
+        Door::default(),
+        &recovery::SIGN_PAUSES,
+    )
+    .await;
+    recovery::sign_after_start(
+        without_keys.client.clone(),
+        Door::default(),
+        &recovery::SIGN_PAUSES,
+    )
+    .await;
     assert_eq!(house.requests(), before);
 }
 
@@ -308,7 +323,12 @@ async fn an_identity_that_is_not_the_accounts_yet_signs_nothing() {
     let status = phone.client.encryption().cross_signing_status().await;
     assert!(status.is_some_and(|status| status.has_self_signing));
     let before = house.asked_about_keys();
-    recovery::sign_after_start(phone.client.clone(), &recovery::SIGN_PAUSES).await;
+    recovery::sign_after_start(
+        phone.client.clone(),
+        Door::default(),
+        &recovery::SIGN_PAUSES,
+    )
+    .await;
     assert_eq!(house.asked_about_keys(), (before.0, before.1 + 1));
     assert!(!house.has_signed("FIRST"));
 }
@@ -328,9 +348,9 @@ async fn nothing_is_signed_while_the_server_does_not_say_which_identity_there_is
     });
     let limit = Duration::from_secs(20);
     let tries = [Duration::ZERO; 2];
-    assert!(!recovery::signed_here(&phone.client, &tries, limit).await);
+    assert!(!recovery::signed_here(&phone.client, &Door::default(), &tries, limit).await);
     assert_eq!(house.asked_about_keys().0, signatures);
     house.trouble(Trouble::default());
-    assert!(recovery::signed_here(&phone.client, &tries, limit).await);
+    assert!(recovery::signed_here(&phone.client, &Door::default(), &tries, limit).await);
     assert!(house.has_signed("FIRST"));
 }
