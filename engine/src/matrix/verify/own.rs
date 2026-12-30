@@ -54,6 +54,7 @@ use super::{
 use crate::identity::{IdentityKey, Warning};
 use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::crypto_handle::tests::{Side, client_at, client_on, ours_at, room};
+use crate::matrix::direct::Door;
 use crate::matrix::identity::{Identities, IdentityCmd, IdentityEvent, kept};
 use crate::matrix::invite::tests::encryption;
 use crate::matrix::spaces::fake::{self, Reply};
@@ -499,7 +500,7 @@ impl Pair {
             .unwrap();
         makes_the_identity(owner, &home).await;
         let (tx, events) = crate::matrix::matrix_event_channel();
-        let verifier = Verifier::start(&client, &crypto, tx);
+        let verifier = Verifier::start(&client, &crypto, tx, Door::default());
         let mut pair = Self {
             client,
             home,
@@ -780,8 +781,7 @@ impl Pair {
     }
 
     async fn they_are_looked_up(&self) -> UserIdentity {
-        let keys = self.client.encryption();
-        let them = keys.request_user_identity(room_with().1).await;
+        let them = crate::matrix::direct::identity_now(&self.client, room_with().1).await;
         them.unwrap().expect("their identity")
     }
 

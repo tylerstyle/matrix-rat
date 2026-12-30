@@ -14,6 +14,8 @@ use crate::matrix::{
     RecoveryStatus, Security, SessionList, SessionTrust, SignOutOutcome, VerifyCmd,
 };
 use crate::modal::{Modal, Setting};
+use crate::time::given::GivenClock;
+use crate::verify::GUARD;
 
 /// The store has this device as verified, and the server has lost its keys.
 #[test]
@@ -56,6 +58,7 @@ fn in_list(app: &App) -> bool {
 
 #[test]
 fn sessions_open_from_the_settings_list_live_and_stop_watching_when_closed() {
+    let clock = GivenClock::start();
     let (mut app, mut terminal, mut commands) = connected();
     app.on_event(key(KeyCode::F(2)));
     drain(&mut commands);
@@ -113,7 +116,8 @@ fn sessions_open_from_the_settings_list_live_and_stop_watching_when_closed() {
     find(&text, "This device is not verified, so it cannot check");
     assert!(!text.contains("sessions are verified."), "{text}");
     find(&text, "› Element Android (PHONEDEVICE)");
-    // A click selects.
+    // A click selects, once the user has seen the new list for a moment.
+    clock.pass(GUARD);
     let (col, row) = find(&text, "matrix-rat on laptop");
     app.on_event(click(col, row));
     find(&screen(&mut app, &mut terminal), "› matrix-rat on laptop");

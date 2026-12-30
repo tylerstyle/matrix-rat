@@ -99,8 +99,9 @@ comes back the way that everything comes.
    something changed, the app is marked as dirty.
 6. **The shell draws a frame** when the app is dirty: `ui::draw` (`ui/mod.rs`), the messages in
    `ui/timeline.rs`. The `HitMap` is made anew with it. News can change a list before that: then
-   `app/drawn.rs` moves the places of the last frame along, so that a click still means what the user
-   sees.
+   `app/drawn.rs` moves the places of messages and rooms in the last frame along, so that a click still
+   means what the user sees. In every other list a click where something else is by now is refused
+   (`app/rows_seen.rs`).
 
 ## Who decides
 
@@ -117,7 +118,9 @@ write the rule a second time next to your code.
 | What goes to the server past the queue (forwarding, the end of a poll, an agent's message) | the `Door` in `matrix/direct.rs` |
 | Whether a room is encrypted, asked before something goes there | `matrix/direct/encrypted.rs` |
 | Loading who is in a room | `Door::load_members` in `matrix/direct/members.rs` |
-| Which page may write the browser's stores | the write fence, `matrix/fence.rs`. Which tab has the session is settled in `web/src/lock.rs`. |
+| Asking which identity somebody has, and which devices | `Door::ask_for_identity` in `matrix/direct/identities.rs` |
+| Opening a timeline | `Door::open_timeline` in `matrix/direct/timelines.rs` |
+| Which page may write the browser's stores | the write fence, `matrix/fence.rs`, and the gate in front of the databases, `web/db_gate.js`; the head of `fence.rs` says what each is for. Which tab has the session is settled in `web/src/lock.rs`. |
 | Adding a listener to the browser's page | `web/src/listener.rs`, which logs one that the browser did not take. `web/src/listen.rs` says in which order they come, and `web/check/smoke/listeners.mjs` lists them all. |
 | Which rooms go when one is left | `older_versions` in `replaced.rs`. The worker, which leaves them, and the app, which says what is lost with them, both ask it. |
 | What is not sent yet, before a logout or before a room is left | `app/queued.rs`. It adds what the app has itself to what the worker counts (`Queued` in `matrix/waited.rs`); what goes over from one to the other, and the files on their way there: `app/queued/on_their_way.rs`. |
@@ -128,7 +131,7 @@ write the rule a second time next to your code.
 | Which keys move in a window's list | `App::list_move` in `app/lists.rs` |
 | Changing a text field, and what follows (a list is filtered, an error goes) | `App::edit_line` in `app/text_field/line.rs`. Keys, pastes, clicks and a phone's keyboard all come through it. |
 | What a paste puts into a field, passwords and recovery keys too | `App::on_paste` in `app/text_field/paste.rs` |
-| Rows that change while the user aims at one | `rowguard.rs` |
+| Rows that change while the user aims at one | Clicks, in every window: `app/rows_seen.rs`. Keys too, where a key acts at once: `rowguard.rs` |
 
 `clippy.toml` refuses many calls that would go around an owner, and names the owner in the message.
 

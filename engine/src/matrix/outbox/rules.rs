@@ -208,6 +208,8 @@ impl Rules {
                         Devices::Known => room.devices.answered(number),
                         Devices::LeftOut | Devices::Silent => room.devices.left_out(number),
                         Devices::NoNetwork => room.devices.has_no_network(number),
+                        // (While the fence is up nobody asks, so that cannot go round.)
+                        Devices::Fenced => room.devices.was_cut_short(number),
                     }
                 }
             }
@@ -318,6 +320,13 @@ impl Rules {
     /// Only a room that goes on here is ever switched off here. To ask the SDK for the switch of
     /// any other room would make it begin its work there.
     pub(super) fn switches(&mut self, now: Instant, fenced: bool) -> Vec<(OwnedRoomId, bool)> {
+        if fenced {
+            // First of all: the time of a question may have run out while the page was frozen. (Those for
+            // the members are asked anew by a new number, `looks`.)
+            for room in self.rooms.values_mut() {
+                room.devices.is_fenced_off();
+            }
+        }
         self.gives_up(now);
         let (mut go_off, mut go_on) = (Vec::new(), Vec::new());
         // (Counts as news: a look from before says nothing about what the SDK does with it.)

@@ -6,6 +6,7 @@ use matrix_sdk_base::crypto::secret_storage::SecretStorageKey;
 use serde_json::json;
 
 use super::{OTHER, Pair, makes_the_identity, me};
+use crate::matrix::direct::Door;
 use crate::matrix::verify::{DeviceTrust, IdentityChecks, security};
 use crate::matrix::{Recovered, recovery};
 
@@ -58,8 +59,17 @@ async fn a_recovery_key_without_the_main_key_does_not_verify_this_device() {
         } else {
             Recovered::NotTheMainKey
         };
-        assert_eq!(recovery::recovered(&pair.client).await, expected);
-        let now = security(&pair.client, me(), &mut IdentityChecks::default()).await;
+        assert_eq!(
+            recovery::recovered(&pair.client, &Door::default()).await,
+            expected
+        );
+        let now = security(
+            &pair.client,
+            &Door::default(),
+            me(),
+            &mut IdentityChecks::default(),
+        )
+        .await;
         assert_eq!(now.device == DeviceTrust::Verified, with_main_key);
         pair.verifier.abandon().await;
     }

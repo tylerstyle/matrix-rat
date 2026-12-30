@@ -133,9 +133,10 @@ impl Agent {
             } => {
                 let limit = limit.clamp(1, proto::READ_MAX);
                 // (The list as it is at each look: older messages may take a while to come.)
-                let ignored = self.ignored.clone();
+                let (door, ignored) = (self.door.clone(), self.ignored.clone());
                 let work = self.in_room(&room_id, async move |room, _| {
-                    read_latest(&room, limit, &ignored).await.map(Page::from)
+                    let read = read_latest(&door, &room, limit, &ignored);
+                    read.await.map(Page::from)
                 });
                 self.run(request, "read", work, read);
             }
@@ -341,7 +342,7 @@ impl Agent {
         let watcher = spawn_guarded_watch(
             room_id.clone(),
             events.clone(),
-            watch_room(room, room_id.clone(), events, ignored),
+            watch_room(self.door.clone(), room, room_id.clone(), events, ignored),
         );
         self.watchers.insert(room_id, watcher);
     }

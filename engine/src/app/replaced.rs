@@ -15,10 +15,7 @@ use crate::manage::Pending;
 use crate::matrix::{ManageCmd, RoomCategory, RoomSummary};
 use crate::modal::Modal;
 use crate::model::Room;
-use crate::replaced::Links;
-
-/// The most rooms followed along a chain of replaced rooms (as `crate::replaced` does).
-const CHAIN_MAX: usize = 64;
+use crate::replaced::{CHAIN_MAX, Links};
 
 /// What the app keeps of replaced rooms.
 #[derive(Default)]

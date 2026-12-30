@@ -393,8 +393,7 @@ async fn a_scanned_code_logs_this_app_in_verified_and_it_stays_so_after_a_restar
 async fn signed_key(phone: &Client, id: &matrix_sdk::ruma::DeviceId) -> String {
     let me = phone.user_id().expect("logged in");
     let encryption = phone.encryption();
-    encryption
-        .request_user_identity(me)
+    crate::matrix::direct::identity_now(phone, me)
         .await
         .expect("the account's devices");
     let device = encryption
