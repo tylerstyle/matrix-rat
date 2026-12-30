@@ -1,6 +1,14 @@
 //! What a click asks is answered by another click there, and not by the second one of a double
 //! click, or of a finger that bounces: nobody has read the question yet by then. ([`super::held`]
 //! has the same for the key that asked.)
+//!
+//! Nor does the second of two quick taps on a key of a phone's key bar do anything to what stands
+//! there by then: what the first one opened may have put the keyboard away, and the bar went down
+//! with it.
+
+use std::time::Duration;
+
+use ratatui::layout::{Position, Rect};
 
 use super::App;
 use super::held::Window;
@@ -15,6 +23,12 @@ use crate::verify::GUARD;
 /// How far from the first click the second one of a double click is at most, in columns and
 /// rows, where another window has opened under the pointer.
 const BESIDE: (u16, u16) = (4, 1);
+
+/// How long after a tap on the key bar the next one at the same spot is still meant for that key,
+/// where the bar has gone from there. (A tap counts as the finger leaves: this holds the pause
+/// between the two and the time that the second one rests.) Shorter than [`GUARD`]: what the
+/// first one opened may have something of its own there, and has been seen by then.
+const SAME_KEY: Duration = Duration::from_millis(500);
 
 /// What was pressed once in the open window and asks to be pressed again: another of the
 /// same window is another question.
@@ -31,6 +45,8 @@ struct Click {
     column: u16,
     row: u16,
     on: Option<HitId>,
+    /// Where the key of the key bar stood that it was on.
+    bar_key: Option<Rect>,
     at: Instant,
     question: Option<Question>,
     window: Option<Window>,
@@ -85,10 +101,28 @@ impl App {
         self.clicks.once_more = true;
     }
 
-    /// Whether `mouse` is the second one of a double click whose first one asked something: it
-    /// goes nowhere.
+    /// Whether `mouse` is the second one of a double click whose first one asked something, or that
+    /// was on a key of the key bar which has gone from there: it goes nowhere.
     pub(super) fn is_second_click(&self, mouse: &MouseEvent) -> bool {
-        is_click(mouse) && self.is_second_at(mouse.column, mouse.row)
+        is_click(mouse)
+            && (self.is_second_at(mouse.column, mouse.row)
+                || self.is_for_a_key_that_went(mouse.column, mouse.row))
+    }
+
+    /// The last tap was on a key of the key bar just now, this one is on the same spot or right
+    /// beside it, and no key of the bar is left there. (One that has only moved by a row is.)
+    fn is_for_a_key_that_went(&self, column: u16, row: u16) -> bool {
+        let Some(last) = &self.clicks.last else {
+            return false;
+        };
+        let Some(key) = last.bar_key.filter(|_| last.at.elapsed() < SAME_KEY) else {
+            return false;
+        };
+        let (x, y) = (key.x.saturating_sub(1), key.y.saturating_sub(1));
+        let around = Rect::new(x, y, key.right() + 1 - x, key.bottom() + 1 - y);
+        let is_left =
+            |(at, id): &(Rect, HitId)| matches!(id, HitId::KeyBar(_)) && at.intersects(around);
+        around.contains(Position::new(column, row)) && !self.hits.entries().iter().any(is_left)
     }
 
     /// The same for a tap on `key` of the key bar, which the page brings as the key it stands
@@ -137,10 +171,13 @@ impl App {
     }
 
     fn click_at(&self, column: u16, row: u16) -> Click {
+        let on = self.hits.at(column, row);
+        let bar_key = on.filter(|on| matches!(on, HitId::KeyBar(_)));
         Click {
             column,
             row,
-            on: self.hits.at(column, row),
+            on,
+            bar_key: bar_key.and_then(|key| self.hits.rect_of(key)),
             at: Instant::now(),
             question: self.asks_again(),
             window: self.window_open(),
