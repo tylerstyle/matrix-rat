@@ -953,6 +953,18 @@ fn a_click_that_is_not_taken_is_no_act() {
     assert!(!refused(&seat.app));
 }
 
+/// Nor is one that the guard of the list itself does not take ([`crate::rowguard`]).
+#[test]
+fn a_click_that_the_guard_of_its_list_does_not_take_is_no_act_either() {
+    let mut seat = list("ignored users");
+    let cell = row(&seat.app, HitId::IgnoredRow(7));
+    let others = vec!["@cheese:example.org".into(), "@rind:example.org".into()];
+    seat.app.on_matrix(MatrixEvent::IgnoredUsers(others));
+    click(&mut seat.app, cell);
+    assert!(refused(&seat.app));
+    assert!(!seat.app.rows_seen.acted);
+}
+
 /// Whether this device can say of the sessions that they are verified: that takes one line above
 /// the list, and three if not.
 fn all_is_well(seat: &mut Seat, vouched: bool) {
@@ -987,9 +999,10 @@ fn what_the_user_has_just_opened_can_be_clicked_at_once() {
     seen.drawn(three(4, 0));
     seen.drawn(three(4, 10));
     assert!(!meant(&seen, 5));
-    // (They do something elsewhere: here the list is still the one that has just changed.)
+    // They do something elsewhere: here the list is still the one that has just changed.
+    let elsewhere = other(HitId::GalleryMore, 9);
     seen.acted = true;
-    seen.drawn(three(4, 10));
+    seen.drawn(three(4, 10).into_iter().chain([elsewhere]).collect());
     assert!(!meant(&seen, 5));
     seen.acted = true;
     seen.drawn(three(4, 20));
