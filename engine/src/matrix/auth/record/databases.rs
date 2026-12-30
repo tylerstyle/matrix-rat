@@ -136,7 +136,7 @@ pub(crate) fn written_by_newer(err: &(dyn std::error::Error + 'static)) -> bool 
 
 /// What a start deletes of the databases `names`, before any client opens one: ours that
 /// nothing names. Where one of the stores kept cannot be told, only those of `logged_out`
-/// ([`logged_out_stores`]).
+/// ([`super::logged_out_stores`]).
 pub(crate) fn start_deletes(kv: &dyn Kv, names: &[String], logged_out: &[String]) -> Vec<String> {
     match stores_kept(kv) {
         Some(keep) => unused_databases(names, &keep),

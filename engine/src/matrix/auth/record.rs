@@ -97,12 +97,12 @@ pub(crate) struct Record {
     #[serde(default, skip_serializing_if = "is_false")]
     pub ended: bool,
     /// When it was set aside ([`set_aside`]), in seconds since 1970: only in a session set
-    /// aside, whose 30 days are counted from it ([`old_logins`]). None in one that a build
+    /// aside, whose 30 days are counted from it ([`super::old_logins`]). None in one that a build
     /// before 1.9.2 set aside, until it is dated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_aside_at: Option<u64>,
     /// Whether what waited in the send queue came back in a later session
-    /// ([`old_logins::mark_queue_taken`]). `false` from the end of a session on, none where
+    /// ([`super::old_logins::mark_queue_taken`]). `false` from the end of a session on, none where
     /// an older build ended it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_taken: Option<bool>,
@@ -471,9 +471,9 @@ pub(crate) fn write_new(kv: &dyn Kv, record: &Record, passphrase: &str) -> Resul
 }
 
 /// Removes the record, the passphrase, and the notification tag key: the stores cannot
-/// be read from here on, and the next start deletes them. Leaves [`LAST_HOMESERVER`] in
-/// place so the login screen prefills the previous server URL after logout, the
-/// sessions set aside ([`remove_previous`]), and the mark of their form ([`FORMAT`]).
+/// be read from here on, and the next start deletes them. Leaves
+/// [`login_screen::LAST_HOMESERVER`] in place so the login screen prefills the previous
+/// server URL after logout, the sessions set aside ([`remove_previous`]), and the mark of their form ([`FORMAT`]).
 pub(crate) fn remove(kv: &dyn Kv) {
     kv.remove(RECORD);
     kv.remove(PASSPHRASE);

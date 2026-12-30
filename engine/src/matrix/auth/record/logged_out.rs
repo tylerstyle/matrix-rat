@@ -69,10 +69,11 @@ pub(crate) fn logged_out_listed(kv: &dyn Kv) -> Vec<String> {
         .collect()
 }
 
-/// The stores of sessions logged out here (or set aside long ago, [`old_logins`]) that the
-/// start may delete: those that neither the saved session nor one set aside names. None
-/// while one of these cannot be read: it may name any of them. One that is damaged, or
-/// another version's, keeps those that its text names.
+/// The stores of sessions logged out here (or set aside long ago,
+/// [`crate::matrix::auth::old_logins`]) that the start may delete: those that neither the
+/// saved session nor one set aside names. None while one of these cannot be read: it may
+/// name any of them. One that is damaged, or another version's, keeps those that its text
+/// names.
 pub(crate) fn logged_out_stores(kv: &dyn Kv) -> Vec<String> {
     let mut named = Vec::new();
     match read(kv) {
