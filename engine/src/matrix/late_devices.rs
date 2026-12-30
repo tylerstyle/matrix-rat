@@ -661,10 +661,11 @@ pub(super) mod tests {
             }
             if end == End::Late {
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                let (sent, asked) = (stage.sent(), stage.asked(from).len());
+                let (sent, asked) = (stage.sent(), stage.asked(from));
                 // (A machine that has too much to do may take longer for that than the question.)
                 if before.elapsed() < LATE {
-                    assert_eq!((sent, asked), (0, 1), "one question for both rooms");
+                    let count = (sent, asked.len());
+                    assert_eq!(count, (0, 1), "one question for both rooms: {asked:?}");
                 }
                 stage.until("one message", || stage.sent() > 0).await;
                 assert!(before.elapsed() >= LATE, "it went without the answer");
