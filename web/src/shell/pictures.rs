@@ -93,12 +93,19 @@ impl Shell {
         }
     }
 
-    pub(crate) fn viewer_pointer_down(&self, pointer: i32, x: f64, y: f64) -> pointer::PinchStart {
+    /// See [`pointer::ViewerZoom::finger_down`].
+    pub(crate) fn viewer_pointer_down(
+        &self,
+        pointer: i32,
+        at: (f64, f64),
+        first: bool,
+        on_a_key: bool,
+    ) -> pointer::PinchStart {
         let vbox = self.viewer_box();
         self.viewer_zoom
             .try_borrow_mut()
             .map_or(pointer::PinchStart::None, |mut vz| {
-                vz.down(pointer, x, y, vbox)
+                vz.finger_down(pointer, at, first, on_a_key, vbox)
             })
     }
 

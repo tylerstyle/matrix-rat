@@ -478,7 +478,9 @@ impl Pointers {
         let viewer = shell.viewer_interactive();
         let pinch_start = if viewer {
             self.pinch.borrow_mut().clear();
-            shell.viewer_pointer_down(pointer, x, y)
+            let cell = self.cell_at(event);
+            let key = cell.and_then(|(column, row)| shell.key_bar_hit(column, row));
+            shell.viewer_pointer_down(pointer, (x, y), event.is_primary(), key.is_some())
         } else {
             self.pinch.borrow_mut().down(pointer, x, y, false)
         };

@@ -1157,8 +1157,31 @@ impl ViewerZoom {
         self.clear_gesture();
     }
 
+    /// A finger comes down while the picture viewer is open: the `first` one on the screen or a
+    /// further one, `on_a_key` of the key bar, which stays below the picture, or beside it. The
+    /// first one decides whose they all are. On a key it is for that key until it lifts, wherever
+    /// it goes: the picture does not move with it, and no other one comes. A further one then only
+    /// ends what the first one did there ([`PinchStart::Started`]), and is nobody's.
+    pub fn finger_down(
+        &mut self,
+        pointer: i32,
+        (x, y): (f64, f64),
+        first: bool,
+        on_a_key: bool,
+        box_rect: ViewerBox,
+    ) -> PinchStart {
+        if first && on_a_key {
+            self.clear_gesture();
+            PinchStart::None
+        } else if first || !self.touches.is_empty() {
+            self.down(pointer, x, y, box_rect)
+        } else {
+            PinchStart::Started
+        }
+    }
+
     /// Records a touch `pointerdown` while the picture viewer is open.
-    pub fn down(&mut self, pointer: i32, x: f64, y: f64, _box_rect: ViewerBox) -> PinchStart {
+    fn down(&mut self, pointer: i32, x: f64, y: f64, _box_rect: ViewerBox) -> PinchStart {
         if !x.is_finite() || !y.is_finite() {
             return PinchStart::None;
         }
@@ -2331,6 +2354,77 @@ mod tests {
         // Closing the viewer clears last_id and resets zoom.
         assert!(sync_viewer_zoom_id(&mut last_id, false, None));
         assert_eq!(last_id, None);
+    }
+
+    /// The key bar stays under the picture. A thumb that rolls on a key of it, or slides off, means
+    /// the key.
+    #[test]
+    fn a_finger_that_comes_down_on_a_key_never_moves_or_changes_the_picture() {
+        let rect = ViewerBox::from_rect(0.0, 20.0, 400.0, 600.0);
+        let key = (200.0, 640.0);
+        let as_it_was = |vz: &ViewerZoom| (vz.scale(), vz.pan_css());
+        for zoomed in [false, true] {
+            let mut vz = ViewerZoom::default();
+            if zoomed {
+                vz.finger_down(1, (150.0, 300.0), true, false, rect);
+                vz.finger_down(2, (250.0, 300.0), false, false, rect);
+                vz.move_to(2, 400.0, 300.0, rect);
+                vz.up(2, 400.0, 300.0);
+                vz.up(1, 150.0, 300.0);
+            }
+            assert_eq!(vz.is_zoomed(), zoomed);
+            let before = as_it_was(&vz);
+            // A roll on the key, and a slide to the side as far as for a swipe.
+            for to in [
+                (214.0, 641.0),
+                (320.0, 641.0),
+                (80.0, 641.0),
+                (200.0, 300.0),
+            ] {
+                assert_eq!(vz.finger_down(3, key, true, true, rect), PinchStart::None);
+                assert_eq!(vz.move_to(3, to.0, to.1, rect), ViewerMove::default());
+                assert!(!vz.blocks_single_touch(), "{to:?}");
+                assert_eq!(vz.up(3, to.0, to.1), ViewerUp::default());
+                assert_eq!(as_it_was(&vz), before);
+            }
+            // A second finger ends what the first one held, wherever it comes down. Neither has the
+            // picture then, whichever stays longer.
+            for (second, on_a_key) in [((200.0, 300.0), false), ((100.0, 640.0), true)] {
+                for longer in [3, 4] {
+                    vz.finger_down(3, key, true, true, rect);
+                    let started = vz.finger_down(4, second, false, on_a_key, rect);
+                    assert_eq!(started, PinchStart::Started);
+                    for pointer in [7 - longer, longer] {
+                        assert_eq!(
+                            vz.move_to(pointer, 20.0, 300.0, rect),
+                            ViewerMove::default()
+                        );
+                        assert_eq!(vz.up(pointer, 20.0, 300.0), ViewerUp::default());
+                    }
+                    assert_eq!(as_it_was(&vz), before);
+                }
+            }
+            // What a finger left behind whose lift was missed is not this one's, whose number it had.
+            vz.finger_down(5, (100.0, 300.0), true, false, rect);
+            vz.reset_for_primary(5);
+            vz.finger_down(5, key, true, true, rect);
+            assert_eq!(vz.move_to(5, 320.0, 640.0, rect), ViewerMove::default());
+            assert_eq!(vz.up(5, 320.0, 640.0), ViewerUp::default());
+            assert_eq!(as_it_was(&vz), before);
+        }
+    }
+
+    /// One finger on the picture and the next one on the key bar below it are two on the picture.
+    #[test]
+    fn a_pinch_that_begins_on_the_picture_may_reach_onto_the_key_bar() {
+        let rect = ViewerBox::from_rect(0.0, 20.0, 400.0, 600.0);
+        let mut vz = ViewerZoom::default();
+        let first = vz.finger_down(1, (200.0, 540.0), true, false, rect);
+        assert_eq!(first, PinchStart::None);
+        let second = vz.finger_down(2, (200.0, 640.0), false, true, rect);
+        assert_eq!(second, PinchStart::Started);
+        vz.move_to(1, 200.0, 340.0, rect);
+        assert!(vz.is_zoomed());
     }
 
     #[test]

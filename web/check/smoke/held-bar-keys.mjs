@@ -1,6 +1,6 @@
 // The keys of the key bar while a finger or the mouse stays on them: an arrow goes on as on a
-// keyboard, every other key counts once, as the finger leaves it. (Ctrl and Alt, which lock then,
-// are in touch.mjs.)
+// keyboard, every other key counts once, as the finger leaves it. Also with a picture open, which
+// fingers move and change. (Ctrl and Alt, which lock then, are in touch.mjs.)
 
 import { ok, sleep } from "./driver/run.mjs";
 import { demoUrl, fits, Page } from "./driver/page.mjs";
@@ -145,6 +145,137 @@ export async function heldByFinger() {
     linesHeld === linesBefore && linesAfter === linesBefore + 1 && !openHeld && opened && slidOff && !closedHeld && closed,
     `lines ${linesBefore} -> ${linesHeld} -> ${linesAfter}, opened held=${openHeld} lifted=${opened}, ` +
       `Esc slid off: still open=${slidOff}, closed held=${closedHeld} lifted=${closed}`);
+  await page.close();
+}
+
+// The key bar stays under an open picture, where a finger moves the picture that is zoomed, and goes
+// to the next one with a swipe. One that comes down on a key does neither.
+export async function heldUnderAPicture() {
+  const page = await Page.open("held-under-a-picture", null, 390, 844);
+  await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+  await page.size(390, 844, true);
+  await page.navigate(demoUrl);
+  await page.waitText("Rooms");
+  await page.waitGeometry((x) => x.rows > 25 && fits(x));
+  const touch = (type, touchPoints) => page.cmd("Input.dispatchTouchEvent", { type, touchPoints });
+  const until = async (is) => {
+    for (let i = 0; i < 60; i++) {
+      const what = await is();
+      if (what) return what;
+      await sleep(100);
+    }
+    return null;
+  };
+  const key = async (name) => {
+    const at = await until(async () => (await page.keybarState()).keys?.[name]);
+    if (!at) throw new Error(`no ${name} on the key bar under the picture`);
+    return { x: at[0], y: at[1] };
+  };
+  // The middle of the picture in the chat, or of the one that is open.
+  const picture = (open) => page.eval(`(() => {
+    const all = [...document.querySelectorAll("#avatars .mr-picture, #avatars .mr-picture-anim")];
+    const it = all.find((el) => el.classList.contains("mr-picture-viewer") === ${open});
+    const r = it?.getBoundingClientRect();
+    return r && r.width > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+  })()`);
+  const openIt = async () => {
+    const at = await until(() => picture(false));
+    if (at) await page.tap(at.x, at.y, 3);
+    return until(() => picture(true));
+  };
+  // How the zoomed picture stands. (Of a step to another one, that there is none of, words tell.)
+  const stands = () => page.eval(`(() => {
+    const it = document.querySelector("#avatars canvas.mr-picture-viewer");
+    const r = it?.getBoundingClientRect();
+    return r ? JSON.stringify([it.getAttribute("data-zoom"), r.x, r.y, r.width, r.height, it.toDataURL()]) : "";
+  })()`);
+  const words = () => page.text();
+  // Down on Tab a little left of its middle, there for a while or not, a little to the right on the
+  // same key, and then somewhere else.
+  const rollAndSlide = async (look, wait, beside, id) => {
+    const on = await key("tab");
+    const at = (dx) => [{ x: on.x + dx, y: on.y, id }];
+    const before = await look();
+    await touch("touchStart", at(-7));
+    await sleep(wait);
+    for (const dx of [-1, 7]) {
+      await touch("touchMove", at(dx));
+      await sleep(20);
+    }
+    await sleep(120);
+    const rolled = await look();
+    for (const part of [0.3, 0.7, 1]) {
+      await touch("touchMove", at(7 + (beside - 7) * part));
+      await sleep(20);
+    }
+    await sleep(120);
+    const slid = await look();
+    await touch("touchEnd", []);
+    await sleep(300);
+    return [rolled, slid, await look()].map((now) => now === before);
+  };
+
+  const toRooms = await page.find("Rooms");
+  await page.tap(toRooms[0], toRooms[1], 1);
+  await page.waitText("1 Rooms", 5000);
+  const room = await page.find("off-topic");
+  await page.tap(room[0], room[1], 2);
+  await page.waitText("This one plays.", 8000);
+
+  // Zoomed: it would move with the finger.
+  let open = await openIt();
+  if (!open) throw new Error("the picture did not open");
+  await page.pinch(open.x, open.y, 40, 120, 6);
+  const zoomed = await until(() => page.eval(
+    `Number(document.querySelector("#avatars canvas.mr-picture-viewer")?.getAttribute("data-zoom")) > 1.5`));
+  await sleep(300);
+  const stayed = await rollAndSlide(stands, 600, 120, 20);
+  const before = await stands();
+  await page.swipeX(open.x + 50, open.x - 50, open.y, 6, 21);
+  await sleep(200);
+  const moves = before !== "" && before !== (await stands());
+  ok("a zoomed picture stays where it is while a finger rolls on a key of the key bar and slides off it",
+    !!zoomed && stayed.every((same) => same) && moves,
+    `zoomed: ${!!zoomed}, the same after roll, slide, lift: ${stayed}; a finger on the picture moves it: ${moves}`);
+
+  // Not zoomed: a swipe to the left goes to the newer one, and there is none.
+  await page.key("Escape", "Escape", 27);
+  await until(async () => !(await picture(true)));
+  open = await openIt();
+  await sleep(200);
+  const quick = await rollAndSlide(words, 0, -120, 23);
+  const slow = await rollAndSlide(words, 600, -120, 24);
+  const same = await page.text();
+  // A second finger ends what the first one held, and nothing comes of either.
+  const esc = await key("esc");
+  await touch("touchStart", [{ ...esc, id: 25 }]);
+  await sleep(600);
+  await touch("touchStart", [{ ...esc, id: 25 }, { x: open.x + 60, y: open.y, id: 26 }]);
+  for (const dx of [30, 0, -60]) {
+    await sleep(20);
+    await touch("touchMove", [{ ...esc, id: 25 }, { x: open.x + dx, y: open.y, id: 26 }]);
+  }
+  await touch("touchEnd", []);
+  await sleep(300);
+  const two = !!(await picture(true)) && (await page.text()) === same;
+  await page.swipeX(open.x + 60, open.x - 60, open.y, 6, 27);
+  const steps = await until(async () => (await page.text()) !== same);
+  ok("no other picture is asked for by a finger that slides off a key of the key bar, nor beside one that holds it",
+    [...quick, ...slow].every((is) => is) && two && !!steps,
+    `the same after a quick slide: ${quick}, after a slow one: ${slow}, with two fingers: ${two}; a swipe on the picture asks: ${!!steps}`);
+
+  // Rolled on Esc, and lifted there: it counts.
+  await touch("touchStart", [{ x: esc.x - 7, y: esc.y, id: 28 }]);
+  await sleep(600);
+  for (const dx of [-1, 7]) {
+    await touch("touchMove", [{ x: esc.x + dx, y: esc.y, id: 28 }]);
+    await sleep(20);
+  }
+  const openHeld = !!(await picture(true));
+  await touch("touchEnd", []);
+  const closed = await until(async () => !(await picture(true)));
+  ok("a finger that rolls on Esc under a picture closes the picture as it lifts",
+    openHeld && !!closed, `open while held: ${openHeld}, closed after: ${!!closed}`);
   await page.close();
 }
 
