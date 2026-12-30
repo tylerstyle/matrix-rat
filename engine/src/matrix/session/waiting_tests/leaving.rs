@@ -3,9 +3,7 @@
 
 use super::drafts::has_begun_three;
 use super::*;
-use crate::app::question::About;
 use crate::files::{Picked, Source};
-use crate::manage::Confirm;
 
 /// The version of [`ROOM`] before it was replaced.
 const OLD: &str = "!older:localhost";
@@ -29,6 +27,11 @@ fn knows_the_older(app: &App) -> bool {
     listed(ROOM) && listed(OTHER) && !listed(OLD) && app.older_versions(ROOM) == [OLD]
 }
 
+/// The window about the room is open and has its details.
+fn has_details(app: &App) -> bool {
+    matches!(&app.modal, Some(Modal::RoomInfo(info)) if info.details.is_some())
+}
+
 impl Person {
     /// The open room is `room`, and the user asks to leave it.
     fn asks_to_leave(&mut self, room: &str) {
@@ -43,9 +46,12 @@ impl Person {
     async fn presses_leave(&mut self, room: &str) {
         self.opens(room);
         self.app.perform(Action::LeaveRoom);
-        let has_details =
-            |app: &App| matches!(&app.modal, Some(Modal::RoomInfo(info)) if info.details.is_some());
         self.until("the details", has_details).await;
+        self.presses_enter();
+    }
+
+    /// After a look at the screen.
+    fn presses_enter(&mut self) {
         self.screen();
         self.app.after_a_pause();
         self.app.on_event(key(KeyCode::Enter));
@@ -143,14 +149,16 @@ async fn files_on_their_way_are_named_at_every_moment_until_they_are_sent() {
     alice.writes("look");
     assert!(alice.app.attachments().is_empty());
 
-    alice.app.perform(Action::LeaveRoom);
-    let is_told = |app: &App| {
+    let lost = |app: &App| {
         let lost = app.leaving_loses();
-        let lost = lost.expect("something is lost with the room");
-        lost == "2 messages not sent yet are lost"
+        lost.expect("something is lost with the room")
     };
-    alice.app.set_window_asks(Some(About::Row(Confirm::Leave)));
-    alice.until("both to be in the queue", is_told).await;
+    alice.app.perform(Action::LeaveRoom);
+    let opened = |app: &App| !lost(app).is_empty() && has_details(app);
+    alice.until("the details", opened).await;
+    alice.presses_enter();
+    let both = |app: &App| lost(app) == "2 messages not sent yet are lost";
+    alice.until("both to be in the queue", both).await;
 
     stage.connected(true);
     alice.worker.send(MatrixCmd::NudgeSync);
