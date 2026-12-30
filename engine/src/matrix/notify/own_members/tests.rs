@@ -775,6 +775,12 @@ async fn with_bob_invited() -> (crate::matrix::spaces::fake::Server, Client) {
     (server, client)
 }
 
+/// [`Names::finished`], of something that is being read: a test does not wait for ever.
+async fn a_name_is_read(names: &mut Names) {
+    let read = tokio::time::timeout(Duration::from_secs(20), names.finished());
+    read.await.expect("no name is being read");
+}
+
 /// The user opens a room in which a message came without rules, and with that its members are
 /// there: no task here has waited for them, and still the room can be called after them now. Of
 /// this the server says nothing more, so without that it would stay "2 people".
@@ -787,7 +793,7 @@ async fn the_members_that_somebody_else_asked_for_are_told_for_the_names() {
     let mut own = own_of(&client);
     let mut names = Names::default();
     names.look(std::iter::once(&*room), true);
-    names.finished().await;
+    a_name_is_read(&mut names).await;
     names.go_on(&client, &left);
     assert_eq!(names.of(&room), "2 people");
     room.sync_members().await.unwrap();
@@ -797,7 +803,7 @@ async fn the_members_that_somebody_else_asked_for_are_told_for_the_names() {
     // As the session does it.
     names.told(own.whose_members_came());
     names.go_on(&client, &left);
-    names.finished().await;
+    a_name_is_read(&mut names).await;
     assert_eq!(names.of(&room), "Bob Rat");
     assert!(own.whose_members_came().rooms.is_empty());
 }
@@ -837,7 +843,7 @@ async fn the_members_that_came_before_a_walk_are_told_for_the_names_with_it() {
         &mut names,
     );
     assert!(own.whose_members_came().rooms.is_empty());
-    names.finished().await;
+    a_name_is_read(&mut names).await;
     assert_eq!(names.of(&room), "Bob Rat");
 }
 
