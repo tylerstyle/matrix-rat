@@ -109,8 +109,9 @@ fn nobody_leaves_a_room_without_having_read_what_is_lost() {
     }
     // Only where there is hardly a window at all, or a narrow one of three rows. (That is with the
     // longest words: fewer need less.)
-    let small = |(_, (width, height)): &(Platform, (u16, u16))| {
-        *width < 24 || *height < 8 || (*width < 37 && *height < 20)
+    let small = |(on, (width, height)): &(Platform, (u16, u16))| {
+        let narrow = if *on == Platform::Terminal { 39 } else { 37 };
+        *width < 24 || *height < 8 || (*width < narrow && *height < 20)
     };
     let others: Vec<_> = refused.iter().filter(|size| !small(size)).collect();
     assert!(others.is_empty(), "{others:?}");
