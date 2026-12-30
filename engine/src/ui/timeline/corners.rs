@@ -1,20 +1,24 @@
-//! The pills in the corners of the view: what is being loaded, and the way back to the newest
-//! message.
+//! What lies over the messages at the edges of the view: pills in its corners (what is being loaded, the
+//! way back to the newest message) and the scrollbar.
 
+use ratatui::Frame;
 use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 
+use super::view::InView;
 use crate::app::App;
 use crate::text::width;
-use crate::ui::hit::{Button, HitId};
+use crate::theme::{Role, Theme};
+use crate::ui::hit::{Button, HitId, HitMap};
+
+/// A pill in a corner: where, what it says, and what a click on it does.
+pub(super) type CornerPill = (Rect, &'static str, Option<HitId>);
 
 /// The pills in the corners of the view: what is being loaded, and the way back to the
 /// newest message, with what a click on one does. Known before the pictures are drawn,
 /// which must not send anything to the terminal under them.
-pub(super) fn corner_pills(
-    app: &App,
-    content: Rect,
-    scroll: usize,
-) -> Vec<(Rect, &'static str, Option<HitId>)> {
+pub(super) fn corner_pills(app: &App, content: Rect, scroll: usize) -> Vec<CornerPill> {
     let mut pills = Vec::new();
     if app.timeline.loading_older && content.width > 24 {
         let label = " loading older messages… ";
@@ -56,4 +60,37 @@ pub(super) fn corner_pills(
         }
     }
     pills
+}
+
+/// Draws the pills, over the pictures too.
+pub(super) fn draw_pills(
+    frame: &mut Frame,
+    hits: &mut HitMap,
+    theme: &Theme,
+    pills: Vec<CornerPill>,
+) {
+    for (rect, label, hit) in pills {
+        let label = Span::styled(label, theme.style(Role::Pill));
+        frame.render_widget(Line::from(label), rect);
+        if let Some(hit) = hit {
+            hits.add(rect, hit);
+        }
+    }
+}
+
+/// Draws the scrollbar into the last column of `area`, if there is more than fits.
+pub(super) fn draw_scrollbar(frame: &mut Frame, theme: &Theme, area: Rect, seen: &InView) {
+    let (positions, at) = seen.position();
+    if positions < 2 {
+        return;
+    }
+    let mut state = ScrollbarState::new(positions).position(at);
+    let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .thumb_symbol("┃")
+        .track_style(theme.style(Role::Scrollbar))
+        .thumb_style(theme.style(Role::ScrollbarThumb));
+    frame.render_stateful_widget(bar, area, &mut state);
 }
