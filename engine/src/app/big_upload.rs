@@ -47,6 +47,7 @@ use super::attach::Scope;
 use crate::files::{PickedFile, Source};
 use crate::format::Outgoing;
 use crate::matrix::Interrupted;
+use crate::upload::Chosen;
 
 pub(super) use behind::DeferredSend;
 

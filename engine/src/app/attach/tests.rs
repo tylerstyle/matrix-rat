@@ -14,7 +14,7 @@ use crate::input::{
     InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
-use crate::model::{ItemRef, Message, Room};
+use crate::model::{ItemRef, Message, Room, RoomKind};
 use crate::time::given::GivenClock;
 use crate::upload::tests::Scratch;
 

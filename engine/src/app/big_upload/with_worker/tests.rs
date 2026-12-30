@@ -1,6 +1,6 @@
 use crate::app::App;
 use crate::app::big_upload::tests::{
-    big, commands, connected, file_sends, key, small, timeline, update,
+    big, commands, connected, file_sends, key, remote, small, timeline, update,
 };
 use crate::input::KeyCode;
 use crate::matrix::{BigUploadState, MatrixEvent};
