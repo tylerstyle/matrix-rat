@@ -9,7 +9,6 @@ use super::{
 };
 use crate::matrix::big_upload::{BigUploadState, BigUploads, Control, Running, WaitingFile};
 use crate::matrix::lanes::Rest;
-use crate::upload;
 
 /// A note whose write was cut short (its task stopped at the end of a session while
 /// the browser's store read before writing; here, as the fence holds it back) is

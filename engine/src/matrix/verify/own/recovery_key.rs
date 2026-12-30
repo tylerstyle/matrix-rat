@@ -6,7 +6,6 @@ use matrix_sdk_base::crypto::secret_storage::SecretStorageKey;
 use serde_json::json;
 
 use super::{OTHER, Pair, makes_the_identity, me};
-use crate::matrix::verify::late::tests::said;
 use crate::matrix::verify::{DeviceTrust, IdentityChecks, security};
 use crate::matrix::{Recovered, recovery};
 

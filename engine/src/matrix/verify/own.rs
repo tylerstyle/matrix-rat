@@ -53,7 +53,7 @@ use super::{
 };
 use crate::identity::{IdentityKey, Warning};
 use crate::matrix::crypto_handle::CryptoHandle;
-use crate::matrix::crypto_handle::tests::{Side, client_at, client_on, event, ours_at, room, them};
+use crate::matrix::crypto_handle::tests::{Side, client_at, client_on, ours_at, room};
 use crate::matrix::identity::{Identities, IdentityCmd, IdentityEvent, kept};
 use crate::matrix::invite::tests::encryption;
 use crate::matrix::spaces::fake::{self, Reply};

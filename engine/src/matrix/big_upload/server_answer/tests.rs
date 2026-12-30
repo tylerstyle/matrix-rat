@@ -2,7 +2,6 @@ use matrix_sdk::ruma::OwnedMxcUri;
 
 use super::super::slices::UploadError;
 use super::{MAX_ANSWER, answer, upload_answered, upload_url};
-use crate::upload;
 
 /// The upload goes to the server's media API under its own path; the session is
 /// given in a header, never in the address.

@@ -8,7 +8,6 @@ use serde_json::Value;
 
 use super::{OTHER, Pair, THIS, me, room_with, secret_requests_on};
 use crate::matrix::crypto_handle::tests::them;
-use crate::matrix::identity::kept;
 use crate::matrix::spaces::fake::Reply;
 use crate::matrix::verify::{
     Answer, DeviceTrust, KEY_WAIT, MAX_SECRET_RETRIES, VerifyCmd, VerifyStage, has_signing_keys,

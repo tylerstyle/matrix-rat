@@ -4,9 +4,7 @@
 use matrix_sdk::ruma::OwnedMxcUri;
 
 use super::slices::UploadError;
-#[cfg(any(target_family = "wasm", test))]
-use crate::text::sanitize_line;
-use crate::text::truncate;
+use crate::text::{sanitize_line, truncate};
 
 /// The most of the server's answer to an upload that is read.
 #[cfg(any(target_family = "wasm", test))]
@@ -29,7 +27,7 @@ pub(super) fn upload_url(homeserver: &url::Url) -> Option<url::Url> {
 /// What the server's answer to an upload (its `status` and its `text`) says: where the
 /// file now is, or why not. The server's words are made safe and short.
 #[cfg(any(target_family = "wasm", test))]
-pub(super) fn answer(status: u16, text: &str) -> Result<OwnedMxcUri, UploadError> {
+fn answer(status: u16, text: &str) -> Result<OwnedMxcUri, UploadError> {
     #[derive(serde::Deserialize)]
     struct Uploaded {
         content_uri: String,

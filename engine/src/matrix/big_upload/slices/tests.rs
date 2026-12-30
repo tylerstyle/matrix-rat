@@ -1,4 +1,4 @@
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
 use futures::executor::block_on;
 use matrix_sdk_base::crypto::AttachmentDecryptor;

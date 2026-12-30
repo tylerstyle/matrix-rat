@@ -1,4 +1,4 @@
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -11,11 +11,8 @@ use matrix_sdk_base::crypto::AttachmentDecryptor;
 
 use super::control::{Control, Step};
 use super::notes::{Interrupted, Noted, take_interrupted};
-use super::server_answer::answer;
 use super::slices::{Io, SLICE, UploadError};
-use super::{
-    BigUploadCmd, BigUploadState, BigUploadUpdate, BigUploads, QUEUEING_WAIT, Running, update,
-};
+use super::{BigUploadCmd, BigUploadState, BigUploadUpdate, BigUploads, QUEUEING_WAIT, Running};
 use crate::files::PickedFile;
 use crate::format::Outgoing;
 use crate::matrix::MatrixEvent;
@@ -23,28 +20,27 @@ use crate::matrix::lanes::{Lanes, Rest};
 use crate::matrix::outbox::Outbox;
 use crate::movie::tests::{bx, iphone_mov};
 use crate::picture_metadata::Metadata;
-use crate::upload;
 
 /// A big file's bytes in memory, read and gathered as the browser does it, with
 /// what it was asked.
 #[derive(Default)]
 pub(super) struct FakeIo {
-    file: Vec<u8>,
-    out: Vec<u8>,
+    pub(super) file: Vec<u8>,
+    pub(super) out: Vec<u8>,
     /// The slices read: where and how long.
-    reads: Vec<(u64, usize)>,
+    pub(super) reads: Vec<(u64, usize)>,
     /// The parts kept: their lengths (`None` for the rest of the file).
-    parts: Vec<Option<usize>>,
+    pub(super) parts: Vec<Option<usize>>,
     /// Answers to give to uploads, in turn.
-    answers: Vec<Result<OwnedMxcUri, UploadError>>,
+    pub(super) answers: Vec<Result<OwnedMxcUri, UploadError>>,
     /// The uploads asked for: their type and length.
-    uploads: Vec<(String, usize)>,
+    pub(super) uploads: Vec<(String, usize)>,
     /// The session's token at each upload.
-    tokens: Vec<Option<String>>,
+    pub(super) tokens: Vec<Option<String>>,
 }
 
 impl FakeIo {
-    fn of(file: &[u8]) -> Self {
+    pub(super) fn of(file: &[u8]) -> Self {
         Self {
             file: file.to_vec(),
             ..Self::default()

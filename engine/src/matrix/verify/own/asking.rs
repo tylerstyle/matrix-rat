@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::{OTHER, OURS, Pair, THIS, known_to_the_server, me};
 use crate::matrix::MatrixEvent;
-use crate::matrix::crypto_handle::tests::{FLOW, event, person, them};
+use crate::matrix::crypto_handle::tests::{FLOW, event, person};
 use crate::matrix::spaces::fake;
 use crate::matrix::verify::{Answer, TWO_AT_ONCE, Target, Verifier, VerifyCmd, VerifyStage};
 

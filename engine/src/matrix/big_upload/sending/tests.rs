@@ -9,9 +9,8 @@ use matrix_sdk::ruma::events::room::{MediaSource, ThumbnailInfo};
 use matrix_sdk::ruma::{OwnedMxcUri, UInt};
 use matrix_sdk::{Client, Room};
 
-use super::super::server_answer::answer;
 use super::super::slices::{SLICE, UploadError, gather};
-use super::{ENCRYPTED_TYPE, SESSION_REFUSED, Started, message_type, poster, upload_renewing};
+use super::{ENCRYPTED_TYPE, SESSION_REFUSED, Started, message_type, upload_renewing};
 use crate::matrix::MatrixEvent;
 use crate::matrix::big_upload::tests::{FakeIo, big_mov, noise, picked};
 use crate::matrix::big_upload::{BigUploadState, BigUploadUpdate, BigUploads};

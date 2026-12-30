@@ -54,17 +54,17 @@ const MAX_NOTE_BYTES: usize = 64 * 1024;
 /// An upload under way, as noted in the store.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Noted {
-    upload: u64,
-    room_id: String,
-    name: String,
-    size: u64,
+    pub(super) upload: u64,
+    pub(super) room_id: String,
+    pub(super) name: String,
+    pub(super) size: u64,
     /// A file waiting its turn, never started ([`super::BigUploadCmd::Waiting`]). A note
     /// without it is of an upload that started.
     #[serde(default)]
-    waiting: bool,
+    pub(super) waiting: bool,
     /// The message about it was being handed to the send queue: it may have been sent.
     #[serde(default)]
-    handed: bool,
+    pub(super) handed: bool,
 }
 
 /// A big upload that a closed or killed page cut off: the room it was going to, and the
@@ -92,18 +92,18 @@ impl std::fmt::Debug for Interrupted {
 #[derive(Clone)]
 pub(super) struct UnderWay {
     client: Client,
-    noted: Arc<tokio::sync::Mutex<Notes>>,
+    pub(super) noted: Arc<tokio::sync::Mutex<Notes>>,
     /// The worker's write fence ([`super::BigUploads::set_write_fence`]).
-    fence: Arc<AtomicBool>,
+    pub(super) fence: Arc<AtomicBool>,
     /// How often notes were asked to be forgotten, also while [`Self::noted`] is held.
     #[cfg(test)]
-    forgets: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) forgets: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The uploads under way: those noted, and those past [`MAX_NOTED`], only counted.
 #[derive(Default)]
-struct Notes {
-    all: Vec<Noted>,
+pub(super) struct Notes {
+    pub(super) all: Vec<Noted>,
     /// The numbers of those only counted (the oldest go past [`MAX_UNNOTED`]): one that
     /// ends is counted no more.
     unnoted: VecDeque<u64>,
@@ -126,7 +126,7 @@ impl Notes {
 }
 
 impl UnderWay {
-    fn new(client: Client) -> Self {
+    pub(super) fn new(client: Client) -> Self {
         Self {
             client,
             noted: Arc::default(),
@@ -137,7 +137,7 @@ impl UnderWay {
     }
 
     /// `noted` is under way (again, for another attempt).
-    async fn note(&self, noted: Noted) {
+    pub(super) async fn note(&self, noted: Noted) {
         self.note_all(vec![noted]).await;
     }
 
@@ -146,7 +146,7 @@ impl UnderWay {
     /// again) is the one most worth naming, and is never dropped for another. With
     /// nothing waiting to drop, the new one is not noted. The one left out is counted
     /// either way: the next start tells how many were not sent, not only those named.
-    async fn note_all(&self, noted: Vec<Noted>) {
+    pub(super) async fn note_all(&self, noted: Vec<Noted>) {
         let mut notes = self.noted.lock().await;
         for noted in noted {
             notes.unnoted.retain(|other| *other != noted.upload);
@@ -179,7 +179,7 @@ impl UnderWay {
 
     /// The message about the upload numbered `upload` is being handed to the send queue
     /// (`handed`), or did not get there.
-    async fn handed(&self, upload: u64, handed: bool) {
+    pub(super) async fn handed(&self, upload: u64, handed: bool) {
         let mut notes = self.noted.lock().await;
         let mut all = notes.all.iter_mut();
         if let Some(noted) = all.find(|other| other.upload == upload && other.handed != handed) {
@@ -189,12 +189,12 @@ impl UnderWay {
     }
 
     /// The upload numbered `upload` is no longer under way.
-    async fn forget(&self, upload: u64) {
+    pub(super) async fn forget(&self, upload: u64) {
         self.forget_all(&[upload]).await;
     }
 
     /// The uploads numbered `uploads` are no longer under way, in one write.
-    async fn forget_all(&self, uploads: &[u64]) {
+    pub(super) async fn forget_all(&self, uploads: &[u64]) {
         #[cfg(test)]
         self.forgets.fetch_add(1, Ordering::SeqCst);
         let mut notes = self.noted.lock().await;
@@ -208,7 +208,7 @@ impl UnderWay {
 
     /// Only the uploads numbered `uploads` are under way; the note is written whether
     /// or not that changed it.
-    async fn keep(&self, uploads: &[u64]) {
+    pub(super) async fn keep(&self, uploads: &[u64]) {
         let mut notes = self.noted.lock().await;
         notes.all.retain(|other| uploads.contains(&other.upload));
         notes.unnoted.retain(|other| uploads.contains(other));
@@ -251,9 +251,9 @@ impl UnderWay {
 /// start.
 #[derive(Clone)]
 pub(in crate::matrix) struct SentNotes {
-    under_way: UnderWay,
+    pub(super) under_way: UnderWay,
     /// The numbers not forgotten yet, by the place of their file in the send.
-    left: Arc<std::sync::Mutex<Vec<Option<u64>>>>,
+    pub(super) left: Arc<std::sync::Mutex<Vec<Option<u64>>>>,
 }
 
 impl SentNotes {

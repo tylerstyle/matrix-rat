@@ -16,8 +16,6 @@ use tokio::sync::oneshot;
 
 use super::control::Control;
 use super::notes::UnderWay;
-#[cfg(any(target_family = "wasm", test))]
-use super::server_answer::answer;
 use super::slices::{Io, PlatformIo, UploadError, gather};
 use super::{BigUploadState, update};
 use crate::files::PickedFile;
@@ -28,7 +26,7 @@ use crate::matrix::lanes::{Answer, Lanes, Rest, Turn};
 use crate::matrix::on_server;
 use crate::matrix::rooms::to_send::placed;
 use crate::picture_metadata::Metadata;
-use crate::upload::{self, BigFile, Thumbnail};
+use crate::upload::{BigFile, Thumbnail};
 
 /// Content type of what goes out of an encrypted room: no one but its members can tell.
 const ENCRYPTED_TYPE: &str = "application/octet-stream";

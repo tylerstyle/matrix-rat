@@ -17,7 +17,6 @@ use super::{Folder, Home, PASSWORD, Trip, makes_the_identity, me, serving};
 use crate::matrix::crypto_handle::tests::session;
 use crate::matrix::recovery::tests::uploads;
 use crate::matrix::spaces::fake;
-use crate::matrix::verify::late::tests::said;
 use crate::matrix::verify::{
     DeviceTrust, Identity, IdentityChecks, SET_UP_ELSEWHERE, Security, SetUpOutcome, UNPUBLISHED,
     security, set_up_cross_signing, watch_security,

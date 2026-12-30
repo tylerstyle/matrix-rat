@@ -7,7 +7,7 @@ use super::BigUploadState;
 /// can be stopped, and nothing is sent; from then on it goes. The task and a cancel each
 /// take the step under the lock, so that one of them is first: never held across a wait.
 #[derive(Default)]
-pub(super) struct Control(std::sync::Mutex<Step>);
+pub(super) struct Control(pub(super) std::sync::Mutex<Step>);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
@@ -25,13 +25,13 @@ pub(super) enum Step {
 }
 
 impl Control {
-    fn step(&self) -> Step {
+    pub(super) fn step(&self) -> Step {
         self.0.lock().map_or(Step::Ended, |step| *step)
     }
 
     /// The task is about to hand the message to the send queue: whether it may (no
     /// cancel came first).
-    fn begin_queueing(&self) -> bool {
+    pub(super) fn begin_queueing(&self) -> bool {
         let Ok(mut step) = self.0.lock() else {
             return false;
         };
@@ -45,7 +45,7 @@ impl Control {
     /// A cancel came: whether the message went to the queue, if that is known now (the
     /// task is to be stopped when it did not); `None` while it is being handed over,
     /// when the task answers once that is done.
-    fn cancel(&self) -> Option<bool> {
+    pub(super) fn cancel(&self) -> Option<bool> {
         let Ok(mut step) = self.0.lock() else {
             return Some(false);
         };
@@ -67,7 +67,7 @@ impl Control {
 
     /// The lane ended without a word on what became of the message: whether it was being handed
     /// over then. (The app has been told that it may be in the queue.)
-    fn unsure(&self) -> bool {
+    pub(super) fn unsure(&self) -> bool {
         let Ok(mut step) = self.0.lock() else {
             return false;
         };
@@ -80,7 +80,7 @@ impl Control {
 
     /// The upload's end, with `outcome`: what to tell the app, if anything is left to tell
     /// (nothing after a cancel that stopped it).
-    fn end(&self, outcome: Result<(), String>) -> Option<BigUploadState> {
+    pub(super) fn end(&self, outcome: Result<(), String>) -> Option<BigUploadState> {
         let Ok(mut step) = self.0.lock() else {
             return None;
         };

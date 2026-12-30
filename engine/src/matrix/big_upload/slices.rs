@@ -3,6 +3,7 @@
 //! video's size and length are read from it.
 
 use std::io::Read;
+#[cfg(not(target_family = "wasm"))]
 use std::sync::Arc;
 
 use matrix_sdk::Client;
@@ -10,8 +11,10 @@ use matrix_sdk::encryption::MediaEncryptionInfo;
 use matrix_sdk::ruma::OwnedMxcUri;
 use matrix_sdk_base::crypto::AttachmentEncryptor;
 
+#[cfg(target_family = "wasm")]
 use super::browser;
 use crate::files::PickedFile;
+#[cfg(not(target_family = "wasm"))]
 use crate::logsafe;
 use crate::movie::{self, Movie};
 use crate::picture_metadata::{self, Metadata, What};
@@ -20,7 +23,7 @@ use crate::upload::{self, BigFile};
 /// How much of a file is read, encrypted and gathered at a time: a few megabytes. AES
 /// runs at some tens of megabytes a second in the browser (no help from the processor
 /// there), so a slice holds the page's thread for tens of milliseconds at most.
-const SLICE: usize = 2 * 1024 * 1024;
+pub(super) const SLICE: usize = 2 * 1024 * 1024;
 
 /// The most of a video's `moov` box that is read to learn its size and length: a
 /// phone's is well under a megabyte for an hour of video.
@@ -69,13 +72,13 @@ pub(super) type PlatformIo = browser::BrowserIo;
 pub(super) type PlatformIo = MemoryIo;
 
 /// What was gathered of a big file, ready to go.
-struct Gathered {
-    big: BigFile,
+pub(super) struct Gathered {
+    pub(super) big: BigFile,
     /// The file's size, a picture's once it is cleaned: what goes out is as long (AES-CTR
     /// adds nothing).
-    size: u64,
+    pub(super) size: u64,
     /// The key and the hash of what goes out, in an encrypted room.
-    keys: Option<MediaEncryptionInfo>,
+    pub(super) keys: Option<MediaEncryptionInfo>,
 }
 
 /// Reads the file in slices and gathers what goes out: in an encrypted room each slice
@@ -259,14 +262,14 @@ impl SliceEncryptor {
 /// them: what the browser does with its own file, its `Blob` and XMLHttpRequest
 /// (`browser::BrowserIo`), done the plain way.
 #[cfg(not(target_family = "wasm"))]
-struct MemoryIo {
+pub(super) struct MemoryIo {
     file: Arc<[u8]>,
     out: Vec<u8>,
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl MemoryIo {
-    fn new(file: &PickedFile) -> Result<Self, String> {
+    pub(super) fn new(file: &PickedFile) -> Result<Self, String> {
         Ok(Self {
             file: Arc::clone(file.bytes()),
             out: Vec::new(),

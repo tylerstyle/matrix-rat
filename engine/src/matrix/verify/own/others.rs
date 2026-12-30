@@ -14,7 +14,7 @@ use super::{
 };
 use crate::identity::Warning;
 use crate::matrix::crypto_handle::tests::{
-    FLOW, Side, Two, event, room, them, them_on, up_to_the_emoji_with,
+    FLOW, Side, Two, room, them, them_on, up_to_the_emoji_with,
 };
 use crate::matrix::identity::{
     Identities, IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch, seen,

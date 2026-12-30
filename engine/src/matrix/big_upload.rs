@@ -38,6 +38,7 @@ mod browser;
 mod control;
 mod notes;
 mod sending;
+#[cfg(any(target_family = "wasm", test))]
 mod server_answer;
 mod slices;
 
@@ -56,9 +57,9 @@ use super::direct::Door;
 use super::lanes::{Lanes, Rest};
 use crate::files::PickedFile;
 use crate::format::Outgoing;
+use crate::logsafe;
 use crate::picture_metadata::Metadata;
 use crate::rt::{self, JoinSet};
-use crate::{logsafe, upload};
 
 pub(super) use notes::SentNotes;
 pub(crate) use notes::noted_name;
