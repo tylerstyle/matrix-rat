@@ -1,6 +1,6 @@
-//! What the tests of a restart do: whatever asks the worker for something, by an action, by a
-//! button of a window or as a window opens. And how the worker stops: before it has answered, or
-//! before it is asked.
+//! What the tests of a restart do: whatever asks the worker for something, by an action, by a row
+//! of the palette, by a button of a window or as a window opens. And how the worker stops: before
+//! it has answered, or before it is asked.
 
 use std::collections::BTreeSet;
 
@@ -8,12 +8,14 @@ use super::super::held::Window;
 use super::super::inventory::{Fixture, extra_sweep_fixtures, fixtures};
 use super::super::needs::{self, SELECTED, SITUATIONS, Seat};
 use super::super::samples::{self, ME};
-use crate::action::Pane;
-use crate::action::table::{ACTIONS, About, ActionSpec};
+use crate::action::table::{ACTIONS, About, ActionSpec, action_spec};
+use crate::action::{Action, Pane};
 use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crate::matrix::{
     MatrixEvent, MatrixHandle, SyncStatus, matrix_event_channel, refuse_command_during_restart,
 };
+use crate::modal::Modal;
+use crate::palette::Target;
 use crate::ui::hit::HitId;
 use crate::verify::GUARD;
 
@@ -176,6 +178,83 @@ impl Way for Does {
         seat.app.carry_out(self.spec.action);
         true
     }
+}
+
+/// A row of the palette that does what no key can be bound to: a setting, the window of the keys,
+/// what is done with the open room.
+pub(super) struct Row {
+    action: Action,
+    title: String,
+    set_up: fn(&mut Seat),
+}
+
+impl Row {
+    /// Opens the palette, and tells which rows can be chosen: where each is, what it does and
+    /// what it is called.
+    fn all(seat: &mut Seat) -> Vec<(usize, Action, String)> {
+        seat.app.modal = None;
+        seat.app.open_palette();
+        let Some(Modal::Palette(palette)) = &seat.app.modal else {
+            return Vec::new();
+        };
+        let entries =
+            (0..palette.filtered.len()).filter_map(|at| Some((at, palette.entry_at(at)?)));
+        let enabled = entries.filter(|(_, entry)| entry.enabled);
+        let rows = enabled.filter_map(|(at, entry)| match &entry.target {
+            Target::Action(action) => Some((at, *action, entry.title.clone())),
+            Target::Room(_) | Target::Space(_) | Target::Theme(_) => None,
+        });
+        rows.collect()
+    }
+}
+
+impl Way for Row {
+    fn name(&self) -> String {
+        format!("\"{}\" in the palette", self.title)
+    }
+
+    fn begin(&self) -> Seat {
+        let mut seat = Seat::new();
+        (self.set_up)(&mut seat);
+        seat.seen();
+        asked(&mut seat);
+        seat
+    }
+
+    fn stands_in(&self) -> Option<Window> {
+        None
+    }
+
+    fn go(&self, seat: &mut Seat) -> bool {
+        seat.clock.pass(GUARD * 2);
+        let rows = Self::all(seat);
+        let Some((at, ..)) = rows.iter().find(|(_, action, _)| *action == self.action) else {
+            seat.app.modal = None;
+            return false;
+        };
+        seat.app.run_palette_at(*at);
+        true
+    }
+}
+
+/// Each of them where it can first be chosen.
+pub(super) fn rows() -> Vec<Row> {
+    let mut all: Vec<Row> = Vec::new();
+    for (_, set_up) in SITUATIONS {
+        let mut seat = Seat::new();
+        set_up(&mut seat);
+        seat.seen();
+        for (_, action, title) in Row::all(&mut seat) {
+            if action_spec(action).is_none() && !all.iter().any(|row| row.action == action) {
+                all.push(Row {
+                    action,
+                    title,
+                    set_up: *set_up,
+                });
+            }
+        }
+    }
+    all
 }
 
 pub(super) struct Clicks {

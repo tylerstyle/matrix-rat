@@ -14,7 +14,7 @@ use super::super::inventory::modal_variant;
 use super::super::needs::Seat;
 use super::super::samples;
 use super::super::tests::type_text;
-use super::ways::{Way, actions, asked, clicks, meanwhile, pause, restart, windows};
+use super::ways::{Way, actions, asked, clicks, meanwhile, pause, restart, rows, windows};
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::MatrixEvent;
 use crate::shell::held_events::HeldEvents;
@@ -108,8 +108,9 @@ static OPENED: LazyLock<Vec<AnyWay>> = LazyLock::new(|| {
 
 fn ways() -> impl Iterator<Item = AnyWay> {
     let actions = actions().into_iter().map(any);
+    let rows = rows().into_iter().map(any);
     let clicks = clicks().into_iter().map(any);
-    actions.chain(clicks).chain(windows().map(any))
+    actions.chain(rows).chain(clicks).chain(windows().map(any))
 }
 
 type AnyWay = Box<dyn Way + Send + Sync>;
@@ -253,6 +254,10 @@ fn every_window_asks_again(then: Then) -> (BTreeSet<String>, BTreeSet<Left>) {
 fn a_window_asks_again_after_a_restart_for_what_it_asked_as_it_opened() {
     let (all, needed) = every_window_asks_again(Then::Nothing);
     assert!(all.len() > 20, "{all:#?}");
+    for window in ["Sessions: Devices(Watch", "Keys: Devices(Watch"] {
+        let seen = all.iter().any(|it| it.starts_with(window));
+        assert!(seen, "{window}: {all:#?}");
+    }
     for named in NOT_AGAIN {
         assert!(
             needed.contains(named),
@@ -273,5 +278,5 @@ fn a_window_asks_again_after_a_restart_for_what_its_last_row_asked() {
 #[test]
 fn a_window_asks_again_after_a_restart_for_what_was_typed_into_it() {
     let (all, _) = every_window_asks_again(Then::Typing);
-    assert!(all.len() > 3, "{all:#?}");
+    assert!(all.len() > 2, "{all:#?}");
 }

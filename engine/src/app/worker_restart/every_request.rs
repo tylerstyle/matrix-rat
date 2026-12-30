@@ -1,12 +1,12 @@
 //! The worker stops before it has answered, or is asked while it starts anew and refuses, and then
 //! another one is there. Whatever the app asks the worker for is asked here in this way: by every
-//! action, and by every button of every window. After the restart the same can be asked again.
+//! action, by every row of the palette, and by every button of every window. After the restart the same can be asked again.
 //! What a window that is open asks by itself is in `open_window.rs`.
 
 use std::collections::BTreeSet;
 
 use super::super::needs::Seat;
-use super::ways::{Way, actions, asked, clicks, meanwhile, restart};
+use super::ways::{Way, actions, asked, clicks, meanwhile, restart, rows};
 use crate::action::Action;
 use crate::ui::rows_in_view::none;
 
@@ -105,6 +105,22 @@ fn what_was_asked_before_a_restart_can_be_asked_after_it() {
         }
     }
     assert!(known.len() > 40, "{}", known.len());
+    none(&wrong);
+}
+
+#[test]
+fn what_a_row_of_the_palette_asked_before_a_restart_can_be_asked_after_it() {
+    let mut wrong = Vec::new();
+    let mut looked_at = 0;
+    for way in rows() {
+        let mut seat = way.begin();
+        way.go(&mut seat);
+        if !asked(&mut seat).is_empty() {
+            looked_at += 1;
+            wrong.extend(stays(&way));
+        }
+    }
+    assert!(looked_at > 5, "{looked_at}");
     none(&wrong);
 }
 
