@@ -384,7 +384,14 @@ impl RowGuard {
         }
     }
 
-    /// Nobody is highlighted: what was is gone, and the user has not chosen since.
+    /// Nobody is highlighted until the user chooses, or [`Self::chosen`] does it for them. A step
+    /// down goes to the row `at`.
+    pub fn let_go(&mut self, at: usize) {
+        self.gap = Some(at);
+    }
+
+    /// Nobody is highlighted: what was is gone, or [`Self::let_go`] of, and the user has not
+    /// chosen since.
     pub fn nobody(&self) -> bool {
         self.gap.is_some()
     }

@@ -179,7 +179,7 @@ impl App {
         let (in_space, can_add) = self.space_context(space_id);
         popup.set_space_context(in_space, can_add);
         if self.is_demo() {
-            popup.details = Some(self.demo_space_details(space_id, &name));
+            popup.set_details(self.demo_space_details(space_id, &name));
             popup.demo_access();
         }
         if let Some(row) = select {
@@ -946,6 +946,37 @@ mod tests {
                 result: Ok(Box::new(details(can_edit))),
             },
         );
+    }
+
+    /// The first thing there may be to leave it: Enter in a window that has just opened does not
+    /// ask about that, neither before the details are in nor after it.
+    #[test]
+    fn enter_in_the_info_of_a_space_that_has_just_opened_does_not_ask_to_leave_it() {
+        for (can_edit, first) in [(false, InfoRow::Invite), (true, InfoRow::Name)] {
+            let (mut app, mut terminal, mut commands) = connected();
+            app.select_space(Some(0));
+            app.perform(Action::SpaceInfo);
+            let before = screen(&mut app, &mut terminal);
+            assert!(before.contains("  Leave space"), "{before}");
+            assert!(!before.contains("› "), "{before}");
+            assert!(!before.contains("gone"), "{before}");
+            app.on_event(key(KeyCode::Enter));
+            assert_eq!(info(&app).current(), None);
+            assert!(app.question().is_none());
+            let result = Ok(Box::new(details(can_edit)));
+            let room_id = SPACE.into();
+            sent(&mut commands);
+            answer(&mut app, ManageEvent::Info { room_id, result });
+            assert_eq!(info(&app).current(), Some(first));
+            let after = screen(&mut app, &mut terminal);
+            assert!(!after.contains("› Leave"), "{after}");
+            app.on_event(key(KeyCode::Enter));
+            assert!(app.question().is_none());
+            // (Another window may take the place of this one, which is all the worker hears.)
+            let mut said = described(&mut commands);
+            said.retain(|command| command != "StopInfo");
+            assert_eq!(said, [""; 0]);
+        }
     }
 
     /// "Leave space" asks as "Leave room" does: what the worker knows of the space is asked for as

@@ -41,6 +41,33 @@ pub enum InfoRow {
 }
 
 impl InfoRow {
+    /// Whether Enter on it only opens something, or closes it: nothing is changed by that alone,
+    /// and no question is asked that a second Enter says yes to.
+    pub(super) fn changes_nothing(self) -> bool {
+        match self {
+            InfoRow::Pinned
+            | InfoRow::Gallery
+            | InfoRow::Name
+            | InfoRow::Topic
+            | InfoRow::Invite
+            | InfoRow::OwnName
+            | InfoRow::AddToSpace
+            | InfoRow::AddChild
+            | InfoRow::Child(_)
+            | InfoRow::SettingsToggle
+            | InfoRow::Member(_) => true,
+            InfoRow::Favourite
+            | InfoRow::LowPriority
+            | InfoRow::Notify
+            | InfoRow::RemoveFromSpace
+            | InfoRow::Leave
+            | InfoRow::KnockRequest(_)
+            | InfoRow::ImagePack(_)
+            // (Some of them open a page.)
+            | InfoRow::Setting(_) => false,
+        }
+    }
+
     /// The label of the row's value while it is being typed (only the name, the own
     /// name and the topic are).
     pub fn edit_label(self) -> &'static str {

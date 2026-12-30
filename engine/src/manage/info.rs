@@ -196,6 +196,15 @@ impl std::fmt::Debug for SpaceRef {
     }
 }
 
+/// What to highlight once the details are in: most rows come only with them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    /// The row the window was opened for.
+    Row(InfoRow),
+    /// The first one that changes nothing, or somebody the user looks for by then.
+    Harmless,
+}
+
 #[derive(Clone)]
 pub struct InfoPopup {
     pub room_id: String,
@@ -253,8 +262,8 @@ pub struct InfoPopup {
     /// By room of this space: the number of the newest request known here to suggest it, or
     /// no longer.
     pub suggested: HashMap<String, u64>,
-    /// A row to select once it is there: some only exist when the details are in.
-    pub wanted: Option<InfoRow>,
+    /// See [`Wanted`]. `None` once the user has chosen for themselves.
+    wanted: Option<Wanted>,
     /// Counts replacements of the room details so the row list knows when to rebuild.
     pub(super) details_rev: u64,
     /// The popup's rows as last built, kept until one of their inputs changes.
@@ -307,12 +316,22 @@ impl InfoPopup {
         }
     }
 
-    /// The info of a space.
+    /// The info of a space. Until its details are in, there is hardly more to do than to leave it:
+    /// nothing is highlighted then, so that Enter in a window that has just opened does not ask
+    /// about that. With the details the first row that changes nothing is.
     pub fn for_space(space_id: &str, name: &str) -> Self {
-        Self {
+        let mut popup = Self {
             space: true,
+            wanted: Some(Wanted::Harmless),
             ..Self::new(space_id, name, RoomKind::Room)
-        }
+        };
+        popup.guard.let_go(0);
+        popup
+    }
+
+    /// Nothing is highlighted yet, because the details are still to come.
+    pub fn opening(&self) -> bool {
+        self.wanted == Some(Wanted::Harmless)
     }
 
     /// What the room list says about this room and the spaces. The selection stays on its
@@ -643,12 +662,13 @@ impl InfoPopup {
             self.point_at(at);
             self.reveal = true;
         } else if self.details.is_none() {
-            self.wanted = Some(row);
+            self.wanted = Some(Wanted::Row(row));
         }
     }
 
     /// The row at `at` is highlighted.
     pub fn point_at(&mut self, at: usize) {
+        self.wanted = None;
         self.selected = at;
         self.blind = false;
         self.guard.chosen(at);
@@ -713,7 +733,12 @@ impl InfoPopup {
         } else {
             rows.iter().position(|r| matches!(r, InfoRow::Member(_)))
         };
+        let nobody = self.guard.nobody();
         self.guard.narrowed();
+        if nobody && wanted.is_none() {
+            // Nor is anybody now.
+            self.guard.let_go(self.selected);
+        }
         self.blind = !all && wanted.is_none();
         self.selected = wanted.unwrap_or(self.selected.min(rows.len().saturating_sub(1)));
         self.reveal = true;
@@ -848,7 +873,19 @@ impl InfoPopup {
             // They were loaded: what stood there before was no list of the room's yet.
             self.guard.loaded();
         }
-        if let Some(row) = self.wanted.take() {
+        let row = match self.wanted.take() {
+            Some(Wanted::Row(row)) => Some(row),
+            Some(Wanted::Harmless) => {
+                let looked_for = !self.looks_for().is_empty();
+                let mut rows = self.rows().into_iter();
+                rows.find(|row| match looked_for {
+                    true => matches!(row, InfoRow::Member(_)),
+                    false => row.changes_nothing(),
+                })
+            }
+            None => None,
+        };
+        if let Some(row) = row {
             self.select(row);
         }
     }

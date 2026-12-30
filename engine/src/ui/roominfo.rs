@@ -381,7 +381,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     let choose = format!("{CHOOSE_ANOTHER} · Esc close");
     let footer = if info.on_top.field().is_some() {
         "Enter save · Esc cancel"
-    } else if highlighted.is_none() {
+    } else if highlighted.is_none() && !info.opening() {
         &choose
     } else if matches!(current, Some(InfoRow::Member(_))) {
         "Enter info · type to filter · Esc close"
@@ -1103,7 +1103,10 @@ fn status_text(
         );
     }
     if info.guard.nobody() {
-        return ("That entry is gone.".to_owned(), Role::Muted);
+        // (Nothing has gone where nothing was there yet, or nobody is found.)
+        let gone = !info.opening() && !info.typing_blind();
+        let words = if gone { "That entry is gone." } else { "" };
+        return (words.to_owned(), Role::Muted);
     }
     let text = match current {
         Some(InfoRow::Favourite) => "Favourites are listed first in the room list.",
