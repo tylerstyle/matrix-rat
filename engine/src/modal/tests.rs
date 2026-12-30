@@ -247,7 +247,7 @@ pub(crate) fn every_popup() -> Vec<Modal> {
             unread: true,
             mine: false,
         }],
-        false,
+        crate::modal::ThreadsLoad::Done,
     );
 
     let mut keywords = crate::keywords::KeywordsPopup::new(Some((vec!["secretword".into()], 1)));
@@ -384,53 +384,72 @@ pub(crate) fn every_popup() -> Vec<Modal> {
             .expect("valid crash note fixture"),
         )),
     ];
-    // A new kind of popup is added above: the names here are all there are.
-    let kinds: std::collections::BTreeSet<&str> = popups.iter().map(kind).collect();
-    assert_eq!(kinds.len(), KINDS, "a kind of popup is missing");
     popups.into()
 }
 
-/// How many kinds of popup [`kind`] names.
-const KINDS: usize = 34;
+/// Names every kind of popup with one of its stored screens: a new one does not compile here until
+/// it has a line.
+macro_rules! kinds {
+    ($($kind:ident: $screen:literal,)*) => {
+        pub(crate) const KINDS: &[&str] = &[$(stringify!($kind)),*];
+        /// The names of their `.snap` files begin with the module of the test.
+        pub(crate) const SCREENS: &[&str] = &[$($screen),*];
 
-/// The kind of `modal`, matched without a wildcard: a new kind breaks the build here
-/// until [`every_popup`] has one of it (and [`KINDS`] counts it).
-fn kind(modal: &Modal) -> &'static str {
-    match modal {
-        Modal::Login(_) => "Login",
-        Modal::Recovery(_) => "Recovery",
-        Modal::Emoji(_) => "Emoji",
-        Modal::QuickReact(_) => "QuickReact",
-        Modal::Settings(_) => "Settings",
-        Modal::Verify(_) => "Verify",
-        Modal::Search(_) => "Search",
-        Modal::Palette(_) => "Palette",
-        Modal::GlobalSearch(_) => "GlobalSearch",
-        Modal::New(_) => "New",
-        Modal::RoomInfo(_) => "RoomInfo",
-        Modal::UserInfo(_) => "UserInfo",
-        Modal::OwnProfile(_) => "OwnProfile",
-        Modal::Menu(_) => "Menu",
-        Modal::Keybinds(_) => "Keybinds",
-        Modal::IgnoredUsers(_) => "IgnoredUsers",
-        Modal::Report(_) => "Report",
-        Modal::Pinned(_) => "Pinned",
-        Modal::ReasonConfirm(_) => "ReasonConfirm",
-        Modal::Sessions(_) => "Sessions",
-        Modal::Keys(_) => "Keys",
-        Modal::PollForm(_) => "PollForm",
-        Modal::PollVote(_) => "PollVote",
-        Modal::Stickers(_) => "Stickers",
-        Modal::Details(_) => "Details",
-        Modal::Threads(_) => "Threads",
-        Modal::Keywords(_) => "Keywords",
-        Modal::Identities(_) => "Identities",
-        Modal::Doctor(_) => "Doctor",
-        Modal::Saved(_) => "Saved",
-        Modal::Collect(_) => "Collect",
-        Modal::Gallery(_) => "Gallery",
-        Modal::Toast(_) => "Toast",
-        Modal::CrashNote(_) => "CrashNote",
+        fn kind(modal: &Modal) -> &'static str {
+            match modal {
+                $(Modal::$kind(_) => stringify!($kind),)*
+            }
+        }
+    };
+}
+
+kinds! {
+    Login: "login_form",
+    Recovery: "browser_recovery_wide",
+    Emoji: "emoji_picker_react_80x24",
+    QuickReact: "window_quick_reactions",
+    Settings: "settings_menu",
+    Verify: "verify_compare",
+    Search: "find_bar",
+    Palette: "command_palette",
+    GlobalSearch: "global_search",
+    New: "new_chooser",
+    RoomInfo: "room_info",
+    UserInfo: "user_info_modal",
+    OwnProfile: "own_profile_modal",
+    Menu: "menu_message",
+    Keybinds: "keybinds_editor",
+    IgnoredUsers: "ignored_users_popup",
+    Report: "report_form_modal",
+    Pinned: "pinned_popup",
+    ReasonConfirm: "reason_confirm_redact",
+    Sessions: "sessions_popup",
+    Keys: "keys_popup_ok",
+    PollForm: "window_poll_form",
+    PollVote: "window_poll_vote",
+    Stickers: "window_stickers",
+    Details: "message_details",
+    Threads: "threads_popup",
+    Keywords: "keywords_popup",
+    Identities: "the_list_of_changed_identities_80x24",
+    Doctor: "doctor_80x24",
+    Saved: "saved_gone_80",
+    Collect: "phone_archive_dialog_41",
+    Gallery: "gallery_list_80",
+    Toast: "toast_popup_41_browser",
+    CrashNote: "window_crash_note",
+}
+
+#[test]
+fn every_popup_has_one_of_every_kind() {
+    let there: Vec<&str> = every_popup().iter().map(kind).collect();
+    let mut left = KINDS.iter().filter(|kind| !there.contains(kind));
+    if let Some(kind) = left.next() {
+        panic!(
+            "add a `Modal::{kind}` with private words in it to `every_popup` in \
+             engine/src/modal/tests.rs: other tests look whether they get into a log, and whether \
+             the window can be drawn in every size"
+        );
     }
 }
 

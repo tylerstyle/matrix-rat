@@ -172,7 +172,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
     }
     popup_state.page = page;
     popup_state.most = lines.len().saturating_sub(page);
-    popup_state.scroll = popup_state.scroll.min(popup_state.most);
+    popup_state.scroll = if popup_state.at_the_end {
+        popup_state.most
+    } else {
+        popup_state.scroll.min(popup_state.most)
+    };
     let scrolling = (popup_state.most > 0).then(|| {
         let esc = footer.rsplit(" · ").next().unwrap_or(footer);
         // In the field, the arrows go on to the buttons.

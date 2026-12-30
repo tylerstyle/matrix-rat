@@ -61,6 +61,7 @@ use self::drain::{Drain, Limits, Stored};
 use super::MatrixEvent;
 use super::crypto_handle::CryptoHandle;
 use super::devices::DevicesEvent;
+use super::direct::Door;
 use super::recovery::RecoveryKey;
 use crate::rt;
 use crate::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -181,6 +182,8 @@ enum Stopped {
     TurnedOn,
     /// This device may not make one: it is not verified, or has no signing keys.
     NotVerified,
+    /// The write fence is up: whether this device may is not known.
+    Fenced,
     Unsupported,
     Failed,
 }
@@ -204,6 +207,7 @@ impl Stopped {
             Self::TurnedOff => "it was turned off meanwhile",
             Self::TurnedOn => "it was turned on again on another device",
             Self::NotVerified => "this device is not verified",
+            Self::Fenced => "another tab is in use",
             Self::Unsupported => "your homeserver does not support it",
             Self::Failed => "the homeserver or this device's store reported an error",
         }
@@ -509,6 +513,7 @@ const GONE: &str = "Nothing is caught now: the place for messages is gone from y
 #[derive(Clone)]
 pub(super) struct Catcher {
     client: Client,
+    door: Door,
     crypto: CryptoHandle,
     events: crate::matrix::MatrixEventTx,
     /// Held by whatever changes the stored device.
@@ -530,6 +535,7 @@ pub(super) struct Catcher {
 impl Catcher {
     pub(super) fn new(
         client: Client,
+        door: Door,
         crypto: CryptoHandle,
         events: crate::matrix::MatrixEventTx,
         refresh: Arc<Notify>,
@@ -537,6 +543,7 @@ impl Catcher {
     ) -> Self {
         Self {
             client,
+            door,
             crypto,
             events,
             lane: Arc::default(),
@@ -656,14 +663,21 @@ impl Catcher {
     /// Whether this device may put a stored device up: one that is not signed by the
     /// account's identity would be left out by everyone who writes to verified devices.
     /// Where only the signature of this device is missing, it is made now.
+    ///
+    /// Whoever asks has the lane. So the end of the write fence is not waited for here.
     async fn may_create(&self) -> Result<(), Stopped> {
-        let limit = self.limits.request;
-        if self.signs().await
-            && super::recovery::signed_here(&self.client, &[Duration::ZERO], limit).await
-        {
-            Ok(())
-        } else {
-            Err(Stopped::NotVerified)
+        if !self.signs().await {
+            return Err(Stopped::NotVerified);
+        }
+        let (once, limit) = (&[Duration::ZERO], self.limits.request);
+        let is_signed = || {
+            let signed = super::recovery::signed_here(&self.client, &self.door, once, limit);
+            Box::pin(signed)
+        };
+        match self.door.unless_fenced(is_signed).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Stopped::NotVerified),
+            Err(_) => Err(Stopped::Fenced),
         }
     }
 
@@ -1027,10 +1041,16 @@ impl Catcher {
             }
             Err(_) => return CatchOutcome::failed(FAILED),
         };
-        if self.may_create().await.is_err() {
-            return CatchOutcome::failed(
-                "Only a verified device can turn it on. Verify this one first.",
-            );
+        match self.may_create().await {
+            Ok(()) => {}
+            Err(Stopped::Fenced) => {
+                return CatchOutcome::failed("Could not turn it on: another tab is in use.");
+            }
+            Err(_) => {
+                return CatchOutcome::failed(
+                    "Only a verified device can turn it on. Verify this one first.",
+                );
+            }
         }
         let store = match self.secret_store(&recovery_key).await {
             Ok(store) => store,
@@ -1545,8 +1565,16 @@ impl Catcher {
     pub(super) async fn look_after(self) {
         rt::sleep(self.times.start + up_to(self.times.spread)).await;
         loop {
-            if let Err(stopped) = self.look().await {
-                tracing::debug!(why = ?stopped, "the stored device was not looked after");
+            match self.look().await {
+                Ok(()) => {}
+                // The next look is hours away.
+                Err(Stopped::Fenced) => {
+                    self.door.while_fenced().await;
+                    continue;
+                }
+                Err(stopped) => {
+                    tracing::debug!(why = ?stopped, "the stored device was not looked after");
+                }
             }
             // Out of step with the account's other devices, which hear of a change at the
             // same moment.

@@ -11,10 +11,13 @@
 //! | `people.rs` | something about a person |
 //! | `room_info.rs` | Room info and the settings of a room |
 //! | `log_out.rs`, `login.rs` | logging out, in the settings and on the login screen |
-//! | `everywhere.rs` | every question there is, by one rule |
+//! | `everywhere.rs`, `every_kind.rs` | every question there is, by one rule |
 //! | `soon_after.rs`, `held_down.rs`, `message_box.rs` | presses by accident answer nothing |
+//! | `bar_went.rs` | a second tap on a key that has gone does nothing to what stands there |
 
+mod bar_went;
 mod chats;
+mod every_kind;
 mod everywhere;
 mod held_down;
 mod log_out;
@@ -143,7 +146,9 @@ impl Screen {
 
     /// The window has another size now, as when a phone's keyboard opens.
     fn resize(&mut self, (width, height): (u16, u16)) {
-        self.app.set_key_bar(width < 60 || height <= 12);
+        let touched = self.app.platform.is_browser();
+        self.app
+            .set_key_bar(touched && (width < 60 || height <= 12));
         self.terminal.backend_mut().resize(width, height);
         self.app.on_event(InputEvent::Resize(width, height));
         self.draw();

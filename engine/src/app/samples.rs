@@ -88,7 +88,7 @@ macro_rules! samples {
 
         /// The line `event` belongs to.
         #[cfg_attr(not(test), expect(dead_code, reason = "read by the test of the list"))]
-        fn $kind(event: &$event) -> &'static str {
+        pub(super) fn $kind(event: &$event) -> &'static str {
             match event {
                 $($(#[$cfg])* $event::$name { .. } => stringify!($name)),+
             }
@@ -326,7 +326,7 @@ samples! {
     }];
     Queued => |asked| {
         let request = asked.last(|command| match command {
-            MatrixCmd::AskQueued { request } => Some(*request),
+            MatrixCmd::AskQueued { request, .. } => Some(*request),
             _ => None,
         });
         vec![MatrixEvent::Queued {
@@ -939,10 +939,10 @@ samples! {
         }]
     };
     #[cfg(not(target_family = "wasm"))]
-    Agent => |asked| vec![MatrixEvent::Agent(AgentEvent::WatchEnded {
-        room_id: asked.room(),
-        reason: text("The room was left"),
-    })];
+    Agent => |asked| all(AGENT, asked)
+        .into_iter()
+        .map(MatrixEvent::Agent)
+        .collect();
     Collect => |asked| all(COLLECT, asked)
         .into_iter()
         .map(MatrixEvent::Collect)
@@ -1235,6 +1235,39 @@ fn devices_watch(asked: &Asked) -> u64 {
         DevicesCmd::Watch(watch) => *watch,
         _ => None,
     })
+}
+
+samples! {
+    /// For `serve` and the commands beside the app, which ask all of it with numbers of their own.
+    AGENT, kind_of_agent, AgentEvent:
+    Sent => |_| vec![AgentEvent::Sent {
+        request: 1,
+        result: Ok(text("$sent:example.org")),
+    }];
+    Read => |_| vec![AgentEvent::Read {
+        request: 1,
+        result: Err(text("The room was left")),
+    }];
+    Watched => |asked| vec![AgentEvent::Watched {
+        room_id: asked.room(),
+        messages: Vec::new(),
+    }];
+    WatchEnded => |asked| vec![AgentEvent::WatchEnded {
+        room_id: asked.room(),
+        reason: text("The room was left"),
+    }];
+    Reacted => |_| vec![AgentEvent::Reacted {
+        request: 1,
+        result: Ok(true),
+    }];
+    Found => |_| vec![AgentEvent::Found {
+        request: 1,
+        result: Err(text("The room was left")),
+    }];
+    Fetched => |_| vec![AgentEvent::Fetched {
+        request: 1,
+        result: Ok(PNG.to_vec()),
+    }];
 }
 
 samples! {
@@ -1553,9 +1586,61 @@ samples! {
     }];
 }
 
+/// As [`kind_of`], and of news that carries other news also which: `Manage(Left)`. A test that
+/// asks about every kind of news asks by this.
+#[cfg(test)]
+pub(super) fn whole_kind_of(event: &MatrixEvent) -> String {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "a test below asks for whatever carries other news"
+    )]
+    let inside = match event {
+        MatrixEvent::Manage(event) => kind_of_manage(event),
+        MatrixEvent::Agent(event) => kind_of_agent(event),
+        MatrixEvent::Devices(event) => kind_of_devices(event),
+        MatrixEvent::Keywords(event) => kind_of_keywords(event),
+        MatrixEvent::Push(event) => kind_of_push(event),
+        MatrixEvent::Identity(event) => kind_of_identity(event),
+        MatrixEvent::Saved(event) => kind_of_saved(event),
+        MatrixEvent::Collect(event) => kind_of_collect(event),
+        // The form for a login is told of its own accord. This one answers a question of the
+        // session.
+        MatrixEvent::Queued {
+            request: Some(_), ..
+        } => "asked",
+        _ => return kind_of(event).to_owned(),
+    };
+    format!("{}({inside})", kind_of(event))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn news_that_carries_other_news_is_told_apart_by_what_it_carries() {
+        let app = App::demo();
+        let asked = Asked {
+            app: &app,
+            commands: &[],
+        };
+        let mut carry = 0;
+        for line in include_str!("../matrix/protocol/events.rs").lines() {
+            let carries = line.trim().strip_suffix("Event),");
+            let Some((kind, _)) = carries.and_then(|line| line.split_once('(')) else {
+                continue;
+            };
+            carry += 1;
+            let (_, make) = EVENTS.iter().find(|(name, _)| *name == kind).unwrap();
+            let apart = |event: &MatrixEvent| whole_kind_of(event) != kind;
+            assert!(
+                make(&asked).iter().all(apart),
+                "`{kind}` carries news of several kinds: give it an arm in `whole_kind_of` in \
+                 engine/src/app/samples.rs, or the tests are content with one of them"
+            );
+        }
+        assert!(carry >= 8, "{carry}");
+    }
 
     #[test]
     fn every_sample_stands_in_the_line_of_its_kind() {
@@ -1578,6 +1663,7 @@ mod tests {
         };
         check(EVENTS, kind_of, &asked);
         check(MANAGE, kind_of_manage, &asked);
+        check(AGENT, kind_of_agent, &asked);
         check(DEVICES, kind_of_devices, &asked);
         check(KEYWORDS, kind_of_keywords, &asked);
         check(PUSH, kind_of_push, &asked);

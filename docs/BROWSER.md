@@ -63,9 +63,9 @@ by itself.
 
 Switch on **Settings → Record voice messages** first. The browser asks for the microphone at your first recording.
 
-Start and stop with 🎤 in the message box, `Alt-M`, or `Rec` on a phone's key bar. The recording waits in the message box: listen to it
-(`Alt-L`), send it (`Enter`), or throw it away (`✕`). It stops by itself after 10 minutes, or when you switch to another tab or app. What
-was recorded until then waits in the message box.
+Start and stop with 🎤 in the message box, `Alt-M`, or `Rec` on a phone's key bar. A click on the running time at the bottom stops, too.
+The recording waits in the message box: listen to it (`Alt-L`), send it (`Enter`), or throw it away (`✕`). It stops by itself after 10
+minutes, or when you switch to another tab or app. What was recorded until then waits in the message box.
 
 ## Sending files
 
@@ -73,6 +73,7 @@ Pick, paste or drop files of up to **100 MiB** each, or less if your server take
 other, with their progress in the chat, while you go on writing.
 
 - `Del` on an upload stops it. If it had just finished, it is sent all the same, and the app says so.
+- While a picture is prepared, the page does not react for a moment. `Del` cancels it right after that.
 - A failed upload can be tried again while the page stays open. After a reload, attach the file again.
 - HEVC videos, as iPhones film them, go as they are. Not every app plays them.
 - With [Remove picture metadata](SETTINGS.md#picture-metadata) on, pictures over 20 MB are not sent.
@@ -100,7 +101,7 @@ You type with your phone's own keyboard. The square **➤** beside the message b
 | `Esc`, `Tab`, arrows | as on a keyboard |
 | `Ctrl`, `Alt` | a tap holds it for the next key, a long press until you tap it again |
 | `↵` | Enter: opens or switches what the arrows reached. In the message box it makes a new line |
-| `Paste`, `Rec` | pastes; records, once that is switched on |
+| `Paste`, `Rec` | pastes text; records, once that is switched on |
 
 **Enter** makes a new line, unless you set **Settings → Enter on phones** to `send`. Then `Alt` and Enter, or **Line break** in `☰`, make
 one.

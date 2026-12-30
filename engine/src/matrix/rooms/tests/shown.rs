@@ -363,7 +363,10 @@ async fn with_threads(
     let room = client
         .get_room(<&matrix_sdk::ruma::RoomId>::try_from(room_id).unwrap())
         .unwrap();
-    let timeline = crate::matrix::rooms::room_timeline(&room).await.unwrap();
+    let timeline =
+        crate::matrix::rooms::room_timeline(&crate::matrix::direct::Door::default(), &room)
+            .await
+            .unwrap();
     // Each thread's newest reply known.
     let items = tokio::time::timeout(Duration::from_secs(15), async {
         loop {

@@ -363,10 +363,13 @@ impl Lanes {
         }
     }
 
-    /// Whether something is here that the app does not know of ([`Answer::alone`]). Also what is
-    /// being written: until that is done, nobody knows whether the send queue has it.
-    pub(super) fn alone_waits(&self) -> bool {
-        self.rooms().values().any(|lane| {
+    /// Whether something is here that the app does not know of ([`Answer::alone`]), in a room that
+    /// is `asked` about. Also what is being written: until that is done, nobody knows whether the
+    /// send queue has it.
+    pub(super) fn alone_waits(&self, asked: impl Fn(&RoomId) -> bool) -> bool {
+        let rooms = self.rooms();
+        let mut lanes = rooms.iter().filter(|(room, _)| asked(room));
+        lanes.any(|(_, lane)| {
             lane.first.as_ref().is_some_and(|first| first.alone)
                 || lane.waiting.iter().any(|piece| piece.answer.is_alone())
         })

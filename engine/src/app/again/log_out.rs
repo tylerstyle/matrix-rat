@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use super::soon_after::SOON;
 use super::{SIZES, Screen, from_palette, hears, inner_window, moderated, words_in_window};
+use crate::app::App;
 use crate::app::question::About;
+use crate::app::voice::VoiceNote;
 use crate::input::{InputEvent, KeyCode};
 use crate::matrix::{
     BackupStatus, DevicesCmd, DevicesEvent, MatrixCmd, MatrixEvent, OwnKeys, Queued,
@@ -19,6 +21,7 @@ use crate::platform::Platform;
 use crate::time::given::GivenClock;
 use crate::ui;
 use crate::ui::hit::HitId;
+use crate::upload::Chosen;
 use crate::verify::GUARD;
 
 /// Whatever the question says is lost, with messages that are caught or not.
@@ -489,19 +492,21 @@ fn log_out_stays_in_sight_with_its_question_when_the_window_gets_low() {
     assert!(asked >= 25, "{asked}");
 }
 
-/// What a logout loses: messages that wait to be sent, drafts, the keys without a backup, and
-/// the stores of earlier logins.
+/// What a logout loses: messages that wait to be sent, two files and a voice message in the
+/// message box, drafts, the keys without a backup, and the stores of earlier logins.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Loses {
     unsent: Queued,
+    in_the_box: bool,
     drafts: usize,
     keys: bool,
     stores: usize,
 }
 
-pub(super) const LOSES: [Loses; 11] = {
+pub(super) const LOSES: [Loses; 13] = {
     let nothing = Loses {
         unsent: Queued::Nothing,
+        in_the_box: false,
         drafts: 0,
         keys: false,
         stores: 0,
@@ -550,18 +555,44 @@ pub(super) const LOSES: [Loses; 11] = {
         },
         Loses {
             unsent: Queued::Something(12),
+            in_the_box: false,
             drafts: 12,
             keys: true,
             stores: 2,
         },
         Loses {
             unsent: Queued::Unknown,
+            in_the_box: false,
             drafts: 2,
+            keys: true,
+            stores: 2,
+        },
+        Loses {
+            in_the_box: true,
+            ..nothing
+        },
+        Loses {
+            unsent: Queued::Something(12),
+            in_the_box: true,
+            drafts: 12,
             keys: true,
             stores: 2,
         },
     ]
 };
+
+/// Two files wait in the message box of the open room, and a voice message recorded there.
+fn fills_the_box(app: &mut App) {
+    let scope = app.attach_scope().unwrap();
+    let file = Chosen {
+        source: std::path::PathBuf::from("/rat.png").into(),
+        name: "rat.png".to_owned(),
+        size: 1,
+    };
+    app.attach.pending.insert(scope.clone(), vec![file; 2]);
+    let voice = VoiceNote::from_bytes(b"OggS".to_vec(), Duration::from_secs(3), vec![1]);
+    app.attach.add_voice(scope, voice, 4);
+}
 
 /// The settings at `setting` in a window of this size, for an account that has all that to lose.
 pub(super) fn with_losses(size: (u16, u16), bar: bool, setting: Setting, loses: Loses) -> Screen {
@@ -576,6 +607,9 @@ pub(super) fn with_losses(size: (u16, u16), bar: bool, setting: Setting, loses: 
             }
         }
         queued => hears(&mut screen.app, queued, loses.drafts),
+    }
+    if loses.in_the_box {
+        fills_the_box(&mut screen.app);
     }
     screen.app.on_matrix(MatrixEvent::Security(Security {
         backup: match loses.keys {
@@ -736,7 +770,8 @@ fn the_mark_for_more_settings_covers_no_word_of_the_question() {
 fn log_out_can_be_answered_over_a_phones_keyboard_whatever_is_lost() {
     for size in [(100, 8), (100, 14), (41, 12)] {
         for tapped in [false, true] {
-            for (stores, drafts) in (0..3).flat_map(|n| [(n, 0), (n, 1), (n, 12)]) {
+            let old = (0..3).flat_map(|n| [(n, 0), (n, 1), (n, 12)]);
+            for ((stores, drafts), in_the_box) in old.flat_map(|n| [(n, false), (n, true)]) {
                 for (unsent, keys) in [
                     Queued::Nothing,
                     Queued::Something(0),
@@ -748,6 +783,7 @@ fn log_out_can_be_answered_over_a_phones_keyboard_whatever_is_lost() {
                 {
                     let loses = Loses {
                         unsent,
+                        in_the_box,
                         drafts,
                         keys,
                         stores,
@@ -765,6 +801,7 @@ fn log_out_can_be_answered_over_a_phones_keyboard_whatever_is_lost() {
 fn log_out_can_be_answered_in_three_rows_where_one_thing_is_lost() {
     let nothing = Loses {
         unsent: Queued::Nothing,
+        in_the_box: false,
         drafts: 0,
         keys: false,
         stores: 0,
@@ -783,16 +820,20 @@ fn log_out_can_be_answered_in_three_rows_where_one_thing_is_lost() {
 
 #[test]
 fn what_a_logout_loses_is_said_in_few_words_too() {
-    let words = |unsent, keys, stores| {
+    let words_with = |unsent, in_the_box, drafts, keys, stores| {
         let loses = Loses {
             unsent,
-            drafts: 0,
+            in_the_box,
+            drafts,
             keys,
             stores,
         };
         let screen = with_losses((80, 24), false, Setting::Logout, loses);
         screen.app.logout_losses_in_short()
     };
+    let words = |unsent, keys, stores| words_with(unsent, false, 0, keys, stores);
+    // All that would have been sent is one number.
+    let and_the_box = |unsent, drafts| words_with(unsent, true, drafts, false, 0);
     let (none, some) = (Queued::Nothing, Queued::Something(0));
     assert_eq!(words(none, false, 0), None);
     for (loses, says) in [
@@ -811,6 +852,16 @@ fn what_a_logout_loses_is_said_in_few_words_too() {
             words(Queued::Unknown, true, 2),
             "Lost: maybe unsent messages, keys (no backup), 2 old stores",
         ),
+        (and_the_box(none, 0), "Lost: 3 unsent messages"),
+        (and_the_box(some, 0), "Lost: unsent messages"),
+        (
+            and_the_box(Queued::Something(12), 0),
+            "Lost: 15 unsent messages",
+        ),
+        (and_the_box(Queued::Unknown, 0), "Lost: 3+ unsent messages"),
+        (and_the_box(none, 1), "Lost: 3 unsent, 1 draft"),
+        (and_the_box(some, 1), "Lost: some unsent, 1 draft"),
+        (and_the_box(Queued::Unknown, 1), "Lost: 3+ unsent, 1 draft"),
     ] {
         assert_eq!(loses.as_deref(), Some(says));
     }

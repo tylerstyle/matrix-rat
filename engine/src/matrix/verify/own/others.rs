@@ -16,6 +16,7 @@ use crate::identity::Warning;
 use crate::matrix::crypto_handle::tests::{
     FLOW, Side, Two, room, them, them_on, up_to_the_emoji_with,
 };
+use crate::matrix::direct::Door;
 use crate::matrix::identity::{
     Identities, IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch, seen,
 };
@@ -28,7 +29,9 @@ use crate::matrix::verify::{
 use crate::matrix::{MatrixEvent, MatrixEventRx};
 
 async fn lookup_verify_status(client: &Client, user: &UserId) -> UserVerifyStatus {
-    people::lookup_verify_status(client, user).await.0
+    people::lookup_verify_status(client, &Door::default(), user)
+        .await
+        .0
 }
 
 /// The room with the other person is the open one.
@@ -128,7 +131,7 @@ async fn a_decision_counts_only_for_the_identity_it_was_about() {
         for _ in 0..2 {
             pair.home.lock().unwrap().them = them().await.published();
             pair.they_are_looked_up().await;
-            let now = people::lookup_verify_status(&pair.client, user).await;
+            let now = people::lookup_verify_status(&pair.client, &Door::default(), user).await;
             assert_eq!(now.0, status);
             // The list says so, too, of the same identity.
             while pair.told != now.1 {
@@ -140,7 +143,7 @@ async fn a_decision_counts_only_for_the_identity_it_was_about() {
         pair.told = Some(told[0]);
         let refused = pair.decides(&mut people, &mut warnings, warning).await;
         assert!(refused.unwrap_err().contains("changed again"));
-        let now = people::lookup_verify_status(&pair.client, user).await;
+        let now = people::lookup_verify_status(&pair.client, &Door::default(), user).await;
         assert_eq!(now, (status, Some(told[1])), "the warning stays");
         pair.told = Some(told[1]);
         let decided = pair.decides(&mut people, &mut warnings, warning).await;
@@ -343,7 +346,7 @@ async fn ends_with_them(two: &Two) -> VerifyStage {
     let encryption = two.client.encryption();
     let request = encryption.get_verification_request(them, FLOW).await;
     let (tx, mut events) = crate::matrix::matrix_event_channel();
-    let mut verifier = Verifier::start(&two.client, &two.handle, tx);
+    let mut verifier = Verifier::start(&two.client, &two.handle, tx, Door::default());
     verifier.launch(
         Some(request.expect("the request")),
         Target::User(them.to_owned()),
@@ -379,8 +382,10 @@ async fn the_identity_that_was_compared_is_the_one_a_change_is_measured_by() {
     assert_eq!(ends_with_them(&two).await, VerifyStage::Done);
     home.lock().unwrap().them = first;
     let them = two.theirs.user;
-    let keys = two.client.encryption();
-    let back = keys.request_user_identity(them).await.unwrap().unwrap();
+    let back = crate::matrix::direct::identity_now(&two.client, them)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!back.is_verified());
     assert_eq!(
         lookup_verify_status(&two.client, them).await,
@@ -483,8 +488,9 @@ async fn changes_while_our_own_identity_is_another(open: bool) {
     }
 
     pair.home.lock().unwrap().identity = ours;
-    let keys = pair.client.encryption();
-    keys.request_user_identity(me()).await.unwrap();
+    crate::matrix::direct::identity_now(&pair.client, me())
+        .await
+        .unwrap();
     pair.knows_our_own().await;
     assert!(pair.they_are_looked_up().await.is_verified());
     if !open {

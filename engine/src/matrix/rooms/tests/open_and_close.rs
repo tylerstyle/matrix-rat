@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use matrix_sdk::config::SyncSettings;
 
-use super::{opened_with, said, timelines_of, wait_for_timeline};
+use super::{
+    asks_for_older, live_timelines_of, opened_with, said, timelines_of, wait_for_timeline,
+};
 use crate::matrix::MatrixEvent;
 
 /// Timelines dropped by a panic's unwind (a worker that crashes) tell the app so
@@ -589,6 +591,82 @@ async fn a_cleared_event_cache_starts_the_timelines_over_in_place() {
         .await
         .expect("the timeline started over");
     }
+    drop(server);
+}
+
+/// The SDK clears its event cache by itself after the first sync of a new login, when the
+/// account ignores somebody. A room that had its messages before that and is opened after it
+/// opens empty, and stays so: a sync brings only what is new. What was said in it comes with
+/// the page that the app asks for when it shows an empty room.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_cleared_before_it_is_opened_is_empty_until_older_messages_are_asked_for() {
+    use crate::matrix::spaces::fake;
+    use crate::matrix::{MatrixCmd, MatrixEvent};
+
+    let room = "!cleared:localhost";
+    let message = said(room, "$c:localhost", fake::ME, "said before", None);
+    let mut joined = fake::joined(false, vec![]);
+    joined["timeline"]["events"] = serde_json::json!([message.clone()]);
+    joined["timeline"]["limited"] = true.into();
+    joined["timeline"]["prev_batch"] = "before".into();
+    let page = serde_json::json!({ "start": "end", "chunk": [message] }).to_string();
+    let server = fake::Server::answering(
+        serde_json::json!({ "join": { room: joined } }),
+        Box::new(move |request| {
+            (request.method == "GET" && request.path.ends_with("/messages"))
+                .then(|| fake::Reply::Json(page.clone()))
+        }),
+    )
+    .await;
+    let client = super::fake_client_with_cache(&server.url).await;
+    let left = crate::matrix::left::LeftRooms::default();
+    let (mut timelines, mut events, _watches) = live_timelines_of(client.clone(), &left);
+
+    // The sync's messages are in the cache when it is cleared.
+    let id = matrix_sdk::ruma::RoomId::parse(room).unwrap();
+    let synced = client.get_room(&id).expect("the sync told of the room");
+    let (cache, _running) = crate::matrix::cache::room(&synced).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while cache.events().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the room was filled");
+    client
+        .event_cache()
+        .expect("the event cache is on")
+        .clear_all_rooms()
+        .await
+        .unwrap();
+
+    timelines
+        .handle(MatrixCmd::OpenRoom {
+            room_id: room.to_owned(),
+            generation: 1,
+        })
+        .await;
+    let ask = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.expect("the worker runs");
+            if let MatrixEvent::Timeline { messages, .. } = &event {
+                assert!(messages.is_empty(), "the room was cleared");
+                return asks_for_older(&event);
+            }
+        }
+    })
+    .await
+    .expect("the room was opened");
+    let waited = tokio::time::timeout(
+        Duration::from_millis(500),
+        wait_for_timeline(&mut events, room, 1, "said before"),
+    );
+    assert!(waited.await.is_err(), "nobody asked, and it came by itself");
+
+    timelines
+        .handle(ask.expect("an empty room has the app ask"))
+        .await;
+    wait_for_timeline(&mut events, room, 1, "said before").await;
     drop(server);
 }
 

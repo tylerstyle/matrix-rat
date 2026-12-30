@@ -441,4 +441,6 @@ impl App {
 }
 
 #[cfg(test)]
+mod kept;
+#[cfg(test)]
 mod tests;

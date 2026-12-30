@@ -2,6 +2,7 @@
 //! at a stand-in for a server with the sliding sync.
 
 mod drafts;
+mod leaving;
 mod old_token;
 mod on_a_server;
 
@@ -96,11 +97,14 @@ fn room(name: &str) -> Value {
 
 impl Stage {
     async fn new(name: &str) -> Self {
+        let rooms = json!({ ROOM: room("Waits"), OTHER: room("Other") });
+        Self::with_rooms(name, rooms).await
+    }
+
+    async fn with_rooms(name: &str, rooms: Value) -> Self {
         let turns = Arc::new(Turns::default());
         let now = turns.clone();
-        let sync = fake::syncing(|at| {
-            (at == 0).then(|| json!({ ROOM: room("Waits"), OTHER: room("Other") }))
-        });
+        let sync = fake::syncing(move |at| (at == 0).then(|| rooms.clone()));
         let answer = move |request: &fake::Request| {
             if now.away.load(Ordering::SeqCst) {
                 return Some(Reply::Cut);
@@ -158,13 +162,16 @@ impl Stage {
                 };
                 return Some(Reply::Status(status, no.to_string()));
             }
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let next = || NEXT.fetch_add(1, Ordering::Relaxed);
             if is_upload {
-                let taken = json!({ "content_uri": "mxc://localhost/uploaded" });
+                // (Of two files with one address the SDK sends only the first: it keeps what is in
+                // them under that.)
+                let taken = json!({ "content_uri": format!("mxc://localhost/uploaded{}", next()) });
                 return Some(Reply::Json(taken.to_string()));
             }
             if is_message(request) {
-                static NEXT: AtomicUsize = AtomicUsize::new(0);
-                let next = NEXT.fetch_add(1, Ordering::Relaxed);
+                let next = next();
                 now.taken.lock().unwrap().push(request.body.clone());
                 let taken = json!({ "event_id": format!("$sent{next}:localhost") });
                 return Some(Reply::Json(taken.to_string()));

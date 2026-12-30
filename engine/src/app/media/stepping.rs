@@ -34,6 +34,17 @@ const VIEWER_RESET_DIG: &str = "Timeline refreshed · ← keeps looking";
 
 const VIEWER_RESET_NEWER_DIG: &str = "Timeline refreshed · → keeps looking";
 
+/// What to do after one of these notices, for a viewer that has no room for why.
+fn what_to_do(notice: &str) -> Option<&'static str> {
+    match notice {
+        VIEWER_DIG_PAUSED | VIEWER_RESET_DIG => Some("← keeps looking"),
+        VIEWER_DIG_NEWER_PAUSED | VIEWER_RESET_NEWER_DIG => Some("→ keeps looking"),
+        VIEWER_LOAD_FAILED => Some("← tries again"),
+        VIEWER_LOAD_NEWER_FAILED => Some("→ tries again"),
+        _ => None,
+    }
+}
+
 /// Direction a timeline-viewer pagination dig will step once older pages arrive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DigDir {
@@ -622,6 +633,15 @@ impl App {
         }
         let rounds = digging - 1;
         self.viewer_dig(rounds, dir, true);
+    }
+
+    /// A notice of the viewer in `room` columns: where it does not fit, what to do alone, if it
+    /// says that.
+    pub(crate) fn viewer_notice(notice: &str, room: usize) -> &str {
+        if crate::text::width(notice) <= room {
+            return notice;
+        }
+        what_to_do(notice).unwrap_or(notice)
     }
 
     /// A pagination request failed (network/server error): stop digging without setting

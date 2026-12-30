@@ -65,12 +65,20 @@ pub use composer::Mic;
 #[cfg(test)]
 pub use composer::SYMBOLS;
 pub use jumbo::JumboPlacement;
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) use status::height as status_height;
+pub(crate) use status::notice_fits;
 pub(crate) use status::sync_status_label;
 #[cfg(test)]
 pub(crate) use status::timeline_open_hint;
 #[cfg(test)]
 pub(crate) use timeline::COLOUR_TRIES;
 pub use timeline::RowCache;
+pub(crate) use timeline::outdated_by_drawing;
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) use timeline::outdated_row;
+#[cfg(test)]
+pub(crate) use timeline::{kept_rows, samples as timeline_samples};
 
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) use asked::question_words;
@@ -645,11 +653,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         keybar::draw(frame, app, active.kb);
     }
     for (hit_id, rect) in pinned_status_hits {
+        // (A high window may cover a part of the pill, on the upper one of two rows: then the
+        // place is the window's.)
         if let Some(pill_rect) = rect
-            && app
-                .hits
-                .at_rect(pill_rect.x, pill_rect.y)
-                .is_some_and(|(_, id)| id == HitId::Backdrop)
+            && app.hits.is_beside_windows(pill_rect)
         {
             if app.platform.is_browser() {
                 undim_backdrop(app, status_area);
@@ -675,6 +682,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     image::verify(frame, app);
     app.question_frame_done();
     app.notice_is_drawn();
+    app.rows_are_drawn();
 }
 
 pub fn max_sidebar(screen_width: u16) -> u16 {

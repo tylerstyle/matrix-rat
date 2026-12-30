@@ -359,7 +359,7 @@ export async function kb() {
   await kb.eval("window.__clipText = ''; true");
   await boxText("old draft kept here", 4, 9);
   await kb.pressBar("paste", 1907);
-  await kb.waitText("The clipboard is empty", 5000);
+  await kb.waitText("No text in the clipboard", 5000);
   const selNoPaste = await fieldNow();
   ok("phone, text selected: a line break (Alt and Return) and Pst take its place, an empty clipboard leaves it",
     selBreak.value === "old \n kept here" && selBreak.start === 5 &&

@@ -2,7 +2,7 @@
 //! (pixel, line and page modes brought to lines) and touch gestures (tap, long press,
 //! vertical swipe) (docs/developers/WEB-PHASE-2.md §2, "Keys and mouse").
 
-use matrix_rat_engine::engine::{KeyModifiers, MouseButton};
+use matrix_rat_engine::engine::{BarKey, KeyModifiers, MouseButton, Touched};
 
 /// `WheelEvent.DOM_DELTA_PIXEL`: `deltaY` is in CSS pixels.
 pub const DELTA_PIXEL: u32 = 0;
@@ -227,6 +227,41 @@ pub enum TouchEffect {
         velocity_px_per_ms: f64,
         cell: (u16, u16),
     },
+}
+
+/// Whose a tap or a long press is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchFor {
+    /// A key of the key bar, which the page presses itself.
+    Key(BarKey),
+    /// Send, which the page presses itself.
+    Send,
+    /// The app gets it as a click.
+    App,
+    /// Nobody's.
+    Nothing,
+}
+
+impl TouchFor {
+    /// The finger came down on `touched`, if that is known, and as it leaves `key` or Send (`send`)
+    /// is at its place. What was drawn under the finger meanwhile was not aimed at: the message box
+    /// may have come there, and Send would send what is written in it.
+    pub fn new(touched: Option<&Touched>, key: Option<BarKey>, send: bool) -> Self {
+        let (now, is) = match key {
+            Some(key) => (Self::Key(key), Some(Touched::Key)),
+            None if send => (Self::Send, Some(Touched::Send)),
+            None => (Self::App, None),
+        };
+        let Some(touched) = touched else {
+            return now;
+        };
+        let was = Some(touched).filter(|was| matches!(was, Touched::Key | Touched::Send));
+        if was == is.as_ref() {
+            now
+        } else {
+            Self::Nothing
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1479,6 +1514,40 @@ mod tests {
         columns: 80,
         rows: 24,
     };
+
+    /// Send and the keys of the bar are pressed by a finger that came down on them, and by no other:
+    /// a room may have been there as it came down, or a message. Nor does one that came down on them
+    /// do anything else.
+    #[test]
+    fn send_and_the_bars_keys_are_pressed_only_by_a_finger_that_came_down_on_them() {
+        let enter = Some(BarKey::Enter);
+        let room = Touched::Room("!room:example.org".into());
+        let in_bar = Touched::BarRoom("!room:example.org".into());
+        for touched in [room, in_bar, Touched::Else] {
+            let ends = |key, send| TouchFor::new(Some(&touched), key, send);
+            assert_eq!(ends(enter, false), TouchFor::Nothing, "{touched:?}");
+            assert_eq!(ends(None, true), TouchFor::Nothing, "{touched:?}");
+            assert_eq!(ends(None, false), TouchFor::App, "{touched:?}");
+        }
+        let on_key = |key, send| TouchFor::new(Some(&Touched::Key), key, send);
+        assert_eq!(on_key(enter, false), TouchFor::Key(BarKey::Enter));
+        assert_eq!(on_key(None, true), TouchFor::Nothing);
+        assert_eq!(on_key(None, false), TouchFor::Nothing);
+        let on_send = |key, send| TouchFor::new(Some(&Touched::Send), key, send);
+        assert_eq!(on_send(None, true), TouchFor::Send);
+        assert_eq!(on_send(enter, false), TouchFor::Nothing);
+        assert_eq!(on_send(None, false), TouchFor::Nothing);
+    }
+
+    /// Where the app could not say what the finger came down on, what is there as it leaves counts.
+    #[test]
+    fn a_finger_of_which_nothing_is_known_presses_what_is_there() {
+        let enter = Some(BarKey::Enter);
+        let unknown = |key, send| TouchFor::new(None, key, send);
+        assert_eq!(unknown(enter, false), TouchFor::Key(BarKey::Enter));
+        assert_eq!(unknown(None, true), TouchFor::Send);
+        assert_eq!(unknown(None, false), TouchFor::App);
+    }
 
     #[test]
     fn a_point_is_in_the_cell_it_falls_in() {

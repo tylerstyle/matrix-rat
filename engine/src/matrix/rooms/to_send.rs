@@ -45,8 +45,8 @@ const WENT: usize = 500;
 const LOOKED_AT: usize = 50;
 
 /// What became of the messages that went out lately: the id each has from the server, by its number
-/// in the send queue. The timeline forgets that number at once, but whoever wants to change the
-/// message may know no other yet.
+/// in the send queue. The timeline forgets that number at once, but whoever wants to change or
+/// delete the message may know no other yet.
 ///
 /// The app is told, too ([`MatrixEvent::MessageWent`]): it may keep a change of such a message.
 /// What is not heard here is found in the timeline ([`Found`]).
@@ -99,7 +99,8 @@ impl Went {
         lately.push_back((number, sent));
     }
 
-    fn sent_as(&self, number: &OwnedTransactionId) -> Option<OwnedEventId> {
+    /// The id from the server of the message with this `number`, if it went out lately.
+    pub(super) fn sent_as(&self, number: &OwnedTransactionId) -> Option<OwnedEventId> {
         let lately = lock_or_recover(&self.lately);
         let found = lately.iter().rev().find(|(theirs, _)| theirs == number);
         found.map(|(_, sent)| sent.clone())

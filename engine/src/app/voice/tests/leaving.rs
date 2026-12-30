@@ -70,6 +70,32 @@ fn logging_out_gives_a_recording_up_and_removes_the_notes_that_wait() {
     assert!(!late.exists());
 }
 
+/// It is given up only after a question that names it: while it is recorded and while it waits,
+/// in the open chat and in another.
+#[test]
+fn the_question_before_a_logout_names_a_voice_message_that_is_not_sent() {
+    let dir = Bin::new("logout-asks", &[]);
+    let mut app = offered();
+    assert_eq!(app.logout_losses(), None);
+    let origin = app.active;
+    app.perform(Action::RecordVoice);
+    let _request = recording(&mut app);
+    let mut said = vec![("recorded here", app.logout_losses())];
+    app.open_room(origin + 1);
+    said.push(("being saved, for another chat", app.logout_losses()));
+    done(&mut app, &dir, 3);
+    said.push(("waits in another chat", app.logout_losses()));
+    app.open_room(origin);
+    said.push(("waits here", app.logout_losses()));
+    let words = "1 voice message is not sent yet: logging out drops it.";
+    let silent = said
+        .iter()
+        .filter(|(_, said)| said.as_deref() != Some(words));
+    assert_eq!(silent.collect::<Vec<_>>(), Vec::<&(&str, _)>::new());
+    let short = app.logout_losses_in_short();
+    assert_eq!(short.as_deref(), Some("Lost: 1 unsent voice message"));
+}
+
 /// Quitting throws away a voice message recorded here and not sent (its file
 /// goes at the next start), and one being recorded: the first Quit says so and
 /// waits, a second one within a few seconds goes ahead. Before, Quit left at once.
@@ -92,7 +118,7 @@ fn quitting_with_a_voice_message_not_sent_asks_first() {
 
     let _path = done(&mut app, &dir, 12);
     assert_eq!(app.attachments().len(), 1);
-    app.audio.leave_asked = None;
+    app.quitting.was_long_ago();
     app.perform(Action::Quit);
     assert!(!app.should_quit());
     assert_eq!(
@@ -101,6 +127,50 @@ fn quitting_with_a_voice_message_not_sent_asks_first() {
     );
     app.perform(Action::Quit);
     assert!(app.should_quit(), "asked twice: it goes");
+}
+
+/// The question named a voice message, and that one is gone before the user quits again: the one
+/// being recorded now is another, and nobody was asked about it.
+#[test]
+fn a_recording_in_place_of_the_one_that_was_named_is_asked_about() {
+    let dir = Bin::new("quit-other", &[]);
+    let clock = GivenClock::start();
+    type Goes = fn(&mut App);
+    let ways: [(&str, bool, Goes); 2] = [
+        ("one that waited, taken out", true, |app| {
+            app.remove_attachment(0);
+            assert!(app.attachments().is_empty());
+        }),
+        ("one being recorded, given up", false, |app| {
+            assert!(app.cancel_recording());
+        }),
+    ];
+    for (what, waits, goes) in ways {
+        let mut app = offered();
+        app.set_focus(Pane::Composer);
+        app.perform(Action::RecordVoice);
+        let _request = recording(&mut app);
+        if waits {
+            done(&mut app, &dir, 12);
+        }
+        app.perform(Action::Quit);
+        assert!(!app.should_quit(), "{what}");
+        goes(&mut app);
+        clock.pass(GUARD);
+        app.perform(Action::RecordVoice);
+        let _request = recording(&mut app);
+        app.toast = None;
+        app.perform(Action::Quit);
+        assert!(!app.should_quit(), "{what}");
+        assert!(
+            toast(&app).starts_with("A voice message is being recorded. Quit again"),
+            "{what}: {}",
+            toast(&app)
+        );
+        clock.pass(GUARD);
+        app.perform(Action::Quit);
+        assert!(app.should_quit(), "{what}");
+    }
 }
 
 #[test]
@@ -211,8 +281,8 @@ fn a_question_before_leaving_is_not_answered_for_the_next_session() {
     // Nor does "leave anyway" hold for a recording that waits there without one having
     // been begun (that takes it back).
     let (mut app, _request) = session();
-    assert!(app.voice_holds_leaving(crate::recovery::Leave::Reload));
-    assert!(!app.voice_holds_leaving(crate::recovery::Leave::Reload));
+    assert!(app.voice_holds_leaving());
+    assert!(!app.voice_holds_leaving());
     assert!(!app.voice_at_stake(), "chosen");
     next_session(&mut app);
     let note = VoiceNote::from_bytes(b"OggS".to_vec(), Duration::from_secs(3), vec![100]);

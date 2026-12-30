@@ -1,0 +1,28 @@
+---
+source: engine/src/app/queued/leaving/tests.rs
+expression: screen
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #design ───────────────────────────────────────────╮"
+"│ F╭ Room info ─────────────────────────────────────────────────────────────╮─ │"
+"│ ○│ Rats                                                                   │  │"
+"│ F│                                                                        │  │"
+"│ R│ Address     none                                                       │  │"
+"│ M│ Room ID     design                                                     │  │"
+"│ P│ Encryption  unknown                                                    │  │"
+"│ B│ Members     1                                                          │  │"
+"│ C│                                                                        │  │"
+"│ R│   Favourite         ○ off                                              │  │"
+"│▌D│   Low priority      ○ off                                              │  │"
+"│ N│   Pinned messages                                                      │  │"
+"│ O│   Media and files                                                      │  │"
+"│  │   Name in room…     default                                            │  │"
+"│  │ › Leave room                                                           │  │"
+"│  │                                                                        │  │"
+"│  │   ▸ Room settings                                                      │  │"
+"│  │                                                                        │  │"
+"│  │                                                                        │  │"
+"│  │ Enter again to leave, Esc to stay · 12 messages and 2 drafts not sent  │──╯"
+"│  │ yet are lost · its older versions are left, too · this device forgets  │ ─╮"
+"│  │ the room                                                               │  │"
+"╰──╰───────────────────────────────────────── ↑↓ select · Enter · Esc close ╯──╯"
+" ● demo data  Enter send      Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

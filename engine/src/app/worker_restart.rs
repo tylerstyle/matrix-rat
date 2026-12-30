@@ -13,6 +13,9 @@ pub(crate) struct RestartRescue {
     pub(crate) restored_text: bool,
 }
 
+/// Why something was not fetched.
+pub(super) const STOPPED: &str = "the connection stopped";
+
 /// Lifecycle state of the background Matrix worker as shown in the status bar (`A4-1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum WorkerState {
@@ -248,6 +251,10 @@ impl App {
             self.timeline_rev += 1;
         }
         self.forget_collections();
+        self.gallery_walk_stopped();
+        self.no_audio_comes();
+        self.no_video_comes();
+        self.no_speech_comes();
         self.devices.key_at_work = false;
         self.devices.recovery_request = None;
         self.devices.catch_request = None;
@@ -273,16 +280,22 @@ impl App {
         self.keywords.watch = None;
         self.devices.watch = None;
         self.push.reset_session();
-        self.bookmarks.waiting.clear();
         self.grant_restarted();
         self.qr_login_restarted();
+        self.queued.stop_waiting();
 
+        let why = self.offline_or_demo_reason();
         if let Some(modal) = &mut self.modal {
             match modal {
                 Modal::Recovery(form) => {
                     form.busy = false;
                 }
-                Modal::New(popup) => popup.stop_waiting(),
+                Modal::New(popup) => {
+                    popup.stop_waiting();
+                    popup.stop_looking(why);
+                    popup.past_asked = None;
+                    popup.stop_checking();
+                }
                 Modal::RoomInfo(popup) => {
                     popup.busy = None;
                     popup.pending = None;
@@ -334,16 +347,11 @@ impl App {
                 Modal::Pinned(popup) => {
                     popup.loading = false;
                 }
-                Modal::Threads(popup) => {
-                    if popup.load == crate::modal::ThreadsLoad::Loading {
-                        popup.load = crate::modal::ThreadsLoad::More;
-                        popup.asked = None;
-                    }
-                }
-                Modal::GlobalSearch(search) => {
-                    search.searching = false;
-                    search.pending_at = None;
-                }
+                Modal::Details(popup) => popup.stop_waiting(),
+                Modal::Threads(popup) => popup.stop_waiting(),
+                // (The next tick asks for what is in view.)
+                Modal::Saved(popup) => popup.asked.clear(),
+                Modal::GlobalSearch(search) => search.stop_waiting(),
                 Modal::Stickers(popup) => {
                     popup.loading = false;
                 }
@@ -392,11 +400,9 @@ impl App {
                 | Modal::ReasonConfirm(_)
                 | Modal::PollForm(_)
                 | Modal::PollVote(_)
-                | Modal::Details(_)
                 | Modal::Identities(_)
                 | Modal::Doctor(_)
                 | Modal::CrashNote(_)
-                | Modal::Saved(_)
                 | Modal::Gallery(_)
                 | Modal::Toast(_) => {}
             }
@@ -408,9 +414,9 @@ impl App {
     }
 
     /// Re-opens the active room/thread with a fresh generation, flushes any unsent draft,
-    /// and re-issues active modal watches/fetches (`Devices`, `Manage`, `Keywords`,
-    /// `Identity`, `UserInfo`, `Pinned`) after a session or worker restart.
+    /// and asks again what the open window waits for, after a session or worker restart.
     pub(super) fn resume_after_restart(&mut self) {
+        self.ask_emotes_again();
         if !self.chat_closed && self.room().is_some_and(|room| !room.is_pending()) {
             if let Some(root) = self.threads.open_root().map(str::to_owned) {
                 self.generation = self.allocate_gen();
@@ -454,6 +460,15 @@ impl App {
             Some(Modal::Keywords(_)) => {
                 self.reissue_keywords_watch();
             }
+            Some(Modal::New(_)) => {
+                self.ask_preview_again();
+                self.search_again();
+                self.ask_past_messages();
+                self.check_person();
+            }
+            Some(Modal::Doctor(_)) => self.measure_again(),
+            Some(Modal::GlobalSearch(_)) => self.search_messages_again(),
+            Some(Modal::Threads(_)) => self.threads_again(),
             _ => {}
         }
         if let Some((user_id, room_id)) = user_info_args {
@@ -479,6 +494,16 @@ impl App {
 }
 
 #[cfg(test)]
+mod every_request;
+#[cfg(test)]
+mod on_its_way;
+#[cfg(test)]
+mod open_window;
+#[cfg(test)]
+mod refusals;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ways;
 #[cfg(test)]
 mod while_down;

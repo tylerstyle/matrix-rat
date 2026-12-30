@@ -952,6 +952,16 @@ fn address_row(
     }
 }
 
+/// Said of a room that the server shows nothing of, in `room` columns: that it can be joined all
+/// the same. (The window never has more than 62 for it.)
+fn no_preview_words(room: usize) -> &'static str {
+    let (whole, short) = (
+        "Preview unavailable; you can still try to join or ask to join.",
+        "No preview; try joining anyway",
+    );
+    if width(whole) <= room { whole } else { short }
+}
+
 fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     // As `centered` and `popup` leave it.
     let inner_w = 66
@@ -1119,12 +1129,10 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
         );
         y = below_head;
         if y < content {
+            let room = inner.width as usize;
             frame.render_widget(
                 Line::from(Span::styled(
-                    truncate(
-                        "Preview unavailable; you can still try joining or asking to join.",
-                        inner.width as usize,
-                    ),
+                    truncate(no_preview_words(room), room),
                     theme.style(Role::Muted),
                 )),
                 row(inner, y),

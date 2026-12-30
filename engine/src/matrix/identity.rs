@@ -229,10 +229,11 @@ impl Identities {
                     let looked = self.looked.clone();
                     if self.keeper.is_none() {
                         let (client, looked) = (client.clone(), looked.clone());
+                        let door = self.door.clone();
                         self.keeper =
                             Some(rt::spawn(crate::reply_guard::supervise_background_loop(
                                 "identity::keep",
-                                move || keep(client.clone(), looked.clone()),
+                                move || keep(client.clone(), looked.clone(), door.clone()),
                             )));
                     }
                     let (door, told) = (self.door.clone(), events.clone());
@@ -341,7 +342,7 @@ fn watchable(client: &Client, room_id: &str) -> Option<Room> {
 ///
 /// It also finds out who lost a change ([`Heard`]), and has them asked for by a task of its own,
 /// which ends with this one: the updates do not wait for the server.
-async fn keep(client: Client, looked: Looked) {
+async fn keep(client: Client, looked: Looked, door: Door) {
     let Ok(updates) = client.encryption().user_identities_stream().await else {
         return;
     };
@@ -350,7 +351,7 @@ async fn keep(client: Client, looked: Looked) {
     let mut heard = Heard::default();
     let (anew, people) = mpsc::channel(WARNED_MAX);
     let mut asking = JoinSet::new();
-    asking.spawn(ask_anew(client.clone(), people));
+    asking.spawn(ask_anew(client.clone(), door, people));
     while let Some(updates) = updates.next().await {
         if own.as_deref().is_some_and(|own| holds(&updates, own))
             && super::verify::own_identity_verified(&client).await == Some(false)
@@ -397,18 +398,13 @@ impl Heard {
 }
 
 /// Asks the server for the identity of each of `people`, one after the other: the SDK stores
-/// what it answers, and says so where it is another one.
-async fn ask_anew(client: Client, mut people: mpsc::Receiver<OwnedUserId>) {
+/// what it answers, and says so where it is another one. What the write fence cuts short is asked
+/// again after it: nobody else would.
+async fn ask_anew(client: Client, door: Door, mut people: mpsc::Receiver<OwnedUserId>) {
     while let Some(user_id) = people.recv().await {
-        let keys = client.encryption();
-        match rt::timeout(ANEW_TIMEOUT, keys.request_user_identity(&user_id)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => {
-                tracing::warn!(why = %crate::logsafe::kind(&err), "could not ask for an identity");
-            }
-            Err(_) => {
-                tracing::warn!(why = %crate::logsafe::TIMED_OUT, "could not ask for an identity");
-            }
+        let asking = door.ask_for_identity_whenever(&client, &user_id, ANEW_TIMEOUT);
+        if let Err(unsaid) = asking.await {
+            tracing::warn!(why = %unsaid.why(), "could not ask for an identity");
         }
     }
 }

@@ -181,4 +181,6 @@ fn counts_as_typed(modal: &Modal) -> bool {
 }
 
 #[cfg(test)]
+mod steps;
+#[cfg(test)]
 mod tests;

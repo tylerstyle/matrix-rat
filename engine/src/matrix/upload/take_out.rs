@@ -1,17 +1,24 @@
 //! The user takes a file out of a send that is still on its way: one that waits for the files before
-//! it, or for its room's turn. Not one that is begun: that is read, and in the send queue soon.
+//! it or for its room's turn, that is being read or made ready, or that waits for the send queue.
+//! Not one that is being written into that: it is there in a moment, a message on its way in the
+//! timeline, and can be cancelled as one.
 //!
-//! The user's word and the reading may come at the same moment. Which was first is decided here,
-//! once ([`Files`]): either the file is out and never begun, or it is begun and stays.
+//! The user's word and the writing may come at the same moment. Which was first is decided here,
+//! once ([`Files`]): either the file is out and never written, or it is written and stays.
+//!
+//! What is done for a file that is taken out is given up at once, and the next goes on. A read, or
+//! the work on a picture, may have to run to its end all the same. Nobody waits for that, but it
+//! keeps its place until then ([`crate::user_fs`], `places.rs`): however many files are taken
+//! out, no more of them are in memory than otherwise.
 
 use std::sync::Arc;
 
 use tokio::sync::watch;
 
 use super::Uploads;
-use crate::matrix::MatrixEvent;
 use crate::matrix::big_upload::SentNotes;
 use crate::matrix::lanes::{Lanes, Rest};
+use crate::matrix::{MatrixEvent, MatrixEventTx};
 
 /// A send that is on its way, for as long as a file can be taken out of it.
 pub(super) struct OnWay {
@@ -24,23 +31,61 @@ pub(super) struct OnWay {
 
 impl Uploads {
     /// The user takes the file at `at` out of `send` (`MatrixCmd::TakeFileOut`), if that is still
-    /// on its way and the file is not begun. The others go on in their order.
-    pub(in crate::matrix) async fn take_out(&self, send: u64, at: usize, lanes: &Lanes) {
+    /// on its way and the file is not being written. The others go on in their order.
+    pub(in crate::matrix) fn take_out(&mut self, send: u64, at: usize, lanes: &Lanes) {
         let mut all = self.on_way.iter();
         let on_way = all.find(|it| it.send == send && !it.files.is_over());
-        let on_way = on_way.filter(|it| it.files.take_out(at));
+        if on_way.is_some_and(|it| it.files.is_out(at)) {
+            // The user is impatient. The answer to the first time is on its way, or there.
+            return;
+        }
+        let Some(on_way) = on_way.filter(|it| it.files.take_out(at)) else {
+            let taken = false;
+            let told = MatrixEvent::FileTakenOut { send, at, taken };
+            let _ = self.events.send(told);
+            return;
+        };
+        let out = Out {
+            send,
+            at,
+            files: on_way.files.clone(),
+            rest: on_way.rest.clone(),
+            lanes: lanes.clone(),
+            events: self.events.clone(),
+        };
         // Its note for the next start goes before the app hears of it. So a file that the app knows
-        // to be out never comes back, also if the worker crashes right then.
-        if let Some(noted) = on_way.and_then(|on_way| on_way.noted.as_ref()) {
-            noted.forget(at).await;
+        // to be out does not come back, also if the worker crashes right then. The app hears of it
+        // in any case: a note that cannot go now goes with the end of the send (`Batch::run`).
+        match on_way.noted.clone() {
+            Some(noted) => self.once_forgotten(async move { noted.forget(at).await }, out),
+            None => drop(out),
         }
-        let taken = on_way.is_some();
-        let told = MatrixEvent::FileTakenOut { send, at, taken };
+    }
+}
+
+/// A file that is taken out. As this is dropped the app hears of it, and what is left of its send
+/// goes on. Nothing does before that, so it happens also if the session stops first. (Its note may
+/// still be there then. It goes with the end of the session; if the worker crashes, the app knows
+/// that this file is not lost.)
+struct Out {
+    send: u64,
+    at: usize,
+    files: Files,
+    rest: Rest,
+    lanes: Lanes,
+    events: MatrixEventTx,
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        let told = MatrixEvent::FileTakenOut {
+            send: self.send,
+            at: self.at,
+            taken: true,
+        };
         let _ = self.events.send(told);
-        if let Some(on_way) = on_way {
-            on_way.files.told();
-            lanes.take_out(&on_way.rest);
-        }
+        self.files.told();
+        self.lanes.take_out(&self.rest);
     }
 }
 
@@ -50,7 +95,7 @@ pub(super) struct Files(Arc<watch::Sender<Now>>);
 
 #[derive(Default)]
 struct Now {
-    /// The first that is not begun.
+    /// The first that is not dealt with, nor being written.
     next: usize,
     /// Whether each is out.
     out: Vec<bool>,
@@ -67,7 +112,8 @@ impl Files {
         })))
     }
 
-    /// Takes out the file at `at`, unless that is begun. The app is to be [told](Self::told).
+    /// Takes out the file at `at`, unless that is [begun](Self::begin). The app is to be
+    /// [told](Self::told).
     fn take_out(&self, at: usize) -> bool {
         self.0.send_if_modified(|now| {
             let taken = at >= now.next && now.out.get(at) == Some(&false);
@@ -79,7 +125,8 @@ impl Files {
         })
     }
 
-    /// The file at `at` cannot be taken out any more from here on. False if it is out.
+    /// The file at `at` is written now, or told of as one that cannot be sent, and cannot be taken
+    /// out any more. False if it is out.
     pub(super) fn begin(&self, at: usize) -> bool {
         self.0.send_if_modified(|now| {
             let stays = !now.is_out(at);
@@ -100,11 +147,23 @@ impl Files {
         let _ = self.0.subscribe().wait_for(|now| now.untold == 0).await;
     }
 
+    /// The send ends, and with it what can be taken out: what is said of the send now is true of
+    /// all that are left. Whether there are any from `from` on that are not out.
+    pub(super) fn close(&self, from: usize) -> bool {
+        let mut is_left = false;
+        self.0.send_modify(|now| {
+            now.next = now.out.len();
+            is_left = now.out.iter().skip(from).any(|is_out| !is_out);
+        });
+        is_left
+    }
+
     /// Its send is over: nothing else asks here any more.
     pub(super) fn is_over(&self) -> bool {
         Arc::strong_count(&self.0) == 1
     }
 
+    /// Whether the file at `at` is out.
     pub(super) fn is_out(&self, at: usize) -> bool {
         self.0.borrow().is_out(at)
     }
@@ -175,6 +234,18 @@ mod tests {
         let taken = [0, 1, 1, 2, 3].map(|at| files.take_out(at));
         assert_eq!(taken, [false, true, false, true, false]);
         assert_eq!([0, 1, 2].map(|at| files.begin(at)), [true, false, false]);
+    }
+
+    /// What is said of the end of a send is true of the files that are not out by then, and stays
+    /// so.
+    #[test]
+    fn no_file_is_taken_out_once_the_send_ends() {
+        let files = Files::of(3);
+        assert!(files.begin(0));
+        assert!(files.take_out(2));
+        assert!(files.close(1));
+        assert!(!files.take_out(1));
+        assert!(!files.close(2), "the last one is out");
     }
 
     #[tokio::test]

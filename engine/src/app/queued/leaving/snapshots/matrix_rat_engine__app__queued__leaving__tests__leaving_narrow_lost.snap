@@ -1,0 +1,16 @@
+---
+source: engine/src/app/queued/leaving/tests.rs
+expression: screen
+---
+" ☰ Rooms B ² O ¹²                       " Hidden by multi-width symbols: [(2, " ")]
+"╭╭ Room info ──────────────────────────╮╮"
+"││ Enter again to leave, Esc to stay · ││"
+"││ 12 messages and 2 drafts not sent   ││"
+"││ yet are lost · its older versions   ││"
+"││ are left, too · this device forget… ││"
+"││ › Leave room                        ││"
+"╰│                                     │╯"
+"╭│   ▸ Room settings                   │╮"
+"││                                     ││"
+"╰╰────── ↑↓ select · Enter · Esc close ╯╯"
+" ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

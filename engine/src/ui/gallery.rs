@@ -93,10 +93,8 @@ fn walk_row(frame: &mut Frame, theme: &Theme, rect: Rect, list: &GalleryPopup, s
         Walk::Paused { .. } => Role::Link,
         Walk::Running { .. } | Walk::Start | Walk::Offline => Role::Muted,
     };
-    let text = truncate(
-        &list.walk_text(),
-        (rect.width as usize).saturating_sub(width(marker)),
-    );
+    let room = (rect.width as usize).saturating_sub(width(marker));
+    let text = truncate(&list.walk_text(room), room);
     let line = Line::from(vec![
         Span::styled(marker, theme.style(Role::TitleFocused)),
         Span::styled(text, theme.style(role)),

@@ -9,6 +9,7 @@ use crate::app::drafts::tests::{
 use crate::app::{App, ComposeMode};
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::{MatrixEvent, MatrixHandle};
+use crate::model::{ItemRef, Message};
 use crate::time::Instant;
 
 #[test]
@@ -158,6 +159,68 @@ fn a_draft_the_store_refused_is_written_again_after_a_pause() {
     app.save_idle_draft(Duration::ZERO);
     app.save_idle_draft(Duration::ZERO);
     assert_eq!(saves(&mut commands), Vec::<String>::new());
+}
+
+/// A room that was replaced leaves the list as soon as another one is opened, and the store may
+/// refuse its draft after that. Nobody else has the text then: it is written again after a pause,
+/// a question before a logout or before leaving counts it, and it is there when the user goes back.
+#[test]
+fn a_draft_that_is_refused_once_its_room_was_replaced_is_not_lost() {
+    use crate::replaced::Lineage;
+    let list = || {
+        let (mut old, mut new) = (listed("!a"), listed("!new"));
+        old.lineage = Lineage {
+            tombstoned: true,
+            successor: Some("!new".to_owned()),
+            ..Lineage::default()
+        };
+        new.lineage = Lineage {
+            predecessor: Some("!a".to_owned()),
+            ..Lineage::default()
+        };
+        MatrixEvent::Rooms(vec![old, new, listed("!b")])
+    };
+    let opens = |app: &mut App, id: &str| {
+        let at = app.rooms.iter().position(|room| room.id == id);
+        app.perform(Action::OpenRoom(at.expect("it is listed")));
+    };
+    for thread in [None, Some("$e0")] {
+        let (mut app, mut commands) = connected();
+        if thread.is_some() {
+            app.open_thread(0);
+        }
+        type_text(&mut app, "abc");
+        app.on_matrix(list());
+        opens(&mut app, "!b");
+        app.on_tick();
+        assert!(app.is_left_out("!a"));
+        let saved = match thread {
+            None => "!a=abc",
+            Some(_) => "!a in $e0=abc",
+        };
+        assert_eq!(saves(&mut commands), [saved]);
+        app.on_matrix(MatrixEvent::DraftNotSaved {
+            room_id: "!a".to_owned(),
+            thread: thread.map(str::to_owned),
+        });
+        let scope: Scope = ("!a".to_owned(), thread.map(str::to_owned));
+        assert!(app.drafts_here(None).contains(&(scope, true)), "{saved}");
+        app.save_idle_draft(Duration::ZERO);
+        assert_eq!(saves(&mut commands), [saved]);
+
+        opens(&mut app, "!new");
+        app.perform(Action::GoToOldRoom);
+        if thread.is_some() {
+            app.rooms[app.active].messages = vec![Message {
+                item: Some(ItemRef::Event("$e0".to_owned())),
+                ..Message::default()
+            }];
+            app.open_thread(0);
+        }
+        assert_eq!(app.composer.text(), "abc", "{saved}");
+        opens(&mut app, "!b");
+        assert_eq!(saves(&mut commands), Vec::<String>::new(), "{saved}");
+    }
 }
 
 /// The browser's page loads again by itself only where its new start finds all that is

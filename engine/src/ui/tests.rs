@@ -784,10 +784,10 @@ fn every_settings_hint_is_whole_in_its_two_lines() {
         }
     }
     // The terminal hides the rows only the browser offers.
-    assert_eq!(
-        checked,
-        (Setting::ALL.len() - crate::platform::BROWSER_ONLY_SETTINGS.len()) * 2 - 2
-    );
+    let of_the_terminal = Setting::ALL
+        .iter()
+        .filter(|setting| setting.available_on(crate::platform::Platform::Terminal));
+    assert_eq!(checked, of_the_terminal.count() * 2 - 2);
     assert!(Setting::SummaryCommand.hint().contains("(/catchup N)"));
     // Also verify browser-specific hints fit cleanly inside the two hint lines.
     for setting in [
@@ -1789,6 +1789,67 @@ fn global_search_history() {
     assert_eq!(app.history_run, HistoryRun::Off);
 }
 
+/// The notes under the search were cut at the edge of a phone, where they say what to do.
+#[test]
+fn a_note_of_the_search_in_all_rooms_can_be_read_whole_on_a_phone() {
+    use crate::matrix::{HistoryRun, MatrixEvent, SearchHit};
+    use crate::modal::Modal;
+    use crate::ui::hit::HitId;
+
+    let mut app = App::demo();
+    app.perform(Action::SearchEverywhere);
+    // The words inside the window, one blank between two of them.
+    let words = |app: &mut App, columns: u16, rows: u16| {
+        let mut terminal = Terminal::new(TestBackend::new(columns, rows)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        let window = app.hits.last_rect_of(HitId::Overlay).unwrap();
+        let buffer = terminal.backend().buffer();
+        let inside = |y| cells_text(buffer, y, window.x + 1..window.right() - 1);
+        let lines: Vec<String> = (window.y + 1..window.bottom() - 1).map(inside).collect();
+        let lines = lines.join(" ");
+        lines.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let stopped = "Fetching older messages stopped; it goes on at the next start";
+    app.on_matrix(MatrixEvent::SearchHistory(HistoryRun::Stopped));
+    for columns in [41, 80] {
+        let shown = words(&mut app, columns, 24);
+        assert!(shown.contains(stopped), "{columns} columns: {shown}");
+    }
+    app.on_matrix(MatrixEvent::SearchHistory(HistoryRun::Running {
+        back_to: "28 Aug".into(),
+    }));
+    for (note, said) in [
+        (
+            None,
+            "Still fetching older messages: search again later for more",
+        ),
+        (
+            Some("Showing the newest 200 matches — refine your search"),
+            "Showing the newest 200 matches — refine your search",
+        ),
+    ] {
+        if let Some(Modal::GlobalSearch(search)) = &mut app.modal {
+            search.query.set("deadline");
+            search.active_query = "deadline".into();
+            search.note = note.map(str::to_owned);
+            search.hits = vec![SearchHit {
+                room_id: "!design:example.org".into(),
+                event_id: "$1".into(),
+                thread_root: None,
+                room_name: "Design".into(),
+                sender: "Nora".into(),
+                date: "Today".into(),
+                snippet: "The deadline is on Friday".into(),
+            }];
+        }
+        for (columns, rows) in [(41, 24), (41, 12), (80, 24)] {
+            let shown = words(&mut app, columns, rows);
+            assert!(shown.contains(said), "{columns}x{rows}: {shown}");
+            assert!(shown.contains("Design"), "{columns}x{rows}: {shown}");
+        }
+    }
+}
+
 #[test]
 fn composer_completions() {
     let mut app = App::demo();
@@ -2001,7 +2062,7 @@ fn tiny_size_modals() -> Vec<Option<crate::modal::Modal>> {
                 unread: true,
                 mine: false,
             }],
-            false,
+            crate::modal::ThreadsLoad::Done,
         ))),
         Some(Modal::ReasonConfirm(
             crate::modal::ReasonConfirmPopup::redact(
@@ -3768,7 +3829,7 @@ fn phone_round3_clipboard_guard_anchored_menu_and_paste_nits() {
     rec_ok.on_clipboard_paste(rec_empty_id, "   \n  ".into());
     assert_eq!(
         rec_ok.toast.as_ref().map(|(t, _)| t.as_str()),
-        Some("The clipboard is empty")
+        Some("No text in the clipboard")
     );
     rec_ok.on_event(InputEvent::Shell(ShellCommand::Paste));
     let &[crate::app::OsRequest::ReadClipboard { id: rec_multi_id }] =
@@ -4060,7 +4121,7 @@ fn phone_round4_dimmed_paste_placeholders_paste_queue_and_dynamic_popups() {
     assert!(tl.toast.is_none());
 
     // Item 5 & Item 9: empty "" clipboard paste consumes pending target and toasts
-    // "The clipboard is empty"; double-tapping Paste on the same field allows both
+    // "No text in the clipboard"; double-tapping Paste on the same field allows both
     // reads to paste cleanly; tapping Paste on Password -> switching to Username ->
     // tapping Paste on Username cancels the first read and pastes the second.
     let mut p_app = make_phone();
@@ -4074,7 +4135,7 @@ fn phone_round4_dimmed_paste_placeholders_paste_queue_and_dynamic_popups() {
     p_app.on_clipboard_paste(empty_id, String::new());
     assert_eq!(
         p_app.toast.as_ref().map(|(t, _)| t.as_str()),
-        Some("The clipboard is empty")
+        Some("No text in the clipboard")
     );
     // Tap Paste twice on Recovery before either promise resolves.
     p_app.on_event(InputEvent::Shell(ShellCommand::Paste));
@@ -8948,6 +9009,9 @@ fn empty_account_shows_connecting_until_synced_and_keeps_login_text() {
     app.sidebar.filter.set("zzz");
     let filtered = render(&mut app, 100, 30);
     assert!(filtered.contains("│ no rooms match"), "{filtered}");
+    app.sidebar.filter.set("  ");
+    let only_spaces = render(&mut app, 100, 30);
+    assert!(!only_spaces.contains("no rooms match"), "{only_spaces}");
     app.sidebar.filter.clear();
     app.space = Some("!space:example.org".to_owned());
     let scoped = render(&mut app, 100, 30);

@@ -1,12 +1,14 @@
 //! What is written in a room goes out in the order it was written in, whatever each piece needs
 //! on its way into the send queue: at a stand-in server that notes what comes when.
 
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use matrix_sdk::send_queue::{LocalEchoContent, SendQueueRoomError};
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, broadcast};
 
 use super::tests::{fake_client_with_cache, live_timelines_of, timeline_where};
 use crate::format::Outgoing;
@@ -15,6 +17,7 @@ use crate::matrix::left::testing::BOB;
 use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixEventRx};
 use crate::model::ItemRef;
+use crate::time::Instant;
 
 mod agent;
 mod alone;
@@ -63,6 +66,8 @@ struct Stage {
     taken: Arc<Mutex<Vec<String>>>,
     /// Each lets the server answer one message that has [`HELD_BACK`] in it.
     permits: Arc<Semaphore>,
+    /// What the send queue of the SDK could not do.
+    errors: broadcast::Receiver<SendQueueRoomError>,
 }
 
 impl Stage {
@@ -155,6 +160,7 @@ impl Stage {
         }, "invite": { ASKED: fake::invited(false) } });
         let server = fake::Server::answering(rooms, Box::new(answer)).await;
         let client = signs_in(&server).await;
+        let errors = client.send_queue().subscribe_errors();
         let (timelines, events, watches) =
             live_timelines_of(client, &crate::matrix::left::LeftRooms::default());
         Self {
@@ -164,6 +170,7 @@ impl Stage {
             _watches: watches,
             taken,
             permits,
+            errors,
         }
     }
 
@@ -191,17 +198,20 @@ impl Stage {
         taken[0].contains(THEN)
     }
 
-    /// The messages the server took, which are `n` at least.
+    /// The messages the server took, which are `n` at least. However slow the machine is, one more
+    /// comes within twenty seconds, or none comes any more.
     async fn took(&mut self, n: usize) -> Vec<Value> {
-        let all = async {
-            while self.taken.lock().unwrap().len() < n {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        let (mut came, mut since) = (0, Instant::now());
+        let mut is_stuck = false;
+        while came < n && !is_stuck {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let now = self.taken.lock().unwrap().len();
+            if now > came {
+                (came, since) = (now, Instant::now());
             }
-        };
-        if tokio::time::timeout(Duration::from_secs(20), all)
-            .await
-            .is_err()
-        {
+            is_stuck = since.elapsed() > Duration::from_secs(20);
+        }
+        if came < n {
             let mut why = Vec::new();
             while let Ok(event) = self.events.try_recv() {
                 match event {
@@ -214,13 +224,73 @@ impl Stage {
                 }
             }
             for request in self.server.requests() {
-                eprintln!("{} {} {}", request.method, request.path, request.query);
+                let (method, path) = (request.method, request.path);
+                eprintln!(
+                    "{:?} ago: {method} {path} {}",
+                    request.at.elapsed(),
+                    request.query
+                );
             }
-            panic!("not all went out: {why:?}");
+            let how_far = self.how_far().await;
+            panic!("not all went out, only {came} of {n}: {why:?}\n{how_far}");
         }
         let taken = self.taken.lock().unwrap();
         let parsed = taken.iter().map(|body| serde_json::from_str(body).unwrap());
         parsed.collect()
+    }
+
+    /// How far everything is that is to be sent, and when it last went on: whether the sending is
+    /// slow or stands still, and at what.
+    async fn how_far(&mut self) -> String {
+        let requests = self.server.requests();
+        let is_sending =
+            |it: &&fake::Request| it.path.ends_with("/upload") || it.path.contains("/send/");
+        let steps: Vec<_> = requests.iter().filter(is_sending).collect();
+        let pauses = steps.windows(2).map(|two| two[1].at - two[0].at);
+        let (longest, last) = (pauses.max(), steps.last().map(|it| it.at.elapsed()));
+        let mut said = format!(
+            "{} files and messages came, the last {last:?} ago; the longest pause between two was \
+             {longest:?}",
+            steps.len()
+        );
+        for room in self.timelines.client.rooms() {
+            let queue = room.send_queue();
+            let works = if queue.is_enabled() { "on" } else { "off" };
+            let waiting = queue.subscribe();
+            let waiting = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+            let Ok(Ok((waiting, _))) = waiting else {
+                let _ = write!(said, "\n{}: the store does not answer", room.room_id());
+                continue;
+            };
+            let _ = write!(
+                said,
+                "\n{}: the send queue is {works}, {} in it",
+                room.room_id(),
+                waiting.len()
+            );
+            for echo in waiting {
+                let id = echo.transaction_id;
+                let came = steps.iter().find(|it| it.path.contains(id.as_str()));
+                let came = came.map(|it| it.at.elapsed());
+                let what = match echo.content {
+                    LocalEchoContent::Event {
+                        serialized_event,
+                        send_error,
+                        ..
+                    } => {
+                        let text = serialized_event.raw().0.json().get();
+                        format!("{text}, error: {send_error:?}")
+                    }
+                    LocalEchoContent::React { .. } => "a reaction".to_owned(),
+                    LocalEchoContent::Redaction { .. } => "a deletion".to_owned(),
+                };
+                let _ = write!(said, "\n  {id}, at the server {came:?} ago: {what}");
+            }
+        }
+        while let Ok(error) = self.errors.try_recv() {
+            let _ = write!(said, "\nthe send queue had an error: {error:?}");
+        }
+        said
     }
 
     /// The next answers on `n` texts and files: the number, and why it was not sent.
@@ -257,6 +327,34 @@ impl Stage {
         };
         let shown = tokio::time::timeout(Duration::from_secs(20), shown).await;
         shown.expect("nothing waits to be sent")
+    }
+
+    /// Until nothing of the room is in the send queue.
+    async fn none_waits(&self) {
+        let room = self.timelines.client.get_room(<_>::try_from(ROOM).unwrap());
+        let queue = room.unwrap().send_queue();
+        let is_out = async {
+            while !queue.subscribe().await.unwrap().0.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let is_out = tokio::time::timeout(Duration::from_secs(20), is_out).await;
+        is_out.expect("it is taken out of the send queue");
+    }
+
+    /// The user goes to a message from before what is loaded, and sees that part of the room.
+    async fn jumps(&mut self) {
+        let jumps = MatrixCmd::OpenEvent {
+            room_id: ROOM.to_owned(),
+            event_id: OLD.to_owned(),
+            thread_root: None,
+            generation: 2,
+        };
+        self.timelines.handle(jumps).await;
+        let opened = self.timelines.next_opened().await.unwrap();
+        self.timelines.on_opened(opened).await;
+        let is_there = |all: &[crate::model::Message]| super::tests::message_of(all, OLD).is_some();
+        timeline_where(&mut self.events, ROOM, 2, is_there).await;
     }
 
     /// Whether anything goes out.
@@ -356,19 +454,7 @@ async fn a_short_text_goes_out_before_the_one_written_after_it() {
 /// A message that was jumped to is fetched once more for an answer to it, and for an edit of it.
 async fn overtaken_after_a_jump(first: impl Fn() -> MatrixCmd) -> usize {
     let mut stage = Stage::open().await;
-    let jumps = MatrixCmd::OpenEvent {
-        room_id: ROOM.to_owned(),
-        event_id: OLD.to_owned(),
-        thread_root: None,
-        generation: 2,
-    };
-    stage.timelines.handle(jumps).await;
-    let opened = stage.timelines.next_opened().await.unwrap();
-    stage.timelines.on_opened(opened).await;
-    timeline_where(&mut stage.events, ROOM, 2, |all| {
-        super::tests::message_of(all, OLD).is_some()
-    })
-    .await;
+    stage.jumps().await;
     let mut overtaken = 0;
     for _ in 0..ROUNDS {
         overtaken += usize::from(stage.overtaken(first()).await);
