@@ -66,11 +66,11 @@ impl App {
         Some(format!("Logging out also deletes {saved}."))
     }
 
-    /// What is not sent and what is saved, in few words. (Beside what is not sent, "12 saved" says
-    /// enough.)
+    /// What is not sent and what is saved, in few words. (Beside each other they need fewer: on a
+    /// phone with its keyboard open there are two rows for all that is lost.)
     fn unsent_and_saved_in_short(&self) -> [Option<String>; 2] {
         let saved = self.bookmarks.go_with_a_logout();
-        let unsent = self.unsent_in_short();
+        let unsent = self.unsent_in_short(saved == 0);
         let saved = match unsent {
             Some(_) => (saved > 0).then(|| format!("{saved} saved")),
             None => so_many(saved, "saved message"),

@@ -789,7 +789,10 @@ mod tests {
                 assert!(app.logout_offer_in_short().ends_with(&format!(", {short}")));
                 app.perform(Action::LoginLogout);
                 let screen = drawn_at(&mut app, size);
-                assert!(screen.contains(short), "{size:?}\n{screen}");
+                // (On a phone it goes on in the next row of the window.)
+                let words = screen.split(|c: char| c.is_whitespace() || c == '\u{2502}');
+                let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+                assert!(words.join(" ").contains(short), "{size:?}\n{screen}");
                 assert_eq!(app.window_asks(), Some(About::LogoutAtLogin), "{size:?}");
             }
         }

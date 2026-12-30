@@ -563,8 +563,8 @@ fn a_late_answer_is_no_news_to_another_account() {
         drafts: Vec::new(),
     });
     assert_eq!(run.app.drafts_here(Some(ME)).len(), 1);
-    assert_eq!(run.app.unsent_in_short(), None);
+    assert_eq!(run.app.unsent_in_short(true), None);
     run.keeps_the_last();
     assert_eq!(run.app.drafts_here(Some(ME)), []);
-    assert_eq!(run.app.unsent_in_short(), None);
+    assert_eq!(run.app.unsent_in_short(true), None);
 }
