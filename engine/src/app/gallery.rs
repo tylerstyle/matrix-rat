@@ -951,6 +951,34 @@ mod tests {
         assert!(screen(&mut app, 80).contains("An archive is being written · Try again"));
     }
 
+    /// A phone has no room for all of it: why the walk stopped is said in fewer words there.
+    #[test]
+    fn what_to_do_about_a_walk_that_stopped_can_be_read_on_a_phone() {
+        let (mut app, _commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        for (why, whole, short) in [
+            (
+                Pause::Failed,
+                "Could not load older messages · Try again",
+                "Could not load · Try again",
+            ),
+            (
+                Pause::Busy,
+                "An archive is being written · Try again",
+                "Archive running · Try again",
+            ),
+        ] {
+            let Some(Modal::Gallery(list)) = &mut app.modal else {
+                panic!("no gallery")
+            };
+            list.walk = Walk::Paused { why, from: None };
+            for (columns, words) in [(80, whole), (41, short), (36, short)] {
+                let shown = screen(&mut app, columns);
+                assert!(shown.contains(words), "{columns} columns: {shown}");
+            }
+        }
+    }
+
     #[test]
     fn a_page_for_a_gallery_that_is_gone_ends_its_walk() {
         let (mut app, mut commands) = app_with(held());

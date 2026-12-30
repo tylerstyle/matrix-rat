@@ -120,3 +120,20 @@ fn invite_footer_mentions_tab_with_results_and_specific_enter_verb() {
     form.join_request = Some("@bob:example.org".to_owned());
     assert_eq!(footer(&form), "Enter accept · Esc close");
 }
+
+/// It was cut in every window, on a phone before it said what can be done.
+#[test]
+fn a_room_without_a_preview_can_be_joined_all_the_same_and_a_phone_says_so() {
+    let whole = "Preview unavailable; you can still try to join or ask to join.";
+    let short = "No preview; try joining anyway";
+    for (columns, words) in [(100, whole), (80, whole), (41, short), (36, short)] {
+        let mut app = App::demo();
+        app.modal = Some(Modal::New(Box::new(NewPopup::new(Stage::Preview))));
+        let mut terminal = Terminal::new(TestBackend::new(columns, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let shown = format!("{}", terminal.backend());
+        assert!(shown.contains(words), "{columns} columns: {shown}");
+    }
+}

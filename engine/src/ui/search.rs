@@ -50,7 +50,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, bar: &mut SearchBar) {
         (None, total) => format!("{}/{total}", bar.position),
     };
     let room = inner.width.saturating_sub(3) as usize;
-    let status = truncate(&status, room.saturating_sub(8));
+    let status_room = room.saturating_sub(8);
+    let status = truncate(note_that_fits(&status, status_room), status_room);
     let text_room = room.saturating_sub(width(&status) + 1);
     let view = bar.query.view(text_room, false);
     let shown_w = width(&view.text);
@@ -79,4 +80,68 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, bar: &mut SearchBar) {
         ),
         HitId::Input(InputTarget::SearchQuery),
     );
+}
+
+/// A note beside what is typed, in `room` columns. Some say what happened and, after a dot, what
+/// Enter does now: where both do not fit, that alone.
+fn note_that_fits(note: &str, room: usize) -> &str {
+    if width(note) <= room {
+        return note;
+    }
+    note.rsplit_once(" · ").map_or(note, |(_, act)| act)
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::action::Action;
+    use crate::modal::Modal;
+
+    /// The box is narrow in every window: a note was cut where it says what Enter does.
+    #[test]
+    fn what_enter_does_can_be_read_in_the_find_bar() {
+        for (note, words) in [
+            (
+                "not in the loaded messages · Enter looks further back",
+                "Enter looks further back",
+            ),
+            (
+                "nothing found further back · Enter keeps looking",
+                "Enter keeps looking",
+            ),
+            (
+                "could not load older messages · Enter tries again",
+                "Enter tries again",
+            ),
+            (
+                "the timeline reloaded · Enter tries again",
+                "Enter tries again",
+            ),
+            (
+                "connection restarted · Enter tries again",
+                "Enter tries again",
+            ),
+            ("no newer matches", "no newer matches"),
+        ] {
+            for columns in [41, 80] {
+                let mut app = App::demo();
+                app.perform(Action::Search);
+                let Some(Modal::Search(bar)) = &mut app.modal else {
+                    panic!("no find bar")
+                };
+                bar.query.set("tea");
+                bar.note = Some(note);
+                let mut terminal = Terminal::new(TestBackend::new(columns, 24)).unwrap();
+                terminal
+                    .draw(|frame| crate::ui::draw(frame, &mut app))
+                    .unwrap();
+                let shown = format!("{}", terminal.backend());
+                let line = shown.lines().find(|line| line.contains(" ⌕ tea ")).unwrap();
+                assert!(line.contains(&format!(" {words}│")), "{columns}: {shown}");
+            }
+        }
+    }
 }
