@@ -215,7 +215,10 @@ pub(super) mod tests {
         },
         MatrixCmd::CancelSearch => MatrixCmd::CancelSearch,
         MatrixCmd::WaitedTold => MatrixCmd::WaitedTold,
-        MatrixCmd::AskQueued { .. } => MatrixCmd::AskQueued { request: 1 },
+        MatrixCmd::AskQueued { .. } => MatrixCmd::AskQueued {
+            request: 1,
+            room_id: None,
+        },
         MatrixCmd::SearchHistory { .. } => MatrixCmd::SearchHistory { enabled: false },
         MatrixCmd::IgnoreUser { .. } => MatrixCmd::IgnoreUser {
             request: 1,

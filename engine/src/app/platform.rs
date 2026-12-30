@@ -202,24 +202,9 @@ fn rich_app(platform: Platform) -> App {
 #[test]
 fn hidden_actions_absent_from_palette_help_menus_and_key_list_in_browser() {
     // --- 1. Command palette ---
-    // Bind `TranscribeAgain` and `TranslateAgain` (unbound in DEFAULT) so all 15
-    // palette-eligible hidden actions are present on Terminal and proven absent on Browser.
-    let mut term_app = rich_app(Platform::Terminal);
-    let mut web_app = rich_app(Platform::Browser);
-    for app in [&mut term_app, &mut web_app] {
-        app.keymap.apply_rebind(
-            Context::Timeline,
-            Action::TranscribeAgain,
-            KeyCode::F(9),
-            KeyModifiers::NONE,
-        );
-        app.keymap.apply_rebind(
-            Context::Timeline,
-            Action::TranslateAgain,
-            KeyCode::F(10),
-            KeyModifiers::NONE,
-        );
-    }
+    // All of them have an entry there, with a key or without one.
+    let term_app = rich_app(Platform::Terminal);
+    let web_app = rich_app(Platform::Browser);
 
     let term_palette = Palette::open(term_app.palette_context());
     let web_palette = Palette::open(web_app.palette_context());

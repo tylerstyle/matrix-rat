@@ -7,16 +7,15 @@
 //! has to know of it. The last whole list is kept while a room is left out of it: the
 //! old room is listed again from it when it is asked for (by the way back, or a link).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use super::App;
 use crate::manage::Pending;
 use crate::matrix::{ManageCmd, RoomCategory, RoomSummary};
 use crate::modal::Modal;
-
-/// The most rooms followed along a chain of replaced rooms (as `crate::replaced` does).
-const CHAIN_MAX: usize = 64;
+use crate::model::Room;
+use crate::replaced::{CHAIN_MAX, Links};
 
 /// What the app keeps of replaced rooms.
 #[derive(Default)]
@@ -28,6 +27,9 @@ pub(super) struct Replaced {
     /// Rooms that would have been left out, kept because they were open (or asked for),
     /// or because something of the user's is on its way there (see `App::outgoing_for`).
     kept: HashSet<String>,
+    /// What is written and not sent in the rooms left out, each as it was in its room when that
+    /// left the list. (That of their threads stays where it is.)
+    drafts: HashMap<String, String>,
     /// An old room asked for: listed again from `last`, for the one list that does it.
     shown: Option<String>,
     /// A "Go to new room" waiting for its join: the number of its request.
@@ -43,6 +45,7 @@ impl fmt::Debug for Replaced {
             .field("last", &self.last.len())
             .field("hidden", &self.hidden.len())
             .field("kept", &self.kept.len())
+            .field("drafts", &self.drafts.len())
             .field("shown", &self.shown.is_some())
             .field("following", &self.following)
             .field("upgrading", &self.upgrading)
@@ -111,6 +114,7 @@ impl App {
 
     /// Room `room_id` is gone: what the user wrote for it goes with it, and its unread mark.
     pub(super) fn forget_what_is_written_in(&mut self, room_id: &str) {
+        self.replaced.drafts.remove(room_id);
         self.forget_room_drafts(room_id);
         self.edits.forget_room(room_id);
         self.unread.forget(room_id);
@@ -133,14 +137,25 @@ impl App {
     /// Something of the user's is on its way to room `room_id`: a voice message being
     /// recorded for it, files waiting there to be sent (a saved voice message among
     /// them), a send from there not answered yet (a failed one gives its files back
-    /// to the room's list of waiting files, which a room left out would drop), a big
-    /// upload there, running or failed (a failed one in a room no longer listed would
-    /// be dropped, with no way to try it again), or a change of a message there, on its way
-    /// or kept as it was not sent. An old room stays listed until it is sent or discarded,
-    /// so that nothing is lost.
-    fn outgoing_for(&self, room_id: &str) -> bool {
+    /// to the room's list of waiting files, which a room left out would drop, and its
+    /// text to the message box there, where nobody would see it), a big upload there,
+    /// running or failed (a failed one in a room no longer listed would be dropped, with
+    /// no way to try it again), or a change of a message there, on its way or kept as it
+    /// was not sent. An old room stays listed until it is sent or discarded, so that
+    /// nothing is lost.
+    pub(super) fn outgoing_for(&self, room_id: &str) -> bool {
         self.recording_in(room_id)
             || self.attach.outgoing_in(room_id)
+            || self.on_its_way_from(room_id)
+    }
+
+    /// The part of it that has left the message box: a text or files that the send queue does not
+    /// have yet, a big upload, a change of a message. (While a send from another room is out, files
+    /// that wait in the box here pass for one: that lasts a moment, and nothing is kept silent
+    /// about.)
+    pub(super) fn on_its_way_from(&self, room_id: &str) -> bool {
+        self.drafts.texts_out_in(room_id)
+            || (self.attach.outgoing_in(room_id) && self.attach.sends_out())
             || self.big_uploads.in_room(room_id)
             || self.edits.in_room(room_id)
     }
@@ -156,6 +171,36 @@ impl App {
     /// Whether `room_id` is left out of the list as replaced: not gone, its drafts stay.
     pub(super) fn is_left_out(&self, room_id: &str) -> bool {
         self.replaced.hidden.contains(room_id)
+    }
+
+    /// Room `room_id` leaves the list as replaced, with `draft` written in it.
+    pub(super) fn keep_draft_of(&mut self, room_id: &str, draft: String) {
+        self.replaced.drafts.insert(room_id.to_owned(), draft);
+    }
+
+    /// The draft of the room `room_id`, while that is left out of the list and was in it before.
+    pub(super) fn left_out_draft(&self, room_id: &str) -> Option<&str> {
+        self.replaced.drafts.get(room_id).map(String::as_str)
+    }
+
+    /// The rooms that left the list so, whose draft is here: it may be empty.
+    pub(super) fn left_out_drafts(&self) -> impl Iterator<Item = &String> {
+        self.replaced.drafts.keys()
+    }
+
+    pub(super) fn left_out_draft_mut(&mut self, room_id: &str) -> Option<&mut String> {
+        self.replaced.drafts.get_mut(room_id)
+    }
+
+    /// Whether what is written in the room `room_id` and in its threads is kept here: the room is
+    /// listed, or was until it was left out.
+    pub(super) fn has_drafts_of(&self, room_id: &str) -> bool {
+        self.rooms.iter().any(|room| room.id == room_id) || self.left_out_draft(room_id).is_some()
+    }
+
+    /// The draft of a room that was left out, for the room as it is listed again.
+    pub(super) fn take_left_out_draft(&mut self, room_id: &str) -> Option<String> {
+        self.replaced.drafts.remove(room_id)
     }
 
     /// A replaced room kept in the list while it was open leaves it once another room
@@ -190,8 +235,31 @@ impl App {
         self.replaced.shown = Some(id.clone());
         let last = self.replaced.last.clone();
         self.apply_rooms(last);
+        // What was kept for it since before it was first listed, too.
+        self.apply_pending_restored_drafts();
         self.replaced.shown = None;
         self.rooms.iter().position(|room| room.id == id)
+    }
+
+    /// The older versions that go along when the user leaves room `room_id`, the newest first. The
+    /// worker asks the same of the rooms it has (`matrix::manage::leaving`). (The last list is only
+    /// kept while a room is left out of the one shown: else all rooms are in that.)
+    pub(crate) fn older_versions(&self, room_id: &str) -> Vec<String> {
+        let lineage = |id: &String| {
+            let mut last = self.replaced.last.iter();
+            let summary = last.find(|summary| summary.id == *id);
+            let summary = summary.map(|it| (joined(it.category), &it.lineage));
+            let is_it = |room: &&Room| room.id == *id;
+            let listed = || self.rooms.iter().find(is_it);
+            summary.or_else(|| listed().map(|room| (!room.is_pending(), &room.lineage)))
+        };
+        crate::replaced::older_versions(&room_id.to_owned(), |id| {
+            let (_, lineage) = lineage(id).filter(|(joined, _)| *joined)?;
+            Some(Links {
+                replaced: lineage.predecessor.clone(),
+                goes_on_in: lineage.successor.clone(),
+            })
+        })
     }
 
     /// `room_id`, or the room its chain of replaced rooms that we are in ends with: the
@@ -355,6 +423,7 @@ crate::app::fresh::fields!(Replaced {
     last,
     hidden,
     kept,
+    drafts,
     shown,
     following,
     upgrading,
@@ -539,6 +608,38 @@ mod tests {
         app.left_out_for_test(OLD);
         app.on_matrix(MatrixEvent::Rooms(vec![there]));
         assert!(!app.edits.any(), "it goes with the room");
+    }
+
+    /// A text on its way comes back into its room if it is not sent. So the old room stays until
+    /// it is with the send queue.
+    #[test]
+    fn an_old_room_stays_listed_while_a_text_is_on_its_way_there() {
+        for is_sent in [true, false] {
+            let (mut app, _commands) = connected();
+            let there = summary(OTHER, "Other", RoomCategory::Room);
+            app.on_matrix(MatrixEvent::Rooms(vec![old_room(), there.clone()]));
+            open(&mut app, OLD);
+            app.set_focus(crate::action::Pane::Composer);
+            app.composer.set_text("on its way");
+            app.perform(Action::Send);
+            let send = app.drafts.last_send();
+            let new = new_room(RoomCategory::Room);
+            app.on_matrix(MatrixEvent::Rooms(vec![old_room(), there, new]));
+            open(&mut app, OTHER);
+            app.on_tick();
+            assert_eq!(listed(&app), [OLD, OTHER, NEW]);
+            app.on_matrix(match is_sent {
+                true => MatrixEvent::TextQueued(send),
+                false => MatrixEvent::TextNotSent {
+                    send,
+                    reason: "Could not send: no answer".into(),
+                },
+            });
+            app.on_tick();
+            assert_eq!(listed(&app), [OTHER, NEW]);
+            let back = app.left_out_draft(OLD);
+            assert_eq!(back, Some(if is_sent { "" } else { "on its way" }));
+        }
     }
 
     /// Leaving a kept old room any other way than to the new room (a key for the next
@@ -753,6 +854,10 @@ mod tests {
         app.on_matrix(MatrixEvent::Rooms(chain()));
         open(&mut app, THIRD);
         assert_eq!(listed(&app), [THIRD]);
+        // Whoever leaves one of them leaves those before it, too.
+        assert_eq!(app.older_versions(THIRD), [SECOND, FIRST]);
+        assert_eq!(app.older_versions(SECOND), [FIRST]);
+        assert!(app.older_versions(FIRST).is_empty());
         app.perform(Action::GoToOldRoom);
         assert_eq!(app.room().map(|room| room.id.as_str()), Some(SECOND));
         assert_eq!(listed(&app), [SECOND, THIRD]);
@@ -766,6 +871,71 @@ mod tests {
         app.perform(Action::GoToNewRoom);
         assert_eq!(app.room().map(|room| room.id.as_str()), Some(THIRD));
         assert_eq!(listed(&app), [THIRD]);
+    }
+
+    /// Only what both rooms say counts, and only of rooms the user is in, as at the worker. The same
+    /// with another room that was replaced: the last list is kept then.
+    #[test]
+    fn an_older_room_goes_along_only_if_both_name_each_other() {
+        let other = || RoomSummary {
+            lineage: Lineage {
+                tombstoned: true,
+                successor: Some(NEW.into()),
+                ..Lineage::default()
+            },
+            ..summary(OTHER, "Other", RoomCategory::Room)
+        };
+        let goes = |old: RoomSummary, new: RoomSummary| {
+            let of_lists = [vec![], vec![other()]].map(|mut rooms| {
+                let (mut app, _commands) = connected();
+                rooms.extend([old.clone(), new.clone()]);
+                app.on_matrix(MatrixEvent::Rooms(rooms));
+                app.older_versions(NEW)
+            });
+            let [older, beside_another] = of_lists;
+            assert_eq!(older, beside_another);
+            older
+        };
+        let new = || new_room(RoomCategory::Room);
+        assert_eq!(goes(old_room(), new()), [OLD]);
+        let none: [&str; 0] = [];
+        let invited = RoomSummary {
+            category: RoomCategory::Invite,
+            ..old_room()
+        };
+        assert_eq!(goes(invited, new()), none);
+        assert_eq!(goes(summary(OLD, "Old", RoomCategory::Room), new()), none);
+        let unrelated = summary(NEW, "New", RoomCategory::Room);
+        assert_eq!(goes(old_room(), unrelated), none);
+    }
+
+    /// Neither of two rooms that replace each other is the old one: both are listed, and still
+    /// whoever leaves one leaves the other, too, as at the worker.
+    #[test]
+    fn two_rooms_that_replace_each_other_are_left_together() {
+        let replaces = |id: &str, other: &str, category| RoomSummary {
+            lineage: Lineage {
+                tombstoned: true,
+                successor: Some(other.into()),
+                predecessor: Some(other.into()),
+                ..Lineage::default()
+            },
+            ..summary(id, id, category)
+        };
+        let (mut app, _commands) = connected();
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            replaces(OLD, NEW, RoomCategory::Room),
+            replaces(NEW, OLD, RoomCategory::Room),
+        ]));
+        assert_eq!(listed(&app), [OLD, NEW]);
+        assert_eq!(app.older_versions(NEW), [OLD]);
+        assert_eq!(app.older_versions(OLD), [NEW]);
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            replaces(OLD, NEW, RoomCategory::Invite),
+            replaces(NEW, OLD, RoomCategory::Room),
+        ]));
+        let none: [&str; 0] = [];
+        assert_eq!(app.older_versions(NEW), none);
     }
 
     #[test]

@@ -24,11 +24,18 @@ use crate::shell::held_events::HeldEvents;
 use crate::ui::rows_in_view::none;
 
 /// What a window does not ask for again: its kind, how the question begins, and why.
-const NOT_AGAIN: &[Left] = &[(
-    "Settings",
-    "AskQueued",
-    "the question at Log out asks, and says until then that something may wait",
-)];
+const NOT_AGAIN: &[Left] = &[
+    (
+        "Settings",
+        "AskQueued",
+        "the question at Log out asks, and says until then that something may wait",
+    ),
+    (
+        "RoomInfo",
+        "AskQueued",
+        "the question at Leave asks, and says until then that something may wait",
+    ),
+];
 
 /// What a window says of what it asked for and did not get: its kind, how the question begins, and
 /// the sentence, which stands in the window itself. It is no excuse for whatever else the window

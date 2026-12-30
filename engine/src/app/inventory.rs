@@ -206,12 +206,6 @@ const TOUCH_WAYS: &[(Action, Option<HitId>, Option<HitId>, &str)] = &[
         None,
         "scroll the messages (swipe or wheel)",
     ),
-    (
-        Action::SpacePrev,
-        Some(HitId::Do(Action::SpacePrev)),
-        Some(HitId::Do(Action::SpacePrev)),
-        "sidebar space header (HitId::Do(Action::SpacePrev)) and palette space entries",
-    ),
 ];
 
 /// Every action in `keymap::ACTIONS` has a way without Esc, Ctrl, Alt, or desktop-only

@@ -167,6 +167,9 @@ impl OwnMembers {
     /// Bounded concurrent local store checks so a large account neither blocks startup
     /// nor floods the store with hundreds of reads at once.
     const CHECKS_AT_ONCE: usize = 4;
+    /// How long a check waits for the SDK to save a room that it lists already: longer than a big
+    /// first answer takes on a slow machine.
+    const SAVED_WITHIN: Duration = Duration::from_secs(30);
     /// A safety net for odd servers, not a crawler: after this many rooms it stops.
     const MOST: usize = 500;
     /// Cooldown after a local membership check panics so a broken store entry never
@@ -496,6 +499,23 @@ impl OwnMembers {
         }
     }
 
+    /// Whether the store has our membership in `room`.
+    ///
+    /// The SDK lists a new room before it has saved what the server says of it, and by that our
+    /// membership is known as a rule. So this waits until it is saved, for `within` at most.
+    async fn knows_us(room: Room, within: Duration) -> bool {
+        let mut changes = room.subscribe_info();
+        let saved = async {
+            while !room.is_state_partially_or_fully_synced() && changes.next().await.is_some() {}
+        };
+        // (Whatever is not there by then may never come.)
+        let _ = rt::timeout(within, saved).await;
+        matches!(
+            room.get_member_no_sync(room.own_user_id()).await,
+            Ok(Some(_))
+        )
+    }
+
     /// Whether our membership in `room`, one we are in, is to be looked up in the store.
     fn wants_check(&self, room: &Room) -> bool {
         let id = room.room_id();
@@ -666,12 +686,7 @@ impl OwnMembers {
             if !self.wants_check(&room) {
                 continue;
             }
-            self.spawn_check(id, async move {
-                matches!(
-                    room.get_member_no_sync(room.own_user_id()).await,
-                    Ok(Some(_))
-                )
-            });
+            self.spawn_check(id, Self::knows_us(room, Self::SAVED_WITHIN));
         }
     }
 }

@@ -89,6 +89,7 @@ mod replaced;
 mod rooms;
 mod rooms_bar;
 mod rowguard;
+mod rows_seen;
 mod safety;
 #[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
 mod samples;
@@ -250,6 +251,8 @@ pub struct App {
     asked: Option<held::Asked>,
     /// What the user's clicks asked (see `twice`).
     clicks: twice::Clicks,
+    /// Which entries stand in the rows of the last frame (see `rows_seen`).
+    rows_seen: rows_seen::RowsSeen,
     /// What the open window asks to be pressed again (see `question`).
     asking: question::Asking,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
@@ -926,6 +929,7 @@ impl App {
             moved_by: None,
             asked: None,
             clicks: twice::Clicks::default(),
+            rows_seen: rows_seen::RowsSeen::default(),
             asking: question::Asking::default(),
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
@@ -1246,6 +1250,7 @@ impl App {
             timeline_viewer,
             ringing_call,
             clicks,
+            rows_seen,
             os_requests,
             audio,
             video,
@@ -1393,6 +1398,7 @@ impl App {
         rooms.clear();
         // They stand for the rooms and messages by their positions (see `drawn`).
         hits.clear();
+        *rows_seen = Default::default();
         // The whole list kept for a replaced room that was open would list them again.
         *replaced = Default::default();
         *active = 0;

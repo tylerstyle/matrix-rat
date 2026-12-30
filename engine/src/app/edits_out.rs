@@ -131,7 +131,7 @@ impl EditsOut {
     }
 
     /// `item`, by what the server calls it if that is known.
-    fn by_its_id(&self, item: ItemRef) -> ItemRef {
+    pub(super) fn by_its_id(&self, item: ItemRef) -> ItemRef {
         let ItemRef::Transaction(number) = &item else {
             return item;
         };
@@ -253,6 +253,7 @@ impl App {
 
     /// A message of ours has just gone out. The timeline is a moment behind.
     pub(super) fn on_message_went(&mut self, number: String, event_id: String) {
+        self.files_went(&[(number.clone(), event_id.clone())]);
         let edits = &mut self.edits;
         if edits.went.len() == WENT {
             edits.went.pop_front();
@@ -264,6 +265,7 @@ impl App {
     /// The timeline shows these messages of ours by their ids. They may be old ones, and many: they
     /// take no place among those that have just gone out.
     pub(super) fn on_messages_found(&mut self, found: Vec<(String, String)>) {
+        self.files_went(&found);
         for (number, event_id) in found {
             self.edits.follow(number, event_id);
         }

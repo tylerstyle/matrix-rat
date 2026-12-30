@@ -674,6 +674,8 @@ pub struct VerifyPopup {
     pub close_waits: bool,
     /// The first line of the words that is on screen.
     pub scroll: usize,
+    /// The words stay at their end, where the message is, until the user scrolls them.
+    pub at_the_end: bool,
     /// Set by the last draw: the last line that can be the first (0 where all of them fit),
     /// and how many are on screen.
     pub most: usize,
@@ -706,6 +708,7 @@ impl VerifyPopup {
             armed_at: Instant::now(),
             close_waits: kind.in_place_of_a_field().is_some(),
             scroll: 0,
+            at_the_end: false,
             most: 0,
             page: 0,
         }
@@ -759,11 +762,24 @@ impl VerifyPopup {
         self.close_waits = self.kind.in_place_of_a_field().is_some();
         self.focus = None;
         self.scroll = 0;
+        self.at_the_end = false;
+    }
+
+    /// Says why the password was not taken. That is the last line of the words, so they show
+    /// their end where not all of them fit. They keep to it: how many fit is only known when
+    /// they are drawn, and changes when a phone's keyboard opens for the field.
+    pub fn say_why_not(&mut self, reason: &'static str) {
+        self.password_error = Some(reason);
+        self.at_the_end = true;
     }
 
     /// Moves the words, where they do not fit.
     pub fn scroll_by(&mut self, lines: isize) {
-        self.scroll = self.scroll.saturating_add_signed(lines).min(self.most);
+        let to = self.scroll.saturating_add_signed(lines).min(self.most);
+        if to != self.scroll {
+            self.at_the_end = false;
+        }
+        self.scroll = to;
     }
 
     /// Clicks and Enter count (the guard time is over).

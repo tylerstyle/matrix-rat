@@ -55,7 +55,7 @@ use crate::matrix::{
 };
 use crate::menu::Run;
 use crate::modal::{LoginForm, Modal, Setting, SettingKind};
-use crate::model::Room;
+use crate::model::{ItemRef, Room};
 use crate::platform::Platform;
 use crate::saved::{LoadProblem, SavedState};
 use crate::storage::MemStorage;
@@ -283,6 +283,7 @@ fields!(App {
     moved_by,
     asked,
     clicks,
+    rows_seen,
     asking,
     pending_pastes,
     next_paste_id,
@@ -806,9 +807,19 @@ const BEGUN: &[Begun] = &[
         stage.app.perform(Action::Send);
         let send = stage.app.attach.last_send();
         let refused = Err("The server said no".to_owned());
-        for (at, result) in [Ok(()), refused].into_iter().enumerate() {
+        let went = Ok(ItemRef::Transaction("notes".to_owned()));
+        for (at, result) in [went, refused].into_iter().enumerate() {
             stage.hear(MatrixEvent::FileOfSend { send, at, result });
         }
+    }),
+    ("a file that is taken back", BOTH, |stage| {
+        stage.app.on_files(vec![small("notes.txt")]);
+        stage.app.perform(Action::Send);
+        stage.app.a_second_passes();
+        let mut shown = stage.app.messages().iter();
+        stage.app.timeline.selected = shown.rposition(|it| it.local.is_some());
+        stage.app.set_focus(Pane::Timeline);
+        stage.app.perform(Action::Delete);
     }),
     ("the clipboard is read", TERMINAL, |stage| {
         stage.app.request_paste_with(vec![Tool::WlPaste]);
@@ -1882,6 +1893,10 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "what the entries of lists are made into numbers with: it tells nothing of them",
+        &["rows_seen.hashes"],
+    ),
+    (
         "counters: they count on, and nothing here counts them",
         &[
             "bookmarks.next_request",
@@ -1921,6 +1936,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "jumbo.pending",
             "jumbo.placements",
             "jumbo.standing",
+            "rows_seen.by_others",
             "should_quit",
             "suspend_requested",
             "typing_from",
@@ -2041,6 +2057,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "notes.wavs",
             "push.active",
             "push.trouble",
+            "replaced.drafts",
             "replaced.following",
             "replaced.hidden",
             "replaced.kept",
@@ -2084,6 +2101,10 @@ const BY_DEBUG: &[(&str, &[&str])] = &[
         ],
     ),
     ("their text leaves nothing out", &["hits", "manage.leaving"]),
+    (
+        "numbers, which each app makes in a way of its own: the rows they are of are in `hits`",
+        &["rows_seen.hashes", "rows_seen.rows"],
+    ),
 ];
 
 /// That what `part` left is allowed: its fields and fillings are told, nothing in them.

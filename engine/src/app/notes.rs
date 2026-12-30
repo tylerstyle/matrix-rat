@@ -440,33 +440,27 @@ impl App {
             Some(offer) => offer,
         };
         // A finished note can be made anew where one could be made at all.
-        let again = |kind: NoteKind| {
-            selected.is_some_and(|message| {
+        let again = |kind: NoteKind, why: Option<&'static str>| {
+            let finished = selected.filter(|message| {
                 matches!(
                     self.note_offer(message, kind),
                     NoteOffer::Hide | NoteOffer::Show
-                ) && self.note_run(message, kind) == NoteOffer::Run
-            })
+                )
+            });
+            match finished.map(|message| self.note_run(message, kind)) {
+                Some(NoteOffer::Run) => NoteOffer::Run,
+                _ => why.map_or(NoteOffer::NotThis, NoteOffer::Unavailable),
+            }
         };
+        let transcriber = self.notes.transcriber.as_ref();
+        let no_transcriber = transcriber.err().map(|why| why.message());
+        let translator = self.notes.translator.as_ref();
+        let no_translator = translator.err().map(|why| why.message());
         NoteCaps {
-            transcribe_again: again(NoteKind::Transcript),
-            translate_again: again(NoteKind::Translation),
-            transcribe: offer(
-                NoteKind::Transcript,
-                self.notes
-                    .transcriber
-                    .as_ref()
-                    .err()
-                    .map(|why| why.message()),
-            ),
-            translate: offer(
-                NoteKind::Translation,
-                self.notes
-                    .translator
-                    .as_ref()
-                    .err()
-                    .map(|why| why.message()),
-            ),
+            transcribe: offer(NoteKind::Transcript, no_transcriber),
+            translate: offer(NoteKind::Translation, no_translator),
+            transcribe_again: again(NoteKind::Transcript, no_transcriber),
+            translate_again: again(NoteKind::Translation, no_translator),
         }
     }
 
@@ -1683,6 +1677,25 @@ mod tests {
             shown.contains("Translate message (set translate_command"),
             "{shown}"
         );
+        // So are the two that make one again, also where a finished one is there from before.
+        let set_up = |app: &App| {
+            let notes = app.note_caps();
+            [notes.transcribe_again, notes.translate_again]
+                .map(|offer| !matches!(offer, NoteOffer::Unavailable(_)))
+        };
+        assert_eq!(set_up(&app), [false, false]);
+        for (at, event, kind) in [
+            (0, "$v1", NoteKind::Transcript),
+            (1, "$t", NoteKind::Translation),
+        ] {
+            let message = app.messages()[at].clone();
+            let source = app.note_source(&message, kind).unwrap_or(0);
+            let done = NoteState::Done("Guten Tag".into());
+            app.notes.notes.set_from(event, kind, done, source);
+            app.timeline.selected = Some(at);
+            assert_eq!(app.note_offer(&message, kind), NoteOffer::Hide);
+            assert_eq!(set_up(&app), [false, false]);
+        }
     }
 
     /// A one-row message with "(edited)" after its text still has its button there (the
@@ -2212,7 +2225,7 @@ mod tests {
         let request = app.take_note_starts().remove(0);
         wrote(&mut app, request.id, "Good morning");
         assert_eq!(app.note_caps().translate, NoteOffer::Hide);
-        assert!(app.note_caps().translate_again);
+        assert!(app.note_caps().translate_again.possible());
         assert!(screen(&mut app, 100, 30).contains("Good morning"));
 
         // Edited: the translation is of a text that is no more. It is not shown, and
@@ -2221,7 +2234,7 @@ mod tests {
         app.rooms[0].messages[0].edited = true;
         app.timeline_rev += 1;
         assert_eq!(app.note_caps().translate, NoteOffer::Run);
-        assert!(!app.note_caps().translate_again);
+        assert!(!app.note_caps().translate_again.possible());
         assert!(!screen(&mut app, 100, 30).contains("Good morning"));
         app.on_event(key(KeyCode::Char('L')));
         let request = app.take_note_starts().remove(0);
@@ -2253,7 +2266,7 @@ mod tests {
         let (mut app, mut commands) = app_with(vec![voice("v1"), text("t", "hallo")], &dir, true);
         // Nothing there yet: nothing to make again.
         select(&mut app, 1);
-        assert!(!app.note_caps().translate_again);
+        assert!(!app.note_caps().translate_again.possible());
         app.perform(Action::ContextMenu);
         assert!(!screen(&mut app, 100, 40).contains("again"));
         app.modal = None;
@@ -2289,7 +2302,7 @@ mod tests {
         wrote(&mut app, 3, "heard once");
         app.perform(Action::Transcribe);
         assert_eq!(app.note_caps().transcribe, NoteOffer::Show);
-        assert!(app.note_caps().transcribe_again);
+        assert!(app.note_caps().transcribe_again.possible());
         app.perform(Action::TranscribeAgain);
         assert_eq!(
             asked(&mut commands),
@@ -2298,6 +2311,17 @@ mod tests {
         fetched(&mut app, 4, &dir);
         wrote(&mut app, 4, "heard twice");
         assert!(screen(&mut app, 100, 30).contains("heard twice"));
+
+        // The palette has both, too, without a key, and what is chosen there does it.
+        select(&mut app, 1);
+        app.perform(Action::OpenPalette);
+        for letter in "translate again".chars() {
+            app.on_event(key(KeyCode::Char(letter)));
+        }
+        app.on_event(key(KeyCode::Enter));
+        let request = app.take_note_starts().remove(0);
+        wrote(&mut app, request.id, "third try");
+        assert!(screen(&mut app, 100, 30).contains("third try"));
     }
 
     #[test]

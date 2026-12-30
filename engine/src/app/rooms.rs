@@ -166,6 +166,7 @@ impl App {
         let room_id = room.id.clone();
         self.open_modal(Modal::RoomInfo(Box::new(popup)));
         self.manage(ManageCmd::Info { room_id });
+        self.ask_what_leaving_loses();
     }
 
     /// "Decline" at the invitation that is open, "Withdraw" at the request to join: asks as

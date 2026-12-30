@@ -63,8 +63,6 @@ pub enum Held {
 pub enum InPalette {
     /// It is listed, with its key if it has one.
     Listed,
-    /// It is listed only while the user has given it a key.
-    WithKey,
     /// The files of `palette` make its entry one by one: it is there only at times, is named after
     /// a room or a person, or has a place of its own in the list.
     Own,
@@ -191,7 +189,7 @@ action_table! {
         Action::SearchEverywhere        => ("search_all",            Global,   App,     Once,    Listed,  "Search all rooms",
             ["search messages", "global search", "find across rooms"]),
         Action::SpaceNext               => ("space_next",            Global,   App,     Repeats, Listed,  "Next space (then all rooms)", []),
-        Action::SpacePrev               => ("space_prev",            Global,   App,     Repeats, WithKey, "Previous space", []),
+        Action::SpacePrev               => ("space_prev",            Global,   App,     Repeats, Listed,  "Previous space", []),
         Action::SpaceInfo               => ("space_info",            Global,   App,     Once,    Own,     "Space info and its rooms",
             ["space settings", "rooms of the space", "space members"]),
         Action::FilterUnread            => ("filter_unread",         Global,   App,     Once,    Listed,  "Filter: Unread only",
@@ -332,8 +330,8 @@ action_table! {
             ["playback speed", "speed", "faster", "slower", "voice message", "1.25x", "1.5x", "2x"]),
         Action::Transcribe              => ("transcribe",            Timeline, Message, Once,    Listed,  "Transcribe voice or audio",
             ["speech to text", "voice message", "whisper", "transcript"]),
-        Action::TranscribeAgain         => ("transcribe_again",      Timeline, Message, Once,    WithKey, "Transcribe again", []),
-        Action::TranslateAgain          => ("translate_again",       Timeline, Message, Once,    WithKey, "Translate again", []),
+        Action::TranscribeAgain         => ("transcribe_again",      Timeline, Message, Once,    Listed,  "Transcribe again", []),
+        Action::TranslateAgain          => ("translate_again",       Timeline, Message, Once,    Listed,  "Translate again", []),
         Action::Translate               => ("translate",             Timeline, Message, Once,    Listed,  "Translate message",
             ["translation", "language"]),
         Action::Send                    => ("send",                  Composer, Chat,    Once,    Never,   "Send", []),

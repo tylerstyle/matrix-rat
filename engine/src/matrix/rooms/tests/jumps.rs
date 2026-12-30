@@ -6,6 +6,7 @@ use std::time::Duration;
 use matrix_sdk::config::SyncSettings;
 
 use super::{fake_client_with_cache, live_timelines_of, opened_with, wait_for_timeline};
+use crate::matrix::direct::Door;
 
 /// The browser gives no request up by itself, and the app says "opening" until it hears.
 #[tokio::test]
@@ -25,6 +26,7 @@ async fn a_message_the_server_does_not_answer_for_is_not_waited_for() {
     let room = client.get_room(matrix_sdk::ruma::room_id!("!room:localhost"));
     let (_, ignored) = tokio::sync::watch::channel(crate::matrix::rooms::IgnoredSet::default());
     let opening = crate::matrix::rooms::around_message(
+        Door::default(),
         room.unwrap(),
         matrix_sdk::ruma::owned_event_id!("$there"),
         None,
@@ -35,6 +37,43 @@ async fn a_message_the_server_does_not_answer_for_is_not_waited_for() {
     let why = opened.expect("not answered").err();
     let late = "Could not open the message: the server did not answer in time";
     assert_eq!(why.as_deref(), Some(late));
+}
+
+/// The user can ask for the message again, and is told why it is not there.
+#[tokio::test]
+async fn a_jump_behind_the_write_fence_says_that_another_tab_is_in_use() {
+    use crate::matrix::spaces::fake;
+
+    let event = serde_json::json!({
+        "type": "m.room.message",
+        "room_id": "!room:localhost",
+        "event_id": "$there",
+        "sender": fake::ME,
+        "origin_server_ts": 1_000,
+        "content": { "msgtype": "m.text", "body": "hello" }
+    });
+    let server = fake::Server::answering(
+        serde_json::json!({ "join": { "!room:localhost": fake::joined(false, vec![]) } }),
+        Box::new(move |request| {
+            let asked = request.path.contains("/event/");
+            asked.then(|| fake::Reply::Json(event.to_string()))
+        }),
+    )
+    .await;
+    let client = fake_client_with_cache(&server.url).await;
+    let room = client.get_room(matrix_sdk::ruma::room_id!("!room:localhost"));
+    let (_, ignored) = tokio::sync::watch::channel(crate::matrix::rooms::IgnoredSet::default());
+    let fence = tokio::sync::watch::Sender::new(true);
+    let opening = crate::matrix::rooms::around_message(
+        Door::behind(&fence),
+        room.unwrap(),
+        matrix_sdk::ruma::owned_event_id!("$there"),
+        None,
+        ignored,
+        Duration::from_secs(20),
+    );
+    let another = "Could not open the message: another tab is in use";
+    assert_eq!(opening.await.err().as_deref(), Some(another));
 }
 
 /// A jump that finishes on the fast path switches the worker before the UI's

@@ -291,6 +291,111 @@ fn a_question_that_did_not_get_out_is_asked_again_after_the_outage() {
     assert_eq!(world.asked_for_devices().len(), 1);
 }
 
+/// Its answer is not kept, so the devices are not known, and it is not the server's fault. Nobody asks
+/// before the fence is down.
+#[test]
+fn a_question_that_the_write_fence_cut_short_is_asked_again_once_it_is_down() {
+    for up_for in [Duration::ZERO, ANSWER * 2] {
+        let mut world = after_an_outage();
+        let (number, rooms) = world.asked_for_devices().remove(0);
+        world.fenced = !up_for.is_zero();
+        world.hear(Input::Devices {
+            number,
+            rooms: rooms.clone(),
+            answer: Devices::Fenced,
+        });
+        if world.fenced {
+            world.wait(up_for);
+            assert_eq!(world.asked, []);
+            world.fenced = false;
+            world.turn();
+        }
+        assert_eq!(world.says(), "people");
+        assert_eq!(world.asked_for_devices(), [(number, rooms)]);
+        assert!(world.rules.session.waits_for_devices());
+    }
+}
+
+/// Whoever has asked may say so long after the time of the question: a frozen page does nothing, and
+/// looks at no clock either. The owner has heard of the fence before that, or hears of it once it is
+/// down again.
+#[test]
+fn a_question_from_before_the_page_was_frozen_is_asked_again_however_long_that_was() {
+    for is_heard in [true, false] {
+        for comes_late in [Duration::ZERO, ANSWER * 2] {
+            let mut world = after_an_outage();
+            let (number, rooms) = world.asked_for_devices().remove(0);
+            world.fenced = true;
+            if is_heard {
+                world.turn();
+            }
+            world.now += ANSWER * 2;
+            if !is_heard {
+                world.turn();
+            }
+            world.fenced = false;
+            world.turn();
+            // The next question would be lost to the answer of this one.
+            world.wait(comes_late);
+            assert_eq!(world.asked, []);
+            assert_eq!(world.says(), "people");
+            world.hear(Input::Devices {
+                number,
+                rooms: rooms.clone(),
+                answer: Devices::Fenced,
+            });
+            assert!(world.rules.session.waits_for_devices());
+            assert_eq!(world.says(), "people");
+            assert_eq!(world.asked_for_devices(), [(number, rooms)]);
+            world.wait(ANSWER);
+            assert_eq!(world.says(), "goes", "it has a time of its own");
+        }
+    }
+}
+
+/// It had been told before the fence went up, and nobody says it a second time. The network may be back
+/// by the time that the page goes on.
+#[test]
+fn a_question_that_did_not_get_out_is_asked_again_after_the_fence() {
+    for is_told_first in [true, false] {
+        let mut world = after_an_outage();
+        let (number, rooms) = world.asked_for_devices().remove(0);
+        let answer = Input::Devices {
+            number,
+            rooms: rooms.clone(),
+            answer: Devices::NoNetwork,
+        };
+        if is_told_first {
+            world.hear(answer.clone());
+            assert_eq!(world.asked, []);
+        }
+        world.fenced = true;
+        world.turn();
+        world.fenced = false;
+        if is_told_first {
+            world.turn();
+        } else {
+            world.hear(answer);
+        }
+        assert_eq!(world.asked_for_devices(), [(number, rooms)]);
+    }
+}
+
+/// One room may have been answered by then.
+#[test]
+fn a_question_that_was_cut_short_takes_back_no_answer() {
+    let mut world = after_an_outage();
+    let (number, rooms) = world.asked_for_devices().remove(0);
+    for answer in [Devices::Known, Devices::Fenced] {
+        world.hear(Input::Devices {
+            number,
+            rooms: rooms.clone(),
+            answer,
+        });
+        assert!(world.is_on(&here()), "{answer:?}");
+    }
+}
+
 /// A thousand people are asked for at once, and no more.
 #[test]
 fn a_room_that_was_left_out_goes_on_without_an_answer() {

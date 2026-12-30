@@ -249,7 +249,7 @@ pub enum HitId {
     StatusPlayback,
     /// Clickable playback speed pill (`1×` / `1.25×` / `1.5×` / `2×`) on the audio bar.
     AudioSpeed,
-    /// Active voice recording indicator on the browser bottom bar.
+    /// The time of the recording that runs, in the bottom line: a click ends it and keeps it.
     StatusRecording,
     /// Active file/media upload progress indicator on the browser bottom bar.
     StatusUpload,
@@ -437,7 +437,6 @@ impl HitMap {
     }
 
     /// Every registered `(rect, id)` pair in draw order (later entries sit on top).
-    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn entries(&self) -> &[(Rect, HitId)] {
         &self.entries
     }

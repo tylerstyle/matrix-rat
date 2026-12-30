@@ -149,8 +149,7 @@ impl App {
             if stored.is_empty() {
                 return stored;
             }
-            let listed = self.rooms.iter().any(|room| room.id == scope.0);
-            let waiting = if listed {
+            let waiting = if self.has_drafts_of(&scope.0) {
                 self.waiting_text(scope)
             } else {
                 // It waits for its room to be listed.

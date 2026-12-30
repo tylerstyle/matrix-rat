@@ -157,8 +157,9 @@ The line at the bottom of each window names its keys. These hold in all that lis
 **A question wants a key of its own.** The `Enter` that led to a question does not answer it, however long
 you hold it down. Let go, and press again a moment later. A double click does not answer it either.
 
-**A list that has just changed** does not take a key or a click for a moment, so that you never hit the
-wrong entry. The status line says so. Look, then press again.
+**A list that has just changed** does not take a click for a moment, so that you never hit the wrong
+entry. Lists in which a key acts at once take no key then, either. The status line says so. Look, then
+try again.
 
 ## Actions without a key
 

@@ -751,8 +751,10 @@ mod tests {
         RoomMember,
     };
     use crate::model::{MsgKind, RoomPower, SendState};
+    use crate::time::given::GivenClock;
     use crate::ui;
     use crate::ui::hit::HitId;
+    use crate::verify::GUARD;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -905,6 +907,7 @@ mod tests {
 
     #[test]
     fn redact_permissions_reason_popup_own_message_and_unread_line() {
+        let clock = GivenClock::start();
         let (mut app, mut terminal, mut commands) = connected();
         drain_cmds(&mut commands);
 
@@ -972,6 +975,8 @@ mod tests {
         assert!(labels.contains(&"Delete…"), "{labels:?}");
         let text = screen(&mut app, &mut terminal);
         let (col, row) = find(&text, "Delete…");
+        // (No key of the user's has opened this menu: for the app it is news.)
+        clock.pass(GUARD);
         app.on_event(click(col, row));
         assert!(matches!(app.modal, Some(Modal::ReasonConfirm(_))));
         let text = screen(&mut app, &mut terminal);

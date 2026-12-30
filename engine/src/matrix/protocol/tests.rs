@@ -247,7 +247,10 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
     assert!(!shown.contains("secret"), "{shown}");
     // One file of a send: which place, and whether it goes, never its name.
     for (result, told) in [
-        (Ok(()), "ok: true"),
+        (
+            Ok(crate::model::ItemRef::Transaction("secret".to_owned())),
+            "ok: true",
+        ),
         (Err("notes.txt is gone".to_owned()), "ok: false"),
     ] {
         let event = MatrixEvent::FileOfSend {
@@ -311,10 +314,13 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
     };
     assert_eq!(format!("{event:?}"), "Queued(Something)");
     assert_eq!(event.describe(), "Queued(Something)");
-    assert_eq!(
-        format!("{:?}", MatrixCmd::AskQueued { request: 7 }),
-        "AskQueued"
-    );
+    for room_id in [None, Some("!room:example.org".to_owned())] {
+        let command = MatrixCmd::AskQueued {
+            request: 7,
+            room_id,
+        };
+        assert_eq!(format!("{command:?}"), "AskQueued");
+    }
     let place = ("!room:example.org".into(), Some("$root".into()));
     for places in [None, Some(vec![place])] {
         let event = MatrixEvent::DraftsCameBack {

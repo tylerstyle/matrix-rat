@@ -1,6 +1,6 @@
 use super::*;
 use crate::app::question::About;
-use crate::manage::{OnTop, SettingSubview};
+use crate::manage::{OnTop, SettingSubview, confirm_keys};
 use crate::matrix::{RoomDetails, RoomHistory};
 use crate::modal::Modal;
 use ratatui::Terminal;
@@ -964,6 +964,42 @@ fn every_question_about_a_room_asks_for_a_tap_on_a_phone() {
         confirm_prompt(&space, &Confirm::Leave, true),
         "Tap again to leave, Esc to stay · the rooms in it are not left"
     );
+}
+
+/// The keys as without it, then what is lost, and only then what else there is to know: in a
+/// room, a chat and a space. Nothing is lost with an invitation or a request to join.
+#[test]
+fn what_is_lost_with_a_room_comes_right_after_the_keys() {
+    use crate::model::RoomKind::{Invite, Knock, Person, Room};
+    let lost = Some("1 draft is lost");
+    for (kind, is_space, more) in [
+        (Room, false, "this device forgets the room"),
+        (Person, false, "this device forgets the room"),
+        (Room, true, "the rooms in it are not left"),
+    ] {
+        let mut info = InfoPopup::new("!room:example.org", "Room", kind);
+        info.space = is_space;
+        let keys = "Enter again to leave, Esc to stay";
+        for (older_rooms, older) in [(false, ""), (true, " · its older versions are left, too")] {
+            info.details = Some(RoomDetails {
+                older_rooms,
+                ..RoomDetails::default()
+            });
+            assert_eq!(
+                info.leave_confirm(lost, false),
+                format!("{keys} · 1 draft is lost{older} · {more}")
+            );
+            assert_eq!(
+                info.leave_confirm(None, false),
+                format!("{keys}{older} · {more}")
+            );
+        }
+    }
+    for kind in [Invite, Knock] {
+        let info = InfoPopup::new("!room:example.org", "Room", kind);
+        let words = info.leave_confirm(lost, false);
+        assert_eq!(words, info.leave_confirm(None, false));
+    }
 }
 
 #[test]

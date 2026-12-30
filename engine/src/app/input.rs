@@ -10,7 +10,9 @@ use super::text_field::LineTarget;
 use super::{App, lists, typed};
 use crate::action::{Action, Pane};
 use crate::app::composer::ComposeMode;
-use crate::input::{InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crate::input::{
+    InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind, ShellCommand,
+};
 use crate::keymap::{self, Context};
 use crate::lineedit::EditOutcome;
 use crate::matrix::MatrixCmd;
@@ -111,6 +113,7 @@ impl App {
 
     pub fn on_event(&mut self, event: InputEvent) {
         self.check_question();
+        self.rows_before_input();
         if let InputEvent::Mouse(mouse) = &event
             && self.is_second_click(mouse)
         {
@@ -131,7 +134,10 @@ impl App {
         self.look_at_edit_back(input);
         self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
-        self.first_room_used(&event);
+        let acts = self.acts(&event);
+        if acts {
+            self.first_room_touched();
+        }
         self.asking.by_held_key =
             matches!(&event, InputEvent::Key(key) if key.kind == KeyEventKind::Repeat);
         self.asking.stays = false;
@@ -255,6 +261,29 @@ impl App {
         self.hide_left_replaced();
         self.typing_from = None;
         self.input_done(input, &before);
+        if acts {
+            self.rows_after_input();
+        }
+    }
+
+    /// Whether the user does something with this event, which goes by what they see. A mouse that
+    /// only moves, a key or button that comes up, a new size, and a window that gets the focus or
+    /// loses it say nothing. Nor does the page's own text field where it gets the focus, or says
+    /// what is in it already (a page does both by itself as a window goes; a tap on the field comes
+    /// from [`App::field_tapped`]), or where nothing takes its text.
+    ///
+    /// To be asked before the event is taken: what was typed is in the field after that.
+    pub(super) fn acts(&self, event: &InputEvent) -> bool {
+        match event {
+            InputEvent::Key(key) => key.kind != KeyEventKind::Release,
+            InputEvent::Mouse(mouse) => {
+                !matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Up(_))
+            }
+            InputEvent::Edit { text, .. } => self.is_changed_by(text),
+            InputEvent::Shell(command) => *command != ShellCommand::FocusText,
+            InputEvent::Paste(_) | InputEvent::Scroll { .. } => true,
+            InputEvent::Resize(..) | InputEvent::FocusGained | InputEvent::FocusLost => false,
+        }
     }
 
     /// Whether what is typed goes into the message box: it has the focus, and nothing is over

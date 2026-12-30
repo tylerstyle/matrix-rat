@@ -104,9 +104,13 @@ window among those without a field in `focused_text`: it compiles, and nothing c
 typed on a phone.
 
 **With a new `HitId`** it asks in `App::on_mouse` (what a click does), `App::cursor_kind_at` (the
-pointer in the browser) and `HitId::message_mut` (`ui/hit.rs`: is it a part of a message in the list).
-If it lies on another one, a test asks for the pair in `is_allowed_parent_child_hit`
-(`app/inventory.rs`).
+pointer in the browser), `HitId::message_mut` (`ui/hit.rs`: is it a part of a message in the list) and
+`Names::of` (`app/rows_seen/names.rs`: which entry of a list it is, by its id and not by its number, so that
+a click on a list that has just changed does nothing to another entry). If it lies on another one, a test
+asks for the pair in `is_allowed_parent_child_hit` (`app/inventory.rs`).
+
+**With rows** the tests in `app/rows_seen/tests.rs` ask how news can change the list (`change`), or why it
+cannot change (`HELD_OTHERWISE`).
 
 **The tests ask:**
 
@@ -224,6 +228,9 @@ Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUN
   part that `home` names has no arm for it. The compiler does not see that, and a release goes on
   without the command.
 - `matrix/outbox/sdk_tests/ways.rs`: whether it goes through the send queue, past it, or writes nothing.
+  If it writes, also who knows that it is not sent yet: the questions before a logout and before a room is
+  left say it. Where only the worker knows (`Beside`, a lane's `Answer::alone`), the test in
+  `matrix/rooms/order/alone.rs` wants a line, too.
 - `app/samples.rs`: a sample of the event, for the tests that let the app hear everything a worker can
   say.
 - `app/worker_restart/every_request.rs`: `App::clear_in_flight_for_restart`, for a field of `App` that

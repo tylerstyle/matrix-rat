@@ -144,7 +144,10 @@ fn samples_of_all(app: &App) -> impl Iterator<Item = MatrixEvent> {
         let made = samples::EVENTS.iter().flat_map(|(_, make)| make(&asked));
         made.collect::<Vec<_>>()
     };
-    let asked = one(&[MatrixCmd::AskQueued { request: 1 }]);
+    let asked = one(&[MatrixCmd::AskQueued {
+        request: 1,
+        room_id: None,
+    }]);
     one(&[]).into_iter().chain(asked)
 }
 
@@ -348,7 +351,7 @@ fn by_hand(generation: u64) -> Vec<MatrixEvent> {
         MatrixEvent::FileOfSend {
             send: 1,
             at: 0,
-            result: refused(),
+            result: Err("the server said no".into()),
         },
         MatrixEvent::FileTakenOut {
             send: 1,

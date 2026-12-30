@@ -238,7 +238,7 @@ impl App {
             if let Some(Modal::Verify(popup)) = &mut self.modal
                 && popup.password.is_some()
             {
-                popup.password_error = Some(reason);
+                popup.say_why_not(reason);
             } else {
                 self.show_toast(reason);
             }
@@ -560,9 +560,11 @@ impl App {
                         popup.approval = None;
                         popup.password = Some(LineEdit::secret());
                         popup.field_focused = true;
-                        popup.password_error =
-                            rejected.then_some("That password was not accepted.");
+                        popup.password_error = None;
                         popup.rearm();
+                        if rejected {
+                            popup.say_why_not("That password was not accepted.");
+                        }
                     }
                     // The popup was closed meanwhile.
                     _ => self.show_toast("Setting up encryption needs your password"),
