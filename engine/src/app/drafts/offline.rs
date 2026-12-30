@@ -814,3 +814,6 @@ crate::app::fresh::fields!(OfflineDrafts {
     unmerged_file,
     kept_chats,
 });
+
+#[cfg(test)]
+mod tests;
