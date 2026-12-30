@@ -206,7 +206,7 @@ async fn first_page_failure_falls_back_to_cached_or_errors_without_writing() {
     assert_eq!(evs.len(), 1);
 
     // Case B: local cache is empty -> returns Err (end-to-end "no file written" through
-    // `archive_at` is covered in `collect::tests::first_page_failure_empty_cache_through_archive_at_leaves_no_file`).
+    // `archive_at` is covered in `collect::tests::writing::first_page_failure_empty_cache_through_archive_at_leaves_no_file`).
     let failed2 =
         page_backward_from(&r, 100, None, &mut yielder, |_| {}, |_, _| async { None }).await;
     let err = resolve_fetched_or_cached(failed2, || async { Ok((Vec::new(), None, 0)) })
