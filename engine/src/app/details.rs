@@ -31,37 +31,32 @@ impl App {
         let item = message.item.clone();
         let edited = message.edited;
         let mut popup = DetailsPopup::new(message, room_encrypted, self.read_markers, request);
-        let ask = match (&item, self.worker_live()) {
-            (Some(ItemRef::Event(_)), true) => true,
-            (_, false) => {
-                let (source, history) = if self.is_demo() {
-                    (
-                        "The demo has no source to show",
-                        "The demo has no edit history to show",
-                    )
-                } else {
-                    (NOT_CONNECTED, NOT_CONNECTED)
-                };
-                popup.source = SourceState::Missing(source.into());
-                if edited {
-                    popup.history = EditHistoryState::Failed(history.into());
-                }
-                false
-            }
-            _ => {
-                popup.source = SourceState::Missing(
-                    "This message has not reached the server yet, so it has no source".into(),
-                );
-                if edited {
-                    popup.history = EditHistoryState::Failed(
-                        "This message has not reached the server yet".into(),
-                    );
-                }
-                false
-            }
+        let missing = if self.is_demo() {
+            Some((
+                "The demo has no source to show",
+                "The demo has no edit history to show",
+            ))
+        } else if !matches!(item, Some(ItemRef::Event(_))) {
+            // (Also without a connection: to open it again would not help.)
+            Some((
+                "This message has not reached the server yet, so it has no source",
+                "This message has not reached the server yet",
+            ))
+        } else if !self.worker_live() {
+            Some((NOT_CONNECTED, NOT_CONNECTED))
+        } else {
+            None
         };
+        if let Some((source, history)) = missing {
+            popup.source = SourceState::Missing(source.into());
+            if edited {
+                popup.history = EditHistoryState::Failed(history.into());
+            }
+        }
         self.open_modal(Modal::Details(Box::new(popup)));
-        if ask && let (Some(room_id), Some(item)) = (self.room_id(), item) {
+        if missing.is_none()
+            && let (Some(room_id), Some(item)) = (self.room_id(), item)
+        {
             self.send_matrix(MatrixCmd::FetchSource {
                 request,
                 room_id: room_id.clone(),

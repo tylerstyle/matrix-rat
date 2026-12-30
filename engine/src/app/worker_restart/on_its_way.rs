@@ -606,6 +606,36 @@ fn details_opened_while_there_is_no_connection_say_so() {
     assert!(why.contains("Not connected"), "{why}");
 }
 
+/// To open them again once there is a connection would not help.
+#[test]
+fn details_of_a_message_that_is_not_sent_say_so_without_a_connection_too() {
+    for live in [true, false] {
+        let mut seat = Seat::new();
+        let mut waits = super::super::needs::messages().swap_remove(0);
+        waits.item = Some(ItemRef::Transaction("waits".into()));
+        waits.edited = true;
+        seat.say(vec![waits]);
+        if !live {
+            seat.app.on_worker_crashed(true);
+        }
+        seat.app.set_focus(Pane::Timeline);
+        seat.app.timeline.selected = Some(0);
+        seat.app.perform(Action::MessageDetails);
+        let Some(Modal::Details(popup)) = &seat.app.modal else {
+            panic!("no details");
+        };
+        let is_so = |why: &str| why.contains("has not reached the server yet");
+        assert!(
+            matches!(&popup.source, SourceState::Missing(why) if is_so(why)),
+            "connected: {live}"
+        );
+        assert!(
+            matches!(&popup.history, EditHistoryState::Failed(why) if is_so(why)),
+            "connected: {live}"
+        );
+    }
+}
+
 /// The window has said by then that the source does not come, and what to make of it.
 #[test]
 fn details_that_were_refused_say_that_the_connection_stopped() {
