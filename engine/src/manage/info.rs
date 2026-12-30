@@ -687,6 +687,12 @@ impl InfoPopup {
         }
     }
 
+    /// The members are looked for with this: what stands in the filter, without the spaces around
+    /// it. (A phone's keyboard puts one after a word that it offers.)
+    pub fn looks_for(&self) -> &str {
+        self.filter.trim()
+    }
+
     /// The member filter, to change what is typed there: [`Self::filter_changed`] comes after a
     /// change. The row that is highlighted now is noted for it.
     pub fn filter_mut(&mut self) -> &mut LineEdit {
@@ -695,19 +701,20 @@ impl InfoPopup {
     }
 
     /// Another text is in the member filter: the first match gets the selection, or, where
-    /// there is no text any more, the row that had it before.
+    /// nobody is looked for (any more), the row that had it before.
     pub fn filter_changed(&mut self) {
         let before = self.before_filter.take();
         self.clear_subprompts();
         let rows = self.rows();
-        let wanted = if self.filter.is_empty() {
-            // Emptied: the selection stays where it was.
+        let all = self.looks_for().is_empty();
+        let wanted = if all {
+            // Emptied, or only spaces: the selection stays where it was.
             rows.iter().position(|r| Some(*r) == before)
         } else {
             rows.iter().position(|r| matches!(r, InfoRow::Member(_)))
         };
         self.guard.narrowed();
-        self.blind = !self.filter.is_empty() && wanted.is_none();
+        self.blind = !all && wanted.is_none();
         self.selected = wanted.unwrap_or(self.selected.min(rows.len().saturating_sub(1)));
         self.reveal = true;
     }
@@ -715,7 +722,7 @@ impl InfoPopup {
     /// Whether the filter's line is in view rather than the selected row: see `blind`.
     pub fn typing_blind(&self) -> bool {
         self.blind
-            && !self.filter.is_empty()
+            && !self.looks_for().is_empty()
             && self.on_top.field().is_none()
             && !matches!(self.current(), Some(InfoRow::Member(_)))
     }

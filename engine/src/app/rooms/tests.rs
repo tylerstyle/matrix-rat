@@ -548,6 +548,41 @@ fn spaces_around_what_is_typed_for_a_member_are_not_looked_for() {
     assert_eq!(rows(&app), all);
 }
 
+/// Only spaces look for nobody: what was highlighted stays highlighted.
+#[test]
+fn only_spaces_in_the_member_filter_leave_the_highlight_where_it_is() {
+    let (mut app, _terminal, mut commands) = connected();
+    with_info(&mut app, &mut commands);
+    if let Some(Modal::RoomInfo(info)) = &mut app.modal {
+        info.select(InfoRow::Notify);
+    }
+    type_text(&mut app, " ");
+    assert_eq!(info(&app).filter, " ");
+    assert_eq!(info(&app).current(), Some(InfoRow::Notify));
+}
+
+/// Nobody was looked for with them, and so nobody is missed while the members are on their way.
+#[test]
+fn only_spaces_in_the_member_filter_miss_nobody_while_the_members_load() {
+    let (mut app, mut terminal, mut commands) = connected();
+    with_info(&mut app, &mut commands);
+    let mut on_their_way = details();
+    on_their_way.members.clear();
+    on_their_way.members_loading = true;
+    let result = Ok(Box::new(on_their_way));
+    let room_id = ROOM.into();
+    answer(&mut app, ManageEvent::Info { room_id, result });
+    let mut missed = |typed: &str| {
+        type_text(&mut app, typed);
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "loading…");
+        let said = text.contains("no member matches");
+        (said, info(&app).typing_blind())
+    };
+    assert_eq!(missed(" "), (false, false));
+    assert_eq!(missed("zed"), (true, true));
+}
+
 #[test]
 fn members_filter_chat_and_removal() {
     let (mut app, mut terminal, mut commands) = connected();

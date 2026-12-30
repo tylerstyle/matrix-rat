@@ -177,7 +177,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     app.sidebar.scroll = app.sidebar.scroll.min(rows.len().saturating_sub(height));
 
     if rows.is_empty() {
-        let filtered = !app.sidebar.filter.trim().is_empty()
+        let filtered = !app.sidebar.looks_for().is_empty()
             || app.sidebar.unread_only
             || app.sidebar.people_only;
         let connecting = app.initial_sync_pending();

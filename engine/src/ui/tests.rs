@@ -8975,6 +8975,9 @@ fn empty_account_shows_connecting_until_synced_and_keeps_login_text() {
     app.sidebar.filter.set("zzz");
     let filtered = render(&mut app, 100, 30);
     assert!(filtered.contains("│ no rooms match"), "{filtered}");
+    app.sidebar.filter.set("  ");
+    let only_spaces = render(&mut app, 100, 30);
+    assert!(!only_spaces.contains("no rooms match"), "{only_spaces}");
     app.sidebar.filter.clear();
     app.space = Some("!space:example.org".to_owned());
     let scoped = render(&mut app, 100, 30);

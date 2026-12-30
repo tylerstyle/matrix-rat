@@ -379,8 +379,7 @@ impl InfoPopup {
             }
         }
         if let Some(details) = &self.details {
-            // (A phone's keyboard puts a space after a word that it offers.)
-            let wanted = self.filter.trim();
+            let wanted = self.looks_for();
             if wanted.is_empty() {
                 rows.extend((0..details.members.len()).map(InfoRow::Member));
             } else {
