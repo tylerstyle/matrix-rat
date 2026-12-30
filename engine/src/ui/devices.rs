@@ -4,11 +4,12 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
-use super::dialog::{DIALOG_WIDTH, Dialog, FieldSpec, draw_dialog, fit_lines};
+use super::dialog::{DIALOG_WIDTH, Dialog, draw_dialog};
 use super::field::{Field, form_field};
+use super::form::fit_lines;
 use super::hit::{HitId, InputTarget};
 use super::modal::{button, centered, popup, row};
-use super::pills::button_rows;
+use super::pills::{Pill, button_rows};
 use crate::action::Action;
 use crate::app::App;
 use crate::catching::{CatchForm, CatchStep, catch_label, catch_lines};
@@ -65,25 +66,20 @@ pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut S
                 fields: if busy {
                     Vec::new()
                 } else {
-                    vec![FieldSpec {
-                        label: "Name",
-                        value: &mut rename.name,
-                        masked: false,
-                        focused: true,
-                        slot: 0,
-                    }]
+                    vec![
+                        Field::new("Name", &mut rename.name, InputTarget::Devices(0)).focused(true),
+                    ]
                 },
                 buttons: if busy {
                     Vec::new()
                 } else {
-                    vec![
+                    pills([
                         (" Rename ", Click::Confirm, true),
                         (" Cancel ", Click::Cancel, false),
-                    ]
+                    ])
                 },
-                disabled: &[],
                 note,
-                paste_text: false,
+                ..Dialog::default()
             };
             draw_dialog(frame, app, area, dialog);
         }
@@ -151,13 +147,11 @@ pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut S
             let paste_text = app.platform.is_browser() && typing && sign_out.password.is_some();
             let note = sign_out.error.clone().map(|error| (error, Role::Error));
             let fields = match &mut sign_out.password {
-                Some(password) if typing => vec![FieldSpec {
-                    label: "Password",
-                    value: password,
-                    masked: true,
-                    focused: true,
-                    slot: 0,
-                }],
+                Some(password) if typing => vec![
+                    Field::new("Password", password, InputTarget::Devices(0))
+                        .masked(true)
+                        .focused(true),
+                ],
                 _ => Vec::new(),
             };
             let dialog = Dialog {
@@ -165,8 +159,7 @@ pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut S
                 footer,
                 body,
                 fields,
-                buttons,
-                disabled: &[],
+                buttons: pills(buttons),
                 note,
                 paste_text,
             };
@@ -475,11 +468,6 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 " Import keys… ",
                 " Close ",
             ];
-            let buttons = order
-                .iter()
-                .zip(labels)
-                .map(|(click, text)| (text, *click, *click == focused))
-                .collect();
             let checking_export = app.keys_fs_checking_default_export();
             let note = if checking_export {
                 Some(("Looking for download folder…".to_owned(), Role::Muted))
@@ -500,6 +488,10 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
             } else if checking_export {
                 disabled.push(Click::Export);
             }
+            let buttons = order.iter().zip(labels).map(|(click, text)| {
+                let pill = pill(text, *click, *click == focused);
+                pill.greyed(disabled.contains(click))
+            });
             let footer = if key_files {
                 format!("{first_key} · c catch · e export · i import · Esc close")
             } else {
@@ -509,11 +501,9 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 title: "Key backup and recovery",
                 footer: &footer,
                 body,
-                fields: Vec::new(),
-                buttons,
-                disabled: &disabled,
+                buttons: buttons.collect(),
                 note,
-                paste_text: false,
+                ..Dialog::default()
             };
             draw_dialog(frame, app, area, dialog);
         }
@@ -544,27 +534,13 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 Vec::new()
             } else {
                 vec![
-                    FieldSpec {
-                        label: "File",
-                        value: path,
-                        masked: false,
-                        focused: focus == 0,
-                        slot: 0,
-                    },
-                    FieldSpec {
-                        label: "Passphrase",
-                        value: passphrase,
-                        masked: true,
-                        focused: focus == 1,
-                        slot: 1,
-                    },
-                    FieldSpec {
-                        label: "Once more",
-                        value: again,
-                        masked: true,
-                        focused: focus == 2,
-                        slot: 2,
-                    },
+                    Field::new("File", path, InputTarget::Devices(0)).focused(focus == 0),
+                    Field::new("Passphrase", passphrase, InputTarget::Devices(1))
+                        .masked(true)
+                        .focused(focus == 1),
+                    Field::new("Once more", again, InputTarget::Devices(2))
+                        .masked(true)
+                        .focused(focus == 2),
                 ]
             };
             let dialog = Dialog {
@@ -582,14 +558,13 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 buttons: if busy {
                     Vec::new()
                 } else {
-                    vec![
+                    pills([
                         (" Export ", Click::Confirm, focus == ExportForm::CONFIRM),
                         (" Cancel ", Click::Cancel, focus == ExportForm::CANCEL),
-                    ]
+                    ])
                 },
-                disabled: &[],
                 note,
-                paste_text: false,
+                ..Dialog::default()
             };
             draw_dialog(frame, app, area, dialog);
         }
@@ -614,20 +589,10 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 Vec::new()
             } else {
                 vec![
-                    FieldSpec {
-                        label: "File",
-                        value: path,
-                        masked: false,
-                        focused: focus == 0,
-                        slot: 0,
-                    },
-                    FieldSpec {
-                        label: "Passphrase",
-                        value: passphrase,
-                        masked: true,
-                        focused: focus == 1,
-                        slot: 1,
-                    },
+                    Field::new("File", path, InputTarget::Devices(0)).focused(focus == 0),
+                    Field::new("Passphrase", passphrase, InputTarget::Devices(1))
+                        .masked(true)
+                        .focused(focus == 1),
                 ]
             };
             let dialog = Dialog {
@@ -644,18 +609,32 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 buttons: if busy {
                     Vec::new()
                 } else {
-                    vec![
+                    pills([
                         (" Import ", Click::Confirm, focus == ImportForm::CONFIRM),
                         (" Cancel ", Click::Cancel, focus == ImportForm::CANCEL),
-                    ]
+                    ])
                 },
-                disabled: &[],
                 note,
-                paste_text: false,
+                ..Dialog::default()
             };
             draw_dialog(frame, app, area, dialog);
         }
     }
+}
+
+/// A button of one of these windows: what it says, what it does, and whether it has the focus.
+fn pill(label: &'static str, click: Click, focused: bool) -> Pill<'static> {
+    Pill::with_focus(label, HitId::Do(Action::Devices(click)), focused)
+}
+
+/// The buttons of a window, and of the logins by QR code, which have the same clicks.
+pub(super) fn pills(
+    buttons: impl IntoIterator<Item = (&'static str, Click, bool)>,
+) -> Vec<Pill<'static>> {
+    let buttons = buttons.into_iter();
+    buttons
+        .map(|(label, click, focused)| pill(label, click, focused))
+        .collect()
 }
 
 /// The steps of setting up recovery, or of making a new key, before the key is shown.
@@ -792,8 +771,7 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
         .buttons()
         .into_iter()
         .enumerate()
-        .map(|(at, (label, click))| (label, click, at == focus))
-        .collect();
+        .map(|(at, (label, click))| (label, click, at == focus));
     let footer = match () {
         _ if busy => "Esc back",
         _ if typing => "Enter continue · Esc cancel",
@@ -808,13 +786,11 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
         "Set up recovery"
     };
     let fields = match form.password_mut() {
-        Some(password) => vec![FieldSpec {
-            label: "Password",
-            value: password,
-            masked: true,
-            focused: true,
-            slot: 0,
-        }],
+        Some(password) => vec![
+            Field::new("Password", password, InputTarget::Devices(0))
+                .masked(true)
+                .focused(true),
+        ],
         None => Vec::new(),
     };
     let dialog = Dialog {
@@ -822,8 +798,7 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
         footer,
         body,
         fields,
-        buttons,
-        disabled: &[],
+        buttons: pills(buttons),
         note,
         paste_text,
     };
@@ -928,8 +903,7 @@ fn draw_catch(frame: &mut Frame, app: &mut App, area: Rect, form: &mut CatchForm
         .buttons()
         .into_iter()
         .enumerate()
-        .map(|(at, (label, click))| (label, click, at == focus))
-        .collect();
+        .map(|(at, (label, click))| (label, click, at == focus));
     let footer = match &form.step {
         _ if busy => "Esc back",
         _ if typing => "Enter go on · Esc cancel",
@@ -943,13 +917,9 @@ fn draw_catch(frame: &mut Frame, app: &mut App, area: Rect, form: &mut CatchForm
     };
     let paste_text = app.platform.is_browser() && typing;
     let fields = match form.field_mut() {
-        Some(field) => vec![FieldSpec {
-            label: "Recovery key",
-            value: field,
-            masked: false,
-            focused: true,
-            slot: 0,
-        }],
+        Some(field) => {
+            vec![Field::new("Recovery key", field, InputTarget::Devices(0)).focused(true)]
+        }
         None => Vec::new(),
     };
     let dialog = Dialog {
@@ -957,8 +927,7 @@ fn draw_catch(frame: &mut Frame, app: &mut App, area: Rect, form: &mut CatchForm
         footer,
         body,
         fields,
-        buttons,
-        disabled: &[],
+        buttons: pills(buttons),
         note,
         paste_text,
     };

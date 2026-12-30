@@ -38,6 +38,12 @@ impl<'a> Pill<'a> {
             ..pill
         }
     }
+
+    /// Whether what it does is not possible now: a click on it tells why.
+    pub(super) fn greyed(self, greyed: bool) -> Self {
+        let role = if greyed { Role::Muted } else { self.role };
+        Self { role, ..self }
+    }
 }
 
 /// How many rows buttons with these labels take in `room` columns, each in full.
