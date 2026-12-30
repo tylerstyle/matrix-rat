@@ -467,7 +467,7 @@ mod tests {
     use crate::matrix::manage::tests::{ServerWorker, test_server_and_accounts};
     use crate::matrix::manage::{ManageCmd, ManageEvent};
     use crate::matrix::spaces::fake;
-    use crate::matrix::verify::tests::{wait_for, worker_paths};
+    use crate::matrix::testing::{wait_for, worker_paths};
     use crate::matrix::{
         MatrixCmd, MatrixEvent, MatrixEventRx, SecretStoreMode, WorkerOptions, spawn_with,
     };

@@ -2011,11 +2011,11 @@ mod tests {
     // Start one with `scripts/dev-homeserver.sh`; then
     // `cargo test devices::tests -- --ignored --nocapture --test-threads=1`. Every test
     // makes its own account (the server's registration token is needed, see
-    // `verify::tests::new_account`) and ends every session it began.
+    // `testing::new_account`) and ends every session it began.
 
     use matrix_sdk::config::SyncSettings;
 
-    use crate::matrix::verify::tests::{
+    use crate::matrix::testing::{
         came, first_device, homeserver, new_account, trace, wait_for, worker_paths,
     };
     use crate::matrix::{MatrixHandle, Security, spawn};

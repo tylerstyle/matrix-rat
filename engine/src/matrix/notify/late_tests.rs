@@ -11,7 +11,7 @@ use tokio::sync::Semaphore;
 use crate::matrix::left::testing::BOB;
 use crate::matrix::manage::{ManageCmd, ManageEvent};
 use crate::matrix::spaces::fake;
-use crate::matrix::verify::tests::{another_login, homeserver, new_account, worker_paths};
+use crate::matrix::testing::{another_login, homeserver, new_account, worker_paths};
 use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, RoomCategory, SecretStoreMode,
     WorkerOptions, spawn_with,

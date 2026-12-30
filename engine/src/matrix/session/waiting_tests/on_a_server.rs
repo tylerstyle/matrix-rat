@@ -15,7 +15,7 @@ use super::*;
 use crate::action::Pane;
 use crate::matrix::chaos::{Fault, Proxy, Rule, Tokens};
 use crate::matrix::relogin::sign_out;
-use crate::matrix::verify::tests::{another_login, homeserver, new_account, trace};
+use crate::matrix::testing::{another_login, homeserver, new_account, trace};
 use crate::model::{ItemRef, Message};
 
 const IN_THREAD: &str = "said in the thread";

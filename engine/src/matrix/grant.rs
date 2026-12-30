@@ -1035,7 +1035,7 @@ mod on_a_server {
     use super::scanner::{Shows, scan};
     use super::*;
     use crate::matrix::recovery::tests::{log_out, plain_login, set_up_here};
-    use crate::matrix::verify::tests::{
+    use crate::matrix::testing::{
         first_device, homeserver, new_account, trace, wait_for, worker_paths,
     };
     use crate::matrix::{

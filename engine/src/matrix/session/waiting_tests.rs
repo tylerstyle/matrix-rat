@@ -27,7 +27,7 @@ use crate::app::App;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::keyring::SecretStoreMode;
 use crate::matrix::spaces::fake::{self, Reply};
-use crate::matrix::verify::tests::worker_paths;
+use crate::matrix::testing::worker_paths;
 use crate::matrix::waited::Place;
 use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, WorkerOptions, spawn_with,

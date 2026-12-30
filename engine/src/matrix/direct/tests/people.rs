@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::stage::*;
 use crate::matrix::agent::AgentCmd;
 use crate::matrix::spaces::fake;
-use crate::matrix::verify::tests::wait_for;
+use crate::matrix::testing::wait_for;
 use crate::matrix::{MatrixCmd, MatrixEvent, SyncStatus, WorkerOptions};
 
 /// After an outage, forwarding into an encrypted room asks for new devices first.

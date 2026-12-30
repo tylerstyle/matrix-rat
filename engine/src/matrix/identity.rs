@@ -1051,7 +1051,7 @@ pub(in crate::matrix) mod tests {
     //
     // Start one with `scripts/dev-homeserver.sh`; then
     // `cargo test identity::tests -- --ignored --nocapture --test-threads=1`. The test
-    // makes its own accounts (see `verify::tests::new_account`).
+    // makes its own accounts (see `testing::new_account`).
 
     use std::time::Duration;
 
@@ -1060,7 +1060,7 @@ pub(in crate::matrix) mod tests {
     use matrix_sdk::ruma::OwnedRoomId;
     use matrix_sdk::ruma::api::client::uiaa::{MatrixUserIdentifier, UserIdentifier};
 
-    use crate::matrix::verify::tests::{homeserver, new_account, trace, wait_for, worker_paths};
+    use crate::matrix::testing::{homeserver, new_account, trace, wait_for, worker_paths};
     use crate::matrix::{MatrixCmd, MatrixHandle, RoomCategory, UserVerifyStatus, spawn};
 
     /// A plain SDK client (like Element would be) logged in, synced once.

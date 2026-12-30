@@ -15,7 +15,7 @@ use crate::matrix::big_upload::take_interrupted;
 use crate::matrix::outbox::Outbox;
 use crate::matrix::rooms::stopped::{Held, with_a_slow_store};
 use crate::matrix::rooms::tests::app_in;
-use crate::matrix::verify::tests::worker_paths;
+use crate::matrix::testing::worker_paths;
 use crate::matrix::{
     BigUploadCmd, MatrixHandle, OutgoingFile, SecretStoreMode, WaitingFile, WorkerOptions,
     spawn_with, until_answers_given,

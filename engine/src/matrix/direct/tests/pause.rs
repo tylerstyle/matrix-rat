@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::stage::*;
-use crate::matrix::verify::tests::wait_for;
+use crate::matrix::testing::wait_for;
 use crate::matrix::{MatrixCmd, MatrixEvent};
 
 /// A forward already in flight when the worker pauses must not send while paused, and must

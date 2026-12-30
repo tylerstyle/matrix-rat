@@ -849,7 +849,7 @@ async fn no_members_are_asked_for_in_a_new_room_whose_answer_says_that_we_are_in
     use serde_json::json;
 
     use crate::matrix::spaces::fake;
-    use crate::matrix::verify::tests::worker_paths;
+    use crate::matrix::testing::worker_paths;
     use crate::matrix::{MatrixCmd, MatrixEvent, SecretStoreMode, WorkerOptions, spawn_with};
 
     // Fewer than a rush (`RoomsDue`): the rooms are looked at as soon as they are listed.

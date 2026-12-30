@@ -3,7 +3,7 @@
 //!
 //! Start one with `scripts/dev-homeserver.sh tuwunel`; then
 //! `cargo test dehydrated::tests::server -- --ignored --nocapture --test-threads=1`. Every
-//! test makes its own accounts (see `verify::tests::new_account`).
+//! test makes its own accounts (see `testing::new_account`).
 
 use std::path::Path;
 
@@ -16,7 +16,7 @@ use super::on;
 use crate::matrix::dehydrated::*;
 use crate::matrix::recovery::RecoveryOutcome;
 use crate::matrix::recovery::tests::answer_and_status;
-use crate::matrix::verify::tests::{
+use crate::matrix::testing::{
     accept_invitations, came, homeserver, new_account, plain_login, trace, wait_for, worker_paths,
 };
 use crate::matrix::{

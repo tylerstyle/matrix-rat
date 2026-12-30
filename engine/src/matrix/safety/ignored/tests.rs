@@ -535,7 +535,7 @@ impl Unanswered {
             ignore_grace: Duration::from_millis(1),
             ..WorkerOptions::agent(SecretStoreMode::File)
         };
-        let paths = crate::matrix::verify::tests::worker_paths(&root, "ignored");
+        let paths = crate::matrix::testing::worker_paths(&root, "ignored");
         let (worker, events) = spawn_with(paths, options);
         worker.send(MatrixCmd::LoginPassword {
             homeserver: server.url.clone(),
