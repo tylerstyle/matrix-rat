@@ -2,14 +2,14 @@
 // no request that failed without a reason, and nothing private in either.
 
 import { consoleLines, info, knownParts, noted, ok, only, sessionUrl } from "./driver/run.mjs";
-import {
-  expectedFailures, networkLines, networkUrls, sanitizeNetworkPath, sessionOrigin,
-} from "./driver/network.mjs";
+import { expectedFailures, networkLines, networkUrls, sanitizeNetworkPath } from "./driver/network.mjs";
+import { ask } from "./driver/server.mjs";
+import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
 import { MODULE_GONE } from "./crash-note.mjs";
 
 // --- The console -----------------------------------------------------------------
 export async function wholeRun() {
-  // The network cut on purpose (section 5): the homeserver's request fails, as it should.
+  // The network cut on purpose: the homeserver's request fails, as it should.
   // And the worker SRI-retry check poisons badge-96.png once on purpose so the first install
   // fetch rejects on SRI and recovers via one cache:"reload" retry.
   // And the opt-in crash-note-panic check triggers one real Wasm panic per tab and asserts
@@ -42,8 +42,7 @@ export async function wholeRun() {
   // a server test leaves a sticker without a file. So a failed download or thumbnail is
   // expected only for a medium the server, asked here with an account of its own, says it
   // does not have (a 404, or a 400 whose errcode says so: any other 400 is a bad request,
-  // which stays unexpected); a failed request of one it has stays unexpected. Each request
-  // of the probe is bounded (10 s); one that runs out answers nothing.
+  // which stays unexpected); a failed request of one it has stays unexpected.
   const notThere = (line) => /status of 40[04]\b/.test(line.text);
   const mediaAsked = [...new Set(networkLines
     .filter((line) => line.level === "error" && line.media && notThere(line))
@@ -51,45 +50,23 @@ export async function wholeRun() {
   const mediaMissing = new Set();
   let mediaUnasked = 0;
   if (mediaAsked.length > 0 && sessionUrl) {
-    const hs = sessionOrigin;
-    const bounded = () => AbortSignal.timeout(10000);
     const asked = mediaAsked.slice(0, 50);
     mediaUnasked = mediaAsked.length - asked.length;
-    let probeToken = null;
+    let token = "";
     try {
-      const login = await fetch(`${hs}/_matrix/client/v3/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type: "m.login.password", identifier: { type: "m.id.user", user: "bob" },
-          password: "bobpass", initial_device_display_name: "smoke media probe" }),
-        signal: bounded(),
-      });
-      probeToken = login.ok ? (await login.json()).access_token ?? null : null;
-      if (probeToken) noted.secret("token", probeToken);
-      for (const medium of probeToken ? asked : []) {
-        try {
-          const res = await fetch(`${hs}/_matrix/client/v1/media/download/${medium}`,
-            { headers: { Authorization: `Bearer ${probeToken}` }, signal: bounded() });
-          if (res.status === 400) {
-            const err = await res.json().catch(() => null);
-            if (err?.errcode === "M_UNKNOWN" || err?.errcode === "M_NOT_FOUND") mediaMissing.add(medium);
-          } else {
-            await res.arrayBuffer().catch(() => null);
-            if (res.status === 404) mediaMissing.add(medium);
-          }
-        } catch {
-          // No answer in time: not taken for missing.
+      token = (await logInAtServer("bob", "bobpass", "smoke media probe")).access_token;
+      for (const medium of token ? asked : []) {
+        // No answer in time: not taken for missing.
+        const { status, json } = await ask("GET", `/_matrix/client/v1/media/download/${medium}`, token)
+          .catch(() => ({ status: 0 }));
+        if (status === 404 || (status === 400 && ["M_UNKNOWN", "M_NOT_FOUND"].includes(json?.errcode))) {
+          mediaMissing.add(medium);
         }
       }
     } catch (e) {
       info("could not ask the server about the media that failed to load");
     } finally {
-      if (probeToken) {
-        await fetch(`${hs}/_matrix/client/v3/logout`, { method: "POST",
-          headers: { Authorization: `Bearer ${probeToken}`, "Content-Type": "application/json" }, body: "{}",
-          signal: bounded() })
-          .catch(() => {});
-      }
+      await leaveAndLogOut(token);
     }
   }
   // The browser's lines of failed requests: only the Matrix API's answers that something

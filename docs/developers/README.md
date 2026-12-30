@@ -68,14 +68,14 @@ leaves out `engine/src/` in front of the engine's files.
 | Windows and text fields | `modal.rs`, `modal/` (a file per window), `lineedit.rs` |
 | A new chat, Room info, inviting, room addresses | `manage.rs`, `manage/` |
 | Message text | `rich.rs`, `rich/` (received HTML), `format.rs` (typed Markdown), `highlight.rs` (code), `complete.rs` |
-| Pictures, sound, video | `images.rs`, `audio.rs`, `movie.rs`, `transcode.rs`, `matrix/media.rs`; the picture viewer in `app/media/` |
+| Pictures, sound, video | `images.rs`, `audio.rs`, `movie.rs`, `transcode.rs`; `matrix/media.rs` and `matrix/media/` for what is fetched; the picture viewer in `app/media/` |
 | The Matrix worker | `matrix/mod.rs` (the session's loop), and beside it `rooms.rs`, `manage.rs`, `verify.rs`, `search.rs`, `notify.rs` and others |
 | Logging in, and the session and its stores on the disk | `matrix/session.rs`, `matrix/session/` |
 | Agents and scripts | `agent/` (`serve`, `mcp`, `send`, `read`, `listen`) |
 | Settings, themes | `config.rs`, `theme.rs`; `themes/` and `contrib/themes/` at the root |
 | The desktop | `notify.rs`, `portal.rs` (light and dark), `focus.rs`, `clipboard.rs`, `editor.rs` |
 | Starting a program of the user's (player, recorder, ffmpeg, a command from the settings) | `child.rs`, `child/`; whoever needs one uses it from there |
-| The terminal's side of the app | `shell/terminal.rs` |
+| The terminal's side of the app | `shell/terminal.rs` (the event loop), `shell/terminal/` (a file per subject) |
 | Notifications of the closed browser app | `push.rs`, `matrix/push.rs`, `push/gateway/`, `web/sw.js` |
 | What differs in the browser | `platform.rs`, `rt.rs`, `keybar.rs`, `matrix/auth/` |
 | The page | `web/src/`, `web/index.html`, `web/sw.js`; `web/tools/` for the build, `web/check/` for the tests |

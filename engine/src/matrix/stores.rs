@@ -2,28 +2,23 @@
 //! SDK has cached for the events it holds comes to. Sizes and counts only: nothing here
 //! names a room, an event, a file or a path.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use matrix_sdk::{Client, MediaType};
 
 use super::MatrixEvent;
+use super::answer::answer;
 use crate::doctor::{MediaCacheMetrics, MediaKindUsage, StoreSizes};
 use crate::logsafe;
 
 /// Measures the stores and then the cached media, and says each as soon as it knows:
 /// the sizes come at once, the media (which reads the cached events of every room) a
 /// moment later. A failure is said as `None` and logged by its kind alone.
-///
-/// Tracks which replies were already sent so a late panic during media measurement never
-/// overwrites real `DoctorStoreSizes` with `None`.
 pub(super) async fn measure_stores(
     client: Client,
     events: crate::matrix::MatrixEventTx,
     generation: u64,
 ) {
     let client_sizes = client.clone();
-    measure_stores_guarded(
+    tell_both(
         events,
         generation,
         async move {
@@ -54,48 +49,30 @@ pub(super) async fn measure_stores(
     .await;
 }
 
-async fn measure_stores_guarded<FS, FM>(
+/// Two answers, one after the other: what becomes of the one is nothing to the other.
+async fn tell_both(
     events: crate::matrix::MatrixEventTx,
     generation: u64,
-    measure_sizes: FS,
-    measure_metrics: FM,
-) where
-    FS: std::future::Future<Output = Option<StoreSizes>>,
-    FM: std::future::Future<Output = Option<MediaCacheMetrics>>,
-{
-    let sizes_sent = Arc::new(AtomicBool::new(false));
-    let metrics_sent = Arc::new(AtomicBool::new(false));
-    let sizes_sent_fail = Arc::clone(&sizes_sent);
-    let metrics_sent_fail = Arc::clone(&metrics_sent);
-    let events_fail = events.clone();
-
-    crate::reply_guard::run_or_reply_on_panic(
+    measure_sizes: impl Future<Output = Option<StoreSizes>>,
+    measure_metrics: impl Future<Output = Option<MediaCacheMetrics>>,
+) {
+    answer(
         "session::measure_stores",
-        async move {
-            let sizes = measure_sizes.await;
-            sizes_sent.store(true, Ordering::Release);
-            let _ = events.send(MatrixEvent::DoctorStoreSizes { generation, sizes });
-            let metrics = measure_metrics.await;
-            metrics_sent.store(true, Ordering::Release);
-            let _ = events.send(MatrixEvent::DoctorMediaMetrics {
-                generation,
-                metrics,
-            });
+        events.clone(),
+        |sizes| MatrixEvent::DoctorStoreSizes { generation, sizes },
+        None,
+        measure_sizes,
+    )
+    .await;
+    answer(
+        "session::measure_media",
+        events,
+        |metrics| MatrixEvent::DoctorMediaMetrics {
+            generation,
+            metrics,
         },
-        move || {
-            if !sizes_sent_fail.load(Ordering::Acquire) {
-                let _ = events_fail.send(MatrixEvent::DoctorStoreSizes {
-                    generation,
-                    sizes: None,
-                });
-            }
-            if !metrics_sent_fail.load(Ordering::Acquire) {
-                let _ = events_fail.send(MatrixEvent::DoctorMediaMetrics {
-                    generation,
-                    metrics: None,
-                });
-            }
-        },
+        None,
+        measure_metrics,
     )
     .await;
 }
@@ -128,18 +105,17 @@ fn media_cache_metrics(found: &matrix_sdk::MediaMetrics) -> MediaCacheMetrics {
 mod tests {
     use super::*;
 
-    /// A late panic during media metrics measurement keeps the already-sent
-    /// `DoctorStoreSizes` intact and fills only the missing `DoctorMediaMetrics(None)`,
-    /// whereas an early panic fills both with `None`.
+    /// A panic while the media is measured leaves the sizes alone that were told before it, and
+    /// one while the sizes are measured does not stop the media from being measured.
     #[tokio::test]
-    async fn measure_stores_panic_only_fills_unsent_replies() {
+    async fn a_panic_costs_only_the_answer_it_happened_in() {
         // 1. Late panic after store sizes were already sent -> must NOT overwrite sizes with None.
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let real_sizes = StoreSizes {
             state: Some(1234),
             ..StoreSizes::default()
         };
-        measure_stores_guarded(tx, 9, async move { Some(real_sizes) }, async move {
+        tell_both(tx, 9, async move { Some(real_sizes) }, async move {
             panic!("synthetic media_metrics panic");
         })
         .await;
@@ -165,15 +141,19 @@ mod tests {
             "real store sizes must not be overwritten"
         );
 
-        // 2. Early panic before store sizes -> fills both with None.
+        // 2. A panic before the sizes are known: the media is told all the same.
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        measure_stores_guarded(
+        let measured = MediaCacheMetrics {
+            total_count: 3,
+            ..MediaCacheMetrics::default()
+        };
+        tell_both(
             tx,
             10,
             async move {
                 panic!("synthetic get_store_sizes panic");
             },
-            async move { None },
+            async move { Some(measured) },
         )
         .await;
         assert!(matches!(
@@ -187,7 +167,7 @@ mod tests {
             rx.try_recv(),
             Ok(MatrixEvent::DoctorMediaMetrics {
                 generation: 10,
-                metrics: None,
+                metrics: Some(MediaCacheMetrics { total_count: 3, .. }),
             })
         ));
         assert!(rx.try_recv().is_err());

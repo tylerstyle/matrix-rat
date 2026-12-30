@@ -8,7 +8,7 @@ import { state } from "./driver/network.mjs";
 import { evalInWorker, send, waitEvent, workerLog } from "./driver/devtools.mjs";
 import { demoUrl, fits, GRID, Page, sizeNote } from "./driver/page.mjs";
 
-// --- 7. The service worker (step 17) -------------------------------------------------
+// --- The service worker --------------------------------------------------------------
 
 // A built worker's name, version and files (as tools/post_build.py wrote them).
 function workerOf(dir) {
@@ -498,7 +498,7 @@ export async function worker() {
     await sleep(100);
     answerBar = await page.update();
   }
-  // Step 11's start takes the answer out of the address (no login of this tab is under
+  // The start takes the answer out of the address (no login of this tab is under
   // way: it says so) while the page itself comes from the worker.
   const answerNamed = await page.waitText("No OAuth login was started here");
   const answerSearch = await page.eval("location.search");
@@ -767,7 +767,7 @@ export async function worker() {
       await page.key("Escape", "Escape", 27);
       await page.waitGone("Command palette");
 
-      // Fix 3 (Report A): status-line Update Reload pill remains un-dimmed and clickable
+      // Status-line Update Reload pill remains un-dimmed and clickable
       // even while a modal with a backdrop (Help) is open; clicking Reload activates Build 2.
       await page.key("F1", "F1", 112);
       await page.waitText("This help");

@@ -16,13 +16,14 @@ use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::rtc::notification::NotificationType;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{EventId, OwnedEventId, RoomId, UserId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, UserId};
 use matrix_sdk::{Client, Room, RoomState};
 use tokio::sync::watch;
 
 use super::MatrixEvent;
+use super::answer::{Listener as _, Missed, answer_within};
 use super::direct::Door;
-use super::left::LeftRooms;
+use super::left::{LeftRooms, NoRoom, room_here};
 use super::notify::is_ignored;
 use super::safety::IgnoredSet;
 use crate::rt;
@@ -74,6 +75,14 @@ struct ActiveDeclineWatch {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Why nothing can be done about a call, for the user.
+fn no_call_there(no: NoRoom) -> &'static str {
+    match no {
+        NoRoom::NotAnId => "invalid room id",
+        NoRoom::Unknown | NoRoom::NotIn => "room is not joined",
+    }
 }
 
 fn drop_decline_watch(watch: Option<ActiveDeclineWatch>) {
@@ -380,21 +389,12 @@ impl Calls {
 
     pub(super) fn decline_call(&mut self, room_id: String, event_id: String) {
         while self.tasks.try_join_next().is_some() {}
-        let Ok(rid) = RoomId::parse(&room_id) else {
-            let _ = self.events.send(MatrixEvent::CallDeclineResult {
-                room_id,
-                event_id,
-                result: Err("invalid room id".to_owned()),
-            });
-            return;
-        };
+        let room = room_here(&self.client, &self.left, &room_id);
+        if room.as_ref().is_err_and(|no| *no == NoRoom::NotAnId) {
+            return self.not_declined(room_id, event_id, no_call_there(NoRoom::NotAnId));
+        }
         let Ok(eid) = EventId::parse(&event_id) else {
-            let _ = self.events.send(MatrixEvent::CallDeclineResult {
-                room_id,
-                event_id,
-                result: Err("invalid event id".to_owned()),
-            });
-            return;
+            return self.not_declined(room_id, event_id, "invalid event id");
         };
         let stale = {
             let mut slot = lock(&self.active_decline);
@@ -405,79 +405,84 @@ impl Calls {
             }
         };
         drop_decline_watch(stale);
-        let Some(room) = self
-            .client
-            .get_room(&rid)
-            .filter(|r| r.state() == RoomState::Joined && !self.left.gone(r))
-        else {
-            let _ = self.events.send(MatrixEvent::CallDeclineResult {
-                room_id,
-                event_id,
-                result: Err("room is not joined".to_owned()),
-            });
-            return;
+        // Only now: the call is over here also where the account left the room meanwhile.
+        let room = match room {
+            Ok(room) => room,
+            Err(no) => return self.not_declined(room_id, event_id, no_call_there(no)),
         };
         let events = self.events.clone();
         let door = self.door.clone();
-        self.tasks.spawn(run_guarded_decline_call(
+        let work = async move {
+            let refused = |blocked| tracing::warn!(?blocked, "could not decline a call");
+            door.check_begin(&room).map_err(refused)?;
+            let content = room.make_decline_call_event(&eid).await.map_err(|_| ())?;
+            // It rings at the caller's until this is out, so the room list is not
+            // waited for. While that is not there, the room's members are asked for,
+            // so who is in the room gets the key all the same.
+            let open = door.before_fast(&room, ASKS_FOR).await;
+            open.map_err(refused)?;
+            let sending = room.send(content).into_future();
+            let sent = door.send(CALL_CMD_TIMEOUT, sending).await;
+            sent.map_err(|_| ())?.map_err(|_| ())?;
+            Ok::<(), ()>(())
+        };
+        self.tasks.spawn(answer_within(
+            "calls::decline_call",
+            CALL_CMD_TIMEOUT,
+            events,
+            move |result: Result<(), &str>| MatrixEvent::CallDeclineResult {
+                room_id,
+                event_id,
+                result: result.map_err(str::to_owned),
+            },
+            |missed| match missed {
+                Missed::Panicked => Err("could not decline call"),
+                Missed::Late => Err("timed out declining call"),
+            },
+            async move { work.await.map_err(|()| "could not decline call") },
+        ));
+    }
+
+    /// Tells `why` a call was not even tried to be declined.
+    fn not_declined(&self, room_id: String, event_id: String, why: &str) {
+        self.events.tell(MatrixEvent::CallDeclineResult {
             room_id,
             event_id,
-            events,
-            async move {
-                match rt::timeout(CALL_CMD_TIMEOUT, async {
-                    let refused = |blocked| tracing::warn!(?blocked, "could not decline a call");
-                    door.check_begin(&room).map_err(refused)?;
-                    let content = room.make_decline_call_event(&eid).await.map_err(|_| ())?;
-                    // It rings at the caller's until this is out, so the room list is not
-                    // waited for. While that is not there, the room's members are asked for,
-                    // so who is in the room gets the key all the same.
-                    let open = door.before_fast(&room, ASKS_FOR).await;
-                    open.map_err(refused)?;
-                    let sending = room.send(content).into_future();
-                    let sent = door.send(CALL_CMD_TIMEOUT, sending).await;
-                    sent.map_err(|_| ())?.map_err(|_| ())?;
-                    Ok::<(), ()>(())
-                })
-                .await
-                {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(())) => Err("could not decline call".to_owned()),
-                    Err(_) => Err("timed out declining call".to_owned()),
-                }
-            },
-        ));
+            result: Err(why.to_owned()),
+        });
     }
 
     pub(super) fn open_call_link(&mut self, room_id: String) {
         while self.tasks.try_join_next().is_some() {}
-        let Ok(rid) = RoomId::parse(&room_id) else {
-            let _ = self.events.send(MatrixEvent::CallLink {
-                room_id,
-                result: Err("invalid room id".to_owned()),
-            });
-            return;
-        };
-        let Some(room) = self
-            .client
-            .get_room(&rid)
-            .filter(|r| r.state() == RoomState::Joined && !self.left.gone(r))
-        else {
-            let _ = self.events.send(MatrixEvent::CallLink {
-                room_id,
-                result: Err("room is not joined".to_owned()),
-            });
-            return;
+        let room = match room_here(&self.client, &self.left, &room_id) {
+            Ok(room) => room,
+            Err(no) => {
+                let _ = self.events.send(MatrixEvent::CallLink {
+                    room_id,
+                    result: Err(no_call_there(no).to_owned()),
+                });
+                return;
+            }
         };
         let events = self.events.clone();
-        self.tasks
-            .spawn(run_guarded_call_link(room_id, events, async move {
-                match rt::timeout(CALL_CMD_TIMEOUT, room.matrix_to_permalink()).await {
-                    Ok(Ok(uri)) => checked_matrix_to_url(&uri.to_string())
-                        .ok_or_else(|| "invalid matrix.to permalink".to_owned()),
-                    Ok(Err(_)) => Err("could not build call link".to_owned()),
-                    Err(_) => Err("timed out building call link".to_owned()),
-                }
-            }));
+        self.tasks.spawn(answer_within(
+            "calls::open_call_link",
+            CALL_CMD_TIMEOUT,
+            events,
+            move |result: Result<String, &str>| MatrixEvent::CallLink {
+                room_id,
+                result: result.map_err(str::to_owned),
+            },
+            |missed| match missed {
+                Missed::Panicked => Err("could not build call link"),
+                Missed::Late => Err("timed out building call link"),
+            },
+            async move {
+                let link = room.matrix_to_permalink().await;
+                let uri = link.map_err(|_| "could not build call link")?;
+                checked_matrix_to_url(&uri.to_string()).ok_or("invalid matrix.to permalink")
+            },
+        ));
     }
 
     pub(super) fn stop(&mut self) {
@@ -502,67 +507,66 @@ pub(super) fn is_rtc_notification(event: &AnySyncTimelineEvent) -> bool {
     )
 }
 
-/// Panic-guarded wrapper for `Calls::decline_call`.
-async fn run_guarded_decline_call(
-    room_id: String,
-    event_id: String,
-    events: crate::matrix::MatrixEventTx,
-    work: impl std::future::Future<Output = Result<(), String>>,
-) {
-    let events_fail = events.clone();
-    let room_fail = room_id.clone();
-    let event_fail = event_id.clone();
-    crate::reply_guard::run_or_reply_on_panic(
-        "calls::decline_call",
-        async move {
-            let result = work.await;
-            let _ = events.send(MatrixEvent::CallDeclineResult {
-                room_id,
-                event_id,
-                result,
-            });
-        },
-        move || {
-            let _ = events_fail.send(MatrixEvent::CallDeclineResult {
-                room_id: room_fail,
-                event_id: event_fail,
-                result: Err("could not decline call".to_owned()),
-            });
-        },
-    )
-    .await;
-}
-
-/// Panic-guarded wrapper for `Calls::open_call_link`.
-async fn run_guarded_call_link(
-    room_id: String,
-    events: crate::matrix::MatrixEventTx,
-    work: impl std::future::Future<Output = Result<String, String>>,
-) {
-    let events_fail = events.clone();
-    let room_fail = room_id.clone();
-    crate::reply_guard::run_or_reply_on_panic(
-        "calls::open_call_link",
-        async move {
-            let result = work.await;
-            let _ = events.send(MatrixEvent::CallLink { room_id, result });
-        },
-        move || {
-            let _ = events_fail.send(MatrixEvent::CallLink {
-                room_id: room_fail,
-                result: Err("could not build call link".to_owned()),
-            });
-        },
-    )
-    .await;
-}
-
 #[cfg(test)]
 mod tests {
     use matrix_sdk::ruma::{owned_user_id, user_id};
 
     use super::*;
     use crate::matrix::{MatrixCmd, MatrixEvent};
+
+    /// The room is looked at before the call. What is no room at all says nothing of a call, so
+    /// this device goes on listening for whether it is declined elsewhere; a room that the account
+    /// left by now ends that.
+    #[tokio::test]
+    async fn a_call_declined_where_there_is_no_room_is_still_listened_for() {
+        use crate::matrix::spaces::fake;
+
+        const ROOM: &str = "!room:localhost";
+        let rooms = serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } });
+        let server = fake::Server::start(rooms).await;
+        let client = fake::client(&server).await;
+        let room = client.get_room(ROOM.try_into().unwrap()).unwrap();
+        let (events, mut said) = crate::matrix::matrix_event_channel();
+        let (_nobody, ignored) = watch::channel(IgnoredSet::default());
+        let settings = client.notification_settings().await;
+        let mut calls = Calls::new(
+            client,
+            events,
+            ignored,
+            LeftRooms::default(),
+            true,
+            settings,
+        );
+        let event_id = EventId::parse("$ring").unwrap();
+        let (guard, _declines) = room.subscribe_to_call_decline_events(&event_id);
+        let abort = rt::spawn(std::future::pending::<()>()).abort_handle();
+        *lock(&calls.active_decline) = Some(ActiveDeclineWatch {
+            event_id,
+            guard,
+            abort,
+        });
+        let mut all = Vec::new();
+        for (room, event) in [
+            ("no room", "no event"),
+            ("no room", "$ring"),
+            (ROOM, "no event"),
+            ("!left:localhost", "$ring"),
+        ] {
+            calls.decline_call(room.to_owned(), event.to_owned());
+            let Some(MatrixEvent::CallDeclineResult { result, .. }) = said.recv().await else {
+                panic!("not told");
+            };
+            let listens = lock(&calls.active_decline).is_some();
+            all.push((result.unwrap_err(), listens));
+        }
+        let wanted = [
+            ("invalid room id", true),
+            ("invalid room id", true),
+            ("invalid event id", true),
+            ("room is not joined", false),
+        ];
+        assert_eq!(all, wanted.map(|(why, listens)| (why.to_owned(), listens)));
+    }
 
     #[test]
     fn rtc_notification_freshness_respects_skew_fallback_and_lifetime_cap() {
@@ -1105,36 +1109,5 @@ mod tests {
                 other => panic!("ignores: {ignores}, {other:?}"),
             }
         }
-    }
-
-    /// Panics inside call decline and call link tasks emit error
-    /// replies so call controls never stay stuck.
-    #[tokio::test]
-    async fn panicking_call_tasks_emit_error_fallbacks() {
-        let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        super::run_guarded_decline_call("!r:x".to_owned(), "$ev".to_owned(), tx.clone(), async {
-            panic!("synthetic decline_call panic");
-        })
-        .await;
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(MatrixEvent::CallDeclineResult {
-                ref room_id,
-                ref event_id,
-                result: Err(_),
-            }) if room_id == "!r:x" && event_id == "$ev"
-        ));
-
-        super::run_guarded_call_link("!r:x".to_owned(), tx, async {
-            panic!("synthetic open_call_link panic");
-        })
-        .await;
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(MatrixEvent::CallLink {
-                ref room_id,
-                result: Err(_),
-            }) if room_id == "!r:x"
-        ));
     }
 }

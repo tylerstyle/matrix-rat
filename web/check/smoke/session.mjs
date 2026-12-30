@@ -2,29 +2,25 @@
 // second tab, a login the server ended, the logout. The notifications and the rooms of the same
 // session are in session-notifications.mjs and session-rooms.mjs, which are called from here.
 
-import { info, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
+import { homeserver, info, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { responses, state } from "./driver/network.mjs";
 import { send, waitEvent } from "./driver/devtools.mjs";
 import { Page } from "./driver/page.mjs";
-import { afterStart, isSyncedScreen, KEPT, logOut, offersSeen, putAwayOffers, timesSaid } from "./driver/login.mjs";
+import {
+  afterStart, fillInLogin, isSyncedScreen, KEPT, logOut, offersSeen, putAwayOffers, timesSaid,
+} from "./driver/login.mjs";
+import { ask, createRoom, joinRoom, leaveForGood, newestEvents, sendMessage } from "./driver/server.mjs";
+import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
+import { switchToRoom } from "./driver/chat.mjs";
 import { sessionNotifications } from "./session-notifications.mjs";
 import { sessionRooms } from "./session-rooms.mjs";
 
-// --- 5. The session: login, reload, soft logout, logout ------------------------------
+// --- The session: login, reload, soft logout, logout ---------------------------------
 
 export async function session() {
   const page = await Page.open("session", sessionUrl);
   ok("session page: the login screen", await page.waitText("Log in to Matrix", 60000));
-  // The dev homeserver behind the page's own origin; its test account.
-  const homeserver = new URL(sessionUrl).origin;
-  await page.clearField();
-  await page.type(homeserver);
-  await page.key("Tab", "Tab", 9);
-  await page.type("alice");
-  await page.key("Tab", "Tab", 9);
-  await page.type("alicepass");
-  noted.secret("password", "alicepass");
-  await page.key("Enter", "Enter", 13);
+  await fillInLogin(page, "alice", "alicepass");
   // The status line's "synced" and the account's rooms in the list (the test account has
   // some; before the first sync the app shows an empty list).
   const synced = (t) => isSyncedScreen(t);
@@ -48,10 +44,8 @@ export async function session() {
   const dbs = `indexedDB.databases().then((l) => l.map((d) => d.name))`;
   const { r: record, p: passphrase } = await page.eval(read);
   const names = await page.eval(dbs);
-  if (record) {
-    noted.kept(record);
-  }
-  if (passphrase) noted.secret("passphrase", passphrase);
+  noted.kept(record);
+  noted.secret("passphrase", passphrase);
   ok("the record: format 1, a password login, its tokens, new stores",
     record?.version === 1 && record?.login?.kind === "password" && !!record?.tokens?.access &&
     /^mr-[0-9a-f]{24}$/.test(record?.store ?? "") && !record?.soft_logout);
@@ -72,7 +66,7 @@ export async function session() {
   await sleep(3000);
   await page.screenshot("9-restored.png");
 
-  // Offline (step 17's worker with step 11's session): the worker keeps the build's files,
+  // Offline: the worker keeps the build's files,
   // the stores keep the rooms: a reload with no network starts the session and lists them.
   const ACTIVE = `navigator.serviceWorker.getRegistration().then((r) => r?.active?.state ?? null)`;
   let workerActive = null;
@@ -115,21 +109,11 @@ export async function session() {
   await page.navigate(sessionUrl);
   ok("back online the session syncs again", await page.waitFor(synced, "the sync after the network is back", 60000));
 
-  await sessionNotifications({ homeserver, page, read, synced });
+  await sessionNotifications(page);
 
-  // Task 193 live session checks: no "● synced" on bottom bar, Settings Connection shows
+  // The bars of a live session: no "● synced" on bottom bar, Settings Connection shows
   // "● synced", and live @2 across 2 rooms jumps through both on phone.
   {
-    const hsCall = async (method, path, token, body = undefined) => {
-      const headers = { "Content-Type": "application/json" };
-      if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetch(`${homeserver}${path}`, {
-        method,
-        headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
-      });
-      return { ok: res.ok, status: res.status, json: await res.json().catch(() => ({})) };
-    };
     const sess = await page.eval(read);
     const currentToken = sess.r?.tokens?.access;
     const aliceUserId = sess.r?.user;
@@ -157,24 +141,11 @@ export async function session() {
     let atOne = "";
     try {
       // Ensure Test Lounge is open so created rooms stay unread in background.
-      await page.key("k", "KeyK", 75, 2);
-      await page.type("test lounge");
-      if (await page.waitText("Test Lounge", 15000)) {
-        await page.key("Enter", "Enter", 13);
-      }
-      await page.waitFor((t) => (t.split("\n")[0] ?? "").includes("Test Lounge"), "Test Lounge open", 15000);
-      await page.key("k", "KeyK", 75, 2);
-      await page.key("Escape", "Escape", 27);
+      await switchToRoom(page, "Test Lounge");
 
-      const bobLogin = await hsCall("POST", "/_matrix/client/v3/login", null, {
-        type: "m.login.password",
-        identifier: { type: "m.id.user", user: "bob" },
-        password: "bobpass",
-        initial_device_display_name: "smoke bars sender",
-      });
-      bobToken = bobLogin.json?.access_token ?? "";
-      const bobUserId = bobLogin.json?.user_id ?? "";
-      if (bobToken) noted.secret("token", bobToken);
+      const { access_token: token = "", user_id: bobUserId = "" } =
+        await logInAtServer("bob", "bobpass", "smoke bars sender");
+      bobToken = token;
 
       // The two rooms made below have to be the only ones with mentions, or `@2 in 2 rooms`
       // is reached by one of them and some other room before the second one is there.
@@ -183,13 +154,11 @@ export async function session() {
       // are marked read first; then the first room is made, and its mention is waited for
       // alone before the second room is made: any other room still counted fails it there.
       const readFrom = Date.now();
-      const joinedBefore = await hsCall("GET", "/_matrix/client/v3/joined_rooms", currentToken);
+      const joinedBefore = await ask("GET", "joined_rooms", currentToken);
       for (const rid of joinedBefore.json?.joined_rooms ?? []) {
-        const room = encodeURIComponent(rid);
-        const last = await hsCall("GET", `/_matrix/client/v3/rooms/${room}/messages?dir=b&limit=1`, currentToken);
-        const eventId = last.json?.chunk?.[0]?.event_id;
+        const eventId = (await newestEvents(currentToken, rid, 1))[0]?.event_id;
         if (eventId) {
-          await hsCall("POST", `/_matrix/client/v3/rooms/${room}/read_markers`, currentToken, {
+          await ask("POST", `rooms/${encodeURIComponent(rid)}/read_markers`, currentToken, {
             "m.fully_read": eventId,
             "m.read": eventId,
           });
@@ -198,27 +167,17 @@ export async function session() {
       readMs = Date.now() - readFrom;
 
       const makeBarRoom = async (name) => {
-        const res = await hsCall("POST", "/_matrix/client/v3/createRoom", currentToken, {
-          name,
-          preset: "public_chat",
-          invite: bobUserId ? [bobUserId] : [],
-        });
-        const rid = res.json?.room_id;
+        const rid = await createRoom(currentToken, name,
+          { preset: "public_chat", invite: bobUserId ? [bobUserId] : [] });
         if (!rid) return;
         barRooms.push(rid);
-        if (bobToken) {
-          await hsCall("POST", `/_matrix/client/v3/join/${encodeURIComponent(rid)}`, bobToken, {});
-          await hsCall(
-            "PUT",
-            `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/send/m.room.message/smoke-bar-${Date.now()}-${barRooms.length}`,
-            bobToken,
-            {
-              msgtype: "m.text",
-              body: `${aliceUserId || "@alice"} ping ${name}`,
-              "m.mentions": aliceUserId ? { user_ids: [aliceUserId] } : {},
-            },
-          );
-        }
+        if (!bobToken) return;
+        await joinRoom(bobToken, rid);
+        await sendMessage(bobToken, rid, {
+          msgtype: "m.text",
+          body: `${aliceUserId || "@alice"} ping ${name}`,
+          "m.mentions": aliceUserId ? { user_ids: [aliceUserId] } : {},
+        });
       };
       // The rows of the room list (the left pane) that show a count, and the status line.
       const counted = (t) => {
@@ -318,29 +277,9 @@ export async function session() {
       // Switch back to Test Lounge before leaving barRooms out-of-band: leaving the currently
       // open room in barRooms makes the app auto-open the other barRooms room right as the loop
       // leaves and forgets it, racing its initial `/messages` (403 on Tuwunel).
-      try {
-        await page.key("k", "KeyK", 75, 2);
-        await page.type("test lounge");
-        if (await page.waitText("Test Lounge", 5000)) {
-          await page.key("Enter", "Enter", 13);
-        }
-        await page.waitFor((t) => (t.split("\n")[0] ?? "").includes("Test Lounge"), "Test Lounge before leaving barRooms", 5000);
-        await page.key("k", "KeyK", 75, 2);
-        await page.key("Escape", "Escape", 27);
-      } catch {}
-      for (const rid of barRooms) {
-        if (currentToken) {
-          await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/leave`, currentToken, {}).catch(() => {});
-          await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/forget`, currentToken, {}).catch(() => {});
-        }
-        if (bobToken) {
-          await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/leave`, bobToken, {}).catch(() => {});
-          await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/forget`, bobToken, {}).catch(() => {});
-        }
-      }
-      if (bobToken) {
-        await hsCall("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
-      }
+      await switchToRoom(page, "Test Lounge").catch(() => {});
+      await leaveForGood(currentToken, barRooms);
+      await leaveAndLogOut(bobToken, barRooms);
     }
   }
 
@@ -539,14 +478,8 @@ export async function session() {
     renewed.r?.device === record?.device && renewed.r?.store === record?.store &&
     !renewed.r?.soft_logout && !!renewed.r?.tokens?.access && renewed.p === passphrase);
 
-  // Fix 5 (Report E): /goto YYYY-MM-DD on live Continuwuity via /messages fallback.
-  await page.key("k", "KeyK", 75, 2);
-  await page.type("test lounge");
-  await page.waitText("Test Lounge", 10000);
-  await page.key("Enter", "Enter", 13);
-  await page.waitFor((t) => t.split("\n")[0].includes("Test Lounge"), "Test Lounge open for /goto", 15000);
-  await page.key("k", "KeyK", 75, 2);
-  await page.key("Escape", "Escape", 27);
+  // /goto YYYY-MM-DD on live Continuwuity via /messages fallback.
+  await switchToRoom(page, "Test Lounge");
   await page.key("3", "Digit3", 51, 1); // Alt-3 focus composer
   await sleep(100);
   await page.type("goto-check-msg");
@@ -623,7 +556,7 @@ export async function session() {
   ok("the next start deleted every IndexedDB database of the account", left.length === 0, `${left.length} left`);
   await page.screenshot("9-logged-out.png");
 
-  // Task 163 item 1 (smoke): a planted mr.homeserver with control characters is refused
+  // A planted mr.homeserver with control characters is refused
   // (falls back to matrix.org), and logging in by typing a bare server name (resolved via
   // .well-known to the local homeserver) remembers and prefills that exact bare name after
   // reload and logout (never the resolved client.homeserver() URL).
@@ -727,5 +660,5 @@ export async function session() {
   ok("and the next start deleted its stores", left.length === 0, `${left.length} left`);
   await page.screenshot("11-logged-out.png");
 
-  await sessionRooms({ homeserver, page, read, synced });
+  await sessionRooms(page);
 }

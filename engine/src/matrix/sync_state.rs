@@ -155,9 +155,9 @@ pub(super) fn sync_status(state: &State, answered: bool) -> SyncStatus {
     match state {
         State::Running if answered => SyncStatus::Synced,
         State::Idle | State::Running => SyncStatus::Connecting,
-        State::Offline => SyncStatus::Offline,
+        // (One that failed is not asked about: what is said of it is for `Retry` to say.)
+        State::Offline | State::Error(_) => SyncStatus::Offline,
         State::Terminated => SyncStatus::Stopped,
-        State::Error(err) => SyncStatus::Error(err.to_string()),
     }
 }
 

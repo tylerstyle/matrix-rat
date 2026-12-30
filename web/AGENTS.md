@@ -10,10 +10,10 @@ Browser shell around `matrix-rat-engine`, compiled to `wasm32-unknown-unknown` w
   `addEventListener` outside `web/src/listener.rs`).
 - **Pure native tests** (`rlib` crate type; DOM code is gated behind `cfg(target_family = "wasm")`):
   `cargo test -p matrix-rat-web`
-- **Build tool & pin checks**: `scripts/check.sh` runs the tools' tests (`python3 -I -B web/tools/test_tools.py`); `.forgejo/workflows/release.yml` runs `python3 -I -B web/tools/check_versions.py` against the shell's pinned versions.
+- **Build tool & pin checks**: `scripts/check.sh` runs the tools' tests (`scripts/test-tools.sh`; of this folder `web/tools/test_tools.py`, `test_check_modules.py` and `test_absent_words.py`: a word that a check wants to be absent has to stand somewhere else too); `.forgejo/workflows/release.yml` runs `python3 -I -B web/tools/check_versions.py` against the shell's pinned versions.
 - **Release bundle**: inside `web/shell.nix`:
   `cd web && trunk build --release --cargo-profile web`
-- **Headless Chromium suite**: `web/check/smoke.sh` (`SMOKE_ONLY=<part>` for one part). `web/check/smoke.mjs` lists the parts in their order; each is a function in a file of `web/check/smoke/`, and `smoke/driver/` holds what they drive the browser with (syntax-check an edited file with `node --check`). Full runs (without `SMOKE_ONLY` or custom `SMOKE_DIST`) automatically build `--features test-crash-hook` into a temporary directory and run `check/crash-panic.sh` at the end (`SMOKE_SKIP_CRASH_HOOK=1` skips it); `SMOKE_ONLY=crash-note-panic` alone does only that build and run.
+- **Headless Chromium suite**: `web/check/smoke.sh` (`SMOKE_ONLY=<part>` for one part). `web/check/smoke.mjs` lists the parts in their order; each is a function in a file of `web/check/smoke/`, and `smoke/driver/` holds what they drive the browser with (after an edit, `python3 -I -B web/tools/test_check_modules.py` says in seconds whether they would still start: syntax, imports, nothing that runs at import). Full runs (without `SMOKE_ONLY` or custom `SMOKE_DIST`) automatically build `--features test-crash-hook` into a temporary directory and run `check/crash-panic.sh` at the end (`SMOKE_SKIP_CRASH_HOOK=1` skips it); `SMOKE_ONLY=crash-note-panic` alone does only that build and run.
 - **Round in Firefox** (`web/check/firefox.sh`, before each release and for changes to keys, mouse, clipboard, media, tabs or
   storage): the main flows of a built page in playwright's Firefox, from outside, against a test homeserver
   (`scripts/dev-homeserver.sh`). Inside `web/`, after the release bundle:
@@ -31,7 +31,7 @@ Browser shell around `matrix-rat-engine`, compiled to `wasm32-unknown-unknown` w
   build, and `tools/check_dist.py` rejects a page with it. A scenario that needs neither a cut connection nor a look at the
   browser's storage is written once and is a server test, too.
 - **Opt-in real-Wasm panic smoke** (`test-crash-hook`, disabled in normal builds and rejected by `tools/check_dist.py`):
-  - Wasm clippy: `CLIPPY_CONF_DIR=scripts/wasm32 cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --features test-crash-hook --lib -- -D warnings`
+  - `scripts/check.sh` looks that it compiles, together with `bench-pictures` and `worker-scenarios`.
   - Standalone build & run (from `web/` inside `web/shell.nix`, into its own `dist-crash/`):
     `trunk build --release --cargo-profile web --locked --features test-crash-hook --dist dist-crash && check/crash-panic.sh`
 

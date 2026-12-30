@@ -162,7 +162,7 @@ until each is fixed. Commit the file with the fix. The targets and how to look i
 |---|---|
 | `scripts/typing-latency.py target/release/matrix-rat` | the time from a key to its frame, in the demo |
 | `scripts/measure.sh` | memory and CPU of a running matrix-rat |
-| `MATRIX_RAT_MEASURE=1 cargo test --release measure -- --ignored --nocapture --test-threads=1` | the cost of single parts; these print numbers and check little. The one in `matrix/search_history.rs` needs a homeserver. |
+| `MATRIX_RAT_MEASURE=1 cargo test --release measure -- --ignored --nocapture --test-threads=1` | the cost of single parts; these print numbers and check little. The one in `matrix/search_history/tests/measure.rs` needs a homeserver. |
 
 Measure before and after your change on the same computer. The numbers of another one say nothing.
 

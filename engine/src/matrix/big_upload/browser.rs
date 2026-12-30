@@ -17,7 +17,8 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{Blob, BlobPropertyBag, File, ProgressEvent, XmlHttpRequest, XmlHttpRequestUpload};
 use zeroize::Zeroizing;
 
-use super::{Io, UploadError, upload_answered, upload_url};
+use super::server_answer::{upload_answered, upload_url};
+use super::slices::{Io, UploadError};
 use crate::files::PickedFile;
 use crate::rt;
 use crate::time::Instant;

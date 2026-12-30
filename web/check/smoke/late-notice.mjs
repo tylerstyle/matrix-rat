@@ -4,11 +4,12 @@
 // that are on the screen already. (That one waits at all, and is shown once the worker is ready,
 // is in session-notifications.mjs.)
 
-import { noted, ok, sleep, until } from "./driver/run.mjs";
+import { homeserver, ok, sleep, until } from "./driver/run.mjs";
 import { send } from "./driver/devtools.mjs";
-import { throwaway } from "./driver/accounts.mjs";
+import { need, throwaway } from "./driver/accounts.mjs";
+import { joinRoom, needRoom, sendMessage } from "./driver/server.mjs";
 import { WORKER_INSTALLING } from "./driver/installing.mjs";
-import { afterLogin, isSyncedScreen } from "./driver/login.mjs";
+import { afterStart, isSyncedScreen, keptBy } from "./driver/login.mjs";
 
 // `__endLogin(soft)`: from here on the server refuses whatever the page asks for as somebody who
 // is logged in, also what is under way, and says how that login ended. The page is told so by its
@@ -58,31 +59,27 @@ export async function lateNotice() {
       // Two rooms of two people each: a message in both is news in the one that is not open.
       const rooms = [];
       for (const name of ["Late One", "Late Two"]) {
-        const made = its.need(name, await its.api("POST", "createRoom", writes.access_token,
-          { name, preset: "private_chat", invite: [reads.user_id] }));
-        rooms.push(encodeURIComponent(made.json.room_id));
-        noted.named("room", made.json.room_id);
-        its.need(`${name}, joined`, await its.api("POST", `join/${rooms.at(-1)}`, reads.access_token, {}));
+        rooms.push(await needRoom(writes.access_token, name, { invite: [reads.user_id] }));
+        need(`${name}, joined`, await joinRoom(reads.access_token, rooms.at(-1)));
       }
       await its.inPage(`late-notice-${soft ? "soft" : "over"}`, async (page) => {
         await send("Browser.grantPermissions", {
-          permissions: ["notifications"], origin: its.origin, browserContextId: page.browserContextId,
+          permissions: ["notifications"], origin: homeserver, browserContextId: page.browserContextId,
         });
         await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: WORKER_INSTALLING });
         await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: SERVER_ENDS_LOGIN });
         await its.login(page, reads);
         const synced = (await page.waitFor((t) => isSyncedScreen(t), "the login", 60000)) &&
-          (await afterLogin(page, reads.username)) && (await page.waitText("Late Two", 30000));
-        noted.kept(await page.eval("JSON.parse(localStorage.getItem('mr.session'))"));
+          (await afterStart(page, reads.username)) && (await page.waitText("Late Two", 30000));
+        await keptBy(page);
         // (A message of an app's start is old news.)
         await sleep(2000);
         const watched = () => page.eval(
           "({ asked: window.__readyAsked, shown: window.__pendingShown.length, tried: window.__pendingThrows })");
         const before = await watched();
         const began = Date.now();
-        for (const [n, room] of rooms.entries()) {
-          its.need("a message", await its.api("PUT", `rooms/${room}/send/m.room.message/late_${soft}_${n}`,
-            writes.access_token, { msgtype: "m.text", body: "for a login that ends" }));
+        for (const room of rooms) {
+          need("a message", await sendMessage(writes.access_token, room, { msgtype: "m.text", body: "for a login that ends" }));
         }
         const waits = await until(async () => (await watched()).asked > before.asked, 6000);
         const waiting = await watched();
