@@ -4,6 +4,7 @@
 
 import { ok, pageUrl, sleep } from "./driver/run.mjs";
 import { demoUrl, fits, GRID, Page, sizeNote } from "./driver/page.mjs";
+import { heldByFinger, heldByMouse } from "./held-bar-keys.mjs";
 
 // --- Touch: tap selects, long press opens context menu, swipe scrolls, page fixed ----
 
@@ -412,6 +413,9 @@ export async function keybar() {
     await page.key(ch, code, keyCode, 0, ch);
   }
   ok("grid key bar Tab cycles focus back to composer", await page.waitText("tab-ok", 5000));
+
+  await heldByMouse(page);
+  await heldByFinger();
 }
 
 export async function viewport() {

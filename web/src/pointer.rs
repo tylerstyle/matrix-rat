@@ -272,8 +272,9 @@ impl TouchFor {
 enum TouchPhase {
     /// Finger down and still within [`MOVE_TOLERANCE_PX`] of start.
     Pending { generation: u64 },
-    /// Long press already fired: ignore further movement and the final lift.
-    LongPressed,
+    /// Long press already fired: ignore further movement and the final lift. (A key of the key
+    /// bar has its own rules for both: `crate::bar_hold`.)
+    LongPressed { generation: u64 },
     /// Moved at least [`MOVE_TOLERANCE_PX`]: vertical swipe scrolling, one step per cell
     /// height moved, with release-velocity tracking for inertia.
     Swiping { remainder_y: f64 },
@@ -369,6 +370,16 @@ impl TouchGesture {
         self.active.map(|active| active.pointer)
     }
 
+    /// The touch that is down for longer than a tap, as [`Self::down`] numbered it, and where it
+    /// came down. None once it has lifted, or whatever else has ended it.
+    pub fn long_pressed(&self) -> Option<(u64, (f64, f64))> {
+        let active = self.active?;
+        let TouchPhase::LongPressed { generation } = active.phase else {
+            return None;
+        };
+        Some((generation, (active.start_x, active.start_y)))
+    }
+
     /// Clears any orphaned touch if a new primary touch pointer starts (`isPrimary: true`).
     pub fn reset_for_primary(&mut self, pointer: i32) {
         if self.active.is_some_and(|active| active.pointer != pointer) {
@@ -411,14 +422,14 @@ impl TouchGesture {
         }
         match active.phase {
             TouchPhase::Pending { generation: g } if g == generation => {
-                active.phase = TouchPhase::LongPressed;
+                active.phase = TouchPhase::LongPressed { generation };
                 Some(TouchEffect::LongPress {
                     cell: active.start_cell,
                 })
             }
-            TouchPhase::Pending { .. } | TouchPhase::LongPressed | TouchPhase::Swiping { .. } => {
-                None
-            }
+            TouchPhase::Pending { .. }
+            | TouchPhase::LongPressed { .. }
+            | TouchPhase::Swiping { .. } => None,
         }
     }
 
@@ -442,7 +453,7 @@ impl TouchGesture {
             return None;
         }
         let (dy, mut remainder_y) = match active.phase {
-            TouchPhase::LongPressed => return None,
+            TouchPhase::LongPressed { .. } => return None,
             TouchPhase::Pending { .. } => {
                 let dx = x - active.start_x;
                 let dy_start = y - active.start_y;
@@ -514,7 +525,7 @@ impl TouchGesture {
             TouchPhase::Pending { .. } => Some(TouchEffect::Tap {
                 cell: active.start_cell,
             }),
-            TouchPhase::LongPressed => None,
+            TouchPhase::LongPressed { .. } => None,
             TouchPhase::Swiping { .. } => {
                 active
                     .release_velocity(time_ms)
@@ -1551,6 +1562,41 @@ mod tests {
         assert_eq!(unknown(enter, false), TouchFor::Key(BarKey::Enter));
         assert_eq!(unknown(None, true), TouchFor::Send);
         assert_eq!(unknown(None, false), TouchFor::App);
+    }
+
+    /// What a finger holds ends with its touch, whichever way that ends.
+    #[test]
+    fn a_long_press_is_known_until_its_touch_ends() {
+        type Ends = fn(&mut TouchGesture);
+        let ends: [Ends; 5] = [
+            |touch| {
+                touch.up(7, 900.0);
+            },
+            |touch| {
+                touch.cancel(7);
+            },
+            TouchGesture::clear,
+            |touch| touch.reset_for_primary(8),
+            |touch| {
+                // The next finger, on the same spot.
+                touch.up(7, 900.0);
+                touch.down(8, 100.0, 100.0, 1000.0, &GRID);
+            },
+        ];
+        for (case, end) in ends.into_iter().enumerate() {
+            let mut touch = TouchGesture::default();
+            let generation = touch.down(7, 100.0, 100.0, 0.0, &GRID).unwrap();
+            assert_eq!(touch.long_pressed(), None, "{case}");
+            touch.long_press(7, generation).unwrap();
+            let held = Some((generation, (100.0, 100.0)));
+            assert_eq!(touch.long_pressed(), held, "{case}");
+            // Another finger ends it only by one of these, and moving does not.
+            touch.cancel(8);
+            touch.move_to(7, 100.0, 300.0, 600.0, &GRID);
+            assert_eq!(touch.long_pressed(), held, "{case}");
+            end(&mut touch);
+            assert_eq!(touch.long_pressed(), None, "{case}");
+        }
     }
 
     #[test]

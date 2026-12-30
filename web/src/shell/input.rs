@@ -8,7 +8,7 @@ use crate::keybar::{self, BarKey, KeyBarMode, ModifierLatch};
 use crate::keys::KeyDown;
 use crate::typing::{self, Step, Wanted};
 use crate::{bitmaps, dom, field_dom};
-use matrix_rat_engine::engine::{InputEvent, KeyEvent, LineKind, TextKind, Touched};
+use matrix_rat_engine::engine::{App, InputEvent, KeyEvent, LineKind, TextKind, Touched};
 use std::rc::Rc;
 
 impl Shell {
@@ -482,11 +482,25 @@ impl Shell {
 
     /// Handles a tap on one of the engine-drawn key bar's cells in `#term`.
     pub(crate) fn press_bar_key(self: &Rc<Self>, key: BarKey) {
+        self.run_bar_key(key, App::press_bar_key);
+    }
+
+    /// An arrow of the key bar goes on, because it is held.
+    pub(crate) fn repeat_bar_key(self: &Rc<Self>, key: BarKey) {
+        self.run_bar_key(key, App::repeat_bar_key);
+    }
+
+    /// Does what `key` of the key bar stands for just now, as `pressed` says.
+    fn run_bar_key(
+        self: &Rc<Self>,
+        key: BarKey,
+        pressed: fn(&mut App, BarKey) -> Option<InputEvent>,
+    ) {
         if self.stopped() {
             return;
         }
         let (event, dirty) = self.app.try_borrow_mut().map_or((None, false), |mut app| {
-            (app.press_bar_key(key), app.take_dirty())
+            (pressed(&mut app, key), app.take_dirty())
         });
         if dirty {
             self.ask_frame();
