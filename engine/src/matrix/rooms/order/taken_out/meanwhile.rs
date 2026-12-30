@@ -257,6 +257,9 @@ async fn files_that_are_taken_out_one_after_the_other_are_not_all_read_at_a_time
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_is_taken_out_or_sent_and_never_both() {
     const TIMES: u64 = 400;
+    // The store in memory keeps the content of the twenty newest files: with more of them waiting,
+    // the first would be refused and hold up all the others.
+    const MAY_WAIT: usize = 10;
     let mut stage = Stage::open().await;
     let (begun, let_go) = holds(&mut stage);
     let mut sent = Vec::new();
@@ -297,6 +300,7 @@ async fn a_file_is_taken_out_or_sent_and_never_both() {
             late += step;
         } else {
             sent.push(format!("{name}: {CAPTION}"));
+            stage.took(sent.len().saturating_sub(MAY_WAIT)).await;
             late = late.saturating_sub(step);
         }
     }

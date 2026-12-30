@@ -153,6 +153,34 @@ async fn a_file_that_goes_out_after_the_next_start_is_still_an_answer() {
     }
 }
 
+/// Files wait to be sent, say with no network, and more are sent: the stores of the app keep them
+/// all. (Those in memory that the SDK has for tests keep the twenty newest. A file that is lost
+/// there is refused, and holds up all that come after it.)
+#[tokio::test(flavor = "multi_thread")]
+async fn however_many_files_wait_to_be_sent_all_of_them_go_and_in_order() {
+    let scratch = Scratch::new("many-wait");
+    let stores = scratch.0.join("stores");
+    let mut stage =
+        Stage::with(async |server| fake::client_with_databases(server, &stores).await).await;
+    stage.sends(false).await;
+    let names: Vec<String> = (0..60).map(|n| format!("notes-{n}.txt")).collect();
+    for (send, name) in (0..).zip(&names) {
+        let file = bytes(name, "text/plain", b"notes").into();
+        let command = sends(send, ROOM, file, None);
+        stage.timelines.handle_in_session(command).await;
+    }
+    stage.timelines.settle_builds().await;
+    let answers = stage.answers(names.len()).await;
+    assert!(answers.iter().all(|(_, refused)| refused.is_none()));
+    stage.sends(true).await;
+    let taken = stage.took(names.len()).await;
+    let taken: Vec<&str> = taken
+        .iter()
+        .map(|sent| sent["filename"].as_str().unwrap())
+        .collect();
+    assert_eq!(taken, names);
+}
+
 /// The server never sends the message that is answered: the file is given back with its caption,
 /// and not sent without what it answers.
 #[tokio::test(flavor = "multi_thread")]
