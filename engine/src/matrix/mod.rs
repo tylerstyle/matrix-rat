@@ -4,6 +4,7 @@
 mod access;
 #[cfg(not(target_family = "wasm"))]
 mod agent;
+mod answer;
 mod asked;
 mod auth;
 mod between_sessions;
@@ -226,7 +227,7 @@ use handle::LIST_PATIENCE;
 #[cfg(target_family = "wasm")]
 pub use handle::has_active_worker;
 #[cfg(test)]
-pub use handle::spawn;
+pub(crate) use handle::spawn;
 #[cfg(test)]
 pub(crate) use handle::spawn_app;
 pub use handle::{MatrixHandle, WorkerOptions, spawn_with};
@@ -1122,9 +1123,6 @@ impl Worker {
         token_writes: &TokenWrites,
     ) -> Result<SessionEnd> {
         let client = &active.client;
-        let passphrase = active.passphrase.as_str();
-        let in_keyring = active.in_keyring;
-        let keyring_profile = active.keyring_profile.as_deref();
         let user_id = client
             .user_id()
             .ok_or_else(|| anyhow!("logged in without a user id"))?
@@ -1147,14 +1145,7 @@ impl Worker {
         // were not written.
         let mut token_saver = {
             let client = client.clone();
-            let saving = TokenSave {
-                paths: self.paths.clone(),
-                client: client.clone(),
-                passphrase: zeroize::Zeroizing::new(passphrase.to_owned()),
-                in_keyring,
-                keyring_profile: keyring_profile.map(str::to_owned),
-                writes: token_writes.clone(),
-            };
+            let saving = TokenSave::of(active, &self.paths, token_writes);
             let fenced = std::sync::Arc::clone(&self.fenced);
             let events = self.events.clone();
             let again = Unfenced::of(&self.fence_is_up);
@@ -1561,11 +1552,10 @@ impl Worker {
                 let refresh = manage_refresh.clone();
                 let spaces_poke = power_spaces_poke.clone();
                 async move {
-                    manage::emit_room_power(&events, &room).await;
-                    manage::bump_refresh(&refresh, room.room_id().as_str());
                     if room.is_space() {
                         spaces_poke.notify_one();
                     }
+                    manage::rights_changed(&refresh, events, room).await;
                 }
             },
         ));
@@ -2317,12 +2307,10 @@ impl Worker {
                         let then = devices.after_recovery(key.clone());
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
-                            let recovered = run_guarded_recover(events.clone(), async move {
-                                recovery::unlock(&client, &key).await
-                            })
-                            .await;
-                            if recovered {
-                                run_guarded_fetching(events, then).await;
+                            let unlocking = recovery::unlock(&client, &key);
+                            let looking = recovery::recovered(&client);
+                            if recovery::told(events.clone(), unlocking, looking).await {
+                                recovery::fetch_caught(events, then).await;
                             }
                         });
                     }
@@ -2485,15 +2473,12 @@ impl Worker {
                         let before = timelines.alone_waits();
                         // (It comes each second while the question stands.)
                         while session_tasks.try_join_next().is_some() {}
-                        session_tasks.spawn(async move {
-                            let look = Queued::of_session(&client, &listed);
-                            let (queued, drafts) = look.await;
-                            let _ = events.send(MatrixEvent::Queued {
-                                request: Some(request),
-                                queued: queued.or_before(before),
-                                drafts,
-                            });
-                        });
+                        session_tasks.spawn(waited::tell_queued(
+                            events,
+                            request,
+                            before,
+                            async move { Queued::of_session(&client, &listed).await },
+                        ));
                     }
                     Some(MatrixCmd::CancelSearch) => searcher.cancel(),
                     Some(MatrixCmd::SearchHistory { enabled }) => {
@@ -2515,12 +2500,8 @@ impl Worker {
                         let client = client.clone();
                         let events = self.events.clone();
                         while session_tasks.try_join_next().is_some() {}
-                        session_tasks.spawn(run_guarded_report_content(
-                            events.clone(),
-                            async move {
-                                safety::report_content(client, events, room_id, event_id, reason)
-                                    .await;
-                            },
+                        session_tasks.spawn(safety::report_content(
+                            client, events, room_id, event_id, reason,
                         ));
                     }
                     Some(MatrixCmd::SearchUsers { generation, query }) => {
@@ -2650,14 +2631,7 @@ impl Worker {
         token_saver.shutdown().await;
         // Once more on the way out, in case a refresh happened during the shutdown
         // (never on `Abandoned` or while fenced).
-        let saving = TokenSave {
-            paths: self.paths.clone(),
-            client: client.clone(),
-            passphrase: zeroize::Zeroizing::new(passphrase.to_owned()),
-            in_keyring,
-            keyring_profile: keyring_profile.map(str::to_owned),
-            writes: token_writes.clone(),
-        };
+        let saving = TokenSave::of(active, &self.paths, token_writes);
         if matches!(end, SessionEnd::Shutdown)
             && !self.is_fenced()
             && let Err(err) = saving.save().await
@@ -2668,57 +2642,6 @@ impl Worker {
         }
         Ok(end)
     }
-}
-
-/// Panic-guarded wrapper for `MatrixCmd::Recover`: whether the key was accepted.
-async fn run_guarded_recover(
-    events: crate::matrix::MatrixEventTx,
-    work: impl std::future::Future<Output = Result<Recovered, String>>,
-) -> bool {
-    let events_fail = events.clone();
-    let recovered = std::sync::atomic::AtomicBool::new(false);
-    crate::reply_guard::run_or_reply_on_panic(
-        "session::recover",
-        async {
-            let result = work.await;
-            recovered.store(result.is_ok(), std::sync::atomic::Ordering::Relaxed);
-            let _ = events.send(MatrixEvent::RecoverResult(result));
-        },
-        move || {
-            let _ = events_fail.send(MatrixEvent::RecoverResult(Err(
-                "Recovery failed unexpectedly.".to_owned(),
-            )));
-        },
-    )
-    .await;
-    recovered.into_inner()
-}
-
-/// Panic-guarded wrapper for what follows `MatrixCmd::Recover`: fetching what was caught
-/// while the account was logged out.
-async fn run_guarded_fetching(
-    events: crate::matrix::MatrixEventTx,
-    work: impl std::future::Future<Output = ()>,
-) {
-    crate::reply_guard::run_or_reply_on_panic("session::fetch_caught", work, move || {
-        let _ = events.send(MatrixEvent::Devices(DevicesEvent::Fetching(
-            Fetching::Failed(Some("something went wrong on this device")),
-        )));
-    })
-    .await;
-}
-
-/// Panic-guarded wrapper for `MatrixCmd::ReportContent`.
-async fn run_guarded_report_content(
-    events: crate::matrix::MatrixEventTx,
-    work: impl std::future::Future<Output = ()>,
-) {
-    crate::reply_guard::run_or_reply_on_panic("session::report_content", work, move || {
-        let _ = events.send(MatrixEvent::ReportResult(Err(
-            "Reporting the message failed unexpectedly.".to_owned(),
-        )));
-    })
-    .await;
 }
 
 /// Emits `LoggedIn` (plus any post-login notice and initial `Connecting` status) only

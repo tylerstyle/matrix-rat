@@ -41,7 +41,7 @@ use matrix_sdk::deserialized_responses::{
 use matrix_sdk::ruma::api::client::sync::sync_events::msc4186;
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId, UInt, UserId};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, UInt, UserId};
 use matrix_sdk::sync::{RoomUpdates, State as SyncState};
 use matrix_sdk::{Client, Room, RoomState};
 use matrix_sdk_ui::eyeball_im::Vector;
@@ -51,7 +51,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{Notify, watch};
 
 use super::MatrixEvent;
-use super::left::LeftRooms;
+use super::left::{LeftRooms, room_here};
 use crate::model::{Message, Shield};
 use crate::rt;
 use crate::text::{is_blank, sanitize_line, truncate};
@@ -398,16 +398,10 @@ impl BridgeFetcher {
     /// queues a serialized one-shot MSC4186 lookup. Duplicate calls coalesce, promoting a
     /// still-queued room to run next.
     pub(super) fn request(&self, room_id: &str) {
-        let Ok(owned) = RoomId::parse(room_id) else {
+        let Ok(room) = room_here(&self.client, &self.left, room_id) else {
             return;
         };
-        let Some(room) = self.client.get_room(&owned) else {
-            return;
-        };
-        if room.state() != RoomState::Joined || self.left.gone(&room) {
-            return;
-        }
-        let (queued, evicted) = self.states.lock().enqueue(owned);
+        let (queued, evicted) = self.states.lock().enqueue(room.room_id().to_owned());
         if queued {
             self.notify.notify_one();
         }
@@ -1263,7 +1257,7 @@ pub(super) async fn clear_known_bridge_shields(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use matrix_sdk::ruma::owned_user_id;
+    use matrix_sdk::ruma::{RoomId, owned_user_id};
     use serde_json::json;
 
     fn parse_many(events: &[Value]) -> RoomBridge {

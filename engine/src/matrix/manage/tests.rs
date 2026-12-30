@@ -34,16 +34,14 @@ async fn commands_left_running_end_with_the_session() {
         space_service,
     );
     let (held, released) = tokio::sync::oneshot::channel::<()>();
-    manager.spawn_guarded_task(
+    manager.answer(
         "manage::test_hold",
         Limit::asks(TASK_BUDGET),
+        |result| ManageEvent::Opened { request: 1, result },
+        "unexpected",
         async move {
             let _held = held;
-            std::future::pending::<()>().await;
-        },
-        ManageEvent::Opened {
-            request: 1,
-            result: Err("unexpected".to_owned()),
+            std::future::pending::<Result<String, Failed>>().await
         },
     );
     // Opening and closing the room info view leave it running: what was started on
@@ -69,10 +67,9 @@ async fn commands_left_running_end_with_the_session() {
     assert!(outcome.is_err(), "it ended without finishing");
 }
 
-/// A panic inside a `Manager::spawn_guarded_task` delivers its fallback
-/// `ManageEvent` so modal `busy` state clears instead of spinning forever.
+/// The popup that waits for a command is told when the command panics.
 #[tokio::test]
-async fn panicking_manage_task_delivers_fallback_event() {
+async fn a_command_that_panics_is_answered_with_its_failure() {
     let client = crate::matrix::left::testing::Server::default()
         .client()
         .await;
@@ -90,16 +87,15 @@ async fn panicking_manage_task_delivers_fallback_event() {
         Arc::new(Notify::new()),
         space_service,
     );
-    manager.spawn_guarded_task(
+    manager.answer(
         "manage::join",
         Limit::changes(TASK_BUDGET, "you joined the room"),
-        async {
-            panic!("synthetic manage join panic");
-        },
-        ManageEvent::Opened {
+        |result| ManageEvent::Opened {
             request: 55,
-            result: Err("Could not join the room.".to_owned()),
+            result,
         },
+        "Could not join the room.",
+        async { panic!("a secret name") as Result<String, Failed> },
     );
     let ev = tokio::time::timeout(Duration::from_secs(2), received.recv())
         .await
@@ -109,8 +105,8 @@ async fn panicking_manage_task_delivers_fallback_event() {
         ev,
         MatrixEvent::Manage(ManageEvent::Opened {
             request: 55,
-            result: Err(_),
-        })
+            result: Err(text),
+        }) if text == "Could not join the room."
     ));
 }
 
@@ -147,14 +143,15 @@ async fn a_command_that_runs_out_of_its_budget_is_told_in_time() {
             "It is not known whether the chat was started: the server did not answer in time",
         ),
     ] {
-        manager.spawn_guarded_task(
+        manager.answer(
             "manage::direct_chat",
             limit,
-            std::future::pending(),
-            ManageEvent::Opened {
+            |result| ManageEvent::Opened {
                 request: 56,
-                result: Err("Could not open the chat.".to_owned()),
+                result,
             },
+            "Could not open the chat.",
+            std::future::pending::<Result<String, Failed>>(),
         );
         let event = tokio::time::timeout(Duration::from_secs(5), received.recv())
             .await
@@ -175,6 +172,43 @@ async fn a_command_that_runs_out_of_its_budget_is_told_in_time() {
             .is_err(),
         "told once"
     );
+}
+
+/// The change is made by then, and the user would do it a second time.
+#[tokio::test]
+async fn a_change_that_was_made_is_told_so_whatever_becomes_of_what_follows_it() {
+    let client = crate::matrix::left::testing::Server::default()
+        .client()
+        .await;
+    let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+    manager.task_budget = Duration::from_millis(200);
+    let stuck: futures::future::BoxFuture<'static, ()> = Box::pin(std::future::pending());
+    let panics: futures::future::BoxFuture<'static, ()> =
+        Box::pin(async { panic!("a secret name") });
+    for rest in [stuck, panics] {
+        manager.answer_then(
+            "manage::leave",
+            "manage::after_leaving",
+            Limit::changes(TASK_BUDGET, "you left the room"),
+            |result| ManageEvent::Opened {
+                request: 57,
+                result,
+            },
+            "Could not leave the room.",
+            async move { Ok::<_, Failed>(("!left:localhost".to_owned(), rest)) },
+        );
+        let event = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .expect("the popup would wait for ever");
+        assert!(matches!(
+            event,
+            Some(MatrixEvent::Manage(ManageEvent::Opened {
+                request: 57,
+                result: Ok(_)
+            }))
+        ));
+    }
+    assert!(received.try_recv().is_err(), "told once");
 }
 
 /// The room commands of a session with `client`, and what they answer.
@@ -1323,6 +1357,51 @@ fn refresh_signal_only_wakes_the_watched_room() {
     refresh.clear();
     bump_refresh(&refresh, "!watched:example.org");
     assert!(!rx.has_changed().unwrap());
+}
+
+/// The info does not wait for what the store says, which may take long, and the app is told.
+#[tokio::test]
+async fn the_open_info_looks_again_after_a_change_of_rights_though_they_are_never_read() {
+    use crate::matrix::spaces::fake;
+
+    const ROOM: &str = "!room:localhost";
+    let rooms = serde_json::json!({ "join": { ROOM: fake::joined(false, Vec::new()) } });
+    let server = fake::Server::start(rooms).await;
+    let client = fake::client(&server).await;
+    let room = client.get_room(ROOM.try_into().unwrap()).unwrap();
+    let (events, mut received) = crate::matrix::matrix_event_channel();
+    let refresh = Refresh::new();
+    let mut looks = refresh.watch(ROOM);
+    drop(rights_changed(&refresh, events.clone(), room.clone()));
+    assert!(looks.has_changed().unwrap());
+    assert!(received.try_recv().is_err());
+
+    let _ = looks.borrow_and_update();
+    rights_changed(&refresh, events, room).await;
+    assert!(looks.has_changed().unwrap());
+    assert!(matches!(
+        received.try_recv(),
+        Ok(MatrixEvent::RoomPower { room_id, .. }) if room_id == ROOM
+    ));
+}
+
+#[tokio::test]
+async fn a_changed_role_and_changed_permissions_have_the_open_info_look_again() {
+    use crate::matrix::spaces::fake;
+
+    let levels = serde_json::json!({ "users": { fake::ME: 100, "@bob:localhost": 0 } });
+    let server = with_levels(levels.clone(), levels).await;
+    let client = fake::client(&server).await;
+    let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+    let mut looks = manager.refresh.watch("!room:localhost");
+    let permissions = set_permissions(RoomPermissions::default(), |next| next.invite = 50);
+    for command in [set_role("@bob:localhost", 50), permissions] {
+        let name = command.name();
+        manager.handle(command);
+        assert_eq!(answered(&mut received).await, Ok(()), "{name}");
+        assert!(looks.has_changed().unwrap(), "{name}");
+        let _ = looks.borrow_and_update();
+    }
 }
 
 #[test]
