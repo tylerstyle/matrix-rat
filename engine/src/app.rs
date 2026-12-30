@@ -1410,9 +1410,7 @@ impl App {
             reopen_room: _,
             // Written with the first room that the next list of rooms opens.
             auto_opened: _,
-            // What went with this session, for the next login of its account to tell. A logout
-            // empties it (`Ended::forget`).
-            ended: _,
+            ended,
         } = self;
         // What ran of them was stopped above.
         audio.reset_session();
@@ -1490,6 +1488,9 @@ impl App {
         direct_retries.clear();
         sends_wait.clear();
         *edits = Default::default();
+        // (What went with this session stays, for the next login of its account to tell. A logout
+        // empties it: `Ended::forget`.)
+        ended.reset_session();
         // (It was asked about things of the session that ends.)
         *quitting = Default::default();
         drafts.clear();

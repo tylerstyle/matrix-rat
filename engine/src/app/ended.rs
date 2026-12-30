@@ -59,6 +59,13 @@ impl Ended {
         self.caught_up = Some(Instant::now());
     }
 
+    /// The session is over, and counted (`App::count_what_ends`): the next one has an answer of its
+    /// own to wait for.
+    pub(super) fn reset_session(&mut self) {
+        self.cut = None;
+        self.caught_up = None;
+    }
+
     /// The user logs out, and was told what that loses.
     pub(super) fn forget(&mut self) {
         *self = Self::default();
@@ -68,14 +75,13 @@ impl Ended {
 impl App {
     /// The session is about to go with all that the app has of it: counts what is lost with it.
     pub(super) fn count_what_ends(&mut self) {
-        let cut = self.ended.cut.take();
-        self.ended.caught_up = None;
         if self.is_demo() || self.explicit_logout || self.logged_out {
             return;
         }
         let Some(me) = self.user_id.clone() else {
             return;
         };
+        let cut = self.ended.cut.take();
         let cut = cut.filter(|(_, said)| self.says(said));
         let cut = cut.map_or(Files::default(), |(files, _)| files);
         let here = self.attach.end_with_the_session(&self.big_uploads);
