@@ -40,7 +40,7 @@ use super::pills::{Pill, close_rows_of, pill_row, rows_of};
 use super::text_popup::room_for_text;
 use crate::app::App;
 use crate::scroll;
-use crate::text::{sanitize_line, truncate, wrap_at_spaces};
+use crate::text::{is_blank, sanitize_line, truncate, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 
 /// A window, from the top down.
@@ -196,7 +196,8 @@ impl<'a> Written<'a> {
                 Self::Buttons(pills, close, rows)
             }
             Part::News(News { text, role, kept }) => {
-                let lines = match text.is_empty() {
+                // Of news of which nothing can be seen a blank line would have the first claim.
+                let lines = match is_blank(&text) {
                     true => Vec::new(),
                     false => wrap_at_spaces(&sanitize_line(&text), room),
                 };

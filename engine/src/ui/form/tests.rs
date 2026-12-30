@@ -362,6 +362,26 @@ fn a_line_ends_at_a_space_and_words_below_a_mark_keep_their_place() {
     );
 }
 
+/// An answer that has only what a terminal cannot show takes no row from what is asked.
+#[test]
+fn news_of_which_nothing_can_be_seen_is_none() {
+    let with = |news: &str, height| {
+        let (rows, ..) = drawn((40, height), |typed| {
+            let mut form = form(typed);
+            if let Some(Part::News(last)) = form.parts.last_mut() {
+                last.text = news.to_owned();
+            }
+            form
+        });
+        rows
+    };
+    for height in 6..=20 {
+        for news in ["   ", "\u{7}", "\u{1b} \n\u{200b}"] {
+            assert_eq!(with(news, height), with("", height), "{news:?}, {height}");
+        }
+    }
+}
+
 /// A window whose words scroll, with `from` as how far they are.
 fn scrolling(from: &mut usize) -> Form<'_> {
     let paragraph = |text: &str| (text.to_owned(), Style::new());
