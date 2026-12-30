@@ -236,3 +236,6 @@ impl App {
         self.offline_drafts.clear_file_locked();
     }
 }
+
+#[cfg(test)]
+mod tests;
