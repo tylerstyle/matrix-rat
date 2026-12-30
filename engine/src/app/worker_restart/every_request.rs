@@ -21,8 +21,10 @@ const DONE: &[(Action, &str)] = &[
     ),
 ];
 
+type Stops = fn(&dyn Way, &mut Seat);
+
 /// When the worker stops, and what becomes of the question.
-const STOPS: [(&str, fn(&dyn Way, &mut Seat)); 2] = [
+const STOPS: [(&str, Stops); 2] = [
     ("which stopped before it had answered", |way, seat| {
         way.go(seat);
         restart(seat);
@@ -41,10 +43,7 @@ fn without_switches(asked: BTreeSet<String>) -> BTreeSet<String> {
 /// The worker is asked for something and `stops`. What is the next one asked for, by the app
 /// itself and then as the same is done again? First without having been asked before the restart.
 /// `None` where the same cannot be done again.
-fn again(
-    way: &dyn Way,
-    stops: fn(&dyn Way, &mut Seat),
-) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+fn again(way: &dyn Way, stops: Stops) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
     let mut only = way.begin();
     restart(&mut only);
     asked(&mut only);
