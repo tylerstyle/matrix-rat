@@ -243,7 +243,7 @@ pub(super) async fn send_queued(client: Client, wake: Arc<Notify>, bound: Durati
 /// Whether asking this account's other devices for message keys can be of use. The SDK
 /// asks while one of them is verified from here (`should_request_key` in
 /// matrix-sdk-crypto 0.21), also when that is only the stored device that catches
-/// messages while nobody is logged in ([`super::dehydrated`]). That one never answers, so
+/// messages while nobody is logged in ([`crate::matrix::dehydrated`]). That one never answers, so
 /// for it alone no request has to hurry.
 pub(in crate::matrix) async fn can_ask_for_keys(client: &Client) -> bool {
     let (Some(user_id), Some(own)) = (client.user_id(), client.device_id()) else {

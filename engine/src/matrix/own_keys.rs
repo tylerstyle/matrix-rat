@@ -80,7 +80,7 @@ pub(super) struct Found {
     now: Arc<Mutex<OwnKeys>>,
     /// Has the status told anew.
     refresh: Arc<Notify>,
-    /// Has the SDK send what it queued (see `verify::send_queued`).
+    /// Has the SDK send what it queued (see `verify::hurry::send_queued`).
     hurry: Arc<Notify>,
 }
 
