@@ -98,7 +98,7 @@ pub struct DevicesState {
     /// `DismissRecoveryHint` once `LoggedIn` arrives so the hint does not return.
     pub pending_dismiss_hint: bool,
     /// The user tried to leave while recovery was under way (refused, with the word
-    /// that a second try goes ahead): how, and when.
+    /// that a second try goes ahead): when.
     pub leave_asked: Option<crate::time::Instant>,
     /// The user chose to leave anyway: nothing holds it up any more (not the browser's
     /// question on closing the page either).
