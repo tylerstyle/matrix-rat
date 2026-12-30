@@ -1641,4 +1641,7 @@ async fn import_keys(
 }
 
 #[cfg(test)]
+mod on_a_server;
+
+#[cfg(test)]
 mod tests;
