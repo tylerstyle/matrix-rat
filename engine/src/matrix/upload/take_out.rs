@@ -128,6 +128,9 @@ impl Files {
         Arc::strong_count(&self.0) == 1
     }
 
+    /// Whether the file at `at` is out. (Asked before a read from the disk, which the browser has
+    /// none of.)
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn is_out(&self, at: usize) -> bool {
         self.0.borrow().is_out(at)
     }
