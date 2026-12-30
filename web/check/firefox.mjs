@@ -1485,6 +1485,14 @@ const lineSeen = (t) => {
   const all = [...chatOf(t).matchAll(/scroll line (\d+)/g)].map((m) => +m[1]);
   return all.length ? [Math.min(...all), Math.max(...all)] : null;
 };
+// Two new rooms in the list, at rest: `first` over `second`, each with its last message under it. Before that the list
+// still moves, and a click goes to whatever is under the mouse then.
+const listAtRest = (first, second) => (t) => {
+  const rows = t.split("\n").map((row) => row.slice(0, 24));
+  const at = (name, line) => rows.findIndex((row, y) => row.includes(name) && rows[y + 1]?.includes(line));
+  const above = at(...first);
+  return above >= 0 && above < at(...second);
+};
 parts.mouse = async () => {
   const { one, tab, context } = await seat("ann");
   const long = `Long ${run}`;
@@ -1495,7 +1503,8 @@ parts.mouse = async () => {
   const away = await room(one, other);
   await say(one, away, "the other room's line");
   await tab.press("Alt+3");
-  await tab.wait(long.slice(0, 9), 15000, "the new rooms in the list");
+  const rest = listAtRest([other.slice(0, 11), "You: the other"], [long.slice(0, 10), "You: a link"]);
+  await tab.wait(rest, 15000, "the new rooms in the list, the newest on top");
   await tab.click(other.slice(0, 11), { to: 24 });
   ok("a click opens a room", await tab.wait(inChat("the other room's line"), 15000));
   await tab.click(long.slice(0, 10), { to: 24 });
