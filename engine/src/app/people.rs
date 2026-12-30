@@ -215,6 +215,10 @@ impl App {
         popup.loading = false;
         match result {
             Ok(profile) => {
+                let why = popup.not_loaded.take();
+                if why.is_some() && popup.error == why {
+                    popup.error = None;
+                }
                 // (Where they could not be looked up, neither were we.)
                 if profile.room_member != Membership::Unknown {
                     popup.own_is_creator = profile.own_is_creator;
@@ -240,6 +244,7 @@ impl App {
                 popup.follow_them();
             }
             Err(err) => {
+                popup.not_loaded = Some(err.clone());
                 popup.error = Some(err);
             }
         }

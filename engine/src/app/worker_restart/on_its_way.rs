@@ -876,6 +876,28 @@ fn a_person_whom_the_worker_refused_to_look_up_is_looked_up_again() {
     assert_eq!(person(&mut seat).notice.as_deref(), Some(note));
 }
 
+/// What a button has said meanwhile stays.
+#[test]
+fn why_a_person_could_not_be_looked_up_is_said_until_they_are() {
+    let banned = "Could not ban them";
+    for of_a_button in [false, true] {
+        let mut seat = Seat::new();
+        looks_at_a_person(&mut seat);
+        looked_up(&mut seat, Err("The server did not answer".into()));
+        restart(&mut seat);
+        assert_eq!(people_looked_up(&told(&mut seat)), [BOB]);
+        let said = person(&mut seat).error.clone();
+        assert_eq!(said.as_deref(), Some("The server did not answer"));
+
+        if of_a_button {
+            person(&mut seat).error = Some(banned.into());
+        }
+        looked_up(&mut seat, known("They were found"));
+        let said = person(&mut seat).error.clone();
+        assert_eq!(said.as_deref(), of_a_button.then_some(banned));
+    }
+}
+
 fn pinned(id: &str) -> PinnedMessage {
     PinnedMessage {
         event_id: id.into(),
