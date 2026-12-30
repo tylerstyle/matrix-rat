@@ -253,7 +253,9 @@ impl App {
                 false => all.remove(scope),
             };
         }
-        all.len()
+        // (That one has no room yet.)
+        let begun = matches!(rooms, Rooms::All) && self.begun_chat_waits();
+        all.len() + usize::from(begun)
     }
 
     /// What waits to be sent, changes to messages and files on their way with it: as the

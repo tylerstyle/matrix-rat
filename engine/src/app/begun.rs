@@ -128,6 +128,13 @@ impl App {
             .insert(owner.to_owned(), kept);
     }
 
+    /// Such a message waits for the account that is logged in, or whose login ended. A logout
+    /// drops it with the drafts, and it is counted as one of them before that.
+    pub(super) fn begun_chat_waits(&self) -> bool {
+        let owner = self.user_id.as_deref().or(self.whose_login_ended());
+        owner.is_some_and(|owner| self.offline_drafts.kept_chats.contains_key(owner))
+    }
+
     /// Somebody is logged in: the window with what they had begun is there again, for them to
     /// go on. Nothing is asked of the server by itself.
     pub(super) fn reopen_begun_chat(&mut self) {
