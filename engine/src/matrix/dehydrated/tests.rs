@@ -446,6 +446,54 @@ async fn a_device_that_cannot_be_signed_is_refused_after_a_few_tries_and_signed_
     assert_eq!(house.asked_about_keys(), before);
 }
 
+/// Whether this device is signed cannot be asked there. That is said as it is, whoever wants to change
+/// the stored device next does not wait for the end of the fence, and right after it the look is had
+/// that could not be had.
+#[tokio::test(flavor = "multi_thread")]
+async fn behind_the_write_fence_nobody_holds_the_stored_device_and_the_next_look_comes_right_after()
+{
+    const SOON: Duration = Duration::from_secs(20);
+    let house = House::open().await;
+    let (first, recovery_key) = house.first().await;
+    first.turns_on(&recovery_key).await;
+    house.trouble(Trouble {
+        no_signatures: true,
+        ..Trouble::default()
+    });
+    let mut phone = house.another("SECOND", &recovery_key).await;
+    phone.catcher.after_recovery(&recovery_key).await;
+    house.trouble(Trouble::default());
+    assert!(!house.has_signed("SECOND"));
+
+    let fence = tokio::sync::watch::Sender::new(true);
+    phone.catcher.door = Door::behind(&fence);
+    phone.catcher.limits.request = Duration::from_secs(600);
+    let turning = phone.catcher.handle(CatchCmd::On {
+        key: recovery_key.clone(),
+        may_lose: false,
+    });
+    let outcome = tokio::time::timeout(SOON, turning).await;
+    let CatchOutcome::Failed(why) = outcome.expect("it waits for the fence") else {
+        panic!("it is on");
+    };
+    assert_eq!(why, "Could not turn it on: another tab is in use.");
+
+    let looks = tokio::spawn(phone.catcher.clone().look_after());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let lane = tokio::time::timeout(SOON, phone.catcher.lane()).await;
+    drop(lane.expect("the look holds the stored device"));
+    assert!(!house.has_signed("SECOND"));
+    fence.send_replace(false);
+    let is_signed = async {
+        while !house.has_signed("SECOND") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let is_signed = tokio::time::timeout(SOON, is_signed).await;
+    assert!(is_signed.is_ok(), "the next look comes hours later");
+    looks.abort();
+}
+
 /// Without the self-signing key there is nothing to be done here: no request is made.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_that_cannot_sign_is_refused_without_a_request() {
