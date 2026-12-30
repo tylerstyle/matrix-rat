@@ -39,8 +39,12 @@ fn buttons_stand_apart_then_closer_then_are_cut() {
         (23, " Copy    Hide    Clear "),
         (22, " Copy   Hide   Clear  "),
         (21, " Copy   Hide   Clear "),
-        (20, " Copy   Hide   Clea…"),
-        (14, " Co…  Hi…  Cl…"),
+        // The blanks around its words go before a letter of them does.
+        (20, " Copy   Hide   Clear"),
+        (19, " Copy   Hide  Clear"),
+        (17, " Copy  Hide Clear"),
+        (14, "Copy Hide Cle…"),
+        (11, "Co… Hi… Cl…"),
     ] {
         assert_eq!(drawn(width, 1).0, [row], "{width} columns");
     }

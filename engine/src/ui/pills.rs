@@ -95,7 +95,7 @@ pub(super) fn pill_row(
     for (pill, at) in pills.iter().zip(places(&widths, area)) {
         frame.render_widget(
             Line::from(Span::styled(
-                truncate(pill.label, at.width.into()),
+                cut(pill.label, at.width.into()),
                 theme.style(pill.role),
             )),
             at,
@@ -107,6 +107,13 @@ pub(super) fn pill_row(
         rest = Rect::new(x, at.y, area.right() - x, 1);
     }
     rest
+}
+
+/// The words of a button in `room` columns. The blanks around them go before a letter does.
+fn cut(label: &str, room: usize) -> String {
+    let ways = [label, label.trim_end(), label.trim()];
+    let whole = ways.into_iter().find(|way| width(way) <= room);
+    whole.map_or_else(|| truncate(label.trim(), room), str::to_owned)
 }
 
 /// The columns between two buttons, where there is room.

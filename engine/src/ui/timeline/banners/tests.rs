@@ -32,7 +32,7 @@ fn the_banner_of_a_replaced_room_keeps_its_button_at_any_width() {
             .rect_of(HitId::Do(Action::GoToNewRoom))
             .unwrap_or_else(|| panic!("width {cols}: {shown}"));
         assert!(button.right() <= cols, "width {cols}");
-        assert!(shown.contains(" Go to"), "width {cols}: {shown}");
+        assert!(shown.contains("Go to"), "width {cols}: {shown}");
         assert_eq!(
             shown.contains("This room"),
             text_shown,
