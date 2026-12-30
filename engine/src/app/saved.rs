@@ -769,7 +769,9 @@ impl App {
                 }
                 return;
             }
-            if self.user_id.is_some() && self.rooms_received {
+            // (One that waits for its text is told without it when no answer comes in time, so
+            // it outlasts a worker.)
+            if self.user_id.is_some() && self.rooms_received && self.worker_live() {
                 // One question for all of them.
                 self.bookmarks.next_request += 1;
                 let request = self.bookmarks.next_request;
@@ -1971,6 +1973,26 @@ mod tests {
         // A click on it opens the list, at a due one.
         clicked(&mut app, "", None);
         assert!(matches!(popup(&app).stage, Stage::List));
+    }
+
+    #[test]
+    fn a_reminder_is_told_without_its_text_where_the_connection_stops() {
+        let (mut app, _terminal, mut commands) = connected();
+        save_with_reminder(&mut app, "$x1", ROOM, 10);
+        later(&mut app, 60);
+        app.saved_tick(TEXT_WAIT);
+        assert_eq!(fetches(&mut commands).len(), 1);
+        app.on_worker_crashed(true);
+        app.saved_tick(TEXT_WAIT);
+        assert!(app.bookmarks.notices.is_empty(), "it waits as long as ever");
+        app.saved_tick(Duration::ZERO);
+        assert_eq!(app.bookmarks.notices.len(), 1);
+
+        // There is nobody to ask now, and nothing to wait for.
+        save_with_reminder(&mut app, "$x2", ROOM, 70);
+        later(&mut app, 120);
+        app.saved_tick(TEXT_WAIT);
+        assert_eq!(app.bookmarks.notices.len(), 2);
     }
 
     #[test]

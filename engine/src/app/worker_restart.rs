@@ -280,7 +280,6 @@ impl App {
         self.keywords.watch = None;
         self.devices.watch = None;
         self.push.reset_session();
-        self.bookmarks.waiting.clear();
         self.grant_restarted();
         self.qr_login_restarted();
 
