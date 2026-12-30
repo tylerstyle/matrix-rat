@@ -3,13 +3,14 @@ use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 
-use super::{Form, Kind, Need, News, Part, Switch, draw_form, fit_lines, share};
+use super::{Form, Kind, Need, News, Part, Switch, broken, draw_form, fit_lines, most_rows, share};
 use crate::app::App;
 use crate::lineedit::LineEdit;
 use crate::theme::Role;
 use crate::ui::field::Field;
 use crate::ui::hit::{HitId, InputTarget};
 use crate::ui::pills::Pill;
+use crate::ui::text_popup::room_for_text;
 
 const GAP: Need = Need {
     kind: Kind::Gap,
@@ -380,6 +381,55 @@ fn news_of_which_nothing_can_be_seen_is_none() {
             assert_eq!(with(news, height), with("", height), "{news:?}, {height}");
         }
     }
+}
+
+/// A window that adapts its words asks for the rows and the columns first.
+#[test]
+fn the_room_that_is_told_is_the_room_there_is() {
+    let long = "word ".repeat(700);
+    for (width, height) in (22..=80).flat_map(|width| (6..=40).map(move |height| (width, height))) {
+        let (.., places) = drawn((width, height), |_| Form {
+            width: 60,
+            title: "",
+            footer: "",
+            parts: vec![Part::Words(vec![(long.clone(), Style::new())])],
+        });
+        let screen = Rect::new(0, 0, width, height);
+        let [at] = places[..] else {
+            panic!("{width}x{height}: {places:?}");
+        };
+        let told = (room_for_text(screen, 60), most_rows(screen));
+        assert_eq!((at.width, at.height), told, "{width}x{height}");
+    }
+}
+
+#[test]
+fn wide_letters_stay_inside_the_window_and_no_rows_are_no_window() {
+    fn wide(typed: &mut LineEdit) -> Form<'_> {
+        let mut form = form(typed);
+        let question = "今日は何を飲みたいですか".repeat(4);
+        form.parts[0] = Part::Words(vec![(question, Style::new())]);
+        form
+    }
+    for size in (22..=60).flat_map(|width| (0..=20).map(move |height| (width, height))) {
+        let (rows, hits, places) = drawn(size, wide);
+        if size.1 < 6 {
+            assert!(hits.is_empty() && places.is_empty(), "{size:?}");
+            continue;
+        }
+        // (The cell after a wide letter is empty: it is of the letter before it.)
+        let edges = |row: &&String| row.trim().starts_with('│');
+        let inside = rows.iter().filter(edges).collect::<Vec<_>>();
+        let whole = |row: &&String| row.trim().ends_with('│');
+        assert!(!inside.is_empty() && inside.iter().all(whole), "{rows:#?}");
+    }
+}
+
+/// They are held together for the wrapping only.
+#[test]
+fn blanks_a_paragraph_begins_with_are_blanks_on_every_line() {
+    let lines = broken("      tea and\u{a0}coffee", 4);
+    assert_eq!(lines, ["    ", " tea", "and ", "coff", "ee"]);
 }
 
 /// A window whose words scroll, with `from` as how far they are.

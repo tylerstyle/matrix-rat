@@ -335,13 +335,10 @@ fn lines_of(text: &[(String, Style)], room: usize) -> Vec<(String, Style)> {
 fn broken(text: &str, room: usize) -> Vec<String> {
     let words = text.trim_start_matches(' ');
     let indent = text.len() - words.len();
-    // As wide as spaces, but none to the wrapping, which drops those.
+    // As wide as spaces, but none to the wrapping, which drops those. Drawn as spaces.
     let held = format!("{}{words}", "\u{a0}".repeat(indent));
-    let mut lines = wrap_at_spaces(&held, room);
-    if let Some(first) = lines.first_mut() {
-        *first = first.replacen('\u{a0}', " ", indent);
-    }
-    lines
+    let lines = wrap_at_spaces(&held, room).into_iter();
+    lines.map(|line| line.replace('\u{a0}', " ")).collect()
 }
 
 /// How many of `lines` have something on them.

@@ -1,5 +1,6 @@
 //! The windows over the app: which one is drawn by whom, and what all of them have: their place in
-//! the middle, the frame, and the hint line, whose `Esc` can be tapped.
+//! the middle, the frame, and the hint line, whose `Esc` can be tapped. Here, too, the button that
+//! pastes, and how a lone button looks.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
