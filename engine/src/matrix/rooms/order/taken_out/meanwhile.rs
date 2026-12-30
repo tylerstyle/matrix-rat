@@ -763,17 +763,21 @@ async fn the_app_hears_that_files_are_not_sent_whatever_becomes_of_their_notes()
             let at_once = tokio::time::timeout(Duration::from_secs(5), handled).await;
             at_once.expect("the worker does not wait");
             are_to_go(&forgets, 1).await;
-            let not_sent = stage.answers(1);
-            let answers = if notes == Notes::Hang {
-                let (answers, took) = by_the_clock("the answer", not_sent).await;
-                assert!(took <= STEP + SPARE, "{elsewhere}: {took:?}");
-                answers
-            } else {
-                not_sent.await
+            let not_sent = async {
+                loop {
+                    let event = stage.events.recv().await.expect("the worker goes on");
+                    if let MatrixEvent::FilesNotSent { send: 1, reason } = event {
+                        return reason;
+                    }
+                }
             };
-            let (send, why) = answers.into_iter().next().unwrap();
-            assert_eq!(send, 1);
-            let why = why.expect("it is not sent");
+            let why = if notes == Notes::Hang {
+                let (why, took) = by_the_clock("the answer", not_sent).await;
+                assert!(took <= STEP + SPARE, "{elsewhere}: {took:?}");
+                why
+            } else {
+                in_time("the answer", not_sent).await
+            };
             let first = said.get_or_insert_with(|| why.clone());
             assert_eq!(why, *first, "{notes:?}");
             drop(held);

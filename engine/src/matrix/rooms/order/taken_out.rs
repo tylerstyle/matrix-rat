@@ -297,6 +297,13 @@ impl Sent {
     /// Del on the file `name`, which the app shows; the worker hears of it, and the app of that.
     async fn takes_out(&mut self, name: &str) {
         self.asks_to_take_out(name).await;
+        let mut is_told = false;
+        while !is_told {
+            let next = tokio::time::timeout(Duration::from_secs(20), self.stage.events.recv());
+            let event = next.await.expect("an answer").expect("the lanes go on");
+            is_told = matches!(event, MatrixEvent::FileTakenOut { .. });
+            self.app_hears(event);
+        }
         self.hears();
     }
 
