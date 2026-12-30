@@ -77,6 +77,18 @@ impl Handed {
         }
     }
 
+    /// Those that the worker has not told of yet.
+    fn on_their_way(&self) -> impl Iterator<Item = &Chosen> {
+        self.files.iter().skip(self.from).flatten()
+    }
+
+    /// Whether one of those before `to`, which are in the send queue, is there without a word of
+    /// the worker on it.
+    fn went_untold(&self, to: usize) -> bool {
+        let mut untold = self.files.iter().take(to).skip(self.from);
+        untold.any(Option::is_some)
+    }
+
     /// The worker reads files of it from the disk.
     fn reads_disk(&self) -> bool {
         on_disk(self.files.iter().flatten())
@@ -240,6 +252,19 @@ impl AttachState {
             .iter()
             .any(|(scope, files)| scope.0 == room_id && !files.is_empty())
             || self.handed.values().any(|handed| handed.scope.0 == room_id)
+    }
+
+    /// The files that are with the worker, each with its conversation, until it says of one that it
+    /// is in the send queue, or not sent, or out.
+    pub(super) fn on_their_way(&self) -> impl Iterator<Item = (&Scope, &Chosen)> {
+        let all = self.handed.values();
+        all.flat_map(|handed| handed.on_their_way().map(|file| (&handed.scope, file)))
+    }
+
+    /// Whether files of `send` are among them.
+    pub(super) fn has_on_their_way(&self, send: u64) -> bool {
+        let handed = self.handed.get(&send);
+        handed.is_some_and(|handed| handed.on_their_way().next().is_some())
     }
 
     /// Whether the files of `send` are with the worker, which has not said yet what became of them.
@@ -1572,6 +1597,7 @@ impl App {
             self.show_big_uploads();
         }
         let Some((count, first)) = refused else {
+            self.queued.went_over(&scope.0);
             // (The user has asked for it to be taken out meanwhile, maybe.)
             self.too_late_to_take_out(send, at);
             // The caption is in the send queue with the first file that went: no draft any more,
@@ -1783,6 +1809,10 @@ impl App {
     /// queue with the first of them: no draft any more.
     pub(super) fn on_files_sent(&mut self, send: u64) {
         if let Some(handed) = self.attach.handed.remove(&send) {
+            // (What it told of before may be counted by now, or at the server.)
+            if handed.went_untold(handed.files.len()) {
+                self.queued.went_over(&handed.scope.0);
+            }
             self.went_as_it_crashed(send, &handed, handed.files.len());
         }
         self.sweep_attachments();
@@ -1808,7 +1838,7 @@ impl App {
     /// (signed out, or the session expired) clears the composer right after. The user is
     /// told how many, to attach them again.
     pub(super) fn on_files_partly_sent(&mut self, send: u64, from: usize, reason: &str) {
-        self.files_partly_back(send, from, |unsent, count| {
+        self.files_partly_back(send, from, from, |unsent, count| {
             if unsent == 1 {
                 format!("{reason}: 1 of {count} files was not sent. Attach it again")
             } else {
@@ -1817,12 +1847,13 @@ impl App {
         });
     }
 
-    /// The files of `send` from `from` on were not sent, those before were. `said` tells of so
-    /// many out of all.
+    /// The files of `send` from `from` on were not sent, those before were; or if `went` is more,
+    /// those before that may be in the send queue. `said` tells of so many out of all.
     pub(super) fn files_partly_back(
         &mut self,
         send: u64,
         from: usize,
+        went: usize,
         said: impl FnOnce(usize, usize) -> String,
     ) {
         // The worker crashes: the crash's rescue gives back the files that were not
@@ -1830,6 +1861,9 @@ impl App {
         if self.worker_crashing
             && let Some(mut handed) = self.attach.handed.remove(&send)
         {
+            if handed.went_untold(went) {
+                self.queued.went_over(&handed.scope.0);
+            }
             self.went_as_it_crashed(send, &handed, from);
             handed.from = from;
             self.attach.handed.insert(send, handed);
@@ -1841,6 +1875,9 @@ impl App {
             return;
         };
         self.big_uploads.told_of(send, None);
+        if handed.went_untold(went) {
+            self.queued.went_over(&handed.scope.0);
+        }
         self.draft_queued(super::drafts::Hand::Files(send));
         let count = handed.files.iter().flatten().count();
         // Not after a logout (the user knows), nor for a room that was left meanwhile.

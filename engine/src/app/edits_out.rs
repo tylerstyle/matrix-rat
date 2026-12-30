@@ -197,6 +197,9 @@ impl App {
     }
 
     pub(super) fn on_edit_queued(&mut self, send: u64) {
+        if let Some(change) = self.edits.out.get(&send) {
+            self.queued.went_over(&change.scope.0);
+        }
         self.edits.queued(send);
     }
 

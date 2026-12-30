@@ -16,8 +16,10 @@ use crate::model::{Message, Room, SendState};
 use crate::time::Instant;
 
 mod leaving;
+mod on_their_way;
 mod words;
 
+use on_their_way::Over;
 use words::Waits;
 
 /// While the question stands it is asked again this long after the last time: what waited may be
@@ -59,6 +61,8 @@ pub(crate) struct Seen {
     said: Queued,
     /// The rooms and threads that have a draft in the store.
     drafts: HashSet<Scope>,
+    /// Where something is in the send queue that it may not have seen there.
+    over: Over,
     /// The account whose session waits for a login again.
     ended: Option<String>,
     /// Not answered yet.
@@ -133,6 +137,11 @@ impl Seen {
         (self.room == rooms.asked()).then_some(self)
     }
 
+    /// Something of the room `room_id`, of which the app has kept count, is in the send queue now.
+    pub(super) fn went_over(&mut self, room_id: &str) {
+        self.over.goes(room_id);
+    }
+
     /// The worker has written that draft, or its deletion, since it said where there are any.
     pub(super) fn draft_is_kept(&mut self, scope: Scope, is_one: bool) {
         match is_one {
@@ -149,6 +158,7 @@ impl App {
         self.queued.room = room;
         self.queued.said = Queued::Unknown;
         self.queued.drafts.clear();
+        self.queued.over.forget();
         self.queued.request = None;
         self.ask_queued();
     }
@@ -163,6 +173,7 @@ impl App {
         self.devices.next_request = request;
         self.queued.request = Some(request);
         self.queued.asked_at = Some(Instant::now());
+        self.queued.over.is_asked();
         let room_id = self.queued.room.clone();
         self.send_matrix(MatrixCmd::AskQueued { request, room_id });
     }
@@ -182,10 +193,12 @@ impl App {
     pub(super) fn on_queued(&mut self, request: Option<u64>, queued: Queued, drafts: Vec<Scope>) {
         if request.is_none() {
             self.queued.room = None;
+            self.queued.over.forget();
         }
         if request.is_none() || request == self.queued.request {
             self.queued.said = queued;
             self.queued.drafts = drafts.into_iter().collect();
+            self.queued.over.is_answered();
             self.queued.request = None;
         }
     }
@@ -209,6 +222,8 @@ impl App {
         }
         let pause = match self.queued.request {
             Some(_) => UNANSWERED,
+            // Nobody knows how much waits until it has looked again.
+            None if self.queued.over.is_new_in(&rooms) => Duration::ZERO,
             None => AGAIN,
         };
         let long_ago = |at: Instant| at.elapsed() >= pause;
@@ -229,10 +244,11 @@ impl App {
             Rooms::All => (self.recording().is_some(), self.reading_files()),
             Rooms::These(rooms) => (rooms.iter().any(|room| self.recording_in(room)), 0),
         };
+        let (voice, files) = self.files_on_their_way(rooms);
         Waits {
             messages: self.unsent_in(rooms),
-            voice: recorded + usize::from(records),
-            files: waiting().count() - recorded + read,
+            voice: recorded + usize::from(records) + voice,
+            files: waiting().count() - recorded + read + files,
             drafts: self.drafts_unsent(rooms),
         }
     }
@@ -257,19 +273,22 @@ impl App {
         all.len()
     }
 
-    /// What waits to be sent, changes to messages and files on their way with it: as the
-    /// worker said, and what the app knows since. (Not what waits in the message box.)
+    /// What waits to be sent, changes to messages with it: as the worker said, and what the app
+    /// knows since. (Not the files that are not in the send queue.)
     #[cfg(test)]
     pub(super) fn unsent(&self) -> Queued {
         self.unsent_in(&Rooms::All)
     }
 
-    /// The messages that wait to be sent in `rooms`, changes to them and files on their way with
-    /// them: as the worker said, and what the app knows since.
+    /// The messages that wait to be sent in `rooms`, and changes to them: as the worker said, and
+    /// what the app knows since. A file is one of them once it is in the send queue.
     fn unsent_in(&self, rooms: &Rooms) -> Queued {
         let waiting = |messages: &[Message]| {
             let mut all = messages.iter();
-            all.any(|one| one.state == SendState::Sending || one.failed_any())
+            // (The stand-in of a file is none: that is counted as a file, or is in the queue.)
+            all.any(|one| {
+                one.local.is_none() && (one.state == SendState::Sending || one.failed_any())
+            })
         };
         let open = self.open_room_id();
         let mut asked = self.rooms.iter().filter(|room| rooms.has(&room.id));
@@ -292,26 +311,14 @@ impl App {
         match said {
             // Not in the queue yet, and in no number. (Nor a change that comes back into the
             // message box.)
-            _ if self.has_unsent(rooms) => Queued::Something(0),
+            _ if self.texts_on_their_way(rooms) => Queued::Something(0),
+            // In the queue since the worker looked.
+            _ if self.queued.over.any_in(rooms) => Queued::Something(0),
             Queued::Something(_) => said,
             _ if here => Queued::Something(0),
             // Of a room that is not open the app has what it saw there last.
             Queued::Unknown if asked.any(|room| waiting(&room.messages)) => Queued::Something(0),
             Queued::Unknown | Queued::Nothing => said,
-        }
-    }
-
-    /// Whether the app has something of these rooms itself that nobody has sent, and that no
-    /// longer waits in the message box.
-    fn has_unsent(&self, rooms: &Rooms) -> bool {
-        match rooms {
-            Rooms::All => {
-                let mut rooms = self.rooms.iter();
-                self.sends_out()
-                    || self.edits.any()
-                    || rooms.any(|room| self.on_its_way_from(&room.id))
-            }
-            Rooms::These(rooms) => rooms.iter().any(|room| self.on_its_way_from(room)),
         }
     }
 }

@@ -162,13 +162,16 @@ impl Stage {
                 };
                 return Some(Reply::Status(status, no.to_string()));
             }
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let next = || NEXT.fetch_add(1, Ordering::Relaxed);
             if is_upload {
-                let taken = json!({ "content_uri": "mxc://localhost/uploaded" });
+                // (Of two files with one address the SDK sends only the first: it keeps what is in
+                // them under that.)
+                let taken = json!({ "content_uri": format!("mxc://localhost/uploaded{}", next()) });
                 return Some(Reply::Json(taken.to_string()));
             }
             if is_message(request) {
-                static NEXT: AtomicUsize = AtomicUsize::new(0);
-                let next = NEXT.fetch_add(1, Ordering::Relaxed);
+                let next = next();
                 now.taken.lock().unwrap().push(request.body.clone());
                 let taken = json!({ "event_id": format!("$sent{next}:localhost") });
                 return Some(Reply::Json(taken.to_string()));
