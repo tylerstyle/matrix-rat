@@ -47,7 +47,7 @@ fn said(app: &mut App, (width, height): (u16, u16)) -> Option<(String, Rect)> {
         }
         _ => None,
     };
-    let window = app.hits.entries().windows(2).filter_map(window).last()?;
+    let window = app.hits.entries().windows(2).rev().find_map(window)?;
     let inside = Rect::new(
         window.x + 2,
         window.y + 1,
