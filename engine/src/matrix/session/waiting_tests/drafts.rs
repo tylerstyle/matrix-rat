@@ -119,11 +119,12 @@ async fn drafts_of_conversations_that_were_not_opened_come_back_after_the_end() 
         let mut alice = Person::starts(&stage.root);
         alice.until("the rooms", has_rooms).await;
         alice.has_drafted(ROOM, BEGUN).await;
+        // (That the server has it is not enough: until its answer is there the text waits in the
+        // send queue, and would come back from there.)
+        stage.turns.answers_late.store(true, Ordering::SeqCst);
         alice.sends().await;
-        // (Until the app hears that it is queued, the text is its draft as well.)
-        alice
-            .until("it to go out", |app| stage.has(BEGUN) && !app.texts_out())
-            .await;
+        alice.until("it to go out", |app| is_sent(app, BEGUN)).await;
+        stage.turns.answers_late.store(false, Ordering::SeqCst);
         alice.is_logged_out(&stage).await;
         alice.logs_in(&stage.server).await;
         alice.has_drafted(OTHER, ELSEWHERE).await;

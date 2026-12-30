@@ -42,6 +42,8 @@ const OTHER: &str = "!other:localhost";
 const WRITTEN: &str = "meet me at eight";
 const AFTER_IT: &str = "written after the login";
 const ROUNDS: usize = 10;
+/// So long a server is silent that answers late ([`Turns::answers_late`]).
+const SILENT: Duration = Duration::from_secs(1);
 
 /// What the server says of the session it has made.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -67,6 +69,9 @@ struct Turns {
     refuses_one: Mutex<Option<u16>>,
     /// The messages it took, in order.
     taken: Mutex<Vec<String>>,
+    /// It takes a message at once and says so only later. Until then the message is in the send
+    /// queue as well: should the session end first, nobody knows that it went.
+    answers_late: AtomicBool,
 }
 
 struct Stage {
@@ -174,8 +179,17 @@ impl Stage {
             if is_message(request) {
                 let next = next();
                 now.taken.lock().unwrap().push(request.body.clone());
-                let taken = json!({ "event_id": format!("$sent{next}:localhost") });
-                return Some(Reply::Json(taken.to_string()));
+                let taken = json!({ "event_id": format!("$sent{next}:localhost") }).to_string();
+                if !now.answers_late.load(Ordering::SeqCst) {
+                    return Some(Reply::Json(taken));
+                }
+                let says_so = Arc::new(tokio::sync::Semaphore::new(0));
+                let later = says_so.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(SILENT).await;
+                    later.add_permits(1);
+                });
+                return Some(Reply::Held(says_so, taken));
             }
             sync(request)
         };
@@ -395,6 +409,14 @@ fn said(app: &App) -> &str {
 fn waits(app: &App) -> bool {
     let mut messages = app.rooms.iter().flat_map(|room| &room.messages);
     messages.any(|message| message.body == WRITTEN && message.state == SendState::Sending)
+}
+
+/// `text` is on the screen as sent, so it is no longer in the send queue; and the app has heard that
+/// it was there, so it is no draft either.
+fn is_sent(app: &App, text: &str) -> bool {
+    let mut messages = app.rooms.iter().flat_map(|room| &room.messages);
+    messages.any(|message| message.body == text && message.state == SendState::Sent)
+        && !app.texts_out()
 }
 
 /// What became of [`WRITTEN`], which waited when the session ended.
