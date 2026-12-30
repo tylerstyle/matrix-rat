@@ -69,9 +69,14 @@ impl App {
     }
 
     /// The worker that was asked for the packs is gone, and with it the answer and the news of
-    /// later changes: the new one is asked.
+    /// later changes: the new one is asked. It is also where a picker was opened while there was
+    /// none.
     pub(super) fn ask_emotes_again(&mut self) {
-        if !std::mem::take(&mut self.emotes.requested) {
+        let picks = matches!(
+            self.modal,
+            Some(Modal::Emoji(_) | Modal::QuickReact(_) | Modal::Stickers(_))
+        );
+        if !std::mem::take(&mut self.emotes.requested) && !picks {
             return;
         }
         self.want_emotes();

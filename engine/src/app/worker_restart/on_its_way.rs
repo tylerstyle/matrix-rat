@@ -388,3 +388,17 @@ fn details_opened_while_there_is_no_connection_say_so() {
     };
     assert!(why.contains("Not connected"), "{why}");
 }
+
+#[test]
+fn emoji_picked_while_there_is_no_connection_have_the_custom_ones_once_there_is() {
+    let mut seat = Seat::new();
+    seat.app.on_worker_crashed(true);
+    seat.app.perform(Action::OpenEmoji);
+    assert!(matches!(seat.app.modal, Some(Modal::Emoji(_))));
+    another_worker(&mut seat);
+    let mut asked = 0;
+    while let Ok(command) = seat.commands.try_recv() {
+        asked += usize::from(matches!(command, MatrixCmd::EnsureEmotePacks { .. }));
+    }
+    assert_eq!(asked, 1);
+}
