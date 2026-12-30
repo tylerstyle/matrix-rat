@@ -261,7 +261,7 @@ It asks once more before it does so, and says what you would lose:
 
 - **"3 messages are not sent yet: logging out drops them."** This counts every room, also one you have not opened, and files,
   stickers and polls too. Go back, and wait until they are out. "Some messages", without a number, may be an edit, a
-  deletion, a reaction or a vote, or something that is just being handed over. If it says that some messages **may** not be sent yet, matrix-rat cannot tell; treat it the same way.
+  deletion, a reaction or a vote, a message that is being forwarded, or something that is just being handed over. If it says that some messages **may** not be sent yet, matrix-rat cannot tell; treat it the same way.
 - **"2 files are not sent yet: logging out drops them."** They are in a message box, in this or another chat, and you have not
   pressed `Enter`. A voice message that you have recorded, or are recording, is named as well. A big file that failed to upload in the
   browser is among "some messages".

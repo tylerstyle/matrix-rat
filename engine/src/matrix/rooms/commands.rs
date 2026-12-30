@@ -447,6 +447,7 @@ impl Timelines {
                         return;
                     }
                 };
+                let on_its_way = self.beside.goes(&to_room_id);
                 let client = self.client.clone();
                 let events = self.events.clone();
                 let budget = self.media.budget_handle();
@@ -473,6 +474,7 @@ impl Timelines {
                 };
                 let panicked = Err("Could not forward that message.".into());
                 self.spawn_action(async move {
+                    let _on_its_way = on_its_way;
                     let forwarded = caught(
                         "rooms::forward_message",
                         (String::new(), panicked),

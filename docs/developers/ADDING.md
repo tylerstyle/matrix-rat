@@ -213,6 +213,9 @@ Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUN
   part that `home` names has no arm for it. The compiler does not see that, and a release goes on
   without the command.
 - `matrix/outbox/sdk_tests/ways.rs`: whether it goes through the send queue, past it, or writes nothing.
+  If it writes, also who knows that it is not sent yet: the questions before a logout and before a room is
+  left say it. Where only the worker knows (`Beside`, a lane's `Answer::alone`), the test in
+  `matrix/rooms/order/alone.rs` wants a line, too.
 - `app/samples.rs`: a sample of the event, for the tests that let the app hear everything a worker can
   say.
 
