@@ -114,7 +114,8 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
     let block = match notice_text {
         Some(text) => {
             let room = usize::from(area.width).saturating_sub(hint_width + 8);
-            let notice = truncate(&crate::text::sanitize_line(text), room);
+            let notice = crate::text::sanitize_line(text);
+            let notice = truncate(App::viewer_notice(&notice, room), room);
             if notice.is_empty() {
                 block
             } else {
