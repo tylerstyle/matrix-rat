@@ -811,6 +811,33 @@ async fn once_nothing_goes_any_more_a_try_a_reaction_and_a_deletion_are_refused(
     assert!(matches!(told[..], [Input::TryAgain(_)]), "{told:?}");
 }
 
+/// A message that waits is taken out of the queue. It may have failed in that very moment, which
+/// stops the queue, so what is behind it is tried without a pause in any case.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_is_taken_back_ends_the_pause_of_its_room() {
+    let mut stage = Stage::new(Refused::Message("first"), 503).await;
+    stage.send("first").await;
+    stage
+        .until(|messages| echo(messages, "first").is_some_and(|m| m.state == SendState::Failed))
+        .await;
+    stage.send("after").await;
+    let messages = stage.until(|messages| held(messages, "after")).await;
+    let session = ByHand::quick();
+    stage.timelines = stage.timelines.with_outbox(session.outbox());
+    stage.delete(transaction(&messages, "after")).await;
+    let told = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let told = session.was_told();
+            if !told.is_empty() {
+                return told;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let told = told.await.expect("nobody was told of it");
+    assert!(matches!(told[..], [Input::TryAgain(_)]), "{told:?}");
+}
+
 /// On the dev homeserver, a send fails for real the same way every time: by permission.
 /// Bob makes a room, invites alice (the worker) and raises the level needed to send
 /// anything (`events_default`) to 50 whenever alice is to fail.

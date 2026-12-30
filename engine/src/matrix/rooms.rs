@@ -673,6 +673,8 @@ impl Timelines {
     /// commands left running, and the unread marks still to be sent. Nothing of the
     /// session goes on after it: a logout clears its stores right after.
     pub async fn stop(&mut self) {
+        // First, while the lanes go on: the app hears of files that are out before all the rest.
+        self.uploads.forgets_no_more().await;
         self.abort_tasks();
         let (uploads, big_uploads) = (&mut self.uploads, &mut self.big_uploads);
         let files = async {

@@ -75,3 +75,83 @@ async fn each_message_that_a_timeline_shows_is_told_of_once() {
     let once: BTreeSet<_> = all.iter().collect();
     assert_eq!(once.len(), all.len(), "{all:?}");
 }
+
+/// The server's copy of a message does not say which number that had in the send queue, and the
+/// timeline forgets it. For a moment longer the app knows no other name for the message, and the
+/// user deletes it right then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_came_back_without_its_number_is_deleted_by_that() {
+    const SENT: &str = "$sent:localhost";
+    let copy = said(ROOM, SENT, fake::ME, THEN, None);
+    let new = json!({ "timeline": { "events": [copy], "limited": false } });
+    let next = json!({ "next_batch": "s2", "rooms": { "join": { ROOM: new } } });
+    let answer = move |request: &fake::Request| {
+        let path = request.path.as_str();
+        if path.contains("/state/m.room.encryption") {
+            let none = json!({ "errcode": "M_NOT_FOUND", "error": "not found" });
+            return Some(fake::Reply::Status(404, none.to_string()));
+        }
+        if path.ends_with("/sync") && request.query.contains("since=") {
+            return Some(fake::Reply::Json(next.to_string()));
+        }
+        let is_sent = path.contains("/send/") || path.contains("/redact/");
+        is_sent.then(|| fake::Reply::Json(json!({ "event_id": SENT }).to_string()))
+    };
+    let rooms = json!({ "join": { ROOM: fake::joined(false, vec![]) } });
+    let server = fake::Server::answering(rooms, Box::new(answer)).await;
+    let client = fake_client_with_cache(&server.url).await;
+    let (mut timelines, mut events, _watches) =
+        live_timelines_of(client.clone(), &LeftRooms::default());
+    timelines.handle(opens()).await;
+    timelines.handle_in_session(says(THEN)).await;
+    let went = async {
+        loop {
+            if let Some(MatrixEvent::MessageWent { number, .. }) = events.recv().await {
+                return number;
+            }
+        }
+    };
+    let went = tokio::time::timeout(Duration::from_secs(20), went).await;
+    let number = went.expect("it goes out");
+    let settings = SyncSettings::default().token("s1");
+    client.sync_once(settings).await.unwrap();
+    let key = crate::matrix::threads::key(ROOM, None);
+    let timeline = timelines.cached(&key).expect("the room is open");
+    let is_there = async {
+        let is_it = |item: &std::sync::Arc<matrix_sdk_ui::timeline::TimelineItem>| {
+            let event = item.as_event();
+            event.is_some_and(|event| event.content().as_message().is_some())
+        };
+        loop {
+            let items = timeline.items().await;
+            let copy = items.iter().find(|item| is_it(item));
+            if let Some(copy) = copy.and_then(|item| item.as_event())
+                && !copy.is_local_echo()
+            {
+                return copy.transaction_id().is_none();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let forgets = tokio::time::timeout(Duration::from_secs(20), is_there).await;
+    assert!(
+        forgets.expect("the copy is there"),
+        "the number is forgotten"
+    );
+
+    let deleted = deletes(ItemRef::Transaction(number));
+    timelines.handle_in_session(deleted).await;
+    let is_deleted = async {
+        let is_it = |request: &fake::Request| request.path.contains("/redact/");
+        while !server.requests().iter().any(is_it) {
+            while let Ok(event) = events.try_recv() {
+                if let MatrixEvent::ActionFailed(why) = event {
+                    panic!("{why}");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let is_deleted = tokio::time::timeout(Duration::from_secs(20), is_deleted).await;
+    is_deleted.expect("the server is to delete it");
+}

@@ -53,3 +53,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         terminal::draw(frame, app, area);
     }
 }
+
+#[cfg(test)]
+mod tests;

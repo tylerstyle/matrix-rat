@@ -323,6 +323,8 @@ impl App {
                 generation: self.generation,
             });
         }
+        // Files on their way to it show at once, as in a room.
+        self.show_big_uploads();
         self.set_focus(Pane::Composer);
     }
 

@@ -304,7 +304,7 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
         MatrixEvent::FileOfSend {
             send: 1,
             at: 0,
-            result: refused(),
+            result: Err("the server said no".into()),
         },
         MatrixEvent::FileTakenOut {
             send: 1,

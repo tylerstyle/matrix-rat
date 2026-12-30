@@ -4,18 +4,28 @@
 //! Changing the text of a message is sending, see [`super::sending`]. Pinning is in
 //! [`crate::matrix::moderation`].
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use anyhow::{Result, anyhow, bail};
+use futures::{StreamExt, pin_mut};
 use matrix_sdk::Room;
 use matrix_sdk::ruma::{EventId, OwnedTransactionId};
 use matrix_sdk_ui::timeline::{
-    EventSendState, EventTimelineItem, SendTarget, Timeline, TimelineEventItemId,
+    self, EventSendState, EventTimelineItem, RedactError, SendTarget, Timeline, TimelineEventItemId,
 };
 
+use super::to_send::Went;
 use super::{NOT_IN_THIS_ROOM, Timelines, is_joined};
 use crate::locks::lock_or_recover;
 use crate::matrix::outbox::Outbox;
 use crate::matrix::{MatrixCmd, SdkResult};
 use crate::model::ItemRef;
+use crate::rt;
+use crate::time::Instant;
+
+/// How long a message that is in the send queue may take to be in the timeline as well.
+const THERE_WITHIN: Duration = Duration::from_secs(2);
 
 impl Timelines {
     /// Reactions, deletions, and trying again or discarding what could not be sent;
@@ -81,45 +91,43 @@ impl Timelines {
             } => {
                 let cache = self.pinned_cache.clone();
                 let (outbox, left) = (self.outbox.clone(), self.left.clone());
+                let went = self.went.clone();
                 let rid = room_id.clone();
                 let clean_reason = reason
                     .as_deref()
                     .map(crate::text::sanitize)
                     .filter(|s| !crate::text::is_blank(s));
-                self.with_active_timeline(
-                    &room_id,
-                    "Could not delete",
-                    move |timeline| async move {
-                        let target = item_id(&item)?;
-                        // The deletion of what is at the server goes through the queue. (What never
-                        // went is just taken out.)
-                        if matches!(item, ItemRef::Event(_)) {
-                            would_go(timeline.room(), &left, &outbox)?;
-                        }
-                        let failed = matches!(item, ItemRef::Transaction(_))
-                            && find_event(&timeline, &target).await.is_some_and(|event| {
-                                matches!(
-                                    event.send_state(),
-                                    Some(EventSendState::SendingFailed { .. })
-                                )
-                            });
-                        timeline
-                            .redact(&target, clean_reason.as_deref())
-                            .await
-                            .sdk()?;
-                        if failed {
-                            // A message that failed with an error taken as passing left the
-                            // room's queue stopped: aborting it only wakes the queue, and what
-                            // was held up behind it would wait for its pause.
-                            tried(&outbox, timeline.room());
-                        }
-                        if let ItemRef::Event(id) = item {
+                // A message that is on its way is in the live timeline alone, also if the user has
+                // just gone to an older part of the room.
+                let is_on_its_way = matches!(item, ItemRef::Transaction(_));
+                let what = "Could not delete";
+                let work = move |timeline: Arc<Timeline>| async move {
+                    let target = item_id(&item)?;
+                    // The deletion of what is at the server goes through the queue. (What never
+                    // went is just taken out.)
+                    if !is_on_its_way {
+                        would_go(timeline.room(), &left, &outbox)?;
+                    }
+                    delete(&timeline, &went, &target, clean_reason.as_deref())
+                        .await
+                        .sdk()?;
+                    match item {
+                        // If it failed with an error taken as passing, the room's queue is
+                        // stopped: taking it out only wakes the queue, and what was held up behind
+                        // it would wait for its pause. (Whether it had failed is not asked: it may
+                        // in the last moment.)
+                        ItemRef::Transaction(_) => tried(&outbox, timeline.room()),
+                        ItemRef::Event(id) => {
                             lock_or_recover(&cache).invalidate_room_event(&rid, &id);
                         }
-                        Ok(())
-                    },
-                )
-                .await;
+                    }
+                    Ok(())
+                };
+                if is_on_its_way {
+                    self.with_timeline(&room_id, what, work).await;
+                } else {
+                    self.with_active_timeline(&room_id, what, work).await;
+                }
             }
             MatrixCmd::Retry { room_id, item } => {
                 let (outbox, left) = (self.outbox.clone(), self.left.clone());
@@ -234,6 +242,50 @@ async fn our_reaction(
         info.send_state,
         Some(EventSendState::SendingFailed { .. })
     ))
+}
+
+/// Deletes `target`. The app may know of a message in the send queue before the timeline does,
+/// which hears of it a moment later: that is waited for, as the user wants it gone. And the app may
+/// call a message by its number there for a moment longer than the timeline does. That forgets it if
+/// what comes back from the server does not say it: then `went` knows which message it was.
+async fn delete(
+    timeline: &Timeline,
+    went: &Went,
+    target: &TimelineEventItemId,
+    reason: Option<&str>,
+) -> Result<(), timeline::Error> {
+    let TimelineEventItemId::TransactionId(number) = target else {
+        return timeline.redact(target, reason).await;
+    };
+    let is_missing = |done: &Result<(), timeline::Error>| {
+        matches!(
+            done,
+            Err(timeline::Error::RedactError(RedactError::ItemNotFound(_)))
+        )
+    };
+    let goes = async || {
+        let done = timeline.redact(target, reason).await;
+        match went.sent_as(number) {
+            Some(sent) if is_missing(&done) => {
+                let sent = TimelineEventItemId::EventId(sent);
+                timeline.redact(&sent, reason).await
+            }
+            _ => done,
+        }
+    };
+    let done = goes().await;
+    if !is_missing(&done) {
+        return done;
+    }
+    let until = Instant::now() + THERE_WITHIN;
+    let (_, news) = timeline.subscribe().await;
+    pin_mut!(news);
+    loop {
+        let done = goes().await;
+        if !is_missing(&done) || !matches!(rt::timeout_at(until, news.next()).await, Ok(Some(_))) {
+            return done;
+        }
+    }
 }
 
 /// The item `id` of `timeline`, local echo or not, if it is there.

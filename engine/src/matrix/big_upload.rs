@@ -398,10 +398,7 @@ impl BigUploads {
     /// The notes of files that waited their turn and now go as a send of files, by the
     /// place of each in the send (`MatrixCmd::SendFiles`'s `noted`).
     pub(super) fn sent_notes(&self, noted: Vec<u64>) -> SentNotes {
-        SentNotes {
-            under_way: self.under_way.clone(),
-            left: Arc::new(std::sync::Mutex::new(noted.into_iter().map(Some).collect())),
-        }
+        SentNotes::of(self.under_way.clone(), noted)
     }
 
     /// For the tests: no note changes while what this gives is held. With it, how often notes
@@ -412,6 +409,13 @@ impl BigUploads {
     ) -> (impl Sized + use<>, Arc<std::sync::atomic::AtomicUsize>) {
         let held = Arc::clone(&self.under_way.noted).lock_owned().await;
         (held, Arc::clone(&self.under_way.forgets))
+    }
+
+    /// For the tests: something panics the next time that notes are to be forgotten.
+    #[cfg(test)]
+    pub(super) fn next_forget_panics(&self) {
+        let panics = &self.under_way.panics;
+        panics.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// After a pause, only `uploads` and those running here stay noted (see

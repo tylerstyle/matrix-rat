@@ -387,8 +387,10 @@ pub enum MatrixCmd {
         /// where the session ends first: what the app said back then would come too late.
         noted: Vec<u64>,
     },
-    /// The user takes the file at `at` out of the [`MatrixCmd::SendFiles`] `send`; answered
-    /// with [`MatrixEvent::FileTakenOut`].
+    /// The user takes the file at `at` out of the [`MatrixCmd::SendFiles`] `send`, also while it is
+    /// read or made ready: until it is written into the send queue. Answered with
+    /// [`MatrixEvent::FileTakenOut`]. In the queue it is a message on its way, for
+    /// [`MatrixCmd::Redact`].
     TakeFileOut {
         send: u64,
         at: usize,

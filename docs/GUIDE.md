@@ -243,8 +243,9 @@ goes nowhere until you pause for two seconds or click. That way it does not end 
 ### When a message does not go out
 
 What you send in a room goes out in the order you sent it, whatever it is: a text behind a picture waits until
-the picture is read. Other rooms do not wait for it. If something takes longer than a second before it is in the
-chat, the lower edge of the message box says so, and why: `2 messages wait: reading holiday.jpg`.
+the picture is read. Other rooms do not wait for it. If something takes longer than a second before it goes out,
+the lower edge of the message box says so, and why: `2 messages wait: reading holiday.jpg`. A file is shown in the
+chat by then, with `◌ sending` behind it.
 
 It does not wait forever. A file that cannot be read any further for 15 seconds, or takes more than 30 seconds to
 be made ready after that, is given back to you. So is an answer or a change if the message it is about does not
@@ -285,8 +286,8 @@ On a `✕`, press `Enter` to try again or `Del` to throw it away. `Del` puts the
 the message box, but not a file, a sticker, a poll or an edit. **Until you have dealt with it, what you
 send after it in that room waits.**
 
-`Del` on a file that is still on its way cancels it. Only while matrix-rat is reading it do you have to wait
-until that is done.
+`Del` on a file that is still on its way cancels it, also while matrix-rat reads it or prepares a picture. In the
+moment in which it is handed over for sending you are told to press it again.
 
 An edit, a deletion or a reaction can fail in the same way, also on somebody else's message. While one waits behind
 something with a `✕`, it says so (`◌ deletion waiting`): you see it already, the others do not.
@@ -385,6 +386,9 @@ The files wait above the message box. Add a caption if you like, then press `Ent
 You can go on writing at once: what you send next goes out after the files, in the
 [order you sent it](#when-a-message-does-not-go-out).
 
+A file that takes longer than a second stands in the chat with `◌ sending`. `Del` on it
+[takes it back](#when-a-message-does-not-go-out).
+
 A file can be as large as your server allows, and up to 100 MiB in the browser. If you close the
 browser page during a large upload, you have to attach the file again. The caption is kept, and the next start
 tells you.
@@ -441,7 +445,8 @@ are not played in the app: save them with `s`, or open them in your system's pla
 ### Recording
 
 `Alt-M`, or a click on 🎤 in the message box, starts, and the same again stops. You can also hold the 🎤 down
-while you speak.
+while you speak. A click on the running time at the bottom of the screen stops, too, in the terminal if that is wider
+than 80 columns.
 
 **Nothing is sent by itself.** The recording waits above the message box. `Alt-L` plays it to you, `Enter`
 sends it, `✕` throws it away. `Esc` while you record throws it away, too.
