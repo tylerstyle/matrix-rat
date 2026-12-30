@@ -6,7 +6,8 @@ use crate::clipboard::TempPicture;
 
 impl AttachState {
     /// Every file that waits in a message box, and those with the worker, which has not said yet
-    /// what became of them.
+    /// what became of them. (What waits behind a big upload is in neither, but that is only in the
+    /// browser, which has no Quit.)
     fn unsent(&self) -> impl Iterator<Item = &Chosen> {
         let handed = self.handed.values();
         let handed = handed.flat_map(|send| send.files.iter().skip(send.from).flatten());
