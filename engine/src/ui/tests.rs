@@ -2001,7 +2001,7 @@ fn tiny_size_modals() -> Vec<Option<crate::modal::Modal>> {
                 unread: true,
                 mine: false,
             }],
-            false,
+            crate::modal::ThreadsLoad::Done,
         ))),
         Some(Modal::ReasonConfirm(
             crate::modal::ReasonConfirmPopup::redact(

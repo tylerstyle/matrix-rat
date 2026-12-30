@@ -1177,7 +1177,7 @@ pub(in crate::app::text_field) fn cases() -> Vec<Case> {
                     "Room".into(),
                     1,
                     vec![thread("$a", "alpha thread"), thread("$b", "beta thread")],
-                    false,
+                    crate::modal::ThreadsLoad::Done,
                 );
                 popup.place.selected = 1;
                 app.modal = Some(Modal::Threads(popup));

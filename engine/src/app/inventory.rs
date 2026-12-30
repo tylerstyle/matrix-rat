@@ -1545,7 +1545,7 @@ pub(super) fn fixtures() -> Vec<Fixture> {
                         unread: false,
                         mine: false,
                     }],
-                    false,
+                    crate::modal::ThreadsLoad::Done,
                 )));
             },
             has_esc_footer: true,

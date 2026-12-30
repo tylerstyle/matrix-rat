@@ -23,7 +23,9 @@ use crate::matrix::{
     SessionList, SessionTrust, StickerItem, SyncStatus, SyncTrouble, UserMatch, UserProfile,
     UserSharedRoom,
 };
-use crate::modal::{IgnoredUsersPopup, Modal, Setting, SettingsMenu, StickerPicker, ThreadsPopup};
+use crate::modal::{
+    IgnoredUsersPopup, Modal, Setting, SettingsMenu, StickerPicker, ThreadsLoad, ThreadsPopup,
+};
 use crate::model::{PinnedMessage, ThreadInfo};
 use crate::palette::{Category, ForwardTarget, Palette, Pick, PickItem};
 use crate::people::UserInfoPopup;
@@ -96,7 +98,8 @@ pub(crate) const LISTS: [List; 15] = [
                 unread: false,
                 mine: false,
             });
-            let popup = ThreadsPopup::new(ROOM.into(), "Rats".into(), 1, threads, false);
+            let popup =
+                ThreadsPopup::new(ROOM.into(), "Rats".into(), 1, threads, ThreadsLoad::Done);
             seat.app.modal = Some(Modal::Threads(popup));
         },
         down: 7,

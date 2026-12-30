@@ -247,7 +247,7 @@ pub(crate) fn every_popup() -> Vec<Modal> {
             unread: true,
             mine: false,
         }],
-        false,
+        crate::modal::ThreadsLoad::Done,
     );
 
     let mut keywords = crate::keywords::KeywordsPopup::new(Some((vec!["secretword".into()], 1)));

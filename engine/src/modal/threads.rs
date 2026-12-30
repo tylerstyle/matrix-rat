@@ -11,7 +11,8 @@ use crate::lists::Place;
 pub enum ThreadsLoad {
     /// A page is on its way.
     Loading,
-    /// There is more; `next` says where it continues.
+    /// There is more: from where `next` says, or without that all of it, from the start. (The
+    /// connection was down, or stopped before the first page was here.)
     More,
     /// All of it is here.
     Done,
@@ -66,14 +67,14 @@ impl ThreadsPopup {
     pub const MAX_THREADS: usize = 500;
     pub const FILTER_MAX_BYTES: usize = 256;
 
-    /// `loading`: the server's list is asked for; without, the threads of the
+    /// `load`: how the server's list begins. [`ThreadsLoad::Done`] where the threads of the
     /// loaded messages are all there is (the demo).
     pub fn new(
         room_id: String,
         room_name: String,
         generation: u64,
         local: Vec<crate::model::ThreadInfo>,
-        loading: bool,
+        load: ThreadsLoad,
     ) -> Self {
         let mut popup = Self {
             room_id,
@@ -85,11 +86,7 @@ impl ThreadsPopup {
             local,
             next: None,
             asked: None,
-            load: if loading {
-                ThreadsLoad::Loading
-            } else {
-                ThreadsLoad::Done
-            },
+            load,
             shown: Vec::new(),
             place: Place::default(),
         };
@@ -98,16 +95,12 @@ impl ThreadsPopup {
     }
 
     /// Starts the listing over (for "only mine" switched on or off), as `generation`.
-    pub fn restart(&mut self, generation: u64, loading: bool) {
+    pub fn restart(&mut self, generation: u64, load: ThreadsLoad) {
         self.generation = generation;
         self.listed.clear();
         self.next = None;
         self.asked = None;
-        self.load = if loading {
-            ThreadsLoad::Loading
-        } else {
-            ThreadsLoad::Done
-        };
+        self.load = load;
         self.place.restart();
         self.refresh();
     }
@@ -164,9 +157,19 @@ impl ThreadsPopup {
         self.refresh();
     }
 
+    /// The page on its way does not come, because the connection stopped: it can be asked for
+    /// again.
+    pub fn stop_waiting(&mut self) {
+        if self.load == ThreadsLoad::Loading {
+            self.load = ThreadsLoad::More;
+            self.asked = None;
+            self.refresh();
+        }
+    }
+
     /// Works out what the list shows, keeping the selection on its thread. Threads
     /// of the loaded messages that the server did not list are added once its list
-    /// is complete, or when it has none.
+    /// is complete, or when it has none, and stand alone until it could be asked for that.
     pub fn refresh(&mut self) {
         let keep = self.thread_at(self.place.selected).map(|t| t.root.clone());
         let words: Vec<String> = self
@@ -179,9 +182,13 @@ impl ThreadsPopup {
             let hay = format!("{} {}", thread.sender, thread.text).to_lowercase();
             words.iter().all(|word| hay.contains(word.as_str()))
         };
-        let complete = matches!(self.load, ThreadsLoad::Done | ThreadsLoad::Failed);
+        let with_extra = match self.load {
+            ThreadsLoad::Done | ThreadsLoad::Failed => true,
+            ThreadsLoad::More => self.next.is_none(),
+            ThreadsLoad::Loading => false,
+        };
         let extra = self.local.iter().filter(|thread| {
-            complete
+            with_extra
                 && (!self.mine || thread.mine)
                 && !self.listed.iter().any(|known| known.root == thread.root)
         });

@@ -2,13 +2,13 @@
 //! or more to it than being asked again: `every_request` goes through all of them.
 
 use super::super::needs::{SELECTED, Seat};
-use super::every_request::restart;
+use super::every_request::{another_worker, restart};
 use crate::action::{Action, Pane};
 use crate::app::tests::type_text;
 use crate::details::{EditHistoryState, SourceState};
 use crate::gallery::Walk;
 use crate::manage::{Click, Stage};
-use crate::matrix::{DirectoryPage, MatrixCmd, MatrixEvent, PublicRoom};
+use crate::matrix::{DirectoryPage, MatrixCmd, MatrixEvent, PublicRoom, ThreadPage};
 use crate::modal::Modal;
 
 /// Longer than any search waits for the next letter.
@@ -164,4 +164,65 @@ fn a_list_of_rooms_that_goes_on_is_asked_for_again() {
     seat.app.on_matrix(page(true));
     restart(&mut seat);
     assert_eq!(searched(&mut seat), [""]);
+}
+
+/// From where the worker was asked for threads since the last call.
+fn threads_asked(seat: &mut Seat) -> Vec<Option<String>> {
+    let mut pages = Vec::new();
+    while let Ok(command) = seat.commands.try_recv() {
+        if let MatrixCmd::ListThreads { from, .. } = command {
+            pages.push(from);
+        }
+    }
+    pages
+}
+
+#[test]
+fn the_first_page_of_threads_is_asked_for_again() {
+    let mut seat = Seat::new();
+    seat.app.perform(Action::OpenThreads);
+    assert_eq!(threads_asked(&mut seat), [None]);
+
+    seat.app.on_worker_crashed(true);
+    seat.seen();
+    assert!(!seat.text().contains("Loading"), "{}", seat.text());
+    another_worker(&mut seat);
+    assert_eq!(threads_asked(&mut seat), [None]);
+}
+
+#[test]
+fn the_next_page_of_threads_is_asked_for_again() {
+    let mut seat = Seat::new();
+    seat.app.perform(Action::OpenThreads);
+    let Some(Modal::Threads(popup)) = &seat.app.modal else {
+        panic!("no threads");
+    };
+    let page = ThreadPage {
+        room_id: popup.room_id.clone(),
+        generation: popup.generation,
+        threads: Vec::new(),
+        next: Some("older".into()),
+    };
+    seat.app.on_matrix(MatrixEvent::Threads(page));
+    seat.app.load_more_threads();
+    let older = [Some("older".to_owned())];
+    assert_eq!(threads_asked(&mut seat)[1..], older);
+    restart(&mut seat);
+    assert_eq!(threads_asked(&mut seat), older);
+}
+
+/// The room can have threads that the loaded messages do not know of.
+#[test]
+fn the_threads_opened_while_there_is_no_connection_are_asked_for_once_there_is() {
+    let mut seat = Seat::new();
+    seat.app.on_worker_crashed(true);
+    seat.app.perform(Action::OpenThreads);
+    seat.seen();
+    assert!(
+        !seat.text().contains("No threads in this room"),
+        "{}",
+        seat.text()
+    );
+    another_worker(&mut seat);
+    assert_eq!(threads_asked(&mut seat), [None]);
 }

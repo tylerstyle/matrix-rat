@@ -83,6 +83,11 @@ fn asked(seat: &mut Seat) -> BTreeSet<String> {
 /// The worker crashes, and another one takes its place and has logged in.
 pub(super) fn restart(seat: &mut Seat) {
     seat.app.on_worker_crashed(true);
+    another_worker(seat);
+}
+
+/// Another worker takes the place of the one that is gone, and has logged in.
+pub(super) fn another_worker(seat: &mut Seat) {
     let (handle, commands) = MatrixHandle::for_test();
     seat.commands = commands;
     seat.app.attach_worker(handle);

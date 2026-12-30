@@ -1939,8 +1939,13 @@ fn offline_guards_prevent_stuck_archive_threads_transcript_members_and_recovery_
     assert!(!app.collect.has_archive());
 
     // 2. Thread list load_more while disconnected stays More (not stuck Loading).
-    let mut threads_popup =
-        ThreadsPopup::new("!a:x".to_owned(), "Room A".to_owned(), 1, Vec::new(), false);
+    let mut threads_popup = ThreadsPopup::new(
+        "!a:x".to_owned(),
+        "Room A".to_owned(),
+        1,
+        Vec::new(),
+        ThreadsLoad::Done,
+    );
     threads_popup.add_page(Vec::new(), Some("tok2".to_owned()));
     assert_eq!(threads_popup.load, ThreadsLoad::More);
     app.open_modal(Modal::Threads(threads_popup));

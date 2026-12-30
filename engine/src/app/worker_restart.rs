@@ -345,12 +345,7 @@ impl App {
                     popup.loading = false;
                 }
                 Modal::Details(popup) => popup.stop_waiting(),
-                Modal::Threads(popup) => {
-                    if popup.load == crate::modal::ThreadsLoad::Loading {
-                        popup.load = crate::modal::ThreadsLoad::More;
-                        popup.asked = None;
-                    }
-                }
+                Modal::Threads(popup) => popup.stop_waiting(),
                 Modal::GlobalSearch(search) => search.stop_waiting(),
                 Modal::Stickers(popup) => {
                     popup.loading = false;
@@ -468,6 +463,7 @@ impl App {
             }
             Some(Modal::Doctor(_)) => self.measure_again(),
             Some(Modal::GlobalSearch(_)) => self.search_messages_again(),
+            Some(Modal::Threads(_)) => self.threads_again(),
             _ => {}
         }
         if let Some((user_id, room_id)) = user_info_args {
