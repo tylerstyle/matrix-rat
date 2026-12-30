@@ -36,7 +36,7 @@ pub(crate) const FALLBACK_CONCURRENT_DECODES: usize = 1;
 pub const UNRESIZED_FALLBACK_MAX_PIXELS: u64 = 12_000_000;
 
 /// Timeout bounding a single `createImageBitmap` decode or canvas-rescale step so a hung
-/// browser promise cannot hold [`FallbackGate`] or [`AvatarDownscaleQueue`] for the rest
+/// browser promise cannot hold `FallbackGate` or `AvatarDownscaleQueue` for the rest
 /// of the session (`L1`, `images N2`).
 pub const FALLBACK_DECODE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -92,7 +92,7 @@ pub const fn browser_anim_file_limit(coarse: bool) -> u64 {
     }
 }
 
-/// Returns `(max_blobs, max_bytes)` for [`AnimBlobCache`] on desktop or touch/coarse screens.
+/// Returns `(max_blobs, max_bytes)` for `AnimBlobCache` on desktop or touch/coarse screens.
 pub const fn anim_cache_limits(coarse: bool) -> (usize, usize) {
     if coarse {
         (MAX_ANIM_BLOBS_TOUCH, MAX_ANIM_BYTES_TOUCH)

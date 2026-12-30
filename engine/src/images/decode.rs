@@ -434,13 +434,14 @@ fn decode_with_limits_within(
     })
 }
 
-/// Decodes a room picture and makes it a small square, cut from the middle.
+/// [`decode_avatar_within`], without a deadline.
 #[cfg(any(test, feature = "fuzzing"))]
 pub fn decode_avatar(bytes: &[u8]) -> Result<Decoded, String> {
     decode_avatar_within(bytes, None)
 }
 
-/// [`decode_avatar`], stopping early once `deadline` has passed.
+/// Decodes a room picture and makes it a small square, cut from the middle.
+/// Stops early once `deadline` has passed.
 #[cfg(any(not(target_family = "wasm"), test))]
 pub fn decode_avatar_within(bytes: &[u8], deadline: Option<Instant>) -> Result<Decoded, String> {
     // Larger than it is kept at, to leave enough of a non-square one for cutting.

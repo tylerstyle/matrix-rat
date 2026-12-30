@@ -3,11 +3,11 @@
 //!
 //! An agent's file (`mcp --send-dir`) comes from the folders that the user named when
 //! the program started, and from nowhere else ([`Folders::take`]). They are opened once
-//! (see [`folder`](super::folder)); a path is looked at as a text first, and then opened
+//! (see [`folder`]); a path is looked at as a text first, and then opened
 //! below the open folder. No link is followed, nothing leads up, and nothing hidden is
 //! sent: a name that begins with a dot is where programs keep keys and settings.
 //!
-//! The file of somebody who types the command ([`file`]) is the one that is named, in
+//! The file of somebody who types the command ([`file()`]) is the one that is named, in
 //! whatever folder; all else is the same.
 //!
 //! A file with more than one hard link counts as being in the folder: nothing about it

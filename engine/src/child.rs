@@ -10,7 +10,7 @@
 //!   is killed with all it started, always waited for, and never outlives the app.
 //! - [`holds`]: it stops with the app (Ctrl-Z) and goes on with it, and that while does
 //!   not count against its time.
-//! - [`run`]: most of them are given something, write an answer and end. That is one
+//! - [`run()`]: most of them are given something, write an answer and end. That is one
 //!   function: feeding, reading within a limit, waiting, and leaving nothing behind.
 //!
 //! The player ([`crate::audio`]), the recorder ([`crate::audio::record`]) and the

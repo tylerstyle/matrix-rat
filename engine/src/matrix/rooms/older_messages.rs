@@ -187,9 +187,9 @@ pub(super) fn forward_answer(
 }
 
 /// Identifies the earliest real timeline event visible before a live back-page started,
-/// so [`forward`] can tell when that page's own events have actually reached the timeline
-/// stream (rather than releasing `Paginated` on an unrelated `PushBack`, receipt, or
-/// virtual `TimelineStart` item).
+/// so [`forward`](super::forward_changes::forward) can tell when that page's own events have
+/// actually reached the timeline stream (rather than releasing `Paginated` on an unrelated
+/// `PushBack`, receipt, or virtual `TimelineStart` item).
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct PageEffectFence {
     pub(super) before_first_event: Option<String>,

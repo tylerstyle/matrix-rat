@@ -3,7 +3,7 @@
 //!
 //! The names and the rules are here. The folders the user's environment points to
 //! (`HOME`, `user-dirs.dirs`) are found in [`home`]; the files are written in
-//! [`write`].
+//! [`write`](mod@write).
 
 mod content;
 #[cfg(not(target_family = "wasm"))]

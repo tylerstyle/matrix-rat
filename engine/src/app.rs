@@ -214,10 +214,12 @@ pub struct App {
     /// User dismissed the crash-note status pill for this session while keeping the note file.
     pub(crate) crash_pill_hidden: bool,
     /// The worker could not save the session's refreshed tokens and tries again: said in
-    /// the status line until a save works ([`MatrixEvent::SessionSaved`]).
+    /// the status line until a save works
+    /// ([`MatrixEvent::SessionSaved`](crate::matrix::MatrixEvent::SessionSaved)).
     pub(crate) session_unsaved: bool,
     /// How many stores set aside at earlier logins of this account are kept here: a
-    /// logout deletes them, and its confirmation says so ([`MatrixEvent::EarlierStores`]).
+    /// logout deletes them, and its confirmation says so
+    /// ([`MatrixEvent::EarlierStores`](crate::matrix::MatrixEvent::EarlierStores)).
     pub(crate) earlier_stores: usize,
     /// True when `crash_note` came from a worker crash during this run (rather than a prior run).
     pub(crate) crash_note_this_run: bool,
@@ -491,7 +493,7 @@ pub struct App {
     pub(crate) toast: Option<(String, Instant)>,
     /// Set by `ui::status::draw` when the current toast was rendered truncated with `…`
     /// (and is therefore tappable for the full text), extending its lifetime to
-    /// [`TOAST_LONG_TIME`].
+    /// [`TOAST_LONG_TIME`](status::TOAST_LONG_TIME).
     pub(crate) toast_truncated: bool,
     pub(crate) toast_room: Option<(String, Instant)>,
     /// Said as a toast while the user was typing or in another window, and to be said again

@@ -355,11 +355,11 @@ impl App {
         self.keymap.lookup(self.focus_context(), key)
     }
 
-    /// Whether this key has a meaning in the current screen on [`self.platform`], so the
+    /// Whether this key has a meaning in the current screen on [`Self::platform()`], so the
     /// browser shell should call `preventDefault` and hand it to [`Self::on_event`]
     /// instead of leaving it to the browser (docs/developers/WEB-PHASE-2.md §2, "Keys and mouse").
     ///
-    /// Actions hidden on [`self.platform`] (such as `SearchEverywhere` on `Ctrl-G`,
+    /// Actions hidden on [`Self::platform()`] (such as `SearchEverywhere` on `Ctrl-G`,
     /// `Quit` on `Ctrl-Q`, `Suspend` on `Ctrl-Z` in the browser) return `false`.
     pub fn binds(&self, key: KeyEvent) -> bool {
         let (code, mods) = keymap::normalize(key);

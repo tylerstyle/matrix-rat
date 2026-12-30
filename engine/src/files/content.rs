@@ -79,7 +79,7 @@ impl std::fmt::Debug for Content {
 /// A downloaded file that lies outside the app's memory. Made only of one that came whole
 /// and, if it was encrypted, whose check sum fitted ([`Checked`]). Clones are the same
 /// file; it is let go of when the last one goes, or with the login
-/// ([`let_go_of_held_downloads`]).
+/// (`let_go_of_held_downloads`).
 #[derive(Clone)]
 pub struct HeldDownload(Arc<Held>);
 
@@ -159,7 +159,7 @@ pub fn let_go_of_held_downloads() {
 /// The files outside, by the numbers [`HeldDownload`]s name them with.
 struct Registry<T> {
     /// The number of the next one. A number is never given again, not after
-    /// [`Self::take_all`] either: a name that is still about then must not let go of a
+    /// `take_all` either: a name that is still about then must not let go of a
     /// later login's file.
     next: u64,
     files: BTreeMap<u64, T>,

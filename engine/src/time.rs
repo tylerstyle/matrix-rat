@@ -7,7 +7,7 @@
 //! or `std::time::SystemTime`; `Duration` is the same everywhere and stays in `std::time`.
 //!
 //! The tests and the fuzzers are built with an `Instant` of our own around `std`'s
-//! ([`given`]): it is the same clock, unless a run asks for one that it moves on itself.
+//! (`given`): it is the same clock, unless a run asks for one that it moves on itself.
 
 #[cfg(all(not(target_family = "wasm"), not(any(test, feature = "fuzzing"))))]
 pub use std::time::Instant;

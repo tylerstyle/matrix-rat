@@ -107,7 +107,7 @@ impl Segment {
 pub struct Emote {
     /// Its picture: a checked `mxc://` address.
     pub url: String,
-    /// Whether [`wrap`] keeps two cells for its picture instead of showing its name.
+    /// Whether [`wrap()`] keeps two cells for its picture instead of showing its name.
     /// Decided by whoever lays the message out: the picture has to be there to draw.
     pub picture: bool,
 }
