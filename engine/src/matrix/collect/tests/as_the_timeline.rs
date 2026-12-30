@@ -1,5 +1,5 @@
-//! Against a homeserver (`--ignored`): an archive put together from the events alone is, byte for byte,
-//! the one that the SDK's own timeline would give. And how long one of 5,000 messages takes.
+//! Against a homeserver (`--ignored`): an archive put together from the events alone is, byte for
+//! byte, the one that the SDK's own timeline would give. And how long one of 5,000 messages takes.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

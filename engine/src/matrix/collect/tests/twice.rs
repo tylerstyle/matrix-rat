@@ -1,4 +1,5 @@
-//! Events that the SDK's timeline holds twice: each counts once, and the copy that can be read is kept.
+//! Events that the SDK's timeline holds twice: each counts once, and the copy that can be read is
+//! kept.
 
 use matrix_sdk_ui::eyeball_im::Vector;
 

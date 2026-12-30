@@ -835,7 +835,7 @@ async fn a_big_upload_is_noted_under_a_clean_name_before_it_starts() {
 /// small file can be up and its message sent between two looks at the room, and
 /// the interface is only shown the room as it is at each look.)
 #[tokio::test(flavor = "multi_thread")]
-pub(super) async fn a_file_on_its_way_shows_as_being_sent_with_how_much_has_gone() {
+async fn a_file_on_its_way_shows_as_being_sent_with_how_much_has_gone() {
     use crate::matrix::left::LeftRooms;
     use crate::matrix::spaces::fake;
     use crate::matrix::{MatrixCmd, MatrixEvent};

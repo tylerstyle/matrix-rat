@@ -1,5 +1,5 @@
-//! Against a homeserver (`--ignored`): an archive of messages whose keys are not here yet. They come
-//! from the backup, from another device, or not at all, and then nobody waits long.
+//! Against a homeserver (`--ignored`): an archive of messages whose keys are not here yet. They
+//! come from the backup, from another device, or not at all, and then nobody waits long.
 
 use std::time::Duration;
 

@@ -1,5 +1,6 @@
-//! Roles, removals and permissions against a homeserver, set by one or by two administrators at once:
-//! what the room info says right after a step, and that nobody gets rights back that were taken.
+//! Roles, removals and permissions against a homeserver, set by one or by two administrators at
+//! once: what the room info says right after a step, and that nobody gets rights back that were
+//! taken.
 
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;

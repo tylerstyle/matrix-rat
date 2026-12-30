@@ -175,7 +175,7 @@ impl Media {
 }
 
 /// Bounded download (streaming + in-place decrypt + shared browser byte budget) for
-/// cross-boundary media forwarding (`matrix::moderation::forward_media_reupload`).
+/// cross-boundary media forwarding (`matrix::moderation::forward::forward_media_reupload`).
 ///
 /// When `max_bytes` is `Some(cap)` (browser), enforces `cap` and acquires the shared
 /// `ByteBudget`. When `None` (native terminal), keeps native forwards unbounded (never

@@ -1,6 +1,6 @@
-//! The pinned messages of a room: pinning one and taking it back, and the list of them. An event that is
-//! not loaded is asked of the server once and kept for the session ([`PinnedCache`]); the saved
-//! messages of all rooms are summed up the same way ([`summarize_event`]).
+//! The pinned messages of a room: pinning one and taking it back, and the list of them. An event
+//! that is not loaded is asked of the server once and kept for the session ([`PinnedCache`]); the
+//! saved messages of all rooms are summed up the same way ([`summarize_event`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};

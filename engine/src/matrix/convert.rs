@@ -10,8 +10,8 @@
 //! | `deleted.rs` | who deleted a message, and why |
 //!
 //! Here: one message of one item ([`event_message`]) with what only an open chat knows of it (sent
-//! or not, a doubt about its sender), the names of people, days and times, and the line that the room
-//! list shows ([`preview`]).
+//! or not, a doubt about its sender), the names of people, days and times, and the line that the
+//! room list shows ([`preview`]).
 
 mod deleted;
 mod media;

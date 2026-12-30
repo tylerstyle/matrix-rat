@@ -1,5 +1,5 @@
-//! Events that a timeline of the SDK holds twice: each is shown once. A safety net below the SDK's own
-//! fixes, which says in the log when it caught something.
+//! Events that a timeline of the SDK holds twice: each is shown once. A safety net below the SDK's
+//! own fixes, which says in the log when it caught something.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};

@@ -1,6 +1,6 @@
-//! Sending a message on to another room, as a copy that stands alone. A file is fetched and uploaded
-//! again only where one of the two rooms is encrypted and the other is not; what that may take in time
-//! and memory is bounded here.
+//! Sending a message on to another room, as a copy that stands alone. A file is fetched and
+//! uploaded again only where one of the two rooms is encrypted and the other is not; what that may
+//! take in time and memory is bounded here.
 
 use std::time::Duration;
 

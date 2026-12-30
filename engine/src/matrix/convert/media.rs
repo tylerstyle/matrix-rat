@@ -1,6 +1,6 @@
-//! What a message carries besides words: pictures, stickers, sounds, videos, files and places. All of
-//! it is as its sender states it, so names, types, sizes and lengths are cleaned and bounded here.
-//! The files themselves are loaded in `matrix/media.rs`.
+//! What a message carries besides words: pictures, stickers, sounds, videos, files and places. All
+//! of it is as its sender states it, so names, types, sizes and lengths are cleaned and bounded
+//! here. The files themselves are loaded in `matrix/media.rs`.
 
 use matrix_sdk::ruma::UInt;
 use matrix_sdk::ruma::events::AnySyncTimelineEvent;

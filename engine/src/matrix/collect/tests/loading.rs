@@ -1,5 +1,5 @@
-//! Asking a timeline for older messages, page by page, with a made-up timeline: when a page has come,
-//! how large the next one is, and where it ends.
+//! Asking a timeline for older messages, page by page, with a made-up timeline: when a page has
+//! come, how large the next one is, and where it ends.
 
 use std::sync::Arc;
 use std::time::Duration;

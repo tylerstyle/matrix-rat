@@ -1,5 +1,5 @@
-//! A room is opened and closed: beside the worker's loop, not for a room that was left, and what ends
-//! with it. Also what happens when the task of a room fails, or the session ends.
+//! A room is opened and closed: beside the worker's loop, not for a room that was left, and what
+//! ends with it. Also what happens when the task of a room fails, or the session ends.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

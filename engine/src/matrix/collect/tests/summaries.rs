@@ -1,5 +1,5 @@
-//! What is unread, and the last messages asked for (`/catchup N`): which ones are taken, how many, and
-//! with which names.
+//! What is unread, and the last messages asked for (`/catchup N`): which ones are taken, how many,
+//! and with which names.
 
 use super::{ban_and_member, line, namesakes};
 use crate::collect::tests::said;

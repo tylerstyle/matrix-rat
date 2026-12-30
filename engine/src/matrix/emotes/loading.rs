@@ -1,5 +1,5 @@
-//! Loading the packs: the account's own, those of the open room and its spaces, and those switched on
-//! everywhere, from the SDK and, for what it does not read, from the events themselves.
+//! Loading the packs: the account's own, those of the open room and its spaces, and those switched
+//! on everywhere, from the SDK and, for what it does not read, from the events themselves.
 
 use std::collections::HashSet;
 use std::sync::Mutex;

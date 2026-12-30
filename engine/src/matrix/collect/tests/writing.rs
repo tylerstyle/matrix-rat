@@ -1,5 +1,5 @@
-//! Writing an archive, into a file or into memory: its words, the days and names in it, its limits, and
-//! that nothing is left of one that was given up.
+//! Writing an archive, into a file or into memory: its words, the days and names in it, its limits,
+//! and that nothing is left of one that was given up.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -668,7 +668,7 @@ five
 /// first page and the room's event cache is empty, `archive_at` returns an error and
 /// leaves ZERO files in the target directory.
 #[tokio::test]
-pub(super) async fn first_page_failure_empty_cache_through_archive_at_leaves_no_file() {
+async fn first_page_failure_empty_cache_through_archive_at_leaves_no_file() {
     use matrix_sdk::authentication::matrix::MatrixSession;
     use matrix_sdk::config::SyncSettings;
     use matrix_sdk::ruma::{device_id, room_id, user_id};

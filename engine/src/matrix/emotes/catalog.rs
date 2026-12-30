@@ -1,5 +1,5 @@
-//! The packs as the interface has them: which emoji and stickers there are, each shortcode once, and
-//! in what order the packs stand.
+//! The packs as the interface has them: which emoji and stickers there are, each shortcode once,
+//! and in what order the packs stand.
 
 use std::collections::HashSet;
 use std::fmt;

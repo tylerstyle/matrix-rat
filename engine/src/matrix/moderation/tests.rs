@@ -1,5 +1,6 @@
-//! Against a homeserver (`MATRIX_RAT_TEST_HOMESERVER`), with alice's worker and bob: pinning, forwarding
-//! and deleting. They are ignored unless asked for. Without a server: `pinned/tests.rs`, `forward/tests.rs`.
+//! Against a homeserver (`MATRIX_RAT_TEST_HOMESERVER`), with alice's worker and bob: pinning,
+//! forwarding and deleting. They are ignored unless asked for. Without a server: `pinned/tests.rs`,
+//! `forward/tests.rs`.
 
 mod roles;
 

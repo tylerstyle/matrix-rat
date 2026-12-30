@@ -1,5 +1,5 @@
-//! A poll with its votes, as the chat shows it. Somebody else made it: long texts and too many answers
-//! are cut. Sending polls and votes is in `matrix/rooms/polls.rs`.
+//! A poll with its votes, as the chat shows it. Somebody else made it: long texts and too many
+//! answers are cut. Sending polls and votes is in `matrix/rooms/polls.rs`.
 
 use std::collections::{HashMap, HashSet};
 

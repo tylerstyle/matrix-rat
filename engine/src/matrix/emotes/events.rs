@@ -1,6 +1,6 @@
 //! What the events about packs say. Anybody can have written them: names, shortcodes, addresses and
-//! types are checked and cleaned here, and what is too much is cut. The two ways to read a pack, from
-//! the SDK's type and from the event as it is, give the same.
+//! types are checked and cleaned here, and what is too much is cut. The two ways to read a pack,
+//! from the SDK's type and from the event as it is, give the same.
 
 use matrix_sdk::ruma::{MxcUri, RoomId};
 use matrix_sdk_ui::image_packs::ImagePack;

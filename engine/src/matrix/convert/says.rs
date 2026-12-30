@@ -1,6 +1,6 @@
-//! What an event says, put into a message in words: a text, a sticker, who joined or left, a new room
-//! name. The chat has it from the SDK's timeline, the archive and the gallery from the event alone;
-//! both come through [`say`].
+//! What an event says, put into a message in words: a text, a sticker, who joined or left, a new
+//! room name. The chat has it from the SDK's timeline, the archive and the gallery from the event
+//! alone; both come through [`say`].
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -44,13 +44,13 @@ fn bounded_html_with_limit(formatted: Option<&FormattedBody>, max_bytes: usize) 
 }
 
 /// What an event says, as far as a message shows it. The chat has it from an item of the
-/// SDK's timeline ([`event_message`]); the archive, the gallery and an agent's older
+/// SDK's timeline ([`super::event_message`]); the archive, the gallery and an agent's older
 /// messages have it from the event alone, without a timeline (`collect::archive`).
 ///
 /// What only an open chat knows is not in here: whether and how a message of ours was sent
-/// and a doubt about the sender (judged by keys as they are now), which [`event_message`]
-/// puts into the message, and what became of a request to verify, which the open room adds
-/// once it is known (`asked::Requests`).
+/// and a doubt about the sender (judged by keys as they are now), which
+/// [`super::event_message`] puts into the message, and what became of a request to verify,
+/// which the open room adds once it is known (`asked::Requests`).
 pub(in crate::matrix) enum Says<'a> {
     Message {
         /// After an edit, what the edit says; so are the `mentions`.
