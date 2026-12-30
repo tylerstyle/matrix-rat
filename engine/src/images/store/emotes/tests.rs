@@ -598,6 +598,29 @@ fn a_custom_emoji_the_page_could_not_show_is_laid_out_again_when_its_pause_is_ov
     assert_ne!(store.emote_rev(), with_its_name);
 }
 
+/// A list that is open over the messages draws it before the tick that would have ended the pause.
+#[test]
+fn a_custom_emoji_drawn_elsewhere_at_the_end_of_its_pause_is_laid_out_again_too() {
+    let url = "mxc://example.org/blob";
+    let mut store = ImageStore::new(Graphics::halfblocks());
+    store.set_platform(Platform::Browser);
+    store.begin_frame();
+    store.request_emotes([url]);
+    store.on_emote_bytes(url, vec![1; 8], "image/png", (64, 64));
+    let (id, ..) = store.emote_image(url).unwrap();
+    store.on_browser_avatar_failed(id);
+    let with_its_name = store.emote_rev();
+    let place = Rect::new(4, 2, 2, 1);
+    assert!(!store.place_emote(url, place, false));
+    assert_eq!(store.emote_rev(), with_its_name);
+
+    store.avatar_retries.get_mut(&id).unwrap().retry_at = Some(Instant::now());
+    assert!(store.place_emote(url, place, false));
+    assert!(!store.tick(), "the pause ended already");
+    assert!(store.emote_ready(url));
+    assert_ne!(store.emote_rev(), with_its_name);
+}
+
 /// Scrolled back to, above it a line with one that was never seen.
 #[test]
 fn a_custom_emoji_on_screen_does_not_make_room_for_a_new_one_named_before_it() {
