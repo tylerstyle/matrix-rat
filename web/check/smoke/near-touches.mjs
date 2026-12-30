@@ -35,6 +35,15 @@ export async function nearTheTextField() {
       focused: document.activeElement === f, blurs: window.__blurs };
   })()`);
 
+  // Chrome on Android tints what is pressed and listens for the mouse: for the grid that would be the
+  // whole screen (web/style.css). A browser without a screen does not paint it, so the colour is asked for.
+  const tints = await page.eval(`(() => {
+    const cell = ${GRID}.children[9].children[9];
+    return [document.getElementById("term"), cell].map((el) => getComputedStyle(el).webkitTapHighlightColor);
+  })()`);
+  ok("a finger that presses the grid does not tint it",
+    tints.every((tint) => tint === "rgba(0, 0, 0, 0)"), tints.join(" and "));
+
   const box = await page.find("3 Message");
   await page.tap(geo.term.left + geo.columns * 0.5 * geo.cellW, box[1] + geo.cellH, 1);
   await until(async () => (await field()).focused);

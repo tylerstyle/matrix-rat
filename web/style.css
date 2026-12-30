@@ -204,6 +204,9 @@ body.mr-stopped {
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
+  /* Chrome on Android tints what a finger presses, if it listens for the mouse, as the grid does
+     (listen/pointers.rs). That would be the whole screen. */
+  -webkit-tap-highlight-color: transparent;
 }
 #term.mr-page-zoomed {
   touch-action: pinch-zoom;
