@@ -502,6 +502,7 @@ fields!(SavedState {
     waiting,
     notices,
     confirm,
+    at_login,
 });
 
 fields!(Found {
