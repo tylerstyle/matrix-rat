@@ -16,7 +16,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use super::event::{is_message, redacted, rules_matched, thread_of};
 use super::notice::{NoticeOutcome, at_or_before_receipt_in_stream, notice};
-use super::{Told, is_fresh, make_room};
+use super::thrown_away::{Line, Message};
+use super::{is_fresh, make_room};
 use crate::locks::lock_or_recover;
 use crate::matrix::MatrixEvent;
 use crate::matrix::left::LeftRooms;
@@ -31,7 +32,7 @@ pub(super) struct Announcer {
     pub(super) ignored: watch::Receiver<IgnoredSet>,
     pub(super) left: LeftRooms,
     pub(super) read_here: ReadHere,
-    pub(super) told: Told,
+    pub(super) line: Line,
 }
 
 /// How far the user has read in this session, by room and thread. The SDK knows of a receipt
@@ -166,20 +167,30 @@ impl Announcer {
             {
                 continue;
             }
+            let Some(sent) = event.raw().get_field("origin_server_ts").ok().flatten() else {
+                continue;
+            };
             let notification = Notification {
                 actions: rules.for_event(event.raw()).await,
                 event: RawAnySyncOrStrippedTimelineEvent::Sync(event.raw().clone()),
             };
-            let said =
-                match notice(notification, room, &self.client, &self.ignored, &self.left).await {
-                    NoticeOutcome::Show(notice) if self.told.first(id) => {
-                        MatrixEvent::LateNotice(notice)
-                    }
-                    NoticeOutcome::Show(_) => continue,
-                    NoticeOutcome::Suppressed(room_id) => MatrixEvent::SuppressedNotice { room_id },
-                    NoticeOutcome::Ignore => continue,
-                };
-            let _ = self.events.send(said);
+            match notice(notification, room, &self.client, &self.ignored, &self.left).await {
+                // (It came out of the cache. If the SDK has put that away since, it is told.)
+                NoticeOutcome::Show(notice) | NoticeOutcome::Unplaced(notice) => {
+                    let message = Message {
+                        id: id.to_owned(),
+                        sent,
+                        thread: root,
+                        is_news: true,
+                        event: MatrixEvent::LateNotice(notice),
+                    };
+                    self.line.take(room, message, &self.events, &self.left);
+                }
+                NoticeOutcome::Suppressed(room_id) => {
+                    let _ = self.events.send(MatrixEvent::SuppressedNotice { room_id });
+                }
+                NoticeOutcome::Ignore => {}
+            }
         }
     }
 }

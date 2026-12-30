@@ -17,8 +17,8 @@ use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, RoomId};
 use matrix_sdk::{Client, Room};
 use tokio::sync::{mpsc, watch};
 
-use super::Told;
 use super::late_news::{Announcer, ReadHere, members_came, name_rooms_without_rules, next_named};
+use super::thrown_away::Line;
 use crate::matrix::direct::Door;
 use crate::matrix::late_members::Saved;
 use crate::matrix::left::LeftRooms;
@@ -189,7 +189,7 @@ impl OwnMembers {
         ignored: watch::Receiver<IgnoredSet>,
         left: LeftRooms,
         read_here: ReadHere,
-        told: Told,
+        line: Line,
         door: Door,
     ) -> Self {
         let (announce, rooms) = mpsc::unbounded_channel();
@@ -205,7 +205,7 @@ impl OwnMembers {
             ignored,
             left,
             read_here,
-            told,
+            line,
         };
         if let Some(changes) = crate::matrix::cache::changes(&announcer.client) {
             tasks.spawn(announcer.run(rooms, changes));
