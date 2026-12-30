@@ -411,6 +411,7 @@ fn by_hand(generation: u64) -> Vec<MatrixEvent> {
             rooms: vec![(a(), 1)],
             ..Default::default()
         }),
+        MatrixEvent::NothingWaited,
         MatrixEvent::RoomMembers {
             room_id: a(),
             members: vec![crate::complete::Member {

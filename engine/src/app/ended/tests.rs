@@ -250,9 +250,9 @@ fn a_logout_leaves_nothing_to_tell_that_account() {
     const BOB: &str = "@bob:x";
     type LogsOut = fn(&mut App);
     let in_settings: LogsOut = |app| {
-        app.on_matrix(MatrixEvent::NothingWaited);
         app.puts_a_file_in_the_box(HERE);
         app.perform(Action::OpenSettings);
+        app.on_matrix(MatrixEvent::NothingWaited);
         app.set_window_asks(Some(About::Logout));
         app.change_setting(Setting::Logout, 0);
         assert!(app.explicit_logout, "it is under way");
