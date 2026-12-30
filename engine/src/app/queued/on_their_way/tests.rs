@@ -398,6 +398,22 @@ fn a_large_file_and_those_behind_it_count_once() {
     }
 }
 
+/// Nor is a large one missing as it goes over, also where it has no caption that goes with it.
+#[test]
+fn a_large_file_that_goes_over_is_never_missing() {
+    for asks in BOTH {
+        let mut stage = Stage::new(asks);
+        stage.sends(vec![large("film.mp4")], "");
+        stage.asks(A, Queued::Nothing);
+        assert_eq!(stage.lost(), "1 file", "{asks:?}");
+        stage.uploads(1, BigUploadState::Sent);
+        assert_eq!(stage.lost(), "some messages", "{asks:?}");
+        stage.app.on_tick();
+        stage.finds(Queued::Something(1));
+        assert_eq!(stage.lost(), "1 message", "{asks:?}");
+    }
+}
+
 /// A large one that failed can be tried again, and is lost with the room. Once it is given up it is
 /// not, and what was written with it is a draft.
 #[test]
