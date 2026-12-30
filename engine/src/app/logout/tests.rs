@@ -292,6 +292,11 @@ fn the_question_before_a_logout_names_the_saved_messages() {
             let short = app.logout_offer_in_short();
             let few = format!(", 2 drafts, {count} saved");
             assert!(short.ends_with(&few), "{short}");
+            // (Two rows of a phone's screen are to hold all of it.)
+            app.on_matrix(MatrixEvent::EarlierStores(2));
+            let short = app.logout_offer_in_short();
+            assert!(short.ends_with(&format!("{few}, 2 stores")), "{short}");
+            app.on_matrix(MatrixEvent::EarlierStores(0));
         }
         // Those of another account stay where they are.
         app.on_matrix(login_again("@other:example.org"));

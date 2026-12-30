@@ -40,10 +40,8 @@ impl App {
     pub(crate) fn logout_offer_in_short(&self) -> String {
         let mut offer = LoginForm::LOGOUT_OFFER_SHORT.to_owned();
         let [unsent, saved] = self.unsent_and_saved_in_short();
-        for lost in [unsent, saved, self.old_stores_lost()]
-            .into_iter()
-            .flatten()
-        {
+        let lost = [unsent, saved, self.old_stores_lost()];
+        for lost in lost.into_iter().flatten() {
             offer.push_str(", ");
             offer.push_str(&lost);
         }
@@ -78,13 +76,13 @@ impl App {
         [unsent, saved]
     }
 
-    /// The stores that go with a logout, in few words.
+    /// The stores that go with a logout, in few words, and beside saved messages in fewer, too.
     fn old_stores_lost(&self) -> Option<String> {
-        match self.earlier_stores {
-            0 => None,
-            1 => Some("1 old store".to_owned()),
-            count => Some(format!("{count} old stores")),
-        }
+        let what = match self.bookmarks.go_with_a_logout() {
+            0 => "old store",
+            _ => "store",
+        };
+        so_many(self.earlier_stores, what)
     }
 
     /// What a logout also deletes: the stores set aside at earlier logins of the
