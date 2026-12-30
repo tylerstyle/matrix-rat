@@ -112,6 +112,10 @@ MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
   [SDK-WORKAROUNDS.md](SDK-WORKAROUNDS.md#homeservers).
 - For the login by QR code there are `scripts/dev-homeserver.sh tuwunel-oidc` and `continuwuity-oauth`.
   Those tests leave themselves out on a server without OAuth.
+- **A room can open empty** right after a login with an account that ignores somebody: the SDK then
+  clears its event cache of every room, now and then after it was filled. The app asks for older messages
+  by itself. A test that waits for a message from before the login asks too: `asks_for_older` in
+  `matrix/rooms/tests.rs`.
 - Continuwuity now and then answers a sync with "pdu should have a shortstatehash", several times in a
   row. A test that waits for something then runs out of time. Run it again; any other failure has a
   cause that you look for.

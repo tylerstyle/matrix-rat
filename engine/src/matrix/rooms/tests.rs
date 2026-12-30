@@ -128,6 +128,34 @@ pub(super) async fn wait_for_timeline(
     .unwrap_or_else(|_| panic!("timed out waiting for {needle:?} in {want_room} gen {want_gen}"))
 }
 
+/// What the app sends on `event` when it shows an open room without messages: it asks for the
+/// older ones (`draw_no_messages`).
+///
+/// A test that waits for what was said in a room before it was opened has to do the same. After
+/// the first answer to a new login of an account with an ignore list, the SDK clears what it
+/// holds of every room, in a task beside the one that fills the rooms from that answer. A room
+/// filled before the clear and opened after it is empty, and the server does not send its
+/// messages again.
+pub(super) fn asks_for_older(
+    event: &crate::matrix::MatrixEvent,
+) -> Option<crate::matrix::MatrixCmd> {
+    use crate::matrix::{MatrixCmd, MatrixEvent};
+
+    match event {
+        MatrixEvent::Timeline {
+            room_id,
+            generation,
+            messages,
+            reached_start: false,
+            detached: None,
+        } if messages.is_empty() => Some(MatrixCmd::Paginate {
+            room_id: room_id.clone(),
+            generation: *generation,
+        }),
+        _ => None,
+    }
+}
+
 /// A message of the stand-in server's rooms: `sender` said `body` in `room`;
 /// `thread`: as a reply in the thread that starts at that event.
 pub(in crate::matrix) fn said(
