@@ -1013,27 +1013,6 @@ mod tests {
         assert_eq!(listed(&app), [NEW]);
     }
 
-    /// The app had kept a draft of the old room for the next connection, and that room was left out
-    /// of the first list that came. Whoever goes there finds it.
-    #[test]
-    fn go_to_old_room_brings_the_draft_that_was_kept_for_it() {
-        let (mut app, _commands) = connected();
-        app.user_id = Some("@me:example.org".into());
-        let kept = app.offline_drafts.by_owner.entry("@me:example.org".into());
-        let kept = kept.or_default();
-        kept.pending_restore
-            .insert((OLD.into(), None), "abc".into());
-        app.on_matrix(MatrixEvent::Rooms(vec![
-            old_room(),
-            new_room(RoomCategory::Room),
-        ]));
-        open(&mut app, NEW);
-        app.perform(Action::GoToOldRoom);
-        assert_eq!(app.room().map(|room| room.id.as_str()), Some(OLD));
-        assert_eq!(app.composer.text(), "abc");
-        assert_eq!(app.drafts_here(None).len(), 1, "it is there once");
-    }
-
     #[test]
     fn go_to_old_room_previews_an_old_room_we_are_not_in() {
         let (mut app, mut commands) = connected();

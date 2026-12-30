@@ -192,3 +192,21 @@ fn a_text_on_its_way_from_a_room_that_is_gone_is_no_draft() {
     assert!(app.drafts.is_out(send));
     assert_eq!(app.drafts_here(None), [((HERE.to_owned(), None), false)]);
 }
+
+/// The app had kept a draft of a room for the next connection, and that room was left out of the
+/// first list that came, as it was replaced. Whoever goes there finds the draft, once.
+#[test]
+fn the_draft_that_was_kept_for_a_replaced_room_is_there_when_the_user_goes_to_it() {
+    let (mut app, _commands) = logged_in_to_a_and_b();
+    let kept = app.offline_drafts.by_owner.entry("@alice:x".to_owned());
+    let kept = kept.or_default();
+    kept.pending_restore
+        .insert((OLD.to_owned(), None), "abc".to_owned());
+    app.on_matrix(rooms(true));
+    assert!(app.is_left_out(OLD));
+    opens(&mut app, NEW);
+    app.perform(Action::GoToOldRoom);
+    assert_eq!(app.room().map(|room| room.id.as_str()), Some(OLD));
+    assert_eq!(app.composer.text(), "abc");
+    assert_eq!(app.drafts_here(None), [((OLD.to_owned(), None), true)]);
+}
