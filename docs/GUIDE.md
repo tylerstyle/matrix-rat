@@ -281,8 +281,8 @@ something there. If you were removed, or left the room in another app, what stil
 again; what has a `✕` by then stays until you press `Enter` or `Del` on it.
 
 When you leave a room in matrix-rat, what waited there is gone, and so are your drafts there. The same goes for
-the older versions of the room that you leave with it. The question before it says how many messages and drafts
-you lose.
+the older versions of the room that you leave with it. The question before it says what you lose, in the same
+way as the one before you log out.
 
 On a `✕`, press `Enter` to try again or `Del` to throw it away. `Del` puts the text of a message back into
 the message box, but not a file, a sticker, a poll or an edit. **Until you have dealt with it, what you
@@ -301,8 +301,9 @@ tells you how many there were. If the session had only expired and you log in ag
 usual. (On a Tuwunel server up to version 2.1.1, a session you signed out counts as expired, too.)
 
 **Logging out drops what has not been sent**, in every room, and your drafts with it. The question before it
-says how many messages wait and how many drafts there are, also in rooms you have not opened since the start.
-If matrix-rat cannot tell, it says that some messages may wait.
+says how many messages wait and how many drafts there are, also in rooms you have not opened since the start,
+and how many files and voice messages are still in a message box. If matrix-rat cannot tell, it says that some
+messages may wait.
 
 Others see that you are typing only while you really type. Typing notices and read receipts can be turned
 off in the [settings](SETTINGS.md).
@@ -450,7 +451,8 @@ while you speak.
 sends it, `✕` throws it away. `Esc` while you record throws it away, too.
 
 - If you open another room or your editor, the recording ends and waits in the chat where you began.
-- Quitting or logging out loses it. When you quit, matrix-rat warns you once.
+- Quitting or logging out loses it, and so does leaving the room. matrix-rat warns you once before you quit, and
+  names it in the question before the other two.
 - The longest is 5 minutes in the terminal and 10 in the browser. Then it stops and waits.
 - The terminal app records with a program that you have. [INSTALL.md](INSTALL.md#programs-it-can-use) names
   those it knows. The browser needs **Record voice messages** switched on in the settings.

@@ -1,7 +1,8 @@
 //! Whether something still waits to be sent, and how many drafts there are, for the questions
 //! before a logout, which deletes the send queue and the drafts with the rest, and before a room is
-//! left, which deletes those of that room ([`leaving`]). The app sees the open room; what waits in
-//! the others, also since before the start, the worker has to say.
+//! left, which deletes those of that room ([`leaving`]). The app sees the open room, and has what
+//! waits in the message boxes; what waits in the other rooms, also since before the start, the
+//! worker has to say. How the questions put it: [`words`].
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -15,6 +16,9 @@ use crate::model::{Message, Room, SendState};
 use crate::time::Instant;
 
 mod leaving;
+mod words;
+
+use words::Waits;
 
 /// While the question stands it is asked again this long after the last time: what waited may be
 /// sent meanwhile.
@@ -201,37 +205,24 @@ impl App {
         }
     }
 
-    /// What waits to be sent and what is only begun, for the beginning of a sentence, and how
-    /// the sentence goes on about it. (Where nobody knows, it does not say that nothing does.)
-    pub(super) fn unsent_words(&self) -> Option<(String, &'static str)> {
-        let so_many = self.drafts_unsent(&Rooms::All);
-        let drafts = drafts_words(so_many);
-        let one_draft = so_many == 1;
-        let (messages, one) = match self.unsent() {
-            Queued::Nothing => {
-                let (is, it) = if one_draft {
-                    ("is", "it")
-                } else {
-                    ("are", "them")
-                };
-                return Some((format!("{} {is} not sent yet", drafts?), it));
-            }
-            Queued::Unknown => {
-                let words = match drafts {
-                    Some(drafts) => format!("{drafts} and maybe some messages are not sent yet"),
-                    None => "Some messages may not be sent yet".to_owned(),
-                };
-                return Some((words, "them"));
-            }
-            Queued::Something(0) => ("Some messages".to_owned(), false),
-            Queued::Something(1) => ("1 message".to_owned(), true),
-            Queued::Something(n) => (format!("{n} messages"), false),
+    /// What is not sent in `rooms`.
+    fn not_sent_in(&self, rooms: &Rooms) -> Waits {
+        let boxes = self.attach.pending.iter();
+        let boxes = boxes.filter(|((room, _), _)| rooms.has(room));
+        let waiting = || boxes.clone().flat_map(|(_, files)| files);
+        let recorded = waiting().filter(|file| self.attach.voice(file).is_some());
+        let recorded = recorded.count();
+        // (Of the files that are only being read nobody knows yet for which room they are.)
+        let (records, read) = match rooms {
+            Rooms::All => (self.recording().is_some(), self.reading_files()),
+            Rooms::These(rooms) => (rooms.iter().any(|room| self.recording_in(room)), 0),
         };
-        Some(match drafts {
-            Some(drafts) => (format!("{messages} and {drafts} are not sent yet"), "them"),
-            None if one => (format!("{messages} is not sent yet"), "it"),
-            None => (format!("{messages} are not sent yet"), "them"),
-        })
+        Waits {
+            messages: self.unsent_in(rooms),
+            voice: recorded + usize::from(records),
+            files: waiting().count() - recorded + read,
+            drafts: self.drafts_unsent(rooms),
+        }
     }
 
     /// In how many of these `rooms` and of their threads something is written and not sent: what the app has there
@@ -254,33 +245,15 @@ impl App {
         all.len()
     }
 
-    /// The same, in few words. (With drafts in fewer still: where these stand there is room for
-    /// two lines, on a phone with its keyboard open.)
-    pub(super) fn unsent_in_short(&self) -> Option<String> {
-        if let Some(drafts) = drafts_words(self.drafts_unsent(&Rooms::All)) {
-            return Some(match self.unsent() {
-                Queued::Nothing => drafts,
-                Queued::Unknown => format!("{drafts}, maybe more"),
-                Queued::Something(0) => format!("some unsent, {drafts}"),
-                Queued::Something(n) => format!("{n} unsent, {drafts}"),
-            });
-        }
-        Some(match self.unsent() {
-            Queued::Nothing => return None,
-            Queued::Unknown => "maybe unsent messages".to_owned(),
-            Queued::Something(0) => "unsent messages".to_owned(),
-            Queued::Something(1) => "1 unsent message".to_owned(),
-            Queued::Something(n) => format!("{n} unsent messages"),
-        })
-    }
-
     /// What waits to be sent, changes to messages and files on their way with it: as the
-    /// worker said, and what the app knows since.
+    /// worker said, and what the app knows since. (Not what waits in the message box.)
+    #[cfg(test)]
     pub(super) fn unsent(&self) -> Queued {
         self.unsent_in(&Rooms::All)
     }
 
-    /// The same of these rooms.
+    /// The messages that wait to be sent in `rooms`, changes to them and files on their way with
+    /// them: as the worker said, and what the app knows since.
     fn unsent_in(&self, rooms: &Rooms) -> Queued {
         let waiting = |messages: &[Message]| {
             let mut all = messages.iter();
@@ -316,23 +289,20 @@ impl App {
         }
     }
 
-    /// Whether the app has something of these rooms itself that nobody has sent.
+    /// Whether the app has something of these rooms itself that nobody has sent, and that no
+    /// longer waits in the message box.
     fn has_unsent(&self, rooms: &Rooms) -> bool {
         match rooms {
-            Rooms::All => self.sends_out() || self.edits.any(),
+            Rooms::All => {
+                let mut rooms = self.rooms.iter();
+                self.sends_out()
+                    || self.edits.any()
+                    || rooms.any(|room| self.on_its_way_from(&room.id))
+            }
             Rooms::These(rooms) => rooms
                 .iter()
-                .any(|room| self.outgoing_for(room) || self.drafts.texts_out_in(room)),
+                .any(|room| self.on_its_way_from(room) || self.drafts.texts_out_in(room)),
         }
-    }
-}
-
-/// So many drafts, if there are any.
-fn drafts_words(so_many: usize) -> Option<String> {
-    match so_many {
-        0 => None,
-        1 => Some("1 draft".to_owned()),
-        n => Some(format!("{n} drafts")),
     }
 }
 

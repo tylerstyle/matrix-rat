@@ -9,6 +9,7 @@ use super::rooms::TELL_LATER_MAX;
 use crate::matrix::{MatrixCmd, UNNAMED_ROOM, Unsent, Waited};
 use crate::modal::Modal;
 use crate::model::Room;
+use crate::text::join_and;
 use crate::time::Instant;
 
 /// The most rooms that are named.
@@ -206,9 +207,8 @@ fn places(waited: &Waited, name: impl Fn(&str) -> Option<String>) -> String {
     let first = waited.rooms.iter().take(NAMED);
     let names: Option<Vec<String>> = first.map(|(id, _)| name(id)).collect();
     match (names.as_deref(), count) {
-        (Some([one]), 1) => one.clone(),
         (None, 1) => "1 room".to_owned(),
-        (Some([names @ .., last]), n) if n <= NAMED => format!("{} and {last}", names.join(", ")),
+        (Some(names), n) if n <= NAMED => join_and(names),
         (Some(names), n) => format!("{} and {} more", names.join(", "), n - names.len()),
         (None, n) => format!("{n} rooms"),
     }

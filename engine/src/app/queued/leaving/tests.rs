@@ -6,6 +6,7 @@ use super::*;
 use crate::action::Action;
 use crate::app::attach::Scope;
 use crate::app::question::About;
+use crate::app::voice::VoiceNote;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::manage::{Confirm, InfoRow, confirm_keys};
 use crate::matrix::{ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, RoomDetails};
@@ -81,6 +82,15 @@ fn reads(app: &mut App) -> String {
     info.leave_confirm(app.question_loses(), false)
 }
 
+/// A file as it waits in the message box.
+fn picture() -> Chosen {
+    Chosen {
+        source: std::path::PathBuf::from("/rat.png").into(),
+        name: "rat.png".to_owned(),
+        size: 1,
+    }
+}
+
 fn leaves(commands: &mut UnboundedReceiver<MatrixCmd>) -> bool {
     let mut sent = std::iter::from_fn(|| commands.try_recv().ok());
     sent.any(|command| matches!(command, MatrixCmd::Manage(ManageCmd::Leave { .. })))
@@ -111,7 +121,7 @@ fn the_question_before_leaving_names_what_is_lost() {
         (
             Queued::Unknown,
             1,
-            "1 draft and maybe messages not sent yet are lost",
+            "1 draft and maybe some messages not sent yet are lost",
         ),
         (Queued::Nothing, 1, "1 draft is lost"),
         (Queued::Nothing, 2, "2 drafts are lost"),
@@ -125,12 +135,12 @@ fn the_question_before_leaving_names_what_is_lost() {
         (
             Queued::Something(1),
             1,
-            "1 message not sent yet and 1 draft are lost",
+            "1 message and 1 draft not sent yet are lost",
         ),
         (
             Queued::Something(3),
             2,
-            "3 messages not sent yet and 2 drafts are lost",
+            "3 messages and 2 drafts not sent yet are lost",
         ),
     ] {
         app.ask_queued();
@@ -219,13 +229,8 @@ fn it_is_asked_again_while_the_question_stands() {
 fn what_the_app_has_of_the_room_counts_and_of_others_does_not() {
     type Has = fn(&mut App, &str);
     let file: Has = |app, room| {
-        let file = Chosen {
-            source: std::path::PathBuf::from("/rat.png").into(),
-            name: "rat.png".to_owned(),
-            size: 1,
-        };
         let scope = (room.to_owned(), None);
-        app.attach.pending.insert(scope, vec![file]);
+        app.attach.pending.insert(scope, vec![picture()]);
     };
     let message: Has = |app, room| {
         let room = app.rooms.iter_mut().find(|it| it.id == room).unwrap();
@@ -239,7 +244,7 @@ fn what_the_app_has_of_the_room_counts_and_of_others_does_not() {
         app.threads.drafts.insert(scope, "begun".to_owned());
     };
     for (what, has, lost) in [
-        ("a file", file, "some messages not sent yet are lost"),
+        ("a file", file, "1 file not sent yet is lost"),
         ("a message", message, "some messages not sent yet are lost"),
         ("a draft", thread, "1 draft is lost"),
     ] {
@@ -352,12 +357,20 @@ fn the_keys_stay_whole_and_the_row_in_its_place_as_the_words_change() {
         };
         press(&mut app, KeyCode::Enter);
         let mut before = None;
-        let drafts = vec![(room_id.clone(), None), (room_id, Some("$root".to_owned()))];
+        let in_thread = (room_id.clone(), Some("$root".to_owned()));
+        let drafts = vec![(room_id.clone(), None), in_thread];
         for (at, queued, drafts) in [
             ("unknown", None, Vec::new()),
             ("nothing", Some(Queued::Nothing), Vec::new()),
-            ("lost", Some(Queued::Something(12)), drafts),
+            ("lost", Some(Queued::Something(12)), drafts.clone()),
+            ("everything", Some(Queued::Something(12)), drafts),
         ] {
+            if at == "everything" {
+                let scope = (room_id.clone(), None);
+                app.attach.pending.insert(scope.clone(), vec![picture(); 2]);
+                let voice = VoiceNote::from_bytes(b"OggS".to_vec(), GUARD, vec![1]);
+                app.attach.add_voice(scope, voice, 4);
+            }
             if let Some(queued) = queued {
                 app.on_matrix(MatrixEvent::Queued {
                     request: app.queued.request.or(Some(request)),
