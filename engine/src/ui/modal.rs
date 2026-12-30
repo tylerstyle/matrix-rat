@@ -19,8 +19,8 @@ use crate::matrix::ReauthKind;
 use crate::modal::{
     CUSTOM_CELL, CUSTOM_CELL_TOUCH, EMOJI_CELL, EMOJI_CELL_TOUCH, EMOJI_ROW_HEIGHT_TOUCH,
     EmojiPicker, GridRowKind, IgnoredUsersPopup, LoginForm, Modal, Pick, PinnedPopup,
-    ReasonConfirmKind, ReasonConfirmPopup, RecoveryForm, ReportForm, Setting, SettingKind,
-    SettingsMenu, ToastPopup,
+    ReasonConfirmKind, ReasonConfirmPopup, ReportForm, Setting, SettingKind, SettingsMenu,
+    ToastPopup,
 };
 use crate::notify::NotificationPermission;
 use crate::rowguard::CHOOSE_ANOTHER;
@@ -36,7 +36,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     };
     match &mut modal {
         Modal::Login(form) => login(frame, app, area, form),
-        Modal::Recovery(form) => recovery(frame, app, area, form),
+        Modal::Recovery(form) => super::recovery::draw(frame, app, area, form),
         Modal::Emoji(picker) => emoji(frame, app, area, picker),
         Modal::QuickReact(popup) => {
             if !super::menu::draw_quick_react_pill(
@@ -1902,105 +1902,6 @@ fn login_short(
     }
     if show_paste_row {
         draw_paste_text(frame, app, row(inner, inner.height - 1));
-    }
-}
-
-fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryForm) {
-    // The key of the identity before opens nothing that would verify this device.
-    let explanation = if app.verify.security.is_some_and(|now| now.replaced) {
-        "Your account's identity was replaced. Enter the recovery key (or passphrase) made after \
-         that: the one from before does not fit any more."
-    } else {
-        "This is a new device. Enter your recovery key (or passphrase) so it can read your \
-         encrypted messages."
-    };
-    let box_w = 70u16.min(area.width.saturating_sub(2));
-    let inner_w = box_w.saturating_sub(4).max(1) as usize;
-    let expl_lines = crate::text::wrap_at_spaces(explanation, inner_w);
-    let full_expl = u16::try_from(expl_lines.len()).unwrap_or(u16::MAX);
-    // Spacious layout: top blank(1) + explanation + blank(1) + field(1) + blank(1) +
-    // buttons(1) + blank(1) + status(3) + 2 borders = 11 + full_expl (13 on desktop).
-    let desired_h = full_expl.saturating_add(11);
-    let Some(rect) = centered(area, 70, desired_h) else {
-        return;
-    };
-    let inner = popup(
-        frame,
-        app,
-        area,
-        rect,
-        "Unlock encrypted history",
-        "Enter unlock · Esc later",
-    );
-    let theme = &app.theme;
-    let show_paste = app.platform.is_browser() && !form.busy;
-    let has_status = form.busy || form.error.is_some();
-    let status_min = u16::from(has_status);
-    let paste_min = u16::from(show_paste && inner.height >= 3 + status_min);
-    let paste_y = (paste_min == 1).then(|| inner.height - 1);
-    let body_h = inner.height.saturating_sub(paste_min);
-    // On short screens, the explanation gives way first so the field, buttons, and any
-    // error/status remain visible.
-    let (top_pad, expl_h, field_y, btn_y, err_y) = if inner.height >= full_expl.saturating_add(9) {
-        let fy = 1 + full_expl + 1;
-        (1u16, full_expl, fy, fy + 2, fy + 4)
-    } else {
-        let fb_gap = u16::from(body_h >= 4 + status_min);
-        let bs_gap = u16::from(has_status && body_h >= 5);
-        let controls = 1 + fb_gap + 1 + bs_gap + status_min;
-        let spare = body_h.saturating_sub(controls);
-        let (eh, egap) = if spare >= 2 {
-            (full_expl.min(spare - 1), 1)
-        } else {
-            (0, 0)
-        };
-        let fy = eh + egap;
-        let by = fy + 1 + fb_gap;
-        let ey = by + 1 + bs_gap;
-        (0u16, eh, fy, by, ey)
-    };
-    for (i, line) in expl_lines.into_iter().take(usize::from(expl_h)).enumerate() {
-        frame.render_widget(
-            Line::from(Span::styled(line, theme.style(Role::Muted))),
-            row(inner, top_pad + i as u16),
-        );
-    }
-    let key = Field::new("Recovery key", &mut form.key, InputTarget::Recovery);
-    let key = key.focused(true).waiting(form.busy);
-    form_field(frame, &mut app.hits, theme, row(inner, field_y), key);
-    let buttons = row(inner, btn_y);
-    if !form.busy {
-        let mut x = buttons.x;
-        for (label, action, primary) in [
-            (" Unlock ", Action::RecoverySubmit, true),
-            (" Later ", Action::CloseModal, false),
-        ] {
-            let w = (width(label) as u16).min(buttons.right().saturating_sub(x));
-            let rect = Rect::new(x, buttons.y, w, buttons.height);
-            button(frame, theme, rect, label, primary);
-            app.hits.add(rect, HitId::Do(action));
-            x += w + 2;
-        }
-    }
-    let (text, role) = match (&form.error, form.busy) {
-        (_, true) => ("Unlocking…".to_owned(), Role::Muted),
-        (Some(error), false) => (error.clone(), Role::Error),
-        (None, false) => (String::new(), Role::Muted),
-    };
-    let err_end = paste_y.unwrap_or(inner.height);
-    frame.render_widget(
-        Paragraph::new(text)
-            .style(theme.style(role))
-            .wrap(Wrap { trim: false }),
-        Rect::new(
-            inner.x,
-            inner.y + err_y.min(err_end),
-            inner.width,
-            err_end.saturating_sub(err_y),
-        ),
-    );
-    if let Some(py) = paste_y {
-        draw_paste_text(frame, app, row(inner, py));
     }
 }
 

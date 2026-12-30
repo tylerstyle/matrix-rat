@@ -39,6 +39,7 @@ mod people;
 mod pills;
 mod poll;
 mod qr_login;
+mod recovery;
 mod roominfo;
 mod rooms_bar;
 #[cfg(test)]
