@@ -100,14 +100,14 @@ pub fn clean_line(text: &str, max: usize) -> String {
 pub struct Words {
     pub body: String,
     pub sender_name: String,
-    /// See [`Msg::truncated`].
+    /// See [`Msg::truncated`](super::Msg::truncated).
     pub truncated: bool,
-    /// See [`Msg::hidden_characters`].
+    /// See [`Msg::hidden_characters`](super::Msg::hidden_characters).
     pub hidden: bool,
 }
 
 impl Words {
-    /// Of a message of the kind `kind` (see [`Msg::kind`]), whose `body` and sender's name
+    /// Of a message of the kind `kind` (see [`Msg::kind`](super::Msg::kind)), whose `body` and sender's name
     /// are safe for a terminal already.
     pub fn of(kind: &str, body: &str, sender_name: &str) -> Self {
         let (body, hidden) = without_hidden(body);

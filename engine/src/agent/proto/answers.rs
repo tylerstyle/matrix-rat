@@ -51,7 +51,7 @@ pub fn reacted_line(room_id: &str, event_id: &str, already: bool) -> String {
 }
 
 /// The message a `download` is about, before anything of its file is fetched, and what
-/// the sender calls the file (see [`clean_file_name`]).
+/// the sender calls the file (see [`clean_file_name`](super::clean_file_name)).
 pub fn found_line(room_id: &str, message: &Msg, name: Option<&str>) -> String {
     let mut line = json!({ "ok": true, "room": room_id, "message": message });
     if let Some(name) = name {

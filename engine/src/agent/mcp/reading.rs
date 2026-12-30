@@ -47,7 +47,7 @@ impl Server {
 
     /// The messages before one that the agent names. They are shown, and that is all:
     /// what a wait takes for new is told by what is known of the room's end, without
-    /// holes (see [`Ledger`]), and an older page would be such a hole's far side.
+    /// holes (see [`Ledger`](super::ledger::Ledger)), and an older page would be such a hole's far side.
     /// Whatever of it is owed to the agent stays owed. Only a gap that it leads through
     /// is noted as read.
     async fn older_messages(&self, before: &str, limit: usize) -> Result<Value, String> {

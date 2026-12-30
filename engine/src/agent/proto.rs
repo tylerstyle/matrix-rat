@@ -39,7 +39,7 @@
 //!
 //! The four with `_once` are for a client that may have to ask again, because no answer
 //! came or one that leaves open whether the message was sent. `K` is a word that the client
-//! chose (see [`RetryKey`]): asked for again with the same one, the message is in the room
+//! chose (see [`RetryKey`](super::retry::RetryKey)): asked for again with the same one, the message is in the room
 //! once, and the answer is that of the first try. The key counts for this account's session
 //! and one room. A file is asked for and taken again.
 //!

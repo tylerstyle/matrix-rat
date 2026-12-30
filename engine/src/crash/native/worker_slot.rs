@@ -8,7 +8,7 @@ use crate::crash::MAX_WHERE_LEN;
 /// Lock-free, heap-free single-slot stash for the most recent uncaught background-thread
 /// panic location (`place:line` + UTC unix seconds). Zero `Mutex`es so it can never
 /// poison or deadlock inside the panic hook, and never writes `last-crash.txt` directly —
-/// a worker supervisor calls [`record_worker_panic`] only on uncaught
+/// a worker supervisor calls [`record_worker_panic`](super::record_worker_panic) only on uncaught
 /// `JoinError::is_panic()`, preventing false notes from `catch_unwind` (`#5416`).
 pub(super) struct WorkerPanicSlot {
     /// `0` = empty; even `> 0` = published snapshot; odd = writer in progress.

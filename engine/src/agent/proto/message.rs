@@ -18,17 +18,17 @@ pub struct Msg {
     /// `location`, `sticker`, `poll`, `redacted`, `undecryptable` or `other`.
     pub kind: String,
     /// The text; for a picture or a file, a line that names it (and its caption); for
-    /// a deleted or an unreadable message, a line that says so. At most [`MAX_BODY`]
+    /// a deleted or an unreadable message, a line that says so. At most [`MAX_BODY`](super::MAX_BODY)
     /// bytes, without control characters.
     pub body: String,
     pub edited: bool,
     /// Sent by the account `serve` runs as.
     pub own: bool,
-    /// The body was longer than [`MAX_BODY`] and has been cut.
+    /// The body was longer than [`MAX_BODY`](super::MAX_BODY) and has been cut.
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
     /// Characters that show nothing were taken out of the body or the sender's name (see
-    /// [`without_hidden`]).
+    /// [`without_hidden`](super::hidden::without_hidden)).
     #[serde(default, skip_serializing_if = "is_false")]
     pub hidden_characters: bool,
     /// A doubt about who really sent this, in an encrypted room, as the app shows it
@@ -55,7 +55,7 @@ pub struct Msg {
     /// For a picture or a file: what the sender says about it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaHint>,
-    /// The first [`MAX_REACTIONS`] different reactions to it, as far as they are
+    /// The first [`MAX_REACTIONS`](super::MAX_REACTIONS) different reactions to it, as far as they are
     /// known.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<Reaction>,

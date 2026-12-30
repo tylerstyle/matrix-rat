@@ -54,7 +54,7 @@ pub enum Request {
         limit: usize,
     },
     /// Change what a message of the account's own says. It must begin with
-    /// `signature` (see [`signature`]), and so must the new text.
+    /// `signature` (see [`signature`](super::signature)), and so must the new text.
     Edit {
         room: String,
         event_id: String,
@@ -86,7 +86,7 @@ pub struct Upload {
     pub name: String,
     /// How many bytes follow: 1 to [`MAX_FILE`].
     pub bytes: usize,
-    /// The signature of the agent whose file it is (see [`signature`]). `None`: nobody
+    /// The signature of the agent whose file it is (see [`signature`](super::signature)). `None`: nobody
     /// signs, as with a `send`.
     pub signature: Option<String>,
     /// With a signature it begins with that.

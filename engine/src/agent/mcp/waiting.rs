@@ -44,7 +44,7 @@ struct Part {
     /// What names the configured user as its sender without counting as theirs: by id,
     /// with the reason.
     doubted: Vec<(String, String)>,
-    /// The room could not be loaded (see [`Look::blank`]).
+    /// The room could not be loaded (see [`Look::blank`](super::look::Look::blank)).
     blank: bool,
     /// What is owed and could not be looked up: its id, and that of the message behind it.
     behind: Vec<(String, String)>,

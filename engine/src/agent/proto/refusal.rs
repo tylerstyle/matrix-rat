@@ -10,7 +10,7 @@ use super::clean::clean_line;
 pub enum Code {
     /// Not a request this protocol knows, or one with a part missing or out of range.
     BadRequest,
-    /// The line was longer than [`MAX_REQUEST_LINE`]; the connection is closed.
+    /// The line was longer than [`MAX_REQUEST_LINE`](super::MAX_REQUEST_LINE); the connection is closed.
     TooLong,
     /// No joined room has that id, name or address.
     NotFound,
