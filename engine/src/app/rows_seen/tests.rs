@@ -113,8 +113,11 @@ fn press(app: &mut App, code: KeyCode) {
     app.on_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
 }
 
+/// A screen, and how the app gets there.
+type Opened = (&'static str, fn(&mut App));
+
 /// What the inventory of windows does not have, or not with several rows.
-const MORE: &[(&str, fn(&mut App))] = &[
+const MORE: &[Opened] = &[
     ("poll vote with some answers", |app| {
         let popup =
             PollVotePopup::from_poll("!room:example.org".into(), "$poll".into(), &answers());
