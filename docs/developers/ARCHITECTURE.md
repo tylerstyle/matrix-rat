@@ -100,7 +100,8 @@ comes back the way that everything comes.
 6. **The shell draws a frame** when the app is dirty: `ui::draw` (`ui/mod.rs`), the messages in
    `ui/timeline.rs`. The `HitMap` is made anew with it. News can change a list before that: then
    `app/drawn.rs` moves the places of messages and rooms in the last frame along, so that a click still
-   means what the user sees. In every other list a click where something else is by now is refused
+   means what the user sees. A finger is there for several frames: its tap and its long press go to the
+   room it came down on (`app/finger.rs`). In every other list a click where something else is by now is refused
    (`app/rows_seen.rs`).
 
 ## Who decides
