@@ -72,10 +72,14 @@ const STAYS: &[&str] = &[
     "bench.rs PAYLOADS",
 ];
 
-/// Each static of the files in `folder`, as "file NAME".
+/// Each static of the files in `folder`, as "file NAME". Not those of the tests, which stand at the
+/// end of a file, or in a `tests.rs` or a folder `tests` beside it.
 fn statics(folder: &Path, found: &mut Vec<String>) {
     for entry in std::fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();
+        if path.file_stem().is_some_and(|name| name == "tests") {
+            continue;
+        }
         if path.is_dir() {
             statics(&path, found);
             continue;

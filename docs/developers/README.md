@@ -68,7 +68,8 @@ leaves out `engine/src/` in front of the engine's files.
 | Windows and text fields | `modal.rs`, `modal/` (a file per window), `lineedit.rs` |
 | A new chat, Room info, inviting, room addresses | `manage.rs`, `manage/` |
 | Message text | `rich.rs`, `rich/` (received HTML), `format.rs` (typed Markdown), `highlight.rs` (code), `complete.rs` |
-| Pictures, sound, video | `images.rs`, `audio.rs`, `movie.rs`, `transcode.rs`; `matrix/media.rs` and `matrix/media/` for what is fetched; the picture viewer in `app/media/` |
+| Pictures, sound, video | `images.rs`, `images/`, `audio.rs`, `movie.rs`, `transcode.rs`; `matrix/media.rs` and `matrix/media/` for what is fetched; the picture viewer in `app/media/` |
+| A file before it is sent | `upload.rs`, `upload/`: choosing, checking, its type and small version |
 | The Matrix worker | `matrix/protocol.rs` (what the app and the worker say to each other), `matrix/mod.rs` (the session's loop), and beside it `rooms.rs`, `manage.rs`, `verify.rs`, `search.rs`, `notify.rs` and others |
 | Logging in, and the session and its stores on the disk | `matrix/session.rs`, `matrix/session/` |
 | Agents and scripts | `agent/` (`serve`, `mcp`, `send`, `read`, `listen`); what they say to each other in `agent/proto.rs`, `agent/proto/` |

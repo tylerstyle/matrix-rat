@@ -1,5 +1,5 @@
 ---
-source: engine/src/app/gallery.rs
+source: engine/src/app/gallery/tests.rs
 expression: "screen(&mut app, 41)"
 ---
 " ‹ Rooms B ² D ⁵ O ¹²                    "
