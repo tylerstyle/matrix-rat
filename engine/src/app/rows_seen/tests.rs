@@ -808,11 +808,16 @@ fn other(id: HitId, line: u16) -> Row {
 
 /// These rows in a window that covers the first 20 lines.
 fn in_a_window(rows: impl IntoIterator<Item = Row>) -> Vec<Row> {
-    let ground = Row {
+    let ground = [HitId::Backdrop, HitId::Overlay].map(ground);
+    ground.into_iter().chain(rows).collect()
+}
+
+/// This, on the first 20 lines.
+fn ground(id: HitId) -> Row {
+    Row {
         at: Rect::new(0, 0, 20, 20),
-        ..other(HitId::Overlay, 0)
-    };
-    std::iter::once(ground).chain(rows).collect()
+        ..other(id, 0)
+    }
 }
 
 /// A list gets shorter, and what stands below it comes up: a button that has no entry.
@@ -831,11 +836,15 @@ fn a_button_is_not_clicked_where_a_row_of_the_window_stood() {
     clock.pass(GUARD);
     assert!(meant(&seen, 6));
 
-    // Where no window is open, nothing is held up: a room can be opened where one was.
-    let mut seen = RowsSeen::default();
-    seen.drawn(list(3).collect());
-    seen.drawn(list(2).collect());
-    assert!(meant(&seen, 6));
+    // Where no window is open, nothing is held up: a room can be opened where one was, and the key
+    // bar of a phone, which has ground under it, takes a tap where it has just come.
+    for under in [None, Some(HitId::Overlay)] {
+        let screen = |rows| under.map(ground).into_iter().chain(list(rows)).collect();
+        let mut seen = RowsSeen::default();
+        seen.drawn(screen(3));
+        seen.drawn(screen(2));
+        assert!(meant(&seen, 6), "{under:?}");
+    }
 }
 
 /// The other way round: a list gets longer, and a row comes to where a button was.
@@ -851,11 +860,23 @@ fn a_row_is_not_clicked_where_a_button_of_the_window_stood() {
     clock.pass(GUARD);
     assert!(meant(&seen, 5));
 
-    // Nor at one of the messages, before a window with a list was open.
-    let mut seen = RowsSeen::default();
-    seen.drawn(vec![other(HitId::Message(1), 5)]);
-    seen.drawn(in_a_window(three(4, 0)));
-    assert!(meant(&seen, 5));
+    // What stood there before the window was open is not in its list: a message, or a key of the
+    // bar on a phone.
+    for (under, id) in [
+        (None, HitId::Message(1)),
+        (Some(HitId::Overlay), HitId::GalleryMore),
+    ] {
+        let mut seen = RowsSeen::default();
+        seen.drawn(
+            under
+                .map(ground)
+                .into_iter()
+                .chain([other(id, 5)])
+                .collect(),
+        );
+        seen.drawn(in_a_window(three(4, 0)));
+        assert!(meant(&seen, 5), "{id:?}");
+    }
 }
 
 /// More people are found, and the window gets higher: one of them comes to where the button stood
@@ -883,7 +904,10 @@ fn nobody_is_picked_where_a_button_stood_before_they_were_found() {
             seat.look();
             clock.pass(GUARD);
             seat.look();
-            let cell = row(&seat.app, HitId::Do(Action::Manage(button)));
+            let button = HitId::Do(Action::Manage(button));
+            // (The line under the switch belongs to it.)
+            let at = seat.app.hits.rect_of(button).unwrap();
+            let cell = on_top(&seat.app, (at, button)).unwrap();
             people(&mut seat.app).user_results = found;
             seat.look();
             let there = seat.app.hits.at(cell.0, cell.1);

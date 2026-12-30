@@ -62,7 +62,8 @@ impl Row {
 #[derive(Clone, Copy)]
 struct Top<'a> {
     row: &'a Row,
-    /// It belongs to a window, or is what closes it.
+    /// It belongs to a window, or is what closes it: under a window all else is covered. (The keys
+    /// of the bar on a phone have ground of their own under them, also where no window is open.)
     in_window: bool,
 }
 
@@ -77,19 +78,15 @@ impl<'a> Top<'a> {
         let mut below = rows[..=number].iter();
         Self {
             row: &rows[number],
-            in_window: below.any(|row| is_ground(row.id) && row.at.contains(place)),
+            in_window: below.any(|row| row.id == HitId::Backdrop && row.at.contains(place)),
         }
     }
 
-    /// Whether this is something in a window that a click does something with.
+    /// Whether this is something in a window that a click does something with. Nobody aims at the
+    /// ground of a window, or at what is around it.
     fn is_control(self) -> bool {
-        self.in_window && !is_ground(self.row.id)
+        self.in_window && !matches!(self.row.id, HitId::Overlay | HitId::Backdrop)
     }
-}
-
-/// Whether this is the ground of a window, or what is around it: nobody aims at that.
-fn is_ground(id: HitId) -> bool {
-    matches!(id, HitId::Overlay | HitId::Backdrop)
 }
 
 /// A frame that was on the screen until another one was drawn, a moment ago.
