@@ -3,18 +3,19 @@
 //! What can be clicked in a frame is known by its place in a list ([`crate::ui::hit`]), and an
 //! answer of the server, another device or somebody in the room can change the list before the
 //! click comes. So of every row it is noted, as it is drawn, which entry stands in it ([`names`]).
-//! A click where another entry is by now is not taken; nor is one, for the moment ([`GUARD`]) in
-//! which the user may still go by the frame of before, where another entry stood in that. The user
-//! is told to try again.
+//! A click where another entry is by now is not taken. Nor is one where the row of another entry
+//! stood until a moment ago ([`GUARD`]), whatever is there now: another row, a button that has come
+//! up from below the list, or the same entry's button that signs it out. The user may still go by
+//! what they saw. They are told to try again.
 //!
 //! What the user does to a list, by typing or with the wheel, they expect to see: there is no
-//! such moment after it.
+//! such moment after it ([`App::acts`]).
 //!
 //! This holds for the rows of every window, for the completions and the waiting files at the
 //! message box, and (without that moment) for the reactions and the answers of a poll at a message.
 //! The lists whose keys act at once have a guard of their own, which holds the keys, too
 //! ([`super::rowguard`]). The messages and the rooms themselves are followed to where they went
-//! ([`super::drawn`]).
+//! ([`super::drawn`]); they can be clicked at once where a window was that has gone.
 
 mod names;
 
@@ -29,39 +30,58 @@ use crate::time::Instant;
 use crate::ui::hit::HitId;
 use crate::verify::GUARD;
 
-/// How many rows that stood somewhere a moment ago are remembered: more than a list that changes
-/// all the time brings within that moment.
-const MOST: usize = 1024;
+/// How many frames are remembered: more than are drawn within that moment.
+const MOST: usize = 64;
 
-/// A row of the last frame.
+/// Something of a frame that can be clicked.
 struct Row {
     at: Rect,
     id: HitId,
-    /// The entry that is seen there.
-    seen: u64,
+    /// The entry that is seen there, if it is one of a list.
+    seen: Option<u64>,
     /// The entry it was when the user had done something for the last time: until then what
     /// changed in the list may be their own doing.
     known: Option<u64>,
 }
 
-/// An entry that stood here until something else was drawn, a moment ago.
-struct Stood {
-    at: Rect,
-    entry: u64,
-    until: Instant,
+impl Row {
+    /// Whether an entry of a list is seen here. (The messages move all the time, and what is part
+    /// of them.)
+    fn is_in_list(&self) -> bool {
+        self.seen.is_some() && !names::in_message(self.id)
+    }
+
+    /// Whether this is the same thing to click as `other`, wherever the two stand.
+    fn is_same(&self, other: &Self) -> bool {
+        self.seen == other.seen && (self.seen.is_some() || self.id == other.id)
+    }
 }
 
-impl Stood {
+/// What is on top of the others here.
+fn top(rows: &[Row], place: Position) -> Option<&Row> {
+    rows.iter().rev().find(|row| row.at.contains(place))
+}
+
+/// A frame that was on the screen until another one was drawn, a moment ago.
+struct Frame {
+    rows: Vec<Row>,
+    until: Instant,
+    /// It went by what the user did.
+    by_user: bool,
+}
+
+impl Frame {
     fn may_be_meant(&self) -> bool {
         self.until.elapsed() < GUARD
     }
 }
 
-/// Which entries the user has before their eyes, or had a moment ago.
+/// What the user has before their eyes, or had a moment ago.
 #[derive(Default)]
 pub(super) struct RowsSeen {
     rows: Vec<Row>,
-    stood: Vec<Stood>,
+    /// The frames before, the last one at the end. The first of them went by what others did.
+    before: Vec<Frame>,
     /// The user has done something since the last frame.
     acted: bool,
     /// A list has changed since the last frame, and not by what the user did.
@@ -79,55 +99,73 @@ impl RowsSeen {
 
     /// `rows` are on the screen now.
     fn drawn(&mut self, rows: Vec<Row>) {
-        let before = std::mem::replace(&mut self.rows, rows);
+        let last = std::mem::replace(&mut self.rows, rows);
         // Where the user did nothing, nothing should have moved: also not by a line that has
         // come above the list.
-        let by_others = std::mem::take(&mut self.by_others) || !std::mem::take(&mut self.acted);
-        self.stood.retain(Stood::may_be_meant);
-        if !by_others {
-            // What the user brings to the screen they look at anew: a list that they have just
-            // opened is not taken for the one that was there.
-            for row in &self.rows {
-                let as_before = |was: &Row| was.at == row.at && was.seen == row.seen;
-                if !before.iter().any(as_before) {
-                    self.stood.retain(|stood| !stood.at.intersects(row.at));
-                }
-            }
+        let (acted, by_others) = (self.acted, self.by_others);
+        (self.acted, self.by_others) = (false, false);
+        let by_user = acted && !by_others;
+        self.before.retain(Frame::may_be_meant);
+        let is_as_before = |(was, is): (&Row, &Row)| was.at == is.at && was.is_same(is);
+        if last.len() == self.rows.len() && last.iter().zip(&self.rows).all(is_as_before) {
             return;
         }
-        let until = Instant::now();
-        for was in before {
-            let now_there = |row: &&Row| row.at.intersects(was.at) && !names::in_message(row.id);
-            let mut others = self.rows.iter().filter(now_there);
-            if names::in_message(was.id) || others.all(|row| row.seen == was.seen) {
-                continue;
-            }
-            self.stood
-                .retain(|stood| stood.at != was.at || stood.entry != was.seen);
-            self.stood.push(Stood {
-                at: was.at,
-                entry: was.seen,
-                until,
-            });
+        if self.before.is_empty() && (by_user || !last.iter().any(Row::is_in_list)) {
+            return;
         }
-        let too_many = self.stood.len().saturating_sub(MOST);
-        self.stood.drain(..too_many);
+        self.before.push(Frame {
+            rows: last,
+            until: Instant::now(),
+            by_user,
+        });
+        let too_many = self.before.len().saturating_sub(MOST);
+        self.before.drain(..too_many);
     }
 
     /// Whether a click on what was drawn at `at` as `id` is for the entry `now`, which that is
-    /// by now.
-    fn is_meant(&self, click: Position, (at, id): (Rect, HitId), now: Option<u64>) -> bool {
+    /// by now. `in_window`: a window is open.
+    fn is_meant(
+        &self,
+        click: Position,
+        (at, id): (Rect, HitId),
+        now: Option<u64>,
+        in_window: bool,
+    ) -> bool {
         // (A message, and with it what is part of it, has another number once it was followed.)
         let same = |row: &&Row| row.at == at && (row.id == id || names::in_message(id));
         let Some(row) = self.rows.iter().rev().find(same) else {
             return true;
         };
-        let mut before = self
-            .stood
+        if now != row.seen {
+            return false;
+        }
+        if names::in_message(id) || (now.is_none() && !in_window) {
+            return true;
+        }
+        // Back from frame to frame: what was on top here?
+        let mut later = Some(row);
+        for frame in self
+            .before
             .iter()
-            .filter(|stood| stood.at.contains(click) && stood.may_be_meant());
-        now == Some(row.seen)
-            && (names::in_message(id) || before.all(|stood| stood.entry == row.seen))
+            .rev()
+            .filter(|frame| frame.may_be_meant())
+        {
+            let was = top(&frame.rows, click);
+            let is_same_as = |other: Option<&Row>| match (was, other) {
+                (Some(was), Some(other)) => was.is_same(other),
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            };
+            if frame.by_user && !is_same_as(later) {
+                // The user has brought here what came next, and goes by nothing older.
+                return true;
+            }
+            if was.is_some_and(Row::is_in_list) && !is_same_as(Some(row)) {
+                return false;
+            }
+            later = was;
+        }
+        true
     }
 }
 
@@ -154,7 +192,8 @@ impl App {
         self.with_rows(RowsSeen::look_for_changes);
     }
 
-    /// The user has done something: what the lists are like now they know, or did themselves.
+    /// The user has done something ([`App::acts`]): what the lists are like now they know, or did
+    /// themselves.
     pub(super) fn rows_after_input(&mut self) {
         self.with_rows(|seen, names| {
             seen.acted = true;
@@ -169,8 +208,10 @@ impl App {
         let Some(hit) = self.hits.at_rect(column, row) else {
             return true;
         };
+        let in_window = self.modal.is_some();
         let meant = self.with_rows(|seen, names| {
-            seen.is_meant(Position::new(column, row), hit, names.of(hit.1))
+            let click = Position::new(column, row);
+            seen.is_meant(click, hit, names.of(hit.1), in_window)
         });
         if !meant {
             self.dirty = true;
@@ -183,7 +224,7 @@ impl App {
 #[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(RowsSeen {
     rows,
-    stood,
+    before,
     acted,
     by_others,
     hashes

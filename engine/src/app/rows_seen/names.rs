@@ -1,8 +1,10 @@
 //! Which entry a row is: a number made of what tells the entry from the others of its list, and
-//! never of its place there. Two parts of one row (the line and its button) have the same one.
+//! never of its place there. A row and a button about the same entry are two things to click, and
+//! have different numbers: the one can come to where the other was.
 
 use std::cell::OnceCell;
 use std::hash::{BuildHasher, Hash, RandomState};
+use std::mem::discriminant;
 
 use super::Row;
 use crate::action::Action;
@@ -36,18 +38,18 @@ impl<'a> Names<'a> {
         }
     }
 
-    /// The rows of the frame that was just drawn.
+    /// What can be clicked in the frame that was just drawn.
     pub(super) fn drawn(&self) -> Vec<Row> {
         let row = |&(at, id): &(_, HitId)| {
-            let seen = self.of(id)?;
-            Some(Row {
+            let seen = self.of(id);
+            Row {
                 at,
                 id,
                 seen,
-                known: Some(seen),
-            })
+                known: seen,
+            }
         };
-        self.app.hits.entries().iter().filter_map(row).collect()
+        self.app.hits.entries().iter().map(row).collect()
     }
 
     /// `list` keeps the entries of two lists apart that could be drawn at the same place.
@@ -55,12 +57,16 @@ impl<'a> Names<'a> {
         Some(self.hashes.hash_one((list, entry)))
     }
 
-    /// The entry a click on `hit` is for. `None`: there is none in its list any more, or it is no
-    /// row of a list that changes.
-    ///
+    /// The entry a click on `hit` is for, and as what of it (its row, its button). `None`: there is
+    /// none in its list any more, or it is no row of a list that changes.
+    pub(super) fn of(&self, hit: HitId) -> Option<u64> {
+        let entry = self.entry(hit)?;
+        Some(self.hashes.hash_one((discriminant(&hit), entry)))
+    }
+
     /// A new `HitId` with the number of a row belongs to the arms with a name, unless nothing but
     /// the user's own input can change what that number stands for.
-    pub(super) fn of(&self, hit: HitId) -> Option<u64> {
+    fn entry(&self, hit: HitId) -> Option<u64> {
         let app = self.app;
         match hit {
             HitId::Palette(row) => {
@@ -370,16 +376,17 @@ impl<'a> Names<'a> {
         }
     }
 
-    /// The account's sessions, and the buttons for the highlighted one.
+    /// The account's sessions, the buttons for the highlighted one, and all others of that window:
+    /// they stand close below the list, and move with its length.
     fn in_sessions(&self, click: DevicesClick) -> Option<u64> {
         let Some(Modal::Sessions(popup)) = &self.app.modal else {
             return None;
         };
         let sessions = self.app.devices.sessions();
         let session = match click {
-            DevicesClick::Row(row) => sessions.get(row),
+            DevicesClick::Row(row) => Some(sessions.get(row)?),
             DevicesClick::Rename | DevicesClick::Verify | DevicesClick::SignOut => {
-                popup.selected_session(sessions)
+                Some(popup.selected_session(sessions)?)
             }
             DevicesClick::Addresses
             | DevicesClick::Confirm
@@ -399,6 +406,7 @@ impl<'a> Names<'a> {
             | DevicesClick::NewCode
             | DevicesClick::CopyAddress => None,
         };
-        self.name("sessions", &session?.device_id)
+        let session = session.map(|session| &session.device_id);
+        self.name("sessions", (discriminant(&click), session))
     }
 }
