@@ -8,9 +8,8 @@ use matrix_sdk::Client;
 use matrix_sdk::config::SyncSettings;
 use zeroize::Zeroizing;
 
-use super::{
-    BackupUpload, DevicesCmd, DevicesEvent, ServerBackup, SessionTrust, SignOutOutcome, export_keys,
-};
+use super::key_files::export_keys;
+use super::{BackupUpload, DevicesCmd, DevicesEvent, ServerBackup, SessionTrust, SignOutOutcome};
 use crate::matrix::testing::{
     came, first_device, homeserver, new_account, trace, wait_for, worker_paths,
 };
