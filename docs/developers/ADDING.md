@@ -215,7 +215,8 @@ Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUN
 - `matrix/outbox/sdk_tests/ways.rs`: whether it goes through the send queue, past it, or writes nothing.
   If it writes, also who knows that it is not sent yet: the questions before a logout and before a room is
   left say it. Where only the worker knows (`Beside`, a lane's `Answer::alone`), the test in
-  `matrix/rooms/order/alone.rs` wants a line, too.
+  `matrix/rooms/order/alone.rs` wants a line, too. Where the app knows, it calls `Seen::went_over`
+  (`app/queued.rs`) as it hears that the queue has it, or the questions miss it for a second.
 - `app/samples.rs`: a sample of the event, for the tests that let the app hear everything a worker can
   say.
 
