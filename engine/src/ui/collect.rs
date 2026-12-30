@@ -175,7 +175,7 @@ fn draw_archive(frame: &mut Frame, app: &mut App, area: Rect, archive: &ArchiveP
                 room,
                 Role::Muted,
             ));
-            ("Enter close", CLOSE)
+            ("Enter or Esc close", CLOSE)
         }
         ArchiveStage::Failed(why) => {
             rows.extend(sentences(
@@ -184,7 +184,7 @@ fn draw_archive(frame: &mut Frame, app: &mut App, area: Rect, archive: &ArchiveP
                 room,
                 Role::Error,
             ));
-            ("Enter close", CLOSE)
+            ("Enter or Esc close", CLOSE)
         }
     };
     let labels: Vec<&str> = buttons.iter().map(|(label, _)| *label).collect();
@@ -312,7 +312,7 @@ fn draw_catch_up(frame: &mut Frame, app: &mut App, area: Rect, catch_up: &mut Ca
                 None => "Nothing is unread in this room.",
             };
             head.extend(sentences(&theme, nothing, room, Role::Text));
-            ("Enter close", CLOSE)
+            ("Enter or Esc close", CLOSE)
         }
         CatchUpStage::NothingInNewest => {
             head.extend(sentences(
@@ -325,11 +325,11 @@ fn draw_catch_up(frame: &mut Frame, app: &mut App, area: Rect, catch_up: &mut Ca
                 room,
                 Role::Text,
             ));
-            ("Enter close", CLOSE)
+            ("Enter or Esc close", CLOSE)
         }
         CatchUpStage::Failed(why) => {
             head.extend(sentences(&theme, &sanitize_line(why), room, Role::Error));
-            ("Enter close", CLOSE)
+            ("Enter or Esc close", CLOSE)
         }
     };
     let lines = |rows: Vec<Row>| rows.into_iter().map(|(line, _)| line).collect();
