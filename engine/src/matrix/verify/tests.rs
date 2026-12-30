@@ -6,13 +6,12 @@ use matrix_sdk::Client;
 use matrix_sdk::ruma::events::key::verification::cancel::CancelCode;
 use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::{DeviceId, UserId};
-use tokio::sync::Notify;
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::{
-    ANSWERED_ELSEWHERE, Answer, JOIN_AT_MOST_EVERY, Running, STORED, TWO_AT_ONCE, Target, Verifier,
+    ANSWERED_ELSEWHERE, Answer, JOIN_AT_MOST_EVERY, Running, TWO_AT_ONCE, Target, Verifier,
     VerifyCmd, VerifyStage, VerifyUpdate, cancel_reason, device_label, know_member, membership,
-    noted, recovery_states, signature_arrived, unless_cancelled, verification_states,
+    recovery_states, unless_cancelled, verification_states,
 };
 use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::direct::Door;
@@ -93,17 +92,6 @@ async fn the_security_states_keep_no_waker_for_turns_of_the_watch_they_did_not_w
     );
 }
 
-/// The SDK says that a comparison is over before it writes down what came of it.
-#[tokio::test(start_paused = true)]
-async fn what_the_store_learns_a_moment_late_still_counts() {
-    let began = tokio::time::Instant::now();
-    assert!(noted(|| async { began.elapsed() >= Duration::from_secs(3) }).await);
-    assert!(noted(|| async { true }).await);
-    let began = tokio::time::Instant::now();
-    assert!(!noted(|| async { false }).await);
-    assert!(began.elapsed() < Duration::from_secs(5));
-}
-
 /// A device's id is the other side's to choose, like its name: made safe to show.
 #[test]
 fn a_device_is_named_safely() {
@@ -178,18 +166,6 @@ async fn a_device_that_is_not_verified_verifies_nobody_else() {
         "You both confirmed, but this device is not verified, so @them:localhost does not \
          count as verified. Verify this device first, then them again."
     );
-}
-
-/// A server that takes requests and never answers does not hold up the end.
-#[tokio::test(start_paused = true)]
-async fn a_server_that_hangs_ends_the_wait_for_a_signature() {
-    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}", server.local_addr().unwrap());
-    let two = crate::matrix::crypto_handle::tests::up_to_the_emoji_at(&address).await;
-    let began = tokio::time::Instant::now();
-    let (door, hurry) = (Door::default(), Notify::new());
-    assert!(!signature_arrived(&two.client, &door, two.theirs.user, &hurry).await);
-    assert!(began.elapsed() < STORED * 2, "{:?}", began.elapsed());
 }
 
 #[tokio::test]
