@@ -129,7 +129,7 @@ know a new one as soon as it is there:
 |---|---|
 | `app/lists/tests/every_window.rs` | for a list: `open_place` in `app/lists.rs` (or an arm of its own in `App::move_in_list`), so that its keys and the wheel move it, a line in `TABLE` in `app/lists/tests.rs`, and one in `LISTS` in `ui/rows_in_view.rs` if it is in `open_place`. For a text: `App::modal_text`, so that the wheel scrolls it. |
 | `app/once/tests/every_window.rs` | `shows_a_text` in `app/once.rs`, if letters scroll it: a held `j` goes on. `deletes_a_row` there, if Del takes a row away: a held Del takes one. |
-| `app/worker_restart/open_window.rs` | for what it asks the worker as it opens, at its last row or for what is typed into it: `App::resume_after_restart`, which asks again once another worker is there, and `App::clear_in_flight_for_restart` for what it waits for. The test opens it during a restart too, so ask only where `App::worker_live` says that somebody can answer. |
+| `app/worker_restart/open_window.rs` | for what it asks the worker as it opens, at its last row or for what is typed into it: `App::resume_after_restart`, which asks again once another worker is there, and `App::clear_in_flight_for_restart` for what it waits for. The test opens it during a restart too, so ask only where `App::worker_live` says that somebody can answer. What it does not ask for again it has to say on the screen, or its last row has to go on. |
 | `app/text_field/tests/every_window.rs` | a case for each of its text fields in `cases` in `app/text_field/tests/cases.rs`, which the tests type, paste and click into |
 
 **With a question** ("Press again"), its kind is an `About` in `app/question.rs`. The compiler asks
@@ -229,7 +229,7 @@ Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUN
 - `app/worker_restart/every_request.rs`: `App::clear_in_flight_for_restart`, for a field of `App` that
   waits for the answer. After a restart of the worker the answer never comes, and what waits for it
   waits for good. The test asks for everything twice, with a restart between, and once more where the
-  first time was during a restart.
+  first time was during a restart. It goes through all actions, rows of the palette and buttons.
 - `app/late_news.rs`: whether the app has to hear the event although no session is there
   (`App::heard_while_logged_out`). Every other one is dropped then. That is right for most; add such a
   one to `by_hand` there. An event of a subject that has enums of its own is asked about too: its name
