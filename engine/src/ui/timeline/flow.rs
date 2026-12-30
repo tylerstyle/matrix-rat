@@ -13,7 +13,7 @@ pub(super) struct Before {
     /// An empty row goes first.
     pub(super) gap: bool,
     /// A further message of a run of one sender's messages, under the header of the
-    /// first: its first line starts with a dot ([`DOT`]) to tell it from the one before.
+    /// first: its first line starts with a dot ([`DOT`](super::row::DOT)) to tell it from the one before.
     pub(super) further: bool,
     /// The message before it, from the same sender, carries the same shield.
     pub(super) repeated_shield: bool,

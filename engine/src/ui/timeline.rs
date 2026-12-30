@@ -17,7 +17,8 @@
 //! | `notes.rs` | transcripts and translations under a message, and the buttons that ask for them |
 //! | `receipts.rs` | who has read up to where, at the end of a row |
 //! | `memo.rs` | which messages are as they were, so that their rows are kept |
-//! | `cache.rs` | the kept rows, what they depend on, and what a scrolled view holds on to |
+//! | `cache.rs` | the kept rows, and what they depend on |
+//! | `place.rs` | where the view stands among the rows |
 //! | `title.rs`, `banners.rs`, `corners.rs` | around the messages: the title, lines above them, pills in the corners |
 
 mod banners;
@@ -32,6 +33,7 @@ mod memo;
 mod message;
 mod notes;
 mod picture;
+mod place;
 mod poll;
 mod preview;
 mod reactions;
@@ -43,9 +45,10 @@ mod title;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use banners::{draw_call_banner, draw_replaced_banner};
-use cache::{Anchor, RowKey};
+use cache::RowKey;
 use corners::corner_pills;
 use lay::{EmoteView, Lay, PreviewView};
+use place::{Anchor, place_view};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
@@ -61,7 +64,7 @@ use super::pills::{Pill, pill_row};
 use crate::action::{Action, Pane};
 use crate::app::App;
 use crate::images::EMOTE_CELLS;
-use crate::model::{MsgKind, RoomKind, SendState};
+use crate::model::{RoomKind, SendState};
 use crate::text::{line_width, truncate, width};
 use crate::theme::Role;
 
@@ -337,21 +340,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
                 key,
                 previous,
             );
-            let rows = &cache.rows;
             // Reading older messages (or paging forwards in a detached view): keep the
             // same bottom row on screen when messages arrive below or change height.
+            let view = &mut app.timeline;
             if let Some(anchor) = anchor
-                && (app.timeline.scroll > 0 || app.timeline.detached)
-                && let Some(at) = room.messages.iter().position(|m| m.id == anchor.id)
-                && let Some(last) = rows.iter().rposition(|row| row.source == at)
-                && let Some(first) = rows.iter().position(|row| row.source == at)
+                && (view.scroll > 0 || view.detached)
+                && let Some(scroll) = anchor.hold(&cache.rows, &room.messages, view.scroll)
             {
-                let bottom = last.saturating_sub(anchor.below).max(first);
-                let pinned = rows.len() - 1 - bottom;
-                // What the user scrolled since then still counts.
-                app.timeline.scroll = pinned
-                    .saturating_add(app.timeline.scroll)
-                    .saturating_sub(anchor.scroll);
+                view.scroll = scroll;
             }
             cache
         }
@@ -363,62 +359,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
     let height = content.height as usize;
     let max_scroll = rows.len().saturating_sub(height);
 
-    let view = &mut app.timeline;
-    // Height changed since the last draw (resize, phone keyboard, composer or banner
-    // height change): fit the scroll position to the new height once, keeping the
-    // selected message in view if it was visible before (and leaving a view that
-    // follows the newest or scrolled away from selection where it is).
-    let height_changed = view.page != 0 && view.page != height;
-    let keep_selected = height_changed && view.selected_in_view;
-    view.drawn = true;
-    view.view_full = rows.len() > height;
-    view.page = height;
-    view.scroll = view.scroll.min(max_scroll);
-    let mut top = max_scroll - view.scroll;
-    if view.reveal_unread {
-        view.reveal_unread = false;
-        // The "new" line goes to the top of the view when what is below it does not
-        // fit; when it does, the newest message stays at the bottom.
-        if let Some(at) = room
-            .messages
-            .iter()
-            .position(|m| m.kind == MsgKind::ReadMarker)
-            && let Some(line) = rows.iter().position(|row| row.source == at)
-        {
-            top = line.min(max_scroll);
-            view.scroll = max_scroll - top;
-        }
-    }
-    if view.reveal_selected || keep_selected {
-        view.reveal_selected = false;
-        if let Some(selected) = view.selected {
-            let first = rows.iter().position(|r| r.msg == Some(selected));
-            let last = rows.iter().rposition(|r| r.msg == Some(selected));
-            if let (Some(first), Some(last)) = (first, last) {
-                // The find bar lies over the top rows; a found message goes below it.
-                let covered = if matches!(app.modal, Some(crate::modal::Modal::Search(_))) {
-                    4.min(height.saturating_sub(1))
-                } else {
-                    0
-                };
-                if first < top + covered {
-                    top = first.saturating_sub(covered);
-                } else if last >= top + height {
-                    top = (last + 1 - height).min(first);
-                }
-                view.scroll = max_scroll - top.min(max_scroll);
-                top = max_scroll - view.scroll;
-            }
-        }
-    }
-    let selected = view.selected;
-    let scroll = view.scroll;
-
-    // Showing the oldest loaded row: more history is wanted.
-    view.want_older = top == 0;
-    view.at_top = top == 0;
-    // Showing the newest loaded row in a detached slice: more forward history is wanted.
-    view.want_newer = view.detached && !view.reached_end && scroll == 0;
+    // The find bar lies over the top rows; a found message goes below it.
+    let covered = match app.modal {
+        Some(crate::modal::Modal::Search(_)) => 4,
+        _ => 0,
+    };
+    let top = place_view(&mut app.timeline, rows, &room.messages, height, covered);
+    let selected = app.timeline.selected;
+    let scroll = app.timeline.scroll;
 
     // A short conversation sits at the bottom, next to the composer.
     let pad = height.saturating_sub(rows.len()) as u16;
@@ -676,16 +624,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
 
     // Remember what is at the bottom of a scrolled or detached view, to stay there (see `Anchor`).
     let anchor = ((scroll > 0 || app.timeline.detached) && last_visible > 0)
-        .then(|| {
-            let bottom = last_visible - 1;
-            let source = rows[bottom].source;
-            let id = room.messages.get(source)?.id.clone();
-            let below = rows[bottom + 1..]
-                .iter()
-                .take_while(|row| row.source == source)
-                .count();
-            (!id.is_empty()).then_some(Anchor { id, below, scroll })
-        })
+        .then(|| Anchor::at(last_visible - 1, rows, &room.messages, scroll))
         .flatten();
 
     if max_scroll > 0 {

@@ -1,7 +1,7 @@
-//! The rows of the open room are kept from frame to frame: what they depend on, and what was at the
-//! bottom of a view that is scrolled up.
+//! The rows of the open room are kept from frame to frame, with everything that they depend on.
 
 use super::memo;
+use super::place::Anchor;
 use super::row::Row;
 use crate::config::LinkPreviews;
 use crate::dates::Dates;
@@ -107,28 +107,6 @@ impl std::fmt::Debug for RowCache {
             .field("colour_tries", &self.colour_tries)
             .field("memo", &self.memo)
             .field("anchor", &self.anchor)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Pins the view to a message while the rows around it change: new messages below,
-/// a picture whose size becomes known, another width.
-#[derive(Clone)]
-pub(super) struct Anchor {
-    /// The message the bottom row of the view belonged to.
-    pub(super) id: String,
-    /// Rows of that message below the bottom row of the view.
-    pub(super) below: usize,
-    /// The scroll position this was recorded at.
-    pub(super) scroll: usize,
-}
-
-/// Hand-written: which message it is stays out of logs.
-impl std::fmt::Debug for Anchor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Anchor")
-            .field("below", &self.below)
-            .field("scroll", &self.scroll)
             .finish_non_exhaustive()
     }
 }
