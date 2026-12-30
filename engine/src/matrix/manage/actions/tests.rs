@@ -1,8 +1,8 @@
 use super::{
-    direct_chat, join, levels_or_why, notification_mode, noting_time, suggested_version, via_names,
+    Chat, direct_chat, join, levels_or_why, notification_mode, noting_time, suggested_version,
+    via_names,
 };
 use crate::matrix::MatrixEvent;
-use crate::matrix::direct::Door;
 use crate::matrix::left::LeftRooms;
 use crate::matrix::left::testing::{BOB, Server};
 use crate::matrix::manage::tests::{commands, is_answer, next_manage, told, unanswered};
@@ -359,18 +359,23 @@ async fn a_chat_left_here_is_not_taken_for_the_chat_with_that_person() {
     }
     .client()
     .await;
-    let (left, door) = (LeftRooms::default(), Door::default());
-    assert_eq!(
-        direct_chat(&client, &left, &door, &DirectChats::default(), BOB, false).await,
-        Ok(Some(chat.to_string()))
-    );
+    let left = LeftRooms::default();
+    assert_eq!(chat_with_bob(&client, &left).await, Some(chat.to_string()));
     // Left, and looking joined still: there is no chat with Bob (and one would be
     // made, were it asked for).
     left.mark(chat);
-    assert_eq!(
-        direct_chat(&client, &left, &door, &DirectChats::default(), BOB, false).await,
-        Ok(None)
-    );
+    assert_eq!(chat_with_bob(&client, &left).await, None);
+}
+
+/// The direct chat with Bob that is there.
+async fn chat_with_bob(client: &Client, left: &LeftRooms) -> Option<String> {
+    let direct = DirectChats::default();
+    match direct_chat(client, left, &direct, BOB, false).await {
+        Ok(Some(Chat::There(id))) => Some(id),
+        Ok(None) => None,
+        Ok(Some(Chat::New(..))) => panic!("one was made"),
+        Err(why) => panic!("{}", why.could_not()),
+    }
 }
 
 /// The server tells of a new chat before the other person is invited, and the members
@@ -403,11 +408,16 @@ async fn the_first_message_in_a_new_chat_can_be_read_there() {
     // The room is there already, with Alice alone in it.
     room.sync_members().await.unwrap();
     assert!(room.are_members_synced());
-    let (left, door) = (LeftRooms::default(), Door::default());
-    assert_eq!(
-        direct_chat(&client, &left, &door, &DirectChats::default(), BOB, true).await,
-        Ok(Some(inviting::ROOM.to_owned()))
-    );
+    let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+    manager.handle(ManageCmd::DirectChat {
+        request: 1,
+        user_id: BOB.to_owned(),
+        create: true,
+    });
+    match next_manage(&mut received).await {
+        ManageEvent::Opened { result, .. } => assert_eq!(result, Ok(inviting::ROOM.to_owned())),
+        other => panic!("{other:?}"),
+    }
     inviting::say(&room, "hello Bob").await;
     assert_eq!(inviting::count(&server, inviting::is_to_device), 1);
 }
@@ -421,12 +431,9 @@ async fn an_invitation_to_a_chat_left_before_is_the_chat_with_that_person() {
     }
     .client()
     .await;
-    let (left, door) = (LeftRooms::default(), Door::default());
+    let left = LeftRooms::default();
     left.mark(chat);
-    assert_eq!(
-        direct_chat(&client, &left, &door, &DirectChats::default(), BOB, false).await,
-        Ok(Some(chat.to_string()))
-    );
+    assert_eq!(chat_with_bob(&client, &left).await, Some(chat.to_string()));
 }
 
 const CHAT: &str = "!chat:localhost";
@@ -680,6 +687,73 @@ async fn left_a_direct_chat(
     };
     manager.stop();
     (account, client, told)
+}
+
+/// The user would do it a second time, or think that they are still in the room. (Each of these
+/// steps ends sooner than the time a command gets in all; here a command gets less.)
+#[tokio::test]
+async fn a_change_is_told_as_made_though_what_follows_it_is_never_answered() {
+    use crate::matrix::spaces::SpaceEdit;
+    use crate::matrix::spaces::fake::{self, Reply, Request};
+
+    type Silent = fn(&Request) -> bool;
+    let leaves: Silent = |request| request.path.ends_with("/forget");
+    let edits: Silent = |request| request.path.contains("/state/m.space.parent/");
+    let starts: Silent = |request| request.path.ends_with("/members");
+    let commands_and_silent = [
+        (
+            ManageCmd::Leave {
+                room_id: CHAT.to_owned(),
+            },
+            leaves,
+        ),
+        (
+            ManageCmd::EditSpace {
+                request: 1,
+                space_id: "!space:localhost".to_owned(),
+                child_id: CHAT.to_owned(),
+                edit: SpaceEdit::Add,
+            },
+            edits,
+        ),
+        (
+            ManageCmd::DirectChat {
+                request: 2,
+                user_id: BOB.to_owned(),
+                create: true,
+            },
+            starts,
+        ),
+    ];
+    let mut all = Vec::new();
+    for (command, silent) in commands_and_silent {
+        let name = command.name();
+        let rooms = serde_json::json!({ "join": {
+            CHAT: fake::joined(false, Vec::new()),
+            "!space:localhost": fake::joined(true, Vec::new()),
+        } });
+        let answer = move |request: &Request| {
+            if request.path.ends_with("/createRoom") {
+                let room = serde_json::json!({ "room_id": "!new:localhost" });
+                return Some(Reply::Json(room.to_string()));
+            }
+            silent(request).then_some(Reply::Never)
+        };
+        let server = fake::Server::answering(rooms, Box::new(answer)).await;
+        let (client, inside) = fake::own_client(&server, None).await;
+        let (manager, mut received) = commands(&client, &LeftRooms::default()).await;
+        let mut manager = manager.with_crypto(inside);
+        manager.task_budget = Duration::from_secs(10);
+        let (event, _) = unanswered(&server, &mut manager, &mut received, command, silent).await;
+        let result = match event {
+            ManageEvent::Left { result, .. } | ManageEvent::SpaceEdited { result, .. } => result,
+            ManageEvent::Opened { result, .. } => result.map(|_| ()),
+            other => panic!("{other:?}"),
+        };
+        all.extend(result.err().map(|why| (name, why)));
+        manager.stop();
+    }
+    assert!(all.is_empty(), "told as failed: {all:?}");
 }
 
 /// The direct chats that the last sync told of.

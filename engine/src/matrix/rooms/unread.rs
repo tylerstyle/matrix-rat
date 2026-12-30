@@ -5,6 +5,7 @@
 //! threads of a room in [`crate::matrix::threads`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use matrix_sdk::Room;
@@ -12,6 +13,7 @@ use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk_ui::timeline::Timeline;
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::building::room_timeline;
 use super::{PAGE, is_joined};
 use crate::logsafe;
 use crate::matrix::{MatrixEvent, SdkResult, paging};
@@ -35,6 +37,47 @@ pub(super) async fn note_read(
     if let Some(newest) = timeline.latest_event_id().await {
         read_here.read(timeline.room().room_id(), root, newest);
     }
+}
+
+/// Marks `rooms` as read, one after the other, and says how many could not be. One whose
+/// timeline is open comes with it. A room for which the server does not answer `within` that time
+/// counts as one that could not be, and does not hold up the others.
+pub(super) async fn mark_rooms_read(
+    rooms: Vec<(Room, Option<Arc<Timeline>>)>,
+    receipt: ReceiptType,
+    flags: &UnreadFlags,
+    left: &crate::matrix::left::LeftRooms,
+    read_here: &crate::matrix::notify::ReadHere,
+    within: Duration,
+) -> usize {
+    let mut failed = 0;
+    for (room, open) in rooms {
+        if !is_joined(&room, left) {
+            continue;
+        }
+        let marking = async {
+            #[cfg_attr(
+                target_family = "wasm",
+                expect(
+                    clippy::arc_with_non_send_sync,
+                    reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
+                )
+            )]
+            let timeline = match open {
+                Some(timeline) => timeline,
+                None => Arc::new(room_timeline(&room).await?),
+            };
+            mark_room_read(&timeline, receipt.clone(), flags, left, read_here).await
+        };
+        let why = match rt::timeout(within, marking).await {
+            Ok(Ok(())) => continue,
+            Ok(Err(err)) => logsafe::kind_any(&err),
+            Err(_) => logsafe::TIMED_OUT,
+        };
+        tracing::debug!(%why, "could not mark a room as read");
+        failed += 1;
+    }
+    failed
 }
 
 /// Marks a room as read up to its newest message: the receipt (public or private),

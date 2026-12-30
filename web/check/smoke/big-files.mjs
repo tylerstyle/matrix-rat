@@ -1,16 +1,40 @@
 // Large files, sent and saved: the app's memory never shrinks, so they must pass it in pieces.
 // Choosing files and dropping them is in files.mjs.
 
-import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { downloadsDir, info, noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { send, waitEvent } from "./driver/devtools.mjs";
-import { Page } from "./driver/page.mjs";
-import { afterLogin, afterStart, isSyncedScreen, putAwayOffers } from "./driver/login.mjs";
+import { wasmBytes, WATCH_WASM } from "./driver/watches.mjs";
+import { keepDownloads, Page } from "./driver/page.mjs";
+import { afterStart, isSyncedScreen, logInOn, putAwayOffers } from "./driver/login.mjs";
+import { createRoom, ENCRYPTED, joinRoom, sendMessage, upload } from "./driver/server.mjs";
+import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
+import { attachFiles, openRoomOn } from "./driver/chat.mjs";
+import { recordClip } from "./driver/clips.mjs";
+import { encrypted } from "./driver/encrypted-file.mjs";
 
-// --- 5a-5b. Sending a large video: the page's wasm memory (send-memory) --------------
+const mb = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
+// The most memory a page's process has taken so far (its peak resident size, of the
+// largest one): the wasm memory and the JS copies of a file together, as a phone
+// counts them. The browser runs on this machine, without a sandbox.
+async function processPeak() {
+  const procs = (await send("SystemInfo.getProcessInfo").catch(() => null))?.processInfo ?? [];
+  let peak = 0;
+  for (const proc of procs.filter((p) => p.type === "renderer")) {
+    try {
+      const hwm = /VmHWM:\s+(\d+) kB/.exec(readFileSync(`/proc/${proc.id}/status`, "utf8"));
+      if (hwm) peak = Math.max(peak, Number(hwm[1]) * 1024);
+    } catch {
+      // Gone, or not readable: not counted.
+    }
+  }
+  return peak;
+}
+
+// --- Sending a large video: the page's wasm memory (send-memory) ---------------------
 
 // A 50 MB video sent in an encrypted room grew the browser's wasm memory by 27 times its
 // size (1.4.3: the SDK's IndexedDB media store encodes a file it keeps as a JSON array of
@@ -23,47 +47,13 @@ import { afterLogin, afterStart, isSyncedScreen, putAwayOffers } from "./driver/
 // sent and the page reloaded during its upload: it ends as a send that failed, with a
 // note, and nothing tries the upload again.
 export async function sendMemory() {
-  const homeserver = new URL(sessionUrl).origin;
-  const cs = async (method, path, token, body) => {
-    const headers = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (body !== undefined) headers["Content-Type"] = "application/json";
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const json = await res.json().catch(() => null);
-    return { ok: res.ok, status: res.status, json };
-  };
-  // The wasm memories the page makes (as check/bench-archive.mjs), and a fetch that answers
-  // the upload and the upload limit itself: an upload is held unanswered while
-  // `__mrHoldUploads` is set. It counts what it saw.
-  const SEND_HOOK = `(() => {
-    window.__wasmMemories = [];
-    const OrigMemory = WebAssembly.Memory;
-    function TrackedMemory(desc) {
-      const mem = new OrigMemory(desc);
-      window.__wasmMemories.push(mem);
-      return mem;
-    }
-    TrackedMemory.prototype = OrigMemory.prototype;
-    WebAssembly.Memory = TrackedMemory;
-    const keep = (res) => {
-      const inst = res && res.instance ? res.instance : res;
-      const mem = inst && inst.exports && inst.exports.memory;
-      if (mem instanceof OrigMemory && !window.__wasmMemories.includes(mem)) window.__wasmMemories.push(mem);
-      return res;
-    };
-    const origInst = WebAssembly.instantiate;
-    WebAssembly.instantiate = function () { return origInst.apply(this, arguments).then(keep); };
-    const origStreaming = WebAssembly.instantiateStreaming;
-    if (origStreaming) {
-      WebAssembly.instantiateStreaming = function () { return origStreaming.apply(this, arguments).then(keep); };
-    }
+  // The page's wasm memories, and a fetch that answers the upload and the upload limit itself:
+  // an upload is held unanswered while `__mrHoldUploads` is set. It counts what it saw.
+  const SEND_HOOK = `${WATCH_WASM}
+  (() => {
     const log = window.__mrSend = { config: 0, uploads: 0, held: 0, sent: 0, firstUpload: 0, firstSent: 0, atUpload: [], atSent: [], uploadBytes: [] };
     // The wasm memory's size when an upload goes out and when its event does: where it grew.
-    const wasmNow = () => window.__wasmMemories.reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0);
+    const wasmNow = window.__wasmBytes;
     // Each size the wasm memory took, and when: the steps of a send between two of the page's tasks.
     log.steps = [];
     setInterval(() => {
@@ -132,104 +122,35 @@ export async function sendMemory() {
   const SIZE = Math.round(Number(process.env.SMOKE_SEND_MB || 20) * 1e6);
   const SMALL_ONE = 3_000_000;
   const dir = mkdtempSync(join(tmpdir(), "mr-send-memory-"));
-  let bobAuth = null;
-  let roomId = null;
+  let bobToken = "";
+  let roomId = "";
   const page = await Page.open("send-memory", null, 1280, 800, "dark");
   try {
     for (const [name, size] of [["clip1.mp4", SIZE], ["clip2.mp4", SIZE], ["clip3.mp4", SMALL_ONE]]) {
       writeFileSync(join(dir, name), randomBytes(size));
     }
     await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: SEND_HOOK });
-    noted.secret("password", "bobpass");
-    bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
-      type: "m.login.password",
-      identifier: { type: "m.id.user", user: "bob" },
-      password: "bobpass",
-      initial_device_display_name: "smoke send-memory setup",
-    })).json;
-    const bobToken = bobAuth?.access_token;
-    noted.answered(bobAuth);
-    roomId = (await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Send Memory Room",
-      preset: "private_chat",
-      initial_state: [{
-        type: "m.room.encryption",
-        state_key: "",
-        content: { algorithm: "m.megolm.v1.aes-sha2" },
-      }],
-    })).json?.room_id;
-    if (roomId) noted.named("room", roomId);
+    bobToken = (await logInAtServer("bob", "bobpass", "smoke send-memory setup")).access_token;
+    roomId = await createRoom(bobToken, "Send Memory Room", ENCRYPTED);
 
-    const login = async () => {
-      await page.waitText("Log in to Matrix", 60000);
-      await page.clearField();
-      await page.type(homeserver);
-      await page.key("Tab", "Tab", 9);
-      await page.type("bob");
-      await page.key("Tab", "Tab", 9);
-      await page.type("bobpass");
-      await page.key("Enter", "Enter", 13);
-    };
-    // After the login (`fresh`) or a reload with its stores.
-    const openRoom = async (fresh = true) => {
-      const synced = await page.waitFor((t) => isSyncedScreen(t), "synced session for send-memory", 60000) &&
-        (await (fresh ? afterLogin(page, "bob") : afterStart(page, "bob")));
-      await page.key("k", "KeyK", 75, 2);
-      await page.type("send memory");
-      await page.waitFor(
-        (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("send memory")),
-        "filtered send memory room",
-        15000,
-      );
-      await page.key("Enter", "Enter", 13);
-      return synced && (await page.waitFor(
-        (t) => t.split("\n")[0].includes("#Send Memory Room"),
-        "opened send memory room",
-        15000,
-      ));
-    };
     await page.navigate(sessionUrl);
-    await login();
-    const opened = await openRoom();
-    const sess = await page.eval(`(() => {
-      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
-      return { r, p: localStorage.getItem('mr.passphrase') };
-    })()`);
-    if (sess?.r) {
-      noted.kept(sess.r);
-    }
-    if (sess?.p) noted.secret("passphrase", sess.p);
+    const { loggedIn } = await logInOn(page, "bob", "bobpass");
+    const opened = loggedIn && (await openRoomOn(page, "Send Memory Room"));
+    // The same after a reload, with the stores of the login.
+    const reopen = async () =>
+      (await page.waitFor((t) => isSyncedScreen(t), "synced session for send-memory", 60000)) &&
+        (await afterStart(page, "bob")) && (await openRoomOn(page, "Send Memory Room"));
     await page.cmd("DOM.enable");
     await page.cmd("Page.setInterceptFileChooserDialog", { enabled: true });
 
-    const wasm = () => page.eval("(window.__wasmMemories || []).reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0)");
+    const wasm = () => wasmBytes(page);
+    const wholeMb = (bytes) => `${(bytes / 1e6).toFixed(0)} MB`;
     const counts = () => page.eval("JSON.parse(JSON.stringify(window.__mrSend || {}))");
-    const mb = (bytes) => `${(bytes / 1e6).toFixed(0)} MB`;
-    // The most memory a page's process has taken so far (its peak resident size, of the
-    // largest one): the wasm memory and the JS copies of a file together, as a phone
-    // counts them. The browser runs on this machine, without a sandbox.
-    const processPeak = async () => {
-      const procs = (await send("SystemInfo.getProcessInfo").catch(() => null))?.processInfo ?? [];
-      let peak = 0;
-      for (const proc of procs.filter((p) => p.type === "renderer")) {
-        try {
-          const hwm = /VmHWM:\s+(\d+) kB/.exec(readFileSync(`/proc/${proc.id}/status`, "utf8"));
-          if (hwm) peak = Math.max(peak, Number(hwm[1]) * 1024);
-        } catch {
-          // Gone, or not readable: not counted.
-        }
-      }
-      return peak;
-    };
     // Picks `name` with Alt-A and sends it with Enter: whether its chip came and went.
     const pickAndSend = async (name) => {
       // An offer that came late is put away first.
       if (!(await putAwayOffers(page, 0)).free) return false;
-      const chooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId, 15000);
-      await page.key("a", "KeyA", 65, 1);
-      const chooser = await chooserP.catch(() => null);
-      if (!chooser) return false;
-      await page.cmd("DOM.setFileInputFiles", { backendNodeId: chooser.backendNodeId, files: [join(dir, name)] });
+      if (!(await attachFiles(page, [join(dir, name)]))) return false;
       const chip = await page.waitFor((t) => t.includes(name) && t.includes("✕"), `${name} attached`, 60000);
       if (!chip) return false;
       picked.push(await wasm());
@@ -268,35 +189,35 @@ export async function sendMemory() {
     const after1 = await wasm();
     const peak1 = await processPeak();
     // Said at once: a slow first send (1.4.3) may leave no time for the rest.
-    info(`send-memory: after one ${mb(SIZE)} video the wasm memory is ${mb(after1)} (${mb(before)} before), ` +
-      `the page's process peaked at ${mb(peak1)} (${mb(peak0)} before)`);
+    info(`send-memory: after one ${wholeMb(SIZE)} video the wasm memory is ${wholeMb(after1)} (${wholeMb(before)} before), ` +
+      `the page's process peaked at ${wholeMb(peak1)} (${wholeMb(peak0)} before)`);
     const sent2 = sent1 && (await pickAndSend("clip2.mp4")) && (await waitSent(2, 2));
     await sleep(3000);
     const after2 = await wasm();
     const peak2 = await processPeak();
     const growth1 = (after1 - before) / SIZE;
     const growth2 = (after2 - before) / SIZE;
-    info(`send-memory: wasm memory ${mb(before)} before, ${mb(after1)} after one ${mb(SIZE)} video ` +
-      `(+${growth1.toFixed(2)}x), ${mb(after2)} after a second (+${growth2.toFixed(2)}x)`);
+    info(`send-memory: wasm memory ${wholeMb(before)} before, ${wholeMb(after1)} after one ${wholeMb(SIZE)} video ` +
+      `(+${growth1.toFixed(2)}x), ${wholeMb(after2)} after a second (+${growth2.toFixed(2)}x)`);
     const steps = await counts().catch(() => ({}));
     info(`send-memory: the wasm memory's steps (ms after the first Enter, MB): ${JSON.stringify((steps.steps ?? [])
       .filter(([t]) => t >= firstEntered - 50).map(([t, size]) => [t - firstEntered, Math.round(size / 1e6)]))}`);
     info(`send-memory: the wasm memory when each file was picked ${JSON.stringify(picked.map(mb))}, when its upload ` +
       `went out ${JSON.stringify((steps.atUpload ?? []).map(mb))}, when its event did ${JSON.stringify((steps.atSent ?? []).map(mb))}`);
-    info(`send-memory: the page's process at its peak: ${mb(peak0)} before, ${mb(peak1)} after one ` +
-      `(+${((peak1 - peak0) / SIZE).toFixed(2)}x), ${mb(peak2)} after a second (+${((peak2 - peak0) / SIZE).toFixed(2)}x)`);
+    info(`send-memory: the page's process at its peak: ${wholeMb(peak0)} before, ${wholeMb(peak1)} after one ` +
+      `(+${((peak1 - peak0) / SIZE).toFixed(2)}x), ${wholeMb(peak2)} after a second (+${((peak2 - peak0) / SIZE).toFixed(2)}x)`);
     const counted = await counts().catch(() => ({}));
-    ok(`send-memory: two ${mb(SIZE)} videos go out in an encrypted room`, sent1 && sent2,
+    ok(`send-memory: two ${wholeMb(SIZE)} videos go out in an encrypted room`, sent1 && sent2,
       `${counted.uploads ?? 0} uploads, ${counted.sent ?? 0} events`);
     // Each upload carried the whole file (encrypted: as long as the file).
     const whole = (counted.uploadBytes ?? []).filter((length) => length >= SIZE).length;
-    ok(`send-memory: each video's upload carries all of its ${mb(SIZE)}`, sent2 && whole >= 2,
+    ok(`send-memory: each video's upload carries all of its ${wholeMb(SIZE)}`, sent2 && whole >= 2,
       `upload bodies ${JSON.stringify((counted.uploadBytes ?? []).map(mb))}`);
-    // 1.4.3: +27 times (and no upload begun after 4 minutes). Now some 5.3 times: the
+    // Some 5.3 times the file (it was 27 times once, before the app sent in pieces): the
     // picked file and the copy handed to the SDK (2 times; both let go before the upload),
     // then the SDK's own for the upload, which do not fit in the room those left: the file
     // read back, its encrypted copy (grown by doubling), the request's body.
-    ok(`send-memory: one ${mb(SIZE)} video grows the wasm memory by at most 6 times its size`,
+    ok(`send-memory: one ${wholeMb(SIZE)} video grows the wasm memory by at most 6 times its size`,
       sent1 && growth1 <= 6, `+${growth1.toFixed(2)}x`);
     // The second takes the room the first left.
     ok(`send-memory: a second one right after it grows it by at most 6.5 times one file in all`,
@@ -312,7 +233,7 @@ export async function sendMemory() {
       if (!heldSeen) await sleep(250);
     }
     await page.navigate(sessionUrl);
-    const reopened = heldSeen && (await openRoom(false));
+    const reopened = heldSeen && (await reopen());
     // "✕ not sent: the file was lost when the page reloaded. Discard this message, then
     // attach the file again."
     const failed = reopened && (await page.waitFor(
@@ -350,11 +271,10 @@ export async function sendMemory() {
       lostHints && notTried && discarded && unblocked && (afterDiscard.uploads ?? -1) === 0,
       `hints=${lostHints} enter=${notTried} discarded=${discarded} sent=${unblocked} uploads=${afterDiscard.uploads}`);
 
-    // A1-2 / H3-1 / H3-2 browser check: picking three 11 MB files (33 MB total, each <= 20 MB)
+    // Picking three 11 MB files (33 MB total, each <= 20 MB)
     // in one batch reads ONLY the first whole into wasm (`File.prototype.arrayBuffer` called
     // once), spills the 2nd and 3rd to `Source::Picked`, uploads the spilled files strictly
-    // one at a time (`maxConcurrentUploads === 1`; fails on f3a0c4d which ran both spilled
-    // big uploads concurrently), and delivers all three in exact pick order.
+    // one at a time (`maxConcurrentUploads === 1`), and delivers all three in exact pick order.
     const SPILL_SIZE = 11_000_000;
     for (const name of ["spill1.bin", "spill2.bin", "spill3.bin"]) {
       writeFileSync(join(dir, name), Buffer.alloc(SPILL_SIZE, 0x41));
@@ -383,16 +303,9 @@ export async function sendMemory() {
       return true;
     })()`);
     const sentBeforeSpill = (await counts().catch(() => ({}))).sent ?? 0;
-    const spillChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId, 15000);
-    if (unblocked) await page.key("a", "KeyA", 65, 1);
-    const spillChooser = unblocked ? await spillChooserP.catch(() => null) : null;
-    if (spillChooser) {
-      await page.cmd("DOM.setFileInputFiles", {
-        backendNodeId: spillChooser.backendNodeId,
-        files: [join(dir, "spill1.bin"), join(dir, "spill2.bin"), join(dir, "spill3.bin")],
-      });
-    }
-    const spillAttached = !!spillChooser && (await page.waitFor(
+    const spillPicked = unblocked &&
+      (await attachFiles(page, ["spill1.bin", "spill2.bin", "spill3.bin"].map((name) => join(dir, name))));
+    const spillAttached = spillPicked && (await page.waitFor(
       (t) => t.includes("spill1.bin") && t.includes("spill2.bin") && t.includes("spill3.bin"),
       "all three 11 MB batch files attached",
       15000,
@@ -443,39 +356,24 @@ export async function sendMemory() {
       File.prototype.arrayBuffer = function () { window.__reads++; return read.apply(this, arguments); };
       return true;
     })()`);
-    const touchChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId, 15000);
-    if (reopened) await page.key("a", "KeyA", 65, 1);
-    const touchChooser = reopened ? await touchChooserP.catch(() => null) : null;
-    if (touchChooser) {
-      await page.cmd("DOM.setFileInputFiles", {
-        backendNodeId: touchChooser.backendNodeId,
-        files: [join(dir, "clip4.mp4"), join(dir, "clip5.mp4")],
-      });
-    }
-    const touchRefused = !!touchChooser && (await page.waitText(
+    const touchPicked = reopened && (await attachFiles(page, [join(dir, "clip4.mp4"), join(dir, "clip5.mp4")]));
+    const touchRefused = touchPicked && (await page.waitText(
       "clip5.mp4 is 110 MB, too large to send from the browser (limit 104 MB)", 15000));
     const touchTaken = touchRefused && (await page.waitFor(
       (t) => t.includes("clip4.mp4") && t.includes("✕"), "clip4.mp4 attached", 15000));
     const touchReads = await page.eval("window.__reads");
     ok("send-memory: on a touch screen a 70 MB pick is taken but not read whole, a 110 MB one refused with a note",
       coarse && touchRefused && touchTaken && touchReads === 0,
-      `coarse=${coarse} chooser=${!!touchChooser} refused=${touchRefused} taken=${touchTaken} reads=${touchReads}`);
+      `coarse=${coarse} chooser=${touchPicked} refused=${touchRefused} taken=${touchTaken} reads=${touchReads}`);
     await page.screenshot("send-memory-touch-limit.png").catch(() => {});
   } finally {
     await page.close().catch(() => {});
-    const bobToken = bobAuth?.access_token;
-    if (bobToken) {
-      if (roomId) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
-      }
-      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
-    }
+    await leaveAndLogOut(bobToken, [roomId]);
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
-// --- 5a-5c. Sending a big file around the send queue (big-upload) -------------------
+// --- Sending a big file around the send queue (big-upload) ---------------------------
 
 // A file over 20 MB (`BIG_FILE`; 50 MB in 1.6.0) is never held whole in the page: its
 // slices are read, encrypted in Rust as they come and gathered in a Blob, which the page
@@ -488,45 +386,12 @@ export async function sendMemory() {
 // on another page, shows the message, downloads the file and decrypts it whole (the
 // key, the counter and the hash of the slices hold). SMOKE_BIG_MB: another size.
 export async function bigUpload() {
-  const homeserver = new URL(sessionUrl).origin;
-  const cs = async (method, path, token, body) => {
-    const headers = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (body !== undefined) headers["Content-Type"] = "application/json";
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const json = await res.json().catch(() => null);
-    return { ok: res.ok, status: res.status, json };
-  };
   // The wasm memories the page makes (as send-memory does), the page's uploads by
   // XMLHttpRequest (their bodies' sizes) and by fetch (the SDK's), and the events sent.
-  const BIG_HOOK = `(() => {
-    window.__wasmMemories = [];
-    const OrigMemory = WebAssembly.Memory;
-    function TrackedMemory(desc) {
-      const mem = new OrigMemory(desc);
-      window.__wasmMemories.push(mem);
-      return mem;
-    }
-    TrackedMemory.prototype = OrigMemory.prototype;
-    WebAssembly.Memory = TrackedMemory;
-    const keep = (res) => {
-      const inst = res && res.instance ? res.instance : res;
-      const mem = inst && inst.exports && inst.exports.memory;
-      if (mem instanceof OrigMemory && !window.__wasmMemories.includes(mem)) window.__wasmMemories.push(mem);
-      return res;
-    };
-    const origInst = WebAssembly.instantiate;
-    WebAssembly.instantiate = function () { return origInst.apply(this, arguments).then(keep); };
-    const origStreaming = WebAssembly.instantiateStreaming;
-    if (origStreaming) {
-      WebAssembly.instantiateStreaming = function () { return origStreaming.apply(this, arguments).then(keep); };
-    }
+  const BIG_HOOK = `${WATCH_WASM}
+  (() => {
     const log = window.__mrBig = { xhr: [], xhrDone: [], fetchUploads: 0, sent: 0, wasmPeak: 0, heapPeak: 0 };
-    const wasmNow = () => window.__wasmMemories.reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0);
+    const wasmNow = window.__wasmBytes;
     setInterval(() => {
       log.wasmPeak = Math.max(log.wasmPeak, wasmNow());
       if (performance.memory) log.heapPeak = Math.max(log.heapPeak, performance.memory.usedJSHeapSize);
@@ -565,78 +430,25 @@ export async function bigUpload() {
   const original = randomBytes(SIZE);
   writeFileSync(join(dir, NAME), original);
   const originalHash = createHash("sha256").update(original).digest("hex");
-  const mb = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
-  let bobAuth = null;
-  let aliceAuth = null;
-  let roomId = null;
+  let bobSetup = {};
+  let aliceSetup = {};
+  let roomId = "";
   let bobPage = null;
   let alicePage = null;
   try {
     // The room: encrypted, bob's, alice in it. The setup devices log out at the end.
-    const setup = async (user, password) => {
-      noted.secret("password", password);
-      const auth = (await cs("POST", "/_matrix/client/v3/login", null, {
-        type: "m.login.password",
-        identifier: { type: "m.id.user", user },
-        password,
-        initial_device_display_name: "smoke big-upload setup",
-      })).json;
-      noted.answered(auth);
-      return auth;
-    };
-    bobAuth = await setup("bob", "bobpass");
-    aliceAuth = await setup("alice", "alicepass");
-    roomId = (await cs("POST", "/_matrix/client/v3/createRoom", bobAuth?.access_token, {
-      name: "Big Upload Room",
-      preset: "private_chat",
-      invite: aliceAuth?.user_id ? [aliceAuth.user_id] : [],
-      initial_state: [{
-        type: "m.room.encryption",
-        state_key: "",
-        content: { algorithm: "m.megolm.v1.aes-sha2" },
-      }],
-    })).json?.room_id;
-    if (roomId) noted.named("room", roomId);
-    const joined = !!roomId &&
-      (await cs("POST", `/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, aliceAuth?.access_token, {})).ok;
+    bobSetup = await logInAtServer("bob", "bobpass", "smoke big-upload setup");
+    aliceSetup = await logInAtServer("alice", "alicepass", "smoke big-upload setup");
+    roomId = await createRoom(bobSetup.access_token, "Big Upload Room", { ...ENCRYPTED, invite: [aliceSetup.user_id] });
+    const joined = !!roomId && (await joinRoom(aliceSetup.access_token, roomId)).ok;
 
     // A session in a page: logged in, the room open.
     const session = async (name, user, password) => {
       const page = await Page.open(name, null, 1280, 800, "dark");
       await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: BIG_HOOK });
       await page.navigate(sessionUrl);
-      await page.waitText("Log in to Matrix", 60000);
-      await page.clearField();
-      await page.type(homeserver);
-      await page.key("Tab", "Tab", 9);
-      await page.type(user);
-      await page.key("Tab", "Tab", 9);
-      await page.type(password);
-      await page.key("Enter", "Enter", 13);
-      const synced = await page.waitFor((t) => isSyncedScreen(t), `synced session for ${name}`, 60000) &&
-        (await afterLogin(page, user));
-      const kept = await page.eval(`(() => {
-        let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
-        return { r, p: localStorage.getItem('mr.passphrase') };
-      })()`);
-      if (kept?.r) {
-        noted.kept(kept.r);
-      }
-      if (kept?.p) noted.secret("passphrase", kept.p);
-      await page.key("k", "KeyK", 75, 2);
-      await page.type("big upload");
-      await page.waitFor(
-        (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("big upload")),
-        `filtered big upload room for ${name}`,
-        30000,
-      );
-      await page.key("Enter", "Enter", 13);
-      const opened = synced && (await page.waitFor(
-        (t) => t.split("\n")[0].includes("#Big Upload Room"),
-        `opened big upload room for ${name}`,
-        30000,
-      ));
-      return { page, opened };
+      const { loggedIn } = await logInOn(page, user, password);
+      return { page, opened: loggedIn && (await openRoomOn(page, "Big Upload Room")) };
     };
     // Alice's session first: the room's key reaches the devices the room has when bob sends.
     const alice = await session("big-upload-alice", "alice", "alicepass");
@@ -644,22 +456,8 @@ export async function bigUpload() {
     const bob = await session("big-upload-bob", "bob", "bobpass");
     bobPage = bob.page;
     const big = () => bobPage.eval("JSON.parse(JSON.stringify(window.__mrBig || {}))");
-    const wasm = () => bobPage.eval("(window.__wasmMemories || []).reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0)");
+    const wasm = () => wasmBytes(bobPage);
     const heap = () => bobPage.eval("performance.memory ? performance.memory.usedJSHeapSize : 0");
-    // The renderer processes' peak resident size, as send-memory reads it.
-    const processPeak = async () => {
-      const procs = (await send("SystemInfo.getProcessInfo").catch(() => null))?.processInfo ?? [];
-      let peak = 0;
-      for (const proc of procs.filter((p) => p.type === "renderer")) {
-        try {
-          const hwm = /VmHWM:\s+(\d+) kB/.exec(readFileSync(`/proc/${proc.id}/status`, "utf8"));
-          if (hwm) peak = Math.max(peak, Number(hwm[1]) * 1024);
-        } catch {
-          // Gone, or not readable: not counted.
-        }
-      }
-      return peak;
-    };
 
     await sleep(5000);
     const wasmBefore = await wasm();
@@ -670,13 +468,8 @@ export async function bigUpload() {
     // An offer that came late is put away first.
     const ready = bob.opened && alice.opened && joined &&
       (await putAwayOffers(bobPage, 0)).free && (await putAwayOffers(alicePage, 0)).free;
-    const chooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === bobPage.sessionId, 15000);
-    if (ready) await bobPage.key("a", "KeyA", 65, 1);
-    const chooser = ready ? await chooserP.catch(() => null) : null;
-    if (chooser) {
-      await bobPage.cmd("DOM.setFileInputFiles", { backendNodeId: chooser.backendNodeId, files: [join(dir, NAME)] });
-    }
-    const chip = !!chooser && (await bobPage.waitFor((t) => t.includes(NAME) && t.includes("✕"), `${NAME} attached`, 60000));
+    const picked = ready && (await attachFiles(bobPage, [join(dir, NAME)]));
+    const chip = picked && (await bobPage.waitFor((t) => t.includes(NAME) && t.includes("✕"), `${NAME} attached`, 60000));
     const entered = Date.now();
     if (chip) await bobPage.key("Enter", "Enter", 13);
     // Its place in the chat says how far it is, until its message is in the queue.
@@ -710,7 +503,7 @@ export async function bigUpload() {
     ok(`big-upload: a ${mb(SIZE)} file goes around the send queue, in one XHR upload of all of it`,
       chip && (counted.xhr ?? []).length === 1 && counted.xhr[0] === SIZE &&
         (counted.xhrDone ?? [])[0] === 200 && (counted.fetchUploads ?? -1) === 0,
-      `opened=${bob.opened}/${alice.opened} joined=${joined} ready=${ready} chooser=${!!chooser} ` +
+      `opened=${bob.opened}/${alice.opened} joined=${joined} ready=${ready} chooser=${picked} ` +
         `chip=${chip} xhr=${JSON.stringify(counted.xhr)} answers=${JSON.stringify(counted.xhrDone)} fetch=${counted.fetchUploads}`);
     ok("big-upload: its place in the chat says encrypting, then how far the upload is, then goes",
       seen.has("encrypting…") && [...seen].some((s) => s.startsWith("uploading")) && gone,
@@ -728,12 +521,7 @@ export async function bigUpload() {
     let saved = null;
     let completed = null;
     if (shown && downloadsDir) {
-      await send("Browser.setDownloadBehavior", {
-        behavior: "allow",
-        browserContextId: alicePage.browserContextId,
-        downloadPath: downloadsDir,
-        eventsEnabled: true,
-      });
+      await keepDownloads(alicePage);
       const at = await alicePage.find(NAME, 26);
       if (at) {
         await alicePage.click(at[0], at[1]);
@@ -764,20 +552,12 @@ export async function bigUpload() {
   } finally {
     await bobPage?.close().catch(() => {});
     await alicePage?.close().catch(() => {});
-    for (const auth of [bobAuth, aliceAuth]) {
-      const token = auth?.access_token;
-      if (!token) continue;
-      if (roomId) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, token, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, token, {}).catch(() => {});
-      }
-      await cs("POST", "/_matrix/client/v3/logout", token, {}).catch(() => {});
-    }
+    for (const { access_token: token } of [bobSetup, aliceSetup]) await leaveAndLogOut(token, [roomId]);
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
-// --- 5a-5c2. A file from the server passes the app in pieces (download-memory) -------
+// --- A file from the server passes the app in pieces (download-memory) ---------------
 
 // A file to save or to play is not held whole in the app's memory, which never shrinks:
 // it goes through it in pieces, and those wait in Blobs until all came and the check sum
@@ -791,50 +571,14 @@ export async function bigUpload() {
 // plays, and is saved from the player byte for byte; and a page a sender dressed up as a
 // file or a video gets no type a browser would run. SMOKE_MEMORY_MB: another size.
 export async function downloadMemory() {
-  const homeserver = new URL(sessionUrl).origin;
-  const b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  const b64std = (buf) => buf.toString("base64").replace(/=+$/, "");
   const sha256 = (buf) => createHash("sha256").update(buf).digest();
-  const mb = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
-  const cs = async (method, path, token, body, type = "application/json") => {
-    const headers = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (body !== undefined) headers["Content-Type"] = type;
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body === undefined || Buffer.isBuffer(body) ? body : JSON.stringify(body),
-    });
-    const json = await res.json().catch(() => null);
-    return { ok: res.ok, status: res.status, json };
-  };
   // The page's wasm memories; every Blob made, whether it still lives and whether it was
   // put together from others; the downloads from the server, and whether they were
   // aborted; every address given to a Blob.
-  const MEMORY_WATCH = `(() => {
+  const MEMORY_WATCH = `${WATCH_WASM}
+  (() => {
     const log = window.__mrMem = { wasmPeak: 0, fetches: [], urls: [] };
-    const memories = [];
-    const OrigMemory = WebAssembly.Memory;
-    function TrackedMemory(desc) {
-      const mem = new OrigMemory(desc);
-      memories.push(mem);
-      return mem;
-    }
-    TrackedMemory.prototype = OrigMemory.prototype;
-    WebAssembly.Memory = TrackedMemory;
-    const keep = (res) => {
-      const inst = res && res.instance ? res.instance : res;
-      const mem = inst && inst.exports && inst.exports.memory;
-      if (mem instanceof OrigMemory && !memories.includes(mem)) memories.push(mem);
-      return res;
-    };
-    const origInst = WebAssembly.instantiate;
-    WebAssembly.instantiate = function () { return origInst.apply(this, arguments).then(keep); };
-    const origStreaming = WebAssembly.instantiateStreaming;
-    if (origStreaming) {
-      WebAssembly.instantiateStreaming = function () { return origStreaming.apply(this, arguments).then(keep); };
-    }
-    log.wasm = () => memories.reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0);
+    log.wasm = window.__wasmBytes;
     setInterval(() => { log.wasmPeak = Math.max(log.wasmPeak, log.wasm()); }, 20);
 
     const blobs = [];
@@ -890,93 +634,47 @@ export async function downloadMemory() {
   };
   noted.named("name", ...Object.values(names), "Download Memory Room");
 
-  let bobToken = null;
-  let roomId = null;
+  let bobToken = "";
+  let roomId = "";
   let taker = null;
   const genPage = await Page.open("dm-gen", "about:blank", 640, 480, "dark");
   const page = await Page.open("download-memory", null, 1280, 900, "dark");
   const throttle = (bytes) => page.cmd("Network.emulateNetworkConditions",
     { offline: false, latency: 0, downloadThroughput: bytes, uploadThroughput: -1 });
   try {
-    const clipB64 = await genPage.eval(`(async () => {
-      const c = document.createElement("canvas");
-      c.width = 320;
-      c.height = 240;
-      const ctx = c.getContext("2d");
-      const rec = new MediaRecorder(c.captureStream(15), { mimeType: "video/webm;codecs=vp8" });
-      const chunks = [];
-      rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
-      const stopped = new Promise((resolve) => { rec.onstop = resolve; });
-      rec.start();
-      for (let i = 0; i < 20; i++) {
-        ctx.fillStyle = i % 2 === 0 ? "#24476b" : "#c85a32";
-        ctx.fillRect(0, 0, c.width, c.height);
-        await new Promise((r) => setTimeout(r, 100));
-      }
-      rec.stop();
-      await stopped;
-      const buf = new Uint8Array(await new Blob(chunks).arrayBuffer());
-      let bin = "";
-      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
-      return btoa(bin);
-    })()`);
+    const recorded = await recordClip(genPage, {
+      width: 320, height: 240, frames: 20, pause: 100,
+      paint: `(ctx, frame) => {
+        ctx.fillStyle = frame % 2 === 0 ? "#24476b" : "#c85a32";
+        ctx.fillRect(0, 0, 320, 240);
+      }`,
+    });
     await genPage.close().catch(() => {});
     // The clip, with an element players skip (EBML's Void) behind it: 6 MB, so many pieces.
     const padding = Buffer.alloc(6_000_000, 0x5a);
     const voidHead = Buffer.from([0xec, 0x01, 0, 0, 0, 0, 0, 0, 0]);
     voidHead.writeUIntBE(padding.length, 3, 6);
-    const clip = Buffer.concat([Buffer.from(clipB64 || "", "base64"), voidHead, padding]);
+    const clip = Buffer.concat([recorded, voidHead, padding]);
 
-    noted.secret("password", "bobpass");
-    const auth = (await cs("POST", "/_matrix/client/v3/login", null, {
-      type: "m.login.password",
-      identifier: { type: "m.id.user", user: "bob" },
-      password: "bobpass",
-      initial_device_display_name: "smoke download-memory setup",
-    })).json;
-    bobToken = auth?.access_token ?? null;
-    if (bobToken) noted.secret("token", bobToken);
-    if (auth?.device_id) noted.named("device", auth.device_id);
-    if (auth?.user_id) noted.named("user", auth.user_id);
-    roomId = (await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Download Memory Room",
-      preset: "private_chat",
-    })).json?.room_id ?? null;
-    if (roomId) noted.named("room", roomId);
-    // `spoil`: one bit of what the server has is not what the check sum is over.
-    const post = async (name, bytes, { mime, encrypted = true, spoil = false }) => {
-      let file = null;
-      let body = bytes;
-      if (encrypted) {
-        const key = randomBytes(32);
-        const iv = Buffer.concat([randomBytes(8), Buffer.alloc(8)]);
-        const cipher = createCipheriv("aes-256-ctr", key, iv);
-        body = Buffer.concat([cipher.update(bytes), cipher.final()]);
-        noted.secret("key", b64url(key));
-        file = {
-          key: { kty: "oct", key_ops: ["encrypt", "decrypt"], alg: "A256CTR", k: b64url(key), ext: true },
-          iv: b64std(iv),
-          hashes: { sha256: b64std(sha256(body)) },
-          v: "v2",
-        };
-        if (spoil) body[body.length - 1] ^= 1;
-      }
-      const url = (await cs("POST", `/_matrix/media/v3/upload?filename=${encodeURIComponent(name)}`,
-        bobToken, body, "application/octet-stream")).json?.content_uri;
+    bobToken = (await logInAtServer("bob", "bobpass", "smoke download-memory setup")).access_token;
+    roomId = await createRoom(bobToken, "Download Memory Room");
+    // `inClear`: not encrypted. `spoil`: one bit of what the server has is not what the check
+    // sum is over.
+    const post = async (name, bytes, { mime, inClear = false, spoil = false }) => {
+      const { body, file } = inClear ? { body: bytes, file: null } : encrypted(bytes);
+      if (spoil) body[body.length - 1] ^= 1;
+      const url = await upload(bobToken, name, body, "application/octet-stream");
       if (!url) return false;
-      noted.named("medium", url.replace(/^mxc:\/\/[^/]+\//, ""));
-      return (await cs("PUT",
-        `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${encodeURIComponent(name)}`,
-        bobToken, {
-          msgtype: name.endsWith(".webm") ? "m.video" : "m.file",
-          body: name,
-          ...(file ? { file: { ...file, url } } : { url }),
-          info: { mimetype: mime, size: bytes.length },
-        })).ok;
+      return (await sendMessage(bobToken, roomId, {
+        msgtype: name.endsWith(".webm") ? "m.video" : "m.file",
+        body: name,
+        ...(file ? { file: { ...file, url } } : { url }),
+        info: { mimetype: mime, size: bytes.length },
+      })).ok;
     };
     const posted = !!roomId && clip.length > padding.length + 1000 && [
       await post(names.big, big, { mime: "application/octet-stream" }),
-      await post(names.plain, plain, { mime: "application/octet-stream", encrypted: false }),
+      await post(names.plain, plain, { mime: "application/octet-stream", inClear: true }),
       await post(names.wrong, wrong, { mime: "application/octet-stream", spoil: true }),
       await post(names.page, html, { mime: "text/html" }),
       await post(names.clip, clip, { mime: "video/webm" }),
@@ -987,41 +685,12 @@ export async function downloadMemory() {
 
     await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: MEMORY_WATCH });
     await page.navigate(sessionUrl);
-    await page.waitText("Log in to Matrix", 60000);
-    await page.clearField();
-    await page.type(homeserver);
-    await page.key("Tab", "Tab", 9);
-    await page.type("bob");
-    await page.key("Tab", "Tab", 9);
-    await page.type("bobpass");
-    await page.key("Enter", "Enter", 13);
-    const synced = await page.waitFor((t) => isSyncedScreen(t), "synced session for download-memory", 60000) &&
-      (await afterLogin(page, "bob"));
-    const kept = await page.eval(`(() => {
-      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
-      return { r, p: localStorage.getItem('mr.passphrase') };
-    })()`);
-    if (kept?.r) {
-      noted.kept(kept.r);
-    }
-    if (kept?.p) noted.secret("passphrase", kept.p);
-    await page.key("k", "KeyK", 75, 2);
-    await page.type("download memory");
-    await page.waitFor(
-      (t) => t.split("\n").slice(3).some((l) => l.slice(0, 26).toLowerCase().includes("download me")),
-      "filtered download memory room",
-      30000,
-    );
-    await page.key("Enter", "Enter", 13);
-    const opened = synced && (await page.waitText(names.dressed, 30000));
+    const { loggedIn } = await logInOn(page, "bob", "bobpass");
+    const opened = loggedIn && (await openRoomOn(page, "Download Memory Room")) &&
+      (await page.waitText(names.dressed, 30000));
     ok("download-memory: the files are in the room", posted && opened, `posted=${posted} opened=${opened}`);
     if (downloadsDir) {
-      await send("Browser.setDownloadBehavior", {
-        behavior: "allow",
-        browserContextId: page.browserContextId,
-        downloadPath: downloadsDir,
-        eventsEnabled: true,
-      });
+      await keepDownloads(page);
     } else {
       info("download-memory: no SMOKE_DOWNLOADS folder: what is saved is not compared");
     }
@@ -1252,12 +921,6 @@ export async function downloadMemory() {
     await genPage.close().catch(() => {});
     await taker?.close().catch(() => {});
     await page.close().catch(() => {});
-    if (bobToken) {
-      if (roomId) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
-      }
-      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
-    }
+    await leaveAndLogOut(bobToken, [roomId]);
   }
 }

@@ -753,3 +753,28 @@ async fn forward_message_command_hands_media_budget_handle_to_moderation() {
     assert_eq!(to_room_id, "!dst:localhost");
     result.expect("forwarded message must succeed once budget is released");
 }
+
+/// Nothing says that a pin is on its way, so a failure that is not told looks like one that worked.
+#[tokio::test]
+async fn pinning_a_message_that_panics_is_told_as_not_done() {
+    let (events, mut told) = crate::matrix::matrix_event_channel();
+    super::tell_pins(events, "!room:localhost".to_owned(), async {
+        panic!("a secret message")
+    })
+    .await;
+    assert!(matches!(
+        told.try_recv(),
+        Ok(MatrixEvent::ActionFailed(why)) if why.starts_with("Could not update pinned message")
+    ));
+    assert!(told.try_recv().is_err(), "told twice");
+}
+
+/// The browser gives no request up by itself; the key may be here without the backup's answer.
+#[tokio::test(start_paused = true)]
+async fn a_key_backup_that_never_answers_does_not_hold_up_decrypting_again() {
+    let within = Duration::from_secs(90);
+    let asking = super::key_from_backup(std::future::pending(), within);
+    tokio::time::timeout(Duration::from_secs(3_600), asking)
+        .await
+        .expect("waited for the backup");
+}
