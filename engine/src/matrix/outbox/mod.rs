@@ -81,7 +81,7 @@ mod looks;
 mod owner;
 mod rules;
 #[cfg(all(test, not(target_family = "wasm")))]
-mod sdk_tests;
+pub(super) mod sdk_tests;
 mod seen;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod stage;
@@ -159,6 +159,9 @@ pub(super) enum Devices {
     NoNetwork,
     /// The server did not answer in time.
     Silent,
+    /// The write fence went up before the answer was there, or was up already. It has to be asked for
+    /// again once it is down.
+    Fenced,
 }
 
 /// Something the owner has to have looked up. That takes a moment, so it is done beside the owner,

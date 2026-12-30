@@ -1,11 +1,18 @@
 use std::path::PathBuf;
 
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::action::Action;
 use crate::app::App;
 use crate::app::tests::{commands_sent, connected, drain, key, redraw, test_probes};
 use crate::config::Config;
+use crate::files::{Picked, PickedFile, Source};
 use crate::input::KeyCode;
-use crate::matrix::{MatrixEvent, MatrixHandle};
+use crate::matrix::{
+    BigUploadState, BigUploadUpdate, MatrixCmd, MatrixEvent, MatrixHandle, Queued,
+};
 use crate::modal::Setting;
+use crate::platform::Platform;
 use crate::storage::{Key, Storage};
 use crate::theme::ColorScheme;
 
@@ -133,4 +140,87 @@ fn logging_out_needs_a_second_enter() {
     redraw(&mut app, &mut terminal);
     app.after_draw();
     assert!(drain(&mut commands).is_empty());
+}
+
+/// What the settings say of a logout, in full and in short, where the worker has nothing that is
+/// not sent.
+fn says_is_lost(app: &mut App, commands: &mut UnboundedReceiver<MatrixCmd>) -> [Option<String>; 2] {
+    drain(commands);
+    app.perform(Action::OpenSettings);
+    let mut sent = std::iter::from_fn(|| commands.try_recv().ok());
+    let request = sent.find_map(|command| match command {
+        MatrixCmd::AskQueued { request, .. } => Some(request),
+        _ => None,
+    });
+    app.on_matrix(MatrixEvent::Queued {
+        request: Some(request.expect("the worker is asked")),
+        queued: Queued::Nothing,
+        drafts: Vec::new(),
+    });
+    let says = [app.logout_losses(), app.logout_losses_in_short()];
+    app.modal = None;
+    says
+}
+
+/// The same while the room is open that is open now, and while the other one is.
+fn in_that_room_and_another(
+    app: &mut App,
+    commands: &mut UnboundedReceiver<MatrixCmd>,
+) -> [[Option<String>; 2]; 2] {
+    let here = app.active;
+    [here, 1 - here].map(|open| {
+        app.open_room(open);
+        says_is_lost(app, commands)
+    })
+}
+
+/// Files that were chosen and not sent are only in the app, and go with the session.
+#[test]
+fn the_question_before_a_logout_names_the_files_in_a_message_box() {
+    let (mut app, _, mut commands) = connected();
+    app.set_platform(Platform::Browser);
+    assert_eq!(says_is_lost(&mut app, &mut commands), [None, None]);
+    let file = |name: &str| {
+        Picked::Read(Source::Bytes {
+            name: name.to_owned(),
+            mime: String::new(),
+            data: b"notes".as_slice().into(),
+            video: None,
+            small: None,
+        })
+    };
+    app.on_files(vec![file("one.txt"), file("two.txt")]);
+    let two = [
+        Some("2 files are not sent yet: logging out drops them.".to_owned()),
+        Some("Lost: 2 unsent files".to_owned()),
+    ];
+    let said = in_that_room_and_another(&mut app, &mut commands);
+    assert_eq!(said, [two.clone(), two]);
+    // Being read for the box, they are lost as well.
+    app.set_reading_files(1);
+    let [words, _] = says_is_lost(&mut app, &mut commands);
+    let words = words.unwrap();
+    assert!(words.starts_with("3 files are not sent yet"), "{words}");
+}
+
+/// A big file that could not be uploaded can be tried again until the session ends.
+#[test]
+fn the_question_before_a_logout_tells_of_a_big_upload_that_failed() {
+    let (mut app, _, mut commands) = connected();
+    app.set_platform(Platform::Browser);
+    let film = PickedFile::from_bytes("film.mp4", "video/mp4", vec![7; 1000]);
+    app.on_files(vec![Picked::Read(Source::Picked(film))]);
+    app.on_event(key(KeyCode::Enter));
+    app.on_matrix(MatrixEvent::BigUpload(BigUploadUpdate {
+        upload: 1,
+        attempt: 1,
+        state: BigUploadState::Failed("too large for the server".into()),
+    }));
+    assert!(!app.sends_out(), "nothing is on its way any more");
+    let one = [
+        Some("1 file is not sent yet: logging out drops it.".to_owned()),
+        Some("Lost: 1 unsent file".to_owned()),
+    ];
+    let said = in_that_room_and_another(&mut app, &mut commands);
+    assert_eq!(said, [one.clone(), one]);
 }

@@ -33,10 +33,7 @@ use crate::model::{
 use crate::notes::{NoteKind, NoteState};
 use crate::notify::{NotificationPermission, NotifyIcon, NotifyMode};
 use crate::palette::{Palette, Target};
-use crate::platform::{
-    BROWSER_HIDDEN_ACTIONS, BROWSER_HIDDEN_SETTINGS, BROWSER_KEYS_UNAVAILABLE,
-    BROWSER_ONLY_SETTINGS, Platform,
-};
+use crate::platform::{Apps, BROWSER_HIDDEN_ACTIONS, BROWSER_KEYS_UNAVAILABLE, Platform};
 use crate::probes::{NothingHere, Probes};
 use crate::storage::{Key, MemStorage, Storage};
 use crate::theme::{ColorScheme, Role, Theme};
@@ -62,6 +59,14 @@ fn click(app: &mut App, col: u16, row: u16) {
 
 fn key(app: &mut App, code: KeyCode) {
     app.on_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
+/// The settings that only one of the two apps has.
+fn of_only(apps: Apps) -> Vec<Setting> {
+    let all = Setting::ALL.into_iter();
+    let found: Vec<_> = all.filter(|setting| setting.apps() == apps).collect();
+    assert!(!found.is_empty(), "{apps:?}");
+    found
 }
 
 fn voice_message(id: &str) -> Message {
@@ -197,24 +202,9 @@ fn rich_app(platform: Platform) -> App {
 #[test]
 fn hidden_actions_absent_from_palette_help_menus_and_key_list_in_browser() {
     // --- 1. Command palette ---
-    // Bind `TranscribeAgain` and `TranslateAgain` (unbound in DEFAULT) so all 15
-    // palette-eligible hidden actions are present on Terminal and proven absent on Browser.
-    let mut term_app = rich_app(Platform::Terminal);
-    let mut web_app = rich_app(Platform::Browser);
-    for app in [&mut term_app, &mut web_app] {
-        app.keymap.apply_rebind(
-            Context::Timeline,
-            Action::TranscribeAgain,
-            KeyCode::F(9),
-            KeyModifiers::NONE,
-        );
-        app.keymap.apply_rebind(
-            Context::Timeline,
-            Action::TranslateAgain,
-            KeyCode::F(10),
-            KeyModifiers::NONE,
-        );
-    }
+    // All of them have an entry there, with a key or without one.
+    let term_app = rich_app(Platform::Terminal);
+    let web_app = rich_app(Platform::Browser);
 
     let term_palette = Palette::open(term_app.palette_context());
     let web_palette = Palette::open(web_app.palette_context());
@@ -556,8 +546,8 @@ fn hidden_settings_absent_and_three_rows_reworded_in_browser() {
         panic!("Browser settings did not open");
     };
 
-    // All 11 hidden settings absent in Browser, present in Terminal.
-    for &setting in &BROWSER_HIDDEN_SETTINGS {
+    // The settings of the terminal alone: absent in Browser, present in Terminal.
+    for setting in of_only(Apps::OnlyTerminal) {
         assert!(
             term_menu.shows(setting),
             "expected {setting:?} in Terminal settings"
@@ -569,7 +559,7 @@ fn hidden_settings_absent_and_three_rows_reworded_in_browser() {
     }
     // Also absent from the Browser command palette.
     let web_palette = Palette::open(web_app.palette_context());
-    for &setting in &BROWSER_HIDDEN_SETTINGS {
+    for setting in of_only(Apps::OnlyTerminal) {
         assert!(
             !web_palette
                 .entries
@@ -584,7 +574,7 @@ fn hidden_settings_absent_and_three_rows_reworded_in_browser() {
     let (_, web_screen) = render(&mut web_app, 90, 45);
     assert!(web_screen.contains("Behaviour"), "{web_screen}");
     assert!(web_screen.contains("Allow notifications"), "{web_screen}");
-    for &setting in &BROWSER_HIDDEN_SETTINGS {
+    for setting in of_only(Apps::OnlyTerminal) {
         assert!(
             !web_screen.contains(setting.label()),
             "hidden setting label {:?} appeared in Browser settings:\n{web_screen}",
@@ -2202,7 +2192,7 @@ fn browser_binds_matches_available_actions_and_active_context() {
     web.on_event(InputEvent::Key(plain(KeyCode::Esc)));
 }
 
-/// The rows only the browser offers (`BROWSER_ONLY_SETTINGS`, "Enter on phones"): in the
+/// The rows only the browser offers (`Apps::OnlyBrowser`, "Enter on phones"): in the
 /// browser's settings and palette and working there; in the terminal not in the menu,
 /// not in the palette, and a value in a native configuration file is read and ignored.
 #[test]
@@ -2222,7 +2212,7 @@ fn browser_only_settings_are_the_browsers_and_absent_in_the_terminal() {
     let web_palette = Palette::open(web_app.palette_context());
     let (_, term_screen) = render(&mut term_app, 90, 50);
     let (_, web_screen) = render(&mut web_app, 90, 50);
-    for &setting in &BROWSER_ONLY_SETTINGS {
+    for setting in of_only(Apps::OnlyBrowser) {
         let target = Target::Action(Action::Setting(setting));
         assert!(web_menu.shows(setting), "{setting:?} missing in Browser");
         assert!(

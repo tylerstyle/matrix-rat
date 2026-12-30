@@ -333,6 +333,22 @@ impl Listed {
         }
     }
 
+    /// The same of `rooms` alone. Each of them is asked, whether all were before or not.
+    pub(in crate::matrix) async fn places_in(
+        &self,
+        store: &DynStateStore,
+        rooms: &[OwnedRoomId],
+        also: Vec<Place>,
+    ) -> Result<There> {
+        let mut named = self.known.lock().await.list(store).await?.places.clone();
+        named.extend(also);
+        named.retain(|(room, _)| rooms.iter().any(|this| this == room));
+        named.extend(rooms.iter().map(|room| (room.to_string(), None)));
+        let mut looked = Looked::default();
+        self.look_at(store, named, &mut looked).await?;
+        Ok(looked.there(true))
+    }
+
     /// Which of `named` have a draft, but for those it has `looked` at before. The others need not
     /// be on the list.
     async fn look_at(

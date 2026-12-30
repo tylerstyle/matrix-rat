@@ -4,10 +4,14 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use matrix_sdk::Client;
 
+use super::QUEUEING_WAIT;
 use crate::locks::lock_or_recover;
+use crate::matrix::answer::{Missed, afterwards, caught_within};
+use crate::matrix::requests::STEP;
 use crate::text::truncate;
 use crate::{logsafe, upload};
 
@@ -50,6 +54,9 @@ const MAX_NOTED_NAME_BYTES: usize = 4 * MAX_NOTED_NAME;
 /// The most of the note that is read back: far more than [`MAX_NOTED`] notes take. Of
 /// a longer one (written by something else), what fits is read.
 const MAX_NOTE_BYTES: usize = 64 * 1024;
+
+/// How long a send waits for the store to forget a note after it did not do so in time once.
+const AGAIN: Duration = Duration::from_secs(1);
 
 /// An upload under way, as noted in the store.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -98,6 +105,9 @@ pub(super) struct UnderWay {
     /// How often notes were asked to be forgotten, also while [`Self::noted`] is held.
     #[cfg(test)]
     pub(super) forgets: Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether the next time that notes are to be forgotten is a panic.
+    #[cfg(test)]
+    pub(super) panics: Arc<AtomicBool>,
 }
 
 /// The uploads under way: those noted, and those past [`MAX_NOTED`], only counted.
@@ -133,6 +143,8 @@ impl UnderWay {
             fence: Arc::default(),
             #[cfg(test)]
             forgets: Arc::default(),
+            #[cfg(test)]
+            panics: Arc::default(),
         }
     }
 
@@ -197,6 +209,11 @@ impl UnderWay {
     pub(super) async fn forget_all(&self, uploads: &[u64]) {
         #[cfg(test)]
         self.forgets.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        assert!(
+            !self.panics.swap(false, Ordering::SeqCst),
+            "a panic on purpose"
+        );
         let mut notes = self.noted.lock().await;
         let before = (notes.all.len(), notes.unnoted.len());
         notes.all.retain(|other| !uploads.contains(&other.upload));
@@ -249,31 +266,75 @@ impl UnderWay {
 /// a worker that has left the session. Before, it was the app's to say, and a session
 /// that ended first kept the notes: files that went were told as not sent at the next
 /// start.
+///
+/// The app hears what became of a file only once its note is gone, and what is sent next in the
+/// room waits for that. A store that hangs holds up neither for good: each step has a limit, and
+/// nothing goes wrong with a send because of its notes. What is left of them then goes at its end,
+/// or at the end of the session.
 #[derive(Clone)]
 pub(in crate::matrix) struct SentNotes {
-    pub(super) under_way: UnderWay,
+    under_way: UnderWay,
     /// The numbers not forgotten yet, by the place of their file in the send.
-    pub(super) left: Arc<std::sync::Mutex<Vec<Option<u64>>>>,
+    left: Arc<std::sync::Mutex<Vec<Option<u64>>>>,
+    /// Whether the store did not forget in time what it was last asked to.
+    is_late: Arc<AtomicBool>,
 }
 
 impl SentNotes {
-    /// The file at `place` in the send went to the send queue, or was refused: its note
-    /// goes. Taken off the list only once that is done, so that a send stopped meanwhile
+    /// Those with the numbers `noted`, by the places of their files.
+    pub(super) fn of(under_way: UnderWay, noted: Vec<u64>) -> Self {
+        Self {
+            under_way,
+            left: Arc::new(std::sync::Mutex::new(noted.into_iter().map(Some).collect())),
+            is_late: Arc::default(),
+        }
+    }
+
+    /// The file at `place` in the send went to the send queue, was refused, or is taken out: its
+    /// note goes. Taken off the list only once that is done, so that a send stopped meanwhile
     /// forgets it again; a write it cut short is then made whole (`Notes::unwritten`).
     pub(in crate::matrix) async fn forget(&self, place: usize) {
         let noted = lock_or_recover(&self.left).get(place).copied().flatten();
         let Some(upload) = noted else {
             return;
         };
-        self.under_way.forget(upload).await;
-        if let Some(left) = lock_or_recover(&self.left).get_mut(place) {
-            *left = None;
-        }
+        let goes = async {
+            self.under_way.forget(upload).await;
+            if let Some(left) = lock_or_recover(&self.left).get_mut(place) {
+                *left = None;
+            }
+        };
+        self.in_time(goes).await;
     }
 
-    /// The send is answered, or stopped: the notes left go. With none left, a write cut
-    /// short is still made whole (`Notes::unwritten`).
+    /// The send is answered: the notes left go.
     pub(in crate::matrix) async fn forget_all(&self) {
+        self.in_time(self.all_go()).await;
+    }
+
+    /// The session ends, and with it the send: the notes left go, if the store has them gone soon.
+    pub(in crate::matrix) async fn forget_all_at_the_end(&self) {
+        afterwards("big_upload::sent_notes", QUEUEING_WAIT, self.all_go()).await;
+    }
+
+    /// Does `step`, for as long as a send can wait for it. With a store that hangs that is once
+    /// [`STEP`], and not again for each file: the next steps have a moment ([`AGAIN`]), until one
+    /// is done in time.
+    async fn in_time(&self, step: impl Future<Output = ()>) {
+        let is_late = self.is_late.load(Ordering::Relaxed);
+        let limit = if is_late { AGAIN } else { STEP };
+        let missed = |why| why == Missed::Late;
+        let done = async {
+            step.await;
+            false
+        };
+        let is_late = caught_within("big_upload::sent_notes", limit, missed, done).await;
+        self.is_late.store(is_late, Ordering::Relaxed);
+    }
+
+    /// The notes left go. With none left, a write cut short is still made whole
+    /// (`Notes::unwritten`).
+    async fn all_go(&self) {
         let left: Vec<u64> = lock_or_recover(&self.left)
             .iter()
             .flatten()

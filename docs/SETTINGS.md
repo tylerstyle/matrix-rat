@@ -227,8 +227,8 @@ translate_command = "trans -b -no-ansi -t {lang}"
 The settings menu shows the command, so **keep a service's key out of it**. Put the key into the environment, or into a small script
 that you name as the command.
 
-A voice message can be translated once it has a transcript. **Translate again** and **Transcribe again** in the message's menu
-make a new one.
+A voice message can be translated once it has a transcript. **Translate again** and **Transcribe again**, in the message's menu
+and in the command palette, make a new one.
 
 ### Limits, and keeping them
 
@@ -261,7 +261,11 @@ It asks once more before it does so, and says what you would lose:
 
 - **"3 messages are not sent yet: logging out drops them."** This counts every room, also one you have not opened, and files,
   stickers and polls too. Go back, and wait until they are out. "Some messages", without a number, may be an edit, a
-  deletion, a reaction or a vote, or something that is just being handed over. If it says that some messages **may** not be sent yet, matrix-rat cannot tell; treat it the same way.
+  deletion, a reaction or a vote, a message that is being forwarded, or something that is just being handed over. If it says that some messages **may** not be sent yet, matrix-rat cannot tell; treat it the same way.
+- **"2 files are not sent yet: logging out drops them."** They are in a message box, in this or another chat, and you have not
+  pressed `Enter`; or you have, and they are still being read or uploaded; or a big one failed to upload in the browser. As soon as a
+  file only waits for its turn to be sent, it is counted as a message. A voice message that you have recorded, or are recording, is
+  named as well.
 - **"2 drafts are not sent yet: logging out drops them."** These are texts that you have begun, in every room and thread, also one you
   have not opened since the start. With both it says "3 messages and 2 drafts". A message that you are editing is not counted.
 - **Encrypted messages may not open again**, because key backup is not on. [Set it up](ENCRYPTION.md#recovery-key-and-key-backup) first.

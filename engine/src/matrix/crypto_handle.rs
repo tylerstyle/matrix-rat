@@ -46,6 +46,7 @@ use matrix_sdk_base::crypto::{
 };
 use matrix_sdk_base::{BaseClient, DmRoomDefinition};
 
+use super::fence::WentUp;
 use crate::time::Instant;
 use crate::{logsafe, rt};
 
@@ -393,14 +394,17 @@ impl CryptoHandle {
     }
 
     /// Asks the server for the devices of `people`, in requests that are all on their way at
-    /// once, and saves each answer that comes by then, unless `fenced`. `Err`: why one is
-    /// missing.
+    /// once, and saves each answer that comes by then. `Err`: why one is missing.
+    ///
+    /// Once the write `fence` has gone up this ends, and saves no answer any more. That is not said
+    /// here: whoever asks looks at the fence. It is only given up while an answer is waited for. The
+    /// SDK has none in its hands then, and what it has begun to save is saved to the end.
     pub(super) async fn ask_for_devices(
         &self,
         client: &Client,
         people: &[OwnedUserId],
         until: Instant,
-        fenced: impl Fn() -> bool,
+        fence: &WentUp,
     ) -> Result<(), logsafe::Why> {
         let Some(machine) = self.machine().await else {
             return Ok(());
@@ -415,9 +419,16 @@ impl CryptoHandle {
         });
         let mut answers: FuturesUnordered<_> = questions.collect();
         let mut missing = Ok(());
-        while !fenced() {
-            match rt::timeout_at(until, answers.next()).await {
-                Ok(Some((id, Ok(answer)))) if !fenced() => {
+        loop {
+            let answer = tokio::select! {
+                // The fence first: an answer that is there at the same time is an old one.
+                biased;
+                () = fence.until_so() => break,
+                answer = rt::timeout_at(until, answers.next()) => answer,
+            };
+            match answer {
+                // (Or it went up on another thread since then.)
+                Ok(Some((id, Ok(answer)))) if !fence.is_so() => {
                     if let Err(err) = machine.mark_request_as_sent(&id, &answer).await {
                         missing = Err(logsafe::kind(&err));
                     }

@@ -317,6 +317,20 @@ impl DetailsPopup {
         self.wrapped_facts = None;
     }
 
+    /// The worker has stopped: what is still on its way does not come any more.
+    pub fn stop_waiting(&mut self) {
+        if matches!(self.source, SourceState::Loading) {
+            self.set_source(Err(
+                "The connection stopped before the source came".to_owned()
+            ));
+        }
+        if matches!(self.history, EditHistoryState::Loading) {
+            self.set_edit_history(Err(
+                "The connection stopped before the edit history came".to_owned()
+            ));
+        }
+    }
+
     /// The facts wrapped to `value_room` columns (cached per width until source or edit
     /// history changes), capping long history version bodies at [`MAX_EDIT_VERSION_LINES`].
     pub fn wrapped_facts(&mut self, value_room: usize) -> &[WrappedFact] {

@@ -40,7 +40,7 @@ use crate::matrix::spaces::SpaceSummary;
 use crate::matrix::threads::ThreadPage;
 use crate::matrix::verify::{Security, SetUpOutcome, VerifyUpdate};
 use crate::matrix::waited::{Queued, Waited};
-use crate::model::{Message, PinnedMessage, RoomPower};
+use crate::model::{ItemRef, Message, PinnedMessage, RoomPower};
 
 pub enum MatrixEvent {
     /// No usable session; show the login form. `reason` explains a failed restore.
@@ -315,17 +315,19 @@ pub enum MatrixEvent {
         reason: String,
     },
     /// How it went with one file of a [`MatrixCmd::SendFiles`], the one at `at` in the order
-    /// they were given: it is in the send queue, or it cannot be sent, and the reason names
+    /// they were given: it is in the send queue, and which message it is in the timeline, which
+    /// shows it a moment before this or after it; or it cannot be sent, and the reason names
     /// it. The others go on, and the answer to the whole comes after this. The first that
     /// cannot be sent is told by [`MatrixEvent::FilesNotSent`] instead.
     FileOfSend {
         send: u64,
         at: usize,
-        result: Result<(), String>,
+        result: Result<ItemRef, String>,
     },
     /// The answer to [`MatrixCmd::TakeFileOut`]. `taken`: the file does not go; nothing is said of
-    /// it any more, and nothing of its send if none is left. Otherwise it is being read, or
-    /// went.
+    /// it any more, also if that is asked again, and nothing of its send if none is left. Otherwise
+    /// it is being written into the send queue, or is there, or its send has ended and is answered
+    /// in a moment.
     FileTakenOut {
         send: u64,
         at: usize,

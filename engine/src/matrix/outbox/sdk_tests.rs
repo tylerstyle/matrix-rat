@@ -33,7 +33,7 @@ use super::stage::{
 use crate::matrix::spaces::fake;
 use crate::upload::tests::Scratch;
 
-mod ways;
+pub(in crate::matrix) mod ways;
 
 /// Also not when the SDK is told to go on where something waits, or when it is switched off again.
 #[tokio::test(flavor = "multi_thread")]

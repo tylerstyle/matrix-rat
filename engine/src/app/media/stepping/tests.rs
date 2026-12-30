@@ -2,9 +2,11 @@ use super::MAX_DIG;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{
-    VIEWER_DELETED, VIEWER_DIG_PAUSED, VIEWER_LOAD_FAILED, VIEWER_LOOKING, VIEWER_LOOKING_NEWER,
-    VIEWER_NO_NEWER, VIEWER_NO_NEWER_LOADED, VIEWER_NO_OLDER, VIEWER_RESET_DIG,
+    VIEWER_DELETED, VIEWER_DIG_NEWER_PAUSED, VIEWER_DIG_PAUSED, VIEWER_LOAD_FAILED,
+    VIEWER_LOAD_NEWER_FAILED, VIEWER_LOOKING, VIEWER_LOOKING_NEWER, VIEWER_NO_NEWER,
+    VIEWER_NO_NEWER_LOADED, VIEWER_NO_OLDER, VIEWER_RESET_DIG, VIEWER_RESET_NEWER_DIG,
 };
+use crate::app::App;
 use crate::app::media::ViewerNav;
 use crate::app::media::tests::{
     app_with, click, count_paginates, fetches, frame, key, named_image, picture, saved_files,
@@ -1470,4 +1472,35 @@ fn redacted_fallback_uses_msg_idx_when_older_pages_arrive_together() {
     );
     assert_eq!(app.timeline.selected, Some(1));
     assert_eq!(viewer_toast(&app), VIEWER_DELETED);
+}
+
+/// The viewer's last line is shared with the hint: a notice was cut where it says what to do.
+#[test]
+fn what_to_do_after_a_notice_can_be_read_in_a_narrow_viewer() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let p2 = picture("p2", named_image("mxc://example.org/p2", "two.png"));
+    let p3 = picture("p3", named_image("mxc://example.org/p3", "three.png"));
+    let (mut app, _terminal, _commands) = app_with(Graphics::halfblocks(), vec![p2, p3]);
+    assert!(app.open_image(0));
+    for (notice, words) in [
+        (VIEWER_DIG_PAUSED, "← keeps looking"),
+        (VIEWER_DIG_NEWER_PAUSED, "→ keeps looking"),
+        (VIEWER_LOAD_FAILED, "← tries again"),
+        (VIEWER_LOAD_NEWER_FAILED, "→ tries again"),
+        (VIEWER_RESET_DIG, "← keeps looking"),
+        (VIEWER_RESET_NEWER_DIG, "→ keeps looking"),
+        (VIEWER_NO_OLDER, VIEWER_NO_OLDER),
+    ] {
+        for columns in [41, 80] {
+            app.show_toast(notice);
+            let mut terminal = Terminal::new(TestBackend::new(columns, 24)).unwrap();
+            frame(&mut app, &mut terminal);
+            let shown = screen(&terminal);
+            assert!(shown.contains(words), "{columns} columns: {shown}");
+        }
+        // Whole where there is room.
+        assert_eq!(App::viewer_notice(notice, 80), notice);
+    }
 }

@@ -456,6 +456,21 @@ impl App {
         }
     }
 
+    /// The worker has stopped: a video that it was fetching does not come any more.
+    pub(super) fn no_video_comes(&mut self) {
+        let video = self.video.current.as_mut();
+        if let Some(video) = video.filter(|video| matches!(video.stage, Stage::Fetching)) {
+            video.stage = Stage::Failed {
+                reason: "The connection stopped before the video was here. Open it again, or \
+                         use Download original."
+                    .to_owned(),
+                can_download: true,
+            };
+            self.os_requests.push(OsRequest::ReleaseVideo);
+            self.dirty = true;
+        }
+    }
+
     /// Worker response for [`MatrixCmd::FetchVideo`]. Late responses for closed or replaced
     /// attempts are ignored.
     pub(super) fn on_video_fetched(&mut self, id: u64, result: Result<Content, FetchError>) {
@@ -877,6 +892,18 @@ mod tests {
         )));
         assert!(!app.video_open());
         assert_eq!(app.take_os_requests(), vec![OsRequest::CloseVideo]);
+    }
+
+    #[test]
+    fn a_video_that_the_worker_was_fetching_as_it_stopped_does_not_load_for_good() {
+        let clip = video_msg("v1", "clip.mp4", Some(4096), Some("video/mp4"));
+        let (mut app, _commands) = browser_app(vec![clip], false);
+        app.perform(Action::Open);
+        assert_eq!(app.video_overlay().unwrap().phase, Phase::Loading);
+        app.on_worker_crashed(false);
+        let overlay = app.video_overlay().unwrap();
+        assert_eq!(overlay.phase, Phase::Failed);
+        assert!(overlay.message.unwrap().contains("connection stopped"));
     }
 
     #[test]

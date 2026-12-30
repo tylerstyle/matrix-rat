@@ -14,7 +14,7 @@ use super::subviews::{
     AddressEntry, Asked, BRIDGED_NO_UPGRADE, PERMISSIONS_NOT_YET, RoomSetting, SettingSubview,
     UPGRADED_ALREADY, address_entries, follow_allow,
 };
-use super::{FIELD_MAX, enter_or_tap};
+use super::{Ask, FIELD_MAX, enter_or_tap};
 use crate::lineedit::LineEdit;
 use crate::lists::Move;
 use crate::matrix::{
@@ -687,6 +687,12 @@ impl InfoPopup {
         }
     }
 
+    /// The members are looked for with this: what stands in the filter, without the spaces around
+    /// it. (A phone's keyboard puts one after a word that it offers.)
+    pub fn looks_for(&self) -> &str {
+        self.filter.trim()
+    }
+
     /// The member filter, to change what is typed there: [`Self::filter_changed`] comes after a
     /// change. The row that is highlighted now is noted for it.
     pub fn filter_mut(&mut self) -> &mut LineEdit {
@@ -695,19 +701,20 @@ impl InfoPopup {
     }
 
     /// Another text is in the member filter: the first match gets the selection, or, where
-    /// there is no text any more, the row that had it before.
+    /// nobody is looked for (any more), the row that had it before.
     pub fn filter_changed(&mut self) {
         let before = self.before_filter.take();
         self.clear_subprompts();
         let rows = self.rows();
-        let wanted = if self.filter.is_empty() {
-            // Emptied: the selection stays where it was.
+        let all = self.looks_for().is_empty();
+        let wanted = if all {
+            // Emptied, or only spaces: the selection stays where it was.
             rows.iter().position(|r| Some(*r) == before)
         } else {
             rows.iter().position(|r| matches!(r, InfoRow::Member(_)))
         };
         self.guard.narrowed();
-        self.blind = !self.filter.is_empty() && wanted.is_none();
+        self.blind = !all && wanted.is_none();
         self.selected = wanted.unwrap_or(self.selected.min(rows.len().saturating_sub(1)));
         self.reveal = true;
     }
@@ -715,7 +722,7 @@ impl InfoPopup {
     /// Whether the filter's line is in view rather than the selected row: see `blind`.
     pub fn typing_blind(&self) -> bool {
         self.blind
-            && !self.filter.is_empty()
+            && !self.looks_for().is_empty()
             && self.on_top.field().is_none()
             && !matches!(self.current(), Some(InfoRow::Member(_)))
     }
@@ -885,9 +892,28 @@ impl InfoPopup {
         }
     }
 
-    /// The question before leaving: the keys first, so that a narrow window cuts the
-    /// explanation and not them. `Self::confirm_keys` is the part that must fit.
-    pub fn leave_confirm(&self, touch: bool) -> String {
+    /// The ways to ask before leaving, each of which needs less room than the one before. What is
+    /// lost with the room (`lost`, and the same in few words) has to be read whole, as the keys do:
+    /// it is what Enter means. That older versions are left, too, does as long as there is room.
+    pub fn ways_to_ask_to_leave(&self, lost: [Option<&str>; 2], touch: bool) -> Vec<Ask> {
+        let older = self.details.as_ref().is_some_and(|it| it.older_rooms);
+        let [full, in_short] = lost;
+        let mut ways = Vec::new();
+        for with_older in [older, false] {
+            for lost in [full, in_short.or(full)] {
+                let words = self.leave_confirm(lost, touch);
+                let parts = 1 + usize::from(lost.is_some()) + usize::from(with_older);
+                let whole: Vec<&str> = words.split(" · ").take(parts).collect();
+                let whole = whole.join(" · ");
+                ways.push(Ask { words, whole });
+            }
+        }
+        ways
+    }
+
+    /// The question before leaving: the keys first, then what is lost with the room (`lost`). A
+    /// narrow window cuts what comes after that.
+    pub fn leave_confirm(&self, lost: Option<&str>, touch: bool) -> String {
         let again = enter_or_tap(touch);
         if self.invited() {
             return format!("{again} again to decline, Esc to keep it");
@@ -895,6 +921,7 @@ impl InfoPopup {
         if self.knocked() {
             return format!("{again} again to withdraw, Esc to keep waiting");
         }
+        let lost = lost.map_or_else(String::new, |lost| format!(" · {lost}"));
         // What else is left stands before what is good to know.
         let older = match &self.details {
             Some(details) if details.older_rooms => " · its older versions are left, too",
@@ -905,7 +932,7 @@ impl InfoPopup {
         } else {
             "this device forgets the room"
         };
-        format!("{again} again to leave, Esc to stay{older} · {more}")
+        format!("{again} again to leave, Esc to stay{lost}{older} · {more}")
     }
 
     /// The user opens or closes "Room settings". What stands below has other numbers then.

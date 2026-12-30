@@ -7,7 +7,8 @@
 //! is paused, and whoever has asked gives up when the write fence goes up.
 //!
 //! The windows and commands that only want to know it, and send nothing, ask here as well, for the
-//! sake of the fence alone ([`Door::encrypted_now`]).
+//! sake of the fence alone ([`Door::encrypted_now`]). `clippy.toml` bans the SDK's methods for it
+//! everywhere else.
 
 use std::time::Duration;
 
@@ -18,7 +19,8 @@ use super::{Blocked, Door, GivenUp, PATIENCE};
 use crate::logsafe::{self, Why};
 use crate::matrix::{manage, requests};
 
-/// Why it is not known whether a room is encrypted, or who is in it (`super::members`).
+/// Why it is not known whether a room is encrypted, who is in it (`super::members`), or which identity
+/// somebody has (`super::identities`).
 pub(in crate::matrix) enum Unsaid {
     /// Nothing may go there now, or it was given up.
     Blocked(Blocked),
@@ -93,7 +95,9 @@ impl Door {
     }
 
     async fn ask_whether_encrypted(&self, room: &Room, limit: Duration) -> Result<bool, Unsaid> {
-        let (unsaid, why) = match self.send(limit, room.latest_encryption_state()).await {
+        #[expect(clippy::disallowed_methods, reason = "given up at the write fence")]
+        let asking = room.latest_encryption_state();
+        let (unsaid, why) = match self.send(limit, asking).await {
             Ok(Ok(state)) if !state.is_unknown() => return Ok(state.is_encrypted()),
             Err(GivenUp::Fenced) => return Err(Unsaid::Blocked(Blocked::Fenced)),
             Ok(Ok(_)) | Err(GivenUp::TimedOut) => (Unsaid::Late, logsafe::TIMED_OUT),

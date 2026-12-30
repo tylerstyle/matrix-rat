@@ -95,6 +95,7 @@ impl App {
             return;
         }
         self.attach.pasted.push(picture);
+        self.quitting.something_came();
     }
 }
 

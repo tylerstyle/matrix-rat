@@ -182,9 +182,9 @@ impl App {
         // waits to be, or is being made: it is not shown again. Nor the voice message
         // recorded here, nor the message begun to somebody there is no chat with yet, nor the
         // files that wait to be sent.
-        if self.recovery_holds_leaving(crate::recovery::Leave::Reload)
-            || self.voice_holds_leaving(crate::recovery::Leave::Reload)
-            || self.message_holds_leaving(crate::recovery::Leave::Reload)
+        if self.recovery_holds_leaving()
+            || self.voice_holds_leaving()
+            || self.message_holds_leaving()
             || self.files_hold_reload()
         {
             self.notice_asks_again();

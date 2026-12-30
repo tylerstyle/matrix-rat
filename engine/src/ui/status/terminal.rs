@@ -28,13 +28,17 @@ const PALETTE: &str = "palette";
 /// What the terminal says after the connection, in this order; a crash only where it takes
 /// nothing else its room. What plays, what is sent and who mentions the user is not said here:
 /// the hints, the messages and the room list do.
-const THINGS: [Thing; 5] = [
+pub(super) const THINGS: [Thing; 5] = [
     Thing::Recording,
     Thing::DoNotDisturb,
     Thing::Reminder,
     Thing::Note,
     Thing::Waits,
 ];
+
+/// Only a line with more columns than this has room to spare around the time of a recording. In
+/// others a click there does nothing: it may have been meant for what stands beside it.
+const NARROW: u16 = 80;
 
 /// The columns for one hint after what waits for an answer.
 const ONE_HINT: usize = 20;
@@ -72,13 +76,13 @@ impl Layout {
 pub(super) fn layout(app: &App, line_width: u16, max_rows: u16) -> Layout {
     let buttons = right_end(app, line_width);
     let free = usize::from(buttons.free);
-    let (left, whole) = beginning(app, free, false);
+    let (left, whole) = beginning(app, line_width, free, false);
     // A toast stands beside all there is to say, or alone.
     let start = if whole { total(&left) + GAP } else { free };
     if let Some(toast) = toast_alone(app, (start, free), line_width, max_rows) {
         return Layout::Toast(toast);
     }
-    let things = things(app);
+    let things = things(app, line_width);
     let stopped = app.worker_stopped();
     if whole || (things.is_empty() && !stopped) {
         let buttons = Some(buttons);
@@ -88,7 +92,7 @@ pub(super) fn layout(app: &App, line_width: u16, max_rows: u16) -> Layout {
     let below = max_rows.saturating_sub(u16::from(stopped));
     let restart_fits = total(&fit(connection(app), full)) <= full;
     let tight = below == 0 && restart_fits;
-    let (left, whole) = beginning(app, full, tight);
+    let (left, whole) = beginning(app, line_width, full, tight);
     if whole || tight {
         let buttons = None;
         return Layout::Line { left, buttons };
@@ -107,12 +111,11 @@ pub(super) fn layout(app: &App, line_width: u16, max_rows: u16) -> Layout {
     }
 }
 
-/// What there is to say but for the connection.
-fn things(app: &App) -> Vec<(Thing, Item)> {
+/// What there is to say but for the connection, on a line of `line_width` columns.
+fn things(app: &App, line_width: u16) -> Vec<(Thing, Item)> {
     let said = |thing| {
         let mut item = item(app, thing)?;
-        if thing == Thing::Recording {
-            // Only in the browser it is a button.
+        if thing == Thing::Recording && line_width <= NARROW {
             item.hit = None;
         }
         Some((thing, item))
@@ -140,11 +143,11 @@ fn connection(app: &App) -> Vec<Item> {
     items
 }
 
-/// What a line begins with, and whether all of it fits into `room` columns. The connection and
-/// "do not disturb" are said shorter only where it is `tight`: there is no second row, and
-/// what stands behind them would be cut off.
-fn beginning(app: &App, mut room: usize, tight: bool) -> (Vec<Piece>, bool) {
-    let things = things(app);
+/// What a line of `line_width` columns begins with, and whether all of it fits into `room` of
+/// them. The connection and "do not disturb" are said shorter only where it is `tight`: there
+/// is no second row, and what stands behind them would be cut off.
+fn beginning(app: &App, line_width: u16, mut room: usize, tight: bool) -> (Vec<Piece>, bool) {
+    let things = things(app, line_width);
     let last = things.last().map(|(thing, _)| *thing);
     let long = |item: Item| {
         if tight {

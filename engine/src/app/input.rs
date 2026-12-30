@@ -10,7 +10,10 @@ use super::text_field::LineTarget;
 use super::{App, lists, typed};
 use crate::action::{Action, Pane};
 use crate::app::composer::ComposeMode;
-use crate::input::{InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crate::input::{
+    InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    ShellCommand,
+};
 use crate::keymap::{self, Context};
 use crate::lineedit::EditOutcome;
 use crate::matrix::MatrixCmd;
@@ -111,6 +114,7 @@ impl App {
 
     pub fn on_event(&mut self, event: InputEvent) {
         self.check_question();
+        self.rows_before_input();
         if let InputEvent::Mouse(mouse) = &event
             && self.is_second_click(mouse)
         {
@@ -131,7 +135,10 @@ impl App {
         self.look_at_edit_back(input);
         self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
-        self.first_room_used(&event);
+        let acts = self.acts(&event);
+        if acts {
+            self.first_room_touched();
+        }
         self.asking.by_held_key =
             matches!(&event, InputEvent::Key(key) if key.kind == KeyEventKind::Repeat);
         self.asking.stays = false;
@@ -255,6 +262,58 @@ impl App {
         self.hide_left_replaced();
         self.typing_from = None;
         self.input_done(input, &before);
+        if acts {
+            self.rows_after_input();
+        }
+    }
+
+    /// Whether the user does something with this event, which goes by what they see: only what
+    /// something takes. Nobody does a new size, or the focus of the window. A page's own text field
+    /// gets the focus by itself as a window goes, and says what is in it already (a tap on it comes
+    /// from [`App::field_tapped`]).
+    ///
+    /// To be asked before the event is taken: what was typed is in the field after that. (That a
+    /// frame is wanted then says less: a new size wants one, too, and so does news.)
+    pub(super) fn acts(&self, event: &InputEvent) -> bool {
+        match event {
+            InputEvent::Key(key) => match key.kind {
+                // (Held for the click that follows, or for the next key.)
+                KeyEventKind::Press | KeyEventKind::Repeat => !matches!(
+                    key.code,
+                    KeyCode::Modifier(_)
+                        | KeyCode::CapsLock
+                        | KeyCode::NumLock
+                        | KeyCode::ScrollLock
+                ),
+                KeyEventKind::Release => false,
+            },
+            InputEvent::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown => true,
+                MouseEventKind::Drag(MouseButton::Left) => self.dragging_splitter,
+                MouseEventKind::Down(MouseButton::Middle)
+                | MouseEventKind::Drag(MouseButton::Right | MouseButton::Middle)
+                | MouseEventKind::Up(_)
+                | MouseEventKind::Moved
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight => false,
+            },
+            InputEvent::Scroll { lines, .. } => *lines != 0,
+            InputEvent::Edit { text, .. } => self.is_changed_by(text),
+            InputEvent::Paste(_) => true,
+            InputEvent::Shell(command) => match command {
+                ShellCommand::Submit
+                | ShellCommand::Palette
+                | ShellCommand::Paste
+                | ShellCommand::SendComposer
+                | ShellCommand::Enter
+                | ShellCommand::RecordVoice
+                | ShellCommand::ViewerStep(_) => true,
+                ShellCommand::FocusText => false,
+            },
+            InputEvent::Resize(..) | InputEvent::FocusGained | InputEvent::FocusLost => false,
+        }
     }
 
     /// Whether what is typed goes into the message box: it has the focus, and nothing is over

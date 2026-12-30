@@ -1,0 +1,28 @@
+---
+source: engine/src/app/stored_screens.rs
+expression: "drawn(\"quick reactions\")"
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #Lunch ────────────────────────────────────────────╮"
+"│ Filter rooms…        ││ call in progress · 1 person               Open call  │"
+"│ ○ Unread  ○ People   ││  Lunch at one? https://example.org/page             ││"
+"│ Rooms                ││   👍 2                                              ││" Hidden by multi-width symbols: [(29, " ")]
+"│ A  Above ● call   2  ││· …                                                  ││"
+"│▌L  Lunch ● call      ││· notes.txt                                          ││"
+"│ B  Beside ● call  2  ││· ▶ voice.ogg                             transcribe ││"
+"│                      ││· ▶ cat.mp4                                          ┃│"
+"│                      ││·                                                    ┃│"
+"│                      ││                                                     ┃│"
+"│                      ││● Alice  12:00                                       ┃│"
+"│                      ││  Yes, at one                                        ┃│"
+"│                      ││──────────────────────── new ────────────────────────┃│"
+"│                      ││                                                     ┃│"
+"│                      ││● Bob  12:00                                         ┃│"
+"│                      ││  ┃ ╭──────────────────────────╮                     ┃│"
+"│                      ││  ca│ 👍 ❤️ 😂 🎉 😮 😢 🔥 │ + │                 copy┃│" Hidden by multi-width symbols: [(32, " "), (35, " "), (38, "("), (41, "i"), (44, "d"), (47, " "), (50, " ")]
+"│                      ││    ╰──────────────────────────╯                     ┃│"
+"│                      ││· ▶ voice.ogg                             transcribe ┃│"
+"│                      │╰──────────────────────────────────────────────────────╯"
+"│                      │╭ 3 Message ──────────────────────────────── A  alice ─╮"
+"│                      ││ Click here or press Alt-3 to write          🎤 📎 🙂 │" Hidden by multi-width symbols: [(71, " "), (74, " "), (77, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────╯"
+" ● synced  x play  W transcribe  Enter reply  F1 help  F2 settings  F3 rat-dark "

@@ -1,0 +1,28 @@
+---
+source: engine/src/app/stored_screens.rs
+expression: opened(open)
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #Lunch ────────────────────────────────────────────╮"
+"│ Filter rooms…        ││ call in progress · 1 person               Open call  │"
+"│ ○ Unread  ○ People   ││  Lunch at one? https://example.org/page             ││"
+"│ Rooms                ││   👍 2                                              ││" Hidden by multi-width symbols: [(29, " ")]
+"│ A  Ab╭ Last crash note ───────────────────────────────────────────────╮     ││"
+"│▌L  Lu│ matrix-rat crash note                                          │     ││"
+"│ B  Be│ version: 1.2.3                                                 │ribe ││"
+"│      │ build: 717c556 (release)                                       │     ┃│"
+"│      │ target: x86_64-unknown-linux-gnu                               │     ┃│"
+"│      │ platform: terminal                                             │     ┃│"
+"│      │ part: ui                                                       │     ┃│"
+"│      │ where: engine/src/ui/timeline.rs:412                           │     ┃│"
+"│      │ when: 2026-12-16T14:22:05Z                                     │─────┃│"
+"│      │                                                                │     ┃│"
+"│      │ Saved locally on this device only — nothing is sent            │     ┃│"
+"│      │ automatically. Sudden OS or out-of-memory kills leave no note. │     ┃│"
+"│      │                                                                │ copy┃│"
+"│      │  Copy    Hide    Clear                                         │     ┃│"
+"│      ╰───────────── ↑↓ scroll · c copy · h hide · d clear · Esc close ╯ribe ┃│"
+"│                      │╰──────────────────────────────────────────────────────╯"
+"│                      │╭ 3 Message ──────────────────────────────── A  alice ─╮"
+"│                      ││ Type a message…                             🎤 📎 🙂 │" Hidden by multi-width symbols: [(71, " "), (74, " "), (77, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────╯"
+" ● synced  Enter send  Shift-Enter line break F1 help  F2 settings  F3 rat-dark "

@@ -69,6 +69,18 @@ impl Drafts {
             .any(|hand| matches!(hand, Hand::Text(_) | Hand::Files(_)))
     }
 
+    /// Whether one of room `room_id` is, the caption of a big upload with them.
+    pub(in crate::app) fn texts_out_in(&self, room_id: &str) -> bool {
+        self.handed.values().any(|handed| handed.scope.0 == room_id)
+    }
+
+    /// All of them, each with its conversation.
+    pub(in crate::app) fn on_their_way(&self) -> impl Iterator<Item = (Hand, &Scope)> {
+        self.handed
+            .iter()
+            .map(|(hand, handed)| (*hand, &handed.scope))
+    }
+
     /// Whether what `hand` stands for is with the worker.
     pub(in crate::app) fn is_out(&self, hand: Hand) -> bool {
         self.handed.contains_key(&hand)
@@ -103,7 +115,7 @@ impl Drafts {
     /// The text of the sends from `scope` that are out, which the store is to keep
     /// until the send queue holds them, in the order it was written (whatever sent it).
     /// `None` if none is out.
-    fn held_text(&self, scope: &Scope) -> Option<String> {
+    pub(super) fn held_text(&self, scope: &Scope) -> Option<String> {
         let mut held: Vec<&Handed> = self
             .handed
             .values()
@@ -170,6 +182,7 @@ impl App {
             return;
         }
         let scope = handed.scope;
+        self.queued.went_over(&scope.0);
         if self.draft_scope().as_ref() == Some(&scope) {
             self.write_draft(true);
         } else if let Some(text) = self.waiting_draft(&scope) {
@@ -246,7 +259,7 @@ impl App {
             return Back::Dropped;
         }
         // A room that was left meanwhile has no conversation for it to go back to.
-        if !self.rooms.iter().any(|room| room.id == scope.0) {
+        if !self.has_drafts_of(&scope.0) {
             return Back::Nowhere;
         }
         if self.draft_scope().as_ref() == Some(&scope) {

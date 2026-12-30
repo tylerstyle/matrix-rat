@@ -46,34 +46,56 @@ const BEFORE: &str = "written before";
 #[derive(Debug, PartialEq, Eq)]
 enum Goes {
     /// Into the send queue of its room, or it changes what waits there. It needs a row in [`ways`].
-    Queue,
+    Queue(Knows),
     /// To the server at once, past the queues. No switch holds that up.
-    Past,
+    Past(Knows),
     /// The user writes nothing in a room with it.
     Nowhere,
+}
+
+/// Who knows that something is not sent yet before it is where it [`Goes`]. The questions before a
+/// logout and before a room is left say it, so somebody has to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::matrix) enum Knows {
+    /// The app, which keeps its text or its files until it hears that it is queued
+    /// (`App::not_sent_in`).
+    App,
+    /// The worker alone (`Timelines::alone_waits`).
+    Worker,
+    /// It is in the queue already.
+    Queue,
+    /// Nobody, and nobody misses it.
+    Nobody,
+}
+
+/// Who knows that `command` is not sent yet; `None` where it writes nothing.
+pub(in crate::matrix) fn knows(command: &MatrixCmd) -> Option<Knows> {
+    match goes(command) {
+        Goes::Queue(knows) | Goes::Past(knows) => Some(knows),
+        Goes::Nowhere => None,
+    }
 }
 
 fn goes(command: &MatrixCmd) -> Goes {
     match command {
         MatrixCmd::Send { .. }
         | MatrixCmd::Edit { .. }
-        | MatrixCmd::SendPoll { .. }
+        | MatrixCmd::SendFiles { .. }
+        // (The file itself does not, the message about it does.)
+        | MatrixCmd::BigUpload(_) => Goes::Queue(Knows::App),
+        MatrixCmd::SendPoll { .. }
         | MatrixCmd::EditPoll { .. }
         | MatrixCmd::VotePoll { .. }
         | MatrixCmd::SendSticker { .. }
-        | MatrixCmd::SendFiles { .. }
-        // (The file itself does not, the message about it does.)
-        | MatrixCmd::BigUpload(_)
         // (A new one. One that the server has is taken back past the queue.)
         | MatrixCmd::ToggleReaction { .. }
-        | MatrixCmd::Redact { .. }
-        | MatrixCmd::Retry { .. }
-        | MatrixCmd::Discard { .. } => Goes::Queue,
+        | MatrixCmd::Redact { .. } => Goes::Queue(Knows::Worker),
+        MatrixCmd::Retry { .. } | MatrixCmd::Discard { .. } => Goes::Queue(Knows::Queue),
         MatrixCmd::InThread { command, .. } => goes(command),
-        MatrixCmd::EndPoll { .. }
-        | MatrixCmd::Forward { .. }
-        | MatrixCmd::DeclineCall { .. }
-        | MatrixCmd::Agent(_) => Goes::Past,
+        MatrixCmd::EndPoll { .. } | MatrixCmd::Forward { .. } => Goes::Past(Knows::Worker),
+        // (A call that is declined is over in a moment. And who writes for an agent asks nobody
+        // before a logout.)
+        MatrixCmd::DeclineCall { .. } | MatrixCmd::Agent(_) => Goes::Past(Knows::Nobody),
         MatrixCmd::LoginPassword { .. }
         | MatrixCmd::LoginBrowser { .. }
         | MatrixCmd::LoginQr { .. }
@@ -671,8 +693,8 @@ fn every_command_that_goes_through_a_send_queue_has_a_way_in_the_table() {
             .iter()
             .any(|row| discriminant(itself(row)) == discriminant(itself(&command)));
         match goes(&command) {
-            Goes::Queue => assert!(has_a_row, "no way in the table for {command:?}"),
-            Goes::Past => {}
+            Goes::Queue(_) => assert!(has_a_row, "no way in the table for {command:?}"),
+            Goes::Past(_) => {}
             Goes::Nowhere => assert!(!has_a_row, "{command:?} is said to write nothing"),
         }
     }

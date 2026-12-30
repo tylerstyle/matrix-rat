@@ -102,6 +102,7 @@ mod tests {
     use super::super::{ANSWERED_ELSEWHERE, Answer, Verifier, VerifyCmd, VerifyStage};
     use super::*;
     use crate::matrix::crypto_handle::tests::FLOW;
+    use crate::matrix::direct::Door;
     use crate::matrix::{MatrixEvent, MatrixEventRx};
 
     /// A step that another device of ours took in the request `flow`.
@@ -142,7 +143,7 @@ mod tests {
             let chat = Chat::new().await;
             chat.ours.meets(&chat.theirs).await;
             let (tx, events) = crate::matrix::matrix_event_channel();
-            let verifier = Verifier::start(&chat.client, &chat.crypto, tx);
+            let verifier = Verifier::start(&chat.client, &chat.crypto, tx, Door::default());
             let mut asked = Self {
                 chat,
                 verifier,
@@ -220,7 +221,7 @@ mod tests {
         let chat = Chat::new().await;
         chat.ours.meets(&chat.theirs).await;
         let (tx, mut events) = crate::matrix::matrix_event_channel();
-        let mut verifier = Verifier::start(&chat.client, &chat.crypto, tx);
+        let mut verifier = Verifier::start(&chat.client, &chat.crypto, tx, Door::default());
         let request = request(&chat, FLOW).await;
         chat.brings(&[], &[&request, &our_step("ready", FLOW)])
             .await;

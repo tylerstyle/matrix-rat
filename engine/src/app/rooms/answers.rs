@@ -123,23 +123,12 @@ impl App {
                     && popup.stage == Stage::Preview
                     && popup.preview_request == Some(request)
                 {
-                    popup.preview_loading = false;
-                    popup.preview_request = None;
-                    match result {
-                        Ok(mut preview) => {
-                            if let Some(m) = membership_override {
-                                preview.membership = m;
-                            }
-                            popup.preview = Some(*preview);
-                            popup.error = None;
-                            popup.focus = popup.default_preview_focus();
+                    popup.preview_came(result.map(|mut preview| {
+                        if let Some(m) = membership_override {
+                            preview.membership = m;
                         }
-                        Err(error) => {
-                            popup.preview = None;
-                            popup.error = Some(error);
-                            popup.focus = popup.default_preview_focus();
-                        }
-                    }
+                        *preview
+                    }));
                 }
             }
             ManageEvent::NoDirectChat { request, user_id } => {
@@ -500,7 +489,11 @@ impl App {
                 if info.details.is_none() {
                     info.name = name;
                 }
+                let was_pending = info.pending();
                 info.set_kind(kind);
+                if was_pending && !info.pending() {
+                    self.ask_what_leaving_loses();
+                }
             }
             (Some(_), _) => {}
             // Our own leaving closes the view when its answer is there.

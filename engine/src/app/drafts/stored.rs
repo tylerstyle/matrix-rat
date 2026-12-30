@@ -183,7 +183,7 @@ impl App {
     ) {
         self.note_draft();
         // The room is gone; should it come back, its draft is told again.
-        if !self.rooms.iter().any(|room| room.id == room_id) {
+        if !self.has_drafts_of(&room_id) {
             return;
         }
         let scope = (room_id, thread);

@@ -33,6 +33,7 @@ pub use details::{
     MemberRole, NotifyLevel, PermissionsEdit, RoomDetails, RoomHistory, RoomImagePackInfo,
     RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, RoomRetention,
 };
+pub(super) use leaving::older_rooms;
 use matrix_sdk::notification_settings::NotificationSettings;
 use matrix_sdk::ruma::api::error::{ErrorBody, ErrorKind};
 use matrix_sdk::ruma::{Int, OwnedUserId, RoomId, UserId};
@@ -644,13 +645,14 @@ impl Manager {
                 room_id,
                 user_id,
             } => {
+                let door = self.door.clone();
                 self.look(
                     "manage::check_person",
                     move |doubt| ManageEvent::PersonChecked { request, doubt },
                     Some(Doubt::Unchecked),
                     async move {
                         match room(&client, &room_id) {
-                            Ok(room) => super::invite::doubt(&room, &user_id).await,
+                            Ok(room) => super::invite::doubt(&room, &door, &user_id).await,
                             Err(_) => Some(Doubt::Unchecked),
                         }
                     },

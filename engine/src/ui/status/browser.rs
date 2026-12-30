@@ -18,7 +18,7 @@ use crate::theme::Role;
 use crate::ui::hit::HitId;
 
 /// What the browser says after the connection, the most urgent first.
-const THINGS: [Thing; 11] = [
+pub(super) const THINGS: [Thing; 11] = [
     Thing::Recording,
     Thing::Playback,
     Thing::Speed,
