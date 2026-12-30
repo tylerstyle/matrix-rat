@@ -109,6 +109,13 @@ impl App {
                 || self.is_for_a_key_that_went(mouse.column, mouse.row))
     }
 
+    /// Whether a tap on `key` of the key bar, which the page brings as the key it stands for
+    /// ([`Self::press_bar_key`]), is the second one of a double click whose first one asked something.
+    pub(super) fn is_second_tap(&self, key: BarKey) -> bool {
+        let at = self.hits.rect_of(HitId::KeyBar(key));
+        at.is_some_and(|at| self.is_second_at(at.x, at.y))
+    }
+
     /// The last tap was on a key of the key bar just now, this one is on the same spot or right
     /// beside it, and no key of the bar is left there. (One that has only moved by a row is.)
     fn is_for_a_key_that_went(&self, column: u16, row: u16) -> bool {
@@ -119,17 +126,14 @@ impl App {
             return false;
         };
         let (x, y) = (key.x.saturating_sub(1), key.y.saturating_sub(1));
-        let around = Rect::new(x, y, key.right() + 1 - x, key.bottom() + 1 - y);
+        let (right, bottom) = (
+            key.right().saturating_add(1),
+            key.bottom().saturating_add(1),
+        );
+        let around = Rect::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y));
         let is_left =
             |(at, id): &(Rect, HitId)| matches!(id, HitId::KeyBar(_)) && at.intersects(around);
         around.contains(Position::new(column, row)) && !self.hits.entries().iter().any(is_left)
-    }
-
-    /// The same for a tap on `key` of the key bar, which the page brings as the key it stands
-    /// for ([`Self::press_bar_key`]).
-    pub(super) fn is_second_tap(&self, key: BarKey) -> bool {
-        let at = self.hits.rect_of(HitId::KeyBar(key));
-        at.is_some_and(|at| self.is_second_at(at.x, at.y))
     }
 
     fn is_second_at(&self, column: u16, row: u16) -> bool {
