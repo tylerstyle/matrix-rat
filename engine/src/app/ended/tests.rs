@@ -282,6 +282,24 @@ fn files_of_a_room_that_was_left_are_nothing_to_tell() {
     assert_eq!(to_note(&mut commands), []);
 }
 
+/// A voice message that is being recorded goes, too. Where the profile only cannot be opened, no
+/// store is asked to note it, so the app says it itself.
+#[test]
+fn a_recording_counts_also_where_no_store_is_there_to_note_it() {
+    let clock = GivenClock::start();
+    let (mut app, mut commands) = logged_in();
+    let _control = app.start_test_recording(Duration::from_secs(5));
+    app.on_matrix(MatrixEvent::Blocked {
+        hold: crate::matrix::Hold::Keyring,
+        reason: "the keyring is locked".into(),
+    });
+    assert_eq!(to_note(&mut commands), []);
+    logs_in(&mut app, ME);
+    let words = "Still waiting when the session ended, and not sent: 1 voice message.";
+    let told = is_told(&mut app, &clock, &mut commands);
+    assert_eq!(told, (words.to_owned(), false));
+}
+
 /// Whoever logs out was asked before, and is told nothing afterwards.
 #[test]
 fn a_logout_leaves_nothing_to_tell() {
