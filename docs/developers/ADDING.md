@@ -129,7 +129,7 @@ know a new one as soon as it is there:
 |---|---|
 | `app/lists/tests/every_window.rs` | for a list: `open_place` in `app/lists.rs` (or an arm of its own in `App::move_in_list`), so that its keys and the wheel move it, a line in `TABLE` in `app/lists/tests.rs`, and one in `LISTS` in `ui/rows_in_view.rs` if it is in `open_place`. For a text: `App::modal_text`, so that the wheel scrolls it. |
 | `app/once/tests/every_window.rs` | `shows_a_text` in `app/once.rs`, if letters scroll it: a held `j` goes on. `deletes_a_row` there, if Del takes a row away: a held Del takes one. |
-| `app/worker_restart/open_window.rs` | for what it asks the worker as it opens, at its last row or for what is typed into it: `App::resume_after_restart`, which asks again once another worker is there, and `App::clear_in_flight_for_restart` for what it waits for. The test opens it during a restart too, so ask only where `App::worker_live` says that somebody can answer. What it does not ask for again it has to say on the screen, or its last row has to go on. |
+| `app/worker_restart/open_window.rs` | for what it asks the worker as it opens, at its last row or for what is typed into it, also after an answer: `App::resume_after_restart`, which asks again once another worker is there, and `App::clear_in_flight_for_restart` for what it waits for. The test opens it during a restart too, so ask only where `App::worker_live` says that somebody can answer. For what it does not ask for again its last row has to go on, or it says so itself, and the question and the sentence are named in `SAYS` there. |
 | `app/text_field/tests/every_window.rs` | a case for each of its text fields in `cases` in `app/text_field/tests/cases.rs`, which the tests type, paste and click into |
 
 **With a question** ("Press again"), its kind is an `About` in `app/question.rs`. The compiler asks
@@ -206,7 +206,7 @@ Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUN
 |---|---|
 | `name_and_parts` in `matrix/protocol/commands.rs` | what `Debug` and the logs may say of it |
 | `home` in `matrix/home.rs` | which part of the worker handles it |
-| `refuse_command_during_restart` in `matrix/between_sessions.rs` | what becomes of it while the worker starts anew: the user is told, or it is dropped because it is asked again anyway |
+| `refuse_command_during_restart` in `matrix/between_sessions.rs` | what becomes of it while the worker starts anew: the user is told, or it is dropped because it is asked again anyway. A refusal that looks like an answer to the window that asked (nothing found, say) is named in `App::is_refusal` in `app/matrix_events.rs`. |
 | `App::in_thread` in `app/thread.rs` | whether it is about a message, which can be in the open thread |
 
 **And for an event:**

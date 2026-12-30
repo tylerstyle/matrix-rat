@@ -3,8 +3,9 @@
 //! goes on from its last row. Else it loads for good, and nobody knows why.
 //!
 //! What a window asks for is found out by what is done in it: nothing but opening it, going to its
-//! last row and Enter there, or typing. All of that is done twice: the worker stops before it has
-//! answered, or it starts anew meanwhile and refuses.
+//! last row and Enter there, typing, or typing on where the answer to the first words is there
+//! already. All of that is done three times: the worker stops before it has answered, it starts
+//! anew instead and refuses, or it is just starting anew.
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -14,7 +15,9 @@ use super::super::inventory::modal_variant;
 use super::super::needs::Seat;
 use super::super::samples;
 use super::super::tests::type_text;
-use super::ways::{Way, actions, asked, clicks, meanwhile, pause, restart, rows, windows};
+use super::ways::{
+    Way, actions, asked, clicks, meanwhile, pause, refused, restart, rows, told, windows,
+};
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::MatrixEvent;
 use crate::shell::held_events::HeldEvents;
@@ -27,18 +30,46 @@ const NOT_AGAIN: &[Left] = &[(
     "the question at Log out asks, and says until then that something may wait",
 )];
 
-type Left = (&'static str, &'static str, &'static str);
-
-/// How a window says that what it shows did not come, or not all of it.
-const SAYS: [&str; 4] = [
-    "connection stopped",
-    "connection restarted",
-    "Connection is restarting",
-    "Not connected",
+/// What a window says of what it asked for and did not get: its kind, how the question begins, and
+/// the sentence, which stands in the window itself. It is no excuse for whatever else the window
+/// asks.
+const SAYS: &[Left] = &[
+    (
+        "Collect",
+        "Collect(Unread",
+        "The connection restarted before messages finished loading.",
+    ),
+    (
+        "Collect",
+        "Collect(Archive",
+        "The connection restarted before the archive finished.",
+    ),
+    (
+        "Details",
+        "FetchSource",
+        "The connection stopped before the source came",
+    ),
+    (
+        "Details",
+        "FetchSource",
+        "Not connected; open this again once reconnected",
+    ),
+    (
+        "Details",
+        "FetchEditHistory",
+        "The connection stopped before the edit history came",
+    ),
+    (
+        "Details",
+        "FetchEditHistory",
+        "Not connected; open this again once reconnected",
+    ),
 ];
 
+type Left = (&'static str, &'static str, &'static str);
+
 /// What is done in a window that is open.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Then {
     /// It was only opened.
     Nothing,
@@ -46,6 +77,8 @@ enum Then {
     LastRow,
     /// The address of a person is typed, where a field has the keys.
     Typing,
+    /// The first letters of a word were typed and what they find is there. Now the rest of them.
+    TypingOn,
 }
 
 impl Then {
@@ -59,6 +92,7 @@ impl Then {
                 press(seat, KeyCode::Enter);
             }
             Self::Typing => type_text(&mut seat.app, "@bob:example.org"),
+            Self::TypingOn => type_text(&mut seat.app, "nch"),
         }
         pause(seat);
     }
@@ -68,6 +102,7 @@ impl Then {
             Self::Nothing => "as it is opened",
             Self::LastRow => "at Enter on its last row",
             Self::Typing => "for what was typed into it",
+            Self::TypingOn => "for what was typed after the first words had found something",
         }
     }
 }
@@ -77,10 +112,10 @@ fn press(seat: &mut Seat, code: KeyCode) {
     seat.app.on_event(InputEvent::Key(key));
 }
 
-/// Every window that something opens, once for each page and each set of questions that it asks
-/// then: how it is opened.
+/// Every window that something opens, once for each page, each set of questions that it asks then,
+/// and with and without a field that has the keys: how it is opened.
 static OPENED: LazyLock<Vec<AnyWay>> = LazyLock::new(|| {
-    let mut known: Vec<(Window, BTreeSet<String>)> = Vec::new();
+    let mut known: Vec<(Window, bool, BTreeSet<String>)> = Vec::new();
     let mut opened = Vec::new();
     for way in ways() {
         let mut seat = way.begin();
@@ -95,11 +130,12 @@ static OPENED: LazyLock<Vec<AnyWay>> = LazyLock::new(|| {
         };
         // (Else it is a button of the window that asks, and `every_request` clicks it again.)
         let is_new = window.opened_from(way.stands_in());
-        let is_known = |(other, questions): &(Window, BTreeSet<String>)| {
-            other.same_page(window) && *questions == first
+        let types = seat.app.has_text_focus();
+        let is_known = |(other, typed, questions): &(Window, bool, BTreeSet<String>)| {
+            other.same_page(window) && *typed == types && *questions == first
         };
         if is_new && !known.iter().any(is_known) {
-            known.push((window, first));
+            known.push((window, types, first));
             opened.push(way);
         }
     }
@@ -121,17 +157,14 @@ fn any(way: impl Way + Send + Sync + 'static) -> AnyWay {
 
 /// The worker answers everything that it was asked, and every answer is good.
 fn answered(seat: &mut Seat) {
-    let mut told = Vec::new();
-    while let Ok(command) = seat.commands.try_recv() {
-        told.push(command);
-    }
+    let commands = told(seat);
     for (name, make) in samples::EVENTS {
         if name.ends_with("Failed") || name.ends_with("Error") || name.starts_with("Not") {
             continue;
         }
         let made = make(&samples::Asked {
             app: &seat.app,
-            commands: &told,
+            commands: &commands,
         });
         for event in made {
             let ends = HeldEvents::is_session_boundary(&event)
@@ -154,14 +187,20 @@ fn ready(way: &dyn Way, then: Then) -> Option<Seat> {
     let before = seat.app.window_open()?;
     answered(&mut seat);
     pause(&mut seat);
+    if then == Then::TypingOn && seat.app.has_text_focus() {
+        type_text(&mut seat.app, "lu");
+        pause(&mut seat);
+        answered(&mut seat);
+        pause(&mut seat);
+    }
     asked(&mut seat);
     let there = seat.app.window_open().is_some_and(|it| it == before);
-    let types = then != Then::Typing || seat.app.has_text_focus();
+    let types = matches!(then, Then::LastRow) || seat.app.has_text_focus();
     (there && types).then_some(seat)
 }
 
-/// What the open window did not ask for again, and does not own up to. Those of [`NOT_AGAIN`] go
-/// to `needed`.
+/// What the open window did not ask for again, and does not own up to. Those of [`NOT_AGAIN`] and
+/// [`SAYS`] go to `needed`.
 fn forgotten(
     seat: &mut Seat,
     window: &str,
@@ -177,8 +216,9 @@ fn forgotten(
             None => left.push(question.clone()),
         }
     }
-    if left.is_empty() || says(seat) {
-        return Vec::new();
+    says(seat, window, &mut left, needed);
+    if left.is_empty() {
+        return left;
     }
     pause(seat);
     press(seat, KeyCode::End);
@@ -187,23 +227,57 @@ fn forgotten(
     let offered = asked(seat);
     left.retain(|question| !offered.contains(question));
     // (Or that row turns to a page that says it, as the one with the source of a message does.)
-    if says(seat) {
-        left.clear();
-    }
+    says(seat, window, &mut left, needed);
     left
 }
 
-/// Whether the screen says that something did not come.
-fn says(seat: &mut Seat) -> bool {
+/// Takes out of `left` those of which the open window says itself that the answer did not come.
+fn says(seat: &mut Seat, window: &str, left: &mut Vec<String>, needed: &mut BTreeSet<Left>) {
     seat.seen();
-    let shown = seat.text().replace(['"', '\n', '│', '┃', '║'], " ");
-    let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
-    SAYS.iter().any(|words| shown.contains(words))
+    let shown = seat.window_text();
+    left.retain(|question| {
+        let mut named = SAYS.iter().filter(|(kind, begin, words)| {
+            *kind == window && question.starts_with(begin) && shown.contains(words)
+        });
+        let first = named.next();
+        needed.extend(first);
+        first.is_none()
+    });
 }
 
-/// Goes through all windows. The questions that were asked, for the tests to see that there were
-/// some, and what of [`NOT_AGAIN`] is true.
-fn every_window_asks_again(then: Then) -> (BTreeSet<String>, BTreeSet<Left>) {
+/// What came of going through all windows.
+struct Found {
+    /// The questions that were asked, for the tests to see that there were some.
+    all: BTreeSet<String>,
+    /// What of [`NOT_AGAIN`] and [`SAYS`] is true.
+    needed: BTreeSet<Left>,
+    wrong: BTreeSet<String>,
+}
+
+impl Found {
+    /// Each of them is gone through once, for two tests.
+    fn of(then: Then) -> &'static Self {
+        static AT_ONCE: LazyLock<Found> = LazyLock::new(|| every_window_asks_again(Then::Nothing));
+        static LAST_ROW: LazyLock<Found> = LazyLock::new(|| every_window_asks_again(Then::LastRow));
+        static TYPED: LazyLock<Found> = LazyLock::new(|| every_window_asks_again(Then::Typing));
+        static ON: LazyLock<Found> = LazyLock::new(|| every_window_asks_again(Then::TypingOn));
+        match then {
+            Then::Nothing => &AT_ONCE,
+            Then::LastRow => &LAST_ROW,
+            Then::Typing => &TYPED,
+            Then::TypingOn => &ON,
+        }
+    }
+
+    /// Fails with what is wrong, or where fewer than `few` questions were asked.
+    fn is_right(&self, few: usize) {
+        none(&self.wrong.iter().cloned().collect::<Vec<_>>());
+        assert!(self.all.len() > few, "{:#?}", self.all);
+    }
+}
+
+/// Goes through all windows.
+fn every_window_asks_again(then: Then) -> Found {
     let mut needed = BTreeSet::new();
     let mut wrong = BTreeSet::new();
     let mut all = BTreeSet::new();
@@ -224,6 +298,9 @@ fn every_window_asks_again(then: Then) -> (BTreeSet<String>, BTreeSet<Left>) {
             if kind(&seat) != Some(window) {
                 return;
             }
+            // (Before anything is pressed that closes it.)
+            seat.seen();
+            let shown = seat.window_text();
             for question in forgotten(&mut seat, window, &first, &mut needed) {
                 wrong.insert(format!(
                     "`Modal::{window}` asks for {question} {} (by {}). {when}, and once another \
@@ -231,52 +308,74 @@ fn every_window_asks_again(then: Then) -> (BTreeSet<String>, BTreeSet<Left>) {
                      come, and its last row does not go on either. Ask again in \
                      `resume_after_restart` in engine/src/app/worker_restart.rs, and let go in \
                      `clear_in_flight_for_restart` there of what notes that it was asked. Ask only \
-                     where `App::worker_live` says that somebody can answer. If the window asks at \
-                     another time, name it with the reason in NOT_AGAIN in \
-                     engine/src/app/worker_restart/open_window.rs",
+                     where `App::worker_live` says that somebody can answer. If the window says it, \
+                     name the sentence in SAYS in engine/src/app/worker_restart/open_window.rs, and \
+                     if it asks at another time, name that with the reason in NOT_AGAIN there. It \
+                     shows: {shown}",
                     then.words(),
                     way.name()
                 ));
             }
         };
         look(seat, "The worker stopped before it had answered");
-        let Some(mut seat) = ready(way, then) else {
-            continue;
-        };
-        meanwhile(&mut seat, |seat| then.does(way, seat));
-        look(seat, "The worker was just starting anew and refused");
+        if let Some(mut seat) = ready(way, then) {
+            then.does(way, &mut seat);
+            let commands = told(&mut seat);
+            refused(&mut seat, commands);
+            look(
+                seat,
+                "The worker began its session anew instead, and refused",
+            );
+        }
+        if let Some(mut seat) = ready(way, then) {
+            meanwhile(&mut seat, |seat| then.does(way, seat));
+            look(seat, "The worker was just beginning its session anew");
+        }
     }
-    none(&wrong.into_iter().collect::<Vec<_>>());
-    (all, needed)
+    Found { all, needed, wrong }
 }
 
 #[test]
 fn a_window_asks_again_after_a_restart_for_what_it_asked_as_it_opened() {
-    let (all, needed) = every_window_asks_again(Then::Nothing);
-    assert!(all.len() > 20, "{all:#?}");
+    let found = Found::of(Then::Nothing);
+    found.is_right(20);
     for window in ["Sessions: Devices(Watch", "Keys: Devices(Watch"] {
-        let seen = all.iter().any(|it| it.starts_with(window));
-        assert!(seen, "{window}: {all:#?}");
-    }
-    for named in NOT_AGAIN {
-        assert!(
-            needed.contains(named),
-            "take {:?} out of NOT_AGAIN in engine/src/app/worker_restart/open_window.rs: \
-             `Modal::{}` asks again",
-            named.1,
-            named.0
-        );
+        let seen = found.all.iter().any(|it| it.starts_with(window));
+        assert!(seen, "{window}: {:#?}", found.all);
     }
 }
 
 #[test]
 fn a_window_asks_again_after_a_restart_for_what_its_last_row_asked() {
-    let (all, _) = every_window_asks_again(Then::LastRow);
-    assert!(all.len() > 5, "{all:#?}");
+    Found::of(Then::LastRow).is_right(5);
 }
 
 #[test]
 fn a_window_asks_again_after_a_restart_for_what_was_typed_into_it() {
-    let (all, _) = every_window_asks_again(Then::Typing);
-    assert!(all.len() > 2, "{all:#?}");
+    Found::of(Then::Typing).is_right(2);
+}
+
+#[test]
+fn a_window_asks_again_after_a_restart_for_what_was_typed_after_an_answer() {
+    Found::of(Then::TypingOn).is_right(2);
+}
+
+/// What is let through by name is looked at each time: a line that is not needed any more would
+/// excuse the next one who forgets something.
+#[test]
+fn every_excuse_of_a_window_is_still_needed() {
+    let ways = [Then::Nothing, Then::LastRow, Then::Typing, Then::TypingOn];
+    let found = ways.map(Found::of);
+    let is_needed = |named: &Left| found.iter().any(|found| found.needed.contains(named));
+    let mut wrong = Vec::new();
+    for (list, all) in [("NOT_AGAIN", NOT_AGAIN), ("SAYS", SAYS)] {
+        for named in all.iter().filter(|named| !is_needed(named)) {
+            wrong.push(format!(
+                "take {named:?} out of {list} in engine/src/app/worker_restart/open_window.rs: \
+                 `Modal::{}` asks again, or does not say that",
+                named.0
+            ));
+        }
+    }
+    none(&wrong);
 }
