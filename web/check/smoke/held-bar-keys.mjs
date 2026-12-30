@@ -183,18 +183,19 @@ export async function heldUnderAPicture() {
     if (at) await page.tap(at.x, at.y, 3);
     return until(() => picture(true));
   };
-  // How the zoomed picture stands. (Of a step to another one, that there is none of, words tell.)
+  // How the zoomed picture stands, which does not play then. (Of a step to another one, that there is none of, words tell.)
   const stands = () => page.eval(`(() => {
     const it = document.querySelector("#avatars canvas.mr-picture-viewer");
     const r = it?.getBoundingClientRect();
     return r ? JSON.stringify([it.getAttribute("data-zoom"), r.x, r.y, r.width, r.height, it.toDataURL()]) : "";
   })()`);
   const words = () => page.text();
-  // Down on Tab a little left of its middle, there for a while or not, a little to the right on the
-  // same key, and then somewhere else.
+  // Down on Tab a little above and left of its middle, there for a while or not, a little down and to
+  // the right on the same key, and then to a side of it. (The picture that is open has one half above
+  // the other: that it goes up or down can be seen, to the side not always.)
   const rollAndSlide = async (look, wait, beside, id) => {
     const on = await key("tab");
-    const at = (dx) => [{ x: on.x + dx, y: on.y, id }];
+    const at = (dx) => [{ x: on.x + dx, y: on.y + Math.max(-7, Math.min(7, dx)), id }];
     const before = await look();
     await touch("touchStart", at(-7));
     await sleep(wait);
@@ -212,7 +213,7 @@ export async function heldUnderAPicture() {
     const slid = await look();
     await touch("touchEnd", []);
     await sleep(300);
-    return [rolled, slid, await look()].map((now) => now === before);
+    return [rolled, slid, await look()].map((now) => now !== "" && now === before);
   };
 
   const toRooms = await page.find("Rooms");
@@ -229,14 +230,20 @@ export async function heldUnderAPicture() {
   const zoomed = await until(() => page.eval(
     `Number(document.querySelector("#avatars canvas.mr-picture-viewer")?.getAttribute("data-zoom")) > 1.5`));
   await sleep(300);
+  const movesBy = async (dy) => {
+    const before = await stands();
+    await page.swipe(open.x, open.y - dy / 2, open.y + dy / 2, 6, 21);
+    await sleep(200);
+    const after = await stands();
+    return before !== "" && after !== "" && before !== after;
+  };
+  const upAndDown = async () => [await movesBy(-60), await movesBy(60)];
+  const moves = await upAndDown();
   const stayed = await rollAndSlide(stands, 600, 120, 20);
-  const before = await stands();
-  await page.swipeX(open.x + 50, open.x - 50, open.y, 6, 21);
-  await sleep(200);
-  const moves = before !== "" && before !== (await stands());
+  const still = await upAndDown();
   ok("a zoomed picture stays where it is while a finger rolls on a key of the key bar and slides off it",
-    !!zoomed && stayed.every((same) => same) && moves,
-    `zoomed: ${!!zoomed}, the same after roll, slide, lift: ${stayed}; a finger on the picture moves it: ${moves}`);
+    !!zoomed && stayed.every((same) => same) && [...moves, ...still].every((is) => is),
+    `zoomed: ${!!zoomed}, the same after roll, slide, lift: ${stayed}; a finger on the picture moves it up and down: before ${moves}, after ${still}`);
 
   // Not zoomed: a swipe to the left goes to the newer one, and there is none.
   await page.key("Escape", "Escape", 27);
