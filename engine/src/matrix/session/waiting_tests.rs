@@ -362,8 +362,8 @@ impl Person {
 
     /// As the app does it: what is in the composer goes to the store before the worker stops, and
     /// before that the answer to what was sent just now is waited for (`wait_for_text_answers` in
-    /// `shell/terminal.rs`). Until it is there the text is a draft in the store as well, and the
-    /// next start would find both.
+    /// `shell/terminal/quitting.rs`). Until it is there the text is a draft in the store as well,
+    /// and the next start would find both.
     async fn quits(mut self) {
         self.until("the answers", |app| !app.texts_out()).await;
         self.app.shut_down_worker();

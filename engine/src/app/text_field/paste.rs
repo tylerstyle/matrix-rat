@@ -5,9 +5,11 @@
 //! `paste_picture.rs`, dropped files are in `attach.rs`.
 
 use super::focused::{Focused, LineTarget, Target};
+use super::kinds::TextKind;
 use crate::action::Pane;
 use crate::app::App;
 use crate::app::fs_query::{DropFileTarget, FsQuery, FsQueryKind, PendingDropFile};
+use crate::app::held::Window;
 use crate::devices::KeysStage;
 use crate::input::InputEvent;
 use crate::manage::SettingSubview;
@@ -20,14 +22,17 @@ use crate::ui::hit::InputTarget;
 /// before the oldest entry is evicted.
 const MAX_PENDING_PASTES: usize = 4;
 
-/// Identifies the exact text target (modal + field + composer room/thread) active when an
+/// Identifies the exact text target (window + field + composer room/thread) active when an
 /// asynchronous `OsRequest::ReadClipboard` was requested, so a late `readText()` answer
 /// cannot paste a secret into another field after Tab, Esc, or navigation.
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::app) struct PasteTarget {
-    pub(super) modal: Option<std::mem::Discriminant<Modal>>,
+    /// The window with the field, and which page of it: two pages can have a field with the same
+    /// name in the same place, as the pages for a new room and a new space do.
+    pub(super) window: Option<Window>,
     pub(super) target: Target,
     pub(super) label: &'static str,
+    pub(super) kind: TextKind,
     pub(super) room_id: Option<String>,
     pub(super) thread_open: bool,
 }
@@ -36,9 +41,10 @@ pub(in crate::app) struct PasteTarget {
 impl std::fmt::Debug for PasteTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PasteTarget")
-            .field("has_modal", &self.modal.is_some())
+            .field("has_window", &self.window.is_some())
             .field("target", &self.target)
             .field("label", &self.label)
+            .field("kind", &self.kind)
             .field("has_room", &self.room_id.is_some())
             .field("thread_open", &self.thread_open)
             .finish()
@@ -46,22 +52,14 @@ impl std::fmt::Debug for PasteTarget {
 }
 
 impl PasteTarget {
-    pub(in crate::app) fn is_composer(&self) -> bool {
-        matches!(self.target, Target::Composer { .. })
-    }
-
-    /// Whether a paste of `text` puts nothing there: blank text only means something in a
-    /// message.
+    /// Whether a paste of `text` puts nothing there. Blank text only means something in a message,
+    /// and in a password: that may be made of spaces ([`App::paste_into_line`]).
     pub(in crate::app) fn pastes_nothing(&self, text: &str) -> bool {
-        if self.is_composer() {
-            text.is_empty()
-        } else {
-            text.trim().is_empty()
+        match self.kind {
+            TextKind::Composer => text.is_empty(),
+            TextKind::RECOVERY_KEY | TextKind::Line(_) => text.trim().is_empty(),
+            TextKind::Secret { .. } => text.split(['\n', '\r']).all(str::is_empty),
         }
-    }
-
-    pub(in crate::app) fn modal(&self) -> Option<std::mem::Discriminant<Modal>> {
-        self.modal
     }
 }
 
@@ -79,16 +77,17 @@ impl App {
     /// reads (`OsRequest::ReadClipboard`).
     pub(in crate::app) fn current_paste_target(&self) -> Option<PasteTarget> {
         let (target, label) = self.field_in_focus()?;
-        let modal = self.modal.as_ref().map(std::mem::discriminant);
+        let kind = self.text_focus()?.kind();
         let (room_id, thread_open) = if matches!(target, Target::Composer { .. }) {
             (self.room_id(), self.thread_open())
         } else {
             (None, false)
         };
         Some(PasteTarget {
-            modal,
+            window: self.window_open(),
             target,
             label,
+            kind,
             room_id,
             thread_open,
         })
@@ -156,18 +155,16 @@ impl App {
         self.dirty = true;
     }
 
-    /// Clears all pending clipboard reads if a modal that asked for one has closed or
-    /// changed to a different modal.
+    /// Clears all pending clipboard reads if a window that asked for one has closed, or another
+    /// has taken its place. (On another page of it, the answer says that it was cancelled.)
     pub(in crate::app) fn prune_pending_pastes(&mut self) {
         if self.pending_pastes.is_empty() {
             return;
         }
-        let current_modal = self.modal.as_ref().map(std::mem::discriminant);
-        let modal_closed = self
-            .pending_pastes
-            .iter()
-            .any(|(_, target)| target.modal().is_some() && target.modal() != current_modal);
-        if modal_closed {
+        let open = self.window_open();
+        let has_closed = |asked: Window| !open.is_some_and(|open| open.is_the_window_of(asked));
+        let mut asked = self.pending_pastes.iter().filter_map(|(_, it)| it.window);
+        if asked.any(has_closed) {
             self.pending_pastes.clear();
         }
     }

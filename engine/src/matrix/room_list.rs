@@ -5,6 +5,8 @@
 //! The latest message under a name is in `room_list_previews.rs`, the names are in `names.rs`,
 //! invitations in `invited.rs`. What the user does with a room is in `rooms.rs` and `manage.rs`.
 
+mod due;
+
 use matrix_sdk::notification_settings::RoomNotificationMode;
 use matrix_sdk::{Client, RoomState};
 use matrix_sdk_ui::eyeball_im::Vector;
@@ -16,14 +18,10 @@ use super::{invited, left, manage, names, notify, safety, spaces};
 use crate::matrix::{RoomCategory, RoomSummary, SpaceSummary};
 use crate::rt;
 
-/// Rooms shown before the user scrolls for more. Paging arrives with the timeline work.
-const ROOM_PAGE: usize = 10_000;
+pub(super) use due::{Came, RoomsDue};
 
-/// How long after a change of the room list (its rooms, their counts, members, who is
-/// ignored) its summary is made: once for all the changes in that time. A sync brings
-/// several at once, and each summary reads every room: made per change, a phone's page
-/// had them back to back. The first list after a start goes at once.
-const ROOMS_SETTLE: std::time::Duration = std::time::Duration::from_millis(30);
+/// The page of the room list: more rooms than anybody is in, so there is never a second one.
+const ROOM_PAGE: usize = 10_000;
 
 /// Single-slot coalescing off-loop runner for `spaces::summarize` so SQLite reads for
 /// space children/power levels never block `run_session`'s `select!` loop.
@@ -104,42 +102,6 @@ impl Drop for SpacesSummarizer {
     }
 }
 
-/// When the room list's summary is next made: once for the changes that come within
-/// [`ROOMS_SETTLE`] of each other, the first list after a start at once.
-#[derive(Default)]
-pub(super) struct RoomsDue {
-    /// When it is due, if a change waits for it.
-    pub(super) at: Option<crate::time::Instant>,
-    /// Whether rooms came since the start: the summary of the first ones goes at once.
-    /// A summary made before them (of no rooms yet) does not count.
-    listed: bool,
-}
-
-impl RoomsDue {
-    /// The list changed at `now`: its summary is due [`ROOMS_SETTLE`] later, unless it
-    /// is due already. Changes that come meanwhile wait for the same one; none puts it
-    /// off.
-    pub(super) fn soon(&mut self, now: crate::time::Instant) {
-        self.at.get_or_insert(now + ROOMS_SETTLE);
-    }
-
-    /// Rooms came at `now`: whether the summary is to be made at once, as the first after
-    /// a start is (then [`Self::made`]); else as [`Self::soon`].
-    pub(super) fn rooms_came(&mut self, now: crate::time::Instant) -> bool {
-        if self.listed {
-            self.soon(now);
-            return false;
-        }
-        self.listed = true;
-        true
-    }
-
-    /// The summary is made now: nothing waits for it.
-    pub(super) fn made(&mut self) {
-        self.at = None;
-    }
-}
-
 /// The rooms of `room_list` for the session loop (all but those left, `ROOM_PAGE` of
 /// them), polled only when they woke.
 ///
@@ -206,6 +168,8 @@ pub(super) fn read_for_the_list(
     // first).
     previews.listen(client, rooms, left);
     let more_previews = previews.hydrate(rooms, left, ignored);
+    // (Whose members came is known after `ensure`, and the names are looked at once.)
+    names.told(own_members.whose_members_came());
     names.look(names::still_there(rooms, left), true);
     more_own || more_previews
 }
