@@ -423,6 +423,12 @@ impl BigUploads {
         (held, Arc::clone(&self.under_way.forgets))
     }
 
+    /// For the tests: something panics the next time that notes are to be forgotten.
+    #[cfg(test)]
+    pub(super) fn next_forget_panics(&self) {
+        self.under_way.panics.store(true, Ordering::SeqCst);
+    }
+
     /// After a pause, only `uploads` and those running here stay noted (see
     /// [`BigUploadCmd::Keep`]).
     pub async fn keep(&self, uploads: &[u64]) {
@@ -676,6 +682,9 @@ struct UnderWay {
     /// How often notes were asked to be forgotten, also while [`Self::noted`] is held.
     #[cfg(test)]
     forgets: Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether the next time that notes are to be forgotten is a panic.
+    #[cfg(test)]
+    panics: Arc<AtomicBool>,
 }
 
 /// The uploads under way: those noted, and those past [`MAX_NOTED`], only counted.
@@ -711,6 +720,8 @@ impl UnderWay {
             fence: Arc::default(),
             #[cfg(test)]
             forgets: Arc::default(),
+            #[cfg(test)]
+            panics: Arc::default(),
         }
     }
 
@@ -775,6 +786,11 @@ impl UnderWay {
     async fn forget_all(&self, uploads: &[u64]) {
         #[cfg(test)]
         self.forgets.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        assert!(
+            !self.panics.swap(false, Ordering::SeqCst),
+            "a panic on purpose"
+        );
         let mut notes = self.noted.lock().await;
         let before = (notes.all.len(), notes.unnoted.len());
         notes.all.retain(|other| !uploads.contains(&other.upload));

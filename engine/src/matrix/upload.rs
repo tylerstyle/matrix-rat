@@ -18,8 +18,10 @@ use matrix_sdk_ui::timeline::{AttachmentConfig, AttachmentSource, Timeline};
 use tokio::sync::watch;
 
 use super::MatrixEvent;
+use super::answer::afterwards;
 use super::big_upload::SentNotes;
 use super::lanes::{Answer, Limits, Rest, Step, Turn, Why};
+use super::requests::STEP;
 use super::rooms::to_send::relation;
 use crate::files::Source;
 use crate::format::Outgoing;
@@ -392,17 +394,22 @@ impl Batch {
         timeline: Result<Arc<Timeline>, String>,
         mut answer: Answer,
     ) {
-        let count = self.sent.files.len();
-        if self.goes(&mut turn, timeline, &mut answer).await.is_none()
-            && let Some(noted) = &self.sent.noted
-        {
-            // Not sent, and the answer says why. Of files that the app was told of it does not
-            // expect a note at the next start, which would tell of them as lost. (After a stop
-            // [`Uploads::stop`] sees to that.)
-            let _ = turn.ready(noted.forget_all()).await;
-        }
-        let _ = turn.ready(self.on_way.all_told()).await;
-        if (self.next..count).any(|n| !self.on_way.is_out(n)) {
+        let _ = self.goes(&mut turn, timeline, &mut answer).await;
+        let some_are_left = self.on_way.close(self.next);
+        let notes_go = async {
+            self.on_way.all_told().await;
+            if let Some(noted) = &self.sent.noted
+                && !noted.is_done()
+            {
+                // Not sent, and the answer says why, or the user has taken one out whose note could
+                // not go then. Of files that the app was told of it does not expect a note at the
+                // next start, which would tell of them as lost. (If this does not work either, or
+                // after a stop, [`Uploads::stop`] sees to that.)
+                afterwards("upload::notes", STEP, noted.forget_all()).await;
+            }
+        };
+        let _ = turn.unless_stopped(notes_go).await;
+        if some_are_left {
             drop(answer);
         } else if self.next == 0 {
             // The user has taken out all of them, and the app knows it.

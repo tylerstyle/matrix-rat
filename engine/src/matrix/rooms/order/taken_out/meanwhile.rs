@@ -411,6 +411,8 @@ impl OneFile {
     /// Nothing of it is left: not in the chat, and not for the server.
     async fn never_goes(&mut self) {
         self.is_gone().await;
+        // (The chat shows it no more before the worker has done its part.)
+        self.stage.none_waits().await;
         self.stage.sends(true).await;
         self.stage.timelines.handle_in_session(says(THEN)).await;
         let went = self.stage.took_no_more_than(1).await;
@@ -499,4 +501,90 @@ async fn del_works_between_the_word_that_a_file_is_queued_and_its_message() {
         one.stage.timelines.handle_in_session(command).await;
         in_time("the file", one.never_goes()).await;
     }
+}
+
+/// What becomes of the note of a file that is taken out, for the next start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Note {
+    Panics,
+    /// The store does not do what it is asked for.
+    Stuck,
+}
+
+/// The app waits for the worker's word, and the worker for the store. The other file goes on, and
+/// once it is sent, the next start knows of neither.
+#[tokio::test]
+async fn the_app_hears_that_a_file_is_out_whatever_becomes_of_its_note() {
+    for note in [Note::Panics, Note::Stuck] {
+        let scratch = Scratch::new("taken-out-note");
+        let names = ["held.txt", FILES[1]];
+        let mut stage = noted(&scratch, &names).await;
+        stage.sends(true).await;
+        // The first is made ready for as long as it takes.
+        stage.timelines.lanes.set_limits(Limits {
+            decoding: Duration::from_secs(1 << 30),
+            ..Limits::default()
+        });
+        let (begun, let_go) = holds(&mut stage);
+        let files = names.map(|name| bytes(name, "text/plain", b"notes").into());
+        let command = sends_all(Metadata::Keep, files.into(), vec![0, 1]);
+        stage.timelines.handle_in_session(command).await;
+        begins(&begun).await;
+
+        let mut held = None;
+        match note {
+            Note::Panics => stage.timelines.big_uploads.next_forget_panics(),
+            Note::Stuck => held = Some(stage.timelines.big_uploads.hold_notes().await),
+        }
+        // (The time goes on by hand: the first file is at work all the while.)
+        tokio::time::pause();
+        let time_goes_on = async {
+            loop {
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+        };
+        let out = tokio::select! {
+            out = is_taken_out(&mut stage, 1, 1) => out,
+            () = time_goes_on => unreachable!("it goes on for good"),
+        };
+        tokio::time::resume();
+        assert!(out, "{note:?}");
+
+        drop(held);
+        let_go.send(()).unwrap();
+        in_time("the other file", stage.timelines.lanes.empty()).await;
+        let went = in_time("the server", stage.took_no_more_than(1)).await;
+        assert_eq!(says_what(&went[0]), format!("held.txt: {CAPTION}"));
+        let client = &stage.timelines.client;
+        let (noted, more) = take_interrupted(client, &AtomicBool::default()).await;
+        let noted: Vec<_> = noted.into_iter().map(|cut| cut.name).collect();
+        assert_eq!((noted, more), (Vec::new(), 0), "{note:?}");
+    }
+}
+
+/// The first file cannot be read, so none is sent. While the worker sees to it that the next start
+/// does not know them, the user presses Del on the last: that comes back with the others, and the
+/// worker does not say that it is out.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_file_is_taken_out_of_a_send_that_has_failed() {
+    let scratch = Scratch::new("taken-out-failed");
+    let _place = OwnSlots::new(&scratch.0, 2);
+    let mut stage = noted(&scratch, &FILES).await;
+    let mut files: Vec<OutgoingFile> = vec![scratch.0.join("not there").into()];
+    files.extend([FILES[1], FILES[2]].map(|name| bytes(name, "text/plain", b"notes").into()));
+    let (held, forgets) = stage.timelines.big_uploads.hold_notes().await;
+    let command = sends_all(Metadata::Keep, files, vec![0, 1, 2]);
+    stage.timelines.handle_in_session(command).await;
+    let ends = async {
+        while forgets.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    in_time("the end of the send", ends).await;
+    let is_taken_out = is_taken_out(&mut stage, 1, 2);
+    assert!(!in_time("the worker's word", is_taken_out).await);
+    drop(held);
+    in_time("the send", stage.timelines.lanes.empty()).await;
+    let mut told = std::iter::from_fn(|| stage.events.try_recv().ok());
+    assert!(told.any(|event| matches!(event, MatrixEvent::FilesNotSent { send: 1, .. })));
 }

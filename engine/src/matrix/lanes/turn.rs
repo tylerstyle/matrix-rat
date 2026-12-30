@@ -63,6 +63,19 @@ impl Turn {
         }
     }
 
+    /// Does `work` for what was sent, or was not, also if nothing is left. `None` if the session has
+    /// stopped.
+    pub(in crate::matrix) async fn unless_stopped<T>(
+        &mut self,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = has_stopped(&mut self.stopped) => None,
+            made = work => Some(made),
+        }
+    }
+
     /// [`Self::ready`] for `work` that may have to ask the server for the message that is
     /// answered or changed. It fails if that takes longer than [`Limits::original`], all of it in
     /// this turn together: `what` could not be loaded then.

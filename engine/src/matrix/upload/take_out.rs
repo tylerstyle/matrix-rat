@@ -17,8 +17,10 @@ use tokio::sync::watch;
 
 use super::Uploads;
 use crate::matrix::MatrixEvent;
+use crate::matrix::answer::afterwards;
 use crate::matrix::big_upload::SentNotes;
 use crate::matrix::lanes::{Lanes, Rest};
+use crate::matrix::requests::STEP;
 
 /// A send that is on its way, for as long as a file can be taken out of it.
 pub(super) struct OnWay {
@@ -37,9 +39,10 @@ impl Uploads {
         let on_way = all.find(|it| it.send == send && !it.files.is_over());
         let on_way = on_way.filter(|it| it.files.take_out(at));
         // Its note for the next start goes before the app hears of it. So a file that the app knows
-        // to be out never comes back, also if the worker crashes right then.
+        // to be out never comes back, also if the worker crashes right then. The app hears of it in
+        // any case: a note that cannot go now goes with the end of the send (`Batch::run`).
         if let Some(noted) = on_way.and_then(|on_way| on_way.noted.as_ref()) {
-            noted.forget(at).await;
+            afterwards("upload::take_out", STEP, noted.forget(at)).await;
         }
         let taken = on_way.is_some();
         let told = MatrixEvent::FileTakenOut { send, at, taken };
@@ -107,6 +110,17 @@ impl Files {
     /// Waits until the app knows of all that are out. What comes after them it is told later.
     pub(super) async fn all_told(&self) {
         let _ = self.0.subscribe().wait_for(|now| now.untold == 0).await;
+    }
+
+    /// The send ends, and with it what can be taken out: what is said of the send now is true of
+    /// all that are left. Whether there are any from `from` on that are not out.
+    pub(super) fn close(&self, from: usize) -> bool {
+        let mut is_left = false;
+        self.0.send_modify(|now| {
+            now.next = now.out.len();
+            is_left = now.out.iter().skip(from).any(|is_out| !is_out);
+        });
+        is_left
     }
 
     /// Its send is over: nothing else asks here any more.
@@ -184,6 +198,18 @@ mod tests {
         let taken = [0, 1, 1, 2, 3].map(|at| files.take_out(at));
         assert_eq!(taken, [false, true, false, true, false]);
         assert_eq!([0, 1, 2].map(|at| files.begin(at)), [true, false, false]);
+    }
+
+    /// What is said of the end of a send is true of the files that are not out by then, and stays
+    /// so.
+    #[test]
+    fn no_file_is_taken_out_once_the_send_ends() {
+        let files = Files::of(3);
+        assert!(files.begin(0));
+        assert!(files.take_out(2));
+        assert!(files.close(1));
+        assert!(!files.take_out(1));
+        assert!(!files.close(2), "the last one is out");
     }
 
     #[tokio::test]
