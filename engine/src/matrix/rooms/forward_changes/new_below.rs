@@ -78,6 +78,10 @@ impl NewBelow {
             {
                 self.counted.remove(id);
             }
+            // Put in front: older, also in a list that has nothing known in it.
+            if let VectorDiff::PushFront { value } = &change {
+                self.known.extend(value.id.clone());
+            }
             change.apply(&mut self.entries);
         }
         let is_known =

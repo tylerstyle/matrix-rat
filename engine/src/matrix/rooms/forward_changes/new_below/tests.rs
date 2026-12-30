@@ -128,6 +128,20 @@ fn older_messages_never_count() {
     assert_eq!(below.apply([end], &nobody()), Some(1));
 }
 
+/// A page of older messages comes from the newest to the oldest, each in front of the one before.
+#[test]
+fn older_messages_do_not_count_in_an_empty_list_either() {
+    let front = |id| VectorDiff::PushFront { value: bob(id) };
+    let mut never_filled = NewBelow::new(list(&[]));
+    let mut emptied = opened();
+    assert_eq!(emptied.apply([VectorDiff::Clear], &nobody()), None);
+    for below in [&mut never_filled, &mut emptied] {
+        let page = [front("older-2"), front("older-1")];
+        assert_eq!(below.apply(page, &nobody()), None);
+        assert_eq!(below.apply([added(&[bob("a")])], &nobody()), Some(1));
+    }
+}
+
 #[test]
 fn deleted_and_ignored_messages_count_no_more() {
     let mut below = opened();
