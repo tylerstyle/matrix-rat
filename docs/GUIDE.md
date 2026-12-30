@@ -388,6 +388,10 @@ says so at its end.
 The files wait above the message box. Add a caption if you like, then press `Enter`. The `✕` on a file, or
 `Backspace` in an empty box, takes it off again.
 
+A picture that you pasted and have not sent goes when you quit the terminal app, because its only file is there. So
+matrix-rat asks once before you quit, and names whatever else would be lost. A file that you attached stays where it
+was, but you have to attach it again.
+
 You can go on writing at once: what you send next goes out after the files, in the
 [order you sent it](#when-a-message-does-not-go-out).
 

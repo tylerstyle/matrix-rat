@@ -82,6 +82,7 @@ mod push;
 mod qr_login;
 pub(crate) mod question;
 mod queued;
+mod quitting;
 #[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
 pub(crate) mod random;
 mod recovery;
@@ -504,6 +505,8 @@ pub struct App {
     pub(crate) big_uploads: big_upload::BigUploads,
     /// What waited to be sent when an earlier session ended.
     pub(crate) waited: waited::ToTell,
+    /// What the user was asked before quitting.
+    pub(crate) quitting: quitting::Quitting,
     /// What waits to be sent now, in whichever room.
     pub(crate) queued: queued::Seen,
     /// What waits before it is in the send queue, for longer than a moment.
@@ -698,6 +701,7 @@ impl std::fmt::Debug for App {
             .field("explicit_logout", &self.explicit_logout)
             .field("offline_drafts", &self.offline_drafts)
             .field("waited", &self.waited)
+            .field("quitting", &self.quitting)
             .field("queued", &self.queued)
             .field("saving", &self.saving.len())
             .field("saved", &self.saved.len())
@@ -1062,6 +1066,7 @@ impl App {
             attach: Default::default(),
             big_uploads: Default::default(),
             waited: Default::default(),
+            quitting: Default::default(),
             queued: Default::default(),
             sends_wait: Default::default(),
             edits: Default::default(),
@@ -1218,6 +1223,7 @@ impl App {
             big_uploads,
             waited,
             queued,
+            quitting,
             sends_wait,
             edits,
             drafts,
@@ -1465,6 +1471,8 @@ impl App {
         direct_retries.clear();
         sends_wait.clear();
         edits.end(*explicit_logout);
+        // (It was asked about things of the session that ends.)
+        *quitting = Default::default();
         drafts.clear();
         offline_drafts.clear_owner_if_empty();
         *unread = Default::default();

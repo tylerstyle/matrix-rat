@@ -98,8 +98,8 @@ pub struct DevicesState {
     /// `DismissRecoveryHint` once `LoggedIn` arrives so the hint does not return.
     pub pending_dismiss_hint: bool,
     /// The user tried to leave while recovery was under way (refused, with the word
-    /// that a second try goes ahead): how, and when.
-    pub leave_asked: Option<(crate::recovery::Leave, crate::time::Instant)>,
+    /// that a second try goes ahead): when.
+    pub leave_asked: Option<crate::time::Instant>,
     /// The user chose to leave anyway: nothing holds it up any more (not the browser's
     /// question on closing the page either).
     pub leaving_anyway: bool,
@@ -143,7 +143,7 @@ impl std::fmt::Debug for DevicesState {
             .field("key_unsaved", &self.key_unsaved)
             .field("pending_key", &self.pending_key.is_some())
             .field("pending_dismiss_hint", &self.pending_dismiss_hint)
-            .field("leave_asked", &self.leave_asked.map(|(how, _)| how))
+            .field("leave_asked", &self.leave_asked.is_some())
             .field("leaving_anyway", &self.leaving_anyway)
             .field("catching", &self.catching)
             .field("catch_request", &self.catch_request)

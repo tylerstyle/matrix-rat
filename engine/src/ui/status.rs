@@ -19,18 +19,22 @@ mod update;
 #[cfg(test)]
 pub(crate) use hints::timeline_open_hint;
 pub(crate) use items::sync_status_label;
+pub(crate) use toast::notice_fits;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
 
 use crate::app::App;
 
+/// The window is very low with fewer rows than this: the status line takes only one of them.
+const LOW: u16 = 5;
+
 /// How many rows the status line needs on a screen of `area_width` by `area_height`: `1`, or
 /// `2` where what it has to say does not fit on one. On the phone layout (`app.key_bar`) it
 /// never grows, so that the composer and Send stay where the thumb expects them, nor in a very
 /// low window.
 pub fn height(app: &App, area_width: u16, area_height: u16) -> u16 {
-    if app.key_bar || area_height < 5 || area_width == 0 {
+    if app.key_bar || area_height < LOW || area_width == 0 {
         return 1;
     }
     let rows = if app.platform.is_browser() {
