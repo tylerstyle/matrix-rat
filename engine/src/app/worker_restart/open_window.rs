@@ -176,10 +176,7 @@ fn forgotten(
             None => left.push(question.clone()),
         }
     }
-    seat.seen();
-    let shown = seat.text().replace(['"', '\n', '│', '┃', '║'], " ");
-    let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
-    if left.is_empty() || SAYS.iter().any(|words| shown.contains(words)) {
+    if left.is_empty() || says(seat) {
         return Vec::new();
     }
     pause(seat);
@@ -188,7 +185,19 @@ fn forgotten(
     seat.app.on_tick();
     let offered = asked(seat);
     left.retain(|question| !offered.contains(question));
+    // (Or that row turns to a page that says it, as the one with the source of a message does.)
+    if says(seat) {
+        left.clear();
+    }
     left
+}
+
+/// Whether the screen says that something did not come.
+fn says(seat: &mut Seat) -> bool {
+    seat.seen();
+    let shown = seat.text().replace(['"', '\n', '│', '┃', '║'], " ");
+    let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    SAYS.iter().any(|words| shown.contains(words))
 }
 
 /// Goes through all windows. The questions that were asked, for the tests to see that there were

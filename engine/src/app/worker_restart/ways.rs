@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use super::super::held::Window;
 use super::super::inventory::{Fixture, extra_sweep_fixtures, fixtures};
 use super::super::needs::{self, SELECTED, SITUATIONS, Seat};
-use super::super::samples::ME;
+use super::super::samples::{self, ME};
 use crate::action::Pane;
 use crate::action::table::{ACTIONS, About, ActionSpec};
 use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -80,10 +80,39 @@ pub(super) fn pause(seat: &mut Seat) {
     seat.seen();
 }
 
+/// The lists that are watched: whoever watches one is told at once what is in it.
+const WATCHED: [&str; 3] = ["Identity(Changed)", "Devices(List)", "Keywords(List)"];
+
+fn watched_lists_come(seat: &mut Seat) {
+    let mut commands = Vec::new();
+    while let Ok(command) = seat.commands.try_recv() {
+        commands.push(command);
+    }
+    let lists: Vec<MatrixEvent> = samples::EVENTS
+        .iter()
+        .filter(|(name, _)| WATCHED.iter().any(|list| list.starts_with(name)))
+        .flat_map(|(_, make)| {
+            make(&samples::Asked {
+                app: &seat.app,
+                commands: &commands,
+            })
+        })
+        .filter(|event| WATCHED.contains(&samples::whole_kind_of(event).as_str()))
+        .collect();
+    // They were only looked at: the test still wants to know what was asked.
+    for command in commands {
+        seat.app.send_matrix(command);
+    }
+    for list in lists {
+        seat.app.on_matrix(list);
+    }
+}
+
 fn logged_in(seat: &mut Seat) {
     seat.app.on_matrix(MatrixEvent::LoggedIn {
         user_id: ME.to_owned(),
     });
+    watched_lists_come(seat);
     seat.app.on_matrix(needs::rooms());
     seat.app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
     seat.app.on_matrix(MatrixEvent::CaughtUp);
