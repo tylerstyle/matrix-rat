@@ -172,9 +172,13 @@ impl LateDevices {
             let asking = self.crypto.ask_for_devices(client, &people, until, fence);
             asking.await
         };
+        if fence.is_so() {
+            // What came after it went up was not kept, whatever the server said. The rooms that were left
+            // out are asked about anew, too: that is for this message, and not for the next.
+            asked.append(&mut left_out);
+            return [(asked, Devices::Fenced), (left_out, Devices::LeftOut)];
+        }
         let told = match told {
-            // What came after it went up was not kept, whatever the server said.
-            _ if fence.is_so() => Devices::Fenced,
             Ok(()) => Devices::Known,
             Err(why) => {
                 tracing::warn!(%why, "messages go out without news of all devices");
@@ -667,56 +671,147 @@ pub(super) mod tests {
         }
     }
 
+    /// A message waits for the answer about devices when the write fence goes up, which does not come.
+    /// Then it goes on like this for `behind` the fence. That is down again after that, and the question
+    /// is asked again before the message goes.
+    async fn is_asked_again_before_the_message(what: &str, behind: impl AsyncFnOnce()) {
+        let (way, them) = (Arc::new(Semaphore::new(0)), them().await);
+        let told = them.published().to_string();
+        let is_next = Arc::new(AtomicBool::new(false));
+        let (on_its_way, is_it) = (way.clone(), is_next.clone());
+        let answer = move |request: &fake::Request| {
+            if is_it.swap(false, Ordering::SeqCst) {
+                fake::Reply::Held(on_its_way.clone(), told.clone())
+            } else {
+                fake::nobody_has_a_device(request)
+            }
+        };
+        let rooms = json!({ "!r:localhost": room_of(true, &[them.user]) });
+        let stage = Stage::new(rooms, Box::new(answer)).await;
+        let room = stage.client.get_room(&id("r")).unwrap();
+        // The SDK asks for whoever is new to it, and takes note of the answer. (Or it would ask again as it
+        // sends.)
+        stage
+            .client
+            .sync_once(SyncSettings::default())
+            .await
+            .unwrap();
+        is_next.store(true, Ordering::SeqCst);
+        let people = People {
+            client: stage.client.clone(),
+            devices: stage.devices.clone(),
+            door: Default::default(),
+        };
+        let (events, _events) = matrix_event_channel();
+        let manner = Manner::new(Duration::ZERO, &[]);
+        let fence = stage.fence.subscribe();
+        let mut keeper = Keeper::new(stage.client.clone(), fence, events, manner).await;
+        let outbox = keeper.outbox();
+        outbox.tell(Input::Began);
+        outbox.tell(Input::Answered);
+        keeper.begin(stage.client.clone(), people, || {
+            stream::iter([true]).chain(stream::pending())
+        });
+        // (Or the first question is one of the outage before that.)
+        let is_up = || !outbox.session().borrow().is_blind();
+        stage.until("the sync", is_up).await;
+        let from = stage.server.requests().len();
+        let hello = RoomMessageEventContent::text_plain("hello");
+        room.send_queue().send(hello.into()).await.unwrap();
+        stage
+            .until("the question", || !stage.asked(from).is_empty())
+            .await;
+        stage.fence.send_replace(true);
+        behind().await;
+        assert_eq!(stage.asked(from).len(), 1, "{what}: behind the fence");
+        stage.fence.send_replace(false);
+        let since = Instant::now();
+        let goes_on = || stage.asked(from).len() >= 2 || stage.sent() > 0;
+        stage.until("the next question", goes_on).await;
+        let took = since.elapsed();
+        assert!(took < ANSWER / 2, "{what}: {took:?}");
+        stage.until("the message", || stage.sent() == 1).await;
+        let requests = stage.server.requests();
+        // (The SDK asks as it sends, but for nobody whom it knows of by then.)
+        let asks = |request: &fake::Request| {
+            request.path.ends_with("/keys/query") && request.body.contains(them.user.as_str())
+        };
+        let of_interest = requests[from..].iter().filter_map(|request| {
+            let sends = request.path.contains("/send/").then_some("sends");
+            sends.or_else(|| asks(request).then_some("asks"))
+        });
+        let order: Vec<_> = of_interest.collect();
+        assert_eq!(order, ["asks", "asks", "sends"], "{what}");
+        keeper.end().await;
+    }
+
     /// What waits in a room does not go by a question that the write fence has cut short, and does not wait
     /// for the end of its time either: it is asked again as soon as the fence is down. Also if the fence
     /// is down before anybody else has noticed it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_question_that_the_write_fence_cuts_short_is_asked_again_before_the_message() {
-        let runs = [0, 500].map(async |up_for| {
-            let (way, them) = (Arc::new(Semaphore::new(0)), them().await);
-            let stage = with_a_slow_answer(&way, &them).await;
-            let room = stage.client.get_room(&id("r")).unwrap();
-            let people = People {
-                client: stage.client.clone(),
-                devices: stage.devices.clone(),
-                door: Default::default(),
-            };
-            let (events, _events) = matrix_event_channel();
-            let manner = Manner::new(Duration::ZERO, &[]);
-            let fence = stage.fence.subscribe();
-            let mut keeper = Keeper::new(stage.client.clone(), fence, events, manner).await;
-            keeper.begin(stage.client.clone(), people, || {
-                stream::iter([true]).chain(stream::pending())
-            });
-            let outbox = keeper.outbox();
-            outbox.tell(Input::Began);
-            outbox.tell(Input::Answered);
-            // (Or the first question is one of the outage before that.)
-            let is_up = || !outbox.session().borrow().is_blind();
-            stage.until("the sync", is_up).await;
-            let from = stage.server.requests().len();
-            let hello = RoomMessageEventContent::text_plain("hello");
-            room.send_queue().send(hello.into()).await.unwrap();
-            stage
-                .until("the question", || !stage.asked(from).is_empty())
-                .await;
-            stage.fence.send_replace(true);
-            if up_for > 0 {
-                tokio::time::sleep(Duration::from_millis(up_for)).await;
-                assert_eq!(stage.asked(from).len(), 1, "behind the fence");
-            }
-            stage.fence.send_replace(false);
-            let since = Instant::now();
-            stage
-                .until("the next question", || stage.asked(from).len() >= 2)
-                .await;
-            let took = since.elapsed();
-            assert!(took < ANSWER / 2, "up for {up_for}: {took:?}");
-            assert_eq!(stage.sent(), 0, "up for {up_for}: sent before that");
-            stage.until("the message", || stage.sent() == 1).await;
-            keeper.end().await;
+        let runs = [0, 500, 5000].map(async |up_for| {
+            let what = format!("up for {up_for}");
+            is_asked_again_before_the_message(&what, async || {
+                if up_for > 0 {
+                    tokio::time::sleep(Duration::from_millis(up_for)).await;
+                }
+            })
+            .await;
         });
         futures::future::join_all(runs).await;
+    }
+
+    /// In a frozen page whoever has asked does not even give up, and nobody hears of the fence before it is
+    /// down again. The time of the question is long over by then, and that the server has not answered is
+    /// none of its fault.
+    #[tokio::test]
+    async fn a_question_is_asked_again_after_the_page_was_frozen_for_longer_than_an_answer_takes() {
+        // (The owner and whoever has asked are on this thread, too.)
+        let freezes = async || std::thread::sleep(ANSWER + Duration::from_millis(500));
+        is_asked_again_before_the_message("frozen", freezes).await;
+    }
+
+    /// One of the rooms has too many people for the same question, and what waits there goes without an
+    /// answer. Not if the fence went up: then it is asked about both of them again.
+    #[tokio::test]
+    async fn a_room_that_is_left_out_as_the_write_fence_goes_up_is_asked_about_again_as_well() {
+        for goes_up in [false, true] {
+            let way = Arc::new(Semaphore::new(0));
+            let on_its_way = way.clone();
+            let answer = move |_: &fake::Request| {
+                fake::Reply::Held(on_its_way.clone(), json!({ "device_keys": {} }).to_string())
+            };
+            let crowd = many(PEOPLE + 1);
+            let crowd: Vec<&UserId> = crowd.iter().map(|person| &**person).collect();
+            let rooms = json!({
+                "!one:localhost": room_of(true, &[user_id!("@them:localhost")]),
+                "!two:localhost": room_of(true, &crowd),
+            });
+            let stage = Stage::new(rooms, Box::new(answer)).await;
+            let from = stage.server.requests().len();
+            let rooms = ["one", "two"].map(|room| stage.client.get_room(&id(room)).unwrap());
+            let answered = async {
+                let asked = || !stage.asked(from).is_empty();
+                stage.until("the question", asked).await;
+                if goes_up {
+                    stage.fence.send_replace(true);
+                }
+                way.add_permits(1);
+            };
+            let (answers, ()) = futures::join!(stage.devices.ask_about(&rooms, None), answered);
+            let said: BTreeMap<_, _> = answers
+                .iter()
+                .flat_map(|(rooms, answer)| rooms.iter().map(move |room| (room.clone(), *answer)))
+                .collect();
+            let wanted = if goes_up {
+                [Devices::Fenced, Devices::Fenced]
+            } else {
+                [Devices::Known, Devices::LeftOut]
+            };
+            let wanted = BTreeMap::from([(id("one"), wanted[0]), (id("two"), wanted[1])]);
+            assert_eq!(said, wanted, "it goes up: {goes_up}");
+        }
     }
 
     /// All rooms wait for one question at most, and what waits in them goes however it ends.

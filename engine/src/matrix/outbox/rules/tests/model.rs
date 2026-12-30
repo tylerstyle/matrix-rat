@@ -25,6 +25,10 @@ pub(super) enum Event {
     HasAll(OwnedRoomId),
     /// The rules no longer know the room.
     Forgotten(OwnedRoomId),
+    /// The owner has seen that the write fence is up.
+    Fenced,
+    /// The owner has looked at the clock, as the time of a question was up.
+    Looked,
 }
 
 impl Event {
@@ -117,6 +121,21 @@ impl Model {
 
     pub(super) fn add(&mut self, now: Instant, event: Event) {
         self.history.push((now, event));
+    }
+
+    /// The owner takes a turn. That is noted if it ends a question, or keeps one from ending.
+    pub(super) fn turns(&mut self, now: Instant, fenced: bool) {
+        // (Whatever happened after its time has ended a question as well.)
+        let last = self.history.last().map_or(now, |(at, _)| *at);
+        let is_up = |at: Instant| last < at + ANSWER && at + ANSWER <= now;
+        if fenced {
+            self.add(now, Event::Fenced);
+        } else if self
+            .questions(People::Devices, 0)
+            .any(|(_, at, ..)| is_up(at))
+        {
+            self.add(now, Event::Looked);
+        }
     }
 
     fn events(&self) -> impl DoubleEndedIterator<Item = (usize, Instant, &Event)> {
@@ -457,11 +476,19 @@ impl Model {
         now: Instant,
     ) -> End {
         let mut no_network = false;
+        // From then on its time is never up: whoever has asked for devices gives up, and says so.
+        let mut fenced = false;
         let mut end = self.history.len();
         for (index, at, event) in self.events().skip(asked + 1) {
-            if at >= asked_at + ANSWER {
+            if matches!(event, Event::Fenced) && people == People::Devices {
+                fenced = true;
+            }
+            if at >= asked_at + ANSWER && !fenced {
                 end = index;
                 break;
+            }
+            if fenced && no_network {
+                return End::CutShort;
             }
             let is_it = |id: &u64, rooms: &[OwnedRoomId]| {
                 *id == number && rooms.iter().any(|id| id == room)
@@ -474,6 +501,7 @@ impl Model {
                 }) if people == People::Devices && is_it(number, rooms) => match answer {
                     Devices::Known => return End::Answered(index, true),
                     Devices::LeftOut | Devices::Silent => return End::Answered(index, false),
+                    Devices::NoNetwork if fenced => return End::CutShort,
                     Devices::NoNetwork => no_network = true,
                     Devices::Fenced => return End::CutShort,
                 },
@@ -485,7 +513,7 @@ impl Model {
                 _ => {}
             }
         }
-        if now < asked_at + ANSWER {
+        if now < asked_at + ANSWER || fenced {
             End::NotYet
         } else if no_network {
             End::Answered(end, false)
