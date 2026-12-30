@@ -423,7 +423,12 @@ async fn no_big_file_goes_to_a_room_that_nobody_can_say_is_not_encrypted() {
         .await;
         let client = fake::impatient_client(&server, Duration::from_secs(600)).await;
         let room = client.get_room(room_id!("!room:localhost")).unwrap();
-        let timeline = Arc::new(room.timeline().await.unwrap());
+        let timeline = Arc::new(
+            Door::default()
+                .open_timeline(|| room.timeline_builder())
+                .await
+                .unwrap(),
+        );
         let asked = |what: &str| {
             let requests = server.requests();
             requests.iter().filter(|r| r.path.contains(what)).count()

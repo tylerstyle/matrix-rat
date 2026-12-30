@@ -617,7 +617,7 @@ export async function field() {
     await sleep(100);
   }
   await phone.pressBar("paste", 251);
-  const emptyClipToast = await phone.waitText("The clipboard is empty", 5000);
+  const emptyClipToast = await phone.waitText("No text in the clipboard", 5000);
   if (compBorder) {
     // Long-press the right half of the composer top border (clear of focused #field-text's
     // touch-adjustment radius) to open the composer context menu.

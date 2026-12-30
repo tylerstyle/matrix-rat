@@ -44,6 +44,34 @@ fn filter_then_enter_opens_the_match() {
     assert!(app.sidebar.filter.is_empty());
 }
 
+/// A phone's keyboard puts a space after every word that it offers. It stays in the field.
+#[test]
+fn spaces_around_what_is_typed_for_a_room_are_not_looked_for() {
+    let (mut app, _) = drawn();
+    let all = app.visible_rooms();
+    let looks_for = |app: &mut App, typed: &str| {
+        app.on_event(key_mod(KeyCode::Char('r'), KeyModifiers::ALT));
+        type_text(app, typed);
+        assert_eq!(app.sidebar.filter, typed);
+        app.visible_rooms()
+    };
+    let found = looks_for(&mut app, "nix");
+    assert_eq!(found.len(), 1);
+    for typed in ["nix ", " nix", "  nix  "] {
+        assert_eq!(looks_for(&mut app, typed), found, "{typed:?}");
+    }
+    assert_eq!(looks_for(&mut app, "  "), all);
+    // One between two words is looked for.
+    assert!(looks_for(&mut app, "nix o").is_empty());
+    app.rooms[found[0]].name = "nix os".to_owned();
+    assert_eq!(looks_for(&mut app, "nix o"), found);
+
+    looks_for(&mut app, "nix ");
+    app.on_event(key(KeyCode::Enter));
+    assert_eq!(app.active, found[0]);
+    assert_eq!(app.focus, Pane::Composer);
+}
+
 #[test]
 fn room_updates_keep_the_open_room_and_its_draft() {
     let (mut app, mut terminal) = drawn();

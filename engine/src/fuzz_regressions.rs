@@ -26,7 +26,7 @@ fn fuzz_dir() -> PathBuf {
 }
 
 /// The files of `fuzz/<kind>/<target>/`, by name (a `.gitkeep` and the like left out).
-fn cases(kind: &str, target: &str) -> Vec<PathBuf> {
+pub(crate) fn cases(kind: &str, target: &str) -> Vec<PathBuf> {
     let dir = fuzz_dir().join(kind).join(target);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();

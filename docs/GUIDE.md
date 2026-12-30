@@ -138,7 +138,7 @@ all of this, on a phone in a row beneath it. The menu of a room has **Add to a s
 
 A room that was replaced says `This room continues in …`. **Go to new room** joins the new one, and
 nothing else does. The old room then leaves the list. **Go to old room**, in the first line of the new one,
-brings it back. If you leave the new room, you leave the old one with it.
+brings it back, with the drafts you have there. If you leave the new room, you leave the old one with it.
 
 ### Calls
 
@@ -264,6 +264,7 @@ others again. A sticker, a poll or a vote does not come back. A big file in the 
 | Behind the message | Means |
 |---|---|
 | `◌ sending`, `◌ waiting` | It is on its way, or waits for one before it |
+| `◌ encrypting…`, `◌ uploading…` | A file on its way, with the percentage where it is known |
 | `✕ not sent: … · trying again` | The network or the server had trouble. It goes out by itself |
 | `✕ not sent: …` | It failed, for the reason that stands there. You decide |
 
@@ -279,8 +280,12 @@ tries at once.
 
 In a room you are not in any more nothing is sent, and matrix-rat says so when you try again, react or delete
 something there. If you were removed, or left the room in another app, what still waited goes out once you are in it
-again; what has a `✕` by then stays until you press `Enter` or `Del` on it. When you leave a room in matrix-rat,
-what waited there is gone.
+again; what has a `✕` by then stays until you press `Enter` or `Del` on it.
+
+When you leave a room in matrix-rat, what waited there is gone, and so are your drafts there. The same goes for
+the older versions of the room that you leave with it. The question before it says what you lose, in the same
+way as the one before you log out. If the window is too small to show that, matrix-rat asks you to enlarge it
+and does not leave.
 
 On a `✕`, press `Enter` to try again or `Del` to throw it away. `Del` puts the text of a message back into
 the message box, but not a file, a sticker, a poll or an edit. **Until you have dealt with it, what you
@@ -299,8 +304,9 @@ tells you how many there were. If the session had only expired and you log in ag
 usual. (On a Tuwunel server up to version 2.1.1, a session you signed out counts as expired, too.)
 
 **Logging out drops what has not been sent**, in every room, and your drafts with it. The question before it
-says how many messages wait and how many drafts there are, also in rooms you have not opened since the start.
-If matrix-rat cannot tell, it says that some messages may wait.
+says how many messages wait and how many drafts there are, also in rooms you have not opened since the start,
+and how many files and voice messages are still in a message box. If matrix-rat cannot tell, it says that some
+messages may wait.
 
 Others see that you are typing only while you really type. Typing notices and read receipts can be turned
 off in the [settings](SETTINGS.md).
@@ -383,10 +389,14 @@ says so at its end.
 The files wait above the message box. Add a caption if you like, then press `Enter`. The `✕` on a file, or
 `Backspace` in an empty box, takes it off again.
 
+A picture that you pasted and have not sent goes when you quit the terminal app, because its only file is there. So
+matrix-rat asks once before you quit, and names whatever else would be lost. A file that you attached stays where it
+was, but you have to attach it again.
+
 You can go on writing at once: what you send next goes out after the files, in the
 [order you sent it](#when-a-message-does-not-go-out).
 
-A file that takes longer than a second stands in the chat with `◌ sending`. `Del` on it
+A file that takes longer than a second stands in the chat with `◌ sending`, then `◌ uploading…`. `Del` on it
 [takes it back](#when-a-message-does-not-go-out).
 
 A file can be as large as your server allows, and up to 100 MiB in the browser. If you close the
@@ -452,7 +462,8 @@ than 80 columns.
 sends it, `✕` throws it away. `Esc` while you record throws it away, too.
 
 - If you open another room or your editor, the recording ends and waits in the chat where you began.
-- Quitting or logging out loses it. When you quit, matrix-rat warns you once.
+- Quitting or logging out loses it, and so does leaving the room. matrix-rat warns you once before you quit, and
+  names it in the question before the other two.
 - The longest is 5 minutes in the terminal and 10 in the browser. Then it stops and waits.
 - The terminal app records with a program that you have. [INSTALL.md](INSTALL.md#programs-it-can-use) names
   those it knows. The browser needs **Record voice messages** switched on in the settings.

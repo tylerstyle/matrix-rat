@@ -210,6 +210,31 @@ export async function touch() {
   ok("touch tap on grid still works after two-pointer pinch and Safari gesture* with dropped pointerup",
     tappedAfterPinch && fontAfterSafari > fontBeforeSafari && tappedAfterSafari,
     `afterPinch=${tappedAfterPinch}, safariFont=${fontBeforeSafari}->${fontAfterSafari}, afterSafari=${tappedAfterSafari}`);
+
+  // The room list changes while a finger is on it (here by what is typed into its filter, as news of
+  // other rooms do it all the time): the tap opens the room that the finger came down on. It is
+  // lifted long before the half second after which it would be a long press.
+  const lineOf = (text, name) => text.split("\n").findIndex((line) => line.slice(0, 25).includes(name));
+  await page.key("1", "Digit1", 49, 1); // Alt-1: the room list
+  await sleep(120);
+  const before = await page.text();
+  const held = await page.find(" design", 0, 25);
+  let during = before;
+  if (held) {
+    const at = { x: held[0] + g.cellW * 2, y: held[1], id: 8 };
+    await page.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [at] });
+    await page.type("de");
+    for (let i = 0; i < 15 && lineOf(during, " design") === lineOf(before, " design"); i++) {
+      await sleep(15);
+      during = await page.text();
+    }
+    await page.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
+  const [stood, stands] = [lineOf(before, " design"), lineOf(during, " design")];
+  const openedHeld = !!held && (await page.waitFor((t) => t.split("\n")[0].includes("#design"), "#design opened by the finger that was on it", 5000));
+  ok("a tap opens the room that the finger came down on, though the list has moved since",
+    stood > 0 && stands > 0 && stands !== stood && openedHeld,
+    `line ${stood} -> ${stands}, opened=${openedHeld}`);
 }
 
 // --- Engine-drawn key bar and visual viewport ----------------------------------------

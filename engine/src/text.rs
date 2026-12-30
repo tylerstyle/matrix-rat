@@ -1,6 +1,7 @@
 //! Width-aware text helpers.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
+use std::fmt::Display;
 
 use ratatui::buffer::CellWidth;
 use ratatui::text::Line;
@@ -287,6 +288,15 @@ pub fn wrap(text: &str, max: usize) -> Vec<String> {
         lines.push(line.trim_end().to_owned());
     }
     lines
+}
+
+/// The names one after the other: `state`, `state and crypto`, `state, crypto and event cache`.
+pub(crate) fn join_and<S: Borrow<str> + Display>(names: &[S]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
 }
 
 /// The first line of a message that has something on it and is not the quote of what

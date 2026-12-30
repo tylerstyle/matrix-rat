@@ -7,7 +7,7 @@
 //! This has nothing to do with forwarding a message to another room: that is `forward_message` in
 //! [`crate::matrix::moderation`]. How the messages themselves are made is in [`super::to_show`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -16,12 +16,13 @@ use futures::{StreamExt, pin_mut};
 use matrix_sdk::ruma::{OwnedEventId, OwnedUserId};
 use matrix_sdk::{Room, SendOutsideWasm};
 use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
-use matrix_sdk_ui::timeline::{
-    MsgLikeKind, Timeline, TimelineDetails, TimelineItem, TimelineItemContent,
-};
+use matrix_sdk_ui::timeline::{Timeline, TimelineDetails, TimelineItem};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 
+mod new_below;
+
+use self::new_below::{Entry, NewBelow};
 use super::older_messages::{PageEffectFence, first_event_id, page_back, start_loaded};
 use super::to_show::prepare_messages;
 use super::{DetachedForward, is_joined, polls, to_send};
@@ -49,130 +50,6 @@ pub(super) const LIVE_PAGE_DIFF_WAIT: Duration = Duration::from_millis(250);
 /// Upper bound on the off-startup initial `load_pinned_events` GET so a 502 reverse proxy
 /// retrying for 15 minutes never holds pins or stalls pagination answers.
 const INITIAL_PIN_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
-
-fn countable_live_event(
-    item: &TimelineItem,
-    ignored: &IgnoredSet,
-) -> Option<(OwnedEventId, OwnedUserId)> {
-    let event = item.as_event()?;
-    if event.is_own() || ignored.contains(event.sender()) {
-        return None;
-    }
-    let TimelineItemContent::MsgLike(content) = event.content() else {
-        return None;
-    };
-    if matches!(content.kind, MsgLikeKind::Redacted) {
-        return None;
-    }
-    Some((event.event_id()?.to_owned(), event.sender().to_owned()))
-}
-
-/// Counts new remote messages appended to the tail of a live timeline while
-/// the user is looking at a detached `/context` slice.
-struct LiveTailCounter {
-    items: Vector<Arc<TimelineItem>>,
-    seen: HashSet<OwnedEventId>,
-    counted: HashMap<OwnedEventId, OwnedUserId>,
-}
-
-impl LiveTailCounter {
-    fn new(items: Vector<Arc<TimelineItem>>) -> Self {
-        let seen = items
-            .iter()
-            .filter_map(|item| item.as_event()?.event_id().map(ToOwned::to_owned))
-            .collect();
-        Self {
-            items,
-            seen,
-            counted: HashMap::new(),
-        }
-    }
-
-    fn record_seen_item(seen: &mut HashSet<OwnedEventId>, item: &TimelineItem) {
-        if let Some(id) = item.as_event().and_then(|event| event.event_id()) {
-            seen.insert(id.to_owned());
-        }
-    }
-
-    fn record_tail(&mut self, item: &TimelineItem, ignored: &IgnoredSet) {
-        if let Some((id, sender)) = countable_live_event(item, ignored) {
-            if self.seen.insert(id.clone()) {
-                self.counted.insert(id, sender);
-            }
-        } else {
-            Self::record_seen_item(&mut self.seen, item);
-        }
-    }
-
-    fn apply_diffs(
-        &mut self,
-        diffs: Vec<VectorDiff<Arc<TimelineItem>>>,
-        ignored: &IgnoredSet,
-    ) -> Option<u32> {
-        let prev = self.counted.len();
-        let saw_reset = diffs
-            .iter()
-            .any(|diff| matches!(diff, VectorDiff::Clear | VectorDiff::Reset { .. }));
-        if saw_reset {
-            for diff in diffs {
-                diff.apply(&mut self.items);
-            }
-            for item in &self.items {
-                Self::record_seen_item(&mut self.seen, item);
-            }
-        } else {
-            for diff in diffs {
-                match &diff {
-                    VectorDiff::PushBack { value } => self.record_tail(value, ignored),
-                    VectorDiff::Append { values } => {
-                        for value in values {
-                            self.record_tail(value, ignored);
-                        }
-                    }
-                    VectorDiff::Insert { index, value } => {
-                        if !self
-                            .items
-                            .iter()
-                            .skip(*index)
-                            .any(|item| item.as_event().is_some())
-                        {
-                            self.record_tail(value, ignored);
-                        } else {
-                            Self::record_seen_item(&mut self.seen, value);
-                        }
-                    }
-                    VectorDiff::PushFront { value } => {
-                        Self::record_seen_item(&mut self.seen, value);
-                    }
-                    VectorDiff::Set { value, .. } => {
-                        if let Some(id) = value.as_event().and_then(|event| event.event_id()) {
-                            if self.counted.contains_key(id)
-                                && countable_live_event(value, ignored).is_none()
-                            {
-                                self.counted.remove(id);
-                            }
-                            self.seen.insert(id.to_owned());
-                        }
-                    }
-                    VectorDiff::PopFront
-                    | VectorDiff::PopBack
-                    | VectorDiff::Remove { .. }
-                    | VectorDiff::Truncate { .. }
-                    | VectorDiff::Clear
-                    | VectorDiff::Reset { .. } => {}
-                }
-                diff.apply(&mut self.items);
-            }
-        }
-        (self.counted.len() != prev).then_some(self.counted.len() as u32)
-    }
-
-    fn recheck_ignored(&mut self, ignored: &IgnoredSet) -> Option<u32> {
-        let prev = self.counted.len();
-        self.counted.retain(|_, sender| !ignored.contains(sender));
-        (self.counted.len() != prev).then_some(self.counted.len() as u32)
-    }
-}
 
 /// Coalescing timer and reset flags for timeline diffs inside [`forward`].
 #[derive(Default)]
@@ -834,7 +711,7 @@ struct RoomForwardHooks {
     own: OwnedUserId,
     read_marks: threads::ReadMarks,
     detached: Option<DetachedForward>,
-    live_counter: Option<LiveTailCounter>,
+    new_below: Option<NewBelow>,
     ignored: watch::Receiver<IgnoredSet>,
     own_room_names: crate::matrix::people::OwnRoomNames,
     bridges: crate::matrix::bridge::BridgeStates,
@@ -1068,9 +945,9 @@ impl ForwardHooks for RoomForwardHooks {
         }
         let new_count = {
             let ignored_set = self.ignored.borrow();
-            self.live_counter
+            self.new_below
                 .as_mut()
-                .and_then(|counter| counter.recheck_ignored(&ignored_set))
+                .and_then(|below| below.ignored_changed(&ignored_set))
         };
         if let Some(count) = new_count
             && events
@@ -1125,11 +1002,12 @@ impl ForwardHooks for RoomForwardHooks {
         diffs: Self::LiveDiff,
         events: &crate::matrix::MatrixEventTx,
     ) -> bool {
+        let changes = (diffs.into_iter()).map(|diff| diff.map(|item| Entry::of(&item)));
         let new_count = {
             let ignored_set = self.ignored.borrow();
-            self.live_counter
+            self.new_below
                 .as_mut()
-                .and_then(|counter| counter.apply_diffs(diffs, &ignored_set))
+                .and_then(|below| below.apply(changes, &ignored_set))
         };
         if let Some(count) = new_count
             && events
@@ -1195,11 +1073,13 @@ pub(super) async fn forward(
     let in_thread = thread.is_some();
     let own = room.own_user_id().to_owned();
     let (items, changes) = timeline.subscribe().await;
-    let (live_counter, live_changes) = match detached.as_ref().and_then(|d| d.live.as_ref()) {
+    let (new_below, live_changes) = match detached.as_ref().and_then(|d| d.live.as_ref()) {
         Some(live) => {
             let (live_items, changes) = live.subscribe().await;
             (
-                Some(LiveTailCounter::new(live_items)),
+                Some(NewBelow::new(
+                    live_items.iter().map(|item| Entry::of(item)).collect(),
+                )),
                 Some(Box::pin(changes)),
             )
         }
@@ -1221,7 +1101,7 @@ pub(super) async fn forward(
         own,
         read_marks,
         detached,
-        live_counter,
+        new_below,
         ignored: ignored.clone(),
         own_room_names,
         bridges,

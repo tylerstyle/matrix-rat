@@ -3,11 +3,17 @@
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
-use super::{click, connected, drain, find, key, redraw, set_up_popup, unverified, wait_guard};
+use super::{
+    Commands, click, connected, drain, find, key, redraw, set_up_popup, unverified, wait_guard,
+    words,
+};
 use crate::action::Action;
 use crate::app::App;
+use crate::app::worker_restart::WorkerState;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::{Identity, MatrixEvent, Security, SetUpOutcome};
+use crate::platform::Platform;
+use crate::ui::hit::{HitId, InputTarget};
 use crate::verify::{Button, PopupKind};
 
 #[test]
@@ -264,4 +270,140 @@ fn verify_password_edits_mid_text_and_clicks_to_place() {
     }
     assert_eq!(set_up_popup(&app).password.as_deref(), Some("hunter99"));
     assert!(!format!("{:?}", app.modal).contains("hunter99"));
+}
+
+const FIRST_WORDS: &str = "Your account has no cross-signing keys yet.";
+const NOT_ACCEPTED: &str = "That password was not accepted.";
+const NOT_CONNECTED: &str = "Not connected; try again once reconnected.";
+
+/// Two phones with their keyboard open, and a low terminal: columns, rows, whether it is a phone.
+const LOW_WINDOWS: [(u16, u16, bool); 3] = [(40, 24, true), (41, 22, true), (80, 12, false)];
+
+fn window(columns: u16, rows: u16) -> Terminal<TestBackend> {
+    Terminal::new(TestBackend::new(columns, rows)).unwrap()
+}
+
+/// The set-up popup with the field for the password that the server asked for, on a phone or in
+/// a terminal, drawn once at this size.
+fn asked_for_the_password(
+    (columns, rows, phone): (u16, u16, bool),
+) -> (App, Terminal<TestBackend>, Commands) {
+    let (mut app, _, commands) = connected();
+    if phone {
+        app.set_platform(Platform::Browser);
+        app.set_key_bar(true);
+    }
+    app.on_matrix(MatrixEvent::Security(Security {
+        identity: Identity::Missing,
+        ..unverified()
+    }));
+    app.perform(Action::StartVerification);
+    server_asks(&mut app, false);
+    let mut terminal = window(columns, rows);
+    redraw(&mut app, &mut terminal);
+    (app, terminal, commands)
+}
+
+/// The server asks for the password: for the first time, or as it `rejected` the last one.
+fn server_asks(app: &mut App, rejected: bool) {
+    app.on_matrix(MatrixEvent::CrossSigningSetUp(
+        SetUpOutcome::NeedsPassword { rejected },
+    ));
+}
+
+/// `message` can be read whole, and the field and the button to try again are there with it.
+fn assert_in_sight(app: &mut App, terminal: &mut Terminal<TestBackend>, message: &str) {
+    let screen = redraw(app, terminal);
+    assert!(
+        words(&screen).contains(message),
+        "{message:?} not in:\n{screen}"
+    );
+    for hit in [
+        HitId::Input(InputTarget::VerifyPassword),
+        HitId::Do(Action::Verify(Button::SetUp)),
+    ] {
+        let place = app.hits.last_rect_of(hit);
+        assert!(
+            place.is_some_and(|place| !place.is_empty()),
+            "no {hit:?} in:\n{screen}"
+        );
+    }
+    find(&screen, Button::SetUp.label());
+}
+
+#[test]
+fn a_password_that_the_server_rejects_is_said_in_sight_in_a_low_window() {
+    for low in LOW_WINDOWS {
+        let (mut app, mut terminal, _commands) = asked_for_the_password(low);
+        server_asks(&mut app, true);
+        assert_in_sight(&mut app, &mut terminal, NOT_ACCEPTED);
+    }
+}
+
+#[test]
+fn a_set_up_without_a_connection_says_so_in_sight_in_a_low_window() {
+    for low in LOW_WINDOWS {
+        let (mut app, mut terminal, _commands) = asked_for_the_password(low);
+        app.on_event(key(KeyCode::Char('x')));
+        app.worker_state = WorkerState::Restarting;
+        wait_guard(&mut app);
+        app.on_event(key(KeyCode::Enter));
+        assert_in_sight(&mut app, &mut terminal, NOT_CONNECTED);
+    }
+}
+
+/// While the set-up runs there is no field, and a phone may put its keyboard away: the message
+/// then comes into a high window, which gets low again with the field.
+#[test]
+fn the_message_of_a_set_up_stays_in_sight_when_the_keyboard_opens_after_it() {
+    let (mut app, mut high, _commands) = asked_for_the_password((40, 44, true));
+    server_asks(&mut app, true);
+    assert_in_sight(&mut app, &mut high, NOT_ACCEPTED);
+    let screen = redraw(&mut app, &mut high);
+    assert!(
+        words(&screen).contains(FIRST_WORDS),
+        "everything fits:\n{screen}"
+    );
+    assert_in_sight(&mut app, &mut window(40, 24), NOT_ACCEPTED);
+    assert_in_sight(&mut app, &mut window(41, 22), NOT_ACCEPTED);
+}
+
+#[test]
+fn only_a_new_message_moves_the_words_of_a_set_up_that_were_scrolled_by_hand() {
+    let (mut app, mut terminal, _commands) = asked_for_the_password((40, 24, true));
+    server_asks(&mut app, true);
+    assert_in_sight(&mut app, &mut terminal, NOT_ACCEPTED);
+    for _ in 0..10 {
+        app.on_event(key(KeyCode::PageUp));
+    }
+    for terminal in [&mut terminal, &mut window(41, 22), &mut window(40, 24)] {
+        let screen = redraw(&mut app, terminal);
+        assert!(words(&screen).contains(FIRST_WORDS), "{screen}");
+        assert_eq!(set_up_popup(&app).scroll, 0);
+    }
+    server_asks(&mut app, true);
+    assert_in_sight(&mut app, &mut terminal, NOT_ACCEPTED);
+}
+
+/// Also the page after one that had a message.
+#[test]
+fn a_page_of_the_set_up_without_a_message_begins_at_its_first_line() {
+    // (A terminal of 80x12 has all the words where there is no message.)
+    for low in [(40, 24, true), (41, 22, true), (80, 10, false)] {
+        let (mut app, mut terminal, _commands) = asked_for_the_password(low);
+        let begins = |app: &mut App, terminal: &mut Terminal<TestBackend>, first: &str| {
+            let screen = redraw(app, terminal);
+            assert!(
+                words(&screen).contains(first),
+                "{first:?} not in:\n{screen}"
+            );
+            assert!(set_up_popup(app).most > 0, "all of it fits:\n{screen}");
+            assert_eq!(set_up_popup(app).scroll, 0);
+        };
+        begins(&mut app, &mut terminal, FIRST_WORDS);
+        server_asks(&mut app, true);
+        redraw(&mut app, &mut terminal);
+        server_asks(&mut app, false);
+        begins(&mut app, &mut terminal, FIRST_WORDS);
+    }
 }

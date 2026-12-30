@@ -57,6 +57,12 @@ impl SidebarState {
         self.filter_opened || !self.filter.is_empty()
     }
 
+    /// The rooms are looked for with this: what stands in the filter, without the spaces around it.
+    /// (A phone's keyboard puts one after a word that it offers.)
+    pub(crate) fn looks_for(&self) -> &str {
+        self.filter.trim()
+    }
+
     /// The session ended: what was looked for in the list, and the place in it, are not the
     /// next one's. The look of the list stays.
     pub(super) fn reset_session(&mut self) {
@@ -87,7 +93,8 @@ impl SidebarState {
 impl App {
     /// Rooms that pass the filter, in the order the sidebar shows them.
     pub(crate) fn visible_rooms(&self) -> Vec<usize> {
-        let needle = (!self.sidebar.filter.is_empty()).then(|| self.sidebar.filter.to_lowercase());
+        let wanted = self.sidebar.looks_for();
+        let needle = (!wanted.is_empty()).then(|| wanted.to_lowercase());
         let open = self.open_index();
         let mut out = Vec::with_capacity(if needle.is_none() {
             self.rooms.len()
@@ -443,7 +450,11 @@ impl App {
                 }
                 let had_call = known.as_ref().is_some_and(|r| r.call_participants > 0);
                 chat_came |= summary.direct && !known.as_ref().is_some_and(|r| r.direct);
-                let mut room = known.unwrap_or_else(|| Room::new(&summary.id, &summary.name, kind));
+                let mut room = known.unwrap_or_else(|| {
+                    let mut room = Room::new(&summary.id, &summary.name, kind);
+                    room.draft = self.take_left_out_draft(&summary.id).unwrap_or_default();
+                    room
+                });
                 room.server_count = summary.server_notifications;
                 room.name = summary.name;
                 room.kind = kind;
@@ -475,9 +486,11 @@ impl App {
         // What is left over is gone from the list, and its drafts with it. An old room
         // left out as replaced is not gone: it keeps its drafts. The gallery of either
         // closes, and a recording for a room that is gone ends (see `end_work_in`).
-        for room_id in old.keys() {
+        for (room_id, room) in &mut old {
             let replaced = self.is_left_out(room_id);
-            if !replaced {
+            if replaced {
+                self.keep_draft_of(room_id, std::mem::take(&mut room.draft));
+            } else {
                 self.forget_what_is_written_in(room_id);
             }
             self.end_work_in(room_id, replaced);

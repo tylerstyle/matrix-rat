@@ -44,8 +44,8 @@ pub(super) fn draw_banners(frame: &mut Frame, app: &mut App, open: usize, area: 
     };
     // An invitation has no messages to say anything about: only a call that rings is shown over it.
     let pending = room.is_pending();
-    let under_way = (!pending).then(|| call_under_way(room)).flatten();
-    let call = ringing(app, room).or(under_way);
+    let under_way = || (!pending).then(|| call_under_way(room)).flatten();
+    let call = ringing(app, room).or_else(under_way);
     let replaced = (!pending)
         .then(|| app.replaced_banner())
         .flatten()

@@ -425,6 +425,13 @@ impl HitMap {
             .reduce(|all, rect| all.union(rect))
     }
 
+    /// Whether nothing of `rect`, one row high, is under a window that is open: around the window
+    /// its backdrop is what a click finds.
+    pub fn is_beside_windows(&self, rect: Rect) -> bool {
+        rect.columns()
+            .all(|cell| self.at(cell.x, cell.y) == Some(HitId::Backdrop))
+    }
+
     /// The topmost (last-registered) rectangle for `id`, useful when nested popups
     /// register the same hit kind twice in one frame.
     #[cfg(any(test, feature = "fuzzing"))]
@@ -437,7 +444,6 @@ impl HitMap {
     }
 
     /// Every registered `(rect, id)` pair in draw order (later entries sit on top).
-    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn entries(&self) -> &[(Rect, HitId)] {
         &self.entries
     }
@@ -533,6 +539,29 @@ mod tests {
         assert_eq!(map.rect_of(HitId::Message(5)), None);
         map.clear();
         assert_eq!(map.at(3, 2), None);
+    }
+
+    #[test]
+    fn a_place_that_a_window_covers_in_part_is_not_beside_it() {
+        let pill = Rect::new(23, 8, 9, 1);
+        let screen = Rect::new(0, 0, 80, 10);
+        let beside = |windows: &[Rect]| {
+            let mut map = HitMap::default();
+            map.add(pill, HitId::WorkerRestart);
+            for window in windows {
+                map.add(screen, HitId::Backdrop);
+                map.add(*window, HitId::Overlay);
+            }
+            map.is_beside_windows(pill)
+        };
+        assert!(!beside(&[]), "no window is open");
+        assert!(beside(&[Rect::new(32, 0, 40, 9)]));
+        assert!(beside(&[Rect::new(23, 0, 40, 8)]));
+        // Its left end is free, its right end, neither.
+        assert!(!beside(&[Rect::new(24, 0, 40, 9)]));
+        assert!(!beside(&[Rect::new(31, 0, 40, 9)]));
+        assert!(!beside(&[Rect::new(0, 0, 25, 9)]));
+        assert!(!beside(&[Rect::new(10, 0, 60, 9)]));
     }
 
     #[test]

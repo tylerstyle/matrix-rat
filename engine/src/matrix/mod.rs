@@ -222,6 +222,8 @@ use between_sessions::{
     ErrorRetryAction, FenceOutcome, NOT_CONNECTED, PAUSED_FULL, refuse_send,
     wait_client_drop_fence, wait_session_error_retry,
 };
+#[cfg(test)]
+pub(crate) use between_sessions::{RESTARTING, refuse_command_during_restart};
 #[cfg(not(target_family = "wasm"))]
 pub use handle::ActiveClientSlot;
 use handle::LIST_PATIENCE;
@@ -234,6 +236,8 @@ pub(crate) use handle::spawn_app;
 pub use handle::{MatrixHandle, WorkerOptions, spawn_with};
 #[cfg(test)]
 use handle::{SUPERVISOR_CLOSE_MOST, until_answers_given};
+#[cfg(test)]
+pub(crate) use home::tests::every_command;
 use keep_tokens::{
     TOKENS_RETRY, TokenSave, TokenWrites, keep_tokens_saved_with_initial, save_unless_fenced,
 };
@@ -1245,7 +1249,7 @@ impl Worker {
         )
         .telling(keeper.outbox(), client);
         let late_devices =
-            late_devices::LateDevices::new(active.crypto.clone(), self.fenced.clone());
+            late_devices::LateDevices::new(active.crypto.clone(), self.fence_is_up.subscribe());
         // What does not go through the send queue asks here before it goes out.
         let door = direct::Door::new(
             keeper.outbox(),
@@ -1260,7 +1264,7 @@ impl Worker {
         };
         // Before `sync.start()` so to-device decryption failures in the very first sync
         // response are observed and can repair a wedged 1-to-1 Olm session.
-        let unwedge = unwedge::Unwedge::start(client.clone()).await;
+        let unwedge = unwedge::Unwedge::start(client.clone(), door.clone()).await;
         // An answer of the server taken in. One listener for the whole session, made anew
         // only once it has heard one: a new one each time round the loop would miss an answer
         // that comes while another branch is at work (and the first answer after a start comes
@@ -1330,7 +1334,7 @@ impl Worker {
             ignored.clone(),
             left.clone(),
             read_here.clone(),
-            notices.told(),
+            notices.line(),
             door.clone(),
         ));
 
@@ -1439,9 +1443,9 @@ impl Worker {
         let mut previews = Previews::default();
         // (On the heap, for the size of this loop's future.)
         let mut names = Box::new(names::Names::default());
-        let mut verifier = verify::Verifier::start(client, &active.crypto, self.events.clone())
-            .with_direct_chats(direct_chats.clone())
-            .with_door(door.clone());
+        let mut verifier =
+            verify::Verifier::start(client, &active.crypto, self.events.clone(), door.clone())
+                .with_direct_chats(direct_chats.clone());
         if caught_up_at_start {
             verifier.caught_up();
         }
@@ -1493,7 +1497,8 @@ impl Worker {
         .with_bridges(bridges.clone())
         .with_direct_chats(direct_chats)
         .with_door(door.clone());
-        let mut devices = devices::Devices::new(client.clone(), self.events.clone());
+        let mut devices =
+            devices::Devices::new(client.clone(), self.events.clone()).with_door(door.clone());
         let mut identities =
             identity::Identities::new(client.clone(), self.events.clone()).with_door(door.clone());
         devices.offer_recovery_hint(&self.options);
@@ -1512,7 +1517,8 @@ impl Worker {
             self.events.clone(),
             ignored.clone(),
             left.clone(),
-        );
+        )
+        .with_door(door.clone());
         let mut emote_mgr = emotes::EmoteManager::new(
             client.clone(),
             self.events.clone(),
@@ -1931,6 +1937,7 @@ impl Worker {
                             looked_at_keys = true;
                             session_tasks.spawn(own_keys::after_start(
                                 client.clone(),
+                                door.clone(),
                                 active.crypto.clone(),
                                 keys_went_up,
                                 std::sync::Arc::clone(&self.fenced),
@@ -2308,14 +2315,14 @@ impl Worker {
                     }
                     Some(MatrixCmd::Recover { key }) => {
                         // Can take a while (downloads keys); must not block the loop.
-                        let client = client.clone();
+                        let (client, door) = (client.clone(), door.clone());
                         let events = self.events.clone();
                         let key = RecoveryKey::typed(&key);
                         let then = devices.after_recovery(key.clone());
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
                             let unlocking = recovery::unlock(&client, &key);
-                            let looking = recovery::recovered(&client);
+                            let looking = recovery::recovered(&client, &door);
                             if recovery::told(events.clone(), unlocking, looking).await {
                                 recovery::fetch_caught(events, then).await;
                             }
@@ -2472,19 +2479,20 @@ impl Worker {
                         searcher.start(generation, query);
                     }
                     Some(MatrixCmd::WaitedTold) => waited::told(client, &self.fenced).await,
-                    Some(MatrixCmd::AskQueued { request }) => {
+                    Some(MatrixCmd::AskQueued { request, room_id }) => {
                         let (client, events) = (client.clone(), self.events.clone());
+                        let which = waited::Which::go_with(&client, room_id.as_deref());
                         let listed = timelines.listed_drafts();
                         // (Asked before the send queue is: what goes over from one to the other
                         // meanwhile is found in both, not in none.)
-                        let before = timelines.alone_waits();
+                        let before = timelines.alone_waits(&which);
                         // (It comes each second while the question stands.)
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(waited::tell_queued(
                             events,
                             request,
                             before,
-                            async move { Queued::of_session(&client, &listed).await },
+                            async move { Queued::of_session(&client, &listed, &which).await },
                         ));
                     }
                     Some(MatrixCmd::CancelSearch) => searcher.cancel(),

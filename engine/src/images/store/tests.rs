@@ -334,8 +334,13 @@ fn busy_picture_download_retries_after_cooldown_while_normal_failure_stays_faile
         "off-screen elapsed busy picture retry must not keep waking subsequent ticks"
     );
     store.begin_frame();
+    let with_the_reason = store.layout_rev;
+    assert!(matches!(store.slot(&info, 80), Slot::Failed(_)));
     store.request(&info);
     assert_eq!(store.take_requests().len(), 1);
+    // It has a place again, where the line with the reason stood: the rows are laid out for it.
+    assert!(matches!(store.slot(&info, 80), Slot::Cells(..)));
+    assert_ne!(store.layout_rev, with_the_reason);
 
     // Permanent failure clears busy retry and does not auto-retry.
     store.on_loaded(&info.key, false, Err("could not be loaded".to_owned()));

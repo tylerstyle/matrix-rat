@@ -21,6 +21,7 @@ use matrix_sdk_ui::timeline::{
 };
 
 use super::convert::shown_name;
+use super::direct::Door;
 use super::safety::IgnoredSet;
 use super::{SdkResult, moderation, search};
 use crate::model::{ItemRef, Message, ThreadInfo, ThreadSummary};
@@ -54,20 +55,18 @@ pub fn is_thread(key: &str) -> bool {
 /// A timeline of the thread that starts at `root`: that message, then the replies.
 /// Whatever is sent through it goes into the thread, with the fallback that lets
 /// clients without threads show it as a reply.
-pub async fn open(room: &Room, root: &str) -> Result<Timeline> {
+pub(super) async fn open(door: &Door, room: &Room, root: &str) -> Result<Timeline> {
     let root_event_id = EventId::parse(root).map_err(|_| anyhow!("invalid event id"))?;
-    let build = room
-        .timeline_builder()
-        .with_internal_id_prefix(super::next_timeline_prefix())
-        .with_focus(TimelineFocus::Thread {
-            thread_id: root_event_id,
-        })
-        .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
-        .build();
-    // On the heap, as a room's (see `rooms::room_timeline`).
-    Box::pin(build)
-        .await
-        .sdk_context("could not open the thread")
+    let builder = || {
+        room.timeline_builder()
+            .with_internal_id_prefix(super::next_timeline_prefix())
+            .with_focus(TimelineFocus::Thread {
+                thread_id: root_event_id.clone(),
+            })
+            .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
+    };
+    let opened = door.open_timeline(builder).await;
+    opened.sdk_context("could not open the thread")
 }
 
 /// What to show under a message that started a thread. Text from other people is
@@ -1026,7 +1025,8 @@ mod tests {
     }
 
     async fn threads_open(room: &Room, root: &str) -> Timeline {
-        open(room, root).await.expect("thread timeline")
+        let door = Door::default();
+        open(&door, room, root).await.expect("thread timeline")
     }
 
     /// The homeserver's thread list, through the worker: a fresh room with two threads,

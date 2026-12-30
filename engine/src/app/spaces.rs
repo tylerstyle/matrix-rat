@@ -189,6 +189,7 @@ impl App {
         self.manage(ManageCmd::Info {
             room_id: space_id.to_owned(),
         });
+        self.ask_what_leaving_loses();
     }
 
     /// The info of the space the room list is narrowed to.
@@ -945,6 +946,23 @@ mod tests {
                 result: Ok(Box::new(details(can_edit))),
             },
         );
+    }
+
+    /// "Leave space" asks as "Leave room" does: what the worker knows of the space is asked for as
+    /// its info opens, and what was said of the room before is not said of it.
+    #[test]
+    fn the_info_of_a_space_asks_what_leaving_it_loses() {
+        let (mut app, _terminal, mut commands) = connected();
+        app.select_space(Some(0));
+        while commands.try_recv().is_ok() {}
+        app.perform(Action::SpaceInfo);
+        let asked: Vec<Option<String>> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                MatrixCmd::AskQueued { room_id, .. } => Some(room_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, [Some(SPACE.to_owned())]);
     }
 
     fn select(app: &mut App, row: InfoRow) {

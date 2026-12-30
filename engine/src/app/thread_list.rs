@@ -29,22 +29,34 @@ impl App {
         let room_id = room.id.clone();
         let room_name = room.name.clone();
         let local = self.known_threads(index);
-        let connected = self.worker_live();
+        let load = self.first_threads_load();
         let generation = self.next_threads_generation();
         self.open_modal(Modal::Threads(ThreadsPopup::new(
             room_id.clone(),
             room_name,
             generation,
             local,
-            connected,
+            load,
         )));
-        if connected {
+        if load == ThreadsLoad::Loading {
             self.send_matrix(MatrixCmd::ListThreads {
                 room_id,
                 from: None,
                 mine: false,
                 generation,
             });
+        }
+    }
+
+    /// How the server's list of a room's threads begins. Without a connection it is asked for
+    /// once that is there ([`Self::threads_again`]).
+    fn first_threads_load(&self) -> ThreadsLoad {
+        if self.is_demo() {
+            ThreadsLoad::Done
+        } else if self.worker_live() {
+            ThreadsLoad::Loading
+        } else {
+            ThreadsLoad::More
         }
     }
 
@@ -128,20 +140,20 @@ impl App {
     /// Lists only the threads the user took part in, or all of them again: the
     /// server's list starts over (the demo just looks at its own).
     pub(super) fn toggle_threads_mine(&mut self) {
-        let connected = self.worker_live();
+        let load = self.first_threads_load();
         let generation = self.next_threads_generation();
         let Some(Modal::Threads(popup)) = &mut self.modal else {
             return;
         };
         popup.mine = !popup.mine;
-        popup.restart(generation, connected);
+        popup.restart(generation, load);
         let command = MatrixCmd::ListThreads {
             room_id: popup.room_id.clone(),
             from: None,
             mine: popup.mine,
             generation,
         };
-        if connected {
+        if load == ThreadsLoad::Loading {
             self.send_matrix(command);
         }
     }
@@ -185,6 +197,18 @@ impl App {
         }
     }
 
+    /// After a restart of the worker: the page that the one before it was asked for, or that nobody
+    /// could be asked for meanwhile. The first one also where the threads that the loaded messages
+    /// know of fill the window: it is not known which others there are.
+    pub(super) fn threads_again(&mut self) {
+        if matches!(&self.modal, Some(Modal::Threads(popup)) if popup.lacks_first_page()) {
+            self.load_more_threads();
+            return;
+        }
+        self.maybe_load_more_threads(true);
+        self.maybe_load_more_threads(false);
+    }
+
     /// Asks for the next page of the server's list, unless there is none or one is
     /// on its way already.
     pub(super) fn load_more_threads(&mut self) {
@@ -197,14 +221,11 @@ impl App {
         if popup.load != ThreadsLoad::More {
             return;
         }
-        let Some(from) = popup.next.clone() else {
-            return;
-        };
         popup.load = ThreadsLoad::Loading;
-        popup.asked = Some(from.clone());
+        popup.asked.clone_from(&popup.next);
         let command = MatrixCmd::ListThreads {
             room_id: popup.room_id.clone(),
-            from: Some(from),
+            from: popup.next.clone(),
             mine: popup.mine,
             generation: popup.generation,
         };
@@ -936,7 +957,7 @@ mod tests {
             "Secret room".into(),
             4,
             vec![secret.clone()],
-            true,
+            ThreadsLoad::Loading,
         );
         let command = MatrixCmd::ListThreads {
             room_id: "!secret:example.org".into(),

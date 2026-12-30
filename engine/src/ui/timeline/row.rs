@@ -13,7 +13,7 @@ use crate::ui::jumbo;
 
 /// One screen row of the timeline.
 #[derive(Clone)]
-#[cfg_attr(test, derive(PartialEq))]
+#[cfg_attr(any(test, feature = "fuzzing"), derive(PartialEq))]
 pub struct Row {
     pub(super) line: Line<'static>,
     /// The message that can be selected through this row; `None` for dividers,
@@ -86,7 +86,7 @@ impl std::fmt::Debug for Row {
 
 /// The two cells of a row that a custom emoji's picture goes over.
 #[derive(Clone)]
-#[cfg_attr(test, derive(PartialEq))]
+#[cfg_attr(any(test, feature = "fuzzing"), derive(PartialEq))]
 pub(super) struct EmoteSpot {
     /// Column of the first cell, from the row's left edge.
     pub(super) col: u16,
@@ -105,7 +105,7 @@ impl std::fmt::Debug for EmoteSpot {
 
 /// One row of the space a picture takes.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(test, derive(PartialEq))]
+#[cfg_attr(any(test, feature = "fuzzing"), derive(PartialEq))]
 pub(super) struct ImageRow {
     /// Which row of the picture, from its top.
     pub(super) row: u16,
@@ -116,7 +116,7 @@ pub(super) struct ImageRow {
 
 /// One row of the space the emoji of a message drawn big take (see [`crate::ui::jumbo`]).
 #[derive(Debug, Clone)]
-#[cfg_attr(test, derive(PartialEq))]
+#[cfg_attr(any(test, feature = "fuzzing"), derive(PartialEq))]
 pub(super) struct BigRow {
     /// Which row of the block, from its top.
     pub(super) row: u16,

@@ -9,6 +9,7 @@
 mod adding;
 mod answers;
 mod leaving;
+mod lost;
 mod sending;
 mod upload_command;
 
@@ -58,6 +59,18 @@ impl Handed {
             from: 0,
             refused: None,
         }
+    }
+
+    /// Those that the worker has not told of yet.
+    fn on_their_way(&self) -> impl Iterator<Item = &Chosen> {
+        self.files.iter().skip(self.from).flatten()
+    }
+
+    /// Whether one of those before `to`, which are in the send queue, is there without a word of
+    /// the worker on it.
+    fn went_untold(&self, to: usize) -> bool {
+        let mut untold = self.files.iter().take(to).skip(self.from);
+        untold.any(Option::is_some)
     }
 
     /// The worker reads files of it from the disk.
@@ -191,6 +204,19 @@ impl AttachState {
             .iter()
             .any(|(scope, files)| scope.0 == room_id && !files.is_empty())
             || self.handed.values().any(|handed| handed.scope.0 == room_id)
+    }
+
+    /// The files that are with the worker, each with its conversation, until it says of one that it
+    /// is in the send queue, or not sent, or out.
+    pub(super) fn on_their_way(&self) -> impl Iterator<Item = (&Scope, &Chosen)> {
+        let all = self.handed.values();
+        all.flat_map(|handed| handed.on_their_way().map(|file| (&handed.scope, file)))
+    }
+
+    /// Whether files of `send` are among them.
+    pub(super) fn has_on_their_way(&self, send: u64) -> bool {
+        let handed = self.handed.get(&send);
+        handed.is_some_and(|handed| handed.on_their_way().next().is_some())
     }
 
     /// Whether the files of `send` are with the worker, which has not said yet what became of them.
@@ -419,4 +445,4 @@ crate::app::fresh::fields!(AttachState {
 });
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

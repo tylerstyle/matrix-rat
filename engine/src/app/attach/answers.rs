@@ -51,6 +51,7 @@ impl App {
             self.show_big_uploads();
         }
         let Some((count, first)) = refused else {
+            self.queued.went_over(&scope.0);
             // (The user has asked for it to be taken out meanwhile, maybe.)
             self.too_late_to_take_out(send, at);
             // The caption is in the send queue with the first file that went: no draft any more,
@@ -262,6 +263,10 @@ impl App {
     /// queue with the first of them: no draft any more.
     pub(in crate::app) fn on_files_sent(&mut self, send: u64) {
         if let Some(handed) = self.attach.handed.remove(&send) {
+            // (What it told of before may be counted by now, or at the server.)
+            if handed.went_untold(handed.files.len()) {
+                self.queued.went_over(&handed.scope.0);
+            }
             self.went_as_it_crashed(send, &handed, handed.files.len());
         }
         self.sweep_attachments();
@@ -287,7 +292,7 @@ impl App {
     /// (signed out, or the session expired) clears the composer right after. The user is
     /// told how many, to attach them again.
     pub(in crate::app) fn on_files_partly_sent(&mut self, send: u64, from: usize, reason: &str) {
-        self.files_partly_back(send, from, |unsent, count| {
+        self.files_partly_back(send, from, from, |unsent, count| {
             if unsent == 1 {
                 format!("{reason}: 1 of {count} files was not sent. Attach it again")
             } else {
@@ -296,12 +301,13 @@ impl App {
         });
     }
 
-    /// The files of `send` from `from` on were not sent, those before were. `said` tells of so
-    /// many out of all.
+    /// The files of `send` from `from` on were not sent, those before were; or if `went` is more,
+    /// those before that may be in the send queue. `said` tells of so many out of all.
     pub(in crate::app) fn files_partly_back(
         &mut self,
         send: u64,
         from: usize,
+        went: usize,
         said: impl FnOnce(usize, usize) -> String,
     ) {
         // The worker crashes: the crash's rescue gives back the files that were not
@@ -309,6 +315,9 @@ impl App {
         if self.worker_crashing
             && let Some(mut handed) = self.attach.handed.remove(&send)
         {
+            if handed.went_untold(went) {
+                self.queued.went_over(&handed.scope.0);
+            }
             self.went_as_it_crashed(send, &handed, from);
             handed.from = from;
             self.attach.handed.insert(send, handed);
@@ -320,6 +329,9 @@ impl App {
             return;
         };
         self.big_uploads.told_of(send, None);
+        if handed.went_untold(went) {
+            self.queued.went_over(&handed.scope.0);
+        }
         self.draft_queued(crate::app::drafts::Hand::Files(send));
         let count = handed.files.iter().flatten().count();
         // Not after a logout (the user knows), nor for a room that was left meanwhile.

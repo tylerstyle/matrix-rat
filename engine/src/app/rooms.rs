@@ -166,6 +166,7 @@ impl App {
         let room_id = room.id.clone();
         self.open_modal(Modal::RoomInfo(Box::new(popup)));
         self.manage(ManageCmd::Info { room_id });
+        self.ask_what_leaving_loses();
     }
 
     /// "Decline" at the invitation that is open, "Withdraw" at the request to join: asks as
@@ -221,12 +222,12 @@ impl App {
             self.fs_queries.clear_avatar_and_drops();
             return;
         }
-        if let Some(Modal::New(popup)) = &mut self.modal
+        if let Some(Modal::New(popup)) = &self.modal
             && popup.busy.is_none()
             && popup.stage == Stage::Preview
             && popup.preview_from_browse
         {
-            popup.go(Stage::Browse);
+            self.back_to_browse();
             return;
         }
         let back_to_choose = matches!(

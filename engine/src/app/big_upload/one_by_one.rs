@@ -198,7 +198,10 @@ impl App {
             };
             let hand = Hand::Big(upload.id);
             let finished_id = upload.id;
-            self.big_uploads.list.remove(at);
+            let room = self.big_uploads.list.remove(at).scope.0;
+            if update.state != (BigUploadState::Cancelled { sent: false }) {
+                self.queued.went_over(&room);
+            }
             if update.state == (BigUploadState::Cancelled { sent: true }) {
                 self.draft_queued(hand);
                 self.show_toast(said);
@@ -222,6 +225,7 @@ impl App {
             // caption is no draft any more.
             BigUploadState::Sent => {
                 let upload = self.big_uploads.list.remove(at);
+                self.queued.went_over(&upload.scope.0);
                 self.draft_queued(Hand::Big(upload.id));
                 finished_id = Some(upload.id);
             }

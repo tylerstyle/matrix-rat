@@ -283,6 +283,8 @@ fields!(App {
     moved_by,
     asked,
     clicks,
+    rows_seen,
+    touched,
     asking,
     pending_pastes,
     next_paste_id,
@@ -410,6 +412,7 @@ fields!(App {
     drafts,
     offline_drafts,
     waited,
+    quitting,
     queued,
     sends_wait,
     edits,
@@ -759,6 +762,7 @@ const BEGUN: &[Begun] = &[
     }),
     ("a recording, and to leave", BROWSER, |stage| {
         stage.app.perform(Action::RecordVoice);
+        stage.app.voice_holds_leaving();
         stage.app.quit_asked();
     }),
     ("a voice message that waits", BROWSER, |stage| {
@@ -1726,6 +1730,7 @@ const STAYS: &[Stays] = &[
             "row_cache.key.theme",
             "row_cache.key.width",
             "row_cache.rows",
+            "rows_seen.rows",
             "timeline.page",
             "title_written",
             "video_bottom_rows",
@@ -1892,6 +1897,10 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "what the entries of lists are made into numbers with: it tells nothing of them",
+        &["rows_seen.hashes"],
+    ),
+    (
         "counters: they count on, and nothing here counts them",
         &[
             "bookmarks.next_request",
@@ -1931,8 +1940,11 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "jumbo.pending",
             "jumbo.placements",
             "jumbo.standing",
+            "rows_seen.by_others",
+            "rows_seen.refused",
             "should_quit",
             "suspend_requested",
+            "touched",
             "typing_from",
             "worker_restart_requested",
         ],
@@ -1943,6 +1955,8 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "row_cache.anchor",
             "row_cache.colour_tries",
             "row_cache.emote_wants",
+            "row_cache.just_drawn",
+            "row_cache.key.direct",
             "row_cache.key.emotes",
             "row_cache.key.revealed",
             "row_cache.key.room",
@@ -2051,6 +2065,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "notes.wavs",
             "push.active",
             "push.trouble",
+            "replaced.drafts",
             "replaced.following",
             "replaced.hidden",
             "replaced.kept",
@@ -2094,6 +2109,10 @@ const BY_DEBUG: &[(&str, &[&str])] = &[
         ],
     ),
     ("their text leaves nothing out", &["hits", "manage.leaving"]),
+    (
+        "numbers, which each app makes in a way of its own: the rows they are of are in `hits`",
+        &["rows_seen.hashes", "rows_seen.rows"],
+    ),
 ];
 
 /// That what `part` left is allowed: its fields and fillings are told, nothing in them.

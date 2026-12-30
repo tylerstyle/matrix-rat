@@ -325,8 +325,9 @@ pub enum MatrixEvent {
         result: Result<ItemRef, String>,
     },
     /// The answer to [`MatrixCmd::TakeFileOut`]. `taken`: the file does not go; nothing is said of
-    /// it any more, also if that is asked again, and nothing of its send if none is left. Otherwise it is being written into the
-    /// send queue, or is there, or its send has ended and is answered in a moment.
+    /// it any more, also if that is asked again, and nothing of its send if none is left. Otherwise
+    /// it is being written into the send queue, or is there, or its send has ended and is answered
+    /// in a moment.
     FileTakenOut {
         send: u64,
         at: usize,

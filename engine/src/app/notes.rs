@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use tokio::sync::oneshot;
 
 use super::App;
+use super::worker_restart::STOPPED;
 use crate::audio::TempAudio;
 use crate::images::human_size_up;
 use crate::matrix::MatrixCmd;
@@ -754,6 +755,15 @@ impl App {
             .collect();
         for (event, kind) in running {
             self.stop_note(&event, kind);
+        }
+    }
+
+    /// The worker has stopped: the sounds that it was fetching do not come any more.
+    pub(super) fn no_speech_comes(&mut self) {
+        let runs = self.notes.runs.iter();
+        let fetching = runs.filter(|run| matches!(run.phase, Phase::Fetching));
+        for id in fetching.map(|run| run.id).collect::<Vec<_>>() {
+            self.on_speech_fetched(id, Err(STOPPED.to_owned()));
         }
     }
 

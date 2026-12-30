@@ -494,3 +494,5 @@ fn a_held_arrow_changes_a_row_of_room_info_once_whatever_stands_in_its_field() {
     browser.hold(named("backspace"), 0);
     assert_eq!(browser.app.target_text().map(|it| it.1), Some("ob"));
 }
+
+mod every_window;

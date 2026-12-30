@@ -10,8 +10,8 @@ use crate::lineedit::LineEdit;
 use crate::matrix::{DevicesCmd, MatrixCmd, RecoveryOutcome, RecoveryStatus};
 use crate::modal::{Modal, RecoveryForm};
 use crate::recovery::{
-    KEY_BUTTONS, LEAVE_AGAIN, Leave, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey,
-    key_file_name, key_file_text, reset_refusal, set_up_refusal,
+    KEY_BUTTONS, LEAVE_AGAIN, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey, key_file_name,
+    key_file_text, reset_refusal, set_up_refusal,
 };
 use crate::ui::hit::InputTarget;
 
@@ -68,11 +68,9 @@ impl App {
         matches!(&self.modal, Some(Modal::Keys(popup)) if popup.shows_key())
     }
 
-    /// Whether leaving now (quitting, or loading the browser's page again) waits, and
-    /// why, in a toast. A recovery key on screen, or waiting to be, holds it until it is
-    /// saved. One being made holds it once: a second try within [`LEAVE_AGAIN`] goes
-    /// ahead, so that a request that hangs never keeps the user in.
-    pub(super) fn recovery_holds_leaving(&mut self, how: Leave) -> bool {
+    /// Whether quitting, or loading the browser's page again, waits until the recovery key on
+    /// screen, or waiting to be, is saved. A toast says so.
+    pub(super) fn unsaved_key_holds(&mut self) -> bool {
         if self.recovery_key_shown() || self.devices.pending_key.is_some() {
             // It waited only for what is typed: whoever wants to leave is to see it now.
             if self.modal.is_none() && !self.help_open {
@@ -81,30 +79,38 @@ impl App {
             self.show_toast(SAVE_FIRST);
             return true;
         }
+        false
+    }
+
+    /// Whether loading the browser's page again waits, and why, in a toast: for a key that is not
+    /// saved ([`Self::unsaved_key_holds`]), and once for one that is being made. A second try within
+    /// [`LEAVE_AGAIN`] goes ahead then, so that a request that hangs never keeps the user in.
+    /// (Quitting asks by itself: `app::quitting`.)
+    pub(super) fn recovery_holds_leaving(&mut self) -> bool {
+        if self.unsaved_key_holds() {
+            return true;
+        }
         if self.devices.recovery_request.is_none() || self.devices.leaving_anyway {
             return false;
         }
         let now = crate::time::Instant::now();
-        let again = self.devices.leave_asked.is_some_and(|(asked, at)| {
-            asked == how && now.saturating_duration_since(at) < LEAVE_AGAIN
-        });
+        let again = self
+            .devices
+            .leave_asked
+            .is_some_and(|at| now.saturating_duration_since(at) < LEAVE_AGAIN);
         if again {
             self.devices.leave_asked = None;
             self.devices.leaving_anyway = true;
             return false;
         }
-        self.devices.leave_asked = Some((how, now));
+        self.devices.leave_asked = Some(now);
         let (what, it) = if self.devices.recovery_reset {
             ("A new recovery key is being made", "it")
         } else {
             ("Recovery is being set up", "its key")
         };
-        let again = match how {
-            Leave::Quit => "Quit",
-            Leave::Reload => "Reload",
-        };
         self.show_toast(format!(
-            "{what}. {again} again to leave anyway: {it} would not be shown."
+            "{what}. Reload again to leave anyway: {it} would not be shown."
         ));
         true
     }

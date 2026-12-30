@@ -60,6 +60,8 @@ impl Text {
     /// The text is about to be drawn, `page` of its `total` lines. The window's title, with
     /// which lines these are where there are more.
     pub fn drawn(&mut self, page: usize, total: usize, title: &str) -> String {
+        #[cfg(test)]
+        DRAWN.set(true);
         self.page = page;
         self.scroll = self.scroll.min(total.saturating_sub(page));
         if total <= page {
@@ -68,6 +70,18 @@ impl Text {
         let (first, last) = (self.scroll + 1, (self.scroll + page).min(total));
         format!("{title} · {first}–{last} of {total}")
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DRAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a text was drawn since this was asked last: for the test that every window that is one
+/// is scrolled by the wheel.
+#[cfg(test)]
+pub(crate) fn text_was_drawn() -> bool {
+    DRAWN.take()
 }
 
 /// The first of `total` lines to show on `rows` rows so that the lines `wanted` are in

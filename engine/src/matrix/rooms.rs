@@ -31,6 +31,7 @@ use crate::rt::{self, JoinHandle};
 use crate::time::Instant;
 
 mod as_written;
+mod beside;
 mod building;
 mod commands;
 mod forward_changes;
@@ -299,6 +300,8 @@ pub struct Timelines {
     door: Door,
     /// What is sent, room by room, in the order it was written in.
     lanes: Lanes,
+    /// What goes out without a turn there.
+    beside: beside::Beside,
     /// What became of the messages that went out lately.
     went: to_send::Went,
     /// Has [`Self::went`] told.
@@ -367,6 +370,7 @@ impl Timelines {
             actions: rt::JoinSet::new(),
             lookups: rt::JoinSet::new(),
             lanes,
+            beside: beside::Beside::default(),
             left,
             direct_chats: Default::default(),
             late_members,
@@ -1113,7 +1117,8 @@ impl Timelines {
 
         self.pending_open_event_gen = Some(generation);
         let ignored = self.ignored.clone();
-        let opening = around_message(room, parsed_event, thread_root, ignored, JUMP_WITHIN);
+        let door = self.door.clone();
+        let opening = around_message(door, room, parsed_event, thread_root, ignored, JUMP_WITHIN);
         self.event_opener = Some(rt::spawn(answer(
             "rooms::open_event",
             self.open_tx.clone(),
@@ -1450,13 +1455,14 @@ const JUMP_WITHIN: Duration = BOTH_TRIES.saturating_mul(2);
 /// The messages around `target`, and the thread they are of; or why it cannot be shown, also if
 /// that takes longer than `within`.
 async fn around_message(
+    door: Door,
     room: Room,
     target: OwnedEventId,
     thread_root: Option<String>,
     ignored: watch::Receiver<IgnoredSet>,
     within: Duration,
 ) -> Result<(Arc<Timeline>, Option<String>), String> {
-    let opening = open_around(room, target, thread_root, ignored);
+    let opening = open_around(door, room, target, thread_root, ignored);
     let opened = rt::timeout(within, opening).await;
     opened.unwrap_or_else(|_| Err(requests::late("open the message")))
 }
@@ -1467,6 +1473,7 @@ async fn around_message(
 /// server withholds (MSC4406) or that is from an ignored user would leave a broken entry behind
 /// in the SDK's event cache.
 async fn open_around(
+    door: Door,
     room: Room,
     target: OwnedEventId,
     thread_root: Option<String>,
@@ -1487,17 +1494,19 @@ async fn open_around(
             hide_threaded_events: true,
         },
     };
-    let timeline = room
-        .timeline_builder()
-        .with_internal_id_prefix(super::next_timeline_prefix())
-        .with_focus(TimelineFocus::Event {
-            target: target.clone(),
-            num_context_events: PAGE / 2,
-            thread_mode,
-        })
-        .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
-        .build()
-        .await
+    let builder = || {
+        room.timeline_builder()
+            .with_internal_id_prefix(super::next_timeline_prefix())
+            .with_focus(TimelineFocus::Event {
+                target: target.clone(),
+                num_context_events: PAGE / 2,
+                thread_mode,
+            })
+            .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
+    };
+    let opened = door.open_timeline_at(&room, builder).await;
+    let timeline = opened
+        .map_err(|blocked| friendly_jump_message(&blocked.to_string()))?
         .map_err(|err| friendly_jump_error(&err))?;
     let items = timeline.items().await;
     let shown = items

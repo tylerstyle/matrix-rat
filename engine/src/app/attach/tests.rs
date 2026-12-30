@@ -166,7 +166,7 @@ pub(super) fn send_files(app: &mut App, scratch: &Scratch, names: &[&str], capti
 }
 
 /// The worker's word on the file at `at` of `send`: refused, or in the send queue.
-pub(super) fn told_of(app: &mut App, send: u64, at: usize, refused: Option<&str>) {
+pub(in crate::app) fn told_of(app: &mut App, send: u64, at: usize, refused: Option<&str>) {
     app.on_matrix(MatrixEvent::FileOfSend {
         send,
         at,

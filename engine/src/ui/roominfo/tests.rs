@@ -1,6 +1,6 @@
 use super::*;
 use crate::app::question::About;
-use crate::manage::{OnTop, SettingSubview};
+use crate::manage::{OnTop, SettingSubview, confirm_keys};
 use crate::matrix::{RoomDetails, RoomHistory};
 use crate::modal::Modal;
 use ratatui::Terminal;
@@ -966,6 +966,42 @@ fn every_question_about_a_room_asks_for_a_tap_on_a_phone() {
     );
 }
 
+/// The keys as without it, then what is lost, and only then what else there is to know: in a
+/// room, a chat and a space. Nothing is lost with an invitation or a request to join.
+#[test]
+fn what_is_lost_with_a_room_comes_right_after_the_keys() {
+    use crate::model::RoomKind::{Invite, Knock, Person, Room};
+    let lost = Some("1 draft is lost");
+    for (kind, is_space, more) in [
+        (Room, false, "this device forgets the room"),
+        (Person, false, "this device forgets the room"),
+        (Room, true, "the rooms in it are not left"),
+    ] {
+        let mut info = InfoPopup::new("!room:example.org", "Room", kind);
+        info.space = is_space;
+        let keys = "Enter again to leave, Esc to stay";
+        for (older_rooms, older) in [(false, ""), (true, " · its older versions are left, too")] {
+            info.details = Some(RoomDetails {
+                older_rooms,
+                ..RoomDetails::default()
+            });
+            assert_eq!(
+                info.leave_confirm(lost, false),
+                format!("{keys} · 1 draft is lost{older} · {more}")
+            );
+            assert_eq!(
+                info.leave_confirm(None, false),
+                format!("{keys}{older} · {more}")
+            );
+        }
+    }
+    for kind in [Invite, Knock] {
+        let info = InfoPopup::new("!room:example.org", "Room", kind);
+        let words = info.leave_confirm(lost, false);
+        assert_eq!(words, info.leave_confirm(None, false));
+    }
+}
+
 #[test]
 fn touch_confirm_questions_never_mention_del_at_41_cols() {
     use crate::keywords::KeywordsPopup;
@@ -1247,6 +1283,106 @@ fn a_room_of_a_space_has_its_buttons_on_a_phone() {
                 let at = app.hits.rect_of(hit(click)).unwrap_or_default();
                 let shown: String = at.positions().map(|at| buffer[at].symbol()).collect();
                 assert_eq!(shown, words, "{width} columns");
+            }
+        }
+    }
+}
+
+/// The window of a space with `children`, whose first room is the one that is picked, as it is
+/// drawn in `columns`; with a phone's key bar or without.
+fn a_drawn_space(
+    children: impl FnOnce(&str) -> Vec<crate::matrix::SpaceChild>,
+    columns: u16,
+    phone: bool,
+) -> String {
+    let mut app = App::demo();
+    if phone {
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+    }
+    let room = app.rooms[app.active].clone();
+    let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+    info.space = true;
+    info.details = Some(RoomDetails {
+        space: Some(crate::matrix::SpaceDetails {
+            children: children(&room.id),
+            more: false,
+            can_edit: true,
+        }),
+        ..RoomDetails::default()
+    });
+    info.select(InfoRow::Child(0));
+    info.reveal = true;
+    app.modal = Some(Modal::RoomInfo(Box::new(info)));
+    let mut terminal = Terminal::new(TestBackend::new(columns, 60)).unwrap();
+    for _ in 0..2 {
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+    }
+    format!("{}", terminal.backend())
+}
+
+fn child_of_a_space(room_id: &str, name: &str) -> crate::matrix::SpaceChild {
+    crate::matrix::SpaceChild {
+        room_id: room_id.into(),
+        name: name.into(),
+        via: vec!["example.org".into()],
+        ..crate::matrix::SpaceChild::default()
+    }
+}
+
+/// "Tap remove" in the last line read as if a tap on the room took it out of the space. The
+/// button that does it stands with the room.
+#[test]
+fn the_last_line_of_a_space_names_the_key_that_removes_a_room_and_no_tap() {
+    let one = |room: &str| vec![child_of_a_space(room, "Tea")];
+    for columns in [41, 80] {
+        let shown = a_drawn_space(one, columns, true);
+        assert!(shown.contains(" Enter open · Esc close "), "{shown}");
+        assert!(shown.contains(" remove "), "{shown}");
+    }
+    let shown = a_drawn_space(one, 80, false);
+    assert!(
+        shown.contains(" Enter open · Del remove · Esc close "),
+        "{shown}"
+    );
+}
+
+/// Where the words do not fit beside the name, none of them was shown.
+#[test]
+fn a_room_of_a_space_says_on_a_phone_that_we_are_not_in_it() {
+    let children = |room: &str| {
+        let suggested = |room_id: &str, name: &str, space| crate::matrix::SpaceChild {
+            suggested: true,
+            space,
+            ..child_of_a_space(room_id, name)
+        };
+        vec![
+            suggested("!picked:example.org", "Picked", false),
+            suggested("!tea:example.org", "Tea", false),
+            suggested("!club:example.org", "Club", true),
+            suggested(room, "Ours", false),
+        ]
+    };
+    for (columns, tea, club) in [
+        (
+            80,
+            "suggested · not joined",
+            "space · suggested · not joined",
+        ),
+        (41, "not joined", "space · not joined"),
+        (36, "not joined", "not joined"),
+    ] {
+        for phone in [false, true] {
+            let shown = a_drawn_space(children, columns, phone);
+            for (name, words) in [("Tea", tea), ("Club", club), ("Ours", "suggested")] {
+                let said = shown
+                    .lines()
+                    .find_map(|line| line.split_once(&format!("  {name} ")))
+                    .and_then(|(_, after)| after.split('│').next())
+                    .map(str::trim);
+                assert_eq!(said, Some(words), "{columns} columns, {name}: {shown}");
             }
         }
     }

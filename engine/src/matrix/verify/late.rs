@@ -227,6 +227,7 @@ pub(super) mod tests {
     use super::*;
     use crate::matrix::MatrixEvent;
     use crate::matrix::crypto_handle::tests::{FLOW, Side, ours_at, room, them};
+    use crate::matrix::direct::Door;
     use crate::matrix::invite::tests::encryption;
     use crate::matrix::spaces::fake::{self, Reply};
 
@@ -351,7 +352,7 @@ pub(super) mod tests {
         chat.ours.meets(&chat.theirs).await;
         let (key, request) = chat.their_request().await;
         let (tx, mut events) = crate::matrix::matrix_event_channel();
-        let mut verifier = Verifier::start(&chat.client, &chat.crypto, tx);
+        let mut verifier = Verifier::start(&chat.client, &chat.crypto, tx, Door::default());
         chat.brings(&[], &[&request]).await;
         let early = is_asked(&mut verifier, &mut events, Duration::from_millis(500)).await;
         assert!(!early, "read without its key");
@@ -366,7 +367,7 @@ pub(super) mod tests {
         let chat = Chat::new().await;
         let (key, request) = chat.their_request().await;
         let (tx, mut events) = crate::matrix::matrix_event_channel();
-        let mut verifier = Verifier::start(&chat.client, &chat.crypto, tx);
+        let mut verifier = Verifier::start(&chat.client, &chat.crypto, tx, Door::default());
         chat.brings(&[&key], &[&request]).await;
         assert!(is_asked(&mut verifier, &mut events, Duration::from_secs(20)).await);
         verifier.abandon().await;
@@ -384,7 +385,7 @@ pub(super) mod tests {
             Incoming::in_chat(&event, Some(chat.ours.user)).expect("one to us")
         };
         let (tx, mut events) = crate::matrix::matrix_event_channel();
-        let mut verifier = Verifier::start(&chat.client, &chat.crypto, tx);
+        let mut verifier = Verifier::start(&chat.client, &chat.crypto, tx, Door::default());
         // The first look is on its way: it goes by the second request in the end.
         let look = LookAgain::begin(&verifier.looks, request(user.as_str(), "$1")).unwrap();
         verifier.look_again(request(user.as_str(), "$2"), false);
@@ -420,7 +421,7 @@ pub(super) mod tests {
             .writes_first(&chat.ours, "$ready:localhost", &kind, ready)
             .await;
         let (tx, _events) = crate::matrix::matrix_event_channel();
-        let verifier = Verifier::start(&chat.client, &chat.crypto, tx);
+        let verifier = Verifier::start(&chat.client, &chat.crypto, tx, Door::default());
         chat.brings(&[], &[&ready]).await;
         assert!(!request.is_ready());
         chat.brings(&[&key], &[]).await;

@@ -3,7 +3,7 @@
 What matrix-rat is for, what each release brought, what comes next, and where its limits are. How it is
 built is in [ARCHITECTURE.md](ARCHITECTURE.md), why it is as it is in [DECISIONS.md](DECISIONS.md).
 
-Last brought up to date: 2026-12-29, with 1.9.5 (§2); releases up to 1.9.5.
+Last brought up to date: 2026-12-30, with 1.9.6 (§2); releases up to 1.9.6.
 
 ## 1. What it is for
 
@@ -64,15 +64,16 @@ From 1.1 on the details are in the [release notes](../releases/).
 | 1.9.3 | 2026-12-27 | Fixes, a better emoji window, and the first round of tidying up inside |
 | 1.9.4 | 2026-12-28 | Messages that waited in an ended session come back, changes no longer take back those of others, and the second round of tidying up |
 | 1.9.5 | 2026-12-29 | What is sent goes out in order, waits where it should, and comes back when it cannot go |
+| 1.9.6 | 2026-12-30 | Files on their way can be taken back, the question before leaving names what would be lost, and the code is divided by subject |
 
 Each release is a tag, a release with notes, archives for x86-64 and ARM64 Linux, the browser app's
 archive with its checksums, and the packages in the NUR with a binary cache.
 
-**How big it is.** About 660,000 lines of Rust with its tests (at 1.9.5).
+**How big it is.** About 688,000 lines of Rust with its tests (at 1.9.6).
 
-At 1.9.5, 6208 tests run by themselves, and 189 only when they are asked for: 169 of these need a real
-homeserver, 17 are measurements, and three have a use of their own. There are 87 tests of the browser
-build's tools, 31 of the release workflow, 22 of the fuzz runner, 20 of the typing measurement, 664
+At 1.9.6, 6713 tests run by themselves, and 190 only when they are asked for: 170 of these need a real
+homeserver, 17 are measurements, and three have a use of their own. There are 104 tests of the browser
+build's tools, 31 of the release workflow, 22 of the fuzz runner, 20 of the typing measurement, 671
 headless browser checks (21 more around a deliberate crash) and 215 in Firefox, 8 scenarios of the
 worker in a real browser, and 18 fuzz targets run 30 minutes each before the release.
 

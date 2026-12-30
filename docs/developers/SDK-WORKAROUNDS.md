@@ -52,11 +52,16 @@ Send nothing to `matrix-rust-sdk` that an AI wrote ([DECISIONS.md](DECISIONS.md#
 |---|---|---|
 | `late_members.rs` | Somebody who has just joined cannot read what is written next, on a server that tells of them in the timeline only. | the SDK takes member changes from the timeline |
 | `late_devices.rs` | What waited during an outage goes out before new devices are known, and these can never read it. | the SDK asks after an outage by itself, with a time limit |
-| `direct/members.rs` | A page of the browser app that has given its stores to another page still writes an old list of members into them. | the SDK's stores know a write fence |
+| `direct/members.rs` | A page of the browser app that was frozen writes a list of members into its stores that it had asked for before. Where it may not write any more, `web/db_gate.js` refuses that, and a page that is still the owner has to load again. (How the two go together: `matrix/fence.rs`.) | the SDK's stores know a write fence |
+| `direct/identities.rs` | The same for who somebody is and which devices they have. | the same |
+| `late_devices.rs`, `CryptoHandle::ask_for_devices` | The same for the devices of the people in a room, which are asked for after an outage. | the same |
+| `direct/timelines.rs` | The same for whether a room is encrypted. The SDK asks for that by itself when it opens the first timeline of a room that was only just joined. | the same |
+| `direct/timelines.rs`, `Door::open_timeline_at` | A message that is jumped to as the write fence goes up cannot be opened again in this session: the SDK keeps an entry for the messages around it, without the messages. | the SDK makes the entry only once the messages are there, as it does for rooms and threads |
 | `names.rs` | Rooms are called "2 people", or after somebody who is no longer invited. | the SDK works the name out again when the members are loaded, and when one changes in the timeline |
 | `still_joined.rs` | A room that was just joined looks like an invitation, also after a restart. | a late answer no longer wins over a join |
 | `left.rs` | A room that was left comes back into the list. | an answer that was late, or names the room once more, no longer brings it back |
 | `notify/own_members.rs` | No notifications and no counts in rooms where the server does not send our own membership. Ours fetches the members once. | servers send it |
+| `notify/thrown_away.rs` | Right after a join we are told of messages from before it. While the SDK takes the room for an invitation still, it tells of its messages and does not keep them. Ours asks the server for their order. | a late answer no longer wins over a join, or the SDK keeps the messages |
 | `creators.rs` | In a room of version 12 its maker looks like somebody without rights, as long as the room's first event is not in the store. | the SDK asks for that event |
 | `bridge.rs` | The name of the bridge is missing, and its messages have a warning mark. The SDK does not ask for the bridge's state, and does not take in a change of it that comes in the timeline. | the SDK does both |
 | `levels.rs`, `own_lists.rs` | A change of one entry (a role, an ignored person) takes back what another client changed meanwhile. The SDK starts from its own store, which can be behind. Ours starts from what the server has now. | the SDK does so too, and keeps fields that it does not know |
@@ -111,6 +116,9 @@ Send nothing to `matrix-rust-sdk` that an AI wrote ([DECISIONS.md](DECISIONS.md#
 | `Room::display_name`: it can overwrite the name that the sync has just stored | `matrix::room_display_name` |
 | `Room::leave` | `manage::leaving`, which decides on the older rooms that go along |
 | Whatever loads the members of a room: `members`, `get_member` and others | `Door::load_members`, or `Door::anew_after_the_fence` |
+| Asking for somebody's identity: `request_user_identity` | `Door::ask_for_identity`, or `Door::ask_for_identity_whenever` where the answer is missed as long as it is not there |
+| Asking whether a room is encrypted: `latest_encryption_state`, `request_encryption_state` | `Door::encrypted` before something goes there, `Door::encrypted_now` for whoever only wants to know |
+| Opening a timeline: `TimelineBuilder::build`, `RoomExt::timeline` | `Door::open_timeline`, within `Door::unless_fenced` where nobody can wait, as in the worker's loop. `Door::open_timeline_at` for one at a message |
 | Decoding a picture without a limit | `images::decode_pixels` |
 | Turning a send queue on or off, `Client::resume` | tell the `Outbox` what happened |
 | `now_or_never` and wakers that do nothing | `engine/src/wakers.rs` |
@@ -149,7 +157,7 @@ Continuwuity:
 - tells who joined or left a room in the timeline only, not among the room's state (`late_members.rs`,
   `names.rs`);
 - does not know `$ME`, so our own membership of a room does not come along (`still_joined.rs`,
-  `notify/own_members.rs`);
+  `notify/own_members.rs`, `notify/thrown_away.rs`);
 - can hold back for half a minute that somebody has a new device (`late_devices.rs`);
 - gives no refresh tokens;
 - sends only the text of a thread's newest reply, so the list of threads shows no "who and when";

@@ -1,21 +1,16 @@
-use std::sync::Arc;
-
-use matrix_sdk::ruma::OwnedMxcUri;
-
 use super::super::lay::lay_all;
+use super::super::samples::{
+    self, BLOB, LINK, PARTY, line, message, party_pack, reaction, readers,
+};
 use super::*;
 use crate::config::LinkPreviews;
 use crate::images::ImageStore;
 use crate::images::testing::{decoded, kitty, remote_image};
-use crate::matrix::{CustomEmoji, EmoteCatalog, EmotePack};
+use crate::matrix::EmoteCatalog;
 use crate::model::{MediaKind, MsgKind, SendState, Shield};
 use crate::previews::{PreviewStore, Raw};
 use crate::theme::{DEFAULT_THEME, Theme};
 use crate::ui::hit::HitId;
-
-const BLOB: &str = "mxc://example.org/blob";
-const PARTY: &str = "mxc://example.org/party";
-const LINK: &str = "https://example.org/page";
 
 /// Everything the rows of a room are laid out from, as a test changes it.
 struct World {
@@ -241,193 +236,9 @@ fn same(kept: &RowCache, cold: &Layout, what: &str) {
     assert_eq!(kept.emote_wants, cold.emote_wants, "{what}: custom emoji");
 }
 
-fn message(id: &str, sender: &str, body: &str) -> Message {
-    Message {
-        id: id.to_owned(),
-        item: Some(ItemRef::Event(format!("${id}"))),
-        sender: sender.to_owned(),
-        sender_id: Some(format!("@{sender}:example.org")),
-        time: "12:00".to_owned(),
-        day: "Monday".to_owned(),
-        body: body.to_owned(),
-        own: sender == "you",
-        ..Message::default()
-    }
-}
-
-fn reaction(key: &str, count: u32) -> Reaction {
-    Reaction {
-        key: key.to_owned(),
-        count,
-        own: false,
-        failed: false,
-    }
-}
-
-fn readers(names: &[&str]) -> ReadBy {
-    ReadBy {
-        readers: names
-            .iter()
-            .map(|name| Reader {
-                name: (*name).to_owned(),
-                time: "12:01".to_owned(),
-                ..Default::default()
-            })
-            .collect(),
-        total: names.len() as u32,
-    }
-}
-
-fn line() -> Message {
-    Message {
-        id: "line".to_owned(),
-        kind: MsgKind::ReadMarker,
-        ..Message::default()
-    }
-}
-
-fn party_pack() -> EmotePack {
-    EmotePack {
-        id: "user".into(),
-        name: "Mine".into(),
-        emojis: vec![CustomEmoji {
-            shortcode: "party".into(),
-            url: PARTY.into(),
-            body: None,
-            pack_name: "Mine".into(),
-        }],
-        stickers: Vec::new(),
-        ..EmotePack::default()
-    }
-}
-
-/// A room with a bit of everything the rows are made from.
-fn sample() -> Vec<Message> {
-    let mut code = message("b1", "bob", "fn main() {}");
-    code.html = Some("<pre><code class=\"language-rust\">fn main() {}\n</code></pre>".into());
-    let mut spoiler = message("b2", "bob", "the end is near");
-    spoiler.html = Some("the <span data-mx-spoiler>end</span> is near".into());
-    let mut emoji = message("c1", "carol", "hi :blob: there");
-    emoji.html = Some(format!(
-        "hi <img data-mx-emoticon src=\"{BLOB}\" alt=\":blob:\"> there"
-    ));
-    emoji.reactions = vec![reaction(PARTY, 2), reaction("👍", 1)];
-    let mut picture = message("c2", "carol", "cat.png");
-    picture.image = Some(remote_image("mxc://example.org/cat", None));
-    let mut sized = message("c3", "carol", "dog.png");
-    sized.image = Some(remote_image("mxc://example.org/dog", Some((640, 480))));
-    sized.image.as_mut().unwrap().caption = Some("A dog, with its caption".into());
-    let mut system = message("s1", "bob", "bob changed the topic");
-    system.kind = MsgKind::System;
-    let mut reply = message("a3", "alice", "Yes!");
-    reply.reply_to = Some(("bob".into(), "the end is near".into()));
-    reply.reply_event = Some("$b2".into());
-    let mut thread = message("b3", "bob", "Who is in for a thread?");
-    thread.thread = Some(ThreadSummary {
-        replies: 2,
-        latest: Some(("alice".into(), "me".into())),
-        latest_sender: None,
-        unread: true,
-        demo_replies: Vec::new(),
-    });
-    let mut emote = message("a4", "alice", "waves");
-    emote.kind = MsgKind::Emote;
-    let mut voice = message("a5", "alice", "🎤 note.ogg · 0:12 · 2 kB\n▁▃▆█");
-    voice.file = Some(Attachment {
-        key: "mxc://example.org/voice".into(),
-        name: "note.ogg".into(),
-        size: Some(2000),
-        kind: MediaKind::Voice,
-        source: Box::new(MediaSource::Plain(OwnedMxcUri::from(
-            "mxc://example.org/voice",
-        ))),
-        audio: Some(Arc::new(AudioMeta {
-            duration: Some(std::time::Duration::from_secs(12)),
-            waveform: vec![100, 300, 600, 1000],
-            mime: None,
-        })),
-        mime: None,
-        gif_loop: false,
-    });
-    let mut poll = message("d1", "dave", "📊 Lunch?");
-    poll.poll = Some(PollInfo {
-        question: "Lunch?".into(),
-        disclosed: true,
-        max_selections: 1,
-        answers: vec![
-            PollAnswer {
-                id: "x".into(),
-                text: "Pizza".into(),
-                votes: 2,
-                own: false,
-            },
-            PollAnswer {
-                id: "y".into(),
-                text: "Soup".into(),
-                votes: 1,
-                own: true,
-            },
-        ],
-        total_voters: 3,
-        ended: false,
-        editable: false,
-    });
-    let mut redacted = message("d2", "dave", "Message deleted");
-    redacted.kind = MsgKind::Redacted;
-    let mut utd = message("d3", "dave", "Unable to decrypt");
-    utd.kind = MsgKind::Undecryptable;
-    utd.reactions = vec![reaction(PARTY, 1)];
-    let mut sending = message("y1", "you", "on my way");
-    sending.state = SendState::Sending;
-    let mut failed = message("y2", "you", "lost in the post");
-    failed.state = SendState::Failed;
-    failed.send_error = Some("too large".into());
-    let mut bridged = message("e1", "erin", "from the bridge");
-    bridged.shield = Some(Shield::SenderMismatch);
-    let mut bridged_too = message("e2", "erin", "from the bridge too");
-    bridged_too.shield = Some(Shield::SenderMismatch);
-    let mut long = message(
-        "f1",
-        "frank",
-        "A new day, and a long message that wraps over more than one row of the \
-         pane, and then some more words to be sure.",
-    );
-    long.day = "Tuesday".into();
-    long.edited = true;
-    long.pinned = true;
-    long.read_by = readers(&["alice", "bob"]);
-    let mut full = message("f3", "frank", &"x".repeat(56));
-    full.read_by = readers(&["carol"]);
-    vec![
-        message("a1", "alice", "Good morning"),
-        message("a2", "alice", &format!("See {LINK} for the plan")),
-        code,
-        spoiler,
-        emoji,
-        picture,
-        sized,
-        system,
-        reply,
-        thread,
-        emote,
-        voice,
-        poll,
-        redacted,
-        utd,
-        sending,
-        line(),
-        failed,
-        bridged,
-        bridged_too,
-        long,
-        message("f2", "frank", "and https://example.com/other too"),
-        full,
-    ]
-}
-
 #[test]
 fn nothing_changed_keeps_every_message_and_a_first_layout_none() {
-    let mut world = World::new(sample());
+    let mut world = World::new(samples::all());
     assert_eq!(world.step("first"), 0);
     assert_eq!(world.step("again"), world.len());
     // Laid out without a memo, the rows are the same.
@@ -437,7 +248,7 @@ fn nothing_changed_keeps_every_message_and_a_first_layout_none() {
 
 #[test]
 fn an_edit_a_reaction_or_a_receipt_lays_out_only_its_messages() {
-    let mut world = World::new(sample());
+    let mut world = World::new(samples::all());
     world.step("first");
     let n = world.len();
 
@@ -491,7 +302,7 @@ fn an_edit_a_reaction_or_a_receipt_lays_out_only_its_messages() {
 
 #[test]
 fn a_picture_a_preview_or_an_emoji_that_arrives_lays_out_only_its_message() {
-    let mut world = World::new(sample());
+    let mut world = World::new(samples::all());
     world.step("first");
     let n = world.len();
     let rows = world.cache.as_ref().unwrap().rows.len();
@@ -531,7 +342,7 @@ fn a_picture_a_preview_or_an_emoji_that_arrives_lays_out_only_its_message() {
 
 #[test]
 fn neighbours_decide_on_dividers_headers_and_shields() {
-    let mut world = World::new(sample());
+    let mut world = World::new(samples::all());
     world.step("first");
     let n = world.len();
 
@@ -566,7 +377,7 @@ fn neighbours_decide_on_dividers_headers_and_shields() {
 fn a_new_day_and_another_date_style_keep_no_rows() {
     use crate::dates::{DateStyle, Dates};
     let today = jiff::civil::date(2026, 12, 16);
-    let mut messages = sample();
+    let mut messages = samples::all();
     for message in &mut messages {
         message.date = Some(today);
         message.day = "Today".into();
@@ -614,7 +425,7 @@ fn a_new_day_and_another_date_style_keep_no_rows() {
 
 #[test]
 fn a_namesake_is_someone_else() {
-    let mut world = World::new(sample());
+    let mut world = World::new(samples::all());
     world.step("first");
     let n = world.len();
     // bob's first message is from another bob, on another server: his second one
@@ -637,7 +448,7 @@ fn a_namesake_is_someone_else() {
 
 #[test]
 fn messages_that_move_get_their_rows_numbered_for_their_place() {
-    let mut world = World::new(sample());
+    let mut world = World::new(samples::all());
     world.step("first");
     let n = world.len();
     let older: Vec<Message> = (0..3)
@@ -697,7 +508,7 @@ fn a_message_whose_colours_were_cut_short_is_laid_out_again_until_they_are_not()
 
 #[test]
 fn the_unread_line_moves_with_the_messages_next_to_it() {
-    let mut world = World::new(sample());
+    let mut world = World::new(samples::all());
     world.step("first");
     let n = world.len();
     let at = world.index("line");
@@ -713,7 +524,7 @@ fn the_unread_line_moves_with_the_messages_next_to_it() {
 
 #[test]
 fn the_width_the_theme_and_the_settings_lay_out_everything() {
-    let mut world = World::new(sample());
+    let mut world = World::new(samples::all());
     world.step("first");
     let n = world.len();
     world.width = 61;
@@ -782,7 +593,7 @@ fn big_emoji_lay_out_what_they_change() {
 
 #[test]
 fn notes_lay_out_their_messages() {
-    let mut world = World::new(sample());
+    let mut world = World::new(samples::all());
     world.step("first");
     let n = world.len();
     world
@@ -868,7 +679,7 @@ fn change(world: &mut World, dice: &mut Dice, made: &mut usize) -> String {
     let made = *made;
     let len = world.len();
     let i = dice.below(len);
-    let what = dice.below(41);
+    let what = dice.below(47);
     let message = &mut world.room.messages[i];
     let id = message.id.clone();
     match what {
@@ -1119,6 +930,66 @@ fn change(world: &mut World, dice: &mut Dice, made: &mut usize) -> String {
                 jumbo::Support::default(),
             ]);
         }
+        // What could not be sent, and why.
+        40 => {
+            let why = |dice: &mut Dice| (dice.below(2) == 0).then(|| format!("reason {made}"));
+            message.edit_error = why(dice);
+            message.delete_error = why(dice);
+            message.reaction_error = why(dice);
+            message.send_error = why(dice);
+            message.send_lost = dice.below(2) == 0;
+            for reaction in &mut message.reactions {
+                reaction.failed = !reaction.failed;
+            }
+        }
+        // What waits for something else to be sent first.
+        41 => {
+            message.held = !message.held;
+            message.waits.edit = dice.below(2) == 0;
+            message.waits.deletion = dice.below(2) == 0;
+            message.waits.reaction = dice.below(2) == 0;
+        }
+        42 => {
+            if let Some(poll) = &mut message.poll {
+                poll.disclosed = !poll.disclosed;
+                poll.editable = dice.below(2) == 0;
+                for answer in &mut poll.answers {
+                    answer.votes = dice.below(9) as u32;
+                    answer.own = dice.below(2) == 0;
+                }
+                poll.answers.push(PollAnswer {
+                    id: made.to_string(),
+                    text: format!("Answer {made}"),
+                    votes: 0,
+                    own: false,
+                });
+            }
+        }
+        // A file, also beside a picture, and what can be done with it.
+        43 => {
+            let files = samples::all().into_iter().filter_map(|m| m.file);
+            let files: Vec<Attachment> = files.collect();
+            message.file = (dice.below(3) > 0).then(|| dice.pick(&files).clone());
+        }
+        44 => {
+            if let Some(file) = &mut message.file {
+                file.kind = *dice.pick(&[
+                    MediaKind::File,
+                    MediaKind::Audio,
+                    MediaKind::Voice,
+                    MediaKind::Video,
+                ]);
+                file.gif_loop = !file.gif_loop;
+            }
+        }
+        // Many at once, as when a room catches up.
+        45 if len < 120 => {
+            for k in 0..30 {
+                let sender = *dice.pick(&SENDERS);
+                let new = message_like(world, dice, made * 100 + k, sender);
+                world.room.messages.push(new);
+            }
+        }
         // Nothing: the same messages again.
         _ => return "nothing".to_owned(),
     }
@@ -1164,7 +1035,7 @@ fn message_like(world: &World, dice: &mut Dice, made: usize, sender: &str) -> Me
 /// rows depend on, the rows kept and laid out are those laid out from scratch.
 #[test]
 fn kept_rows_are_always_those_laid_out_from_scratch() {
-    let mut world = World::new(sample());
+    let mut world = World::new(samples::all());
     let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
     let mut made = 0;
     world.step("first");

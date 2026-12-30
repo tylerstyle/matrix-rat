@@ -7,15 +7,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use matrix_sdk::Room;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk_ui::timeline::Timeline;
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::building::room_timeline;
+use super::building::{NOT_OPENED, room_timeline};
 use super::{PAGE, is_joined};
 use crate::logsafe;
+use crate::matrix::direct::Door;
 use crate::matrix::{MatrixEvent, SdkResult, paging};
 use crate::rt;
 
@@ -41,8 +42,10 @@ pub(super) async fn note_read(
 
 /// Marks `rooms` as read, one after the other, and says how many could not be. One whose
 /// timeline is open comes with it. A room for which the server does not answer `within` that time
-/// counts as one that could not be, and does not hold up the others.
+/// counts as one that could not be, and does not hold up the others. Nor does one that the write fence
+/// of `door` keeps from being opened.
 pub(super) async fn mark_rooms_read(
+    door: &Door,
     rooms: Vec<(Room, Option<Arc<Timeline>>)>,
     receipt: ReceiptType,
     flags: &UnreadFlags,
@@ -65,7 +68,10 @@ pub(super) async fn mark_rooms_read(
             )]
             let timeline = match open {
                 Some(timeline) => timeline,
-                None => Arc::new(room_timeline(&room).await?),
+                None => {
+                    let opened = door.unless_fenced(|| room_timeline(door, &room)).await;
+                    Arc::new(opened.map_err(|blocked| anyhow!("{NOT_OPENED}: {blocked}"))??)
+                }
             };
             mark_room_read(&timeline, receipt.clone(), flags, left, read_here).await
         };
