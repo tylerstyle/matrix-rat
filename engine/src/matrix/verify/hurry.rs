@@ -145,6 +145,9 @@ pub(super) fn megolm_session(content: &RoomEncryptedEventContent) -> Option<&str
     }
 }
 
+/// How long one nudge may take: a late one is worth nothing.
+pub(super) const HURRY: Duration = Duration::from_secs(10);
+
 /// Makes the SDK send what its verification code has queued, each time `wake` is
 /// notified.
 ///
@@ -202,9 +205,7 @@ pub(super) fn megolm_session(content: &RoomEncryptedEventContent) -> Option<&str
 /// megolm session and only while another device of ours is verified), and it would wait
 /// for the encryption sync's next request like the answers above. Those wakes are
 /// rationed by [`KeyRequestWakes`].
-/// How long one nudge may take: a late one is worth nothing.
-pub(super) const HURRY: Duration = Duration::from_secs(10);
-
+///
 /// `bound`: [`HURRY`], shorter in a test. It is the browser's only bound (its SDK applies
 /// no request timeout); natively the request's own timeout ends it too.
 pub(super) async fn send_queued(client: Client, wake: Arc<Notify>, bound: Duration) {
