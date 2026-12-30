@@ -8,6 +8,8 @@ use crate::matrix::{EditHistory, EventSource, MatrixCmd};
 use crate::modal::Modal;
 use crate::model::ItemRef;
 
+const NOT_CONNECTED: &str = "Not connected; open this again once reconnected";
+
 impl App {
     /// Opens the details of the selected message. What the timeline knows is shown at
     /// once; the source (and when the message was last edited) follows from the worker.
@@ -32,10 +34,17 @@ impl App {
         let ask = match (&item, self.worker_live()) {
             (Some(ItemRef::Event(_)), true) => true,
             (_, false) => {
-                popup.source = SourceState::Missing("The demo has no source to show".into());
+                let (source, history) = if self.is_demo() {
+                    (
+                        "The demo has no source to show",
+                        "The demo has no edit history to show",
+                    )
+                } else {
+                    (NOT_CONNECTED, NOT_CONNECTED)
+                };
+                popup.source = SourceState::Missing(source.into());
                 if edited {
-                    popup.history =
-                        EditHistoryState::Failed("The demo has no edit history to show".into());
+                    popup.history = EditHistoryState::Failed(history.into());
                 }
                 false
             }

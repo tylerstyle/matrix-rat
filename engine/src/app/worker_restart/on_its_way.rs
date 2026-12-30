@@ -372,3 +372,19 @@ fn a_person_to_invite_is_asked_about_again() {
     restart(&mut seat);
     assert_eq!(people(&mut seat), ["@bob:example.org"]);
 }
+
+#[test]
+fn details_opened_while_there_is_no_connection_say_so() {
+    let mut seat = Seat::new();
+    seat.app.set_focus(Pane::Timeline);
+    seat.app.timeline.selected = Some(0);
+    seat.app.on_worker_crashed(true);
+    seat.app.perform(Action::MessageDetails);
+    let Some(Modal::Details(popup)) = &seat.app.modal else {
+        panic!("no details");
+    };
+    let SourceState::Missing(why) = &popup.source else {
+        panic!("nobody can bring the source");
+    };
+    assert!(why.contains("Not connected"), "{why}");
+}
