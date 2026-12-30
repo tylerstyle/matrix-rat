@@ -1,5 +1,8 @@
 //! The windows for finding and making: a new chat, a new room or space, the rooms of a server,
 //! and what a room looks like before joining it.
+//!
+//! With their lists, switches and facts they are more than the words, fields and buttons that
+//! [`crate::ui::form`] lays out, so each does it for itself.
 
 use super::{MORE_PEOPLE, SHARE_INDENT, USER_SEARCH_MAX_ROWS, fit, hit};
 use crate::app::App;

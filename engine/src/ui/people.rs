@@ -480,6 +480,8 @@ fn fact(theme: &Theme, label: &str, value: String, role: Role, room: usize) -> E
     ]))
 }
 
+/// It lays itself out, and not as a [`super::form`]: each of its two fields has its buttons below
+/// what is typed.
 pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut OwnProfilePopup) {
     let Some(rect) = centered(area, 66, area.height.saturating_sub(2).clamp(5, 14)) else {
         return;

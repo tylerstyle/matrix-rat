@@ -75,6 +75,8 @@ fn wrap_text(text: &str, room: usize) -> Vec<String> {
         .collect()
 }
 
+/// It lays itself out, and not as a [`super::form`]: the emoji to compare stand in columns, and
+/// they are all in sight or none of them is.
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut VerifyPopup) {
     let state = &app.verify;
     let (title, footer, rows) = match popup_state.kind {

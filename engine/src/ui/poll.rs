@@ -1,4 +1,5 @@
-//! Poll creation/editing form and voting chooser popups.
+//! Poll creation/editing form and voting chooser popups. Their answers are a list that scrolls,
+//! so they lay themselves out.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;

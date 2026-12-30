@@ -3,6 +3,9 @@
 //! [`form_field`] does all there is to do for one: it draws it, takes its clicks and puts the
 //! cursor into it. A click on the label gives the field the focus and leaves the cursor where
 //! it is in the text; a click on the text puts it there.
+//!
+//! What is typed after a mark and not after a label (a search, a filter, the reason in a list of
+//! members) is drawn where it stands: it has the width of its list, and marks of its own.
 
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
