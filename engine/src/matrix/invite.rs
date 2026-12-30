@@ -36,6 +36,7 @@ use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::{Client, HttpError, Room, RoomState};
 use matrix_sdk_base::crypto::{CryptoStoreError, OlmError, SessionRecipientCollectionError};
 
+use super::answer::caught;
 use super::direct::Door;
 use super::invited;
 use super::manage::{explain, failed, room};
@@ -736,6 +737,9 @@ async fn is_in_by_now(room: &Room, user: &UserId, limit: Duration) -> Option<boo
 /// whether that person still had the identity they had `before`, when it was looked at.
 /// `changed`: they are known to have had another one meanwhile. The SDK gets it anew right
 /// before it sends, and leaves it in the store.
+///
+/// They are out by then, and the invitation too, most often: a panic in here must not say that
+/// nobody was invited.
 async fn given(
     room: &Room,
     user: &UserId,
@@ -745,6 +749,15 @@ async fn given(
     if changed {
         return PastShared::Changed;
     }
+    let looking = given_unless_changed(room, user, before);
+    caught("invite::given", PastShared::Unsure, looking).await
+}
+
+async fn given_unless_changed(
+    room: &Room,
+    user: &UserId,
+    before: Option<&IdentityKey>,
+) -> PastShared {
     let given = went_to(&room.client(), user).await;
     if given == PastShared::NoVerifiedDevice {
         return given;

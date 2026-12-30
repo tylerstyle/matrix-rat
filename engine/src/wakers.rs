@@ -9,7 +9,7 @@
 //!   session's end woke them one inside the other until the worker's stack overflowed
 //!   (since 1.7.0). [`next_now`] and [`now`] poll with the task's own waker.
 //!   (1.7.0's typing lag was the same call on the terminal's input, see
-//!   `shell::terminal::TerminalInput`.)
+//!   `shell::terminal::input::TerminalInput`.)
 //! - eyeball's `Subscriber`, behind the SDK's states (the sync's, the room list's,
 //!   recovery's, the verification state, a room's info, the ignore list), keeps a clone
 //!   of the waker on every poll that finds nothing new and lets them go only when the

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use matrix_sdk::config::SyncSettings;
 
+use super::page_failed;
 use crate::matrix::rooms::tests::{
     fake_client_with_cache, live_timelines_of, opened_with, said, wait_for_timeline,
 };
@@ -524,6 +525,7 @@ async fn a_page_asked_for_a_view_no_longer_shown_is_answered_at_once() {
     // given up for one of the view shown now: that one is answered.
     let earlier = crate::matrix::rooms::Paging::spawn(
         timelines.events.clone(),
+        page_failed(1),
         std::future::pending::<MatrixEvent>(),
     );
     let earlier_ended = earlier.task.abort_handle();
@@ -882,6 +884,7 @@ async fn newer_messages_asked_for_a_view_no_longer_shown_are_answered_at_once() 
         opened_with(serde_json::json!({})).await;
     timelines.forward_paginator = Some(crate::matrix::rooms::Paging::spawn(
         timelines.events.clone(),
+        page_failed(1),
         std::future::pending::<MatrixEvent>(),
     ));
     timelines

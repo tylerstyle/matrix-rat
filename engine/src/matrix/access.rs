@@ -17,9 +17,9 @@ use matrix_sdk::{Client, Room, RoomState};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
-use super::manage::{Failed, ManageEvent, RoomJoinRule, failed, room};
+use super::manage::{Failed, RoomJoinRule, failed, room};
 use super::on_server::{self, NoState};
-use super::{MatrixEvent, requests};
+use super::requests;
 use crate::rt;
 use crate::text::{sanitize_line, truncate};
 
@@ -387,23 +387,15 @@ async fn ask(
     futures::join!(listed(room, limit), guests(room, limit))
 }
 
-/// Answers [`super::manage::ManageCmd::Access`].
-pub(super) async fn answer(
-    client: Client,
-    events: crate::matrix::MatrixEventTx,
-    request: u64,
-    room_id: String,
-) {
-    let (listed, guests) = match room(&client, &room_id) {
+/// For [`super::manage::ManageCmd::Access`]: whether the room is listed, and its guest access.
+pub(super) async fn look_up(
+    client: &Client,
+    room_id: &str,
+) -> (Result<bool, String>, Result<RoomGuestAccess, String>) {
+    match room(client, room_id) {
         Ok(room) => ask(&room, ASK_TIMEOUT).await,
         Err(err) => (Err(err.clone()), Err(err)),
-    };
-    let _ = events.send(MatrixEvent::Manage(ManageEvent::Access {
-        request,
-        room_id,
-        listed,
-        guests,
-    }));
+    }
 }
 
 #[cfg(test)]

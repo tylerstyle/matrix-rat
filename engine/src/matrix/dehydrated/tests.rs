@@ -980,9 +980,9 @@ async fn a_device_logged_in_by_a_qr_code_says_on_and_asks_for_the_recovery_key()
 
 /// What `DevicesCmd::ResetRecoveryKey` does.
 async fn new_recovery_key(phone: &Phone, may_lose: bool) -> RecoveryOutcome {
-    let (outcome, rest) =
-        crate::matrix::devices::new_recovery_key(&phone.client, Some(&phone.catcher), may_lose)
-            .await;
+    let made =
+        crate::matrix::devices::new_recovery_key(&phone.client, Some(&phone.catcher), may_lose);
+    let (outcome, rest) = made.await.told();
     if let Some(rest) = rest {
         phone.catcher.finish(rest).await;
     }

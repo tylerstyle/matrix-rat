@@ -15,11 +15,12 @@ use matrix_sdk::ruma::events::room::power_levels::{RoomPowerLevels, UserPowerLev
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedMxcUri, OwnedUserId, UserId};
 use matrix_sdk::sync::{RoomUpdates, State as SyncState};
-use matrix_sdk::{Client, Room, RoomMemberships, RoomState};
+use matrix_sdk::{Client, Room, RoomMemberships, RoomState, SendOutsideWasm};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{Notify, watch};
 
 use super::MatrixEvent;
+use super::answer::answer;
 use super::creators::Made;
 use super::direct::{Door, Unsaid};
 use super::left::LeftRooms;
@@ -918,13 +919,16 @@ impl People {
     pub fn fetch_user_profile(&mut self, request: u64, user_id: String, room_id: Option<String>) {
         self.reap();
         let client = self.client.clone();
-        let events = self.events.clone();
         let own_room_names = self.own_room_names.clone();
         let shared_cooldown = self.shared_cooldown.clone();
         let shared_checks = self.shared_checks.clone();
         let left = self.left.clone();
-        self.tasks
-            .spawn(run_guarded_profile_fetch(request, events, async move {
+        self.tasks.spawn(answer(
+            "people::fetch_user_profile",
+            self.events.clone(),
+            move |result| MatrixEvent::UserProfile { request, result },
+            Err("Could not load that profile.".to_owned()),
+            async move {
                 fetch_user_profile(
                     &client,
                     &left,
@@ -936,61 +940,54 @@ impl People {
                 )
                 .await
                 .map(Box::new)
-            }));
+            },
+        ));
     }
 
     pub fn set_display_name(&mut self, name: Option<String>) {
-        self.reap();
         let client = self.client.clone();
-        let events = self.events.clone();
-        let poke = self.sync_poke.clone();
-        self.tasks.spawn(run_guarded_own_profile_action(
-            "people::set_display_name",
+        self.change_own(
             OwnProfileAction::DisplayName,
             "Could not update your display name.",
-            events,
-            async move {
-                let result = set_display_name(&client, name).await;
-                if result.is_ok() {
-                    poke.notify_one();
-                }
-                result
-            },
-        ));
+            async move { set_display_name(&client, name).await },
+        );
     }
 
     pub fn set_avatar(&mut self, source: Source, metadata: Metadata) {
-        self.reap();
         let client = self.client.clone();
-        let events = self.events.clone();
-        let poke = self.sync_poke.clone();
-        self.tasks.spawn(run_guarded_own_profile_action(
-            "people::set_avatar",
+        self.change_own(
             OwnProfileAction::Avatar,
             "Could not update your profile picture.",
-            events,
-            async move {
-                let result = set_avatar(&client, source, metadata).await;
-                if result.is_ok() {
-                    poke.notify_one();
-                }
-                result
-            },
-        ));
+            async move { set_avatar(&client, source, metadata).await },
+        );
     }
 
     pub fn remove_avatar(&mut self) {
-        self.reap();
         let client = self.client.clone();
-        let events = self.events.clone();
-        let poke = self.sync_poke.clone();
-        self.tasks.spawn(run_guarded_own_profile_action(
-            "people::remove_avatar",
+        self.change_own(
             OwnProfileAction::RemoveAvatar,
             "Could not remove your profile picture.",
-            events,
+            async move { remove_avatar(&client).await },
+        );
+    }
+
+    /// Does `work`, the change `what` of the own profile, and tells what came of it (`panicked`
+    /// after a panic). The profile is looked at again once it is changed.
+    fn change_own(
+        &mut self,
+        what: OwnProfileAction,
+        panicked: &str,
+        work: impl Future<Output = Result<(), String>> + SendOutsideWasm + 'static,
+    ) {
+        self.reap();
+        let poke = self.sync_poke.clone();
+        self.tasks.spawn(answer(
+            "people::change_own",
+            self.events.clone(),
+            move |result| MatrixEvent::OwnProfileResult { what, result },
+            Err(panicked.to_owned()),
             async move {
-                let result = remove_avatar(&client).await;
+                let result = work.await;
                 if result.is_ok() {
                     poke.notify_one();
                 }
@@ -1014,55 +1011,6 @@ impl Drop for People {
         self.sync_task.abort();
         self.tasks.abort_all();
     }
-}
-
-/// Panic-guarded wrapper for `People::fetch_user_profile`.
-async fn run_guarded_profile_fetch(
-    request: u64,
-    events: crate::matrix::MatrixEventTx,
-    work: impl std::future::Future<Output = Result<Box<UserProfile>, String>>,
-) {
-    let events_fail = events.clone();
-    crate::reply_guard::run_or_reply_on_panic(
-        "people::fetch_user_profile",
-        async move {
-            let result = work.await;
-            let _ = events.send(MatrixEvent::UserProfile { request, result });
-        },
-        move || {
-            let _ = events_fail.send(MatrixEvent::UserProfile {
-                request,
-                result: Err("Could not load that profile.".to_owned()),
-            });
-        },
-    )
-    .await;
-}
-
-/// Panic-guarded wrapper for own-profile mutations.
-async fn run_guarded_own_profile_action(
-    label: &'static str,
-    what: OwnProfileAction,
-    panic_error: &'static str,
-    events: crate::matrix::MatrixEventTx,
-    work: impl std::future::Future<Output = Result<(), String>>,
-) {
-    let events_fail = events.clone();
-    let what_fail = what.clone();
-    crate::reply_guard::run_or_reply_on_panic(
-        label,
-        async move {
-            let result = work.await;
-            let _ = events.send(MatrixEvent::OwnProfileResult { what, result });
-        },
-        move || {
-            let _ = events_fail.send(MatrixEvent::OwnProfileResult {
-                what: what_fail,
-                result: Err(panic_error.to_owned()),
-            });
-        },
-    )
-    .await;
 }
 
 /// Reads the live global account profile and current synced per-room display names.
@@ -5212,51 +5160,45 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Panics inside `people` fetch and own-profile mutation tasks
-    /// emit their error replies so User Info and Own Profile modals never wedge busy.
+    /// The window of the own profile waits for the answer to the change it asked for.
     #[tokio::test]
-    async fn panicking_people_tasks_emit_error_fallbacks() {
+    async fn a_change_of_the_own_profile_that_panics_is_answered_as_that_change() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        super::run_guarded_profile_fetch(21, tx.clone(), async {
-            panic!("synthetic profile fetch panic");
-        })
-        .await;
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(MatrixEvent::UserProfile {
-                request: 21,
-                result: Err(_),
-            })
-        ));
-
-        for (label, what, msg) in [
-            (
-                "people::set_display_name",
-                OwnProfileAction::DisplayName,
-                "Could not update your display name.",
-            ),
-            (
-                "people::set_avatar",
-                OwnProfileAction::Avatar,
-                "Could not update your profile picture.",
-            ),
-            (
-                "people::remove_avatar",
-                OwnProfileAction::RemoveAvatar,
-                "Could not remove your profile picture.",
-            ),
+        let mut people = People::start(
+            client,
+            tx,
+            Arc::new(watch::channel(0).0),
+            OwnRoomNames::default(),
+            LeftRooms::default(),
+            Door::default(),
+        );
+        for what in [
+            OwnProfileAction::DisplayName,
+            OwnProfileAction::Avatar,
+            OwnProfileAction::RemoveAvatar,
         ] {
-            super::run_guarded_own_profile_action(label, what.clone(), msg, tx.clone(), async {
-                panic!("synthetic own profile panic");
-            })
-            .await;
-            assert!(matches!(
-                rx.try_recv(),
-                Ok(MatrixEvent::OwnProfileResult {
-                    what: got,
-                    result: Err(_),
-                }) if got == what
-            ));
+            people.change_own(what.clone(), "Could not do that.", async {
+                panic!("a secret name")
+            });
+            let answer = async {
+                loop {
+                    if let MatrixEvent::OwnProfileResult { what, result } = rx.recv().await.unwrap()
+                    {
+                        return (what, result);
+                    }
+                }
+            };
+            let answer = tokio::time::timeout(Duration::from_secs(20), answer).await;
+            assert_eq!(
+                answer.expect("not answered"),
+                (what, Err("Could not do that.".to_owned()))
+            );
         }
+        people.stop();
     }
 }

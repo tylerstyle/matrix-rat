@@ -6,12 +6,9 @@
 use super::timeline_image;
 use super::viewer::PictureKey;
 use crate::app::App;
+use crate::app::search::MAX_DIG;
 use crate::matrix::MatrixCmd;
 use crate::model::{Attachment, ImageInfo, Message};
-
-/// Rounds of loading older history for one viewer dig before pausing, matching
-/// `app/search.rs::MAX_DIG`.
-const MAX_VIEWER_DIG: u8 = 15;
 
 pub(super) const VIEWER_DELETED: &str = "That message was deleted or changed";
 
@@ -720,10 +717,10 @@ impl App {
                 self.show_toast(VIEWER_NO_OLDER);
                 self.dirty = true;
             } else {
-                self.viewer_dig(MAX_VIEWER_DIG, DigDir::Older, false);
+                self.viewer_dig(MAX_DIG, DigDir::Older, false);
             }
         } else if on_unbridged_root && self.viewer_can_paginate_older() {
-            self.viewer_dig(MAX_VIEWER_DIG, DigDir::NewerFromRoot, false);
+            self.viewer_dig(MAX_DIG, DigDir::NewerFromRoot, false);
         } else {
             // Turning around calls off any active older-history dig.
             self.cancel_viewer_dig();

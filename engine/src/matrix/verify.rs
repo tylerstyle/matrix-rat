@@ -46,12 +46,14 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use super::answer::{Listener as _, Missed, afterwards, caught, caught_within};
 use super::crypto_handle::CryptoHandle;
 use super::direct::{Door, Unsaid};
 use super::on_server::{self, NoState};
 use super::own_keys::{self, OwnKeys};
 use super::own_lists::{DirectChats, NotChanged};
 use super::recovery::{NotPublished, publish};
+use super::requests::{self, BOTH_TRIES, MANY_REQUESTS};
 use super::{MatrixEvent, RecoveryStatus, Secret, recovery_status};
 use crate::logsafe::Why;
 use crate::rt::{self, JoinHandle, JoinSet};
@@ -1113,7 +1115,7 @@ impl Verifier {
             {
                 tracing::info!(own, "verification request from an unknown device");
                 let fetched = keys.request_user_identity(sender);
-                match rt::timeout(super::requests::STEP, fetched).await {
+                match rt::timeout(requests::STEP, fetched).await {
                     Ok(Ok(_)) => {}
                     Ok(Err(err)) => tracing::warn!(
                         own,
@@ -1198,9 +1200,10 @@ impl Verifier {
                 let client = self.client.clone();
                 let events = self.events.clone();
                 let refresh = self.refresh.clone();
-                self.spawn(run_guarded_set_up(events, refresh, async move {
-                    set_up_cross_signing(&client, password).await
-                }));
+                self.spawn(async move {
+                    let making = own_identity_there(&client, password);
+                    set_up(events, refresh, making, refresh_own_keys(&client)).await;
+                });
             }
         }
     }
@@ -1352,34 +1355,32 @@ impl Verifier {
     }
 }
 
-/// Panic-guarded wrapper for `VerifyCmd::SetUp`.
-async fn run_guarded_set_up(
+/// Does `making`, which sees to it that the server has an identity of the account, and tells what
+/// came of it. Once it is there, `looking` fetches it before: the app looks at how things stand
+/// when it is told. The status is looked at again in every case.
+async fn set_up(
     events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
-    work: impl std::future::Future<Output = SetUpOutcome>,
+    making: impl Future<Output = SetUpOutcome>,
+    looking: impl Future<Output = ()>,
 ) {
-    let events_fail = events.clone();
-    let refresh_fail = refresh.clone();
-    crate::reply_guard::run_or_reply_on_panic(
-        "verify::set_up",
-        async move {
-            let outcome = work.await;
-            let _ = events.send(MatrixEvent::CrossSigningSetUp(outcome));
-            refresh.notify_one();
-        },
-        move || {
-            let _ = events_fail.send(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Failed(
-                "Setting up verification failed unexpectedly.".to_owned(),
-            )));
-            refresh_fail.notify_one();
-        },
-    )
-    .await;
+    let missed = |missed| {
+        SetUpOutcome::Failed(match missed {
+            Missed::Panicked => "Setting up verification failed unexpectedly.".to_owned(),
+            Missed::Late => requests::unsure("encryption was set up"),
+        })
+    };
+    let outcome = caught_within("verify::set_up", MANY_REQUESTS, missed, making).await;
+    if matches!(outcome, SetUpOutcome::Done) {
+        afterwards("verify::own_keys_again", BOTH_TRIES, looking).await;
+    }
+    events.tell(MatrixEvent::CrossSigningSetUp(outcome));
+    refresh.notify_one();
 }
 
-/// Spawns a verification flow guarded by both `ReplyOnDrop` (clears `finished` even on
-/// abort/cancel) and `run_or_reply_on_panic` (sends a final `Cancelled` stage on panic so
-/// the popup and `Verifier::busy()` never wedge).
+/// Runs the verification `flow_id` in a task of its own. It tells its stages itself; if it
+/// panics before the last one, that it is over is told here. `finished` says so in every case, also
+/// after an abort: with it the next verification may begin ([`Verifier::busy`]).
 fn spawn_guarded_flow(
     flow_id: u64,
     peer: String,
@@ -1387,29 +1388,33 @@ fn spawn_guarded_flow(
     this_device: bool,
     events: crate::matrix::MatrixEventTx,
     finished: Arc<AtomicBool>,
-    work: impl std::future::Future<Output = ()> + SendOutsideWasm + 'static,
+    work: impl Future<Output = ()> + SendOutsideWasm + 'static,
 ) -> JoinHandle<()> {
     let finished_drop = Arc::clone(&finished);
-    let finished_fail = Arc::clone(&finished);
     rt::spawn(async move {
         let _mark_done = crate::reply_guard::ReplyOnDrop::new(move || {
             finished_drop.store(true, Ordering::SeqCst);
         });
-        crate::reply_guard::run_or_reply_on_panic("verify::flow", work, move || {
-            finished_fail.store(true, Ordering::SeqCst);
-            let _ = events.send(MatrixEvent::Verification(VerifyUpdate {
-                flow: flow_id,
-                peer,
-                own,
-                one_device: false,
-                this_device,
-                peer_verified: false,
-                stage: VerifyStage::Cancelled {
-                    reason: "Verification failed unexpectedly.".to_owned(),
-                },
-            }));
-        })
-        .await;
+        let stopped = MatrixEvent::Verification(VerifyUpdate {
+            flow: flow_id,
+            peer,
+            own,
+            one_device: false,
+            this_device,
+            peer_verified: false,
+            stage: VerifyStage::Cancelled {
+                reason: "Verification failed unexpectedly.".to_owned(),
+            },
+        });
+        let whole = async {
+            work.await;
+            true
+        };
+        let ended = caught("verify::flow", false, whole).await;
+        // (`finished` already: the last stage was told, and stays the last one.)
+        if !ended && !finished.swap(true, Ordering::SeqCst) {
+            events.tell(stopped);
+        }
     })
 }
 
@@ -1422,13 +1427,25 @@ impl Drop for Verifier {
     }
 }
 
-/// Creates the account's cross-signing identity unless it has one ([`publish`]). Servers that
-/// follow MSC3967 allow the first upload without a password; others ask for it, or for an
-/// approval on the account's web page.
+/// Sets encryption up as [`VerifyCmd::SetUp`] does.
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(super) async fn set_up_cross_signing(
     client: &Client,
     password: Option<Secret>,
 ) -> SetUpOutcome {
+    let (events, mut told) = crate::matrix::matrix_event_channel();
+    let making = own_identity_there(client, password);
+    set_up(events, Arc::default(), making, refresh_own_keys(client)).await;
+    match told.try_recv() {
+        Ok(MatrixEvent::CrossSigningSetUp(outcome)) => outcome,
+        other => panic!("not told: {other:?}"),
+    }
+}
+
+/// Creates the account's cross-signing identity unless it has one ([`publish`]). Servers that
+/// follow MSC3967 allow the first upload without a password; others ask for it, or for an
+/// approval on the account's web page.
+async fn own_identity_there(client: &Client, password: Option<Secret>) -> SetUpOutcome {
     let failed =
         |err: matrix_sdk::Error| SetUpOutcome::Failed(could_not("set up encryption", &err));
     let Some(user_id) = client.user_id() else {
@@ -1442,20 +1459,14 @@ pub(super) async fn set_up_cross_signing(
     let asked = match there {
         Ok(None) => false,
         Ok(Some(OnServer::Nothing)) => true,
-        Ok(Some(OnServer::Ours)) => {
-            refresh_own_keys(client).await;
-            return SetUpOutcome::Done;
-        }
+        Ok(Some(OnServer::Ours)) => return SetUpOutcome::Done,
         Ok(Some(OnServer::Another)) => {
             return SetUpOutcome::Failed(SET_UP_ELSEWHERE.to_owned());
         }
         Err(err) => return failed(err),
     };
     match publish(client, user_id, password, asked).await {
-        Ok(()) => {
-            refresh_own_keys(client).await;
-            SetUpOutcome::Done
-        }
+        Ok(()) => SetUpOutcome::Done,
         Err(NotPublished::NeedsPassword { rejected }) => SetUpOutcome::NeedsPassword { rejected },
         Err(NotPublished::Web { url }) => SetUpOutcome::Web { url },
         Err(NotPublished::Failed(err)) => failed(err),
@@ -2821,7 +2832,7 @@ async fn identity_of(client: &Client, user_id: &UserId) -> Result<UserIdentity, 
 /// How `user_id` stands to `room`, as the server has it now; `None` if they never had to do
 /// with it.
 async fn membership(room: &Room, user_id: &UserId) -> Result<Option<MembershipState>, Why> {
-    match on_server::member(room, user_id, super::requests::STEP).await {
+    match on_server::member(room, user_id, requests::STEP).await {
         Ok(content) => match content.deserialize() {
             Ok(content) => Ok(Some(content.membership)),
             Err(err) => Err(crate::logsafe::kind(&err)),
@@ -2838,11 +2849,11 @@ async fn membership(room: &Room, user_id: &UserId) -> Result<Option<MembershipSt
 /// and a list fetched in that moment counts as the whole one. The person missing in it could
 /// read nothing sent there, and would be invited a second time, which the server refuses.
 pub(super) async fn know_member(room: &Room, user_id: &UserId, door: &Door) {
-    let known = rt::timeout(super::requests::STEP, async {
+    let known = rt::timeout(requests::STEP, async {
         for pause in KNOW_MEMBER_PAUSES {
             rt::sleep(pause).await;
             room.mark_members_missing();
-            if let Err(unsaid) = door.load_members(room, super::requests::STEP).await {
+            if let Err(unsaid) = door.load_members(room, requests::STEP).await {
                 tracing::warn!(
                     why = %unsaid.why(),
                     "could not fetch the members of a direct chat"
@@ -6191,6 +6202,59 @@ pub(super) mod tests {
         verifier.stop().await;
     }
 
+    /// The browser gives no request up by itself.
+    #[tokio::test(start_paused = true)]
+    async fn setting_encryption_up_is_given_up_when_the_server_never_answers() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let looking = std::future::ready(());
+        let setting_up = super::set_up(tx, Arc::default(), std::future::pending(), looking);
+        tokio::time::timeout(Duration::from_secs(3_600), setting_up)
+            .await
+            .expect("not answered");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Failed(why)))
+                if why.starts_with("It is not known whether encryption was set up")
+        ));
+    }
+
+    /// The server has the identity by then: "could not" would be wrong.
+    #[tokio::test(start_paused = true)]
+    async fn encryption_that_was_set_up_is_told_as_done_whatever_becomes_of_the_look_after_it() {
+        let looks: [futures::future::LocalBoxFuture<'_, ()>; 2] = [
+            Box::pin(std::future::pending()),
+            Box::pin(async { panic!("a secret key") }),
+        ];
+        for looking in looks {
+            let (tx, mut rx) = crate::matrix::matrix_event_channel();
+            let made = std::future::ready(SetUpOutcome::Done);
+            let setting_up = super::set_up(tx, Arc::default(), made, looking);
+            let told = tokio::time::timeout(Duration::from_secs(3_600), setting_up).await;
+            assert!(told.is_ok(), "not answered");
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Done))
+            ));
+            assert!(rx.try_recv().is_err(), "told once");
+        }
+    }
+
+    /// What follows the last stage (waiting for the signing keys) says nothing of the
+    /// verification: one that was told as done is not told as cancelled after that.
+    #[tokio::test]
+    async fn a_verification_that_was_told_as_done_is_not_cancelled_by_a_later_panic() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let last_stage = finished.clone();
+        let work = async move {
+            last_stage.store(true, Ordering::SeqCst);
+            panic!("a secret key");
+        };
+        let task = super::spawn_guarded_flow(7, "@a:x".into(), true, true, tx, finished, work);
+        task.await.expect("caught");
+        assert!(rx.try_recv().is_err(), "told a second end");
+    }
+
     /// A panic inside `VerifyCmd::SetUp` emits `CrossSigningSetUp(Failed)` and
     /// nudges `refresh` so `verify.setting_up` never wedges.
     #[tokio::test]
@@ -6201,10 +6265,9 @@ pub(super) mod tests {
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        super::run_guarded_set_up(tx, Arc::clone(&refresh), async {
-            panic!("synthetic verify set_up panic");
-        })
-        .await;
+        let making = async { panic!("synthetic verify set_up panic") };
+        let looking = std::future::ready(());
+        super::set_up(tx, Arc::clone(&refresh), making, looking).await;
 
         assert!(matches!(
             rx.try_recv(),

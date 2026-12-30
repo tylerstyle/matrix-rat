@@ -12,8 +12,6 @@ use matrix_sdk::Client;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-#[cfg(not(target_family = "wasm"))]
-use super::between_sessions::wait_weak_client_dropped;
 use super::terminal_or_browser::is_browser_write_fenced_any;
 use super::{SYNC_STALL, Worker, fence, outbox, recovery, safety, session, sync_retry};
 #[cfg(not(target_family = "wasm"))]
@@ -91,7 +89,7 @@ impl ActiveClientSlot {
 
     /// Waits up to `timeout` until nobody holds the previous `Client` any more: whether it is so.
     pub async fn wait_until_dropped(&self, timeout: Duration) -> bool {
-        wait_weak_client_dropped(|| self.is_alive(), timeout).await
+        super::between_sessions::wait_weak_client_dropped(|| self.is_alive(), timeout).await
     }
 }
 
@@ -173,7 +171,8 @@ impl MatrixHandle {
     }
 
     /// Whether this handle's write fence is currently armed.
-    pub fn is_write_fenced(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_write_fenced(&self) -> bool {
         self.fenced.load(std::sync::atomic::Ordering::SeqCst)
     }
 
@@ -311,9 +310,9 @@ impl WorkerOptions {
 }
 
 /// Starts the worker on the current tokio runtime using `SecretStoreMode::Auto`, with
-/// `serve`'s options ([`WorkerOptions::agent`]).
-#[allow(dead_code)]
-pub fn spawn(paths: Paths) -> (MatrixHandle, crate::matrix::MatrixEventRx) {
+/// `serve`'s options ([`WorkerOptions::agent`]): for the tests of what the worker does.
+#[cfg(test)]
+pub(crate) fn spawn(paths: Paths) -> (MatrixHandle, crate::matrix::MatrixEventRx) {
     spawn_with(paths, WorkerOptions::agent(SecretStoreMode::Auto))
 }
 

@@ -38,7 +38,7 @@ impl Platform {
     /// Whether a key that is held down is always told from one that is pressed again
     /// ([`crate::input::KeyEventKind::Repeat`]). The browser says so of each `keydown`. Most
     /// terminals say it of none, and the others only if they are asked for more than the app
-    /// asks for (`KeyboardEnhancementFlags` in `shell/terminal.rs`).
+    /// asks for (`KeyboardEnhancementFlags` in `shell/terminal/modes.rs`).
     pub fn tells_held_keys(self) -> bool {
         self.is_browser()
     }
