@@ -2,7 +2,7 @@
 //! or more to it than being asked again: `every_request` goes through all of them.
 
 use super::super::needs::{SELECTED, Seat};
-use super::super::samples::ME;
+use super::super::samples::{ME, ROOM};
 use super::every_request::{another_worker, restart};
 use crate::action::{Action, Pane};
 use crate::app::tests::type_text;
@@ -10,8 +10,12 @@ use crate::details::{EditHistoryState, SourceState};
 use crate::gallery::Walk;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::manage::{Click, Stage};
-use crate::matrix::{DirectoryPage, MatrixCmd, MatrixEvent, PublicRoom, ThreadPage};
+use crate::matrix::{
+    DirectoryPage, ManageCmd, MatrixCmd, MatrixEvent, PastMessages, PublicRoom, SavedCmd,
+    ThreadPage,
+};
 use crate::modal::Modal;
+use crate::saved::SavedItem;
 
 /// Longer than any search waits for the next letter.
 const PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -288,4 +292,70 @@ fn the_doctor_opened_during_a_restart_measures_once_there_is_a_connection() {
         user_id: ME.to_owned(),
     });
     assert_eq!(measures(&mut seat), 1);
+}
+
+/// Which saved messages the worker was asked about since the last call.
+fn saved_asked(seat: &mut Seat) -> Vec<String> {
+    let mut events = Vec::new();
+    while let Ok(command) = seat.commands.try_recv() {
+        if let MatrixCmd::Saved(SavedCmd::Fetch { items, .. }) = command {
+            events.extend(items.into_iter().map(|(_, event)| event));
+        }
+    }
+    events
+}
+
+#[test]
+fn the_texts_of_saved_messages_are_asked_for_again() {
+    let mut seat = Seat::new();
+    let saved = SavedItem {
+        room_id: ROOM.to_owned(),
+        event_id: "$saved:example.org".into(),
+        thread: None,
+        saved_at: 1,
+        remind_at: None,
+        done: false,
+    };
+    seat.app.bookmarks.store.add(saved).unwrap();
+    seat.app.perform(Action::OpenSaved);
+    assert_eq!(saved_asked(&mut seat), ["$saved:example.org"]);
+    restart(&mut seat);
+    assert_eq!(saved_asked(&mut seat), ["$saved:example.org"]);
+
+    // While the worker starts anew it is not asked, for it refuses everything.
+    seat.app.modal = None;
+    seat.app.on_matrix(MatrixEvent::SessionRestarting);
+    seat.app.perform(Action::OpenSaved);
+    seat.app.on_tick();
+    assert!(saved_asked(&mut seat).is_empty());
+    seat.app.on_matrix(MatrixEvent::LoggedIn {
+        user_id: ME.to_owned(),
+    });
+    seat.app.on_tick();
+    assert_eq!(saved_asked(&mut seat), ["$saved:example.org"]);
+}
+
+/// Whether there is something to say about a person before the past of the room goes to them.
+#[test]
+fn a_person_to_invite_is_asked_about_again() {
+    let mut seat = Seat::new();
+    let people = |seat: &mut Seat| {
+        let mut asked = Vec::new();
+        while let Ok(command) = seat.commands.try_recv() {
+            if let MatrixCmd::Manage(ManageCmd::CheckPerson { user_id, .. }) = command {
+                asked.push(user_id);
+            }
+        }
+        asked
+    };
+    seat.app.perform(Action::InviteUser);
+    let Some(Modal::New(popup)) = &mut seat.app.modal else {
+        panic!("no invitation");
+    };
+    popup.past = Some(PastMessages::Shareable);
+    type_text(&mut seat.app, "@bob:example.org");
+    wait(&mut seat);
+    assert_eq!(people(&mut seat), ["@bob:example.org"]);
+    restart(&mut seat);
+    assert_eq!(people(&mut seat), ["@bob:example.org"]);
 }

@@ -292,6 +292,7 @@ impl App {
                 Modal::New(popup) => {
                     popup.stop_waiting();
                     popup.past_asked = None;
+                    popup.stop_checking();
                 }
                 Modal::RoomInfo(popup) => {
                     popup.busy = None;
@@ -346,6 +347,8 @@ impl App {
                 }
                 Modal::Details(popup) => popup.stop_waiting(),
                 Modal::Threads(popup) => popup.stop_waiting(),
+                // (The next tick asks for what is in view.)
+                Modal::Saved(popup) => popup.asked.clear(),
                 Modal::GlobalSearch(search) => search.stop_waiting(),
                 Modal::Stickers(popup) => {
                     popup.loading = false;
@@ -398,7 +401,6 @@ impl App {
                 | Modal::Identities(_)
                 | Modal::Doctor(_)
                 | Modal::CrashNote(_)
-                | Modal::Saved(_)
                 | Modal::Gallery(_)
                 | Modal::Toast(_) => {}
             }
@@ -460,6 +462,7 @@ impl App {
                 self.ask_preview_again();
                 self.search_again();
                 self.ask_past_messages();
+                self.check_person();
             }
             Some(Modal::Doctor(_)) => self.measure_again(),
             Some(Modal::GlobalSearch(_)) => self.search_messages_again(),

@@ -331,10 +331,11 @@ impl App {
             }
             return;
         }
-        // Before the session is up there is nobody to ask, and before the rooms are
-        // known the worker could not tell a room that was left from one that has not
-        // come yet; the tick asks again.
-        if self.user_id.is_none() || self.logged_out || !self.rooms_received {
+        // Before the session is up, and while the worker starts anew, there is nobody to
+        // ask, and before the rooms are known the worker could not tell a room that was
+        // left from one that has not come yet; the tick asks again.
+        if self.user_id.is_none() || self.logged_out || !self.rooms_received || !self.worker_live()
+        {
             return;
         }
         let keys: Vec<(String, String)> = wanted
