@@ -80,6 +80,7 @@ mod relogin;
 mod requests;
 mod room_list;
 mod room_list_previews;
+mod room_queue;
 mod rooms;
 mod safety;
 mod saved;
@@ -242,7 +243,9 @@ pub use protocol::{
     DateJumpError, DetachedTimeline, MatrixCmd, MatrixEvent, RecoveryStatus, Retried, RoomCategory,
     RoomSummary, Secret, SyncStatus, SyncTrouble, UserMatch,
 };
-use room_list::{RoomsDue, SpacesSummarizer, read_for_the_list, room_list_entries, summarize};
+use room_list::{
+    Came, RoomsDue, SpacesSummarizer, read_for_the_list, room_list_entries, summarize,
+};
 use room_list_previews::Previews;
 pub use sync_start_stop::SYNC_STALL;
 use sync_start_stop::{
@@ -1757,7 +1760,10 @@ impl Worker {
                         }
                     }
                     () = rooms_now => {
-                        rooms_due.made();
+                        // What the look changes at once is in the list that is made next.
+                        if rooms_due.made(crate::time::Instant::now()) && !first_room.holds() {
+                            let _ = read_for_the_list(client, &rooms, left, &ignored, &mut own_members, &mut previews, &mut names);
+                        }
                         self.emit(MatrixEvent::Rooms(
                             summarize(&rooms, &previews, &names, &ignored, left, &notification_settings, &own_members).await,
                         ));
@@ -1807,30 +1813,30 @@ impl Worker {
                     // Keys came in from a file: what is on screen may be readable now.
                     () = devices.next_imported() => timelines.retry_decryption().await,
                     Some(diffs) = entries.next() => {
-                        for diff in diffs {
-                            diff.apply(&mut rooms);
-                        }
+                        let now = crate::time::Instant::now();
+                        rooms_due.apply(now, diffs, &mut rooms, |room| own_members.changed(room, left));
                         // Batches that came meanwhile are taken in with it: the members and
                         // the previews are seen to once for them all.
                         // Asked with the task's own waker (`wakers::next_now` says why).
                         while let Some(Some(diffs)) =
                             crate::wakers::next_now(std::pin::Pin::new(&mut entries)).await
                         {
-                            for diff in diffs {
-                                diff.apply(&mut rooms);
-                            }
+                            rooms_due.apply(now, diffs, &mut rooms, |room| own_members.changed(room, left));
                         }
                         // Emit the first room list right away from in-memory metadata so
                         // startup never blocks on per-room store reads (`OwnMembers` or
                         // `Previews` profile loads).
-                        if rooms_due.rooms_came(crate::time::Instant::now()) {
-                            rooms_due.made();
+                        let came = rooms_due.rooms_came(now);
+                        if came == Came::First {
+                            // (The look follows below.)
+                            let _ = rooms_due.made(now);
                             self.emit(MatrixEvent::Rooms(
                                 summarize(&rooms, &previews, &names, &ignored, left, &notification_settings, &own_members).await,
                             ));
                             first_room.listed(crate::time::Instant::now());
                         }
-                        if !first_room.holds() && read_for_the_list(client, &rooms, left, &ignored, &mut own_members, &mut previews, &mut names) {
+                        // While many rooms come in this waits for the list (`RoomsDue`).
+                        if came != Came::Later && !first_room.holds() && read_for_the_list(client, &rooms, left, &ignored, &mut own_members, &mut previews, &mut names) {
                             rooms_due.soon(crate::time::Instant::now());
                         }
                         notices.arm();
@@ -1847,9 +1853,10 @@ impl Worker {
                         rooms_due.soon(crate::time::Instant::now());
                     }
                     recount = own_members.finished(), if !first_room.holds() => {
-                        let more = own_members.ensure(&rooms, left);
+                        let more = own_members.go_on(left);
                         // With our membership came everybody's: a room may be called after them.
-                        names.look(names::still_there(&rooms, left), true);
+                        names.told(own_members.whose_members_came());
+                        names.go_on(client, left);
                         // Our membership in a room with unread messages came: what came
                         // before it is counted now (see `OwnMembers::compute_late_counts`).
                         if recount || more {
@@ -1861,11 +1868,11 @@ impl Worker {
                     told = Box::pin(late_members.saved()) => {
                         names.told(told);
                         if !first_room.holds() {
-                            names.look(names::still_there(&rooms, left), false);
+                            names.go_on(client, left);
                         }
                     }
                     named = names.finished() => {
-                        names.look(names::still_there(&rooms, left), false);
+                        names.go_on(client, left);
                         if named {
                             rooms_due.soon(crate::time::Instant::now());
                         }
