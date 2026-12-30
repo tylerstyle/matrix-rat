@@ -183,6 +183,11 @@ impl App {
         self.replaced.drafts.get(room_id).map(String::as_str)
     }
 
+    /// The rooms that left the list so, whose draft is here: it may be empty.
+    pub(super) fn left_out_drafts(&self) -> impl Iterator<Item = &String> {
+        self.replaced.drafts.keys()
+    }
+
     pub(super) fn left_out_draft_mut(&mut self, room_id: &str) -> Option<&mut String> {
         self.replaced.drafts.get_mut(room_id)
     }
