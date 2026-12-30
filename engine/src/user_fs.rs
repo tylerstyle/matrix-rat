@@ -2027,6 +2027,8 @@ pub(crate) mod tests {
     async fn the_next_file_hears_that_the_disk_hangs_as_soon_as_that_is_clear() {
         let mut runner = WorkerFsRunner::new(3);
         runner.given_up_wait = Duration::from_secs(60);
+        // (Whatever is mounted where this runs.)
+        lock_or_recover(&runner.state).mounts_override = Some(Vec::new());
         let runner = Arc::new(runner);
         let (let_go, held) = std::sync::mpsc::channel::<()>();
         let bounds = ReadBounds {
