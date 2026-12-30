@@ -6,6 +6,7 @@
 use super::details::NotifyLevel;
 use super::{Failed, STEPS, UPGRADE_TIMEOUT, VIA_MAX, failed, leaving, room};
 use crate::matrix::direct::Door;
+use crate::matrix::invited;
 use crate::matrix::own_lists::DirectChats;
 use crate::matrix::requests::{self, STEP};
 use crate::rt;
@@ -95,6 +96,9 @@ pub(in crate::matrix) async fn join(
         .is_some_and(|room| room.state() == RoomState::Joined && !left.gone(&room))
     {
         return Ok(room_id.to_string());
+    }
+    if let Some(room) = client.get_room(&room_id) {
+        invited::readable(&room, invited::PATIENCE).await;
     }
     let before = client.get_room(&room_id).map(|room| room.state());
     // By its id: the address has been looked up once already.

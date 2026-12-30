@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 use super::tests::{invite, say};
 use super::*;
 use crate::matrix::identity::tests::new_identity;
+use crate::matrix::invited;
 use crate::matrix::manage::{Change, ManageCmd, ManageEvent, RoomJoinRule};
 use crate::matrix::verify::tests::{first_device, new_account, plain_login, wait_for};
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle};
@@ -97,12 +98,17 @@ async fn reads(timeline: &Timeline, wanted: &str) -> bool {
     .await
 }
 
-/// Accepts the invitation to the room once the sync tells of it.
+/// Accepts the invitation to the room once it says who it is from.
+///
+/// The SDK has the room among the invitations a moment before it has saved what is in the one to this
+/// room. Whoever accepts it in between never gets the keys to past messages: they are taken from
+/// whoever invited, and that is looked up only then. (In the app somebody has to read it first.)
 async fn accept(client: &Client, room_id: &RoomId) {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(room) = client.get_room(room_id)
                 && room.state() == RoomState::Invited
+                && invited::read_one(&room).await.is_some()
             {
                 let joined = join(&room, &DirectChats::default()).await;
                 assert!(matches!(joined, Ok(Ok(()))));
