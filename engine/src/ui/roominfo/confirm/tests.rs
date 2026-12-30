@@ -1,66 +1,10 @@
 use std::collections::BTreeMap;
 
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
-use ratatui::layout::Rect;
-
-use crate::app::App;
 use crate::lineedit::LineEdit;
-use crate::manage::{Click, InfoPopup, OnTop, SettingSubview};
-use crate::modal::Modal;
-use crate::platform::Platform;
+use crate::manage::{Click, SettingSubview};
 use crate::ui::hit::{HitId, InputTarget};
 use crate::ui::roominfo::hit;
-use crate::ui::roominfo::tests::full_settings_details;
-
-/// The app with a page of the room's settings, on a phone with its key bar or in a terminal.
-/// `busy` is what is being done.
-fn app_with(page: SettingSubview, phone: bool, busy: Option<&'static str>) -> App {
-    let mut app = App::demo();
-    if phone {
-        app.set_platform(Platform::Browser);
-        app.set_key_bar(true);
-    }
-    let room = app.rooms[app.active].clone();
-    let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
-    info.details = Some(full_settings_details());
-    info.busy = busy;
-    info.on_top = OnTop::Page(page);
-    app.modal = Some(Modal::RoomInfo(Box::new(info)));
-    app
-}
-
-/// What the window says on a screen of this size, as one line, and the place inside its frame.
-/// `None` where the screen has no room for a window.
-fn said(app: &mut App, (width, height): (u16, u16)) -> Option<(String, Rect)> {
-    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
-    // The page lies on the window of the room's info. (The key bar of a phone has ground of its
-    // own, but never the five rows of the lowest window.)
-    let window = |pair: &[(Rect, HitId)]| match pair {
-        [(_, HitId::Backdrop), (window, HitId::Overlay)] => (window.height >= 5).then_some(*window),
-        _ => None,
-    };
-    let window = app.hits.entries().windows(2).rev().find_map(window)?;
-    let inside = Rect::new(
-        window.x + 2,
-        window.y + 1,
-        window.width - 4,
-        window.height - 2,
-    );
-    let buffer = terminal.backend().buffer();
-    let text: String = inside
-        .rows()
-        .map(|row| {
-            let row: String = row.positions().map(|at| buffer[at].symbol()).collect();
-            row + " "
-        })
-        .collect();
-    Some((
-        text.split_whitespace().collect::<Vec<_>>().join(" "),
-        inside,
-    ))
-}
+use crate::ui::roominfo::tests::{info_of, setting_page, shown};
 
 /// The one thing to know before it is done. Only a window of three lines lacks it while it has
 /// something else to tell: the others are the field and the buttons.
@@ -80,13 +24,14 @@ fn that_encryption_cannot_be_undone_is_said_whole_in_every_window() {
                 focus: 0,
                 error: error.map(str::to_owned),
             };
-            let mut app = app_with(page, phone, busy);
+            let mut app = setting_page(page, phone, busy);
             let mut drawn = 0;
             for size in widths.flat_map(|width| (7..=24).map(move |height| (width, height))) {
-                let Some((words, inside)) = said(&mut app, size) else {
+                let Some(shown) = shown(&mut app, size) else {
                     assert!(phone, "no window on {size:?}");
                     continue;
                 };
+                let (words, inside) = (shown.words, shown.inside);
                 drawn += 1;
                 let news = error.or(busy);
                 let no_room = news.is_some() && inside.height == 3;
@@ -107,7 +52,6 @@ fn that_encryption_cannot_be_undone_is_said_whole_in_every_window() {
                     "what is being done",
                     busy.is_none_or(|busy| words.contains(busy)),
                 );
-                // Both buttons whole, beside each other.
                 must(
                     "a button",
                     words.contains(" [Turn ") && words.contains("on] ["),
@@ -144,7 +88,7 @@ fn that_encryption_cannot_be_undone_is_said_whole_in_every_window() {
 }
 
 /// Of a long text there is a line in every window, also in one of three lines: the others are the
-/// buttons and the hint.
+/// buttons and the hint, or what is told in its place.
 #[test]
 fn something_of_what_is_asked_can_be_read_in_every_window() {
     let upgrade = |error: Option<&str>| SettingSubview::UpgradeConfirm {
@@ -157,25 +101,40 @@ fn something_of_what_is_asked_can_be_read_in_every_window() {
         scroll: 0,
     };
     let mut wrong = Vec::new();
-    for (page, busy, go) in [
-        (upgrade(None), None, "[Upgrade"),
-        (upgrade(None), Some("Upgrading…"), "[Upgrade"),
-        (upgrade(Some("The homeserver said no.")), None, "[Upgrade"),
-        (list(), None, "[List"),
-        (list(), Some("Saving…"), "[List"),
+    for (page, space, busy, error, go) in [
+        (upgrade(None), false, None, None, "[Upgrade"),
+        (upgrade(None), false, Some("Upgrading…"), None, "[Upgrade"),
+        (upgrade(Some("It said no.")), false, None, None, "[Upgrade"),
+        (upgrade(None), false, None, Some("It said no."), "[Upgrade"),
+        (list(), false, None, None, "[List"),
+        (list(), false, Some("Saving…"), None, "[List"),
+        (list(), true, None, None, "[List"),
+        (list(), true, Some("Saving…"), None, "[List"),
+        (list(), true, None, Some("It said no."), "[List"),
     ] {
+        let news = match &page {
+            SettingSubview::UpgradeConfirm { error, .. } => error.clone(),
+            _ => None,
+        };
+        let news = news.or(error.or(busy).map(str::to_owned));
         for phone in [false, true] {
-            let mut app = app_with(page.clone(), phone, busy);
+            let mut app = setting_page(page.clone(), phone, busy);
+            let info = info_of(&mut app);
+            info.space = space;
+            info.error = error.map(str::to_owned);
             for size in (22..=60).flat_map(|width| (7..=24).map(move |height| (width, height))) {
-                let Some((words, _)) = said(&mut app, size) else {
+                let Some(shown) = shown(&mut app, size) else {
                     assert!(phone, "no window on {size:?}");
                     continue;
                 };
-                let buttons = [format!("{go}] ["), format!("{go} room] [")];
-                let whole = buttons.iter().any(|buttons| words.contains(buttons));
+                let words = shown.words;
+                let what = if space { " space]" } else { " room]" };
+                let whole =
+                    words.contains(&format!("{go}]")) || words.contains(&(go.to_owned() + what));
                 let way_out = words.contains("[Cancel]") || words.contains("[Back]");
-                if !(words.starts_with("This makes") && whole && way_out) {
-                    wrong.push(format!("{size:?}, phone {phone}, {busy:?}: {words}"));
+                let told = news.as_ref().is_none_or(|news| words.contains(news));
+                if !(words.starts_with("This makes") && whole && way_out && told) {
+                    wrong.push(format!("{size:?}, phone {phone}, {news:?}: {words}"));
                 }
             }
         }
