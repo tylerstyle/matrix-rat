@@ -7568,7 +7568,7 @@ fn emoji_popup_size_and_category_bar_table_tests() {
     ];
     for ((w, h), touch, expected) in cases {
         assert_eq!(
-            super::modal::emoji_popup_size(Rect::new(0, 0, w, h), touch),
+            super::emoji::emoji_popup_size(Rect::new(0, 0, w, h), touch),
             expected,
             "size {w}x{h} touch={touch}"
         );
@@ -7589,7 +7589,7 @@ fn emoji_popup_size_and_category_bar_table_tests() {
     ] {
         for &active in cats {
             let (left, right, pills) =
-                super::modal::category_bar_layout(cats, active, width, touch);
+                super::emoji::category_bar_layout(cats, active, width, touch);
             assert!(
                 pills.iter().any(|(c, _, _)| *c == active),
                 "active {active:?} missing at width={width} touch={touch}"
@@ -7753,12 +7753,12 @@ fn emoji_picker_big_screen_cap_and_category_labels() {
             // All 11 category tabs (Recent, Custom, 9 Unicode groups) plus every active
             // category label (including the longest "Smileys & Emotion") must fit.
             let (outer_w, _) =
-                super::modal::emoji_popup_size(Rect::new(0, 0, w, h), false).unwrap();
+                super::emoji::emoji_popup_size(Rect::new(0, 0, w, h), false).unwrap();
             let inner_w = outer_w - 4;
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             for &cat in &EmojiCategory::ALL {
                 let (left, right, pills) =
-                    super::modal::category_bar_layout(&EmojiCategory::ALL, cat, inner_w, false);
+                    super::emoji::category_bar_layout(&EmojiCategory::ALL, cat, inner_w, false);
                 assert!(
                     !left && !right && pills.len() == EmojiCategory::ALL.len(),
                     "category bar overflowed at inner_w={inner_w} for {cat:?}: left={left} right={right} pills={}",
@@ -7795,11 +7795,11 @@ fn emoji_picker_big_screen_cap_and_category_labels() {
 
     // 80x24 desktop and 41x23 phone touch keep their compact sizes unchanged.
     assert_eq!(
-        super::modal::emoji_popup_size(Rect::new(0, 0, 80, 24), false),
+        super::emoji::emoji_popup_size(Rect::new(0, 0, 80, 24), false),
         Some((48, 15))
     );
     assert_eq!(
-        super::modal::emoji_popup_size(Rect::new(0, 0, 41, 23), true),
+        super::emoji::emoji_popup_size(Rect::new(0, 0, 41, 23), true),
         Some((39, 22))
     );
 }
