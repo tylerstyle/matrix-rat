@@ -19,7 +19,8 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::elsewhere::Elsewhere;
-use super::{CryptoHandle, Incoming, is_fresh, is_step};
+use super::{Incoming, is_fresh, is_step};
+use crate::matrix::crypto_handle::CryptoHandle;
 
 /// How many messages wait for their key at most; the oldest go first.
 const AT_MOST: usize = 64;
