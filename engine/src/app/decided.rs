@@ -1,7 +1,8 @@
 //! What only a person can decide about an action: whether it belongs into a menu, and whether both
-//! apps can do it. Nothing in the code shows that either was forgotten. So every action of the
-//! table stands on one side or the other here, and a new one stands on neither until somebody has
-//! decided.
+//! apps can do it. Nothing in the code shows that either was forgotten. So every action that a key
+//! can be bound to stands on one side or the other here, and a new one stands on neither until
+//! somebody has decided. (The others, below them in the table, have no name in the config. They
+//! are what a button, a row of the settings or a line of the palette does, and come from there.)
 //!
 //! Steps are left out, as from the palette ([`InPalette::Never`]): a key takes one, no entry does.
 
@@ -50,14 +51,19 @@ fn asked() -> impl Iterator<Item = &'static ActionSpec> {
     ACTIONS.iter().filter(move |spec| !step(spec))
 }
 
-/// The names of a list, of which each has to be an action's that is asked about.
+/// The names of a list, of which each has to be an action's that is asked about, and stands there
+/// once.
 fn names(list: &'static str) -> BTreeSet<&'static str> {
-    let names: BTreeSet<_> = list.split_whitespace().collect();
-    for name in &names {
-        let there = asked().any(|spec| spec.name == *name);
+    let mut names = BTreeSet::new();
+    for name in list.split_whitespace() {
+        let there = asked().any(|spec| spec.name == name);
         assert!(
             there,
             "engine/src/app/decided.rs: take {name} out of the list"
+        );
+        assert!(
+            names.insert(name),
+            "engine/src/app/decided.rs: {name} stands in the list twice"
         );
     }
     names

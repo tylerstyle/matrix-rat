@@ -48,7 +48,9 @@ The example is `Action::Doctor`, which opens "What the app found here".
   there finds it by each of its words.
 - `app/decided.rs`: whether it belongs into the menu of a message, a room or the composer
   (`menu/entries.rs`), and whether both apps can do it (`platform.rs`). A command that is in no menu, or
-  that both apps offer, is named there: so somebody has decided it.
+  that both apps offer, is named there: so somebody has decided it. It asks about all that a key can be
+  bound to, except steps such as "the next message". Where only one app can do something that has no key
+  (the second half of the table), nobody asks for its line in `platform.rs`.
 - `app/once/steps.rs`: whether its row is right about a held key. What goes one step farther with every
   press goes on while the key is held, and nothing else does.
 - `pages.rs`: its line in `docs/KEYS.md`.
@@ -125,17 +127,17 @@ know a new one as soon as it is there:
 
 | Test | What it asks for |
 |---|---|
-| `app/lists/tests/every_window.rs` | for a list: `open_place` in `app/lists.rs` (or an arm of its own in `App::move_in_list`), so that its keys and the wheel move it, a line in `TABLE` in `app/lists/tests.rs`, and one in `LISTS` in `ui/rows_in_view.rs`. For a text: `App::modal_text`, so that the wheel scrolls it. |
+| `app/lists/tests/every_window.rs` | for a list: `open_place` in `app/lists.rs` (or an arm of its own in `App::move_in_list`), so that its keys and the wheel move it, a line in `TABLE` in `app/lists/tests.rs`, and one in `LISTS` in `ui/rows_in_view.rs` if it is in `open_place`. For a text: `App::modal_text`, so that the wheel scrolls it. |
 | `app/once/tests/every_window.rs` | `shows_a_text` in `app/once.rs`, if letters scroll it: a held `j` goes on. `deletes_a_row` there, if Del takes a row away: a held Del takes one. |
-| `app/worker_restart/every_request.rs` | `App::resume_after_restart`, if it asks the worker for something as it opens, and `App::clear_in_flight_for_restart` for what it waits for |
+| `app/worker_restart/open_window.rs` | for what it asks the worker as it opens, at its last row or for what is typed into it: `App::resume_after_restart`, which asks again once another worker is there, and `App::clear_in_flight_for_restart` for what it waits for. The test opens it during a restart too, so ask only where `App::worker_live` says that somebody can answer. |
 | `app/text_field/tests/every_window.rs` | a case for each of its text fields in `cases` in `app/text_field/tests/cases.rs`, which the tests type, paste and click into |
 
 **With a question** ("Press again"), its kind is an `About` in `app/question.rs`. The compiler asks
-there which window it `stands_in`, and in `app/again/every_kind.rs` how it comes to be asked. The tests
-there ask for the rest: that the question is still there once it has been drawn
-(`App::question_is_shown`), that the key that asked it does not answer it too while it is held (none
-does that is asked by `App::pressed`), and that its words fit into the window (`question_words` in
-`ui/asked.rs`).
+there which window it `stands_in`, and in `app/again/every_kind.rs` for a name. The tests there ask for
+the rest: how it comes to be asked (`everything_that_asks` in `app/again/everywhere.rs`), that the
+question is still there once it has been drawn (`App::question_is_shown`), that the key that asked it
+does not answer it too while it is held (none does that is asked by `App::pressed`), and that its words
+fit into the window (`question_words` in `ui/asked.rs`).
 
 ## Say something in the status line
 
@@ -162,7 +164,7 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 | `group`, `kind`, `label` and `hint_for` in `modal/settings.rs` | its group in the menu, its kind (`SettingKind`: a switch, a choice, a text and others), its name and its hint |
 | `App::setting_value` | what its row shows |
 | `App::change_setting` | how it changes. Save it there with `save_setting`. |
-| `App::reset_session` | that it stays when the session ends, as every setting of the device does |
+| `App::reset_session` | that the field of `App` stays when the session ends, as every setting of the device does: it names all fields, and this one with a `_` |
 
 **The tests ask:**
 
@@ -179,12 +181,14 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 The example is `matrix/keywords.rs`. A subject with several messages has enums of its own, as this one
 has `KeywordsCmd` and `KeywordsEvent`, and is one variant of `MatrixCmd` and of `MatrixEvent`. A further
 message for a subject that is there needs less: its `Debug` and its arm in the subject's `handle`, its
-arm in `app/<subject>.rs`, and a sample in `app/samples.rs`. What follows is for a new variant of the
+arm in `app/<subject>.rs`, a sample in `app/samples.rs`, and a word on whether it is heard without a
+session (`app/late_news.rs`, below). What follows is for a new variant of the
 big two.
 
 **You write:**
 
-1. `matrix/mod.rs`: the variants of `MatrixCmd` and `MatrixEvent`.
+1. The variants of `MatrixCmd` (`matrix/protocol/commands.rs`) and `MatrixEvent`
+   (`matrix/protocol/events.rs`).
 2. `matrix/<subject>.rs`: the work. **Keep the arm in the worker's loop small:** a request runs in a
    task of its own (`rt::spawn`), or the loop stands still for as long as the server takes. Every
    request ends with one answer, also when it fails, panics or takes too long: start it by a function
@@ -210,7 +214,7 @@ Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUN
 | Where | What you decide |
 |---|---|
 | `shown` in `matrix/protocol/events.rs` | what `Debug` and the logs may say of it |
-| `App::on_matrix` | which function takes it in |
+| `App::on_matrix_event` in `app/matrix_events.rs` | which function takes it in |
 | `snapshot_of` in `shell/held_events.rs` | whether a newer one replaces it while it waits |
 | `on_event` in `agent/serve/hub.rs` | whether `serve` cares |
 
@@ -224,7 +228,9 @@ Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUN
   say.
 - `app/worker_restart/every_request.rs`: `App::clear_in_flight_for_restart`, for a field of `App` that
   waits for the answer. After a restart of the worker the answer never comes, and what waits for it
-  waits for good. The test asks for everything twice, with a restart between.
+  waits for good. The test asks for everything twice, with a restart between, and once more where the
+  first time was during a restart.
 - `app/late_news.rs`: whether the app has to hear the event although no session is there
-  (`App::heard_while_logged_out`). Every other one is dropped then. That is right for most; name such a
-  one in `late` there.
+  (`App::heard_while_logged_out`). Every other one is dropped then. That is right for most; add such a
+  one to `by_hand` there. An event of a subject that has enums of its own is asked about too: its name
+  goes to `OF_THE_SESSION`.

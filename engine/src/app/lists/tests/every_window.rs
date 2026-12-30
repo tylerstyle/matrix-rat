@@ -56,12 +56,12 @@ fn every_window_that_lists_something_is_in_the_tables_of_the_tests() {
     none(&wrong);
 }
 
-/// The rows within the frame of the window, without the column of a scroll bar.
+/// The rows within the frame of the window, without the column of a scroll bar. Those of the whole
+/// screen where it has no frame.
 fn rows(seat: &mut Seat) -> Vec<Vec<Cell>> {
     let screen = seat.screen();
-    let Some(window) = seat.app.hits.last_rect_of(HitId::Overlay) else {
-        return Vec::new();
-    };
+    let window = seat.app.hits.last_rect_of(HitId::Overlay);
+    let window = window.unwrap_or(screen.area);
     let within = Rect::new(
         window.x + 1,
         window.y + 1,
@@ -72,13 +72,21 @@ fn rows(seat: &mut Seat) -> Vec<Vec<Cell>> {
     within.rows().map(row).collect()
 }
 
-/// Whether all that changed went up by one row. (In a list the highlight is on another row, too.)
-fn went_up(before: &[Vec<Cell>], after: &[Vec<Cell>]) -> bool {
-    let rows = before.len().min(after.len());
-    let changed: Vec<usize> = (0..rows).filter(|at| before[*at] != after[*at]).collect();
-    changed.split_last().is_some_and(|(_, others)| {
-        others.len() >= 2 && others.iter().all(|at| after[*at] == before[*at + 1])
-    })
+/// Whether Down and Up scroll a text here: all that changes with Down goes up by one row, and Up
+/// brings back what was there. (In a list the highlight goes along, and a line that made way for
+/// others does not come back.)
+fn keys_scroll(seat: &mut Seat) -> bool {
+    let before = rows(seat);
+    press(seat, &[DOWN]);
+    let after = rows(seat);
+    press(seat, &[UP]);
+    let changed: Vec<usize> = (0..before.len().min(after.len()))
+        .filter(|at| before[*at] != after[*at])
+        .collect();
+    let up = changed.split_last().is_some_and(|(_, others)| {
+        !others.is_empty() && others.iter().all(|at| after[*at] == before[*at + 1])
+    });
+    up && rows(seat) == before
 }
 
 /// Also one that has only a few lines in the inventory, where nothing scrolls.
@@ -117,15 +125,14 @@ fn the_wheel_scrolls_every_text_that_the_keys_scroll() {
                 seat.resize(height);
                 seat
             };
-            let before = rows(&mut open());
-            let mut seat = open();
-            press(&mut seat, &[DOWN]);
-            if !went_up(&before, &rows(&mut seat)) {
+            if !keys_scroll(&mut open()) {
                 continue;
             }
             scrolled.insert(fixture.name);
             let mut seat = open();
-            let at = seat.app.hits.last_rect_of(HitId::Overlay).unwrap();
+            let before = rows(&mut seat);
+            let at = seat.app.hits.last_rect_of(HitId::Overlay);
+            let at = at.unwrap_or(seat.screen().area);
             seat.app.on_event(InputEvent::Scroll {
                 column: at.x + at.width / 2,
                 row: at.y + at.height / 2,
