@@ -67,17 +67,31 @@ impl App {
     /// After a restart of the worker: the rooms of a server's list, or the people, that the one
     /// before it was looking for.
     pub(in crate::app) fn search_again(&mut self) {
-        let Some(Modal::New(popup)) = &self.modal else {
+        let Some(Modal::New(popup)) = &mut self.modal else {
             return;
         };
         // (Only the worker that brought the first page can bring the next one.)
         let rooms = popup.dir_searching || popup.dir_loading_more || popup.dir_has_more;
         let people = popup.user_searching;
-        if rooms {
+        if rooms && popup.stage == Stage::Browse {
             self.start_dir_search();
+        } else if rooms {
+            // Behind the preview of one of the rooms: asked for as that closes.
+            popup.clear_dir_search();
         }
         if people {
             self.user_search_debounce = Some(Instant::now());
+        }
+    }
+
+    /// From the preview of a room back to the list in which it was found.
+    pub(super) fn back_to_browse(&mut self) {
+        let Some(Modal::New(popup)) = &mut self.modal else {
+            return;
+        };
+        popup.go(Stage::Browse);
+        if popup.dir_search_gen.is_none() {
+            self.start_dir_search();
         }
     }
 
@@ -864,9 +878,7 @@ impl App {
                     Some(Modal::New(popup)) if popup.stage == Stage::Preview && popup.preview_from_browse
                 );
                 if from_browse {
-                    if let Some(Modal::New(popup)) = &mut self.modal {
-                        popup.go(Stage::Browse);
-                    }
+                    self.back_to_browse();
                 } else {
                     self.close_manage();
                 }

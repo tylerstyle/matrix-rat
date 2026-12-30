@@ -7,6 +7,7 @@ use crate::action::{Action, Pane};
 use crate::app::tests::type_text;
 use crate::details::{EditHistoryState, SourceState};
 use crate::gallery::Walk;
+use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::manage::{Click, Stage};
 use crate::matrix::{DirectoryPage, MatrixCmd, MatrixEvent, PublicRoom, ThreadPage};
 use crate::modal::Modal;
@@ -26,6 +27,13 @@ fn searched(seat: &mut Seat) -> Vec<String> {
         }
     }
     words
+}
+
+fn press(seat: &mut Seat, code: KeyCode) {
+    seat.clock.pass(PAUSE);
+    seat.seen();
+    let key = KeyEvent::new(code, KeyModifiers::NONE);
+    seat.app.on_event(InputEvent::Key(key));
 }
 
 /// Time for a search to begin.
@@ -127,14 +135,16 @@ fn the_people_that_were_looked_for_are_looked_for_again() {
     assert_eq!(searched(&mut seat), ["bo"]);
 }
 
-/// Only the worker that brought the first rooms of a server's list can bring the next ones.
-#[test]
-fn a_list_of_rooms_that_goes_on_is_asked_for_again() {
-    let mut seat = Seat::new();
-    let browse = Action::Manage(Click::Stage(Stage::Browse));
-    seat.app.perform(browse);
-    wait(&mut seat);
-    searched(&mut seat);
+/// The list of a server's rooms is open.
+fn browse(seat: &mut Seat) {
+    seat.app
+        .perform(Action::Manage(Click::Stage(Stage::Browse)));
+    wait(seat);
+    assert_eq!(searched(seat), [""]);
+}
+
+/// The worker brings a room of the list, and `has_more` says whether others follow.
+fn a_room_is_listed(seat: &mut Seat, has_more: bool) {
     let generation = match &seat.app.modal {
         Some(Modal::New(popup)) => popup.dir_search_gen.unwrap(),
         _ => panic!("no list of rooms"),
@@ -150,20 +160,51 @@ fn a_list_of_rooms_that_goes_on_is_asked_for_again() {
         knock: false,
         joined: false,
     };
-    let page = |has_more| {
-        MatrixEvent::DirectoryResults(DirectoryPage {
+    seat.app
+        .on_matrix(MatrixEvent::DirectoryResults(DirectoryPage {
             generation,
             append: false,
-            rooms: vec![room.clone()],
+            rooms: vec![room],
             has_more,
-        })
-    };
-    seat.app.on_matrix(page(false));
+        }));
+}
+
+/// Only the worker that brought the first rooms of a server's list can bring the next ones.
+#[test]
+fn a_list_of_rooms_that_goes_on_is_asked_for_again() {
+    let mut seat = Seat::new();
+    browse(&mut seat);
+    a_room_is_listed(&mut seat, false);
     restart(&mut seat);
     assert!(searched(&mut seat).is_empty(), "all of it is there");
-    seat.app.on_matrix(page(true));
+    a_room_is_listed(&mut seat, true);
     restart(&mut seat);
     assert_eq!(searched(&mut seat), [""]);
+}
+
+/// The list stands behind the preview of one of its rooms while the worker is restarted.
+#[test]
+fn a_list_of_rooms_that_goes_on_is_asked_for_again_as_the_preview_closes() {
+    for has_more in [false, true] {
+        let mut seat = Seat::new();
+        browse(&mut seat);
+        a_room_is_listed(&mut seat, has_more);
+        press(&mut seat, KeyCode::Enter);
+        let stage = |seat: &Seat| match &seat.app.modal {
+            Some(Modal::New(popup)) => popup.stage,
+            _ => panic!("the window stays"),
+        };
+        assert_eq!(stage(&seat), Stage::Preview);
+        restart(&mut seat);
+        assert!(searched(&mut seat).is_empty(), "nobody sees the list");
+
+        press(&mut seat, KeyCode::Esc);
+        assert_eq!(stage(&seat), Stage::Browse);
+        seat.seen();
+        assert!(!seat.text().contains("Loading more"), "{}", seat.text());
+        let again: &[&str] = if has_more { &[""] } else { &[] };
+        assert_eq!(searched(&mut seat), again, "more to come: {has_more}");
+    }
 }
 
 /// From where the worker was asked for threads since the last call.
