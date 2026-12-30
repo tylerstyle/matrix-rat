@@ -87,21 +87,9 @@ impl ActiveClientSlot {
         alive
     }
 
-    /// Waits up to `timeout` for the previous `Client` to drop, polling briefly.
-    /// Returns `true` once no strong `Client` remains, `false` if still alive.
+    /// Waits up to `timeout` until nobody holds the previous `Client` any more: whether it is so.
     pub async fn wait_until_dropped(&self, timeout: Duration) -> bool {
-        let deadline = crate::time::Instant::now() + timeout;
-        loop {
-            if !self.is_alive() {
-                return true;
-            }
-            let now = crate::time::Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let step = Duration::from_millis(25).min(deadline.saturating_duration_since(now));
-            rt::sleep(step).await;
-        }
+        super::between_sessions::wait_weak_client_dropped(|| self.is_alive(), timeout).await
     }
 }
 
@@ -183,7 +171,8 @@ impl MatrixHandle {
     }
 
     /// Whether this handle's write fence is currently armed.
-    pub fn is_write_fenced(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_write_fenced(&self) -> bool {
         self.fenced.load(std::sync::atomic::Ordering::SeqCst)
     }
 
@@ -321,9 +310,9 @@ impl WorkerOptions {
 }
 
 /// Starts the worker on the current tokio runtime using `SecretStoreMode::Auto`, with
-/// `serve`'s options ([`WorkerOptions::agent`]).
-#[allow(dead_code)]
-pub fn spawn(paths: Paths) -> (MatrixHandle, crate::matrix::MatrixEventRx) {
+/// `serve`'s options ([`WorkerOptions::agent`]): for the tests of what the worker does.
+#[cfg(test)]
+pub(crate) fn spawn(paths: Paths) -> (MatrixHandle, crate::matrix::MatrixEventRx) {
     spawn_with(paths, WorkerOptions::agent(SecretStoreMode::Auto))
 }
 

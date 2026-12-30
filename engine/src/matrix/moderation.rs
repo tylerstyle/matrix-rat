@@ -21,6 +21,7 @@ use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId};
 use matrix_sdk::{Client, Room, RoomState};
 
+use super::answer::caught_within;
 use super::convert::day_label;
 use super::direct::{NotSent, Unsaid, Way};
 use super::manage;
@@ -141,12 +142,13 @@ pub(super) async fn pin(
     lock_or_recover(cache).invalidate_room_event(room.room_id().as_str(), event_id);
     let existing = match room.pinned_event_ids() {
         Some(ids) => ids,
-        None => rt::timeout(requests::STEP, room.load_pinned_events())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
-            .unwrap_or_default(),
+        // (What the change makes of the list is worked out below, also without it.)
+        None => {
+            let loading = async { room.load_pinned_events().await.ok().flatten() };
+            caught_within("moderation::pinned_now", requests::STEP, |_| None, loading)
+                .await
+                .unwrap_or_default()
+        }
     };
     let mut ids: Vec<String> = existing.into_iter().map(|id| id.to_string()).collect();
     if pinned {
@@ -159,22 +161,24 @@ pub(super) async fn pin(
     Ok(ids)
 }
 
+/// The newest of the room's pinned messages. The server gets `within` for the list of them, and
+/// for each message that is not known here.
 pub(super) async fn fetch_pinned(
     room: &Room,
     cache: &Arc<Mutex<PinnedCache>>,
     ignored: &IgnoredSet,
+    within: Duration,
 ) -> (Vec<PinnedMessage>, Option<String>) {
+    const WHAT: &str = "load pinned messages";
     let ids = match room.pinned_event_ids() {
         Some(ids) => ids,
-        None => match room.load_pinned_events().await {
-            Ok(Some(ids)) => ids,
-            Ok(None) => Vec::new(),
-            Err(err) => {
-                return (
-                    Vec::new(),
-                    Some(manage::failed("load pinned messages", &err).could_not()),
-                );
+        None => match rt::timeout(within, room.load_pinned_events()).await {
+            Ok(Ok(ids)) => ids.unwrap_or_default(),
+            Ok(Err(err)) => {
+                let failed = manage::failed(WHAT, &err).could_not();
+                return (Vec::new(), Some(failed));
             }
+            Err(_) => return (Vec::new(), Some(requests::late(WHAT))),
         },
     };
     let room_id = room.room_id().to_string();
@@ -187,7 +191,7 @@ pub(super) async fn fetch_pinned(
             let room = room.clone();
             let room_id = room_id.clone();
             let cache = cache.clone();
-            async move { load_one_pinned(&room, &room_id, &eid, &cache).await }
+            async move { load_one_pinned(&room, &room_id, &eid, &cache, within).await }
         })
         .buffered(PINNED_CONCURRENCY)
         .collect::<Vec<_>>()
@@ -304,9 +308,10 @@ async fn load_one_pinned(
     room_id: &str,
     eid: &EventId,
     cache: &Arc<Mutex<PinnedCache>>,
+    within: Duration,
 ) -> (String, CachedPinned) {
-    let found = load_event(room, room_id, eid, cache).await;
-    let found = found.unwrap_or_else(|| CachedPinned {
+    let found = rt::timeout(within, load_event(room, room_id, eid, cache)).await;
+    let found = found.ok().flatten().unwrap_or_else(|| CachedPinned {
         sender_id: None,
         date: None,
         time: String::new(),
@@ -1402,8 +1407,13 @@ mod tests {
         ];
         keep(&room, &kept).await;
 
-        let (list, note) =
-            super::fetch_pinned(&room, &Default::default(), &Default::default()).await;
+        let (list, note) = super::fetch_pinned(
+            &room,
+            &Default::default(),
+            &Default::default(),
+            Duration::from_secs(20),
+        )
+        .await;
         assert_eq!(note, None);
         let shown: Vec<_> = list
             .iter()
@@ -1417,6 +1427,45 @@ mod tests {
                 ("$sealed", "as sent"),
             ]
         );
+    }
+
+    /// The browser gives no request up by itself: one message that the server says nothing of
+    /// kept the whole list from being shown, and so did the list of them.
+    #[tokio::test]
+    async fn pinned_messages_the_server_does_not_answer_for_do_not_hold_up_the_list() {
+        use super::super::spaces::fake;
+        use matrix_sdk::ruma::room_id;
+        use serde_json::json;
+
+        for listed in [true, false] {
+            let pinned = json!({ "pinned": ["$silent"] });
+            let state = fake::state("m.room.pinned_events", "", pinned);
+            let room = fake::joined(false, if listed { vec![state] } else { vec![] });
+            let server = fake::Server::answering(
+                json!({ "join": { "!room:localhost": room } }),
+                Box::new(|request| {
+                    let asked = ["/event/", "/state/m.room.pinned_events"];
+                    let silent = asked.iter().any(|asked| request.path.contains(asked));
+                    silent.then_some(fake::Reply::Never)
+                }),
+            )
+            .await;
+            let client = fake::waiting_client(&server).await;
+            let room = client.get_room(room_id!("!room:localhost")).unwrap();
+            let (cache, ignored) = Default::default();
+            let within = Duration::from_millis(300);
+            let loading = super::fetch_pinned(&room, &cache, &ignored, within);
+            let (list, note) = tokio::time::timeout(Duration::from_secs(20), loading)
+                .await
+                .expect("not answered");
+            let shown: Vec<_> = list.iter().map(|pinned| &*pinned.snippet).collect();
+            if listed {
+                assert_eq!((shown, note), (vec![super::UNAVAILABLE], None));
+            } else {
+                let why = "Could not load pinned messages: the server did not answer in time";
+                assert_eq!((shown, note.as_deref()), (vec![], Some(why)));
+            }
+        }
     }
 
     /// Two rooms that are not encrypted (what counts is how each event came), and a server

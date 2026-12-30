@@ -5,7 +5,7 @@
 
 use super::details::NotifyLevel;
 use super::{Failed, STEPS, UPGRADE_TIMEOUT, VIA_MAX, failed, leaving, room};
-use crate::matrix::direct::Door;
+use crate::matrix::invited;
 use crate::matrix::own_lists::DirectChats;
 use crate::matrix::requests::{self, STEP};
 use crate::rt;
@@ -74,7 +74,7 @@ pub(in crate::matrix) async fn join(
         }
     }
     // Where does it lead? A room we are in already is simply shown. (Not one left here,
-    // which can look joined while it is not, see `super::left`: that is joined for real.)
+    // which can look joined while it is not, see `crate::matrix::left`: that is joined for real.)
     let room_id = match <&RoomId>::try_from(&*target) {
         Ok(room_id) => room_id.to_owned(),
         Err(alias) => {
@@ -95,6 +95,9 @@ pub(in crate::matrix) async fn join(
         .is_some_and(|room| room.state() == RoomState::Joined && !left.gone(&room))
     {
         return Ok(room_id.to_string());
+    }
+    if let Some(room) = client.get_room(&room_id) {
+        invited::readable(&room, invited::PATIENCE).await;
     }
     let before = client.get_room(&room_id).map(|room| room.state());
     // By its id: the address has been looked up once already.
@@ -237,25 +240,31 @@ fn via_names(via: &[String]) -> Vec<&str> {
     names
 }
 
-/// The room of the direct chat with `user_id`; `None` if there is none and none was
-/// to be made.
+/// The room of a direct chat, and whether it was made just now. Of a new one it is still to be found
+/// out who is in it ([`crate::matrix::verify::know_member`]), or the first messages could go out
+/// without a key for the other person.
+pub(super) enum Chat {
+    There(String),
+    New(Room, OwnedUserId),
+}
+
+/// The direct chat with `user_id`; `None` if there is none and none was to be made.
 pub(super) async fn direct_chat(
     client: &Client,
     left: &crate::matrix::left::LeftRooms,
-    door: &Door,
     direct: &DirectChats,
     user_id: &str,
     create: bool,
-) -> Result<Option<String>, Failed> {
+) -> Result<Option<Chat>, Failed> {
     let user = UserId::parse(user_id)
         .map_err(|_| "Could not start the chat: that is not a user ID.".to_owned())?;
     if client.user_id() == Some(&*user) {
         return Err("That is your own user ID.".into());
     }
-    // Not a chat left here: it can look joined while it is not (see `super::left`), and
+    // Not a chat left here: it can look joined while it is not (see `crate::matrix::left`), and
     // is kept out of the list, so opening it would wait for nothing. A new one is made.
     if let Some(existing) = client.get_dm_rooms(&user).find(|room| !left.gone(room)) {
-        return Ok(Some(existing.room_id().to_string()));
+        return Ok(Some(Chat::There(existing.room_id().to_string())));
     }
     // A chat they have invited us to is the chat with them as well: opening it (where
     // it can be accepted) beats making a second one. (An invitation is never gone: it
@@ -270,7 +279,7 @@ pub(super) async fn direct_chat(
                 .await
                 .is_ok_and(|invite| invite.inviter_id == user);
         if marked || from_them {
-            return Ok(Some(invited.room_id().to_string()));
+            return Ok(Some(Chat::There(invited.room_id().to_string())));
         }
     }
     if !create {
@@ -279,9 +288,7 @@ pub(super) async fn direct_chat(
     // Encrypted, marked as direct, and the other person is invited.
     let created = direct.start(client, &user).await;
     let created = created.map_err(|not| not.failed("start the chat"))?;
-    // Or the first messages could go out without a key for them.
-    crate::matrix::verify::know_member(&created, &user, door).await;
-    Ok(Some(created.room_id().to_string()))
+    Ok(Some(Chat::New(created, user)))
 }
 
 pub(super) async fn create(
@@ -320,18 +327,33 @@ pub(super) async fn create(
     Ok(created.room_id().to_string())
 }
 
+/// A room that was left, and the older ones that are to go along with it.
+pub(super) struct JustLeft {
+    room: Room,
+    older: Vec<Room>,
+}
+
+/// Leaves the room. That is what the user is told: whatever becomes of the rest
+/// ([`after_leaving`]) gets a line in the log.
 pub(super) async fn leave(
     client: &Client,
-    direct: &DirectChats,
     leaving: &leaving::Leaving,
     room_id: &str,
     way: WayOut,
-) -> Result<(), Failed> {
+) -> Result<JustLeft, Failed> {
     let room = room(client, room_id)?;
     let older = leaving::older_rooms(&room);
     leaving.leave(&room, way).await?;
-    // The room that was asked for is left, and that is what the user is told: whatever becomes
-    // of the rest gets a line in the log.
+    Ok(JustLeft { room, older })
+}
+
+/// Has the older rooms go along with the one that was left, and forgets all of them.
+pub(super) async fn after_leaving(
+    client: &Client,
+    direct: &DirectChats,
+    leaving: &leaving::Leaving,
+    JustLeft { room, older }: JustLeft,
+) {
     let along = async {
         for older in &older {
             match leaving.leave(older, WayOut::Leave).await {
@@ -347,7 +369,6 @@ pub(super) async fn leave(
     if along.is_err() {
         tracing::warn!(why = %crate::logsafe::TIMED_OUT, "not all older rooms went along with the one left");
     }
-    Ok(())
 }
 
 /// Forgets a room that was left, here and on the server.

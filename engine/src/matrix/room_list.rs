@@ -16,7 +16,7 @@ use super::{invited, left, manage, names, notify, safety, spaces};
 use crate::matrix::{RoomCategory, RoomSummary, SpaceSummary};
 use crate::rt;
 
-/// Rooms shown before the user scrolls for more. Paging arrives with the timeline work.
+/// The page of the room list: more rooms than anybody is in, so there is never a second one.
 const ROOM_PAGE: usize = 10_000;
 
 /// How long after a change of the room list (its rooms, their counts, members, who is

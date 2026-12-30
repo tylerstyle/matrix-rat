@@ -176,7 +176,6 @@ impl App {
         self.set_focus(Pane::Composer);
     }
 
-    /// Opens the `n`th link of a message in the system browser.
     /// Opens room `index` of the list, leaving a space that does not hold it, with the
     /// list's cursor on it.
     pub(crate) fn show_room(&mut self, index: usize) {

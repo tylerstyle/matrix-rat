@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
 use super::MatrixEvent;
+use super::answer::{self, Listener as _, Missed, caught_within};
 use crate::rt::{self, JoinHandle, JoinSet};
 
 /// The most keywords sent to the popup; the rest are only counted.
@@ -98,8 +99,8 @@ pub fn shown_keywords(mut keywords: Vec<String>) -> (Vec<String>, usize) {
 // ----- the worker side ----------------------------------------------------------------
 
 /// Lives as long as a session.
-/// How long a change may take in all: an addition is two requests of
-/// [`super::requests::STEP`]. The browser's SDK bounds neither.
+/// How long a change may take, and as long again what follows it where a keyword is added. The
+/// browser's SDK bounds neither.
 const BUDGET: Duration = super::requests::STEP.saturating_mul(2);
 
 pub struct Keywords {
@@ -143,41 +144,37 @@ impl Keywords {
                 if let Some(id) = watch_id {
                     let settings = self.settings.clone();
                     let events = self.events.clone();
-                    let events_fail = events.clone();
                     let refresh = self.refresh.clone();
-                    self.watcher = Some(rt::spawn(async move {
-                        crate::reply_guard::run_or_reply_on_panic(
-                            "keywords::watch",
-                            watch(settings, events, refresh, id),
-                            move || {
-                                let _ = events_fail.send(MatrixEvent::Keywords(
-                                    KeywordsEvent::WatchEnded {
-                                        watch: id,
-                                        reason: "Keyword updates stopped unexpectedly.".to_owned(),
-                                    },
-                                ));
-                            },
-                        )
-                        .await;
-                    }));
+                    let ended = KeywordsEvent::WatchEnded {
+                        watch: id,
+                        reason: "Keyword updates stopped unexpectedly.".to_owned(),
+                    };
+                    self.watcher = Some(rt::spawn(answer::watch(
+                        "keywords::watch",
+                        events.clone(),
+                        MatrixEvent::Keywords(ended),
+                        watch(settings, events, refresh, id),
+                    )));
                 }
             }
             KeywordsCmd::Add { request, keyword } => {
-                self.tasks.spawn(answer(
+                self.tasks.spawn(change(
                     self.events.clone(),
                     self.refresh.clone(),
                     request,
                     BUDGET,
-                    add(self.client.clone(), self.settings.clone(), keyword),
+                    add(self.settings.clone(), keyword.clone()),
+                    mark_as_mention(self.client.clone(), keyword),
                 ));
             }
             KeywordsCmd::Remove { request, keyword } => {
-                self.tasks.spawn(answer(
+                self.tasks.spawn(change(
                     self.events.clone(),
                     self.refresh.clone(),
                     request,
                     BUDGET,
                     remove(self.settings.clone(), keyword),
+                    std::future::ready(Ok(())),
                 ));
             }
         }
@@ -234,76 +231,71 @@ async fn watch(
     }
 }
 
-/// Runs one request and tells its outcome; the open popup is then sent the list as
-/// it is now. Guarded with `run_or_reply_on_panic` so a panic never wedges `popup.pending`,
-/// and given up after `budget`, which is told, for the same reason.
-async fn answer(
+/// Does `work`, and `marking` once that is done, and tells what came of it, also if one of them
+/// panics or takes longer than `budget`, as the popup waits for it; the open popup is then sent the
+/// list as it is now.
+async fn change(
     events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     request: u64,
     budget: Duration,
     work: impl Future<Output = Result<(), String>>,
+    marking: impl Future<Output = Result<(), String>>,
 ) {
-    let events_fail = events.clone();
-    let refresh_fail = refresh.clone();
-    crate::reply_guard::run_or_reply_on_panic(
-        "keywords::request",
-        async move {
-            let result = rt::timeout(budget, work).await.unwrap_or_else(|_| {
-                tracing::warn!(why = %crate::logsafe::TIMED_OUT, "a notification keyword could not be changed");
-                Err(format!(
-                    "Could not update the keyword: {}",
-                    super::requests::TOO_SLOW
-                ))
-            });
-            let _ = events.send(MatrixEvent::Keywords(KeywordsEvent::Done {
-                request,
-                result,
-            }));
-            // Also after a failure: a keyword can be added and then fail to be marked as a
-            // mention, and the list must show it for it to be removed.
-            refresh.notify_one();
-        },
-        move || {
-            let _ = events_fail.send(MatrixEvent::Keywords(KeywordsEvent::Done {
-                request,
-                result: Err("Could not update the keyword.".to_owned()),
-            }));
-            refresh_fail.notify_one();
-        },
-    )
-    .await;
+    let missed = |missed| {
+        Err(match missed {
+            Missed::Panicked => "Could not update the keyword.".to_owned(),
+            Missed::Late => super::requests::late("update the keyword"),
+        })
+    };
+    let result = match caught_within("keywords::request", budget, missed, work).await {
+        // By a limit of its own: the keyword is there, whatever becomes of its mark.
+        Ok(()) => {
+            let missed = |_| Err(MAYBE_MARKED.to_owned());
+            caught_within("keywords::mark_as_mention", budget, missed, marking).await
+        }
+        Err(why) => Err(why),
+    };
+    events.tell(MatrixEvent::Keywords(KeywordsEvent::Done {
+        request,
+        result,
+    }));
+    // Also after a failure: a keyword can be added and then fail to be marked as a mention, and
+    // the list must show it for it to be removed.
+    refresh.notify_one();
 }
 
-async fn add(
-    client: Client,
-    settings: NotificationSettings,
-    keyword: String,
-) -> Result<(), String> {
-    settings.add_keyword(keyword.clone()).await.map_err(|err| {
+async fn add(settings: NotificationSettings, keyword: String) -> Result<(), String> {
+    settings.add_keyword(keyword).await.map_err(|err| {
         tracing::warn!("a notification keyword could not be added");
         format!("Could not add the keyword: {}", explain(&err))
-    })?;
-    mark_as_mention(&client, keyword).await.map_err(|_| {
-        tracing::warn!("a notification keyword could not be marked as a mention");
-        "The keyword was added, but the server did not take the part that marks it like a \
-         mention: it notifies without that. Remove it and add it again to retry."
-            .to_owned()
     })
 }
+
+/// The keyword is there, and only notifies.
+const NOT_MARKED: &str = "The keyword was added, but the server did not take the part that marks \
+                          it like a mention: it notifies without that. Remove it and add it again \
+                          to retry.";
+
+/// The same where the server did not say whether it took that part.
+const MAYBE_MARKED: &str = "The keyword was added. It is not known whether it is marked like a \
+                            mention: if it only notifies, remove it and add it again.";
 
 /// The SDK makes a keyword's rule notify (with a sound) but not highlight. Other
 /// clients (Element on the web, for one) highlight it too, and so the user's choice
 /// reaches everything that follows the push rules: the "mention" of a notification,
 /// the mention badge of a room.
-async fn mark_as_mention(client: &Client, keyword: String) -> Result<(), matrix_sdk::HttpError> {
+async fn mark_as_mention(client: Client, keyword: String) -> Result<(), String> {
     let actions = vec![
         Action::Notify,
         Action::SetTweak(Tweak::Sound(SoundTweakValue::Default)),
         Action::SetTweak(Tweak::Highlight(HighlightTweakValue::Yes)),
     ];
     let request = set_pushrule_actions::v3::Request::new(RuleKind::Content, keyword, actions);
-    client.send(request).await.map(|_| ())
+    client.send(request).await.map(|_| ()).map_err(|_| {
+        tracing::warn!("a notification keyword could not be marked as a mention");
+        NOT_MARKED.to_owned()
+    })
 }
 
 async fn remove(settings: NotificationSettings, keyword: String) -> Result<(), String> {
@@ -468,12 +460,13 @@ mod tests {
         let refresh = Arc::new(Notify::new());
         let answered = tokio::time::timeout(
             Duration::from_secs(5),
-            answer(
+            change(
                 tx,
                 refresh,
                 78,
                 Duration::from_millis(50),
                 std::future::pending(),
+                std::future::ready(Ok(())),
             ),
         )
         .await;
@@ -491,16 +484,17 @@ mod tests {
         );
     }
 
-    /// A panic inside `keywords::answer` delivers `KeywordsEvent::Done(Err)`
+    /// A panic inside `keywords::change` delivers `KeywordsEvent::Done(Err)`
     /// and notifies `refresh` so `popup.pending` clears instead of staying wedged.
     #[tokio::test]
     async fn panicking_keyword_request_delivers_done_error() {
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let refresh = Arc::new(Notify::new());
-        answer(tx, refresh, 77, BUDGET, async {
-            panic!("synthetic keyword request panic");
-        })
-        .await;
+        let panics = async { panic!("synthetic keyword request panic") };
+        let marking = std::future::ready(Ok(()));
+        change(tx, refresh.clone(), 77, BUDGET, panics, marking).await;
+        let looks_again = tokio::time::timeout(Duration::from_secs(5), refresh.notified());
+        assert!(looks_again.await.is_ok(), "the list is not looked at again");
         assert!(matches!(
             rx.try_recv(),
             Ok(MatrixEvent::Keywords(KeywordsEvent::Done {
@@ -508,5 +502,30 @@ mod tests {
                 result: Err(_),
             }))
         ));
+    }
+
+    /// The keyword is there and notifies: "could not update it" would have the user add it again.
+    #[tokio::test(start_paused = true)]
+    async fn a_keyword_that_was_added_is_told_as_added_whatever_becomes_of_its_mark() {
+        let marks: [futures::future::LocalBoxFuture<'_, _>; 2] = [
+            Box::pin(std::future::pending()),
+            Box::pin(async { panic!("a secret keyword") }),
+        ];
+        for marking in marks {
+            let (tx, mut rx) = crate::matrix::matrix_event_channel();
+            let added = std::future::ready(Ok(()));
+            let changing = change(tx, Arc::default(), 79, BUDGET, added, marking);
+            let told = tokio::time::timeout(Duration::from_secs(3_600), changing).await;
+            assert!(told.is_ok(), "the popup waited on");
+            let Ok(MatrixEvent::Keywords(KeywordsEvent::Done {
+                request: 79,
+                result: Err(text),
+            })) = rx.try_recv()
+            else {
+                panic!("not told");
+            };
+            assert_eq!(text, MAYBE_MARKED);
+            assert!(rx.try_recv().is_err(), "told once");
+        }
     }
 }

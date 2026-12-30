@@ -22,6 +22,10 @@ own (`model.rs`).
 (`request`, `generation`, `watch`), the answer quotes it, and the app drops an answer whose number is
 not the current one.
 
+**An answer always comes, and once.** The app shows that it waits until it hears. So what the worker
+does for the app is started by `matrix/answer.rs`, which tells what came of it, also after a panic and
+when the time is over.
+
 **Around both is a shell.** What the app wants of the machine it runs on, it asks for, and the shell
 does it: `shell/terminal.rs` in the terminal, `web/src/shell.rs` in the browser. Requests are `App`'s
 `take_…` functions and `OsRequest`. What the app wants to know of the machine goes through `probes.rs`,
@@ -53,9 +57,9 @@ same questions and the same check of rights.
 
 ## A key press becomes a sent message
 
-1. **The shell hears it.** `shell/terminal.rs` reads the terminal's events; in the browser the listeners
-   in `web/src/listen/` hand theirs to `web/src/shell.rs`. Both make an `InputEvent` (`input.rs`) of
-   it and call `App::on_event`.
+1. **The shell hears it.** `shell/terminal/input.rs` reads the terminal's events; in the browser the
+   listeners in `web/src/listen/` hand theirs to `web/src/shell.rs`. Both make an `InputEvent`
+   (`input.rs`) of it and call `App::on_event`.
 2. **The app finds out who gets the key:** the open window first, then a video or a picture, then the
    pane with the focus. There the keymap turns the key into an `Action`. In the message box a character
    without an action is typed into the draft (`composer.rs`).

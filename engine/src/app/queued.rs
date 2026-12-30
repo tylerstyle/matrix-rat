@@ -48,6 +48,37 @@ impl Seen {
     }
 }
 
+#[cfg(test)]
+impl App {
+    /// All that the question before a logout is made of, for a test that finds it wrong.
+    pub(crate) fn unsent_in_parts(&self) -> String {
+        let said = match self.queued.said {
+            Queued::Unknown => "nobody knows".to_owned(),
+            Queued::Nothing => "nothing".to_owned(),
+            Queued::Something(n) => format!("something, {n} messages"),
+        };
+        let states = |room: &Room| {
+            let states = room.messages.iter().map(|one| one.state);
+            states.filter(|state| *state != SendState::Sent).count()
+        };
+        let rooms: Vec<usize> = self.rooms.iter().map(states).collect();
+        format!(
+            "{:?}\n  the worker says: {said}, drafts in {:?}, asked again: {}\n  the app has: \
+             drafts {:?}, sends out: {} (files or texts handed over: {}, texts: {}), changes: {}, \
+             not sent in each room: {rooms:?}, open: {:?}",
+            self.logout_losses(),
+            self.queued.drafts,
+            self.queued.request.is_some(),
+            self.drafts_here(self.whose_login_ended()),
+            self.sends_out(),
+            self.attach.sends_out(),
+            self.drafts.texts_out(),
+            self.edits.any(),
+            self.open_room_id(),
+        )
+    }
+}
+
 impl Seen {
     /// The worker has written that draft, or its deletion, since it said where there are any.
     pub(super) fn draft_is_kept(&mut self, scope: Scope, is_one: bool) {

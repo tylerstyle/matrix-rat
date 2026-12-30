@@ -18,8 +18,8 @@ use crate::time::Instant;
 const CHAT_NOT_LISTED: &str =
     "The chat was made, but the room list does not have it yet. Look for it there in a while.";
 
-/// How many windows wait at most to tell what became of an invitation: more than anybody
-/// has on its way at once.
+/// How many windows wait at most to tell what became of something: an invitation, keys, a draft,
+/// a change of a message. More than anybody has on its way at once.
 pub(in crate::app) const TELL_LATER_MAX: usize = 16;
 
 impl App {
@@ -278,7 +278,7 @@ impl App {
     }
 
     /// Something that has to be read waits, and could be read now: the status line says so, and
-    /// opens it ([`Action::ReadNotice`]).
+    /// opens it ([`crate::action::Action::ReadNotice`]).
     pub(crate) fn notice_waits(&self) -> bool {
         !self.tell_later.is_empty() && self.nothing_open()
     }

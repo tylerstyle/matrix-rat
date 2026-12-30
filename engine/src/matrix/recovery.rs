@@ -3,7 +3,8 @@
 //! matrix-sdk 0.21.0's `Recovery::enable` creates the key backup and the secret storage
 //! and uploads into it the secrets this device holds; it does not create the account's
 //! cross-signing identity. An account without one gets it here first, as "Set up
-//! encryption" makes it (with the account password where the server wants one).
+//! encryption" makes it (with the account password where the server wants one). The key itself
+//! is made in [`new_key`].
 //!
 //! The recovery key leaves this module as a [`RecoveryKey`]: wiped from memory when it
 //! is dropped, never printed.
@@ -41,12 +42,17 @@ use matrix_sdk_base::crypto::types::RoomKeyBackupInfo;
 use matrix_sdk_base::crypto::vodozemac::{Ed25519PublicKey, Ed25519SecretKey};
 use zeroize::Zeroizing;
 
+use super::answer::{self, Listener as _, Missed, caught_within};
 use super::devices::{offered, password_offered};
+use super::requests::{self, BOTH_TRIES, MANY_REQUESTS};
 use super::verify::{
     OnServer, SET_UP_ELSEWHERE, identity_is_out, identity_not_made, making_identity, on_server,
     own_identity_verified,
 };
+use super::{DevicesEvent, Fetching, MatrixEvent, MatrixEventTx};
 use crate::rt;
+
+pub(super) mod new_key;
 
 // ----- what the UI sees ---------------------------------------------------------------
 
@@ -272,13 +278,52 @@ pub(super) async fn recovered(client: &Client) -> Recovered {
     }
 }
 
+/// Does `unlocking` ([`unlock`]) and tells the app what came of it; whether the key was accepted.
+///
+/// If it was, `looking` ([`recovered`]) sees what it brought before the app is told. That has a
+/// limit and a catch of its own: a key that was accepted stays accepted, also when this device
+/// could not be signed in time.
+pub(super) async fn told(
+    events: MatrixEventTx,
+    unlocking: impl Future<Output = Result<(), String>>,
+    looking: impl Future<Output = Recovered>,
+) -> bool {
+    let missed = |missed| {
+        Err(match missed {
+            Missed::Panicked => "Recovery failed unexpectedly.".to_owned(),
+            Missed::Late => requests::late("unlock your history"),
+        })
+    };
+    let unlocking = caught_within("session::recover", MANY_REQUESTS, missed, unlocking);
+    let result = match unlocking.await {
+        // (Not known what it brought: nothing is said to be missing then.)
+        Ok(()) => {
+            let all = |_| Recovered::All;
+            Ok(caught_within("session::recovered", BOTH_TRIES, all, looking).await)
+        }
+        Err(why) => Err(why),
+    };
+    let accepted = result.is_ok();
+    events.tell(MatrixEvent::RecoverResult(result));
+    accepted
+}
+
+/// Does `fetching`, what follows a key that was accepted: the messages caught while the account
+/// was logged out are fetched. It says itself how far it is.
+pub(super) fn fetch_caught(
+    events: MatrixEventTx,
+    fetching: impl Future<Output = ()>,
+) -> impl Future<Output = ()> {
+    let failed = Fetching::Failed(Some("something went wrong on this device"));
+    let stopped = MatrixEvent::Devices(DevicesEvent::Fetching(failed));
+    answer::watch("session::fetch_caught", events, stopped, fetching)
+}
+
 /// Opens the account's recovery with the key, and brings what it keeps to this device.
-pub(super) async fn unlock(client: &Client, key: &RecoveryKey) -> Result<Recovered, String> {
+pub(super) async fn unlock(client: &Client, key: &RecoveryKey) -> Result<(), String> {
     let recovery = client.encryption().recovery();
-    match recovery.recover(key.as_str()).await {
-        Ok(()) => Ok(recovered(client).await),
-        Err(err) => Err(not_unlocked(&err)),
-    }
+    let opened = recovery.recover(key.as_str()).await;
+    opened.map_err(|err| not_unlocked(&err))
 }
 
 /// The text is no key at all.
@@ -341,44 +386,40 @@ fn not_unlocked_for(why: crate::logsafe::Why) -> String {
 
 const SET_UP_FAILED: &str = "Could not set up recovery";
 
-/// Sets up key backup and recovery: the cross-signing identity if the account has
-/// none, then `Recovery::enable` (a new backup unless this device uses one already, a
-/// new secret storage key, and every secret of this device stored under it). Nothing
-/// is done over recovery that is set up already, nor next to a backup this device does
-/// not use.
-pub(super) async fn set_up(
+/// What has to be right before key backup and recovery are set up ([`new_key::Which::First`]): no
+/// recovery is set up already, nor is there a backup this device does not use, and the account has
+/// a cross-signing identity. If it has none it gets it here.
+pub(super) async fn ready_to_set_up(
     client: &Client,
     password: Option<Zeroizing<String>>,
-) -> RecoveryOutcome {
+) -> Result<(), RecoveryOutcome> {
     let encryption = client.encryption();
     let Some(user_id) = client.user_id().map(ToOwned::to_owned) else {
-        return RecoveryOutcome::Failed("Not logged in".to_owned());
+        return Err(RecoveryOutcome::Failed("Not logged in".to_owned()));
     };
     // A new secret storage key over the one there would lock the account's other
     // devices out of what the old one opens.
     match encryption.secret_storage().is_enabled().await {
         Ok(false) => {}
         Ok(true) => {
-            return RecoveryOutcome::Failed(
+            return Err(RecoveryOutcome::Failed(
                 "Recovery is set up for your account already. Enter your recovery key, or \
                  make a new one from a verified device."
                     .to_owned(),
-            );
+            ));
         }
-        Err(err) => return failed(SET_UP_FAILED, &err),
+        Err(err) => return Err(failed(SET_UP_FAILED, &err)),
     }
     // `enable` would refuse it too (`RecoveryError::BackupExistsOnServer`), but only
     // after the identity was made: asked first, so that nothing is created for nothing.
     if !encryption.backups().are_enabled().await {
         match encryption.backups().fetch_exists_on_server().await {
             Ok(false) => {}
-            Ok(true) => return RecoveryOutcome::BackupExists,
-            Err(err) => return failed(SET_UP_FAILED, &err),
+            Ok(true) => return Err(RecoveryOutcome::BackupExists),
+            Err(err) => return Err(failed(SET_UP_FAILED, &err)),
         }
     }
-    if let Err(outcome) = publish_identity(client, &user_id, password).await {
-        return outcome;
-    }
+    publish_identity(client, &user_id, password).await?;
     // Recovery stores the three private signing keys; with one missing it would stay
     // incomplete on every device. (Some apps keep the master key to themselves.)
     if !encryption
@@ -386,25 +427,31 @@ pub(super) async fn set_up(
         .await
         .is_some_and(|status| status.is_complete())
     {
-        return RecoveryOutcome::Failed(
+        return Err(RecoveryOutcome::Failed(
             "This device does not hold all of your account's signing keys, so recovery \
              cannot be set up from here. Set it up in the app that created your encryption \
              identity (Element: Settings → Encryption)."
                 .to_owned(),
-        );
+        ));
     }
-    // Just before a key is made, not before what may stop short of it (a password
-    // wanted, a backup there): an app that ends before the key is said to be saved
-    // offers a new one at its next start.
-    mark_key_unconfirmed(client).await;
-    match encryption.recovery().enable().await {
-        Ok(key) => RecoveryOutcome::Done {
-            key: RecoveryKey::new(key),
-            old_key_left: false,
-        },
-        Err(RecoveryError::BackupExistsOnServer) => RecoveryOutcome::BackupExists,
-        Err(err) => failed(SET_UP_FAILED, &err),
-    }
+    Ok(())
+}
+
+/// Sets recovery up as [`super::devices`] does, for an app that catches no messages after a logout.
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(super) async fn set_up(
+    client: &Client,
+    password: Option<Zeroizing<String>>,
+) -> RecoveryOutcome {
+    let made = super::devices::set_up_recovery(client, None, password);
+    made.await.told().0
+}
+
+/// The same for a new recovery key.
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(super) async fn reset_key(client: &Client) -> RecoveryOutcome {
+    let made = super::devices::new_recovery_key(client, None, false);
+    made.await.told().0
 }
 
 /// Makes sure the account's cross-signing identity is on the server: creates it on an
@@ -587,44 +634,30 @@ async fn service_page(client: &Client) -> Option<String> {
 
 // ----- a new recovery key -------------------------------------------------------------
 
-const RESET_FAILED: &str = "Could not make a new recovery key";
-
-/// Makes a new recovery key: a new secret storage key, with every secret of this device
-/// stored under it (`Recovery::reset_key`). Only from a verified device that holds all
-/// of them; then the copies locked with the old key are taken off the server, once the
-/// new copies are known to open with the new key ([`keep_only_new_key`]).
-pub(super) async fn reset_key(client: &Client) -> RecoveryOutcome {
-    let encryption = client.encryption();
+/// What has to be right before a new recovery key is made ([`new_key::Which::Another`]). Only a
+/// verified device that holds all of the account's secrets makes one: each is stored again under
+/// the new key.
+pub(super) async fn ready_for_another(client: &Client) -> Result<(), RecoveryOutcome> {
     let verified = matches!(
-        encryption.get_own_device().await,
+        client.encryption().get_own_device().await,
         Ok(Some(device)) if device.is_cross_signed_by_owner()
     );
     if !verified {
-        return RecoveryOutcome::Failed(
+        return Err(RecoveryOutcome::Failed(
             "Only a verified device can make a new recovery key. Verify this one first.".to_owned(),
-        );
+        ));
     }
     // Ready: all the signing keys and the backup key are here, so the new store gets
     // them all.
     if super::verify::recovery_here(client).await != super::RecoveryStatus::Ready {
-        return RecoveryOutcome::Failed(
+        return Err(RecoveryOutcome::Failed(
             "This device does not have all of your account's keys, so it cannot make a new \
              recovery key. Enter your recovery key first, or verify this device with \
              another one."
                 .to_owned(),
-        );
+        ));
     }
-    // Just before the new key is made (see `set_up`).
-    mark_key_unconfirmed(client).await;
-    let key = match encryption.recovery().reset_key().await {
-        Ok(key) => RecoveryKey::new(key),
-        Err(err) => return failed(RESET_FAILED, &err),
-    };
-    let old_key_left = !keep_only_new_key(client, &key).await;
-    if old_key_left {
-        tracing::warn!("the secrets locked with the old recovery key could not all be removed");
-    }
-    RecoveryOutcome::Done { key, old_key_left }
+    Ok(())
 }
 
 /// After a new recovery key: each secret recovery keeps ([`Recovery::KNOWN_SECRETS`])

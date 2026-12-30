@@ -185,7 +185,11 @@ big two.
 1. `matrix/mod.rs`: the variants of `MatrixCmd` and `MatrixEvent`.
 2. `matrix/<subject>.rs`: the work. **Keep the arm in the worker's loop small:** a request runs in a
    task of its own (`rt::spawn`), or the loop stands still for as long as the server takes. Every
-   request ends with an answer, also when it fails; `reply_guard.rs` sees to that if the task panics.
+   request ends with one answer, also when it fails, panics or takes too long: start it by a function
+   of `matrix/answer.rs`, which sees to that. Work that asks the server gets a limit
+   (`matrix/requests.rs` has the usual ones): the browser's SDK gives no request up by itself. What is
+   only put in order once the server has done it stays outside of that limit (`afterwards` in
+   `matrix/answer.rs`), or something that is done is told as failed.
 3. `app/<subject>.rs`: what the app does with the answer. Check the number that the answer quotes.
 
 Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUNDS.md).
@@ -194,16 +198,16 @@ Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUN
 
 | Where | What you decide |
 |---|---|
-| `name_and_parts` in `matrix/mod.rs` | what `Debug` and the logs may say of it |
+| `name_and_parts` in `matrix/protocol/commands.rs` | what `Debug` and the logs may say of it |
 | `home` in `matrix/home.rs` | which part of the worker handles it |
-| `refuse_command_during_restart` in `matrix/mod.rs` | what becomes of it while the worker starts anew: the user is told, or it is dropped because it is asked again anyway |
+| `refuse_command_during_restart` in `matrix/between_sessions.rs` | what becomes of it while the worker starts anew: the user is told, or it is dropped because it is asked again anyway |
 | `App::in_thread` in `app/thread.rs` | whether it is about a message, which can be in the open thread |
 
 **And for an event:**
 
 | Where | What you decide |
 |---|---|
-| `shown` in `matrix/mod.rs` | what `Debug` and the logs may say of it |
+| `shown` in `matrix/protocol/events.rs` | what `Debug` and the logs may say of it |
 | `App::on_matrix` | which function takes it in |
 | `snapshot_of` in `shell/held_events.rs` | whether a newer one replaces it while it waits |
 | `on_event` in `agent/serve/hub.rs` | whether `serve` cares |

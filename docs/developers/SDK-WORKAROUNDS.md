@@ -56,7 +56,7 @@ Send nothing to `matrix-rust-sdk` that an AI wrote ([DECISIONS.md](DECISIONS.md#
 | `names.rs` | Rooms are called "2 people", or after somebody who is no longer invited. | the SDK works the name out again when the members are loaded, and when one changes in the timeline |
 | `still_joined.rs` | A room that was just joined looks like an invitation, also after a restart. | a late answer no longer wins over a join |
 | `left.rs` | A room that was left comes back into the list. | an answer that was late, or names the room once more, no longer brings it back |
-| `notify.rs` | No notifications and no counts in rooms where the server does not send our own membership. Ours fetches the members once. | servers send it |
+| `notify/own_members.rs` | No notifications and no counts in rooms where the server does not send our own membership. Ours fetches the members once. | servers send it |
 | `creators.rs` | In a room of version 12 its maker looks like somebody without rights, as long as the room's first event is not in the store. | the SDK asks for that event |
 | `bridge.rs` | The name of the bridge is missing, and its messages have a warning mark. The SDK does not ask for the bridge's state, and does not take in a change of it that comes in the timeline. | the SDK does both |
 | `levels.rs`, `own_lists.rs` | A change of one entry (a role, an ignored person) takes back what another client changed meanwhile. The SDK starts from its own store, which can be behind. Ours starts from what the server has now. | the SDK does so too, and keeps fields that it does not know |
@@ -149,7 +149,7 @@ Continuwuity:
 - tells who joined or left a room in the timeline only, not among the room's state (`late_members.rs`,
   `names.rs`);
 - does not know `$ME`, so our own membership of a room does not come along (`still_joined.rs`,
-  `notify.rs`);
+  `notify/own_members.rs`);
 - can hold back for half a minute that somebody has a new device (`late_devices.rs`);
 - gives no refresh tokens;
 - sends only the text of a thread's newest reply, so the list of threads shows no "who and when";

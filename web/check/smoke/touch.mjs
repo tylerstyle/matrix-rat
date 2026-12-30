@@ -5,7 +5,7 @@
 import { ok, pageUrl, sleep } from "./driver/run.mjs";
 import { demoUrl, fits, GRID, Page, sizeNote } from "./driver/page.mjs";
 
-// --- 2b. Touch: tap selects, long press opens context menu, swipe scrolls, page fixed --
+// --- Touch: tap selects, long press opens context menu, swipe scrolls, page fixed ----
 
 export async function touch() {
   // A finger as the pointer from the start: the top bar is taller then (32 px, style.css),
@@ -212,7 +212,7 @@ export async function touch() {
     `afterPinch=${tappedAfterPinch}, safariFont=${fontBeforeSafari}->${fontAfterSafari}, afterSafari=${tappedAfterSafari}`);
 }
 
-// --- 2c. Engine-drawn key bar and visual viewport (Task 129) -------------------------
+// --- Engine-drawn key bar and visual viewport ----------------------------------------
 
 export async function keybar() {
   // Forced grid key bar on a desktop-sized page (mr.keybar = "always"): test all bar
@@ -286,7 +286,7 @@ export async function keybar() {
   await page.pressBar("esc");
   await page.waitGone("Command palette");
 
-  // Task 160 item 2 (Termux-style latch/lock): tap toggles Off <-> Latched (never locks),
+  // Tap toggles Off <-> Latched (never locks),
   // long-press (>= 450 ms) locks across keys with a toast, and a tap releases it.
   const headerBefore = (await page.text()).split("\n")[0];
   await page.pressBar("ctrl");
@@ -424,7 +424,7 @@ export async function viewport() {
     `${sizeNote(full)} -> ${sizeNote(vvShrunk)}, vv=${vvProps.h}@${vvProps.top}, overlayErr=${vvErr.toFixed(2)}px`);
 
   // Pure visualViewport offsetTop scroll (no width/height change, no resize event): overlay
-  // must shift atomically with #term and stay aligned over the composer cells (M3).
+  // must shift atomically with #term and stay aligned over the composer cells.
   await page.eval(`(() => {
     window.__vv.offsetTop = 48;
     window.visualViewport.dispatchEvent(new Event("scroll"));
@@ -464,7 +464,7 @@ export async function viewport() {
     vvZoomed === "" && zoomed.rows === full.rows && fits(zoomed),
     `${sizeNote(zoomed)}, --vv-height=${JSON.stringify(vvZoomed)}`);
 
-  // Task 268: iOS standalone web apps sometimes end a keyboard's dismissal without a last
+  // iOS standalone web apps sometimes end a keyboard's dismissal without a last
   // visualViewport resize, which left --vv-height short (a blank band the keyboard's height
   // under the grid) until some other event. The shell's beat finds the full height on its
   // own; while the viewport is steady it writes no --vv-* property at all.
