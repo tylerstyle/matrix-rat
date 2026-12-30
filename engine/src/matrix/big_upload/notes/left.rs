@@ -5,26 +5,25 @@
 use anyhow::Result;
 use matrix_sdk_base::store::DynStateStore;
 
-use super::{Noted, UNDER_WAY, UNTOLD, decode};
+use super::together::{Read, together};
+use super::{UNDER_WAY, UNTOLD, decode};
 
-/// How many there are. (Not those whose message was on its way to the send queue: they went, or are
-/// counted there.)
+/// How many there are.
+///
+/// Without one whose message was being handed to the send queue as the session ended: it went, or is
+/// counted there. If it never got as far as that, nobody counts it; but to count it here would name
+/// the others twice. (Of those that a note counts without a name this is not known.)
 pub(in crate::matrix) async fn left_in(store: &DynStateStore) -> Result<usize> {
-    let mut named: Vec<Noted> = Vec::new();
-    let mut all = 0;
-    for key in [UNTOLD, UNDER_WAY] {
-        if let Some(bytes) = store.get_custom_value(key).await? {
-            let (noted, more) = decode(&bytes);
-            // (A start that ended half way may have left one in both: `take_interrupted`.)
-            for one in noted {
-                if !one.handed && !named.contains(&one) {
-                    named.push(one);
-                }
-            }
-            all += more;
-        }
-    }
-    Ok(all + named.len())
+    let untold = read(store, UNTOLD).await?;
+    let under_way = read(store, UNDER_WAY).await?;
+    let (named, more) = together(untold, under_way);
+    let named = named.iter().filter(|one| !one.handed).count();
+    Ok(named.saturating_add(more))
+}
+
+async fn read(store: &DynStateStore, key: &[u8]) -> Result<Read> {
+    let bytes = store.get_custom_value(key).await?;
+    Ok(bytes.map(|bytes| decode(&bytes)).unwrap_or_default())
 }
 
 /// For tests: the session of this store ends with `files` big uploads under way.
@@ -41,7 +40,7 @@ pub(in crate::matrix) async fn leave_in(store: &DynStateStore, files: usize) {
 mod tests {
     use matrix_sdk_base::store::{IntoStateStore as _, MemoryStore, StateStore as _};
 
-    use super::super::encode;
+    use super::super::{Noted, encode};
     use super::*;
 
     #[tokio::test]
