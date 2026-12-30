@@ -18,14 +18,30 @@
 //! cannot play is not fetched. A sound readied for that does not come (given up while it
 //! loads, its download failed, its bytes showed a kind the page cannot play) lets the
 //! element go again (`OsRequest::ReleaseAudio`).
+//!
+//! | File | Holds |
+//! |---|---|
+//! | `sound.rs` | the sound: whose it is, and where in it the player is |
+//! | `voice_note.rs` | a recorded message that is heard before it is sent |
+//! | `speed.rs` | how fast it plays |
+//! | `browser.rs` | what only the browser needs |
+//!
+//! In here is what the app keeps of it all ([`AudioState`]), starting and stopping, and the answers.
+
+mod browser;
+mod sound;
+mod speed;
+mod voice_note;
 
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
-use tokio::sync::mpsc::error::TryRecvError;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use browser::cannot_play;
+use sound::{Phase, Playing, Sound, SoundSource};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::attach::Scope;
 use super::{App, OsRequest};
@@ -33,14 +49,16 @@ use crate::action::Action;
 use crate::audio::recorder::{NoRecorder, Recorder};
 use crate::audio::{
     self, Control, End, Fetched, Format, Formats, NoPlayer, PlaybackSpeed, Player, PlayerEvent,
-    PlayerUpdate, Reported, SpeedSupport,
+    PlayerUpdate, Reported,
 };
 use crate::images::human_size_up;
 use crate::keymap::Context;
 use crate::matrix::MatrixCmd;
-use crate::model::{AudioMeta, MediaKind, Message, MsgKind, Room};
+use crate::model::{MediaKind, Message, MsgKind, Room};
 use crate::palette::AudioCaps;
 use crate::time::Instant;
+
+pub use sound::AudioView;
 
 /// The sound there is, and what plays it.
 pub struct AudioState {
@@ -181,107 +199,6 @@ impl fmt::Debug for AudioState {
     }
 }
 
-/// What plays: a voice or audio message in the timeline, or a recorded voice note
-/// waiting in the composer.
-enum SoundSource {
-    Message {
-        message_id: String,
-        /// The message's event, where it has one. A thread shows its first message under
-        /// another id than the room does: the event says it is the same message.
-        event: Option<String>,
-        /// The file's address: with the message's id, which message this is.
-        key: String,
-    },
-    Draft {
-        scope: Scope,
-        key: super::voice::DraftKey,
-        duration: Duration,
-    },
-}
-
-/// The sound: for which message or waiting voice note, and how far it got.
-struct Sound {
-    /// Answers about another are dropped.
-    id: u64,
-    room_id: String,
-    source: SoundSource,
-    phase: Phase,
-    /// The kind of file the message says it is (for the browser, which may not play it).
-    stated: Option<Format>,
-    /// A voice message, not other audio (the browser's lock screen says which).
-    voice: bool,
-}
-
-impl Sound {
-    /// Whether `message` is the one this sound belongs to.
-    fn belongs_to(&self, message: &Message) -> bool {
-        let SoundSource::Message {
-            message_id,
-            event,
-            key,
-        } = &self.source
-        else {
-            return false;
-        };
-        let same = *message_id == message.id
-            || event
-                .as_deref()
-                .is_some_and(|event| message.event_id() == Some(event));
-        same && message.file.as_ref().is_some_and(|file| file.key == *key)
-    }
-
-    /// Whether this sound is a preview of the waiting voice note identified by `key`.
-    fn is_draft(&self, key: &super::voice::DraftKey) -> bool {
-        matches!(&self.source, SoundSource::Draft { key: k, .. } if k == key)
-    }
-
-    fn draft_scope(&self) -> Option<&Scope> {
-        match &self.source {
-            SoundSource::Draft { scope, .. } => Some(scope),
-            SoundSource::Message { .. } => None,
-        }
-    }
-}
-
-impl fmt::Debug for Sound {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Sound")
-            .field("id", &self.id)
-            .field("phase", &self.phase)
-            .finish_non_exhaustive()
-    }
-}
-
-#[derive(Debug)]
-enum Phase {
-    /// The file is on its way.
-    Loading,
-    Playing(Playing),
-}
-
-#[derive(Debug)]
-struct Playing {
-    control: UnboundedSender<Control>,
-    started: Instant,
-    /// Playback speed in effect when this player process started (for non-controllable
-    /// players like `ffplay` whose elapsed estimate scales with speed).
-    started_speed: PlaybackSpeed,
-    /// mpv answers on its socket: the position is its own, pause and seek work.
-    controllable: bool,
-    reported: Reported,
-}
-
-/// What the timeline shows of the sound, on its message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AudioView {
-    Loading,
-    Playing {
-        position: Duration,
-        length: Option<Duration>,
-        paused: bool,
-    },
-}
-
 /// What the browser's bottom bar shows of the sound ([`App::playback_bar`]), read off
 /// the one sound there is (`AudioState::current`), whichever plays it: the page's audio
 /// element or a player here.
@@ -383,41 +300,6 @@ impl AudioState {
     }
 }
 
-impl Sound {
-    /// Where it is: mpv's word where mpv answers, else the time since the player
-    /// started. `meta`: what the message says about the sound.
-    fn view(&self, meta: Option<&AudioMeta>) -> AudioView {
-        let Phase::Playing(playing) = &self.phase else {
-            return AudioView::Loading;
-        };
-        let fallback_len = match &self.source {
-            SoundSource::Message { .. } => meta.and_then(|meta| meta.duration),
-            SoundSource::Draft { duration, .. } => Some(*duration),
-        };
-        let length = playing.reported.length.or(fallback_len);
-        let position = match playing.reported.position {
-            Some(at) if playing.controllable => at,
-            _ => playing
-                .started
-                .elapsed()
-                .mul_f64(playing.started_speed.factor()),
-        };
-        AudioView::Playing {
-            position: length.map_or(position, |length| position.min(length)),
-            length,
-            paused: playing.reported.paused,
-        }
-    }
-}
-
-/// What the toast says of a kind of file the browser cannot play.
-fn cannot_play(format: Format) -> String {
-    format!(
-        "This browser can't play {}; use Download original",
-        format.name()
-    )
-}
-
 impl App {
     /// What the browser's bottom bar shows of the sound while there is one: a voice
     /// message or other audio, where it is, and whether a tap pauses it (else it stops).
@@ -464,113 +346,6 @@ impl App {
         })
     }
 
-    /// Whether playback speed can be changed here, and how it applies.
-    pub(crate) fn audio_speed_support(&self) -> SpeedSupport {
-        if self.audio.browser.is_some() {
-            SpeedSupport::Live
-        } else if self.platform.is_browser() || self.audio.ssh {
-            SpeedSupport::Unsupported
-        } else {
-            self.audio
-                .player
-                .as_ref()
-                .map_or(SpeedSupport::Unsupported, Player::speed_support)
-        }
-    }
-
-    /// Why playback speed is unavailable here (for greying in the palette, Settings,
-    /// context menu and toasts), or `None` when supported (`mpv`, `ffplay`, or browser).
-    pub(crate) fn audio_speed_refused(&self) -> Option<&'static str> {
-        if self.audio.browser.is_some() {
-            return None;
-        }
-        if self.platform.is_browser() {
-            return Some("browser cannot play audio");
-        }
-        if self.audio.ssh {
-            return Some("over SSH");
-        }
-        match &self.audio.player {
-            Ok(player) => match player.speed_support() {
-                SpeedSupport::Live | SpeedSupport::NextPlay => None,
-                SpeedSupport::Unsupported => Some("needs mpv or ffplay"),
-            },
-            Err(NoPlayer::NoneFound) => Some("no audio player found"),
-            Err(NoPlayer::BadCommand) => Some("audio player setting invalid"),
-            Err(NoPlayer::Missing) => Some("audio player not found"),
-        }
-    }
-
-    /// Playback speed shown as a clickable pill on the audio bar (`None` when the
-    /// configured player does not support speed). While playing on a non-live player
-    /// (e.g. `ffplay`, or native `mpv` whose control socket has not connected), shows
-    /// the speed that is actually playing (`started_speed`) rather than the next-play
-    /// setting.
-    pub(crate) fn audio_bar_speed(&self) -> Option<PlaybackSpeed> {
-        if self.audio_speed_refused().is_some() {
-            return None;
-        }
-        if let Some(playing) = self.audio.playing() {
-            let live_now = self.audio.browser.is_some()
-                || (self.audio_speed_support() == SpeedSupport::Live && playing.controllable);
-            if !live_now {
-                return Some(playing.started_speed);
-            }
-        }
-        Some(self.audio.speed)
-    }
-
-    /// Steps playback speed (`1` cycles `1× → 1.25× → 1.5× → 2× → 1×`, `-1` for Settings
-    /// `←`), persists it as `audio_speed`, and applies it immediately to `mpv` / browser.
-    pub(super) fn step_audio_speed(&mut self, delta: isize) {
-        if let Some(why) = self.audio_speed_refused() {
-            self.show_toast(format!("Playback speed unavailable: {why}"));
-            return;
-        }
-        let next = self.audio.speed.step(delta);
-        self.audio.speed = next;
-        self.save_setting("audio_speed", next.name());
-        self.dirty = true;
-        let support = self.audio_speed_support();
-        let playing = self.audio.playing();
-        let is_playing = playing.is_some();
-        let is_controllable = playing.is_some_and(|p| p.controllable);
-        if support == SpeedSupport::Live
-            && let Some(playing) = playing
-        {
-            let _ = playing.control.send(Control::SetSpeed(next));
-            self.drain_audio_controls();
-        }
-        if matches!(self.modal, Some(crate::modal::Modal::Settings(_))) {
-            return;
-        }
-        let pill_visible = self
-            .hits
-            .rect_of(crate::ui::hit::HitId::AudioSpeed)
-            .is_some();
-        match (support, is_playing) {
-            (SpeedSupport::NextPlay, true) => {
-                self.show_toast(format!(
-                    "Playback speed: {} (from the next play with ffplay)",
-                    next.label()
-                ));
-            }
-            (SpeedSupport::Live, true) if self.audio.browser.is_none() && !is_controllable => {
-                self.show_toast(format!(
-                    "Playback speed: {} (from the next play)",
-                    next.label()
-                ));
-            }
-            // When the speed pill was drawn on the last frame (browser bottom bar or
-            // visible inline row), it already updates in place — skipping the toast keeps
-            // the bottom bar's pill clickable for consecutive taps in the browser.
-            (SpeedSupport::Live, true) if pill_visible => {}
-            _ => {
-                self.show_toast(format!("Playback speed: {}", next.label()));
-            }
-        }
-    }
-
     /// A click or tap on the bottom bar's playback item: pauses or goes on where the
     /// sound can be paused (in the browser through its control channel, as
     /// `OsRequest::AudioControl`), else stops it (also while it loads).
@@ -584,34 +359,6 @@ impl App {
             let _ = playing.control.send(Control::TogglePause);
         } else {
             self.stop_audio();
-        }
-    }
-
-    /// The browser's page plays sounds itself (its audio element), the kinds in
-    /// `formats` (what its `canPlayType` said). Once, at the page's start.
-    pub fn set_audio_formats(&mut self, formats: Formats) {
-        self.audio.browser = Some(formats);
-    }
-
-    /// What was sent on the browser's sound's control channel goes to the page, in
-    /// order; the channel of a sound that is gone is let go. Before each request about a
-    /// sound, so that one sound's last word comes before the next one's first.
-    pub(super) fn drain_audio_controls(&mut self) {
-        let Some((id, receiver)) = &mut self.audio.browser_control else {
-            return;
-        };
-        let id = *id;
-        let gone = loop {
-            match receiver.try_recv() {
-                Ok(control) => self
-                    .os_requests
-                    .push(OsRequest::AudioControl { id, control }),
-                Err(TryRecvError::Empty) => break false,
-                Err(TryRecvError::Disconnected) => break true,
-            }
-        };
-        if gone {
-            self.audio.browser_control = None;
         }
     }
 
@@ -808,211 +555,6 @@ impl App {
         self.dirty = true;
     }
 
-    /// Whether the open conversation has a recorded voice message waiting in the composer.
-    pub(crate) fn has_waiting_voice_note(&self) -> bool {
-        self.attachments()
-            .iter()
-            .any(|file| self.attach.voice(file).is_some())
-    }
-
-    /// Whether a waiting voice message in the open conversation can be played here.
-    pub(crate) fn can_play_voice_note(&self) -> bool {
-        self.has_waiting_voice_note() && self.audio.offered()
-    }
-
-    /// Whether a waiting voice message in the open conversation is currently playing.
-    pub(crate) fn playing_voice_note_here(&self) -> bool {
-        self.audio.is_draft_playing_in(self.attach_scope().as_ref())
-    }
-
-    /// `Alt-L` and the palette: plays the newest waiting voice message in the open
-    /// conversation, or stops the waiting voice message that plays here.
-    pub(super) fn play_voice_note(&mut self) {
-        let Some(scope) = self.attach_scope() else {
-            return;
-        };
-        if self.audio.is_draft_playing_in(Some(&scope)) {
-            self.stop_audio();
-            return;
-        }
-        let chosen = self
-            .attach
-            .files(Some(&scope))
-            .iter()
-            .rev()
-            .find_map(|file| {
-                self.attach
-                    .voice(file)
-                    .map(|voice| (voice.data(), voice.duration))
-            });
-        match chosen {
-            Some((data, duration)) => self.start_draft_audio(scope, data, duration),
-            None => self.show_toast("No voice message waiting in the composer"),
-        }
-    }
-
-    /// Click on `▶` / `■` on waiting attachment `index`: plays that waiting voice
-    /// message, or stops it if it is what plays.
-    pub(super) fn play_voice_note_at(&mut self, index: usize) {
-        if self.modal.is_some() || self.help_open || self.images.viewer_open() || self.video_open()
-        {
-            return;
-        }
-        if !crate::action::Action::PlayVoiceNote
-            .available_with_voice(self.platform, self.browser_voice_enabled())
-        {
-            return;
-        }
-        let Some(scope) = self.attach_scope() else {
-            return;
-        };
-        // Only a voice message recorded here plays (or is playing).
-        let Some((key, data, duration)) = self
-            .attach
-            .files(Some(&scope))
-            .get(index)
-            .and_then(|file| self.attach.voice(file))
-            .map(|voice| (voice.draft_key(), voice.data(), voice.duration))
-        else {
-            return;
-        };
-        if self.audio.is_draft_playing(&key) {
-            self.stop_audio();
-            return;
-        }
-        self.start_draft_audio(scope, data, duration);
-    }
-
-    fn start_draft_audio(
-        &mut self,
-        scope: Scope,
-        data: super::voice::VoiceData,
-        duration: Duration,
-    ) {
-        if self.audio.take.is_some() {
-            self.show_toast("Stop the recording before playing a sound");
-            return;
-        }
-        match data {
-            super::voice::VoiceData::Bytes(bytes) => {
-                let Some(formats) = self.audio.browser else {
-                    self.show_toast("This browser cannot play audio here");
-                    return;
-                };
-                if !formats.can(Format::OggOpus) {
-                    self.show_toast("This browser cannot play Ogg/Opus previews here");
-                    return;
-                }
-                // One playable medium at a time.
-                self.drop_video();
-                self.gallery_behind = None;
-                self.stop_audio();
-                self.drain_audio_controls();
-                self.audio.next_id += 1;
-                let id = self.audio.next_id;
-                let (control, receiver) = unbounded_channel();
-                let room_id = scope.0.clone();
-                let key = super::voice::DraftKey::Bytes(Arc::clone(&bytes));
-                self.audio.current = Some(Sound {
-                    id,
-                    room_id,
-                    source: SoundSource::Draft {
-                        scope,
-                        key,
-                        duration,
-                    },
-                    phase: Phase::Playing(Playing {
-                        control,
-                        started: Instant::now(),
-                        started_speed: self.audio.speed,
-                        controllable: true,
-                        reported: Reported::default(),
-                    }),
-                    stated: Some(Format::OggOpus),
-                    voice: true,
-                });
-                self.audio.browser_control = Some((id, receiver));
-                self.os_requests.push(OsRequest::PlayVoicePreview {
-                    id,
-                    bytes: bytes.to_vec(),
-                    mime: Format::OggOpus.blob_type(),
-                    speed: self.audio.speed,
-                });
-                self.dirty = true;
-            }
-            super::voice::VoiceData::File(file) => {
-                if self.audio.ssh {
-                    self.show_toast("Audio plays on the machine matrix-rat runs on");
-                    return;
-                }
-                let player = match self.audio.player.clone() {
-                    Ok(player) => player,
-                    Err(why) => {
-                        self.show_toast(why.message());
-                        return;
-                    }
-                };
-                // One playable medium at a time.
-                self.drop_video();
-                self.gallery_behind = None;
-                self.stop_audio();
-                self.audio.next_id += 1;
-                let id = self.audio.next_id;
-                let (control, receiver) = unbounded_channel();
-                let key = super::voice::DraftKey::Path(file.path().to_owned());
-                let room_id = scope.0.clone();
-                let started_speed = player.applied_speed(self.audio.speed);
-                self.audio.current = Some(Sound {
-                    id,
-                    room_id,
-                    source: SoundSource::Draft {
-                        scope,
-                        key,
-                        duration,
-                    },
-                    phase: Phase::Playing(Playing {
-                        control,
-                        started: Instant::now(),
-                        started_speed,
-                        controllable: false,
-                        reported: Reported::default(),
-                    }),
-                    stated: None,
-                    voice: true,
-                });
-                self.audio.start = Some(audio::Request {
-                    id,
-                    player,
-                    file,
-                    // Named by the shell, which starts the player.
-                    socket: None,
-                    speed: self.audio.speed,
-                    control: receiver,
-                });
-                self.dirty = true;
-            }
-        }
-    }
-
-    /// Stops playback if a waiting voice note (not a timeline message) is playing.
-    pub(super) fn stop_draft_audio(&mut self) {
-        if self
-            .audio
-            .current
-            .as_ref()
-            .is_some_and(|sound| matches!(sound.source, SoundSource::Draft { .. }))
-        {
-            self.stop_audio();
-        }
-    }
-
-    /// Stops playback if the waiting voice note identified by `key` is what plays.
-    pub(super) fn stop_draft_audio_for(&mut self, key: &super::voice::DraftKey) {
-        if self.audio.is_draft_playing(key) {
-            self.stop_audio();
-        }
-    }
-
     /// Stops what plays, or gives up its download; nothing if nothing plays.
     pub(crate) fn stop_audio(&mut self) {
         // A player not started yet: its file goes with it.
@@ -1032,18 +574,6 @@ impl App {
         }
         self.audio.shown = None;
         self.dirty = true;
-    }
-
-    /// In the browser: the sound its element was readied for (`OsRequest::UnlockAudio`)
-    /// will not come, so it lets its silent clip and the lock screen's words go. Each way
-    /// a loading sound ends without `OsRequest::PlayAudio` comes here; the terminal has
-    /// nothing to let go.
-    pub(super) fn release_browser_audio(&mut self) {
-        if self.audio.browser.is_some() {
-            // An earlier sound's last word first.
-            self.drain_audio_controls();
-            self.os_requests.push(OsRequest::ReleaseAudio);
-        }
     }
 
     /// Whether a sound's file is on its way (`Esc` gives it up).
@@ -1127,43 +657,6 @@ impl App {
             socket: None,
             speed: self.audio.speed,
             control: receiver,
-        });
-    }
-
-    /// The bytes of sound `id` arrived: the page plays them, unless they show a kind it
-    /// cannot play (the bytes are believed over the sender's word).
-    fn play_in_browser(&mut self, id: u64, bytes: Vec<u8>) {
-        let (Some(formats), Some(sound)) = (self.audio.browser, self.audio.current.as_mut()) else {
-            self.audio.current = None;
-            self.release_browser_audio();
-            return;
-        };
-        let format = Format::sniff(&bytes).or(sound.stated);
-        if let Some(format) = format.filter(|format| !formats.can(*format)) {
-            self.audio.current = None;
-            self.release_browser_audio();
-            self.show_toast(cannot_play(format));
-            return;
-        }
-        let voice = sound.voice;
-        let speed = self.audio.speed;
-        let (control, receiver) = unbounded_channel();
-        sound.phase = Phase::Playing(Playing {
-            control,
-            started: Instant::now(),
-            started_speed: speed,
-            controllable: false,
-            reported: Reported::default(),
-        });
-        // An earlier sound's last word first; then this one's channel is listened to.
-        self.drain_audio_controls();
-        self.audio.browser_control = Some((id, receiver));
-        self.os_requests.push(OsRequest::PlayAudio {
-            id,
-            bytes,
-            mime: format.map_or("", Format::blob_type),
-            voice,
-            speed,
         });
     }
 
