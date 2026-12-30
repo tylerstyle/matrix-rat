@@ -9,16 +9,16 @@
 //! 1. the field or button with the focus,
 //! 2. a line of the news: an error that nobody sees is worse than a button that Tab brings
 //!    into sight. A hint has this line where there is no news,
-//! 3. the other fields and buttons, these close together. Where they have no room, the buttons
-//!    are cut to fit into fewer rows; where that does not do, all of them scroll to the one with
-//!    the focus,
+//! 3. the other fields and buttons, the buttons one column apart. Where they have no room, the
+//!    buttons are cut to fit into fewer rows; where that does not do, all of them scroll to the
+//!    one with the focus,
 //! 4. a line of words that scroll: in one line all of them can still be read,
 //! 5. beside news, the button that pastes: whoever pasted something wrong pastes again,
 //! 6. the rest of the news: what the window is for its title says, too, but not what went wrong,
 //! 7. the first line of each group of words: what is asked, and whom or what it is about,
 //! 8. without news, the button that pastes: there are other ways to paste,
 //! 9. the rest of the words, and then that of a hint,
-//! 10. the rows that buttons need to stand further apart,
+//! 10. the rows that buttons take to stand two columns apart,
 //! 11. blank rows: none of them takes the place of something to read. Those kept free for news
 //!     come late, and the one above it all comes last.
 //!
@@ -174,7 +174,7 @@ enum Written<'a> {
     Scrolled(Vec<(String, Style)>, Vec<(String, Style)>, &'a mut usize),
     Field(Field<'a>),
     Switch(Switch<'a>),
-    /// And the rows they need, close together and further apart.
+    /// And the rows they need, one column apart and two.
     Buttons(Vec<Pill<'a>>, usize, usize),
     /// And the rows kept for it.
     News(Vec<String>, Role, usize),
