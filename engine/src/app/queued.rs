@@ -304,9 +304,7 @@ impl App {
                     || self.edits.any()
                     || rooms.any(|room| self.on_its_way_from(&room.id))
             }
-            Rooms::These(rooms) => rooms
-                .iter()
-                .any(|room| self.on_its_way_from(room) || self.drafts.texts_out_in(room)),
+            Rooms::These(rooms) => rooms.iter().any(|room| self.on_its_way_from(room)),
         }
     }
 }
