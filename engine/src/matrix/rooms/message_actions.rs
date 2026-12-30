@@ -4,6 +4,7 @@
 //! Changing the text of a message is sending, see [`super::sending`]. Pinning is in
 //! [`crate::matrix::moderation`].
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
@@ -93,39 +94,37 @@ impl Timelines {
                     .as_deref()
                     .map(crate::text::sanitize)
                     .filter(|s| !crate::text::is_blank(s));
-                self.with_active_timeline(
-                    &room_id,
-                    "Could not delete",
-                    move |timeline| async move {
-                        let target = item_id(&item)?;
-                        // The deletion of what is at the server goes through the queue. (What never
-                        // went is just taken out.)
-                        if matches!(item, ItemRef::Event(_)) {
-                            would_go(timeline.room(), &left, &outbox)?;
-                        }
-                        let failed = matches!(item, ItemRef::Transaction(_))
-                            && find_event(&timeline, &target).await.is_some_and(|event| {
-                                matches!(
-                                    event.send_state(),
-                                    Some(EventSendState::SendingFailed { .. })
-                                )
-                            });
-                        delete(&timeline, &target, clean_reason.as_deref())
-                            .await
-                            .sdk()?;
-                        if failed {
-                            // A message that failed with an error taken as passing left the
-                            // room's queue stopped: aborting it only wakes the queue, and what
-                            // was held up behind it would wait for its pause.
-                            tried(&outbox, timeline.room());
-                        }
-                        if let ItemRef::Event(id) = item {
+                // A message that is on its way is in the live timeline alone, also if the user has
+                // just gone to an older part of the room.
+                let is_on_its_way = matches!(item, ItemRef::Transaction(_));
+                let what = "Could not delete";
+                let work = move |timeline: Arc<Timeline>| async move {
+                    let target = item_id(&item)?;
+                    // The deletion of what is at the server goes through the queue. (What never
+                    // went is just taken out.)
+                    if !is_on_its_way {
+                        would_go(timeline.room(), &left, &outbox)?;
+                    }
+                    delete(&timeline, &target, clean_reason.as_deref())
+                        .await
+                        .sdk()?;
+                    match item {
+                        // If it failed with an error taken as passing, the room's queue is
+                        // stopped: taking it out only wakes the queue, and what was held up behind
+                        // it would wait for its pause. (Whether it had failed is not asked: it may
+                        // in the last moment.)
+                        ItemRef::Transaction(_) => tried(&outbox, timeline.room()),
+                        ItemRef::Event(id) => {
                             lock_or_recover(&cache).invalidate_room_event(&rid, &id);
                         }
-                        Ok(())
-                    },
-                )
-                .await;
+                    }
+                    Ok(())
+                };
+                if is_on_its_way {
+                    self.with_timeline(&room_id, what, work).await;
+                } else {
+                    self.with_active_timeline(&room_id, what, work).await;
+                }
             }
             MatrixCmd::Retry { room_id, item } => {
                 let (outbox, left) = (self.outbox.clone(), self.left.clone());

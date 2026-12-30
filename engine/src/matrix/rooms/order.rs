@@ -329,6 +329,34 @@ impl Stage {
         shown.expect("nothing waits to be sent")
     }
 
+    /// Until nothing of the room is in the send queue.
+    async fn none_waits(&self) {
+        let room = self.timelines.client.get_room(<_>::try_from(ROOM).unwrap());
+        let queue = room.unwrap().send_queue();
+        let is_out = async {
+            while !queue.subscribe().await.unwrap().0.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let is_out = tokio::time::timeout(Duration::from_secs(20), is_out).await;
+        is_out.expect("it is taken out of the send queue");
+    }
+
+    /// The user goes to a message from before what is loaded, and sees that part of the room.
+    async fn jumps(&mut self) {
+        let jumps = MatrixCmd::OpenEvent {
+            room_id: ROOM.to_owned(),
+            event_id: OLD.to_owned(),
+            thread_root: None,
+            generation: 2,
+        };
+        self.timelines.handle(jumps).await;
+        let opened = self.timelines.next_opened().await.unwrap();
+        self.timelines.on_opened(opened).await;
+        let is_there = |all: &[crate::model::Message]| super::tests::message_of(all, OLD).is_some();
+        timeline_where(&mut self.events, ROOM, 2, is_there).await;
+    }
+
     /// Whether anything goes out.
     async fn sends(&self, on: bool) {
         self.timelines.client.send_queue().set_enabled(on).await;
@@ -426,19 +454,7 @@ async fn a_short_text_goes_out_before_the_one_written_after_it() {
 /// A message that was jumped to is fetched once more for an answer to it, and for an edit of it.
 async fn overtaken_after_a_jump(first: impl Fn() -> MatrixCmd) -> usize {
     let mut stage = Stage::open().await;
-    let jumps = MatrixCmd::OpenEvent {
-        room_id: ROOM.to_owned(),
-        event_id: OLD.to_owned(),
-        thread_root: None,
-        generation: 2,
-    };
-    stage.timelines.handle(jumps).await;
-    let opened = stage.timelines.next_opened().await.unwrap();
-    stage.timelines.on_opened(opened).await;
-    timeline_where(&mut stage.events, ROOM, 2, |all| {
-        super::tests::message_of(all, OLD).is_some()
-    })
-    .await;
+    stage.jumps().await;
     let mut overtaken = 0;
     for _ in 0..ROUNDS {
         overtaken += usize::from(stage.overtaken(first()).await);
