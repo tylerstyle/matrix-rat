@@ -20,6 +20,14 @@ use crate::ui::text_popup::room_for_text;
 /// The widest such a page gets.
 const WIDTH: u16 = 66;
 
+/// The button that does it, in long and in short words, and the one that does not: in words that
+/// leave both in one row of `room` columns. On a narrow screen a second row for them is one less
+/// for what has to be said.
+fn go_or_not([long, short]: [&'static str; 2], room: u16) -> Vec<(usize, &'static str)> {
+    let ways = [(long, "[Cancel]"), (short, "[Cancel]"), (short, "[Back]")];
+    in_one_row(ways.map(|(go, not)| vec![(1, go), (2, not)]), room)
+}
+
 pub(super) fn draw_encrypt(
     frame: &mut Frame,
     app: &mut App,
@@ -33,18 +41,10 @@ pub(super) fn draw_encrypt(
     // One line of the narrowest window has no more than 16 columns.
     const SHORTER: [&str; 2] = ["This cannot be undone.", "Can't be undone."];
     const AFTER: &str = "You will not be able to turn encryption off later.";
-    // In shorter words on a narrow screen: a second row for them is one less for what has to be
-    // said.
-    const BUTTONS: [(&str, &str); 3] = [
-        ("[Turn encryption on]", "[Cancel]"),
-        ("[Turn on]", "[Cancel]"),
-        ("[Turn on]", "[Back]"),
-    ];
 
     let room = usize::from(room_for_text(area, WIDTH)).max(1);
     let lines = |text: &str| wrap_at_spaces(text, room).len();
-    let buttons = BUTTONS.map(|(go, back)| vec![(1, go), (2, back)]);
-    let buttons = in_one_row(buttons, room as u16);
+    let buttons = go_or_not(["[Turn encryption on]", "[Turn on]"], room as u16);
     // The rows for something to read, beside the one of the field and the one of the buttons.
     // That it cannot be undone is said whole in every window: in one short line where the long
     // words have no room beside a line of the news, and in place of the hint where there is a
@@ -131,7 +131,7 @@ pub(super) fn draw_upgrade(
         title: "Upgrade room",
         first: Role::Error,
         text,
-        go: "[Upgrade room]",
+        go: ["[Upgrade room]", "[Upgrade]"],
         hint: "The new room opens when ready.",
         error,
     };
@@ -155,9 +155,9 @@ pub(super) fn draw_list(
             |server| truncate(&sanitize_line(server), 60),
         );
     let (what, go) = if info.space {
-        ("space", "[List space]")
+        ("space", ["[List space]", "[List]"])
     } else {
-        ("room", "[List room]")
+        ("room", ["[List room]", "[List]"])
     };
     let mut text = vec![
         format!("This makes the {what} public in the directory of {server}."),
@@ -190,8 +190,8 @@ struct Question<'a> {
     text: Vec<String>,
     /// How the first one looks, in bold.
     first: Role,
-    /// The button that does it; the other one cancels.
-    go: &'a str,
+    /// The button that does it, in long and in short words.
+    go: [&'static str; 2],
     /// The last line while there is nothing else to say.
     hint: &'a str,
     error: Option<&'a str>,
@@ -218,7 +218,7 @@ fn draw_question(
         }
         text.push((paragraph, style));
     }
-    let buttons = [(1, question.go), (2, "[Cancel]")];
+    let buttons = go_or_not(question.go, room_for_text(area, WIDTH));
     let parts = vec![
         Part::Scrolled(text, scroll),
         Part::Gap,
