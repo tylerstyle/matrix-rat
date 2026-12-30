@@ -1,12 +1,13 @@
 // Typing: what Return does on a phone and what becomes of marked text there, dead keys and input
 // methods on a computer, and a key that is held down.
 
-import { noted, ok, pageUrl, sleep, until } from "./driver/run.mjs";
+import { ok, pageUrl, sleep, until } from "./driver/run.mjs";
 import { demoUrl, fits, GRID, Page, sizeNote } from "./driver/page.mjs";
 import { WINDOW_READ } from "./driver/login.mjs";
-import { throwaway } from "./driver/accounts.mjs";
+import { ask, needRoom } from "./driver/server.mjs";
+import { need, throwaway } from "./driver/accounts.mjs";
 
-// --- 2e. "Enter on phones" (D5) and OnePlus fixes (Task 178) ---
+// --- "Enter on phones", and what a OnePlus showed ------------------------------------
 
 export async function kb() {
   const kb = await Page.open("kb-phone", null, 390, 844);
@@ -23,7 +24,7 @@ export async function kb() {
     await sleep(120);
   };
 
-  // D5: "Enter on phones", flipped at run time through the command palette.
+  // "Enter on phones", flipped at run time through the command palette.
   const flipSetting = async (touchId, toast) => {
     await kb.pressBar("palette", touchId);
     await kb.waitText("Command palette", 5000);
@@ -107,7 +108,7 @@ export async function kb() {
     `alt=${altLatched.alt?.state}->${altSpent.alt?.state}, prevented=${altPrevented}, value=${JSON.stringify(twoLines.ta?.value)}, notSent=${notSent}`);
   await clearField();
 
-  // The OnePlus round (Task 178): the phone's shape there, 384 wide, 725 high and 446 with
+  // The OnePlus round: the phone's shape there, 384 wide, 725 high and 446 with
   // the keyboard up, with Return set to send.
   const fieldNow = () => kb.eval(`(() => { const t = document.getElementById('field-text') || document.getElementById('field-line') || document.getElementById('field-secret');
     return { value: t?.value ?? '', start: t?.selectionStart ?? 0, end: t?.selectionEnd ?? 0,
@@ -168,13 +169,13 @@ export async function kb() {
       hasRoomsBar && hasStatusLine,
     `kbClass=${shortBar.kbClass}, barHidden=${shortBar.hidden}, barHeight=${shortBar.height}, termTop=${shortBar.termTop}, roomsBar=${hasRoomsBar}, statusLine=${hasStatusLine}`);
 
-  // O3: "Line break" in the palette, with the keyboard up: it goes in at the caret, the
+  // "Line break" in the palette, with the keyboard up: it goes in at the caret, the
   // keyboard stays up and the field keeps its focus (typed, and tapped without typing).
   await kb.cmd("Input.insertText", { text: "aa" });
   await kb.waitText("aa", 5000);
   // Record focusin relatedTarget across Composer (field-text) -> Palette (field-line) ->
   // Composer (field-text) to prove attach+focus happens before detach on every swap.
-  const o3SwapStart = await kb.eval(`(() => {
+  const breakSwapStart = await kb.eval(`(() => {
     const startActive = document.activeElement?.id ?? null;
     const events = [];
     const onFocusIn = (e) => {
@@ -183,31 +184,31 @@ export async function kb() {
         relatedTarget: e.relatedTarget?.id ?? null,
       });
     };
-    window.__mrO3FocusSwaps = { events, onFocusIn };
+    window.__mrBreakFocusSwaps = { events, onFocusIn };
     document.addEventListener('focusin', onFocusIn);
     return startActive;
   })()`);
-  let o3Swaps = [];
-  let o3Palette = false;
-  let o3Listed = false;
-  let o3During = {};
-  let o3Closed = false;
-  let o3After = {};
+  let breakSwaps = [];
+  let breakPalette = false;
+  let breakListed = false;
+  let breakDuring = {};
+  let breakClosed = false;
+  let breakAfter = {};
   try {
     await kb.pressBar("palette", 71);
-    o3Palette = await kb.waitText("Command palette", 5000);
-    o3Listed = await kb.waitText("Line break", 5000);
-    o3During = await fieldNow();
+    breakPalette = await kb.waitText("Command palette", 5000);
+    breakListed = await kb.waitText("Line break", 5000);
+    breakDuring = await fieldNow();
     await kb.cmd("Input.insertText", { text: "line" });
     await sleep(150);
     await kb.key("Enter", "Enter", 13);
-    o3Closed = await kb.waitGone("Command palette", 5000);
+    breakClosed = await kb.waitGone("Command palette", 5000);
     await sleep(150);
-    o3After = await fieldNow();
+    breakAfter = await fieldNow();
   } finally {
-    o3Swaps = await kb.eval(`(() => {
-      const state = window.__mrO3FocusSwaps;
-      delete window.__mrO3FocusSwaps;
+    breakSwaps = await kb.eval(`(() => {
+      const state = window.__mrBreakFocusSwaps;
+      delete window.__mrBreakFocusSwaps;
       if (state) document.removeEventListener('focusin', state.onFocusIn);
       return state ? state.events : [];
     })()`);
@@ -216,42 +217,42 @@ export async function kb() {
   await sleep(150);
   await kb.pressBar("palette", 72);
   await kb.waitText("Command palette", 5000);
-  const o3Row = await kb.find("Line break");
-  if (o3Row) await kb.tap(o3Row[0], o3Row[1], 73);
-  const o3Closed2 = await kb.waitGone("Command palette", 5000);
+  const breakRow = await kb.find("Line break");
+  if (breakRow) await kb.tap(breakRow[0], breakRow[1], 73);
+  const breakClosed2 = await kb.waitGone("Command palette", 5000);
   await sleep(250);
-  const o3Tapped = await fieldNow();
+  const breakTapped = await fieldNow();
   await kb.screenshot("6l-oneplus-palette-line-break.png");
   ok("OnePlus O3: Line break in the palette (the key bar's ☰) with the keyboard up goes in at the caret, and the keyboard and the field's focus stay",
-    o3Palette && o3Listed && o3During.active === "field-line" &&
-    o3During.type === "search" && o3During.inputMode === "search" &&
-    !o3During.hasSecret && o3During.passwordCount === 0 &&
-    o3SwapStart === "field-text" &&
-    o3Swaps.length === 2 &&
-    o3Swaps[0].target === "field-line" && o3Swaps[0].relatedTarget === "field-text" &&
-    o3Swaps[1].target === "field-text" && o3Swaps[1].relatedTarget === "field-line" &&
-    o3Closed && o3After.value === "aa\n" && o3After.start === 3 && o3After.active === "field-text" &&
-    !!o3Row && o3Closed2 && o3Tapped.value === "aa\nbb\n" && o3Tapped.start === 6 &&
-    o3Tapped.active === "field-text",
-    `during=${o3During.active}/${o3During.type}/${o3During.inputMode}/sec=${o3During.hasSecret}, swaps=${o3SwapStart}->${JSON.stringify(o3Swaps)}, typed=${JSON.stringify(o3After.value)}@${o3After.start}/${o3After.active}, tapped=${JSON.stringify(o3Tapped.value)}@${o3Tapped.start}/${o3Tapped.active}`);
+    breakPalette && breakListed && breakDuring.active === "field-line" &&
+    breakDuring.type === "search" && breakDuring.inputMode === "search" &&
+    !breakDuring.hasSecret && breakDuring.passwordCount === 0 &&
+    breakSwapStart === "field-text" &&
+    breakSwaps.length === 2 &&
+    breakSwaps[0].target === "field-line" && breakSwaps[0].relatedTarget === "field-text" &&
+    breakSwaps[1].target === "field-text" && breakSwaps[1].relatedTarget === "field-line" &&
+    breakClosed && breakAfter.value === "aa\n" && breakAfter.start === 3 && breakAfter.active === "field-text" &&
+    !!breakRow && breakClosed2 && breakTapped.value === "aa\nbb\n" && breakTapped.start === 6 &&
+    breakTapped.active === "field-text",
+    `during=${breakDuring.active}/${breakDuring.type}/${breakDuring.inputMode}/sec=${breakDuring.hasSecret}, swaps=${breakSwapStart}->${JSON.stringify(breakSwaps)}, typed=${JSON.stringify(breakAfter.value)}@${breakAfter.start}/${breakAfter.active}, tapped=${JSON.stringify(breakTapped.value)}@${breakTapped.start}/${breakTapped.active}`);
 
-  // O4: typed text, a word selected by a long press, the keyboard closed by a tap on a
+  // Typed text, a word selected by a long press, the keyboard closed by a tap on a
   // message, then the menu's Line break: at the caret the field had, not at the start.
   await clearField();
   await kb.cmd("Input.insertText", { text: "aa\nbb" });
   await kb.waitText("bb", 5000);
-  const o4Typed = await fieldNow();
+  const pressTyped = await fieldNow();
   await kb.eval(`(() => { const t = document.getElementById('field-text'); t.setSelectionRange(0, 2);
     document.dispatchEvent(new Event('selectionchange')); t.dispatchEvent(new Event('select')); return true; })()`);
   await sleep(200);
-  const o4Range = await fieldNow();
+  const pressRange = await fieldNow();
   await tapMessage(74);
   await kb.size(384, 725, true);
   await sleep(300);
-  const o4Blurred = await fieldNow();
+  const pressBlurred = await fieldNow();
   await longPressBox(75);
-  const o4Menu = await lineBreakFromMenu(76);
-  const o4End = await fieldNow();
+  const pressMenu = await lineBreakFromMenu(76);
+  const pressEnd = await fieldNow();
   await kb.screenshot("6m-oneplus-menu-line-break.png");
   // And with a caret in the middle of the draft.
   await tapComposer(77);
@@ -264,21 +265,21 @@ export async function kb() {
   await tapMessage(78);
   await sleep(300);
   await longPressBox(79);
-  const o4Menu2 = await lineBreakFromMenu(80);
-  const o4Middle = await fieldNow();
+  const pressMenu2 = await lineBreakFromMenu(80);
+  const pressMiddle = await fieldNow();
   // The keyboard is closed, so the field has no focus and its own caret is left alone
   // (1.6.1: iOS focuses a field whose caret is set inside a tap); the app keeps its caret:
   // a second Line break from the menu goes in right after the first.
   await longPressBox(181);
-  const o4Menu3 = await lineBreakFromMenu(182);
-  const o4Again = await fieldNow();
+  const pressMenu3 = await lineBreakFromMenu(182);
+  const pressAgain = await fieldNow();
   ok("OnePlus O4: the menu's Line break goes in at the last caret (a word selected, the keyboard closed by a tap on a message), at the end and in the middle",
-    o4Typed.start === 5 && o4Range.start === 0 && o4Range.end === 2 && o4Blurred.active !== "field-text" &&
-    o4Menu && o4End.value === "aa\nbb\n" &&
-    o4Menu2 && o4Middle.value === "aa\n\nbb" && o4Middle.active !== "field-text" &&
-    o4Menu3 && o4Again.value === "aa\n\n\nbb" && o4Again.active !== "field-text",
-    `range=${o4Range.start}-${o4Range.end}, end=${JSON.stringify(o4End.value)}, middle=${JSON.stringify(o4Middle.value)}/${o4Middle.active}, ` +
-      `again=${JSON.stringify(o4Again.value)}/${o4Again.active}`);
+    pressTyped.start === 5 && pressRange.start === 0 && pressRange.end === 2 && pressBlurred.active !== "field-text" &&
+    pressMenu && pressEnd.value === "aa\nbb\n" &&
+    pressMenu2 && pressMiddle.value === "aa\n\nbb" && pressMiddle.active !== "field-text" &&
+    pressMenu3 && pressAgain.value === "aa\n\n\nbb" && pressAgain.active !== "field-text",
+    `range=${pressRange.start}-${pressRange.end}, end=${JSON.stringify(pressEnd.value)}, middle=${JSON.stringify(pressMiddle.value)}/${pressMiddle.active}, ` +
+      `again=${JSON.stringify(pressAgain.value)}/${pressAgain.active}`);
   await tapComposer(183);
   await clearField();
 
@@ -439,7 +440,7 @@ export async function kb() {
   await tapComposer(1913);
   await clearField();
 
-  // O5: a tap on a field's label focuses the field (and so opens a phone's keyboard).
+  // A tap on a field's label focuses the field (and so opens a phone's keyboard).
   const openFromPalette = async (query, title, id) => {
     await kb.pressBar("palette", id);
     await kb.waitText("Command palette", 5000);
@@ -467,14 +468,14 @@ export async function kb() {
       autocapitalize: now.autocapitalize,
     };
   };
-  const o5Room = await openFromPalette("create a room", "Topic", 82);
-  const o5Topic = await tapLabel("Topic", 83);
-  const o5Name = await tapLabel("Name", 84);
+  const labelRoom = await openFromPalette("create a room", "Topic", 82);
+  const labelTopic = await tapLabel("Topic", 83);
+  const labelName = await tapLabel("Name", 84);
   await kb.key("Escape", "Escape", 27);
   await kb.waitGone("Topic", 5000);
-  const o5Poll = await openFromPalette("start a poll", "Question", 85);
-  const o5Answer = await tapLabel("Answer 1", 86);
-  const o5Question = await tapLabel("Question", 87);
+  const labelPoll = await openFromPalette("start a poll", "Question", 85);
+  const labelAnswer = await tapLabel("Answer 1", 86);
+  const labelQuestion = await tapLabel("Question", 87);
   await kb.screenshot("6n-oneplus-label-tap.png");
   await kb.key("Escape", "Escape", 27);
   await kb.waitGone("Question", 5000);
@@ -482,13 +483,13 @@ export async function kb() {
   // A name is not corrected: a keyboard does that at Enter, unseen.
   const isName = (f) => f.autocorrect === "off" && f.spellcheck === "false" && f.autocapitalize === "sentences";
   ok("OnePlus O5: a tap on a field's label (Create a room: Topic, Name; the poll: Answer 1, Question) focuses #field-line with prose attrs, those of a name for Name",
-    o5Room && o5Topic.blurred && o5Topic.active === "field-line" && o5Topic.placeholder === "Topic" && isProse(o5Topic) &&
-    o5Name.blurred && o5Name.active === "field-line" && o5Name.placeholder === "Name" && isName(o5Name) &&
-    o5Poll && o5Answer.blurred && o5Answer.active === "field-line" && o5Answer.placeholder === "Answer" && isProse(o5Answer) &&
-    o5Question.blurred && o5Question.active === "field-line" && o5Question.placeholder === "Question" && isProse(o5Question),
-    `topic=${o5Topic.active}/${o5Topic.placeholder}/${o5Topic.autocorrect}, name=${o5Name.active}/${o5Name.placeholder}/${o5Name.autocorrect}, answer=${o5Answer.active}/${o5Answer.placeholder}, question=${o5Question.active}/${o5Question.placeholder}`);
+    labelRoom && labelTopic.blurred && labelTopic.active === "field-line" && labelTopic.placeholder === "Topic" && isProse(labelTopic) &&
+    labelName.blurred && labelName.active === "field-line" && labelName.placeholder === "Name" && isName(labelName) &&
+    labelPoll && labelAnswer.blurred && labelAnswer.active === "field-line" && labelAnswer.placeholder === "Answer" && isProse(labelAnswer) &&
+    labelQuestion.blurred && labelQuestion.active === "field-line" && labelQuestion.placeholder === "Question" && isProse(labelQuestion),
+    `topic=${labelTopic.active}/${labelTopic.placeholder}/${labelTopic.autocorrect}, name=${labelName.active}/${labelName.placeholder}/${labelName.autocorrect}, answer=${labelAnswer.active}/${labelAnswer.placeholder}, question=${labelQuestion.active}/${labelQuestion.placeholder}`);
 
-  // Fix 1 (Report C): at OnePlus geometry (384x725, 15px, 41 cols, 25-col composer box),
+  // At OnePlus geometry (384x725, 15px, 41 cols, 25-col composer box),
   // a full 25-char line "Select these words please" must NOT wrap onto line 2 or scroll
   // scrollTop down, and tapping at chars 5, 12, 20, 8 must move BOTH textarea.selectionStart
   // AND engine cursor to those exact positions (both at 15px and 23px).
@@ -540,8 +541,8 @@ export async function kb() {
     `scroll=${boxMetrics15.scrollTop}/${boxMetrics15.scrollHeight}vs${boxMetrics15.clientHeight}, taps=${JSON.stringify(tapPositions15)}, inserted=${JSON.stringify(afterInsertAt8)}`);
   await clearField();
 
-  // Step text size to 23px via F2 Settings ("Text size") -> check Fix 4 (27-col keybar keeps
-  // ≡ Esc Ctl Alt ↵ ← ↑ ↓ → Pst) AND Fix 1 at 23px (wrapped multi-line tap accuracy).
+  // Step text size to 23px via F2 Settings ("Text size") -> the key bar at 27 columns keeps
+  // ≡ Esc Ctl Alt ↵ ← ↑ ↓ → Pst, and taps on wrapped lines land where they should.
   const stepTextSize = async (steps) => {
     await kb.key("F2", "F2", 113);
     await kb.waitText("Text size", 5000);
@@ -608,7 +609,7 @@ export async function kb() {
   await kb.waitGeometry((x) => x.columns >= 40 && fits(x));
   await sleep(100);
 
-  // Fix 6 (Report F): Room info & "▸ Room settings" on phone viewport (384x725):
+  // Room info & "▸ Room settings" on phone viewport (384x725):
   // - Opening Room info (from Palette AND from closed keyboard) does NOT auto-focus Filter
   // - Tapping "▸ Room settings" keeps keyboard closed
   // - Tapping "Members" filter focuses field-line (type=search, no password input); tapping "▸ Room settings" blurs it again.
@@ -675,7 +676,7 @@ export async function kb() {
     findState.enterHint === "search" && !findState.hasSecret && findState.passwordCount === 0,
     `state=${JSON.stringify(findState)}`);
 
-  // Phone Round 1 F2: "Find a room" from focused composer keeps #field-line focused
+  // "Find a room" from focused composer keeps #field-line focused
   // (Gboard Go / beforeinput insertLineBreak, key bar ↵, and tapping the palette row),
   // typing filters rooms without an extra tap, Palette -> Esc and Palette -> Find in room
   // -> Esc preserve #field-line focus, and blurring #field-line keeps Palette -> Esc blurred.
@@ -697,10 +698,10 @@ export async function kb() {
   })()`);
   await kb.waitGone("Command palette", 5000);
   await sleep(150);
-  const f2GoState = await fieldNow();
+  const roomsGoState = await fieldNow();
   await kb.cmd("Input.insertText", { text: "design" });
   await kb.waitGone("off-topic", 5000);
-  const f2FilteredVal = (await fieldNow()).value;
+  const roomsFilteredVal = (await fieldNow()).value;
   await kb.key("Escape", "Escape", 27); // clear filter
   await sleep(100);
   await kb.key("Escape", "Escape", 27); // back to open room composer
@@ -711,17 +712,17 @@ export async function kb() {
   await kb.pressBar("enter", 129);
   await kb.waitGone("Command palette", 5000);
   await sleep(150);
-  const f2BarState = await fieldNow();
+  const roomsBarState = await fieldNow();
   await kb.key("Escape", "Escape", 27);
   await kb.waitText("3 Message", 5000);
   await tapComposer(130);
 
   await openFindARoomPalette(131);
-  const f2RowPt = await kb.find("Find a room");
-  if (f2RowPt) await kb.tap(f2RowPt[0], f2RowPt[1], 132);
+  const roomsRowPt = await kb.find("Find a room");
+  if (roomsRowPt) await kb.tap(roomsRowPt[0], roomsRowPt[1], 132);
   await kb.waitGone("Command palette", 5000);
   await sleep(150);
-  const f2TapState = await fieldNow();
+  const roomsTapState = await fieldNow();
 
   // From focused rooms filter -> Palette -> Esc preserves #field-line focus.
   await kb.pressBar("palette", 133);
@@ -729,16 +730,16 @@ export async function kb() {
   await kb.key("Escape", "Escape", 27);
   await kb.waitGone("Command palette", 5000);
   await sleep(150);
-  const f2PalEscState = await fieldNow();
+  const roomsPalEscState = await fieldNow();
 
   // From focused rooms filter -> Palette -> "Find in this room" -> Esc preserves #field-line focus.
-  const f2FindOpen = await openFromPalette("find in this room", " Find ", 134);
+  const inRoomOpen = await openFromPalette("find in this room", " Find ", 134);
   await sleep(100);
-  const f2FindState = await fieldNow();
+  const inRoomState = await fieldNow();
   await kb.key("Escape", "Escape", 27);
   await kb.waitGone(" Find ", 5000);
   await sleep(150);
-  const f2FindEscState = await fieldNow();
+  const inRoomEscState = await fieldNow();
 
   // After explicit blur on #field-line (hiding Gboard), Palette -> Esc stays blurred.
   await kb.eval("document.getElementById('field-line').blur(); true");
@@ -748,25 +749,25 @@ export async function kb() {
   await kb.key("Escape", "Escape", 27);
   await kb.waitGone("Command palette", 5000);
   await sleep(150);
-  const f2BlurEscState = await fieldNow();
+  const roomsBlurEscState = await fieldNow();
   // Return to the open room with composer focused for subsequent checks.
   await kb.key("Escape", "Escape", 27);
   await kb.waitText("3 Message", 5000);
   await tapComposer(136);
   ok("Phone Round 1 F2: Find a room keeps #field-line focused (Go, key bar ↵, tap), Palette/Search Esc preserve focus, and blur stays closed",
-    isFilterRooms(f2GoState) && f2FilteredVal === "design" &&
-    isFilterRooms(f2BarState) && !!f2RowPt && isFilterRooms(f2TapState) &&
-    isFilterRooms(f2PalEscState) &&
-    f2FindOpen && f2FindState.active === "field-line" && f2FindState.placeholder === "Find in room" &&
-    isFilterRooms(f2FindEscState) &&
-    notFieldId(f2BlurEscState.active),
-    `go=${JSON.stringify(f2GoState)}, val=${JSON.stringify(f2FilteredVal)}, bar=${f2BarState.active}/${f2BarState.placeholder}, tap=${f2TapState.active}/${f2TapState.placeholder}, palEsc=${f2PalEscState.active}/${f2PalEscState.placeholder}, find=${f2FindState.active}/${f2FindState.placeholder}, findEsc=${f2FindEscState.active}/${f2FindEscState.placeholder}, blurEsc=${f2BlurEscState.active || "-"}`);
+    isFilterRooms(roomsGoState) && roomsFilteredVal === "design" &&
+    isFilterRooms(roomsBarState) && !!roomsRowPt && isFilterRooms(roomsTapState) &&
+    isFilterRooms(roomsPalEscState) &&
+    inRoomOpen && inRoomState.active === "field-line" && inRoomState.placeholder === "Find in room" &&
+    isFilterRooms(inRoomEscState) &&
+    notFieldId(roomsBlurEscState.active),
+    `go=${JSON.stringify(roomsGoState)}, val=${JSON.stringify(roomsFilteredVal)}, bar=${roomsBarState.active}/${roomsBarState.placeholder}, tap=${roomsTapState.active}/${roomsTapState.placeholder}, palEsc=${roomsPalEscState.active}/${roomsPalEscState.placeholder}, find=${inRoomState.active}/${inRoomState.placeholder}, findEsc=${inRoomEscState.active}/${inRoomEscState.placeholder}, blurEsc=${roomsBlurEscState.active || "-"}`);
 
   await kb.size(390, 844, true);
   await sleep(250);
   await tapComposer(88);
 
-  // Task 188: while the composer draft starts with "/" (a slash command, excluding "//"),
+  // While the composer draft starts with "/" (a slash command, excluding "//"),
   // phone autocorrect / spellcheck / autocapitalize turn off and flip right back on after.
   await clearField();
   const readCorrections = () => kb.eval(`(() => {
@@ -810,7 +811,7 @@ export async function kb() {
     `hint=${backField.ta?.enterHint}, beforeinput=${backPrevented}`);
   await kb.close();
 
-  // 1.4.2 (the user's idea): ↵ (Enter) on the key bar, between Alt and ←. With the keyboard
+  // ↵ (Enter) on the key bar, between Alt and ←. With the keyboard
   // closed, the bar's ↓ reaches a Settings entry and ↵ changes it as Enter does, and the
   // keyboard stays closed; in the message box ↵ does what the phone keyboard's Enter does
   // (Settings → Enter on phones: a line break by default, or send), and Alt then ↵ is a
@@ -1055,7 +1056,7 @@ export async function kb() {
   }
 }
 
-// --- 2g. Typing on a computer: dead keys, input methods, and no difference without them ---
+// --- Typing on a computer: dead keys, input methods, and no difference without them ---
 
 export async function desktopTyping() {
   const opened = new Set();
@@ -1544,12 +1545,9 @@ export async function heldKeys() {
   const its = throwaway("hk");
   try {
     const a = await its.register("a");
-    const made = its.need("a room", await its.api("POST", "createRoom", a.access_token,
-      { name: "Held Keys", preset: "private_chat" }));
-    const id = made.json.room_id;
-    noted.named("room", id);
+    const id = await needRoom(a.access_token, "Held Keys");
     const member = encodeURIComponent(`_${a.user_id}_${a.device_id}_m.call`);
-    its.need("a call", await its.api("PUT", `rooms/${encodeURIComponent(id)}/state/m.call.member/${member}`,
+    need("a call", await ask("PUT", `rooms/${encodeURIComponent(id)}/state/m.call.member/${member}`,
       a.access_token, {
         application: "m.call", call_id: "", scope: "m.room", device_id: a.device_id,
         created_ts: Date.now(), expires: 3600000,

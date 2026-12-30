@@ -448,7 +448,7 @@ fn who_looks_at_the_trust_alone_has_a_reason() {
         // All three signing keys go to a new device: beside the standing.
         ("app/grant.rs", 1),
         // Whether it can vouch for another session: after the standing was asked.
-        ("app/devices.rs", 1),
+        ("app/devices/sessions.rs", 1),
         // What it takes to read the backup: no matter who can encrypt for this device.
         ("devices.rs", 1),
         // Nor for the recovery, which is even needed more then.

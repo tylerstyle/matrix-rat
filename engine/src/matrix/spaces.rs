@@ -3,7 +3,6 @@
 //! them out. The SDK keeps the hierarchy up to date; this turns it into plain data.
 
 use std::collections::HashMap;
-use std::pin::Pin;
 use std::time::Duration;
 
 use matrix_sdk::deserialized_responses::RawSyncOrStrippedState;
@@ -24,9 +23,8 @@ use matrix_sdk::{Client, Room, RoomState};
 use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::spaces::SpaceFilter;
 
-use super::MatrixEvent;
 use super::left::LeftRooms;
-use super::manage::{Failed, Limit, ManageEvent, STEPS, TASK_BUDGET, failed};
+use super::manage::{Failed, Limit, STEPS, failed};
 use crate::rt;
 use crate::text::{sanitize, sanitize_line, truncate};
 use crate::time::Instant;
@@ -407,50 +405,11 @@ impl SpaceEdit {
     }
 }
 
-/// How long making a space, and changing what is in one, may take.
-pub(super) const CREATING: Limit = Limit::changes(TASK_BUDGET, "the space was created");
+/// How long changing what is in a space may take.
 pub(super) const EDITING: Limit = Limit::changes(STEPS, "the space was changed");
 
-/// Creates the space and tells who asked which it is, or why there is none.
-pub(super) async fn answer_create(
-    client: Client,
-    events: crate::matrix::MatrixEventTx,
-    request: u64,
-    name: String,
-    topic: Option<String>,
-    alias: Option<String>,
-) {
-    let result = create_space(&client, name, topic, alias).await;
-    let _ = events.send(MatrixEvent::Manage(ManageEvent::SpaceCreated {
-        request,
-        result: result.map_err(|err| CREATING.told(err)),
-    }));
-}
-
-/// Changes the space and tells who asked how it went. The open info of the space is
-/// not asked to look again here: the store has the change only with the next sync,
-/// whose `m.space.child` event does that.
-pub(super) async fn answer_edit(
-    client: Client,
-    left: LeftRooms,
-    events: crate::matrix::MatrixEventTx,
-    request: u64,
-    space_id: String,
-    child_id: String,
-    edit: SpaceEdit,
-) {
-    let result = edit_space(&client, &left, &space_id, &child_id, edit).await;
-    let _ = events.send(MatrixEvent::Manage(ManageEvent::SpaceEdited {
-        request,
-        space_id,
-        child_id,
-        edit,
-        result: result.map_err(|err| EDITING.told(err)),
-    }));
-}
-
 /// A space: public with an address, or by invitation. Its id, or what went wrong.
-async fn create_space(
+pub(super) async fn create_space(
     client: &Client,
     name: String,
     topic: Option<String>,
@@ -480,33 +439,27 @@ async fn create_space(
     Ok(created.room_id().to_string())
 }
 
-/// How long after the start of a change the room's own half of its link to the space is still
-/// worked on: the change itself was made before that, and is told so before the time that it
-/// gets in all ([`EDITING`]) is over.
-const LINK_BY: Duration = STEPS.saturating_sub(Duration::from_secs(5));
-
-/// Works on `extra` for no longer than until it is `late`; not at all if it is that already.
-async fn until(late: Pin<&mut impl Future<Output = ()>>, extra: impl Future<Output = ()>) {
-    tokio::select! {
-        biased;
-        () = late => {
-            tracing::warn!(why = %crate::logsafe::TIMED_OUT, "no time left for the room's link to its space");
-        }
-        () = extra => {}
-    }
+/// The room's own half of its link to a space, which is still to be set or taken away once the
+/// space is changed.
+pub(super) struct Link {
+    room: Room,
+    space: Room,
+    add: bool,
 }
 
+/// Changes what is in a space. What is left to do then is up to the caller, who gives it a time of
+/// its own: the change is made by then.
+///
 /// A space or room left here can look joined while it is not (see `super::left`):
 /// `left` tells those apart.
-async fn edit_space(
+pub(super) async fn edit_space(
     client: &Client,
     left: &LeftRooms,
     space_id: &str,
     child_id: &str,
     edit: SpaceEdit,
-) -> Result<(), Failed> {
+) -> Result<Option<Link>, Failed> {
     let what = edit.what();
-    let late = std::pin::pin!(rt::sleep(LINK_BY));
     let space = super::manage::room(client, space_id)?;
     let child =
         RoomId::parse(child_id).map_err(|_| format!("Could not {what}: that is not a room id."))?;
@@ -538,7 +491,8 @@ async fn edit_space(
                 .send_state_event_for_key(&child, content)
                 .await
                 .map_err(|err| failed(what, &err))?;
-            until(late, link_parent(&room, &space, &own, true)).await;
+            let add = true;
+            return Ok(Some(Link { room, space, add }));
         }
         SpaceEdit::Remove => {
             // Empty content, not a redaction: a redacted state event takes no part in
@@ -548,9 +502,9 @@ async fn edit_space(
                 .await
                 .map_err(|err| failed(what, &err))?;
             // Only in a room we are in: the server would refuse it anyway.
-            if let Some(room) = client.get_room(&child).filter(|room| !left.gone(room)) {
-                until(late, link_parent(&room, &space, &own, false)).await;
-            }
+            let room = client.get_room(&child).filter(|room| !left.gone(room));
+            let add = false;
+            return Ok(room.map(|room| Link { room, space, add }));
         }
         SpaceEdit::Suggest(on) => {
             let Some(mut content) = child_content(&space, &child).await else {
@@ -564,7 +518,7 @@ async fn edit_space(
                 .map_err(|err| failed(what, &err))?;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The `m.space.child` content naming `child` in `space`, if it is in it.
@@ -599,8 +553,9 @@ async fn parent_content(room: &Room, space: &RoomId) -> Option<SpaceParentEventC
 /// The room's own half of the link (`m.space.parent`), where we may set it. The
 /// space alone decides what is in it, so this is a courtesy: failing here is logged,
 /// not reported, and it is not waited for longer than for one request.
-async fn link_parent(room: &Room, space: &Room, own: &UserId, add: bool) {
-    let link = set_parent(room, space, own, add);
+pub(super) async fn link_parent(link: Link) {
+    let Link { room, space, add } = link;
+    let link = set_parent(&room, &space, room.own_user_id(), add);
     if rt::timeout(super::requests::STEP, link).await.is_err() {
         tracing::warn!(why = %crate::logsafe::TIMED_OUT, "could not update the room's link to its space");
     }
@@ -669,7 +624,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::matrix::{ManageCmd, MatrixCmd, MatrixEvent, RoomDetails, spawn};
+    use crate::matrix::{ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, RoomDetails, spawn};
     use crate::paths::Paths;
 
     #[test]
@@ -1033,7 +988,10 @@ mod tests {
         }
         let edited = async |child: &str, edit| {
             let done = edit_space(&client, &left, SPACE, child, edit).await;
-            done.map_err(Failed::could_not)
+            if let Some(link) = done.map_err(Failed::could_not)? {
+                link_parent(link).await;
+            }
+            Ok(())
         };
         // A room left here, though it looks joined, is not put into the space.
         assert_eq!(
@@ -1075,9 +1033,13 @@ mod tests {
         .await;
         let client = fake::client(&server).await;
         let space = get(&client, SPACE);
-        let own = client.user_id().unwrap().to_owned();
+        let link = |room, add| Link {
+            room: get(&client, room),
+            space: space.clone(),
+            add,
+        };
         // Linked again, it is still the room's main space.
-        link_parent(&get(&client, "!main:localhost"), &space, &own, true).await;
+        link_parent(link("!main:localhost", true)).await;
         let sent = server.sent_state("!main:localhost");
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(
@@ -1087,9 +1049,9 @@ mod tests {
         assert_eq!(sent[0].2["canonical"], json!(true));
         // A link that was taken back already is not taken back again; one that is
         // there is.
-        link_parent(&get(&client, "!emptied:localhost"), &space, &own, false).await;
+        link_parent(link("!emptied:localhost", false)).await;
         assert!(server.sent_state("!emptied:localhost").is_empty());
-        link_parent(&get(&client, "!main:localhost"), &space, &own, false).await;
+        link_parent(link("!main:localhost", false)).await;
         assert_eq!(server.sent_state("!main:localhost")[1].2, json!({}));
     }
 

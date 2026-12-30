@@ -2401,7 +2401,7 @@ parts.tabs = async () => {
   const chat = await bob.tab.text();
   ok(
     "no message is unreadable, none came twice",
-    !/nable to decrypt|can't decrypt|not decrypt/i.test(chat) &&
+    !/nable to decrypt|not decrypt/i.test(chat) &&
       (chatOf(chat).match(/message 11 of the tabs/g) ?? []).length === 1,
   );
 

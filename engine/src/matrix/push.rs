@@ -9,11 +9,12 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use matrix_sdk::Client;
 use matrix_sdk::reqwest::{StatusCode, header};
+use matrix_sdk::{Client, SendOutsideWasm};
 use url::Url;
 
 use super::MatrixEvent;
+use super::answer::answer;
 use crate::push::{Gateway, MAX_WELL_KNOWN, Offer, Subscription, pusher, pusher_ids};
 use crate::rt::{self, JoinSet};
 
@@ -130,15 +131,14 @@ impl Push {
         while self.tasks.try_join_next().is_some() {}
         tracing::debug!(?command, "push");
         let client = self.client.clone();
-        let events = self.events.clone();
         let registered = Arc::clone(&self.registered);
         match command {
-            PushCmd::Discover { request } => {
-                self.tasks.spawn(async move {
-                    let offer = ask(&client).await;
-                    let _ = events.send(MatrixEvent::Push(PushEvent::Offer { request, offer }));
-                });
-            }
+            PushCmd::Discover { request } => self.answer(
+                "push::discover",
+                move |offer| PushEvent::Offer { request, offer },
+                Offer::Unreachable,
+                async move { ask(&client).await },
+            ),
             PushCmd::Register {
                 request,
                 gateway,
@@ -147,8 +147,11 @@ impl Push {
             } => {
                 let pushkey = subscription.pushkey().to_owned();
                 let pusher = pusher(&gateway, &subscription, &lang);
-                self.tasks.spawn(async move {
-                    let result =
+                self.answer(
+                    "push::register",
+                    move |result| PushEvent::Registered { request, result },
+                    Err("Something went wrong on this device; try again later".to_owned()),
+                    async move {
                         match rt::timeout(SET_TIME, client.pusher().set(pusher, false)).await {
                             Ok(Ok(())) => {
                                 *lock(&registered) = Some(pushkey);
@@ -165,25 +168,44 @@ impl Push {
                                 tracing::warn!("setting the pusher timed out");
                                 Err("Your server did not answer; try again later".to_owned())
                             }
-                        };
-                    let _ =
-                        events.send(MatrixEvent::Push(PushEvent::Registered { request, result }));
-                });
+                        }
+                    },
+                );
             }
             PushCmd::Unregister { request, pushkey } => {
                 let pushkey = pushkey.or_else(|| lock(&registered).clone());
-                self.tasks.spawn(async move {
-                    let result = match pushkey {
-                        None => Ok(()),
-                        Some(pushkey) => remove(&client, &registered, &pushkey, SET_TIME).await,
-                    };
-                    let _ = events.send(MatrixEvent::Push(PushEvent::Unregistered {
-                        request,
-                        result,
-                    }));
-                });
+                self.answer(
+                    "push::unregister",
+                    move |result| PushEvent::Unregistered { request, result },
+                    Err(
+                        "Something went wrong on this device; its notifications stop once the \
+                         gateway finds this browser gone"
+                            .to_owned(),
+                    ),
+                    async move {
+                        match pushkey {
+                            None => Ok(()),
+                            Some(pushkey) => remove(&client, &registered, &pushkey, SET_TIME).await,
+                        }
+                    },
+                );
             }
         }
+    }
+
+    /// Does `work` in a task of its own, and tells what came of it: a switch in the settings
+    /// waits for it.
+    fn answer<R: SendOutsideWasm + 'static>(
+        &mut self,
+        label: &'static str,
+        event: impl FnOnce(R) -> PushEvent + SendOutsideWasm + 'static,
+        panicked: R,
+        work: impl Future<Output = R> + SendOutsideWasm + 'static,
+    ) {
+        let event = |result| MatrixEvent::Push(event(result));
+        let events = self.events.clone();
+        self.tasks
+            .spawn(answer(label, events, event, panicked, work));
     }
 
     /// Before a logout: removes the pusher set in this session, waiting
@@ -317,6 +339,31 @@ async fn read_bounded(response: matrix_sdk::reqwest::Response) -> Option<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_request_that_panics_is_answered_as_that_request() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, mut told) = crate::matrix::matrix_event_channel();
+        let mut push = Push::new(client, events);
+        push.answer(
+            "test",
+            |offer| PushEvent::Offer { request: 4, offer },
+            Offer::Unreachable,
+            async { panic!("a secret address") },
+        );
+        let told = tokio::time::timeout(Duration::from_secs(20), told.recv()).await;
+        assert!(matches!(
+            told.expect("not answered"),
+            Some(MatrixEvent::Push(PushEvent::Offer {
+                request: 4,
+                offer: Offer::Unreachable,
+            }))
+        ));
+    }
 
     #[test]
     fn the_well_known_file_is_asked_of_the_host_of_the_server_name() {

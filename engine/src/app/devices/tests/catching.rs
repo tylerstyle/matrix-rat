@@ -1,8 +1,26 @@
 //! Catching messages while logged out, in the key backup popup.
 
-use super::*;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use super::{
+    RECOVERY_KEY, arm, backed, click, connected, devices, done, find, key, on_status, present,
+    recovery, screen, security, sent_recovery, shown_key, toast, type_text, with_recovery,
+    without_recovery,
+};
+use crate::action::Action;
+use crate::app::App;
 use crate::catching::{CatchForm, CatchStep};
-use crate::matrix::{CatchCmd, CatchOutcome, Catching, Fetching, RecoveryKey, RecoveryOutcome};
+use crate::config::Config;
+use crate::devices::{Click, KeysStage};
+use crate::input::{InputEvent, KeyCode};
+use crate::matrix::{
+    BackupStatus, BackupUpload, CatchCmd, CatchOutcome, Catching, DeviceTrust, DevicesCmd,
+    DevicesEvent, Fetching, MatrixCmd, MatrixEvent, RecoveryKey, RecoveryOutcome, RecoveryStatus,
+};
+use crate::modal::{Modal, Setting};
+use crate::ui::hit::HitId;
 
 fn on(stored: bool, key: bool, current: bool, unfinished: bool) -> Catching {
     Catching::On {

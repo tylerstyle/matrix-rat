@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use matrix_sdk::encryption::identities::IdentityUpdates;
-use matrix_sdk::ruma::{OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::{OwnedUserId, UserId};
 use matrix_sdk::{Client, Room, RoomMemberships, RoomState};
 use matrix_sdk_base::crypto::types::MasterPubkey;
 use matrix_sdk_base::crypto::{
@@ -37,6 +37,7 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use super::MatrixEvent;
+use super::answer::{self, answer};
 use super::direct::Door;
 use crate::identity::{ChangedPerson, IdentityKey, LIST_MAX, Warning};
 use crate::rt::{self, JoinHandle, JoinSet};
@@ -244,7 +245,7 @@ impl Identities {
                         };
                         door.anew_after_the_fence(watching).await;
                     };
-                    self.watcher = Some(rt::spawn(run_guarded_identity_watch(id, told, work)));
+                    self.watcher = Some(rt::spawn(watch_or_tell(id, told, work)));
                 }
             }
             IdentityCmd::Resolve {
@@ -254,11 +255,15 @@ impl Identities {
                 key,
             } => {
                 let client = self.client.clone();
-                let events = self.events.clone();
-                self.tasks
-                    .spawn(run_guarded_identity_resolve(request, events, async move {
-                        resolve(&client, &user_id, warning, key).await
-                    }));
+                self.tasks.spawn(answer(
+                    "identity::resolve",
+                    self.events.clone(),
+                    move |result| {
+                        MatrixEvent::Identity(IdentityEvent::Resolved { request, result })
+                    },
+                    Err("Could not update the identity.".to_owned()),
+                    async move { resolve(&client, &user_id, warning, key).await },
+                ));
             }
         }
     }
@@ -295,45 +300,23 @@ impl Identities {
     }
 }
 
-/// Panic-guarded wrapper for `Identity`'s room watcher.
-async fn run_guarded_identity_watch(
-    watch_id: u64,
+/// Does `work`, which looks after the identities in the room of the watch `id`, and says that
+/// nothing more comes if it panics.
+fn watch_or_tell(
+    id: u64,
     events: crate::matrix::MatrixEventTx,
-    work: impl std::future::Future<Output = ()>,
-) {
-    crate::reply_guard::run_or_reply_on_panic("identity::watch", work, move || {
-        let _ = events.send(MatrixEvent::Identity(IdentityEvent::WatchEnded {
-            watch: watch_id,
-            reason: "Identity updates stopped unexpectedly.".to_owned(),
-        }));
-    })
-    .await;
-}
-
-/// Panic-guarded wrapper for `IdentityCmd::Resolve`.
-async fn run_guarded_identity_resolve(
-    request: u64,
-    events: crate::matrix::MatrixEventTx,
-    work: impl std::future::Future<Output = Result<(), String>>,
-) {
-    let events_fail = events.clone();
-    crate::reply_guard::run_or_reply_on_panic(
-        "identity::resolve",
-        async move {
-            let result = work.await;
-            let _ = events.send(MatrixEvent::Identity(IdentityEvent::Resolved {
-                request,
-                result,
-            }));
-        },
-        move || {
-            let _ = events_fail.send(MatrixEvent::Identity(IdentityEvent::Resolved {
-                request,
-                result: Err("Could not update the identity.".to_owned()),
-            }));
-        },
+    work: impl Future<Output = ()>,
+) -> impl Future<Output = ()> {
+    let ended = IdentityEvent::WatchEnded {
+        watch: id,
+        reason: "Identity updates stopped unexpectedly.".to_owned(),
+    };
+    answer::watch(
+        "identity::watch",
+        events,
+        MatrixEvent::Identity(ended),
+        work,
     )
-    .await;
 }
 
 impl Drop for Identities {
@@ -345,7 +328,7 @@ impl Drop for Identities {
 /// The room, if it is one to watch: joined, and encrypted (or not known yet not to
 /// be). In a room that is not encrypted, nobody's keys are used.
 fn watchable(client: &Client, room_id: &str) -> Option<Room> {
-    let room = client.get_room(&RoomId::parse(room_id).ok()?)?;
+    let room = super::left::known_room(client, room_id).ok()?;
     let encryption = room.encryption_state();
     let plain = !encryption.is_encrypted() && !encryption.is_unknown();
     (room.state() == RoomState::Joined && !plain).then_some(room)
@@ -466,7 +449,7 @@ impl Changes {
         let first = crate::wakers::next_now(stream.as_mut()).await;
         let (told, news) = mpsc::channel(Self::WAITING_MAX);
         let mut task = JoinSet::new();
-        task.spawn(run_guarded_identity_watch(id, events.clone(), async move {
+        task.spawn(watch_or_tell(id, events.clone(), async move {
             while let Some(changes) = stream.next().await {
                 if told.send(changes).await.is_err() {
                     return;
@@ -1313,12 +1296,11 @@ pub(in crate::matrix) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Panics inside identity watch and resolve tasks emit `WatchEnded` /
-    /// `Resolved(Err)` fallbacks instead of wedging the identity modal.
+    /// The window is told that it hears no more, instead of showing an old list as today's.
     #[tokio::test]
-    async fn panicking_identity_watch_and_resolve_emit_fallbacks() {
+    async fn a_watch_over_identities_that_panics_says_that_it_ended() {
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        super::run_guarded_identity_watch(4, tx.clone(), async {
+        watch_or_tell(4, tx, async {
             panic!("synthetic identity watch panic");
         })
         .await;
@@ -1327,18 +1309,6 @@ pub(in crate::matrix) mod tests {
             Ok(MatrixEvent::Identity(IdentityEvent::WatchEnded {
                 watch: 4,
                 ..
-            }))
-        ));
-
-        super::run_guarded_identity_resolve(8, tx, async {
-            panic!("synthetic identity resolve panic");
-        })
-        .await;
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(MatrixEvent::Identity(IdentityEvent::Resolved {
-                request: 8,
-                result: Err(_),
             }))
         ));
     }

@@ -1087,3 +1087,67 @@ async fn the_read_marker_stands_before_what_was_not_read() {
     let _ = other.matrix_auth().logout().await;
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// The browser gives no request up by itself: a room the server says nothing of kept all behind it
+/// from being marked, and the user from hearing of it.
+#[tokio::test]
+async fn a_room_the_server_does_not_answer_for_does_not_keep_the_others_unread() {
+    use crate::matrix::left::LeftRooms;
+    use crate::matrix::spaces::fake;
+
+    let mut open = fake::joined(false, vec![]);
+    open["timeline"]["events"] = serde_json::json!([said(
+        "!open:localhost",
+        "$new",
+        "@bob:localhost",
+        "hello",
+        None
+    )]);
+    let rooms = serde_json::json!({ "join": {
+        "!silent:localhost": fake::joined(false, vec![]),
+        "!open:localhost": open,
+    } });
+    let server = fake::Server::answering(
+        rooms,
+        Box::new(|request| {
+            let silent = request.path.contains("silent");
+            silent.then_some(fake::Reply::Never)
+        }),
+    )
+    .await;
+    let client = fake::waiting_client(&server).await;
+    let [silent, open] = ["!silent:localhost", "!open:localhost"].map(|id| {
+        let id = <&matrix_sdk::ruma::RoomId>::try_from(id).unwrap();
+        client.get_room(id).unwrap()
+    });
+    // Opened before, with its message: opening it takes the SDK a while.
+    let shown = std::sync::Arc::new(super::room_timeline(&open).await.unwrap());
+    let came = async {
+        while shown.latest_event_id().await.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), came)
+        .await
+        .expect("no message");
+    let rooms = vec![(silent, None), (open, Some(shown))];
+    let (events, _told) = crate::matrix::matrix_event_channel();
+    let left = LeftRooms::default();
+    let (flags, read_here) = (
+        super::UnreadFlags::start(events, left.clone()),
+        Default::default(),
+    );
+    let marking = super::mark_rooms_read(
+        rooms,
+        super::receipt_type(false),
+        &flags,
+        &left,
+        &read_here,
+        Duration::from_secs(2),
+    );
+    let failed = tokio::time::timeout(Duration::from_secs(20), marking).await;
+    let asked: Vec<_> = server.requests().iter().map(|r| r.path.clone()).collect();
+    let receipt = |path: &String| path.contains("open") && path.contains("/receipt/");
+    assert!(asked.iter().any(receipt), "not marked: {asked:?}");
+    assert_eq!(failed.expect("held up"), 1);
+}

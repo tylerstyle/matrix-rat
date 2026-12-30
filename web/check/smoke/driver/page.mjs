@@ -3,9 +3,9 @@
 // login.mjs.
 
 import { writeFileSync } from "node:fs";
-import { info, pageUrl, shots, sleep } from "./run.mjs";
-import { responses } from "./network.mjs";
+import { downloadsDir, info, pageUrl, shots, sleep } from "./run.mjs";
 import { send } from "./devtools.mjs";
+import { responses } from "./network.mjs";
 
 // Run before a page's own scripts: keeps the page's close watchers, so that a check can ask the
 // last one to close, as a phone's Back does (`requestClose`).
@@ -769,3 +769,15 @@ export function fits(g) {
 }
 export const sizeNote = (g) => `${g.columns}x${g.rows} cells of ${g.cellW.toFixed(2)}x${g.cellH.toFixed(2)} px`;
 export const demoUrl = new URL("?demo", pageUrl).href;
+
+// What a page downloads goes into the folder SMOKE_DOWNLOADS, where a part can read it. Without the
+// folder nothing changes.
+export async function keepDownloads(page) {
+  if (!downloadsDir) return;
+  await send("Browser.setDownloadBehavior", {
+    behavior: "allow",
+    browserContextId: page.browserContextId,
+    downloadPath: downloadsDir,
+    eventsEnabled: true,
+  });
+}

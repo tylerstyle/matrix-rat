@@ -3,7 +3,7 @@
 # `dist-crash/` built with `--features test-crash-hook`, and verifies `tools/check_dist.py`
 # refuses to accept that hooked build as a release artifact.
 #
-# `test-crash-hook` is opt-in and excluded from normal builds and `scripts/check.sh`.
+# `test-crash-hook` is in no build of the app; `scripts/check.sh` only looks that it compiles.
 # Build and run from `web/` inside `web/shell.nix`:
 #
 #   nix-shell --run 'trunk build --release --cargo-profile web --locked --features test-crash-hook --dist dist-crash'

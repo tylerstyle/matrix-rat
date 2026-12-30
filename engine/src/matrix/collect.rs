@@ -49,6 +49,7 @@ use matrix_sdk_ui::timeline::{
 };
 use tokio::sync::watch;
 
+use super::answer::{Missed, answer, answer_within};
 use super::convert::Repeats;
 use super::paging::{self, PageError};
 use super::safety::IgnoredSet;
@@ -436,36 +437,22 @@ impl Collector {
         }
     }
 
-    /// Runs an archive future with panic catching so `App::collect.archive` never wedges
-    /// if archiving panics.
+    /// Answers with what came of `work`: [`CollectEvent::Archived`]. No limit of time: a large
+    /// room takes hours, says how far it is, and can be cancelled; each page of it has a limit.
     fn spawn_archive_work<F>(&mut self, request: u64, work: F)
     where
-        F: std::future::Future<Output = Result<Archived>> + matrix_sdk::SendOutsideWasm + 'static,
+        F: Future<Output = Result<Archived>> + matrix_sdk::SendOutsideWasm + 'static,
     {
-        let events = self.events.clone();
-        let events_fail = events.clone();
-        self.running.spawn(async move {
-            crate::reply_guard::run_or_reply_on_panic(
-                "collect::archive",
-                async move {
-                    let result = work.await;
-                    if let Err(err) = &result {
-                        tracing::warn!(why = %logsafe::kind_any(err), "could not archive a room");
-                    }
-                    let _ = events.send(MatrixEvent::Collect(CollectEvent::Archived {
-                        request,
-                        result: result.map_err(|err| format!("{err:#}")),
-                    }));
-                },
-                move || {
-                    let _ = events_fail.send(MatrixEvent::Collect(CollectEvent::Archived {
-                        request,
-                        result: Err("archiving failed unexpectedly".to_owned()),
-                    }));
-                },
-            )
-            .await;
-        });
+        self.running.spawn(answer(
+            "collect::archive",
+            self.events.clone(),
+            move |result| MatrixEvent::Collect(CollectEvent::Archived { request, result }),
+            Err("archiving failed unexpectedly".to_owned()),
+            async move {
+                work.await
+                    .map_err(|err| told(&err, "could not archive a room"))
+            },
+        ));
     }
 
     /// Collects the text for a summary that `wanted` says, and answers with
@@ -473,43 +460,31 @@ impl Collector {
     fn summary_text(&mut self, request: u64, room_id: &str, wanted: Wanted) {
         let room = super::left::joined_room(&self.client, &self.left, room_id);
         let events = self.events.clone();
-        let events_fail = events.clone();
         let ignored = self.ignored.clone();
-        self.running.spawn(async move {
-            crate::reply_guard::run_or_reply_on_panic(
-                "collect::summary",
-                async move {
-                    let work = async {
-                        let progress = Progress::new(&events, request);
-                        let room = room?;
-                        match wanted {
-                            Wanted::Unread { from, newest } => {
-                                unread(&room, from, newest, &ignored, &progress).await
-                            }
-                            Wanted::Last(count) => last(&room, count, &ignored, &progress).await,
-                        }
-                    };
-                    let result = match rt::timeout(UNREAD_BUDGET, work).await {
-                        Ok(result) => result,
-                        Err(_) => Err(anyhow!("loading the messages took too long")),
-                    };
-                    if let Err(err) = &result {
-                        tracing::warn!(why = %logsafe::kind_any(err), "could not collect the text for a summary");
-                    }
-                    let _ = events.send(MatrixEvent::Collect(CollectEvent::Unread {
-                        request,
-                        result: result.map_err(|err| format!("{err:#}")),
-                    }));
-                },
-                move || {
-                    let _ = events_fail.send(MatrixEvent::Collect(CollectEvent::Unread {
-                        request,
-                        result: Err("loading the messages failed unexpectedly".to_owned()),
-                    }));
-                },
-            )
-            .await;
-        });
+        let work = async move {
+            let progress = Progress::new(&events, request);
+            let room = room?;
+            match wanted {
+                Wanted::Unread { from, newest } => {
+                    unread(&room, from, newest, &ignored, &progress).await
+                }
+                Wanted::Last(count) => last(&room, count, &ignored, &progress).await,
+            }
+        };
+        self.running.spawn(answer_within(
+            "collect::summary",
+            UNREAD_BUDGET,
+            self.events.clone(),
+            move |result| MatrixEvent::Collect(CollectEvent::Unread { request, result }),
+            |missed| match missed {
+                Missed::Panicked => Err("loading the messages failed unexpectedly".to_owned()),
+                Missed::Late => Err("loading the messages took too long".to_owned()),
+            },
+            async move {
+                let what = "could not collect the text for a summary";
+                work.await.map_err(|err| told(&err, what))
+            },
+        ));
     }
 
     /// Walks back through the room for the gallery, telling the app each page.
@@ -523,58 +498,48 @@ impl Collector {
     ) {
         let room = super::left::joined_room(&self.client, &self.left, room_id);
         let events = self.events.clone();
-        let events_fail = events.clone();
         let ignored = self.ignored.clone();
-        let from_fail = from.clone();
-        self.running.spawn(async move {
-            crate::reply_guard::run_or_reply_on_panic(
-                "collect::gallery",
-                async move {
-                    let (end, memory) = match room {
-                        Ok(room) => {
-                            let tell = |found, gone, looked| {
-                                let _ = events.send(MatrixEvent::Collect(CollectEvent::Gallery {
-                                    request,
-                                    found,
-                                    gone,
-                                    looked,
-                                }));
-                            };
-                            let (end, learned) =
-                                gallery::walk_room(&room, from, most, memory, &ignored, tell).await;
-                            (end, Some(learned))
-                        }
-                        Err(err) => {
-                            tracing::warn!(why = %logsafe::kind_any(&err), "could not list a room's files");
-                            let end = GalleryEnd {
-                                cut: Some(Cut::LoadFailed),
-                                from,
-                            };
-                            // Nothing was looked at: the next walk goes on with what this one had.
-                            (end, memory)
-                        }
-                    };
-                    // At the room's first message there is nothing left to walk.
-                    let memory = memory.filter(|_| end.cut.is_some());
-                    let _ = events.send(MatrixEvent::Collect(CollectEvent::GalleryDone {
-                        request,
-                        end,
-                        memory,
-                    }));
-                },
-                move || {
-                    let _ = events_fail.send(MatrixEvent::Collect(CollectEvent::GalleryDone {
-                        request,
-                        end: GalleryEnd {
-                            cut: Some(Cut::LoadFailed),
-                            from: from_fail,
-                        },
-                        memory: None,
-                    }));
-                },
-            )
-            .await;
-        });
+        let failed = |from| GalleryEnd {
+            cut: Some(Cut::LoadFailed),
+            from,
+        };
+        let panicked = (failed(from.clone()), None);
+        let work = async move {
+            let room = match room {
+                Ok(room) => room,
+                Err(err) => {
+                    tracing::warn!(why = %logsafe::kind_any(&err), "could not list a room's files");
+                    // Nothing was looked at: the next walk goes on with what this one had.
+                    return (failed(from), memory);
+                }
+            };
+            let tell = |found, gone, looked| {
+                let _ = events.send(MatrixEvent::Collect(CollectEvent::Gallery {
+                    request,
+                    found,
+                    gone,
+                    looked,
+                }));
+            };
+            let (end, learned) =
+                gallery::walk_room(&room, from, most, memory, &ignored, tell).await;
+            // At the room's first message there is nothing left to walk.
+            let memory = end.cut.is_some().then_some(learned);
+            (end, memory)
+        };
+        self.running.spawn(answer(
+            "collect::gallery",
+            self.events.clone(),
+            move |(end, memory)| {
+                MatrixEvent::Collect(CollectEvent::GalleryDone {
+                    request,
+                    end,
+                    memory,
+                })
+            },
+            panicked,
+            work,
+        ));
     }
 
     pub fn stop(&mut self) {
@@ -587,6 +552,12 @@ impl Collector {
 enum Wanted {
     Unread { from: Option<String>, newest: usize },
     Last(usize),
+}
+
+/// What went wrong, in full for the user; the log only gets what kind of error it was.
+fn told(err: &anyhow::Error, what: &'static str) -> String {
+    tracing::warn!(why = %logsafe::kind_any(err), "{what}");
+    format!("{err:#}")
 }
 
 /// Tells the app how far a collection is.

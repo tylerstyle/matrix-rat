@@ -5,6 +5,9 @@
 //! leaving spinners or feature guards permanently wedged. On `wasm32` (`panic = "abort"`),
 //! unwinding is unavailable and the browser panic hook writes the crash note, releases Web
 //! Locks, and shows the stopped overlay instead.
+//!
+//! A request of the app's to the Matrix worker is not guarded by hand with these: `matrix/answer.rs`
+//! is its whole frame, with the time it gets.
 
 use std::future::Future;
 use std::time::Duration;

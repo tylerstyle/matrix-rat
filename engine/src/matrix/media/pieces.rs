@@ -17,7 +17,8 @@ use matrix_sdk::encryption::MediaEncryptionInfo;
 #[cfg(not(target_family = "wasm"))]
 use tokio::task::yield_now as yield_turn;
 
-use super::{DECRYPT_CHUNK, InPlace, InPlaceRead, Progress, Refused, stalled};
+use super::decrypt::{DECRYPT_CHUNK, InPlace, InPlaceRead};
+use super::http::{Progress, Refused, stalled};
 use crate::files::OutsideFile;
 use crate::rt;
 #[cfg(target_family = "wasm")]
@@ -223,7 +224,7 @@ mod browser {
     use wasm_bindgen_futures::JsFuture;
     use web_sys::Blob;
 
-    use super::super::{Answer, Body, whole_body};
+    use super::super::http::{Answer, Body, whole_body};
     use super::{Fits, Incoming, Instant, Outside, PIECE, Part, Refused};
 
     /// The body of an [`Answer`]. Dropped before its end, it tells the browser that the
@@ -348,7 +349,7 @@ mod native {
     use matrix_sdk::bytes::Bytes;
     use matrix_sdk::reqwest::Response;
 
-    use super::super::download_failed;
+    use super::super::http::download_failed;
     use super::{Fits, Incoming, Instant, Outside, OutsideFile, Part, Refused, rt, stalled};
 
     impl Incoming for Response {

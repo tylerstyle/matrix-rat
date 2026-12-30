@@ -7,11 +7,12 @@ use std::time::Duration;
 use matrix_sdk::Client;
 use matrix_sdk::ruma::events::GlobalAccountDataEventType;
 use matrix_sdk::ruma::events::ignored_user_list::IgnoredUserListEventContent;
-use matrix_sdk::ruma::{EventId, MxcUri, OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::{EventId, MxcUri, OwnedUserId, UserId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 
-use super::own_lists::{self, List, NotChanged};
+use super::answer::{Missed, answer, answer_within, caught_within};
+use super::own_lists::{self, Changed, List, NotChanged};
 use super::{MatrixEvent, UserMatch};
 use crate::rt::{self, JoinHandle, JoinSet};
 use crate::text::{is_blank, sanitize_line};
@@ -383,32 +384,50 @@ async fn handle_ignore_op(
         }
         Some(())
     };
-    // In a queue: a server that asks for minutes of patience holds up the changes behind
-    // this one no longer than the budget.
     let kind = GlobalAccountDataEventType::IgnoredUserList;
-    let changed = rt::timeout(budget, own_lists::change(client, kind, edit))
-        .await
-        .map_or_else(
-            |_| Err(super::requests::TOO_SLOW.to_owned()),
-            |changed| changed.map_err(|not| not.told()),
-        );
-    let result = changed.map(|changed| {
-        let next = ignored_in(&changed.list);
-        if changed.sent {
-            recent.changed(parsed, ignore, &next, Instant::now());
-        } else {
-            recent.has(&next);
-        }
-        let ids = sorted_ids(&next);
-        let _ = tx.send(Arc::new(next));
-        let _ = events.send(MatrixEvent::IgnoredUsers(ids));
-    });
+    let change = own_lists::change(client, kind, edit);
+    let whom = (parsed.clone(), ignore);
+    let result = carry_out(change, events, tx, recent, whom, budget).await;
     let _ = events.send(MatrixEvent::IgnoreResult {
         request,
         user_id,
         ignored: ignore,
         result,
     });
+}
+
+/// Does `change`, after which the person is ignored or no more, and shows the list as it is then.
+///
+/// It is one in a queue: a server that asks for minutes of patience holds up the changes behind
+/// it no longer than `budget`, and a panic is no more than the failure of this one.
+async fn carry_out(
+    change: impl Future<Output = Result<Changed, NotChanged>>,
+    events: &crate::matrix::MatrixEventTx,
+    tx: &watch::Sender<IgnoredSet>,
+    recent: &mut Recent,
+    (person, ignore): (OwnedUserId, bool),
+    budget: Duration,
+) -> Result<(), String> {
+    let changed = caught_within(
+        "safety::ignore",
+        budget,
+        |missed| match missed {
+            Missed::Panicked => Err("something went wrong on this device".to_owned()),
+            Missed::Late => Err(super::requests::TOO_SLOW.to_owned()),
+        },
+        async { change.await.map_err(|not| not.told()) },
+    )
+    .await?;
+    let next = ignored_in(&changed.list);
+    if changed.sent {
+        recent.changed(person, ignore, &next, Instant::now());
+    } else {
+        recent.has(&next);
+    }
+    let ids = sorted_ids(&next);
+    let _ = tx.send(Arc::new(next));
+    let _ = events.send(MatrixEvent::IgnoredUsers(ids));
+    Ok(())
 }
 
 /// Who is on the ignore list.
@@ -425,15 +444,21 @@ fn sorted_ids(users: &HashSet<OwnedUserId>) -> Vec<String> {
     ids
 }
 
-pub(super) async fn report_content(
+/// Reports a message to the server's administrators, and tells what came of it.
+pub(super) fn report_content(
     client: Client,
     events: crate::matrix::MatrixEventTx,
     room_id: String,
     event_id: String,
     reason: Option<String>,
-) {
-    let outcome = report_within(&client, &room_id, &event_id, reason, super::requests::STEP).await;
-    let _ = events.send(MatrixEvent::ReportResult(outcome));
+) -> impl Future<Output = ()> {
+    answer(
+        "session::report_content",
+        events,
+        MatrixEvent::ReportResult,
+        Err("Reporting the message failed unexpectedly.".to_owned()),
+        async move { report_within(&client, &room_id, &event_id, reason, super::requests::STEP).await },
+    )
 }
 
 /// A report, given up after `budget`: the popup waits on it, and the browser's SDK
@@ -446,11 +471,9 @@ async fn report_within(
     budget: Duration,
 ) -> Result<(), String> {
     async {
-        let room_id = RoomId::parse(room_id).map_err(|err| format!("{err:#}"))?;
+        let room = super::left::known_room(client, room_id)
+            .map_err(|_| "Room is no longer available".to_owned())?;
         let event_id = EventId::parse(event_id).map_err(|err| format!("{err:#}"))?;
-        let room = client
-            .get_room(&room_id)
-            .ok_or_else(|| "Room is no longer available".to_owned())?;
         let clean_reason = reason.and_then(|text| {
             let trimmed = text.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
@@ -501,58 +524,47 @@ impl UserSearcher {
             return;
         }
         let client = self.client.clone();
-        let events = self.events.clone();
         let ignored = self.ignored.clone();
-        let budget = self.budget;
-        self.task = Some(rt::spawn(run_guarded_user_search(
-            generation,
-            events.clone(),
-            async move {
-                let search = client.search_users(&trimmed, USER_SEARCH_LIMIT);
-                let mut more = false;
-                let results = match rt::timeout(budget, search).await {
-                    Ok(Ok(response)) => {
-                        // By what the server gave, not by what is left of it below: it was
-                        // asked for no more than that. (Some servers fill the list and do
-                        // not say that it was cut.)
-                        more =
-                            response.limited || response.results.len() as u64 >= USER_SEARCH_LIMIT;
-                        response
-                            .results
-                            .into_iter()
-                            .filter(|user| !is_ignored_in(&ignored, &user.user_id))
-                            .map(|user| UserMatch {
-                                user_id: user.user_id.to_string(),
-                                display_name: user
-                                    .display_name
-                                    .map(|name| sanitize_line(&name))
-                                    .filter(|name| !is_blank(name)),
-                                avatar: user.avatar_url.as_deref().and_then(safe_mxc),
-                            })
-                            .collect()
-                    }
-                    Ok(Err(err)) => {
-                        // User directory may be disabled on the homeserver; degrade silently.
-                        tracing::debug!(why = %crate::logsafe::kind(&err), generation, "user directory search failed");
-                        Vec::new()
-                    }
-                    // As a failure: the popup stops saying "Searching…", and an address
-                    // typed in full is still taken.
-                    Err(_) => {
-                        tracing::debug!(
-                            why = super::requests::TOO_SLOW,
-                            generation,
-                            "user directory search failed"
-                        );
-                        Vec::new()
-                    }
-                };
-                let _ = events.send(MatrixEvent::UserSearchResults {
-                    generation,
-                    results,
-                    more,
-                });
+        let search = async move {
+            let response = match client.search_users(&trimmed, USER_SEARCH_LIMIT).await {
+                Ok(response) => response,
+                Err(err) => {
+                    // User directory may be disabled on the homeserver; degrade silently.
+                    tracing::debug!(why = %crate::logsafe::kind(&err), generation, "user directory search failed");
+                    return (Vec::new(), false);
+                }
+            };
+            // By what the server gave, not by what is left of it below: it was asked for no
+            // more than that. (Some servers fill the list and do not say that it was cut.)
+            let more = response.limited || response.results.len() as u64 >= USER_SEARCH_LIMIT;
+            let results = response
+                .results
+                .into_iter()
+                .filter(|user| !is_ignored_in(&ignored, &user.user_id))
+                .map(|user| UserMatch {
+                    user_id: user.user_id.to_string(),
+                    display_name: user
+                        .display_name
+                        .map(|name| sanitize_line(&name))
+                        .filter(|name| !is_blank(name)),
+                    avatar: user.avatar_url.as_deref().and_then(safe_mxc),
+                })
+                .collect();
+            (results, more)
+        };
+        // Without a result nobody is found: the popup stops saying "Searching…", and an address
+        // typed in full is still taken.
+        self.task = Some(rt::spawn(answer_within(
+            "safety::user_search",
+            self.budget,
+            self.events.clone(),
+            move |(results, more)| MatrixEvent::UserSearchResults {
+                generation,
+                results,
+                more,
             },
+            |_| (Vec::new(), false),
+            search,
         )));
     }
 
@@ -565,23 +577,6 @@ impl UserSearcher {
     pub(super) fn stop(&mut self) {
         self.cancel();
     }
-}
-
-/// Panic-guarded wrapper for user directory search so a panic finishes the loading state
-/// with empty results instead of spinning forever.
-async fn run_guarded_user_search(
-    generation: u64,
-    events: crate::matrix::MatrixEventTx,
-    work: impl std::future::Future<Output = ()>,
-) {
-    crate::reply_guard::run_or_reply_on_panic("safety::user_search", work, move || {
-        let _ = events.send(MatrixEvent::UserSearchResults {
-            generation,
-            results: Vec::new(),
-            more: false,
-        });
-    })
-    .await;
 }
 
 impl Drop for UserSearcher {
@@ -682,6 +677,22 @@ mod tests {
             reported,
             Err("the server did not answer in time".to_owned())
         );
+    }
+
+    /// The window waits for the answer to its request, and the queue goes on.
+    #[tokio::test]
+    async fn a_change_of_the_ignore_list_that_panics_is_answered_as_a_failure() {
+        let (events, mut told) = crate::matrix::matrix_event_channel();
+        let (shown, _) = watch::channel(IgnoredSet::default());
+        let mut recent = Recent::new(LOCAL_IGNORE_GRACE);
+        let change = async { panic!("a secret name") };
+        let bob = OwnedUserId::try_from(BOB).unwrap();
+        let limit = Duration::from_secs(20);
+        let result = carry_out(change, &events, &shown, &mut recent, (bob, true), limit);
+        let why = "something went wrong on this device";
+        assert_eq!(result.await, Err(why.to_owned()));
+        assert!(shown.borrow().is_empty());
+        assert!(told.try_recv().is_err(), "the list is as it was");
     }
 
     const LIST: &str = "m.ignored_user_list";
@@ -2310,24 +2321,5 @@ mod tests {
     #[ignore = "needs a local homeserver"]
     async fn server_lists_changed_while_the_sync_hangs_lose_nothing() {
         lists_keep_what_another_device_added("safety-behind", false).await;
-    }
-
-    /// A panic inside user directory search emits an empty `UserSearchResults`
-    /// reply so the UI search spinner clears instead of hanging.
-    #[tokio::test]
-    async fn panicking_user_search_emits_empty_results_fallback() {
-        let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        super::run_guarded_user_search(9, tx, async {
-            panic!("synthetic user search panic");
-        })
-        .await;
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(MatrixEvent::UserSearchResults {
-                generation: 9,
-                ref results,
-                more: false,
-            }) if results.is_empty()
-        ));
     }
 }

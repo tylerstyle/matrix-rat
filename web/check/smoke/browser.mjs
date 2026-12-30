@@ -2,13 +2,16 @@
 // light or dark scheme, the permission for notifications, the clipboard. And that it refuses to run
 // in another page's frame.
 
-import { deflateSync } from "node:zlib";
-import { consoleLines, info, noted, ok, pageUrl, sessionUrl, sleep } from "./driver/run.mjs";
+import { consoleLines, info, ok, pageUrl, sessionUrl, sleep } from "./driver/run.mjs";
 import { send } from "./driver/devtools.mjs";
 import { demoUrl, Page } from "./driver/page.mjs";
-import { afterLogin, isSyncedScreen } from "./driver/login.mjs";
+import { logInOn } from "./driver/login.mjs";
+import { createRoom, sendMessage, upload } from "./driver/server.mjs";
+import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
+import { openRoomOn } from "./driver/chat.mjs";
+import { png } from "./driver/images.mjs";
 
-// --- 2f. The doctor's caches (docs/developers/WEB-PHASE-3.md, B4) ----------------------
+// --- The doctor's caches -------------------------------------------------------------
 
 export async function doctor() {
   // In ?demo: the doctor opens, the site's storage estimate resolves, nothing is missing.
@@ -38,125 +41,39 @@ export async function doctor() {
   await dr.close();
 
   if (!sessionUrl) {
-    info("the doctor with a session (part 2f) needs a session page URL: skipped");
+    info("the doctor with a session needs a session page URL: skipped");
   } else {
     // Logged in: a room with 300 messages and 5 pictures; the doctor under a 4x slower
     // processor shows the stores, the media cache, the site's storage and the cached media,
     // and the page is timed while it measures.
-    const homeserver = new URL(sessionUrl).origin;
-    const crcTable = new Uint32Array(256);
-    for (let n = 0; n < 256; n++) {
-      let c = n;
-      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-      crcTable[n] = c >>> 0;
-    }
-    const crc32 = (buf) => {
-      let c = 0xffffffff;
-      for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
-      return (c ^ 0xffffffff) >>> 0;
-    };
-    const pngChunk = (type, data) => {
-      const t = Buffer.from(type, "ascii");
-      const len = Buffer.alloc(4);
-      len.writeUInt32BE(data.length, 0);
-      const body = Buffer.concat([t, data]);
-      const crc = Buffer.alloc(4);
-      crc.writeUInt32BE(crc32(body), 0);
-      return Buffer.concat([len, body, crc]);
-    };
-    const makePng = (w, h, shade) => {
-      const raw = Buffer.alloc((w * 4 + 1) * h);
-      for (let y = 0; y < h; y++) {
-        const row = y * (w * 4 + 1);
-        for (let x = 0; x < w; x++) {
-          const p = row + 1 + x * 4;
-          raw[p] = (x * 3 + shade) & 255; raw[p + 1] = (y * 3 + shade * 2) & 255; raw[p + 2] = shade; raw[p + 3] = 255;
-        }
-      }
-      const ihdr = Buffer.alloc(13);
-      ihdr.writeUInt32BE(w, 0);
-      ihdr.writeUInt32BE(h, 4);
-      ihdr[8] = 8; ihdr[9] = 6;
-      return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk("IHDR", ihdr),
-        pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", Buffer.alloc(0))]);
-    };
-    const cs = async (method, path, token, body, contentType = "application/json") => {
-      const headers = {};
-      if (token) headers.Authorization = `Bearer ${token}`;
-      if (body !== undefined) headers["Content-Type"] = contentType;
-      const res = await fetch(`${homeserver}${path}`, {
-        method,
-        headers,
-        body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
-      });
-      return { ok: res.ok, status: res.status, json: await res.json().catch(() => null) };
-    };
-    noted.secret("password", "bobpass");
-    const bob = (await cs("POST", "/_matrix/client/v3/login", null, {
-      type: "m.login.password",
-      identifier: { type: "m.id.user", user: "bob" },
-      password: "bobpass",
-      initial_device_display_name: "smoke doctor setup",
-    })).json;
-    const bobToken = bob?.access_token ?? "";
-    if (bobToken) noted.secret("token", bobToken);
-    if (bob?.device_id) noted.named("device", bob.device_id);
-    let roomId = null;
+    const { access_token: bobToken = "" } = await logInAtServer("bob", "bobpass", "smoke doctor setup");
+    let roomId = "";
     let doctorToken = "";
     try {
-      const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-        name: "Doctor Cache Room",
-        preset: "private_chat",
-      });
-      roomId = created.json?.room_id ?? null;
-      const encRoom = encodeURIComponent(roomId ?? "");
-      const tag = Date.now();
+      roomId = await createRoom(bobToken, "Doctor Cache Room");
       for (let start = 1; roomId && start <= 295; start += 16) {
         const batch = [];
         for (let i = start; i < Math.min(start + 16, 296); i++) {
-          batch.push(cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/doc-${tag}-${i}`, bobToken, {
-            msgtype: "m.text",
-            body: `doctor-cache-message ${i}`,
-          }));
+          batch.push(sendMessage(bobToken, roomId, { msgtype: "m.text", body: `doctor-cache-message ${i}` }));
         }
         await Promise.all(batch);
       }
       for (let n = 1; roomId && n <= 5; n++) {
-        const png = makePng(160, 120, 40 * n);
-        const up = await cs("POST", `/_matrix/media/v3/upload?filename=doctor-${n}.png`, bobToken, png, "image/png");
-        await cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/docp-${tag}-${n}`, bobToken, {
+        const shade = 40 * n;
+        const picture = png(160, 120, (x, y) => [x * 3 + shade, y * 3 + shade * 2, shade, 255]);
+        await sendMessage(bobToken, roomId, {
           msgtype: "m.image",
           body: `doctor-${n}.png`,
-          url: up.json?.content_uri,
-          info: { mimetype: "image/png", w: 160, h: 120, size: png.length },
+          url: await upload(bobToken, `doctor-${n}.png`, picture, "image/png"),
+          info: { mimetype: "image/png", w: 160, h: 120, size: picture.length },
         });
       }
 
       const live = await Page.open("doctor-session", sessionUrl, 1280, 800);
       try {
-        await live.waitText("Log in to Matrix", 60000);
-        await live.clearField();
-        await live.type(homeserver);
-        await live.key("Tab", "Tab", 9);
-        await live.type("bob");
-        await live.key("Tab", "Tab", 9);
-        await live.type("bobpass");
-        await live.key("Enter", "Enter", 13);
-        // What bob's account puts over everything by itself (OFFERS) goes away first,
-        // or it takes the room filter's keys.
-        const syncedLive = await live.waitFor((t) => isSyncedScreen(t), "the doctor session's sync", 60000) &&
-          (await afterLogin(live, "bob"));
-        const doctorRec = (await live.eval(`(() => { try { return JSON.parse(localStorage.getItem('mr.session')); } catch (e) { return null; } })()`));
-        if (doctorRec) {
-          noted.kept(doctorRec);
-          doctorToken = doctorRec.tokens?.access ?? "";
-        }
-        await live.key("k", "KeyK", 75, 2);
-        await sleep(100);
-        await live.type("Doctor Cache Room");
-        await live.waitFor((t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Doctor Cache")),
-          "the doctor room in the list", 8000);
-        await live.key("Enter", "Enter", 13);
+        const { loggedIn, record } = await logInOn(live, "bob", "bobpass");
+        doctorToken = record?.tokens?.access ?? "";
+        await openRoomOn(live, "Doctor Cache Room");
         const opened = await live.waitFor((t) => t.includes("#Doctor Cache Room") &&
           (t.includes("doctor-cache-message 295") || t.includes("doctor-5.png") || t.includes("doctor-cache-message")),
           "the doctor room's newest messages", 30000);
@@ -244,7 +161,7 @@ export async function doctor() {
           `scrolled back to ${oldestSeen}, ` +
           `cached media line ${JSON.stringify(cached.trim().slice(0, 60))}`);
         ok("the doctor in a live session (phone, 4x slower): the stores, the cached media and the site's storage resolve",
-          syncedLive && !!opened && showed && resolved && items >= 1 && !/\b0 B \(/.test(cached) &&
+          loggedIn && !!opened && showed && resolved && items >= 1 && !/\b0 B \(/.test(cached) &&
           !/Media cache\s+0 B/.test(mediaCache) && squashed.includes("Other stores") &&
           squashed.includes("cannot be measured here"),
           `items=${items}, media=${JSON.stringify(mediaCache.trim().slice(0, 40))}, other=${squashed.includes("cannot be measured here")}`);
@@ -264,19 +181,14 @@ export async function doctor() {
         await live.close();
       }
     } finally {
-      if (roomId) {
-        const encRoom = encodeURIComponent(roomId);
-        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, bobToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, bobToken, {}).catch(() => {});
-      }
-      if (bobToken) await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+      await leaveAndLogOut(bobToken, [roomId]);
       // The browser's own device, so no stale one is left on the account.
-      if (doctorToken) await cs("POST", "/_matrix/client/v3/logout", doctorToken, {}).catch(() => {});
+      await leaveAndLogOut(doctorToken);
     }
   }
 }
 
-// --- 3. In a frame: refused ----------------------------------------------------------
+// --- In a frame: refused -------------------------------------------------------------
 
 export async function framed() {
   // A page of the same origin without the page's content security policy (smoke.sh's
@@ -295,7 +207,7 @@ export async function framed() {
   await page.screenshot("7-framed.png");
 }
 
-// --- 4. Stored settings and the colour scheme ----------------------------------------
+// --- Stored settings and the colour scheme -------------------------------------------
 
 export async function scheme() {
   const chromeColors = `(() => {
@@ -355,7 +267,7 @@ export async function scheme() {
     darkChrome.metaDark === "#16161d" && darkChrome.metaLight === "#16161d",
     `grid=${darkGrid}, bar=${darkChrome.bar}, kbEsc=${darkKb.esc?.bg}, meta=${darkChrome.metaDark}`);
 
-  // Restored S4 case: visible #field bar (mr.text_field=always) follows theme colours for
+  // The visible #field bar (mr.text_field=always) follows theme colours for
   // #field, #field-text, and #field-send (both disabled surface-high and enabled primary)
   // in rat-light and rat-dark.
   await frame.eval("localStorage.setItem('mr.text_field', 'always')");
@@ -473,7 +385,7 @@ export async function scheme() {
   await splash.close();
 }
 
-// --- 5b. The browser's answer about notifications, links and copy (step 18, part 1) --
+// --- The browser's answer about notifications, links and copy ------------------------
 
 const keyC = (page) => page.key("c", "KeyC", 67, 0, "c");
 

@@ -9,80 +9,34 @@ use crate::format::parse_with_mentions;
 use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
 use crate::paths::Paths;
 
-/// Panics inside cache-miss room/standalone/event openers and edit-history,
-/// thread-list, and date-lookup tasks emit their failure replies instead of wedging UI
-/// loading states.
+/// The browser gives no request up by itself, and the app says "opening" until it hears.
 #[tokio::test]
-async fn panicking_room_open_event_open_edit_history_threads_and_date_lookup_emit_fallbacks() {
-    let (open_tx, mut open_rx) = tokio::sync::mpsc::unbounded_channel();
-    super::run_guarded_open_room(open_tx.clone(), 42, "!a:x".to_owned(), |_, _| async {
-        panic!("synthetic room_opener panic");
-    })
-    .await;
-    assert!(matches!(
-        open_rx.try_recv(),
-        Ok(super::OpenedTimeline::LiveFailed {
-            generation: 42,
-            ref key,
-            ..
-        }) if key == "!a:x"
-    ));
+async fn a_message_the_server_does_not_answer_for_is_not_waited_for() {
+    use crate::matrix::spaces::fake;
 
-    super::run_guarded_standalone_build(open_tx.clone(), "!b:x".to_owned(), |_, _| async {
-        panic!("synthetic standalone_build panic");
-    })
+    let server = fake::Server::answering(
+        serde_json::json!({ "join": { "!room:localhost": fake::joined(false, vec![]) } }),
+        Box::new(|request| {
+            let asked = ["/event/", "/context/"];
+            let silent = asked.iter().any(|asked| request.path.contains(asked));
+            silent.then_some(fake::Reply::Never)
+        }),
+    )
     .await;
-    assert!(matches!(
-        open_rx.try_recv(),
-        Ok(super::OpenedTimeline::CachedFailed { ref key, .. }) if key == "!b:x"
-    ));
-
-    super::run_guarded_open_event(open_tx, 99, |_| async {
-        panic!("synthetic event_opener panic");
-    })
-    .await;
-    assert!(matches!(
-        open_rx.try_recv(),
-        Ok(super::OpenedTimeline::Failed { generation: 99, .. })
-    ));
-
-    let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
-    super::run_guarded_edit_history(11, events_tx.clone(), || async {
-        panic!("synthetic edit_history panic");
-    })
-    .await;
-    assert!(matches!(
-        events_rx.try_recv(),
-        Ok(crate::matrix::MatrixEvent::EditHistory {
-            request: 11,
-            result: Err(_),
-        })
-    ));
-
-    super::run_guarded_date_lookup(12, "!a:x".to_owned(), events_tx.clone(), || async {
-        panic!("synthetic date_lookup panic");
-    })
-    .await;
-    assert!(matches!(
-        events_rx.try_recv(),
-        Ok(crate::matrix::MatrixEvent::DateEvent {
-            request: 12,
-            ref room_id,
-            result: Err(crate::matrix::DateJumpError::Failed),
-        }) if room_id == "!a:x"
-    ));
-
-    super::run_guarded_list_threads("!a:x".to_owned(), 13, events_tx, || async {
-        panic!("synthetic list_threads panic");
-    })
-    .await;
-    assert!(matches!(
-        events_rx.try_recv(),
-        Ok(crate::matrix::MatrixEvent::ThreadsFailed {
-            ref room_id,
-            generation: 13,
-        }) if room_id == "!a:x"
-    ));
+    let client = fake::waiting_client(&server).await;
+    let room = client.get_room(matrix_sdk::ruma::room_id!("!room:localhost"));
+    let (_, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
+    let opening = super::around_message(
+        room.unwrap(),
+        matrix_sdk::ruma::owned_event_id!("$there"),
+        None,
+        ignored,
+        Duration::from_millis(300),
+    );
+    let opened = tokio::time::timeout(Duration::from_secs(20), opening).await;
+    let why = opened.expect("not answered").err();
+    let late = "Could not open the message: the server did not answer in time";
+    assert_eq!(why.as_deref(), Some(late));
 }
 
 /// The session's timelines, for a client of the stand-in server.
@@ -267,7 +221,7 @@ async fn open_room_cache_miss_runs_off_loop_and_cancels_on_close() {
     assert_eq!(timelines.view(), super::View::Open);
     // Older messages of it are on their way, or there; a page of the view before it does not
     // count.
-    let page = || super::Paging::spawn_with(std::future::pending(), |(): ()| {});
+    let page = || super::Paging::spawn_with((), std::future::pending(), |()| {});
     timelines.paginator = Some((2, page()));
     assert_eq!(timelines.view(), super::View::Older);
     timelines
@@ -2074,6 +2028,7 @@ async fn a_view_that_cannot_come_back_after_a_jump_is_told_of_a_reset() {
     let gone = "!gone:localhost";
     let earlier = super::Paging::spawn(
         timelines.events.clone(),
+        super::page_failed(1),
         std::future::pending::<MatrixEvent>(),
     );
     let earlier_ended = earlier.task.abort_handle();

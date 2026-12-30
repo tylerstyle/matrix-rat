@@ -12,12 +12,12 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Result, anyhow};
 use matrix_sdk::{Room, SendOutsideWasm};
 use matrix_sdk_ui::timeline::{RoomExt, Timeline, TimelineFocus, TimelineReadReceiptTracking};
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::{
     ActiveStream, OpenedTimeline, Parked, PendingBuild, PendingTimelineWork, StreamKind, Timelines,
 };
 use crate::logsafe;
+use crate::matrix::answer::answer;
 use crate::matrix::{SdkResult, threads};
 use crate::rt::{self, JoinHandle};
 
@@ -29,25 +29,21 @@ impl Timelines {
         thread: Option<String>,
         key: String,
     ) -> JoinHandle<()> {
-        let open_tx = self.open_tx.clone();
         let late_members = self.late_members.clone();
-        rt::spawn(run_guarded_standalone_build(
-            open_tx,
-            key,
-            move |open_tx, key| async move {
-                match build_timeline(&room, thread.as_deref(), &late_members).await {
-                    Ok(timeline) => {
-                        let _ = open_tx.send(OpenedTimeline::Cached {
-                            room_id,
-                            thread,
-                            timeline,
-                        });
-                    }
-                    Err(error) => {
-                        let _ = open_tx.send(OpenedTimeline::CachedFailed { key, error });
-                    }
-                }
+        let of_thread = thread.clone();
+        rt::spawn(answer(
+            "rooms::standalone_build",
+            self.open_tx.clone(),
+            move |built| match built {
+                Ok(timeline) => OpenedTimeline::Cached {
+                    room_id,
+                    thread,
+                    timeline,
+                },
+                Err(error) => OpenedTimeline::CachedFailed { key, error },
             },
+            Err(anyhow!("timeline setup stopped unexpectedly")),
+            async move { build_timeline(&room, of_thread.as_deref(), &late_members).await },
         ))
     }
 
@@ -252,30 +248,6 @@ pub(super) async fn room_timeline(room: &Room) -> Result<Timeline> {
     Box::pin(build)
         .await
         .sdk_context("could not open the room's messages")
-}
-
-/// Panic-guarded wrapper for `spawn_standalone_build`.
-pub(super) async fn run_guarded_standalone_build<F, Fut>(
-    open_tx: UnboundedSender<OpenedTimeline>,
-    key: String,
-    work: F,
-) where
-    F: FnOnce(UnboundedSender<OpenedTimeline>, String) -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    let tx_fail = open_tx.clone();
-    let key_fail = key.clone();
-    crate::reply_guard::run_or_reply_on_panic(
-        "rooms::standalone_build",
-        work(open_tx, key),
-        move || {
-            let _ = tx_fail.send(OpenedTimeline::CachedFailed {
-                key: key_fail,
-                error: anyhow!("timeline setup stopped unexpectedly"),
-            });
-        },
-    )
-    .await;
 }
 
 #[cfg(test)]
