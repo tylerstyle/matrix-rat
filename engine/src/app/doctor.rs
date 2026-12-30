@@ -115,12 +115,29 @@ impl App {
         self.open_modal(Modal::Doctor(Box::new(Popup::with_generation(
             facts, generation,
         ))));
-        if has_session {
+        // (Without a connection it is asked once that is there: `measure_again`.)
+        if has_session && self.worker_live() {
             self.send_matrix(MatrixCmd::MeasureStores { generation });
         }
         if is_browser {
             self.os_requests
                 .push(super::OsRequest::EstimateStorage { generation });
+        }
+    }
+
+    /// After a restart of the worker: what the one before it was still measuring, or could not
+    /// be asked for meanwhile.
+    pub(super) fn measure_again(&mut self) {
+        let Some(Modal::Doctor(popup)) = &self.modal else {
+            return;
+        };
+        let generation = popup.generation;
+        let waits = popup.facts.caches.as_ref().is_some_and(|caches| {
+            matches!(caches.stores, Some(Measure::Pending))
+                || matches!(caches.media, Some(Measure::Pending))
+        });
+        if waits {
+            self.send_matrix(MatrixCmd::MeasureStores { generation });
         }
     }
 

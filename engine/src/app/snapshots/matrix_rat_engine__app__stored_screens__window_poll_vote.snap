@@ -1,0 +1,28 @@
+---
+source: engine/src/app/stored_screens.rs
+expression: "drawn(\"poll vote\")"
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #Lunch ────────────────────────────────────────────╮"
+"│ Filter rooms…        ││ call in progress · 1 person               Open call  │"
+"│ ○ Unread  ○ People   ││  Lunch at one? https://example.org/page             ││"
+"│ Rooms                ││   👍 2                                              ││" Hidden by multi-width symbols: [(29, " ")]
+"│ A  Above ● call   2  ││· …                                                  ││"
+"│▌L  Lunch ● call      ││· notes.txt                                          ││"
+"│ B  Beside ● call  2  ││· ▶ voice.ogg                             transcribe ││"
+"│       ╭  Vote in poll  ──────────────────────────────────────────────╮      ┃│"
+"│       │ Lunch?                                                       │      ┃│"
+"│       │ Single choice · Undisclosed (counts hidden)                  │      ┃│"
+"│       │                                                              │      ┃│"
+"│       │ ○ Pizza                                                      │      ┃│"
+"│       │                                                              │──────┃│"
+"│       │                                                              │      ┃│"
+"│       │ Vote      Cancel                                             │      ┃│"
+"│       │ Results will show after the poll ends                        │      ┃│"
+"│       ╰──────────── ↑↓ move · Space select · Enter vote · Esc cancel ╯  copy┃│"
+"│                      ││   👍 2                                              ┃│" Hidden by multi-width symbols: [(29, " ")]
+"│                      ││· ▶ voice.ogg                             transcribe ┃│"
+"│                      │╰──────────────────────────────────────────────────────╯"
+"│                      │╭ 3 Message ──────────────────────────────── A  alice ─╮"
+"│                      ││ Type a message…                             🎤 📎 🙂 │" Hidden by multi-width symbols: [(71, " "), (74, " "), (77, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────╯"
+" ● synced  Enter send  Shift-Enter line break F1 help  F2 settings  F3 rat-dark "

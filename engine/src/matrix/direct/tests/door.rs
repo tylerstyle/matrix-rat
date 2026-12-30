@@ -2,6 +2,7 @@
 
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use matrix_sdk::ruma::{RoomId, user_id};
@@ -55,7 +56,10 @@ impl Stage {
         let door = Door::new(
             session.outbox(),
             LateMembers::fenced_by(handle.fenced.clone()),
-            devices.devices.clone(),
+            devices
+                .devices
+                .clone()
+                .behind(handle.fence_is_up.subscribe()),
             left.clone(),
         );
         let stage = Self {
@@ -321,6 +325,38 @@ async fn a_look_that_a_short_pause_has_cut_short_is_had_again_before_anything_go
     let goes = tokio::time::timeout(LONG / 2, goes).await;
     assert_eq!(goes.expect("it goes"), Ok(()));
     assert!(room.are_members_synced());
+}
+
+/// The answer is one from before the fence, so it is not kept, and nothing goes by it: the door asks
+/// again.
+#[tokio::test]
+async fn devices_whose_answer_the_fence_has_cut_short_are_asked_for_again_before_anything_goes() {
+    let (way, asked) = (Arc::new(Semaphore::new(0)), AtomicUsize::new(0));
+    let on_its_way = way.clone();
+    let answer = move |_: &fake::Request| {
+        let nobody = json!({ "device_keys": {} }).to_string();
+        match asked.fetch_add(1, Ordering::SeqCst) {
+            0 => fake::Reply::Held(on_its_way.clone(), nobody),
+            _ => fake::Reply::Json(nobody),
+        }
+    };
+    let stage = Stage::new(Duration::ZERO, Box::new(answer)).await;
+    let room = stage.room(SECRET);
+    // (So that the list of members is not what has the door begin anew.)
+    room.sync_members().await.unwrap();
+    let from = stage.requests();
+    let blinks = async {
+        while stage.asked(from) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stage.handle.arm_write_fence();
+        stage.handle.disarm_write_fence();
+        way.add_permits(1);
+    };
+    let goes = async { futures::join!(stage.door.before_direct(&room, LONG), blinks).0 };
+    let goes = tokio::time::timeout(LONG / 2, goes).await;
+    assert_eq!(goes.expect("it goes"), Ok(()));
+    assert_eq!(stage.asked(from), 2);
 }
 
 /// Nobody may have looked while it was shut. Other news of the session end nothing.

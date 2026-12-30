@@ -44,6 +44,15 @@ pub(super) fn toast_alone(
     wrap_toast(text, open_room, usize::from(line_width), max_rows)
 }
 
+/// Whether the terminal's status line shows all of `text` on a `screen` of this size, where the
+/// notice has the whole width, and a second row unless the window is very low ([`super::height`]).
+/// Nothing is cut before the first frame, when no size is known.
+pub(crate) fn notice_fits(screen: Rect, text: &str) -> bool {
+    let rows = if screen.height < super::LOW { 1 } else { 2 };
+    let toast = wrap_toast(text, false, usize::from(screen.width), rows);
+    toast.is_none_or(|toast| !toast.truncated)
+}
+
 /// The pill with the column before it.
 fn pill_width(open_room: bool) -> usize {
     if open_room { width(OPEN_PILL) + 1 } else { 0 }

@@ -193,6 +193,10 @@ impl App {
         if self.images.take_redraw() {
             self.dirty = true;
         }
+        // Drawing the messages changed what they are laid out from.
+        if crate::ui::outdated_by_drawing(self) {
+            self.dirty = true;
+        }
         self.maybe_mark_read();
         self.maybe_load_older();
         self.maybe_load_newer();

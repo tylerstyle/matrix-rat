@@ -2,11 +2,10 @@
 //! do it: `clippy.toml` bans its methods that load the list everywhere else.
 //!
 //! The SDK puts the server's list in the place of the stored one, all of it, and whoever sends the
-//! next message in the room takes from there who gets its key. A page that has given its stores to
-//! another one may still wait for such a list. It is an old one when it comes: it would put somebody
-//! back who has left since, and they would get the key of what the other page sends. So nobody asks
-//! while the write fence is up, and whoever has asked gives up when it goes up, before the SDK has
-//! the answer.
+//! next message in the room takes from there who gets its key. A list that a page asked for before its
+//! write fence went up is an old one when it comes. So nobody asks while the fence is up, and whoever
+//! has asked gives up when it goes up, before the SDK has the answer. (What the fence is for beside the
+//! gate in front of the databases is in `matrix::fence`.)
 //!
 //! Nothing goes out here, so nothing else is waited for: no pause, no room list and no devices.
 
@@ -107,9 +106,5 @@ impl Door {
             }
             self.while_fenced().await;
         }
-    }
-
-    async fn while_fenced(&self) {
-        self.0.outbox.while_fenced().await;
     }
 }

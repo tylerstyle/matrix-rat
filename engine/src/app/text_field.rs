@@ -131,6 +131,11 @@ impl App {
         }
     }
 
+    /// Whether an edit to `text` changes anything: there is a text target, and it holds another text.
+    pub(super) fn is_changed_by(&self, text: &str) -> bool {
+        self.focused_text().is_some() && !self.active_text_matches(text)
+    }
+
     /// Whether `text` has more than one character in a row that the text target in focus does
     /// not have there: a word that came as one. Copies no field's text either.
     pub(super) fn brings_several_characters(&self, text: &str) -> bool {

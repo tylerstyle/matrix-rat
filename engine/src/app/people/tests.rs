@@ -64,6 +64,12 @@ pub(super) fn find(text: &str, needle: &str) -> (u16, u16) {
     panic!("{needle:?} not on screen:\n{text}");
 }
 
+/// What has come is on the screen, for longer than a click is held to what was there before.
+fn seen_for_a_while(app: &mut App, terminal: &mut Terminal<TestBackend>, clock: &GivenClock) {
+    screen(app, terminal);
+    clock.pass(GUARD);
+}
+
 pub(super) fn click_on(app: &mut App, terminal: &mut Terminal<TestBackend>, needle: &str) {
     let text = screen(app, terminal);
     let (col, row) = find(&text, needle);
@@ -474,6 +480,7 @@ fn user_info_actions_dm_mention_verify_ignore_copy_and_shared_rooms() {
             ..UserProfile::default()
         })),
     });
+    seen_for_a_while(&mut app, &mut terminal, &clock);
     click_on(&mut app, &mut terminal, "Verify user");
     assert!(matches!(
         drain_cmds(&mut commands).as_slice(),
@@ -520,6 +527,7 @@ fn user_info_actions_dm_mention_verify_ignore_copy_and_shared_rooms() {
 
     // Mention inserts display name mark into composer and focuses composer.
     app.open_user_info(BOB.into(), Some(OTHER.into()), Some("Bob Ross".into()));
+    seen_for_a_while(&mut app, &mut terminal, &clock);
     click_on(&mut app, &mut terminal, "Mention in composer");
     assert!(app.modal.is_none());
     assert_eq!(app.focus, Pane::Composer);
@@ -534,6 +542,7 @@ fn user_info_actions_dm_mention_verify_ignore_copy_and_shared_rooms() {
 
 #[test]
 fn user_info_moderation_role_kick_ban_unban_and_snapshots() {
+    let clock = GivenClock::start();
     let (mut app, mut terminal, mut commands) = connected();
     app.open_user_info(BOB.into(), Some(ROOM.into()), Some("Bob".into()));
     let req = match drain_cmds(&mut commands).pop() {
@@ -603,6 +612,7 @@ fn user_info_moderation_role_kick_ban_unban_and_snapshots() {
             ..UserProfile::default()
         })),
     });
+    seen_for_a_while(&mut app, &mut terminal, &clock);
     click_on(&mut app, &mut terminal, "Change role");
     click_on(&mut app, &mut terminal, "Moderator");
     assert!(drain_cmds(&mut commands).is_empty());
@@ -635,6 +645,7 @@ fn user_info_moderation_role_kick_ban_unban_and_snapshots() {
             ..UserProfile::default()
         })),
     });
+    seen_for_a_while(&mut app, &mut terminal, &clock);
     click_on(&mut app, &mut terminal, "Remove from room");
     find(&screen(&mut app, &mut terminal), "Enter again to remove");
     click_on(&mut app, &mut terminal, "Remove from room");
@@ -650,6 +661,7 @@ fn user_info_moderation_role_kick_ban_unban_and_snapshots() {
     }));
     drain_cmds(&mut commands);
 
+    seen_for_a_while(&mut app, &mut terminal, &clock);
     click_on(&mut app, &mut terminal, "Ban from room");
     assert!(user_info(&app).on_top.reason().is_some());
     app.on_paste("Spammer\nsecond line");

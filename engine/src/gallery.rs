@@ -540,9 +540,15 @@ impl GalleryPopup {
         matches!(self.walk, Walk::Paused { .. })
     }
 
-    /// What the last row says. A paused walk names its count without "found", so
-    /// that "Look further back" and its count still fit a phone's 41 columns.
-    pub fn walk_text(&self) -> String {
+    /// What the last row says in `room` columns. A paused walk names its count without
+    /// "found", so that "Look further back" and its count still fit a phone's 41 columns.
+    /// Why it stopped is said in few words where there is no room for more: what to do
+    /// comes after it, and has to be read.
+    pub fn walk_text(&self, room: usize) -> String {
+        let fitting = |whole: &str, short: &str| {
+            let words = if width(whole) <= room { whole } else { short };
+            words.to_owned()
+        };
         let count = match self.found.len() {
             0 => "none".to_owned(),
             n => crate::app::collect::thousands(n),
@@ -556,9 +562,15 @@ impl GalleryPopup {
             Walk::Start => format!("That is all, back to the room's start ({found})"),
             Walk::Paused { why, .. } => match why {
                 Pause::Bound => format!("Look further back ({count} so far)"),
-                Pause::Failed => "Could not load older messages · Try again".to_owned(),
+                Pause::Failed => fitting(
+                    "Could not load older messages · Try again",
+                    "Could not load · Try again",
+                ),
                 Pause::Stopped => format!("Stopped · Look further back ({count} so far)"),
-                Pause::Busy => "An archive is being written · Try again".to_owned(),
+                Pause::Busy => fitting(
+                    "An archive is being written · Try again",
+                    "Archive running · Try again",
+                ),
             },
             Walk::Offline => format!("In the loaded messages ({found})"),
         }

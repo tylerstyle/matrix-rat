@@ -391,7 +391,7 @@ impl App {
             .fs_queries
             .pending_send
             .as_ref()
-            .is_some_and(|pending| pending.room_id == room_id)
+            .is_some_and(|pending| pending.scope.0 == room_id)
         {
             self.fs_queries.pending_send = None;
         }

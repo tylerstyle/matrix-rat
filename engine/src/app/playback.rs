@@ -44,6 +44,7 @@ use sound::{Phase, Playing, Sound, SoundSource};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::attach::Scope;
+use super::worker_restart::STOPPED;
 use super::{App, OsRequest};
 use crate::action::Action;
 use crate::audio::recorder::{NoRecorder, Recorder};
@@ -75,9 +76,9 @@ pub struct AudioState {
     pub(super) recorder: Result<Recorder, NoRecorder>,
     /// The recording that runs, if one does (see `voice.rs`).
     pub(super) take: Option<super::voice::Take>,
-    /// When leaving (quit, or a reload of the page) was last held up because it would
-    /// lose a voice message recorded here (see `voice.rs`).
-    pub(super) leave_asked: Option<(crate::recovery::Leave, Instant)>,
+    /// When a reload of the page was last held up because it would lose a voice message
+    /// recorded here (see `voice.rs`).
+    pub(super) leave_asked: Option<Instant>,
     /// The user chose to leave anyway: what was recorded no longer holds a reload.
     /// Cleared when a new recording begins.
     pub(super) leaving_anyway: bool,
@@ -606,6 +607,15 @@ impl App {
         let mpv = self.audio.player.as_ref().is_ok_and(Player::controllable);
         if !mpv {
             self.show_toast("Pause and seek need mpv as the audio player");
+        }
+    }
+
+    /// The worker has stopped: a sound that it was fetching does not come any more.
+    pub(super) fn no_audio_comes(&mut self) {
+        let sound = self.audio.current.as_ref();
+        let loading = sound.filter(|sound| matches!(sound.phase, Phase::Loading));
+        if let Some(id) = loading.map(|sound| sound.id) {
+            self.on_audio_fetched(id, Err(STOPPED.to_owned()));
         }
     }
 

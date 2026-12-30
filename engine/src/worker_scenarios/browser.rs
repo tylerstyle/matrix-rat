@@ -423,7 +423,10 @@ async fn queued(app: &mut App) -> Result<Queued, String> {
 
 /// The same, and how many rooms and threads have a draft.
 async fn queued_and_drafts(app: &mut App) -> Result<(Queued, usize), String> {
-    app.worker.send(MatrixCmd::AskQueued { request: 1 });
+    app.worker.send(MatrixCmd::AskQueued {
+        request: 1,
+        room_id: None,
+    });
     let said = |event| match event {
         MatrixEvent::Queued {
             request: Some(1),

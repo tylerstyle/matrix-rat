@@ -643,7 +643,6 @@ pub(super) struct PendingUploadCommand {
 pub(super) struct PendingSendAttachments {
     pub id: u64,
     pub started_at: Instant,
-    pub room_id: String,
     pub scope: AttachScope,
     pub files: Vec<Chosen>,
     pub text: String,

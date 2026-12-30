@@ -11,10 +11,12 @@ use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 use crate::keymap::{Context, Keymap};
 use crate::lineedit::LineEdit;
 use crate::lists::Move;
+use crate::platform::Apps;
 
-/// Makes [`Setting`] and [`Setting::ALL`] from one list: no setting can be left out of it.
+/// Makes [`Setting`], [`Setting::ALL`] and [`Setting::apps`] from one list: no setting can be left
+/// out of it, and beside each stands which app has it.
 macro_rules! settings {
-    ($($(#[$doc:meta])* $setting:ident,)*) => {
+    ($($(#[$doc:meta])* $setting:ident: $apps:ident,)*) => {
         /// The rows of the settings menu, in display order.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum Setting {
@@ -23,95 +25,103 @@ macro_rules! settings {
 
         impl Setting {
             pub const ALL: [Setting; [$(Setting::$setting),*].len()] = [$(Setting::$setting),*];
+
+            /// Which of the two apps has the row. In the other one it is neither in the menu
+            /// nor in the palette, and a value of it in the config is read and ignored.
+            pub fn apps(self) -> Apps {
+                match self {
+                    $(Setting::$setting => Apps::$apps,)*
+                }
+            }
         }
     };
 }
 
 settings! {
-    Theme,
+    Theme: Both,
     /// Whether separate dark and light theme slots are enabled and shown.
-    ThemePairing,
+    ThemePairing: Both,
     /// Theme used when the terminal is dark.
-    ThemeDark,
+    ThemeDark: Both,
     /// Theme used when the terminal is light.
-    ThemeLight,
-    SidebarWidth,
+    ThemeLight: Both,
+    SidebarWidth: Both,
     /// Font size in pixels in the browser (10 to 24). Offered only in the browser.
-    TextSize,
-    RoomPreviews,
+    TextSize: OnlyBrowser,
+    RoomPreviews: Both,
     /// The line above the chat while the room list is out of sight (`rooms_bar`).
-    RoomsBar,
+    RoomsBar: Both,
     /// Previews of the first link of a message, asked of the homeserver.
-    LinkPreviews,
+    LinkPreviews: Both,
     /// How the date beside the time of a message from an earlier day is written
     /// (`date_style`; see `crate::dates`).
-    DateStyle,
+    DateStyle: Both,
     /// Skin tone applied live to quick reactions, recent emoji, and the picker grid.
-    SkinTone,
+    SkinTone: Both,
     /// Messages of one to five emoji and nothing else are drawn big (`ui::jumbo`).
-    BigEmoji,
+    BigEmoji: Both,
     /// Which pictures that move play (`images::animation`).
-    AnimatedImages,
-    Mouse,
+    AnimatedImages: Both,
+    Mouse: OnlyTerminal,
     /// Whether `Esc` in the composer, with nothing left to cancel, closes the chat.
-    EscClosesChat,
+    EscClosesChat: Both,
     /// What Enter does on a phone's own keyboard in the browser's message box (new
     /// line or send). Offered only in the browser.
-    PhoneEnter,
-    TypingNotices,
-    ReadReceipts,
+    PhoneEnter: OnlyBrowser,
+    TypingNotices: Both,
+    ReadReceipts: Both,
     /// Whether the messages say who has read them (shown next to `ReadReceipts`).
-    ReadMarkers,
+    ReadMarkers: Both,
     /// Whether the pictures that are sent lose their metadata (`crate::picture_metadata`).
-    RemovePictureMetadata,
+    RemovePictureMetadata: Both,
     /// Whether three months of every room's history are fetched for search.
-    SearchHistory,
-    Notifications,
+    SearchHistory: OnlyTerminal,
+    Notifications: Both,
     /// Browser-only: notifications through Web Push while the app is closed, for an
     /// account whose server offers them (off by default, kept on each device).
-    PushWhenClosed,
+    PushWhenClosed: OnlyBrowser,
     /// No notifications for now.
-    DoNotDisturb,
+    DoNotDisturb: Both,
     /// The unread count in the terminal's window title (`window_title`).
-    WindowTitle,
+    WindowTitle: Both,
     /// Words that make a message notify like a mention (push rules on the server).
-    Keywords,
-    DownloadDir,
+    Keywords: Both,
+    DownloadDir: OnlyTerminal,
     /// What plays voice and audio messages (text, like the download folder).
-    AudioPlayer,
+    AudioPlayer: OnlyTerminal,
     /// Voice and audio playback speed (`1×`, `1.25×`, `1.5×`, `2×`).
-    PlaybackSpeed,
+    PlaybackSpeed: Both,
     /// What records voice messages (text, like the audio player).
-    AudioRecorder,
+    AudioRecorder: OnlyTerminal,
     /// Browser-only switch enabling voice message recording (off by default).
-    RecordVoice,
+    RecordVoice: OnlyBrowser,
     /// What transcribes voice and audio messages (text): `auto`, or a command.
-    TranscribeCommand,
+    TranscribeCommand: OnlyTerminal,
     /// The model file `whisper-cli` is given (text).
-    TranscribeModel,
+    TranscribeModel: OnlyTerminal,
     /// What translates a message (text): a command; empty for none.
-    TranslateCommand,
+    TranslateCommand: OnlyTerminal,
     /// The language translated into (text).
-    TranslateLanguage,
+    TranslateLanguage: OnlyTerminal,
     /// Whether transcripts and translations are kept in a file across restarts.
-    KeepNotes,
+    KeepNotes: OnlyTerminal,
     /// The user's command that summarises unread messages (text, like the audio
     /// player); empty for none.
-    SummaryCommand,
-    Keys,
+    SummaryCommand: OnlyTerminal,
+    Keys: Both,
     /// What the app found where it runs (`Action::Doctor`).
-    Doctor,
+    Doctor: Both,
     /// Current homeserver sync state (browser-only, read-only).
-    Connection,
-    Profile,
-    Encryption,
+    Connection: OnlyBrowser,
+    Profile: Both,
+    Encryption: Both,
     /// The account's sessions (devices): rename, verify, sign out.
-    Sessions,
+    Sessions: Both,
     /// Key backup and recovery, and message keys to and from a file.
-    KeyBackup,
+    KeyBackup: Both,
     /// Manage users whose messages, previews and invitations are hidden.
-    IgnoredUsers,
-    Logout,
+    IgnoredUsers: Both,
+    Logout: Both,
 }
 
 /// What kind of row a setting is: how it is drawn, and what Enter, Space, a click and

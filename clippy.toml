@@ -34,8 +34,8 @@ disallowed-methods = [
     # what both rooms say, and each is left by itself.
     { path = "matrix_sdk::Room::leave", reason = "`matrix::manage::leaving` decides which rooms go, and leaves each by itself" },
     # Nor these: they load who is in a room, and the SDK puts the answer in the place of the stored
-    # list, from which whoever sends next takes who gets the key. Behind the write fence the stores
-    # are another page's, so all of that is given up there, in one place.
+    # list, from which whoever sends next takes who gets the key. All of that is given up at the write
+    # fence, in one place (`matrix::fence` says why).
     { path = "matrix_sdk::Room::sync_members", reason = "writes the list of members over the stored one, also behind the write fence; use `Door::load_members`" },
     { path = "matrix_sdk::Room::members", reason = "writes the list of members over the stored one, also behind the write fence; use `Door::load_members`" },
     { path = "matrix_sdk::Room::get_member", reason = "writes the list of members over the stored one, also behind the write fence; use `Door::load_members`" },
@@ -47,6 +47,15 @@ disallowed-methods = [
     { path = "matrix_sdk::Room::set_is_direct", reason = "loads the members of a room by itself, also behind the write fence; see `Door::anew_after_the_fence`" },
     { path = "matrix_sdk_ui::timeline::Timeline::fetch_members", reason = "loads the members of a room by itself, also behind the write fence; see `Door::anew_after_the_fence`" },
     { path = "matrix_sdk_ui::spaces::SpaceService::leave_space", reason = "loads the members of a room by itself, also behind the write fence; see `Door::anew_after_the_fence`" },
+    # Nor this: the SDK puts who somebody is, and which devices they have, in the place of what is
+    # stored. That is given up at the write fence too, in one place.
+    { path = "matrix_sdk::encryption::Encryption::request_user_identity", reason = "writes who somebody is and which devices they have over what is stored, also behind the write fence; use `Door::ask_for_identity`" },
+    # Nor these: the SDK asks whether a room is encrypted that it does not know, also as it opens the
+    # first timeline of one, and writes the answer down. That is given up at the write fence too.
+    { path = "matrix_sdk::Room::latest_encryption_state", reason = "asks whether a room is encrypted and writes the answer down, also behind the write fence; use `Door::encrypted_now`, or `Door::encrypted` before something goes there" },
+    { path = "matrix_sdk::Room::request_encryption_state", reason = "asks whether a room is encrypted and writes the answer down, also behind the write fence; use `Door::encrypted_now`, or `Door::encrypted` before something goes there" },
+    { path = "matrix_sdk_ui::timeline::TimelineBuilder::build", reason = "asks whether a room is encrypted and writes the answer down, also behind the write fence; use `Door::open_timeline`" },
+    { path = "matrix_sdk_ui::timeline::RoomExt::timeline", reason = "asks whether a room is encrypted and writes the answer down, also behind the write fence; use `Door::open_timeline`" },
     # Nor these: a JPEG's decoder is told no limit for what it keeps besides the pixels (over
     # 1 GiB for a file of 50 KB); `images::decode_pixels` checks that before it decodes.
     { path = "image::DynamicImage::from_decoder", reason = "decodes a JPEG without a limit for its memory; use `images::decode_pixels`" },

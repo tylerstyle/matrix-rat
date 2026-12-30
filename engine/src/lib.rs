@@ -74,6 +74,8 @@ mod model;
 mod movie;
 mod notes;
 mod notify;
+#[cfg(test)]
+mod pages;
 mod palette;
 mod paths;
 mod people;
@@ -159,7 +161,8 @@ pub mod engine {
     pub use crate::app::{
         App, BrowserDraftLine, BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState,
         BrowserQuickReact, CursorHint, EnterHint, FilePlace, LineKind, OsRequest, ReadyNotices,
-        ReloadLoses, SecretKind, SelectedText, TextFocus, TextKind, TextPlace, UpdateBanner,
+        ReloadLoses, SecretKind, SelectedText, TextFocus, TextKind, TextPlace, Touched,
+        UpdateBanner,
     };
     pub use crate::emoji::{EmojiCategory, SkinTone};
     // The browser's page plays sounds itself: what it is asked (`OsRequest::PlayAudio`,

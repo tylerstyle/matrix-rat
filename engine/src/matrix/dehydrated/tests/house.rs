@@ -734,6 +734,7 @@ impl Phone {
         let (imported, came) = tokio::sync::mpsc::unbounded_channel();
         let mut catcher = Catcher::new(
             client.clone(),
+            Door::default(),
             crypto.clone(),
             events,
             Arc::default(),
@@ -775,9 +776,8 @@ impl Phone {
             .sync_once(SyncSettings::default())
             .await
             .unwrap();
-        self.client
-            .encryption()
-            .request_user_identity(<&UserId>::try_from(fake::ME).unwrap())
+        let me = <&UserId>::try_from(fake::ME).unwrap();
+        crate::matrix::direct::identity_now(&self.client, me)
             .await
             .unwrap();
     }

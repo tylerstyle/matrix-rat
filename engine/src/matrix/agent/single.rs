@@ -535,7 +535,12 @@ async fn related(
 /// that is not known not to be counts as encrypted.
 async fn encrypted(room: &Room) -> bool {
     use matrix_sdk::EncryptionState;
-    let state = rt::timeout(LOOK_TIMEOUT, room.latest_encryption_state()).await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an agent runs in the terminal, where the write fence stays down"
+    )]
+    let asking = room.latest_encryption_state();
+    let state = rt::timeout(LOOK_TIMEOUT, asking).await;
     !matches!(state, Ok(Ok(EncryptionState::NotEncrypted)))
 }
 

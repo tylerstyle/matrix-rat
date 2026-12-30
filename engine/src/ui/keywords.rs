@@ -34,7 +34,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
         return;
     };
     let footer = if app.key_bar {
-        "Enter add · Tap remove · ↑↓ select · Esc close"
+        // (No Del key there: the button `remove` stands with the keyword.)
+        "Enter add · ↑↓ select · Esc close"
     } else {
         "Enter add · Del remove · ↑↓ select · Esc close"
     };
@@ -312,6 +313,36 @@ mod tests {
                 before,
                 "confirmed row shifted at {w}x{h}"
             );
+        }
+    }
+
+    /// "Tap remove" in the last line read as if a tap on the keyword removed it. The button that
+    /// does it stands with the keyword.
+    #[test]
+    fn the_last_line_names_the_key_that_removes_a_keyword_and_no_tap() {
+        for (columns, phone, words) in [
+            (41, true, " Enter add · ↑↓ select · Esc close "),
+            (80, true, " Enter add · ↑↓ select · Esc close "),
+            (
+                80,
+                false,
+                " Enter add · Del remove · ↑↓ select · Esc close ",
+            ),
+        ] {
+            let mut app = App::demo();
+            if phone {
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_key_bar(true);
+            }
+            let list = Some((vec!["alpha".to_owned()], 1));
+            app.modal = Some(Modal::Keywords(KeywordsPopup::new(list)));
+            let mut terminal = Terminal::new(TestBackend::new(columns, 24)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let shown = format!("{}", terminal.backend());
+            assert!(shown.contains(words), "{columns} columns: {shown}");
+            assert!(shown.contains(REMOVE), "{columns} columns: {shown}");
         }
     }
 }

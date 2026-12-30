@@ -179,7 +179,8 @@ pub struct NewPopup {
     pub user_in_view: Option<usize>,
     /// True while a debounced/worker user directory lookup is pending for this input.
     pub user_searching: bool,
-    /// Generation of the most recent user search started from this popup.
+    /// Generation of the search for what is in the field, until its answer is there. Also where
+    /// nobody could be asked for it: whatever `user_results` holds then is of other words.
     pub user_search_gen: Option<u64>,
     /// Public room directory search filter.
     pub dir_query: LineEdit,
@@ -201,6 +202,9 @@ pub struct NewPopup {
     pub dir_search_gen: Option<u64>,
     /// Directory lookup error shown cleanly instead of hanging.
     pub dir_error: Option<String>,
+    /// The list, or the rest of it, is to be asked for once there is a connection: nobody could
+    /// be asked for it, or the one who was is gone.
+    pub dir_wanted: bool,
     /// The server whose list is shown because the own server's had nothing for the
     /// search ([`DIR_FALLBACK`]); `None` while the list is the one asked for.
     pub dir_fallback: Option<String>,
@@ -210,7 +214,8 @@ pub struct NewPopup {
     pub preview_via: Vec<String>,
     /// True while `ManageCmd::Preview` is in flight.
     pub preview_loading: bool,
-    /// Request number matching the pending `ManageEvent::Preview`.
+    /// Request number of the `ManageEvent::Preview` that is not there yet. Also where nobody
+    /// could be asked for one: then nothing is loading.
     pub preview_request: Option<u64>,
     /// Fetched (or directory-seeded) preview summary.
     pub preview: Option<crate::matrix::RoomPreview>,
@@ -291,6 +296,7 @@ impl NewPopup {
             dir_loading_more: false,
             dir_search_gen: None,
             dir_error: None,
+            dir_wanted: false,
             dir_fallback: None,
             preview_target: String::new(),
             preview_via: Vec::new(),
@@ -334,6 +340,30 @@ impl NewPopup {
         if !self.message_written() {
             self.message.clear();
         }
+    }
+
+    /// The worker has stopped, and nothing comes that it was looking for: people, a server's
+    /// rooms, a preview. What is still missing stays noted, to be asked for once there is a
+    /// connection. `why` is shown where a list would be.
+    pub fn stop_looking(&mut self, why: &str) {
+        self.user_searching = false;
+        if std::mem::take(&mut self.preview_loading) {
+            // There are other buttons now than the one that stops the waiting.
+            self.focus = self.default_preview_focus();
+        }
+        // (Only the worker that brought the first page can bring the next one.)
+        self.dir_wanted |= self.dir_searching || self.dir_loading_more || self.dir_has_more;
+        if self.dir_searching {
+            self.dir_not_asked(why);
+        }
+        self.dir_loading_more = false;
+    }
+
+    /// Nobody can be asked for a server's rooms now, and `why`.
+    pub fn dir_not_asked(&mut self, why: &str) {
+        self.dir_wanted = true;
+        self.dir_searching = false;
+        self.dir_error = Some(why.to_owned());
     }
 
     /// The text being typed into, if the cursor is in a text field.
@@ -527,6 +557,7 @@ impl NewPopup {
         self.dir_loading_more = false;
         self.dir_search_gen = None;
         self.dir_error = None;
+        self.dir_wanted = false;
         self.dir_fallback = None;
     }
 
@@ -592,6 +623,32 @@ impl NewPopup {
         let base = usize::from(self.preview_has_reason());
         slot.checked_sub(base)
             .and_then(|i| self.preview_buttons().get(i).copied())
+    }
+
+    /// The preview is there, or why there is none. Where the window did not wait for it, somebody
+    /// writes the reason by now, stands on a button or has pressed one: that goes on.
+    pub fn preview_came(&mut self, result: Result<crate::matrix::RoomPreview, String>) {
+        let has_waited = std::mem::take(&mut self.preview_loading);
+        let stood_on = self.preview_button_at(self.focus);
+        self.preview_request = None;
+        match result {
+            Ok(preview) => self.preview = Some(preview),
+            // (What came of a button says more.)
+            Err(_) if self.busy.is_some() || self.error.is_some() => {}
+            Err(error) => self.error = Some(error),
+        }
+        let has_reason = self.preview_has_reason();
+        let same = match stood_on {
+            Some(button) => {
+                let mut buttons = self.preview_buttons().into_iter();
+                let at = buttons.position(|other| other == button);
+                at.map(|at| usize::from(has_reason) + at)
+            }
+            None => has_reason.then_some(0),
+        };
+        self.focus = same
+            .filter(|_| !has_waited)
+            .unwrap_or_else(|| self.default_preview_focus());
     }
 
     pub fn default_preview_focus(&self) -> usize {

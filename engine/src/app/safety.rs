@@ -341,6 +341,7 @@ impl super::App {
             !ignored.contains(&person.user_id) && own != Some(person.user_id.as_str())
         });
         popup.user_searching = false;
+        popup.user_search_gen = None;
         popup.user_results = results;
         popup.user_more = more;
         popup.user_selected = None;
@@ -394,7 +395,9 @@ mod tests {
     };
     use crate::modal::{IgnoredUsersPopup, Modal, ReportForm};
     use crate::model::{ItemRef, Message, MsgKind};
+    use crate::time::given::GivenClock;
     use crate::ui;
+    use crate::verify::GUARD;
 
     const ROOM: &str = "!room:example.org";
     const BOB: &str = "@bob:example.org";
@@ -553,6 +556,7 @@ mod tests {
 
     #[test]
     fn message_menu_ignore_unignore_confirm_and_toggle() {
+        let clock = GivenClock::start();
         let (mut app, mut terminal, mut commands) = connected();
         drain_cmds(&mut commands);
 
@@ -580,6 +584,8 @@ mod tests {
         app.perform(Action::ContextMenu);
         let text = screen(&mut app, &mut terminal);
         let (col, row) = find(&text, "Stop ignoring");
+        // (No key of the user's has opened this menu: for the app it is news.)
+        clock.pass(GUARD);
         app.on_event(click(col, row));
         assert!(drain_cmds(&mut commands).is_empty());
         let text = screen(&mut app, &mut terminal);
