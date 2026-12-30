@@ -3,18 +3,19 @@
 
 use super::super::needs::{SELECTED, Seat};
 use super::super::samples::{self, ME, ROOM};
-use super::ways::{another_worker, restart};
+use super::ways::{another_worker, logged_in, refuse, refused, restart, told};
 use crate::action::{Action, Pane};
 use crate::app::tests::type_text;
 use crate::details::{EditHistoryState, SourceState};
 use crate::gallery::Walk;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
-use crate::manage::{Click, Stage};
+use crate::manage::{Click, NewPopup, PreviewButton, Stage};
 use crate::matrix::{
-    DirectoryPage, ManageCmd, MatrixCmd, MatrixEvent, PastMessages, PublicRoom, SavedCmd,
-    ThreadPage,
+    DirectoryPage, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, PastMessages, PublicRoom,
+    SavedCmd, ThreadPage, UserMatch,
 };
 use crate::modal::Modal;
+use crate::model::ItemRef;
 use crate::saved::SavedItem;
 
 /// Longer than any search waits for the next letter.
@@ -22,16 +23,18 @@ const PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What the worker was asked to look for since the last call.
 fn searched(seat: &mut Seat) -> Vec<String> {
-    let mut words = Vec::new();
-    while let Ok(command) = seat.commands.try_recv() {
-        match command {
-            MatrixCmd::SearchMessages { query, .. }
-            | MatrixCmd::SearchUsers { query, .. }
-            | MatrixCmd::SearchDirectory { query, .. } => words.push(query),
-            _ => {}
-        }
-    }
-    words
+    words_in(&told(seat))
+}
+
+/// What is to be looked for.
+fn words_in(commands: &[MatrixCmd]) -> Vec<String> {
+    let words = commands.iter().filter_map(|command| match command {
+        MatrixCmd::SearchMessages { query, .. }
+        | MatrixCmd::SearchUsers { query, .. }
+        | MatrixCmd::SearchDirectory { query, .. } => Some(query.clone()),
+        _ => None,
+    });
+    words.collect()
 }
 
 fn press(seat: &mut Seat, code: KeyCode) {
@@ -140,15 +143,90 @@ fn a_search_that_was_done_is_not_made_again() {
     assert!(searched(&mut seat).is_empty());
 }
 
+/// The refusal looks like an answer: nothing found, and all looked through.
 #[test]
-fn the_people_that_were_looked_for_are_looked_for_again() {
+fn a_search_in_the_messages_that_was_refused_says_so_and_is_made_again() {
+    let mut seat = Seat::new();
+    seat.app.perform(Action::SearchEverywhere);
+    type_text(&mut seat.app, "lunch");
+    wait(&mut seat);
+    let commands = told(&mut seat);
+    assert_eq!(words_in(&commands), ["lunch"]);
+
+    seat.app.on_matrix(MatrixEvent::SessionRestarting);
+    refuse(&mut seat, commands);
+    seat.seen();
+    let words = "The connection stopped before the search was done";
+    assert!(seat.window_text().contains(words), "{}", seat.window_text());
+    logged_in(&mut seat);
+    assert_eq!(searched(&mut seat), ["lunch"]);
+}
+
+/// The form for a chat, or a room, that is new.
+fn new_popup(seat: &Seat) -> &NewPopup {
+    match &seat.app.modal {
+        Some(Modal::New(popup)) => popup,
+        _ => panic!("the window stays"),
+    }
+}
+
+/// The form in which somebody is looked for to write to them.
+fn new_chat() -> Seat {
     let mut seat = Seat::new();
     let direct = Action::Manage(Click::Stage(Stage::Direct));
     seat.app.perform(direct);
-    type_text(&mut seat.app, "bo");
+    seat
+}
+
+/// These letters are typed, and looked for together with the ones before.
+fn look_for(seat: &mut Seat, letters: &str, all: &str) {
+    type_text(&mut seat.app, letters);
+    wait(seat);
+    assert_eq!(searched(seat), [all]);
+}
+
+fn people_found(seat: &mut Seat, results: Vec<UserMatch>) {
+    let generation = new_popup(seat).user_search_gen.expect("a search");
+    seat.app.on_matrix(MatrixEvent::UserSearchResults {
+        generation,
+        results,
+        more: false,
+    });
+}
+
+fn bob() -> UserMatch {
+    UserMatch {
+        user_id: "@bob:example.org".into(),
+        display_name: Some("Bob".into()),
+        avatar: None,
+    }
+}
+
+/// With nobody in the list yet, and with those whom the first letters found.
+#[test]
+fn the_people_that_were_looked_for_are_looked_for_again() {
+    let mut seat = new_chat();
+    look_for(&mut seat, "bo", "bo");
+    restart(&mut seat);
     wait(&mut seat);
     assert_eq!(searched(&mut seat), ["bo"]);
+
+    people_found(&mut seat, vec![bob()]);
+    look_for(&mut seat, "b", "bob");
     restart(&mut seat);
+    wait(&mut seat);
+    assert_eq!(searched(&mut seat), ["bob"]);
+}
+
+/// The refusal looks as if there were nobody of that name.
+#[test]
+fn people_whom_the_worker_refused_to_look_for_are_looked_for_again() {
+    let mut seat = new_chat();
+    type_text(&mut seat.app, "bo");
+    wait(&mut seat);
+    let commands = told(&mut seat);
+    assert_eq!(words_in(&commands), ["bo"]);
+    refused(&mut seat, commands);
     wait(&mut seat);
     assert_eq!(searched(&mut seat), ["bo"]);
 }
@@ -197,6 +275,28 @@ fn a_list_of_rooms_that_goes_on_is_asked_for_again() {
     assert!(searched(&mut seat).is_empty(), "all of it is there");
     a_room_is_listed(&mut seat, true);
     restart(&mut seat);
+    assert_eq!(searched(&mut seat), [""]);
+}
+
+#[test]
+fn a_list_of_rooms_that_was_refused_is_asked_for_again() {
+    let mut seat = Seat::new();
+    seat.app
+        .perform(Action::Manage(Click::Stage(Stage::Browse)));
+    let commands = told(&mut seat);
+    assert_eq!(words_in(&commands), [""]);
+    refused(&mut seat, commands);
+    assert_eq!(searched(&mut seat), [""]);
+
+    // And the next page of one.
+    a_room_is_listed(&mut seat, true);
+    seat.app.maybe_load_more_dir(false);
+    let commands = told(&mut seat);
+    let pages = commands
+        .iter()
+        .filter(|command| matches!(command, MatrixCmd::DirectoryNextPage { .. }));
+    assert_eq!(pages.count(), 1);
+    refused(&mut seat, commands);
     assert_eq!(searched(&mut seat), [""]);
 }
 
@@ -286,6 +386,12 @@ fn the_threads_opened_while_there_is_no_connection_are_asked_for_once_there_is()
     assert_eq!(threads_asked(&mut seat), [None]);
 }
 
+/// How often the worker is to measure its stores.
+fn measures(commands: &[MatrixCmd]) -> usize {
+    let measure = |command: &&MatrixCmd| matches!(command, MatrixCmd::MeasureStores { .. });
+    commands.iter().filter(measure).count()
+}
+
 /// A worker that starts anew refuses everything at once, and what it could not measure is not
 /// measured again.
 #[test]
@@ -293,18 +399,19 @@ fn the_doctor_opened_during_a_restart_measures_once_there_is_a_connection() {
     let mut seat = Seat::new();
     seat.app.on_matrix(MatrixEvent::SessionRestarting);
     seat.app.perform(Action::Doctor);
-    let measures = |seat: &mut Seat| {
-        let mut asked = 0;
-        while let Ok(command) = seat.commands.try_recv() {
-            asked += usize::from(matches!(command, MatrixCmd::MeasureStores { .. }));
-        }
-        asked
-    };
-    assert_eq!(measures(&mut seat), 0);
-    seat.app.on_matrix(MatrixEvent::LoggedIn {
-        user_id: ME.to_owned(),
-    });
-    assert_eq!(measures(&mut seat), 1);
+    assert_eq!(measures(&told(&mut seat)), 0);
+    logged_in(&mut seat);
+    assert_eq!(measures(&told(&mut seat)), 1);
+}
+
+#[test]
+fn what_the_worker_refused_to_measure_is_measured_once_there_is_a_connection() {
+    let mut seat = Seat::new();
+    seat.app.perform(Action::Doctor);
+    let commands = told(&mut seat);
+    assert_eq!(measures(&commands), 1);
+    refused(&mut seat, commands);
+    assert_eq!(measures(&told(&mut seat)), 1);
 }
 
 /// Which saved messages the worker was asked about since the last call.
@@ -389,6 +496,29 @@ fn details_opened_while_there_is_no_connection_say_so() {
     assert!(why.contains("Not connected"), "{why}");
 }
 
+/// The window has said by then that the source does not come, and what to make of it.
+#[test]
+fn details_that_were_refused_say_that_the_connection_stopped() {
+    let mut seat = Seat::new();
+    seat.app.set_focus(Pane::Timeline);
+    let edited = seat.app.messages().iter().position(|it| it.edited);
+    seat.app.timeline.selected = Some(edited.expect("a message that was edited"));
+    seat.app.perform(Action::MessageDetails);
+    let commands = told(&mut seat);
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, MatrixCmd::FetchEditHistory { .. }))
+    );
+    refused(&mut seat, commands);
+    let Some(Modal::Details(popup)) = &seat.app.modal else {
+        panic!("the window stays");
+    };
+    let stopped = |why: &str| why.contains("connection stopped");
+    assert!(matches!(&popup.source, SourceState::Missing(why) if stopped(why)));
+    assert!(matches!(&popup.history, EditHistoryState::Failed(why) if stopped(why)));
+}
+
 #[test]
 fn emoji_picked_while_there_is_no_connection_have_the_custom_ones_once_there_is() {
     let mut seat = Seat::new();
@@ -410,10 +540,6 @@ fn previews(commands: &[MatrixCmd]) -> Vec<&str> {
         _ => None,
     });
     previews.collect()
-}
-
-fn told(seat: &mut Seat) -> Vec<MatrixCmd> {
-    std::iter::from_fn(|| seat.commands.try_recv().ok()).collect()
 }
 
 #[test]
@@ -448,15 +574,41 @@ fn a_room_looked_at_while_there_is_no_connection_is_previewed_once_there_is() {
     assert!(previews(&told(&mut seat)).is_empty());
 }
 
+/// The preview of a room is open, and was asked for in what is returned.
+fn looks_at_a_room(seat: &mut Seat) -> Vec<MatrixCmd> {
+    browse(seat);
+    a_room_is_listed(seat, false);
+    press(seat, KeyCode::Down);
+    press(seat, KeyCode::Enter);
+    assert_eq!(new_popup(seat).stage, Stage::Preview);
+    told(seat)
+}
+
+fn no_preview(seat: &mut Seat) {
+    let request = new_popup(seat).preview_request.expect("a preview");
+    seat.app
+        .on_matrix(MatrixEvent::Manage(ManageEvent::Preview {
+            request,
+            result: Err("The server does not know this room".into()),
+        }));
+}
+
+/// With nobody in the list yet, and with those whom the first letters found.
 #[test]
 fn people_typed_while_there_is_no_connection_are_looked_for_once_there_is() {
-    let mut seat = Seat::new();
-    seat.app
-        .perform(Action::Manage(Click::Stage(Stage::Direct)));
+    let mut seat = new_chat();
     seat.app.on_worker_crashed(true);
     type_text(&mut seat.app, "bo");
     wait(&mut seat);
     another_worker(&mut seat);
     wait(&mut seat);
     assert_eq!(searched(&mut seat), ["bo"]);
+
+    people_found(&mut seat, vec![bob()]);
+    seat.app.on_worker_crashed(true);
+    type_text(&mut seat.app, "b");
+    wait(&mut seat);
+    another_worker(&mut seat);
+    wait(&mut seat);
+    assert_eq!(searched(&mut seat), ["bob"]);
 }

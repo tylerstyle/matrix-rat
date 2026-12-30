@@ -1,6 +1,6 @@
 //! What the tests of a restart do: whatever asks the worker for something, by an action, by a row
 //! of the palette, by a button of a window or as a window opens. And how the worker stops: before
-//! it has answered, or before it is asked.
+//! it has answered, or before it is asked, and whether it refuses then what it was asked.
 
 use std::collections::BTreeSet;
 
@@ -12,7 +12,8 @@ use crate::action::table::{ACTIONS, About, ActionSpec, action_spec};
 use crate::action::{Action, Pane};
 use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crate::matrix::{
-    MatrixEvent, MatrixHandle, SyncStatus, matrix_event_channel, refuse_command_during_restart,
+    MatrixCmd, MatrixEvent, MatrixHandle, SyncStatus, matrix_event_channel,
+    refuse_command_during_restart,
 };
 use crate::modal::Modal;
 use crate::palette::Target;
@@ -30,17 +31,20 @@ const NO_ANSWER: [&str; 5] = [
     "Devices(KeyConfirmed",
 ];
 
+/// What the worker was told since the last call.
+pub(super) fn told(seat: &mut Seat) -> Vec<MatrixCmd> {
+    std::iter::from_fn(|| seat.commands.try_recv().ok()).collect()
+}
+
 /// What the worker was asked since the last call, by the kinds of the commands: without the
 /// numbers, which differ each time.
 pub(super) fn asked(seat: &mut Seat) -> BTreeSet<String> {
-    let mut kinds = BTreeSet::new();
-    while let Ok(command) = seat.commands.try_recv() {
-        let shown = format!("{command:?}");
-        if !NO_ANSWER.iter().any(|news| shown.starts_with(news)) {
-            kinds.insert(shown.chars().filter(|it| !it.is_ascii_digit()).collect());
-        }
-    }
-    kinds
+    let commands = told(seat).into_iter();
+    commands
+        .map(|command| format!("{command:?}"))
+        .filter(|shown| !NO_ANSWER.iter().any(|news| shown.starts_with(news)))
+        .map(|shown| shown.chars().filter(|it| !it.is_ascii_digit()).collect())
+        .collect()
 }
 
 /// The worker crashes, and another one takes its place and has logged in.
@@ -62,15 +66,28 @@ pub(super) fn another_worker(seat: &mut Seat) {
 pub(super) fn meanwhile<T>(seat: &mut Seat, does: impl FnOnce(&mut Seat) -> T) -> T {
     seat.app.on_matrix(MatrixEvent::SessionRestarting);
     let done = does(seat);
+    refuse(seat, Vec::new());
+    logged_in(seat);
+    done
+}
+
+/// The worker had `commands` before it, and answers none of them: it begins its session anew,
+/// refuses them as it says so, and then it has logged in.
+pub(super) fn refused(seat: &mut Seat, commands: Vec<MatrixCmd>) {
+    seat.app.on_matrix(MatrixEvent::SessionRestarting);
+    refuse(seat, commands);
+    logged_in(seat);
+}
+
+/// The worker refuses `commands`, and what it was told since.
+pub(super) fn refuse(seat: &mut Seat, commands: Vec<MatrixCmd>) {
     let (events, mut refusals) = matrix_event_channel();
-    while let Ok(command) = seat.commands.try_recv() {
+    for command in commands.into_iter().chain(told(seat)) {
         refuse_command_during_restart(command, &events);
     }
     while let Ok(event) = refusals.try_recv() {
         seat.app.on_matrix(event);
     }
-    logged_in(seat);
-    done
 }
 
 /// Time passes in which nothing is done: a search begins, and a question can be answered.
@@ -82,24 +99,32 @@ pub(super) fn pause(seat: &mut Seat) {
     seat.seen();
 }
 
-/// The lists that are watched: whoever watches one is told at once what is in it.
-const WATCHED: [&str; 3] = ["Identity(Changed)", "Devices(List)", "Keywords(List)"];
+/// The lists that are watched, and how the command begins that watches each: whoever watches one
+/// is told at once what is in it.
+const WATCHED: [(&str, &str); 3] = [
+    ("Identity(Changed)", "Identity(Watch(Some"),
+    ("Devices(List)", "Devices(Watch(Some"),
+    ("Keywords(List)", "Keywords(Watch(Some"),
+];
 
 fn watched_lists_come(seat: &mut Seat) {
-    let mut commands = Vec::new();
-    while let Ok(command) = seat.commands.try_recv() {
-        commands.push(command);
-    }
+    let commands = told(seat);
+    let watches = |watch: &str| {
+        let mut shown = commands.iter().map(|command| format!("{command:?}"));
+        shown.any(|command| command.starts_with(watch))
+    };
+    let watched = WATCHED.iter().filter(|(_, watch)| watches(watch));
+    let watched: Vec<&str> = watched.map(|(list, _)| *list).collect();
     let lists: Vec<MatrixEvent> = samples::EVENTS
         .iter()
-        .filter(|(name, _)| WATCHED.iter().any(|list| list.starts_with(name)))
+        .filter(|(name, _)| watched.iter().any(|list| list.starts_with(name)))
         .flat_map(|(_, make)| {
             make(&samples::Asked {
                 app: &seat.app,
                 commands: &commands,
             })
         })
-        .filter(|event| WATCHED.contains(&samples::whole_kind_of(event).as_str()))
+        .filter(|event| watched.contains(&samples::whole_kind_of(event).as_str()))
         .collect();
     // They were only looked at: the test still wants to know what was asked.
     for command in commands {
@@ -110,7 +135,8 @@ fn watched_lists_come(seat: &mut Seat) {
     }
 }
 
-fn logged_in(seat: &mut Seat) {
+/// The worker has a session, and tells of it what it tells every time.
+pub(super) fn logged_in(seat: &mut Seat) {
     seat.app.on_matrix(MatrixEvent::LoggedIn {
         user_id: ME.to_owned(),
     });

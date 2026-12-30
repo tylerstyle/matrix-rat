@@ -69,8 +69,29 @@ impl App {
         )
     }
 
+    /// Whether `event` says only that nobody has looked. A worker that begins its session anew
+    /// refuses what it was asked before the app knew of that, and some of these refusals look like
+    /// an answer: nothing found, nothing measured, an error. The open window waits no longer by then
+    /// (`clear_in_flight_for_restart`): it asks again once there is a session, or says already that
+    /// the answer does not come.
+    fn is_refusal(&self, event: &MatrixEvent) -> bool {
+        self.worker_restarting()
+            && matches!(
+                event,
+                MatrixEvent::SearchResults { .. }
+                    | MatrixEvent::UserSearchResults { .. }
+                    | MatrixEvent::DirectoryResults(_)
+                    | MatrixEvent::DirectoryError { .. }
+                    | MatrixEvent::Source { .. }
+                    | MatrixEvent::EditHistory { .. }
+                    | MatrixEvent::DoctorStoreSizes { .. }
+                    | MatrixEvent::DoctorMediaMetrics { .. }
+            )
+    }
+
     fn on_matrix_event(&mut self, event: MatrixEvent) {
-        if self.logged_out && !Self::heard_while_logged_out(&event) {
+        let of_the_session_before = self.logged_out && !Self::heard_while_logged_out(&event);
+        if of_the_session_before || self.is_refusal(&event) {
             return;
         }
         self.dirty = true;

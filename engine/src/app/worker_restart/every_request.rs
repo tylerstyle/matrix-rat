@@ -1,12 +1,13 @@
-//! The worker stops before it has answered, or is asked while it starts anew and refuses, and then
-//! another one is there. Whatever the app asks the worker for is asked here in this way: by every
-//! action, by every row of the palette, and by every button of every window. After the restart the same can be asked again.
-//! What a window that is open asks by itself is in `open_window.rs`.
+//! The worker stops before it has answered, or it starts anew and refuses what it was asked before
+//! or is asked meanwhile. Then there is one with a session again. Whatever the app asks the worker
+//! for is asked here in this way: by every action, by every row of the palette, and by every button
+//! of every window. After the restart the same can be asked again. What a window that is open asks
+//! by itself is in `open_window.rs`.
 
 use std::collections::BTreeSet;
 
 use super::super::needs::Seat;
-use super::ways::{Way, actions, asked, clicks, meanwhile, restart, rows};
+use super::ways::{Way, actions, asked, clicks, meanwhile, refused, restart, rows, told};
 use crate::action::Action;
 use crate::ui::rows_in_view::none;
 
@@ -24,12 +25,17 @@ const DONE: &[(Action, &str)] = &[
 type Stops = fn(&dyn Way, &mut Seat);
 
 /// When the worker stops, and what becomes of the question.
-const STOPS: [(&str, Stops); 2] = [
+const STOPS: [(&str, Stops); 3] = [
     ("which stopped before it had answered", |way, seat| {
         way.go(seat);
         restart(seat);
     }),
-    ("which began anew and refused", |way, seat| {
+    ("which began anew instead, and refused", |way, seat| {
+        way.go(seat);
+        let commands = told(seat);
+        refused(seat, commands);
+    }),
+    ("which was just beginning anew", |way, seat| {
         meanwhile(seat, |seat| way.go(seat));
     }),
 ];

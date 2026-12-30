@@ -29,6 +29,7 @@ use crate::model::{Message, RoomKind, UtdWhy};
 use crate::notes::{NoTranscriber, NoTranslator, NoteKind, NoteState, Transcriber, Translator};
 use crate::probes::{NothingHere, Probes};
 use crate::time::given::GivenClock;
+use crate::ui::hit::HitId;
 use crate::{catchup, clipboard, doctor, editor, notify};
 
 /// Actions that are about something else than what they do in these situations says.
@@ -227,6 +228,25 @@ impl Seat {
     /// What was on the screen when it was looked at last.
     pub(super) fn text(&self) -> String {
         self.terminal.backend().to_string()
+    }
+
+    /// What the open window shows, its lines one after another: nothing of its frame, and nothing
+    /// that stands around it.
+    pub(super) fn window_text(&self) -> String {
+        let buffer = self.terminal.backend().buffer();
+        let window = self.app.hits.last_rect_of(HitId::Overlay);
+        let window = window.unwrap_or_default().intersection(buffer.area);
+        let mut shown = String::new();
+        for y in window.top()..window.bottom() {
+            for x in window.left()..window.right() {
+                shown.push_str(buffer[(x, y)].symbol());
+            }
+            shown.push(' ');
+        }
+        let is_frame = |c: char| ('\u{2500}'..='\u{257f}').contains(&c);
+        let words = shown.split(|c: char| c.is_whitespace() || is_frame(c));
+        let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+        words.join(" ")
     }
 
     /// What is on the screen, without the words of a toast, and what the settings say.
