@@ -107,6 +107,19 @@ fn a_search_in_the_messages_says_that_it_was_cut_short_and_is_made_again() {
 }
 
 #[test]
+fn words_typed_while_there_is_no_connection_are_searched_for_once_there_is() {
+    let mut seat = Seat::new();
+    seat.app.perform(Action::SearchEverywhere);
+    seat.app.on_worker_crashed(true);
+    type_text(&mut seat.app, "lunch");
+    wait(&mut seat);
+    seat.seen();
+    assert!(seat.text().contains("Not connected"), "{}", seat.text());
+    another_worker(&mut seat);
+    assert_eq!(searched(&mut seat), ["lunch"]);
+}
+
+#[test]
 fn a_search_that_was_done_is_not_made_again() {
     let mut seat = Seat::new();
     seat.app.perform(Action::SearchEverywhere);

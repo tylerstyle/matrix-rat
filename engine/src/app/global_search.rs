@@ -22,6 +22,7 @@ pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
 const DEMO_MAX_HITS: usize = 200;
 /// Instead of matches, until the search is made again.
 const CUT_SHORT: &str = "The connection stopped before the search was done";
+const NOT_CONNECTED: &str = "Not connected; try again once reconnected";
 
 #[derive(Clone)]
 pub struct GlobalSearch {
@@ -182,13 +183,15 @@ impl App {
         }
     }
 
-    /// After a restart of the worker: a search that the one before it did not finish.
+    /// After a restart of the worker: a search that the one before it did not finish, or that
+    /// was typed while there was none.
     pub(super) fn search_messages_again(&mut self) {
-        let cut_short = matches!(
+        let undone = matches!(
             &self.modal,
-            Some(Modal::GlobalSearch(search)) if search.note.as_deref() == Some(CUT_SHORT)
+            Some(Modal::GlobalSearch(search))
+                if matches!(search.note.as_deref(), Some(CUT_SHORT | NOT_CONNECTED))
         );
-        if cut_short {
+        if undone {
             self.dispatch_global_search();
         }
     }
@@ -221,7 +224,7 @@ impl App {
                 self.send_matrix(MatrixCmd::SearchMessages { generation, query });
             } else if let Some(Modal::GlobalSearch(search)) = &mut self.modal {
                 search.searching = false;
-                search.note = Some("Not connected; try again once reconnected".to_owned());
+                search.note = Some(NOT_CONNECTED.to_owned());
             }
         } else {
             let hits = self.demo_global_search(&query);

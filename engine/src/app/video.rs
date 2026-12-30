@@ -458,10 +458,16 @@ impl App {
 
     /// The worker has stopped: a video that it was fetching does not come any more.
     pub(super) fn no_video_comes(&mut self) {
-        let video = self.video.current.as_ref();
-        let fetching = video.filter(|video| matches!(video.stage, Stage::Fetching));
-        if let Some(id) = fetching.map(|video| video.id) {
-            self.on_video_fetched(id, Err(FetchError::Failed));
+        let video = self.video.current.as_mut();
+        if let Some(video) = video.filter(|video| matches!(video.stage, Stage::Fetching)) {
+            video.stage = Stage::Failed {
+                reason: "The connection stopped before the video was here. Open it again, or \
+                         use Download original."
+                    .to_owned(),
+                can_download: true,
+            };
+            self.os_requests.push(OsRequest::ReleaseVideo);
+            self.dirty = true;
         }
     }
 
@@ -895,7 +901,9 @@ mod tests {
         app.perform(Action::Open);
         assert_eq!(app.video_overlay().unwrap().phase, Phase::Loading);
         app.on_worker_crashed(false);
-        assert_eq!(app.video_overlay().unwrap().phase, Phase::Failed);
+        let overlay = app.video_overlay().unwrap();
+        assert_eq!(overlay.phase, Phase::Failed);
+        assert!(overlay.message.unwrap().contains("connection stopped"));
     }
 
     #[test]
