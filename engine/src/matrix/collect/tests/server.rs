@@ -318,8 +318,8 @@ async fn an_open_room_is_archived_whole_and_unread_is_what_came_after_reading_or
 
 /// While a flood comes in, each collection opens a timeline as sync brings more:
 /// a timeline that held messages twice then, a copy even after newer ones, is what
-/// [`without_repeats`](crate::matrix::collect::without_repeats) is a net for. What is collected is each message once, in the
-/// order sent.
+/// [`without_repeats`](crate::matrix::collect::without_repeats) is a net for. What is
+/// collected is each message once, in the order sent.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a local homeserver"]
 async fn while_a_flood_comes_in_what_is_collected_is_in_order_and_once() {
