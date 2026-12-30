@@ -2024,6 +2024,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "devices.retried",
             "drafts.late",
             "drafts.unseen_elsewhere",
+            "ended.cut",
             "fs_queries.avatar_prepare",
             "fs_queries.default_export",
             "fs_queries.drop_single_file",

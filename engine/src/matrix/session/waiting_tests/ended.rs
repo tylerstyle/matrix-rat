@@ -11,11 +11,18 @@ async fn reads(alice: &mut Person) -> String {
         _ => String::new(),
     };
     let end = tokio::time::Instant::now() + Duration::from_secs(8);
-    alice
-        .until("the end of the wait", |app| {
-            !read(app).is_empty() || tokio::time::Instant::now() > end
-        })
-        .await;
+    loop {
+        alice
+            .until("the end of the wait", |app| {
+                !read(app).is_empty() || tokio::time::Instant::now() > end
+            })
+            .await;
+        // (The server of the test gives out no keys, which the app says sooner or later.)
+        if read(&alice.app) != crate::verify::KEYS_LOST {
+            break;
+        }
+        alice.app.modal = None;
+    }
     // (Once it was on the screen it counts as told.)
     let me = alice.app.user_id.clone().unwrap();
     alice.app.no_pending_drafts_file(&me);
