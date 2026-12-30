@@ -16,11 +16,9 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 use super::Uploads;
-use crate::matrix::MatrixEvent;
-use crate::matrix::answer::afterwards;
 use crate::matrix::big_upload::SentNotes;
 use crate::matrix::lanes::{Lanes, Rest};
-use crate::matrix::requests::STEP;
+use crate::matrix::{MatrixEvent, MatrixEventTx};
 
 /// A send that is on its way, for as long as a file can be taken out of it.
 pub(super) struct OnWay {
@@ -34,23 +32,60 @@ pub(super) struct OnWay {
 impl Uploads {
     /// The user takes the file at `at` out of `send` (`MatrixCmd::TakeFileOut`), if that is still
     /// on its way and the file is not being written. The others go on in their order.
-    pub(in crate::matrix) async fn take_out(&self, send: u64, at: usize, lanes: &Lanes) {
+    pub(in crate::matrix) fn take_out(&mut self, send: u64, at: usize, lanes: &Lanes) {
         let mut all = self.on_way.iter();
         let on_way = all.find(|it| it.send == send && !it.files.is_over());
-        let on_way = on_way.filter(|it| it.files.take_out(at));
+        if on_way.is_some_and(|it| it.files.is_out(at)) {
+            // The user is impatient. The answer to the first time is on its way, or there.
+            return;
+        }
+        let Some(on_way) = on_way.filter(|it| it.files.take_out(at)) else {
+            let taken = false;
+            let told = MatrixEvent::FileTakenOut { send, at, taken };
+            let _ = self.events.send(told);
+            return;
+        };
+        let out = Out {
+            send,
+            at,
+            files: on_way.files.clone(),
+            rest: on_way.rest.clone(),
+            lanes: lanes.clone(),
+            events: self.events.clone(),
+        };
         // Its note for the next start goes before the app hears of it. So a file that the app knows
-        // to be out never comes back, also if the worker crashes right then. The app hears of it in
-        // any case: a note that cannot go now goes with the end of the send (`Batch::run`).
-        if let Some(noted) = on_way.and_then(|on_way| on_way.noted.as_ref()) {
-            afterwards("upload::take_out", STEP, noted.forget(at)).await;
+        // to be out does not come back, also if the worker crashes right then. The app hears of it
+        // in any case: a note that cannot go now goes with the end of the send (`Batch::run`).
+        match on_way.noted.clone() {
+            Some(noted) => self.once_forgotten(async move { noted.forget(at).await }, out),
+            None => drop(out),
         }
-        let taken = on_way.is_some();
-        let told = MatrixEvent::FileTakenOut { send, at, taken };
+    }
+}
+
+/// A file that is taken out. As this is dropped the app hears of it, and what is left of its send
+/// goes on. Nothing does before that, so it happens also if the session stops first. (Its note may
+/// still be there then. It goes with the end of the session; if the worker crashes, the app knows
+/// that this file is not lost.)
+struct Out {
+    send: u64,
+    at: usize,
+    files: Files,
+    rest: Rest,
+    lanes: Lanes,
+    events: MatrixEventTx,
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        let told = MatrixEvent::FileTakenOut {
+            send: self.send,
+            at: self.at,
+            taken: true,
+        };
         let _ = self.events.send(told);
-        if let Some(on_way) = on_way {
-            on_way.files.told();
-            lanes.take_out(&on_way.rest);
-        }
+        self.files.told();
+        self.lanes.take_out(&self.rest);
     }
 }
 
@@ -128,9 +163,7 @@ impl Files {
         Arc::strong_count(&self.0) == 1
     }
 
-    /// Whether the file at `at` is out. (Asked before a read from the disk, which the browser has
-    /// none of.)
-    #[cfg(not(target_family = "wasm"))]
+    /// Whether the file at `at` is out.
     pub(super) fn is_out(&self, at: usize) -> bool {
         self.0.borrow().is_out(at)
     }

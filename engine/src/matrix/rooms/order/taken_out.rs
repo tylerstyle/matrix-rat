@@ -659,9 +659,9 @@ async fn noted(scratch: &Scratch, names: &[&str]) -> Stage {
     stage
 }
 
-/// The worker crashes after each piece of work of the store while a file is being taken out. Once
-/// the app knows that it is out, the next start does not know the file any more. And the app hears
-/// of it before it hears that the next is sent, or all are: it would not listen any more.
+/// The worker crashes after each piece of work of the store while a file is being taken out. If
+/// the app knows by then that it is out, the next start does not know the file any more. And the app
+/// hears of it before it hears that the next is sent, or all are: it would not listen any more.
 #[test]
 fn the_next_start_does_not_know_a_file_that_the_app_knows_to_be_out() {
     for (at, is_read) in [(0, false), (1, false), (0, true), (1, true)] {
@@ -708,22 +708,10 @@ async fn crashes_meanwhile(at: usize, is_read: bool, pieces: usize) -> bool {
 
     let mut store = Held::begin().await;
     let takes = MatrixCmd::TakeFileOut { send: 1, at };
-    {
-        let crashes = async {
-            for _ in 0..pieces {
-                store.one().await;
-            }
-        };
-        tokio::select! {
-            biased;
-            () = stage.timelines.handle_in_session(takes) => {}
-            () = crashes => {}
-        }
+    stage.timelines.handle_in_session(takes).await;
+    for _ in 0..pieces {
+        store.one().await;
     }
-    store.end().await;
-    // (What the message could do meanwhile if nothing held it.)
-    let goes_on = stage.timelines.lanes.empty();
-    let _ = tokio::time::timeout(Duration::from_millis(200), goes_on).await;
     let told: Vec<&str> = std::iter::from_fn(|| stage.events.try_recv().ok())
         .filter_map(|event| match event {
             MatrixEvent::FileTakenOut { taken, .. } => Some(if taken { "out" } else { "stays" }),
@@ -734,8 +722,10 @@ async fn crashes_meanwhile(at: usize, is_read: bool, pieces: usize) -> bool {
         .collect();
     let is_out = told.first() == Some(&"out");
     assert!(is_out || told.is_empty(), "{at}, {pieces}: {told:?}");
-    let client = &stage.timelines.client;
-    let (noted, _) = take_interrupted(client, &AtomicBool::default()).await;
+    let client = stage.timelines.client.clone();
+    drop(stage.timelines);
+    store.end().await;
+    let (noted, _) = take_interrupted(&client, &AtomicBool::default()).await;
     let noted = noted.iter().any(|cut| cut.name == FILES[1]);
     assert!(!(is_out && noted), "{at}, {pieces}: it is noted");
     drop((full, let_go));

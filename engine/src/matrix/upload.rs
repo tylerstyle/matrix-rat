@@ -13,15 +13,13 @@ use matrix_sdk::attachment::{
 use matrix_sdk::ruma::UInt;
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
-use matrix_sdk::{Client, QueueWedgeError};
+use matrix_sdk::{Client, QueueWedgeError, SendOutsideWasm};
 use matrix_sdk_ui::timeline::{AttachmentConfig, AttachmentSource, Timeline};
 use tokio::sync::watch;
 
 use super::MatrixEvent;
-use super::answer::afterwards;
 use super::big_upload::SentNotes;
 use super::lanes::{Answer, Limits, Rest, Step, Turn, Why};
-use super::requests::STEP;
 use super::rooms::to_send::relation;
 use crate::files::Source;
 use crate::format::Outgoing;
@@ -209,6 +207,8 @@ pub struct Uploads {
     /// The notes of files of sends under way that waited their turn behind a big upload:
     /// what is left of them goes when a send is stopped.
     noted: Vec<SentNotes>,
+    /// What waits for a note to go before the app is told ([`Self::once_forgotten`]).
+    forgetting: JoinSet<()>,
 }
 
 /// What a `MatrixCmd::SendFiles` holds.
@@ -294,6 +294,7 @@ impl Uploads {
             #[cfg(not(target_family = "wasm"))]
             places: places::Places::new(),
             noted: Vec::new(),
+            forgetting: JoinSet::new(),
         }
     }
 
@@ -311,13 +312,36 @@ impl Uploads {
         let _ = rt::timeout(wait, under_way.wait_for(|sends| *sends == 0)).await;
     }
 
+    /// Does `forgets`, which waits for the store, and then lets go of `tells`: that tells the app of
+    /// what the notes were for as it is dropped, also if the session stops meanwhile. In a task of
+    /// its own, for a store may hang, and the worker has more to do.
+    pub(super) fn once_forgotten(
+        &mut self,
+        forgets: impl Future<Output = ()> + SendOutsideWasm + 'static,
+        tells: impl SendOutsideWasm + 'static,
+    ) {
+        while self.forgetting.try_join_next().is_some() {}
+        self.forgetting.spawn(async move {
+            forgets.await;
+            drop(tells);
+        });
+    }
+
+    /// Before a session ends: nothing waits for the store any more ([`Self::once_forgotten`]), and
+    /// the app is told. So it hears that a file is out before it hears that the others of its send
+    /// are not sent, and does not get that one back with them.
+    pub(super) async fn forgets_no_more(&mut self) {
+        self.forgetting.shutdown().await;
+    }
+
     /// At the end of a session, with its lanes: the notes left of files that waited their
     /// turn go. The app tells of those not sent.
     pub async fn stop(&mut self) {
         self.limit_task.abort_all();
-        for noted in std::mem::take(&mut self.noted) {
-            noted.forget_all().await;
-        }
+        self.forgets_no_more().await;
+        let noted = std::mem::take(&mut self.noted);
+        let all = noted.iter().map(SentNotes::forget_all_at_the_end);
+        futures::future::join_all(all).await;
     }
 
     /// What sends the files of `sent`, in the lane of their room.
@@ -405,7 +429,7 @@ impl Batch {
                 // not go then. Of files that the app was told of it does not expect a note at the
                 // next start, which would tell of them as lost. (If this does not work either, or
                 // after a stop, [`Uploads::stop`] sees to that.)
-                afterwards("upload::notes", STEP, noted.forget_all()).await;
+                noted.forget_all().await;
             }
         };
         let _ = turn.unless_stopped(notes_go).await;

@@ -1637,6 +1637,10 @@ impl App {
         let Some(file) = file.take() else {
             return;
         };
+        if self.worker_crashing {
+            // Its note may still be in the store: the next session is not to tell of it as lost.
+            self.big_uploads.not_lost(send, &handed.scope, &file);
+        }
         // Files that went stay there until the whole send is answered.
         let emptied = handed.files.iter().all(Option::is_none);
         if emptied {
@@ -3520,6 +3524,32 @@ mod tests {
             });
             assert_eq!(toast(&app), "");
         }
+    }
+
+    /// The user has just taken out a file as the worker crashes. It does not come back with the
+    /// others, and the next session, which may find it noted all the same, does not tell of it as
+    /// lost.
+    #[test]
+    fn a_file_that_is_out_as_the_worker_crashes_is_not_told_as_lost() {
+        let scratch = Scratch::new("app-out-in-crash");
+        let (mut app, _commands) = signed_in();
+        for n in 1..=4 {
+            send_files(&mut app, &scratch, &[&format!("{n}.txt")], "");
+        }
+        let send = send_files(&mut app, &scratch, &["5a.txt", "5b.txt"], "the fifth");
+        app.on_matrix(MatrixEvent::WorkerCrashing);
+        let taken = true;
+        app.on_matrix(MatrixEvent::FileTakenOut { send, at: 1, taken });
+        app.on_worker_crashed(true);
+        assert_eq!(names(&app), ["1.txt", "2.txt", "3.txt", "4.txt", "5a.txt"]);
+        assert_eq!(app.composer.text(), "the fifth");
+        let _commands = next_worker(&mut app);
+        app.toast = None;
+        app.on_matrix(MatrixEvent::BigUploadsInterrupted {
+            uploads: vec![cut("5a.txt"), cut("5b.txt")],
+            more: 0,
+        });
+        assert_eq!(toast(&app), "");
     }
 
     /// A word on a file that the send does not have changes nothing: it is not counted among

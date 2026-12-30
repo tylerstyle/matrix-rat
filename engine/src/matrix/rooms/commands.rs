@@ -935,10 +935,10 @@ impl Timelines {
                     reply_to,
                     noted,
                 };
-                self.send_files(&room_id, sent).await;
+                self.send_files(&room_id, sent);
             }
             MatrixCmd::TakeFileOut { send, at } => {
-                self.uploads.take_out(send, at, &self.lanes).await;
+                self.uploads.take_out(send, at, &self.lanes);
             }
             MatrixCmd::BigUpload(BigUploadCmd::Start {
                 upload,

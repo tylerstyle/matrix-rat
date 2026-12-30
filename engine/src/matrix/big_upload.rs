@@ -398,10 +398,7 @@ impl BigUploads {
     /// The notes of files that waited their turn and now go as a send of files, by the
     /// place of each in the send (`MatrixCmd::SendFiles`'s `noted`).
     pub(super) fn sent_notes(&self, noted: Vec<u64>) -> SentNotes {
-        SentNotes {
-            under_way: self.under_way.clone(),
-            left: Arc::new(std::sync::Mutex::new(noted.into_iter().map(Some).collect())),
-        }
+        SentNotes::of(self.under_way.clone(), noted)
     }
 
     /// For the tests: no note changes while what this gives is held. With it, how often notes
