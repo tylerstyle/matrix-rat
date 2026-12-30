@@ -3,7 +3,7 @@ use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 
-use super::{Form, Kind, Need, News, Part, Switch, draw_form, share};
+use super::{Form, Kind, Need, News, Part, Switch, draw_form, fit_lines, share};
 use crate::app::App;
 use crate::lineedit::LineEdit;
 use crate::theme::Role;
@@ -200,6 +200,21 @@ fn a_higher_window_takes_no_row_from_any_part() {
             }
         }
     }
+}
+
+/// "Exporting……" where the lines after it had no room.
+#[test]
+fn what_is_cut_ends_with_one_ellipsis() {
+    let lines = |first: &str| vec![(first.to_owned(), ()), ("More of it.".to_owned(), ())];
+    for (first, cut) in [
+        ("Exporting", "Exporting…"),
+        ("Exporting…", "Exporting…"),
+        ("Exporting it now", "Exporting it…"),
+    ] {
+        let shown = fit_lines(lines(first), 1, 13);
+        assert_eq!(shown, [(cut.to_owned(), ())]);
+    }
+    assert_eq!(fit_lines(lines("Exporting…"), 2, 13), lines("Exporting…"));
 }
 
 /// The rows of a window of this size with a form in it, the clicks, and where its parts stand.

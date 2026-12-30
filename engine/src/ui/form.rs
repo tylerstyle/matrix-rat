@@ -367,7 +367,9 @@ pub(super) fn fit_lines<S>(
     });
     if lines.len() > rows {
         lines.truncate(rows);
-        if let Some((last, _)) = lines.last_mut() {
+        if let Some((last, _)) = lines.last_mut()
+            && !last.ends_with('…')
+        {
             *last = truncate(&format!("{last}…"), width);
         }
     }
