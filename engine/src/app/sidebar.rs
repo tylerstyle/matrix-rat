@@ -87,7 +87,9 @@ impl SidebarState {
 impl App {
     /// Rooms that pass the filter, in the order the sidebar shows them.
     pub(crate) fn visible_rooms(&self) -> Vec<usize> {
-        let needle = (!self.sidebar.filter.is_empty()).then(|| self.sidebar.filter.to_lowercase());
+        // (A phone's keyboard puts a space after a word that it offers.)
+        let wanted = self.sidebar.filter.trim();
+        let needle = (!wanted.is_empty()).then(|| wanted.to_lowercase());
         let open = self.open_index();
         let mut out = Vec::with_capacity(if needle.is_none() {
             self.rooms.len()

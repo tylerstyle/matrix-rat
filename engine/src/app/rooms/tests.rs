@@ -528,6 +528,26 @@ fn wording_fits_chats_and_invitations() {
     assert!(app.modal.is_none());
 }
 
+/// As in the room list: a phone's keyboard puts a space after every word that it offers.
+#[test]
+fn spaces_around_what_is_typed_for_a_member_are_not_looked_for() {
+    let (mut app, _terminal, mut commands) = connected();
+    with_info(&mut app, &mut commands);
+    let rows = |app: &App| info(app).rows();
+    let all = rows(&app);
+    type_text(&mut app, "bob");
+    let found = rows(&app);
+    assert!(found.len() < all.len());
+    type_text(&mut app, " ");
+    assert_eq!(info(&app).filter, "bob ");
+    assert_eq!(rows(&app), found);
+    assert_eq!(info(&app).selected_member().unwrap().name, "bob");
+    app.on_event(ctrl('u'));
+    type_text(&mut app, " ");
+    assert_eq!(info(&app).filter, " ");
+    assert_eq!(rows(&app), all);
+}
+
 #[test]
 fn members_filter_chat_and_removal() {
     let (mut app, mut terminal, mut commands) = connected();
