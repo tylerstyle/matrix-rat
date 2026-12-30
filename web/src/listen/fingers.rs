@@ -69,7 +69,8 @@ pub(super) fn install(
     )
 }
 
-fn number(event: &Event, name: &str) -> Option<f64> {
+/// What the browser gives `event` as `name`, where that is a number.
+pub(super) fn number(event: &Event, name: &str) -> Option<f64> {
     Reflect::get(event, &JsValue::from_str(name)).ok()?.as_f64()
 }
 

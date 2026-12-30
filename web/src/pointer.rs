@@ -27,6 +27,10 @@ pub const WHEEL_GAIN: f64 = 1.0;
 /// Idle pause (`ms`) after which [`WheelScroll`] resets any leftover fractional pixel
 /// remainder so the next scroll gesture starts cleanly.
 pub const WHEEL_PAUSE_MS: f64 = 250.0;
+/// How far above or left of a cell a point still counts as in it, in CSS pixels. What is measured of
+/// the grid is a little off in its last digits, times the number of rows, and on a phone a finger is
+/// often exactly on a border: both lie on whole pixels of its finer screen.
+const BORDER_PX: f64 = 0.01;
 /// Rounding tolerance when turning accumulated fractional lines into whole steps so exact
 /// multiples like `-100/18 - 8/18` do not fall short of `1.0` due to binary float rounding.
 const FLOAT_EPS: f64 = 1e-9;
@@ -100,8 +104,8 @@ impl Grid {
             return None;
         }
         Some((
-            ((x - self.left) / self.cell_width).floor(),
-            ((y - self.top) / self.cell_height).floor(),
+            ((x - self.left + BORDER_PX) / self.cell_width).floor(),
+            ((y - self.top + BORDER_PX) / self.cell_height).floor(),
         ))
     }
 }
@@ -1561,6 +1565,53 @@ mod tests {
         assert_eq!(GRID.cell_at(720.0, 30.0), None);
         assert_eq!(GRID.cell_at(10.0, 22.0 + 432.0), None);
         assert_eq!(GRID.cell_at(f64::NAN, 30.0), None);
+    }
+
+    /// On a phone the cells are a whole number of the screen's pixels high, which is a fraction of
+    /// the page's, and a finger is on such a pixel: on the first one of a row as often as on any.
+    #[test]
+    fn a_point_on_a_border_at_a_fraction_of_a_pixel_is_in_the_cell_that_begins_there() {
+        for (finer, high, wide) in [(2.8125, 49.0, 24.0), (2.625, 46.0, 25.0), (3.5, 61.0, 31.0)] {
+            // (The size comes through an `f32`, as the page is told it.)
+            let size = |pixels: f64| f64::from((pixels / finer) as f32);
+            let grid = Grid {
+                left: 4.0 / finer,
+                top: 11.0 / finer,
+                cell_width: size(wide),
+                cell_height: size(high),
+                columns: 41,
+                rows: 47,
+            };
+            for row in 0..grid.rows {
+                let border = 11.0 + high * f64::from(row);
+                for (pixel, there) in [
+                    (border, row),
+                    (border + 1.0, row),
+                    (border + high - 1.0, row),
+                ] {
+                    let y = pixel / finer;
+                    assert_eq!(grid.cell_at(10.0, y).map(|cell| cell.1), Some(there), "{y}");
+                    assert_eq!(
+                        grid.cell_near(10.0, y).map(|cell| cell.1),
+                        Some(there),
+                        "{y}"
+                    );
+                }
+            }
+            for column in 0..grid.columns {
+                let x = (4.0 + wide * f64::from(column)) / finer;
+                assert_eq!(
+                    grid.cell_at(x, 30.0).map(|cell| cell.0),
+                    Some(column),
+                    "{x}"
+                );
+                assert_eq!(
+                    grid.cell_near(x, 30.0).map(|cell| cell.0),
+                    Some(column),
+                    "{x}"
+                );
+            }
+        }
     }
 
     #[test]

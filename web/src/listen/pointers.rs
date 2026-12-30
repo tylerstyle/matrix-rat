@@ -229,9 +229,14 @@ pub(super) fn is_touch(event: &PointerEvent) -> bool {
     event.pointer_type() == "touch"
 }
 
-/// Where on the page it is, in CSS pixels.
+/// Where on the page it is, in CSS pixels. The browser says it to a fraction of one, which web-sys
+/// leaves out: a finger in the topmost part of a row would count for the row above.
 fn position(event: &web_sys::MouseEvent) -> (f64, f64) {
-    (event.client_x().into(), event.client_y().into())
+    let exact = |name| fingers::number(event, name).filter(|at| at.is_finite());
+    (
+        exact("clientX").unwrap_or_else(|| event.client_x().into()),
+        exact("clientY").unwrap_or_else(|| event.client_y().into()),
+    )
 }
 
 /// Refreshes `#term`'s hover cursor class for a non-touch pointer event's cell.
