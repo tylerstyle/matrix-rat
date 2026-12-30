@@ -66,6 +66,8 @@ pub use animation::{Animation, BrowserAnim, BrowserAnimError, Job, Refused};
 pub use blurhash::BlurHash;
 pub use cells::{EMOTE_CELLS, MAX_COLS, MAX_ROWS, fit_cells, inline_limit, rows_covered};
 use cells::{STICKER_MAX_CELLS, UNKNOWN_CELLS};
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+pub use decode::decode;
 #[cfg(any(test, feature = "fuzzing"))]
 pub use decode::decode_avatar;
 #[cfg(any(not(target_family = "wasm"), test))]
@@ -73,8 +75,8 @@ pub use decode::decode_avatar_within;
 pub(crate) use decode::decode_pixels;
 #[cfg(any(test, feature = "bench-pictures", feature = "fuzzing"))]
 pub use decode::decode_with_limits;
-#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
-pub use decode::{decode, decode_within};
+#[cfg(not(target_family = "wasm"))]
+pub use decode::decode_within;
 pub use demo::demo_animation_pixels;
 #[cfg(any(test, all(feature = "worker-scenarios", target_family = "wasm")))]
 pub use demo::demo_picture;
