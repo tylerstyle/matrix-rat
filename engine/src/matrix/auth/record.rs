@@ -473,7 +473,8 @@ pub(crate) fn write_new(kv: &dyn Kv, record: &Record, passphrase: &str) -> Resul
 /// Removes the record, the passphrase, and the notification tag key: the stores cannot
 /// be read from here on, and the next start deletes them. Leaves
 /// [`login_screen::LAST_HOMESERVER`] in place so the login screen prefills the previous
-/// server URL after logout, the sessions set aside ([`remove_previous`]), and the mark of their form ([`FORMAT`]).
+/// server URL after logout, the sessions set aside ([`remove_previous`]), and the mark of
+/// their form ([`FORMAT`]).
 pub(crate) fn remove(kv: &dyn Kv) {
     kv.remove(RECORD);
     kv.remove(PASSPHRASE);
