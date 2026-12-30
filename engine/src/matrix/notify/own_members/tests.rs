@@ -841,3 +841,79 @@ async fn a_room_that_changed_while_it_was_counted_is_counted_again() {
         own.late_tasks = Default::default();
     }
 }
+
+/// The whole worker, at a server that says of each new room that we are in it. The SDK lists such
+/// a room before it has saved that, and nobody has to be asked for it then.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_members_are_asked_for_in_a_new_room_whose_answer_says_that_we_are_in_it() {
+    use serde_json::json;
+
+    use crate::matrix::spaces::fake;
+    use crate::matrix::verify::tests::worker_paths;
+    use crate::matrix::{MatrixCmd, MatrixEvent, SecretStoreMode, WorkerOptions, spawn_with};
+
+    // Fewer than a rush (`RoomsDue`): the rooms are looked at as soon as they are listed.
+    const AT_ONCE: usize = 30;
+    const ANSWERS: usize = 3;
+    let sync = fake::syncing(|at| {
+        let room = |n: usize| {
+            let create = json!({ "room_version": "10" });
+            let own = json!({ "membership": "join", "displayname": "Alice" });
+            let room = json!({
+                "initial": true,
+                "name": format!("Room {n}"),
+                "joined_count": 1,
+                "timeline": [],
+                "required_state": [
+                    fake::state("m.room.create", "", create),
+                    fake::state("m.room.member", fake::ME, own),
+                ],
+            });
+            (format!("!r{n}:localhost"), room)
+        };
+        let new = at * AT_ONCE..(at + 1) * AT_ONCE;
+        (at < ANSWERS).then(|| new.map(room).collect::<serde_json::Map<_, _>>().into())
+    });
+    let server = fake::Server::answering(json!({}), Box::new(sync)).await;
+    let root = crate::matrix::test_folder("own-members-new");
+    let options = WorkerOptions::agent(SecretStoreMode::File);
+    let (handle, mut events) = spawn_with(worker_paths(&root, "own-members-new"), options);
+    handle.send(MatrixCmd::LoginPassword {
+        homeserver: server.url.clone(),
+        username: "alice".into(),
+        password: String::from("pw").into(),
+    });
+    let all_listed = async {
+        loop {
+            match events.recv().await.expect("the worker stopped") {
+                MatrixEvent::Rooms(rooms) if rooms.len() == ANSWERS * AT_ONCE => return,
+                MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => panic!("{err}"),
+                _ => {}
+            }
+        }
+    };
+    let listed = tokio::time::timeout(Duration::from_secs(30), all_listed).await;
+    assert!(listed.is_ok(), "the rooms did not come");
+    // The last of them are looked up by then, and asked for if they are to be.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let asked = server.requests().into_iter().map(|request| request.path);
+    let asked: Vec<_> = asked.filter(|path| path.ends_with("/members")).collect();
+    assert!(asked.is_empty(), "{} were: {asked:?}", asked.len());
+    handle.send(MatrixCmd::Shutdown);
+    while events.recv().await.is_some() {}
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A room that we joined here, and the sync has not brought: the check waits for that, but not
+/// for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_waits_for_what_the_server_says_of_a_room_and_not_for_good() {
+    const NEW: &str = "!new:localhost";
+    let client = Server::default().client().await;
+    let id = RoomId::parse(NEW).unwrap();
+    let room = client.join_room_by_id(&id).await.unwrap();
+    assert!(!room.is_state_partially_or_fully_synced());
+    let gives_up = OwnMembers::knows_us(room, Duration::from_millis(50));
+    let known = tokio::time::timeout(Duration::from_secs(20), gives_up).await;
+    assert_eq!(known, Ok(false));
+}
