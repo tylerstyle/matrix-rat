@@ -143,6 +143,8 @@ pub(crate) struct ReadProgress {
     cancel: Arc<AtomicBool>,
     /// [`ReadBounds::decode_timeout`].
     decode_timeout: Duration,
+    /// When it is given up whatever it does ([`ReadBounds::max_total`]).
+    total_deadline: Instant,
 }
 
 impl ReadProgress {
@@ -173,8 +175,11 @@ impl ReadProgress {
     /// Marks that reading finished and post-read decoding (thumbnail/avatar) has begun.
     /// Whether to decode.
     pub(crate) fn decoding(&self) -> bool {
-        if let Some(entry) = lock_or_recover(&self.state).active.get_mut(&self.token) {
-            entry.works_until = Some(Instant::now() + self.decode_timeout);
+        if let Some(entry) = lock_or_recover(&self.state).active.get_mut(&self.token)
+            && !entry.is_given_up()
+        {
+            let until = Instant::now() + self.decode_timeout;
+            entry.works_until = Some(until.min(self.total_deadline));
         }
         let _ = self.tx.send(ProgressEvent::Decoding);
         !self.cancelled()
@@ -615,6 +620,16 @@ impl WorkerActiveEntry {
     fn will_end(&self, now: Instant) -> bool {
         !self.is_given_up() || self.works_until.is_some_and(|until| now < until)
     }
+
+    /// When more is known of it than now, if it says nothing until then: whether its disk answers,
+    /// or that its work takes longer than it may.
+    fn is_clear_at(&self) -> Option<Instant> {
+        if self.opened {
+            self.works_until
+        } else {
+            Some(self.open_deadline)
+        }
+    }
 }
 
 /// What a read does that finds every slot taken.
@@ -811,8 +826,9 @@ impl WorkerFsRunner {
                 }
                 // (One that somebody waits for is seen to by its bounds.)
                 let given_up = waits_for.iter().filter(|entry| entry.is_given_up());
-                let work_ends = given_up.filter_map(|entry| entry.works_until);
-                look_again_at = give_up_at.or(work_ends.filter(|until| *until > now).min());
+                let clear_at = given_up.filter_map(|entry| entry.is_clear_at());
+                let clear_at = clear_at.filter(|at| *at > now);
+                look_again_at = clear_at.chain(give_up_at).min();
                 if in_line.is_none() && !is_blocked {
                     if guard.line.len() >= MAX_IN_LINE {
                         return Err(UserPathError::Busy);
@@ -911,6 +927,7 @@ impl WorkerFsRunner {
             token,
             cancel: Arc::clone(&cancel),
             decode_timeout: bounds.decode_timeout,
+            total_deadline,
         };
         let spawn = std::thread::Builder::new()
             .name("matrix-rat-user-fs".to_owned())
@@ -2004,6 +2021,37 @@ pub(crate) mod tests {
         }
     }
 
+    /// The same if its disk does not answer: the next file hears of that when it is clear, and does
+    /// not wait on as it would for a read that may still end.
+    #[tokio::test]
+    async fn the_next_file_hears_that_the_disk_hangs_as_soon_as_that_is_clear() {
+        let mut runner = WorkerFsRunner::new(3);
+        runner.given_up_wait = Duration::from_secs(60);
+        let runner = Arc::new(runner);
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let bounds = ReadBounds {
+            open_timeout: Duration::from_millis(500),
+            ..roomy_bounds()
+        };
+        let work = move |_: ReadProgress| {
+            let _ = held.recv_timeout(Duration::from_secs(60));
+        };
+        let for_task = Arc::clone(&runner);
+        let reading = tokio::spawn(async move {
+            let path = PathBuf::from("/mnt/one/a.bin");
+            let read = for_task.run(path, bounds, WhenFull::Wait, || true, work);
+            read.await
+        });
+        is_so(&runner, "it takes a slot", |state| state.in_flight == 1).await;
+        is_given_up(&runner, reading).await;
+        let path = PathBuf::from("/mnt/one/b.bin");
+        let next = runner.run(path, roomy_bounds(), WhenFull::Wait, || true, |_| ());
+        let next = tokio::time::timeout(Duration::from_secs(20), next).await;
+        assert_eq!(next, Ok(Err(UserPathError::Hung)));
+        drop(let_go);
+        wait_until_idle(&runner).await;
+    }
+
     /// The user takes out a file while it is read, and sends it again at once.
     #[tokio::test]
     async fn the_same_file_waits_until_the_read_that_was_given_up_ends() {
@@ -2061,6 +2109,53 @@ pub(crate) mod tests {
             assert_eq!(lock_or_recover(&runner.state).in_flight, 1);
             drop((first, next));
             assert_eq!(reading.await.unwrap(), Ok(()));
+            wait_until_idle(&runner).await;
+        }
+    }
+
+    /// Nobody waits as long as the work on a file may take where that work is over sooner: at the
+    /// end of the time for the whole read. Nor where it was begun after the user took the file out,
+    /// which it should not be.
+    #[tokio::test]
+    async fn a_read_waits_for_work_only_for_as_long_as_that_is_wanted() {
+        for is_wanted in [true, false] {
+            let mut runner = WorkerFsRunner::new(1);
+            runner.given_up_wait = Duration::from_millis(50);
+            let runner = Arc::new(runner);
+            let (let_go, held) = std::sync::mpsc::channel::<()>();
+            let bounds = ReadBounds {
+                max_total: Duration::from_millis(if is_wanted { 500 } else { 60_000 }),
+                decode_timeout: Duration::from_secs(3_600),
+                ..roomy_bounds()
+            };
+            let work = move |progress: ReadProgress| {
+                progress.opened();
+                while !is_wanted && !progress.cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                progress.decoding();
+                let _ = held.recv_timeout(Duration::from_secs(60));
+            };
+            let for_task = Arc::clone(&runner);
+            let reading = tokio::spawn(async move {
+                let path = PathBuf::from("/mnt/one/a.png");
+                let read = for_task.run(path, bounds, WhenFull::Wait, || true, work);
+                read.await
+            });
+            if is_wanted {
+                assert_eq!(reading.await.unwrap(), Err(UserPathError::SlowDecode));
+            } else {
+                is_so(&runner, "it is open", |state| {
+                    state.active.values().any(|entry| entry.opened)
+                })
+                .await;
+                is_given_up(&runner, reading).await;
+            }
+            let path = PathBuf::from("/mnt/one/b.png");
+            let next = runner.run(path, roomy_bounds(), WhenFull::Wait, || true, |_| ());
+            let next = tokio::time::timeout(Duration::from_secs(20), next).await;
+            assert_eq!(next, Ok(Err(UserPathError::Busy)), "{is_wanted}");
+            drop(let_go);
             wait_until_idle(&runner).await;
         }
     }
