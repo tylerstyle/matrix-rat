@@ -617,6 +617,30 @@ mod tests {
     fn the_logout_of_the_login_form_counts_the_drafts_as_they_were_last() {
         let (mut app, _commands) = connected();
         let ids: Vec<String> = app.rooms.iter().map(|room| room.id.clone()).collect();
+    /// The store keeps a text that is with the worker as the draft of its conversation until the
+    /// send queue has it. It counts as a message, and not as a draft beside that, also where the
+    /// app was not told yet what the store had there before.
+    #[test]
+    fn a_text_that_is_on_its_way_is_not_counted_as_a_draft_too() {
+        use crate::app::drafts::Hand;
+        for hand in [Hand::Text(1), Hand::Files(1), Hand::Big(1)] {
+            let (mut app, _commands) = connected();
+            let open = (app.open_room_id().unwrap().to_owned(), None);
+            let mut stored = elsewhere(1);
+            stored.push(open.clone());
+            app.hand_draft(hand, open.clone(), "on its way".to_owned());
+            hears(&mut app, Queued::Nothing, stored);
+            assert_eq!(app.drafts_unsent(&Rooms::All), 1, "{hand:?}");
+            let left = Rooms::These(vec![open.0.clone()]);
+            app.queued.room = Some(open.0.clone());
+            hears(&mut app, Queued::Nothing, vec![open.clone()]);
+            assert_eq!(app.drafts_unsent(&left), 0, "{hand:?}");
+            // What is written there since is one.
+            app.composer.set_text("and this");
+            assert_eq!(app.drafts_unsent(&left), 1, "{hand:?}");
+        }
+    }
+
         let is_told = |app: &mut App, room: usize, text: &str| {
             app.perform(Action::OpenRoom(room));
             app.on_matrix(MatrixEvent::Draft {

@@ -108,7 +108,7 @@ impl Drafts {
     /// The text of the sends from `scope` that are out, which the store is to keep
     /// until the send queue holds them, in the order it was written (whatever sent it).
     /// `None` if none is out.
-    fn held_text(&self, scope: &Scope) -> Option<String> {
+    pub(super) fn held_text(&self, scope: &Scope) -> Option<String> {
         let mut held: Vec<&Handed> = self
             .handed
             .values()
