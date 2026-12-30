@@ -1789,6 +1789,67 @@ fn global_search_history() {
     assert_eq!(app.history_run, HistoryRun::Off);
 }
 
+/// The notes under the search were cut at the edge of a phone, where they say what to do.
+#[test]
+fn a_note_of_the_search_in_all_rooms_can_be_read_whole_on_a_phone() {
+    use crate::matrix::{HistoryRun, MatrixEvent, SearchHit};
+    use crate::modal::Modal;
+    use crate::ui::hit::HitId;
+
+    let mut app = App::demo();
+    app.perform(Action::SearchEverywhere);
+    // The words inside the window, one blank between two of them.
+    let words = |app: &mut App, columns: u16, rows: u16| {
+        let mut terminal = Terminal::new(TestBackend::new(columns, rows)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        let window = app.hits.last_rect_of(HitId::Overlay).unwrap();
+        let buffer = terminal.backend().buffer();
+        let inside = |y| cells_text(buffer, y, window.x + 1..window.right() - 1);
+        let lines: Vec<String> = (window.y + 1..window.bottom() - 1).map(inside).collect();
+        let lines = lines.join(" ");
+        lines.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let stopped = "Fetching older messages stopped; it goes on at the next start";
+    app.on_matrix(MatrixEvent::SearchHistory(HistoryRun::Stopped));
+    for columns in [41, 80] {
+        let shown = words(&mut app, columns, 24);
+        assert!(shown.contains(stopped), "{columns} columns: {shown}");
+    }
+    app.on_matrix(MatrixEvent::SearchHistory(HistoryRun::Running {
+        back_to: "28 Aug".into(),
+    }));
+    for (note, said) in [
+        (
+            None,
+            "Still fetching older messages: search again later for more",
+        ),
+        (
+            Some("Showing the newest 200 matches — refine your search"),
+            "Showing the newest 200 matches — refine your search",
+        ),
+    ] {
+        if let Some(Modal::GlobalSearch(search)) = &mut app.modal {
+            search.query.set("deadline");
+            search.active_query = "deadline".into();
+            search.note = note.map(str::to_owned);
+            search.hits = vec![SearchHit {
+                room_id: "!design:example.org".into(),
+                event_id: "$1".into(),
+                thread_root: None,
+                room_name: "Design".into(),
+                sender: "Nora".into(),
+                date: "Today".into(),
+                snippet: "The deadline is on Friday".into(),
+            }];
+        }
+        for (columns, rows) in [(41, 24), (41, 12), (80, 24)] {
+            let shown = words(&mut app, columns, rows);
+            assert!(shown.contains(said), "{columns}x{rows}: {shown}");
+            assert!(shown.contains("Design"), "{columns}x{rows}: {shown}");
+        }
+    }
+}
+
 #[test]
 fn composer_completions() {
     let mut app = App::demo();
