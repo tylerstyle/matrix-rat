@@ -8,6 +8,7 @@ use futures::stream::BoxStream;
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::*;
+use crate::matrix::late_devices::ANSWER;
 
 type Lists = fn() -> BoxStream<'static, bool>;
 
@@ -175,6 +176,45 @@ async fn a_blink_between_two_turns_leaves_no_room_on() {
         assert_eq!(matches!(heard, Heard::Fence), is_heard);
         assert!(run.turn(heard).is_none());
         assert!(!stage.is_on(HERE), "heard: {is_heard}");
+    }
+}
+
+/// The time of a question for devices runs out while the page is frozen, and the owner hears of something
+/// else before it hears of the fence. That nobody has answered is no fault of the server then.
+#[tokio::test]
+async fn a_question_that_was_under_way_as_the_fence_went_up_is_no_silence() {
+    for (moves, still_waits) in [
+        (&[][..], false),
+        (&[true][..], true),
+        (&[true, false][..], true),
+    ] {
+        let stage = Stage::new().await;
+        let ByHand {
+            mut owner,
+            fence,
+            at_the_gate: _at_the_gate,
+            mut told,
+        } = ByHand::new(&stage).await;
+        let clocks = Arc::new(Clocks::default());
+        let reads = clocks.clone();
+        owner.clock = Arc::new(move || reads.read());
+        owner.people.has_no_devices = true;
+        let mut helpers = JoinSet::new();
+        let (run, told) = (&mut Run::new(&owner, &mut helpers), &mut told);
+        stage.write(HERE, "hello").await;
+        let are_asked_for = || !owner.people.devices.lock().unwrap().is_empty();
+        turns_until(run, told, "the devices are asked for", are_asked_for).await;
+        assert!(run.rules.session().waits_for_devices());
+        for clock in [&clocks.measured, &clocks.on_the_wall] {
+            *clock.lock().unwrap() += ANSWER;
+        }
+        for is_up in moves {
+            fence.send_replace(*is_up);
+        }
+        let other = Heard::Told(Told::Input(Input::Answered));
+        assert!(run.turn(other).is_none());
+        let waits = run.rules.session().waits_for_devices();
+        assert_eq!(waits, still_waits, "the fence: {moves:?}");
     }
 }
 
