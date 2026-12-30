@@ -160,7 +160,7 @@ impl App {
             MatrixEvent::LoggedOut => {
                 self.composer.set_selection(None);
                 self.caught_up = false;
-                self.ended.forget();
+                self.forget_what_ended();
                 self.forget_what_the_account_kept();
                 // The SDK holds the stores open until the page goes: the next start
                 // deletes them.

@@ -1489,7 +1489,7 @@ impl App {
         sends_wait.clear();
         *edits = Default::default();
         // (What went with this session stays, for the next login of its account to tell. A logout
-        // empties it: `Ended::forget`.)
+        // empties it: `Self::forget_what_ended`.)
         ended.reset_session();
         // (It was asked about things of the session that ends.)
         *quitting = Default::default();

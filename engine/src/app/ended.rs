@@ -114,14 +114,19 @@ impl Ended {
         self.cut = Cut::default();
         self.caught_up = None;
     }
-
-    /// The user logs out, and was told what that loses.
-    pub(super) fn forget(&mut self) {
-        *self = Self::default();
-    }
 }
 
 impl App {
+    /// The user logs out, and was told what that loses: of the account whose session this is, or
+    /// waits for a login again, nothing is told any more. Others that were here may come back.
+    pub(super) fn forget_what_ended(&mut self) {
+        let account = self.user_id.as_deref().or(self.whose_login_ended());
+        if let Some(account) = account.map(str::to_owned) {
+            self.ended.take(&account);
+        }
+        self.ended.reset_session();
+    }
+
     /// The session is about to go with all that the app has of it: counts what is lost with it.
     pub(super) fn count_what_ends(&mut self) {
         if self.is_demo() || self.explicit_logout || self.logged_out {
@@ -199,7 +204,8 @@ impl App {
 
 #[cfg(test)]
 impl App {
-    /// Whether nothing more is waited for that the worker could tell of earlier sessions.
+    /// Whether the server has answered, and nothing more is waited for that the worker could tell of
+    /// earlier sessions.
     pub(crate) fn has_heard_what_ended(&self) -> bool {
         self.caught_up && self.ended.caught_up.is_none()
     }

@@ -9,9 +9,10 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::*;
 use crate::action::{Action, Pane};
 use crate::app::drafts::late::listed;
+use crate::app::question::About;
 use crate::app::voice::VoiceNote;
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, Waited};
-use crate::modal::Modal;
+use crate::modal::{Modal, Setting};
 use crate::model::{ItemRef, Message};
 use crate::time::given::GivenClock;
 
@@ -241,25 +242,47 @@ fn a_recording_counts_also_where_no_store_is_there_to_note_it() {
     assert_eq!(told, (words.to_owned(), false));
 }
 
-/// Whoever logs out was asked before, and is told nothing afterwards.
+/// Whoever logs out was asked before, and is told nothing afterwards: from the settings, also of an
+/// earlier session whose notice still waits behind that window, and at the login screen that a
+/// session has left behind. Another account that was here hears of its own all the same.
 #[test]
-fn a_logout_leaves_nothing_to_tell() {
-    let (mut app, mut commands) = logged_in();
-    app.puts_a_file_in_the_box(HERE);
-    app.explicit_logout = true;
-    app.on_matrix(MatrixEvent::LoggedOut);
-    ends(&mut app, true);
-    assert_eq!(to_note(&mut commands), []);
-    logs_in(&mut app, ME);
-    assert_eq!(is_told(&mut app, &mut commands).0, "");
-
-    // At the login screen that a session left behind, too.
-    app.puts_a_file_in_the_box(HERE);
-    ends(&mut app, false);
-    app.on_matrix(MatrixEvent::LoggedOut);
-    ends(&mut app, true);
-    logs_in(&mut app, ME);
-    assert_eq!(is_told(&mut app, &mut commands).0, "");
+fn a_logout_leaves_nothing_to_tell_that_account() {
+    const BOB: &str = "@bob:x";
+    type LogsOut = fn(&mut App);
+    let in_settings: LogsOut = |app| {
+        app.on_matrix(MatrixEvent::NothingWaited);
+        app.puts_a_file_in_the_box(HERE);
+        app.perform(Action::OpenSettings);
+        app.set_window_asks(Some(About::Logout));
+        app.change_setting(Setting::Logout, 0);
+        assert!(app.explicit_logout, "it is under way");
+        app.on_matrix(MatrixEvent::LoggedOut);
+    };
+    let at_the_login: LogsOut = |app| {
+        app.puts_a_file_in_the_box(HERE);
+        ends(app, false);
+        app.on_matrix(MatrixEvent::LoggedOut);
+    };
+    for (where_from, logs_out) in [("settings", in_settings), ("login", at_the_login)] {
+        let (mut app, mut commands) = logged_in();
+        app.puts_a_file_in_the_box(HERE);
+        is_blocked(&mut app);
+        logs_in(&mut app, BOB);
+        records(&mut app, HERE);
+        is_blocked(&mut app);
+        logs_in(&mut app, ME);
+        logs_out(&mut app);
+        ends(&mut app, true);
+        to_note(&mut commands);
+        logs_in(&mut app, ME);
+        let told = is_told(&mut app, &mut commands);
+        assert_eq!(told.0, "", "{where_from}: whoever logs out");
+        is_blocked(&mut app);
+        logs_in(&mut app, BOB);
+        let told = is_told(&mut app, &mut commands);
+        let words = "Still waiting when the session ended, and not sent: 1 voice message.";
+        assert_eq!(told.0, words, "{where_from}: the other one");
+    }
 }
 
 #[test]
