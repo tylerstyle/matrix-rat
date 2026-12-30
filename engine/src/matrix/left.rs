@@ -159,7 +159,7 @@ impl LeftRooms {
         self.gone_as(room.room_id(), room.state())
     }
 
-    fn gone_as(&self, room_id: &RoomId, state: RoomState) -> bool {
+    pub(super) fn gone_as(&self, room_id: &RoomId, state: RoomState) -> bool {
         !matches!(state, RoomState::Invited | RoomState::Knocked) && self.is_left(room_id)
     }
 

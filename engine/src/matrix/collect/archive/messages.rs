@@ -2,8 +2,8 @@
 //! that people have in the room, and without the people the user ignores. The archive and the
 //! gallery take them from here.
 //!
-//! What a message says in words (a changed name, a new topic) is in `matrix/convert.rs`, as for the
-//! chat.
+//! What a message says in words (a changed name, a new topic) is in `matrix/convert/says.rs`, as
+//! for the chat.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
