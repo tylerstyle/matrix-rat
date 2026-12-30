@@ -65,8 +65,10 @@ struct People {
     members: Arc<Mutex<Vec<Members>>>,
     /// What an answer about members takes, if it does not come at once.
     answers: Option<Arc<Semaphore>>,
-    /// So many of the next looks at members are cut short by the fence, which is down again already.
-    cuts: Arc<AtomicUsize>,
+    /// Whoever looks for members by the first number that is asked by is cut short by the fence, each
+    /// when there is a permit. It is down again already. (It cuts those short who look as it goes up,
+    /// and nobody who begins after that.)
+    cuts: Option<Arc<Semaphore>>,
     /// How the gate was each time a look was given up.
     given_up: Arc<Mutex<Vec<Option<Shut>>>>,
     outbox: Arc<OnceLock<Outbox>>,
@@ -161,19 +163,23 @@ impl AsksForPeople for People {
         number: u64,
         blind: bool,
     ) -> Result<(), Blocked> {
-        self.members.lock().unwrap().push(Members {
-            rooms,
-            number,
-            blind,
-        });
+        let is_the_first_number = {
+            let mut members = self.members.lock().unwrap();
+            members.push(Members {
+                rooms,
+                number,
+                blind,
+            });
+            members[0].number == number
+        };
+        if is_the_first_number && let Some(cuts) = self.cuts {
+            cuts.acquire().await.unwrap().forget();
+            return Err(Blocked::Fenced);
+        }
         if let Some(answers) = self.answers {
             answers.acquire().await.unwrap().forget();
         }
-        let one_less = |left: usize| left.checked_sub(1);
-        let cut = self
-            .cuts
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
-        cut.map_or(Ok(()), |_| Err(Blocked::Fenced))
+        Ok(())
     }
 }
 
@@ -392,16 +398,24 @@ async fn nobody_waits_for_the_members_of_another_room() {
 }
 
 /// All of them once more, and not all for each that was cut short: every time costs whoever is there new
-/// keys.
+/// keys. The owner may hear of the last one when it has asked for all of them anew already.
 #[tokio::test(flavor = "multi_thread")]
 async fn whoever_was_looked_for_as_the_fence_went_up_is_looked_for_again() {
     let mut world = World::new(PATIENCE, PAUSES).await;
-    world.people.cuts.store(2, Ordering::SeqCst);
+    let cuts = Arc::new(Semaphore::new(0));
+    let answers = Arc::new(Semaphore::new(0));
+    world.people.cuts = Some(cuts.clone());
+    world.people.answers = Some(answers.clone());
     for room in [HERE, THERE] {
         world.stage.write(room, "hello").await;
     }
     world.sync_is_up();
     world.begin();
+    until("both are looked for", || world.asked() == (1, 2)).await;
+    cuts.add_permits(1);
+    until("both are looked for again", || world.asked() == (1, 4)).await;
+    cuts.add_permits(1);
+    answers.add_permits(2);
     for room in [HERE, THERE] {
         world.stage.only_these_go(room, &["hello"]).await;
     }
