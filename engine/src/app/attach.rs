@@ -1552,9 +1552,15 @@ impl App {
         };
         handed.from = handed.from.max(at.saturating_add(1));
         let scope = handed.scope.clone();
-        let shown = self
-            .big_uploads
-            .read_file_of(send, at, result.as_ref().ok());
+        let queued = result.as_ref().ok();
+        let shown = self.big_uploads.read_file_of(send, at, queued);
+        // (It may have gone out by now: the server can be quicker than this news.)
+        if let Some(ItemRef::Transaction(number)) = queued
+            && let ItemRef::Event(event_id) =
+                self.edits.by_its_id(ItemRef::Transaction(number.clone()))
+        {
+            self.big_uploads.went(number, &event_id);
+        }
         let refused = result.err().map(|reason| {
             let (count, first) = handed.refused.get_or_insert((0, reason));
             *count += 1;
@@ -1563,15 +1569,15 @@ impl App {
         if shown {
             self.show_big_uploads();
         }
-        if refused.is_some() {
-            self.big_uploads.told_of(send, Some(at));
-        }
         let Some((count, first)) = refused else {
+            // (The user has asked for it to be taken out meanwhile, maybe.)
+            self.too_late_to_take_out(send, at);
             // The caption is in the send queue with the first file that went: no draft any more,
             // though the others may take a while.
             self.draft_queued(super::drafts::Hand::Files(send));
             return;
         };
+        self.big_uploads.told_of(send, Some(at));
         if self.logged_out {
             return;
         }
@@ -1602,17 +1608,22 @@ impl App {
         });
     }
 
+    /// The file at `at` of `send` is being written into the send queue, or is there. The user
+    /// hears that if Del was pressed on it before, and once: the next Del cancels its message.
+    fn too_late_to_take_out(&mut self, send: u64, at: usize) {
+        let asked = self.big_uploads.answered(send, at);
+        if asked.is_some_and(|asked| self.rooms.iter().any(|room| room.id == asked)) {
+            self.show_toast(TOO_LATE_TO_TAKE_OUT);
+        }
+    }
+
     /// What became of Del on the file at `at` of `send`, which was with the worker.
     pub(super) fn on_file_taken_out(&mut self, send: u64, at: usize, taken: bool) {
-        let asked = self.big_uploads.answered(send, at);
         if !taken {
-            // It is written into the send queue right now, or it just was: also if that is all
-            // there was to send, and answered. (Of a file that came back the user knows.)
-            if asked.is_some_and(|asked| self.rooms.iter().any(|room| room.id == asked)) {
-                self.show_toast(TOO_LATE_TO_TAKE_OUT);
-            }
-            return;
+            // (Of a file that came back meanwhile the user knows.)
+            return self.too_late_to_take_out(send, at);
         }
+        self.big_uploads.told_of(send, Some(at));
         // (The files of a send that is answered came back, or went.)
         let Some(handed) = self.attach.handed.get_mut(&send) else {
             return;
@@ -3664,8 +3675,10 @@ mod tests {
         }
     }
 
-    /// The server has the message before the conversation shows it: it has the server's number by
-    /// then, and takes the place of the stand-in that is longest in the queue.
+    /// The server has the message before the conversation shows it, and that shows it by what the
+    /// server calls it. The app hears of that before the message is there or after it, and before
+    /// the message is said to be in the send queue or after it. No other message takes the place of
+    /// a stand-in: neither older ones of ours that are loaded meanwhile, nor what we write after it.
     #[test]
     fn a_message_that_is_sent_already_takes_its_stand_ins_place() {
         let scratch = Scratch::new("app-sent-already");
@@ -3676,13 +3689,14 @@ mod tests {
         told_of(&mut app, send, 0, None);
         told_of(&mut app, send, 1, None);
         let shown = ["📎 one.txt · 5 B", "📎 two.txt · 5 B"];
-        // What somebody else wrote is not it.
-        let list = |app: &mut App, own: bool| {
-            let mut messages = vec![remote("one", "first"), remote("two", "second")];
-            messages.push(Message {
-                own,
-                ..remote("three", "one.txt")
-            });
+        let ours = |n: u64, body: &str| Message {
+            own: true,
+            ..remote(&format!("ours {n}"), body)
+        };
+        let list = |app: &mut App, older: &[Message], newer: &[Message]| {
+            let mut messages = older.to_vec();
+            messages.extend([remote("one", "first"), remote("two", "second")]);
+            messages.extend_from_slice(newer);
             app.on_matrix(MatrixEvent::Timeline {
                 room_id: app.room_id().unwrap(),
                 generation: app.generation,
@@ -3691,14 +3705,45 @@ mod tests {
                 detached: None,
             });
         };
-        list(&mut app, false);
-        assert_eq!(behind(&app), ["one.txt", shown[0], shown[1]]);
-        now_has(&mut app, &[]);
-        list(&mut app, true);
-        assert_eq!(behind(&app), ["one.txt", shown[1]]);
-        // The same message again is no other one.
-        list(&mut app, true);
-        assert_eq!(behind(&app), ["one.txt", shown[1]]);
+        let older = [ours(1, "one.txt"), ours(2, "two.txt")];
+        list(&mut app, &older, &[]);
+        let text = ours(3, "a text");
+        list(&mut app, &older, std::slice::from_ref(&text));
+        let all = ["one.txt", "two.txt", "first", "second", "a text"];
+        let bodies = |app: &App| -> Vec<String> {
+            let messages = app.messages().iter();
+            messages.map(|message| message.body.clone()).collect()
+        };
+        assert_eq!(bodies(&app), [&all[..], &shown[..]].concat());
+        // The second is there, and then the app hears that it is that one.
+        let its_number = |at: usize| format!("{send}-{at}");
+        let went = |app: &mut App, number: String, event_id: &str| {
+            let event_id = event_id.to_owned();
+            app.on_matrix(MatrixEvent::MessageWent { number, event_id });
+        };
+        let newer = [text, ours(4, "two.txt")];
+        list(&mut app, &older, &newer);
+        assert_eq!(bodies(&app).len(), 8);
+        let found = (its_number(1), "$ours 4".to_owned());
+        app.on_matrix(MatrixEvent::MessagesFound(vec![found]));
+        let there = [&all[..], &["two.txt", shown[0]]].concat();
+        assert_eq!(bodies(&app), there);
+        // The first went, and is there a moment later.
+        went(&mut app, its_number(0), "$ours 5");
+        assert_eq!(bodies(&app), there);
+        let newer = [&newer[..], &[ours(5, "one.txt")]].concat();
+        list(&mut app, &older, &newer);
+        let there = [&all[..], &["two.txt", "one.txt"]].concat();
+        assert_eq!(bodies(&app), there);
+        // This one went before the app heard that it was in the send queue.
+        let send = send_files(&mut app, &scratch, &["one.txt"], "");
+        app.a_second_passes();
+        let newer = [&newer[..], &[ours(6, "one.txt")]].concat();
+        went(&mut app, format!("{send}-0"), "$ours 6");
+        list(&mut app, &older, &newer);
+        assert_eq!(bodies(&app).len(), 9);
+        told_of(&mut app, send, 0, None);
+        assert_eq!(bodies(&app), [&there[..], &["one.txt"]].concat());
     }
 
     /// What is written after a file is in the conversation after it, as it goes out.
@@ -3795,22 +3840,58 @@ mod tests {
         assert_eq!(deletes(&mut app, &mut commands, 0), [(send, 0)]);
         told_of(&mut app, send, 0, None);
         app.on_matrix(MatrixEvent::FilesSent(send));
-        assert!(app.toast.is_none());
-        let too_late = || MatrixEvent::FileTakenOut {
-            send,
-            at: 0,
-            taken: false,
-        };
-        app.on_matrix(too_late());
         assert_eq!(toast(&app), TOO_LATE_TO_TAKE_OUT);
         let shown = screen(&mut app, 41, 20).replace('"', " ");
         let lines: Vec<&str> = shown.lines().collect();
         let last = lines[lines.len() - 2..].join(" ");
         let last = last.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(last.contains(TOO_LATE_TO_TAKE_OUT), "{last}");
-        // It is told once.
+        // It is told once, though the worker answers Del as well: not after the next Del, which
+        // cancels the message.
         app.toast = None;
-        app.on_matrix(too_late());
+        assert_eq!(deletes(&mut app, &mut commands, 0), []);
+        assert!(behind(&app).is_empty());
+        let taken = false;
+        app.on_matrix(MatrixEvent::FileTakenOut { send, at: 0, taken });
+        assert!(app.toast.is_none());
+    }
+
+    /// The connection is just made anew: what the worker is asked to do would be lost. So nothing
+    /// goes from the chat as if it were cancelled, and the user hears why.
+    #[test]
+    fn no_file_is_cancelled_while_the_worker_is_away() {
+        let scratch = Scratch::new("app-cancel-away");
+        let (mut app, mut commands) = connected();
+        let send = send_files(&mut app, &scratch, &["one.txt", "two.txt"], "");
+        app.a_second_passes();
+        told_of(&mut app, send, 0, None);
+        let shown: Vec<String> = behind(&app).into_iter().map(str::to_owned).collect();
+        app.session_restarting = true;
+        for at in 0..2 {
+            app.toast = None;
+            while commands.try_recv().is_ok() {}
+            assert_eq!(deletes(&mut app, &mut commands, at), []);
+            let said = "Not connected; cannot cancel the upload right now";
+            assert_eq!(toast(&app), said);
+            assert_eq!(behind(&app), shown);
+        }
+        app.session_restarting = false;
+        assert_eq!(deletes(&mut app, &mut commands, 1), [(send, 1)]);
+    }
+
+    /// Del is pressed on a file, and the room is gone from the list and there again before the
+    /// worker answers: that is no news of a file that anybody sees.
+    #[test]
+    fn nothing_is_said_of_a_file_whose_room_went_meanwhile() {
+        let scratch = Scratch::new("app-room-went");
+        let (mut app, mut commands) = connected();
+        let send = send_files(&mut app, &scratch, &["one.txt"], "");
+        app.a_second_passes();
+        assert_eq!(deletes(&mut app, &mut commands, 0), [(send, 0)]);
+        app.forget_big_uploads("!a");
+        app.toast = None;
+        let taken = false;
+        app.on_matrix(MatrixEvent::FileTakenOut { send, at: 0, taken });
         assert!(app.toast.is_none());
     }
 
@@ -3951,10 +4032,11 @@ mod tests {
         // One that went by the time the worker hears of it.
         assert_eq!(deletes(&mut app, &mut commands, 4), [(send, 1)]);
         told_of(&mut app, send, 1, None);
+        assert_eq!(toast(&app), TOO_LATE_TO_TAKE_OUT);
         now_has(&mut app, &[(number(send, 1), "two.txt")]);
         app.toast = None;
         taken_out(&mut app, 1, false);
-        assert_eq!(toast(&app), TOO_LATE_TO_TAKE_OUT);
+        assert!(app.toast.is_none());
         // The caption went with it.
         assert_eq!(deletes(&mut app, &mut commands, 4), [(send, 2)]);
         taken_out(&mut app, 2, true);

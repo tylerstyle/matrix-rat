@@ -26,7 +26,7 @@
 //! an earlier attempt or another session says is dropped. A reload loses the file, and the
 //! failure says to attach it again.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use super::App;
@@ -190,9 +190,11 @@ struct FileOut {
     message: Message,
     /// Since when it is in the send queue. The message itself takes the stand-in's place.
     queued: Option<Instant>,
+    /// What the server calls its message, if that is known already.
+    went: Option<ItemRef>,
 }
 
-/// The user has asked the worker to take out a file (Del), and it has not answered yet.
+/// The user has asked the worker to take out a file (Del), and has heard nothing of the file since.
 struct Asked {
     send: u64,
     at: usize,
@@ -361,25 +363,26 @@ impl BigUploads {
                     order,
                     message,
                     queued: None,
+                    went: None,
                 })
                 .collect(),
         });
     }
 
     /// The worker told of the file at `at` of `send`. In the send queue it is the message
-    /// `went`, and its stand-in stays until the conversation shows that. A refused one is shown
+    /// `queued`, and its stand-in stays until the conversation shows that. A refused one is shown
     /// no more. False if nothing of it was on the screen.
-    pub(super) fn read_file_of(&mut self, send: u64, at: usize, went: Option<&ItemRef>) -> bool {
+    pub(super) fn read_file_of(&mut self, send: u64, at: usize, queued: Option<&ItemRef>) -> bool {
         let Some(read) = self.read_now.iter_mut().find(|read| read.send_id == send) else {
             return false;
         };
         let Some(place) = read.files.iter().position(|file| file.at == at) else {
             return false;
         };
-        match went.filter(|_| read.shown) {
-            Some(went) => {
+        match queued.filter(|_| read.shown) {
+            Some(queued) => {
                 let file = &mut read.files[place];
-                file.message.item = Some(went.clone());
+                file.message.item = Some(queued.clone());
                 file.queued = Some(Instant::now());
             }
             None => {
@@ -404,40 +407,30 @@ impl BigUploads {
         shown
     }
 
-    /// The conversation `scope`, which showed `before`, is to show `messages`: the files among
-    /// them need no stand-in. With a quick server one may be sent before the first list that
-    /// has it is made. It is known by another number then, and a sent message of ours that is
-    /// new stands for the file that is longest in the queue.
-    fn are_there(&mut self, scope: &Scope, before: &[Message], messages: &[Message]) {
-        let here = |read: &&mut ReadNow| {
-            read.scope == *scope && read.files.iter().any(|file| file.queued.is_some())
-        };
-        let mut waiting = self.read_now.iter_mut().filter(here).peekable();
-        if waiting.peek().is_none() {
-            return;
-        }
-        let known: HashSet<&str> = before.iter().map(|message| message.id.as_str()).collect();
-        let is_new = |message: &&Message| {
-            message.own && message.state == SendState::Sent && !known.contains(message.id.as_str())
-        };
-        let mut sent = messages.iter().filter(is_new).count();
-        for read in waiting {
+    /// The conversation `scope` is to show `messages`: the files among them need no stand-in. With
+    /// a quick server one may be sent before the first list that has it is made, and stands there
+    /// by what the server calls it.
+    fn are_there(&mut self, scope: &Scope, messages: &[Message]) {
+        let is_there = |item: &ItemRef| messages.iter().any(|it| it.item.as_ref() == Some(item));
+        for read in self.read_now.iter_mut().filter(|read| read.scope == *scope) {
             read.files.retain(|file| {
-                if file.queued.is_none() {
-                    return true;
-                }
-                if messages
-                    .iter()
-                    .any(|message| message.item == file.message.item)
-                {
-                    return false;
-                }
-                let stays = sent == 0;
-                sent = sent.saturating_sub(1);
-                stays
+                let mut called = file.message.item.iter().chain(&file.went);
+                !called.any(is_there)
             });
         }
         self.read_now.retain(|read| !read.files.is_empty());
+    }
+
+    /// The message that is `number` in the send queue is called `event_id` by the server. False if
+    /// it is none of these files.
+    pub(super) fn went(&mut self, number: &str, event_id: &str) -> bool {
+        let is_it = |item: &ItemRef| matches!(item, ItemRef::Transaction(its) if its == number);
+        let mut files = self.read_now.iter_mut().flat_map(|read| &mut read.files);
+        let Some(file) = files.find(|file| file.message.item.as_ref().is_some_and(is_it)) else {
+            return false;
+        };
+        file.went = Some(ItemRef::Event(event_id.to_owned()));
+        true
     }
 
     /// The time goes on: stand-ins come and go by themselves. True if some did.
@@ -469,8 +462,8 @@ impl BigUploads {
         })
     }
 
-    /// The worker has answered Del on the file at `at` of `send`: the room of that, if the user was
-    /// not told of the file in another way since.
+    /// The worker says what becomes of the file at `at` of `send`: the room of that, if the user has
+    /// pressed Del on it and has heard nothing of it since.
     pub(super) fn answered(&mut self, send: u64, at: usize) -> Option<String> {
         let mut asked = self.asked.iter();
         let place = asked.position(|asked| (asked.send, asked.at) == (send, at))?;
@@ -1288,6 +1281,10 @@ impl App {
             return false;
         };
         if local.reading {
+            if !self.worker_live() {
+                self.show_toast("Not connected; cannot cancel the upload right now");
+                return true;
+            }
             let Some((read, file)) = self.big_uploads.with_the_worker(local.id) else {
                 return true;
             };
@@ -1543,6 +1540,9 @@ impl App {
         self.big_uploads
             .read_now
             .retain(|send| send.scope.0 != room_id);
+        self.big_uploads
+            .asked
+            .retain(|asked| asked.room_id != room_id);
         for send in gone_sends {
             self.forget_waiting_files(&send);
             self.forget_hand(Hand::Files(send.send_id));
@@ -1619,13 +1619,23 @@ impl App {
         messages.retain(|message| message.local.is_none());
         if !detached {
             if let Some(scope) = self.attach_scope() {
-                let room = self.open_index().and_then(|open| self.rooms.get(open));
-                let before = room.map_or(&[][..], |room| &room.messages);
-                self.big_uploads.are_there(&scope, before, &messages);
+                self.big_uploads.are_there(&scope, &messages);
             }
             messages.extend(self.big_upload_messages());
         }
         messages
+    }
+
+    /// Messages of ours are with the server: the number that each had in the send queue, and what
+    /// the server calls it. The conversation may show one already whose stand-in is still there.
+    pub(super) fn files_went(&mut self, went: &[(String, String)]) {
+        let mut any = false;
+        for (number, event_id) in went {
+            any |= self.big_uploads.went(number, event_id);
+        }
+        if any {
+            self.show_big_uploads();
+        }
     }
 
     /// For the tests: every send that is with the worker has been there for a second.
