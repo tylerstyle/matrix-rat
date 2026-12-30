@@ -2218,7 +2218,8 @@ fn subview_status(
     }
 }
 
-/// The same for a page that is laid out as a form; `error` and `notice` are those of the page.
+/// The same for a page that is laid out as a form; `error` is that of the page. What became of
+/// another setting (the notice of `info`) is only told where the page gives it as its `notice`.
 fn subview_news(
     info: &InfoPopup,
     error: Option<&str>,
@@ -2226,7 +2227,6 @@ fn subview_news(
     default_hint: &str,
 ) -> News {
     let error = error.or(info.error.as_deref());
-    let notice = notice.or(info.notice.as_deref());
     let (text, role) = subview_status(info.busy, error, notice, default_hint);
     News {
         text,

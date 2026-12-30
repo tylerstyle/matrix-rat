@@ -62,6 +62,7 @@ pub(super) fn draw(
     let busy = info.busy.is_some();
     let picture = Field::new(label, path, InputTarget::RoomSettingAvatar);
     let buttons = buttons(url.is_some(), room);
+    let notice = notice.or(info.notice.as_deref());
     let said = "Enter submits · Esc goes back";
     let mut parts = vec![
         // The tile is drawn into the columns before the name.
@@ -113,3 +114,6 @@ fn buttons(set_already: bool, room: usize) -> Vec<(usize, &'static str)> {
     });
     in_one_row(words, room as u16)
 }
+
+#[cfg(test)]
+mod tests;

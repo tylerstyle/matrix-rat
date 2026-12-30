@@ -606,6 +606,42 @@ fn guest_access_is_chosen_from_the_two_there_are() {
     assert!(info(&app).error.is_some());
 }
 
+/// What became of one setting is not said on the page of the next, where something is asked.
+#[test]
+fn a_page_opened_after_another_setting_was_changed_says_how_it_is_used() {
+    let (mut app, mut terminal, mut commands) = connected();
+    let mut room = open_to_change();
+    room.encrypted = Some(false);
+    room.settings_power.can_encrypt = true;
+    room.settings_power.can_upgrade = true;
+    let request = open_settings(&mut app, &mut commands, room);
+    let guests = Ok(RoomGuestAccess::Forbidden);
+    answer(&mut app, access(ROOM, request, Ok(false), guests));
+    for (setting, hint) in [
+        (RoomSetting::Encryption, "Type ENCRYPT in capitals"),
+        (RoomSetting::Upgrade, "The new room opens when ready."),
+        (RoomSetting::Directory, "It can be taken off again later."),
+    ] {
+        let other = match info(&app).guests.known() {
+            Some(RoomGuestAccess::Forbidden) => (KeyCode::Down, RoomGuestAccess::CanJoin),
+            _ => (KeyCode::Up, RoomGuestAccess::Forbidden),
+        };
+        select(&mut app, InfoRow::Setting(RoomSetting::GuestAccess));
+        later_enter(&mut app);
+        app.on_event(key(other.0));
+        later_enter(&mut app);
+        changed(&mut app, Change::GuestAccess(other.1), Ok(()));
+        let news = "Guest access updated";
+        assert_eq!(info(&app).notice.as_deref(), Some(news));
+        select(&mut app, InfoRow::Setting(setting));
+        later_enter(&mut app);
+        assert!(info(&app).on_top.page().is_some(), "{hint}");
+        let text = screen(&mut app, &mut terminal);
+        find(&text, hint);
+        app.on_event(key(KeyCode::Esc));
+    }
+}
+
 /// The ids of the spaces the command lets in and no longer lets in.
 fn join_rule_sent(
     commands: &mut UnboundedReceiver<MatrixCmd>,

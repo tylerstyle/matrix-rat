@@ -143,3 +143,37 @@ fn something_of_what_is_asked_can_be_read_in_every_window() {
     let some = some.collect::<Vec<_>>();
     assert!(wrong.is_empty(), "{} screens: {some:#?}", wrong.len());
 }
+
+/// What became of another setting is no answer to what is asked here. An error of the room's
+/// window is told: it may be what the page itself could not do.
+#[test]
+fn a_page_says_how_it_is_used_while_the_window_has_news_of_another_setting() {
+    let encrypt = SettingSubview::EncryptConfirm {
+        confirm: LineEdit::default(),
+        focus: 0,
+        error: None,
+    };
+    let upgrade = SettingSubview::UpgradeConfirm {
+        focus: 2,
+        error: None,
+        scroll: 0,
+    };
+    let list = SettingSubview::ListConfirm {
+        focus: 2,
+        scroll: 0,
+    };
+    for (page, hint) in [
+        (encrypt, "Type ENCRYPT in capitals, then press Enter."),
+        (upgrade, "The new room opens when ready."),
+        (list, "It can be taken off again later."),
+    ] {
+        let mut app = setting_page(page, false, None);
+        info_of(&mut app).notice = Some("Guest access updated".to_owned());
+        let words = shown(&mut app, (80, 24)).expect("a window").words;
+        assert!(words.ends_with(hint), "{words}");
+        assert!(!words.contains("Guest access"), "{words}");
+        info_of(&mut app).error = Some("The homeserver said no.".to_owned());
+        let words = shown(&mut app, (80, 24)).expect("a window").words;
+        assert!(words.ends_with("The homeserver said no."), "{words}");
+    }
+}
