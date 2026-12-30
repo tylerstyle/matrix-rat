@@ -7,6 +7,7 @@ use ratatui::buffer::Cell;
 
 use super::super::super::inventory::Fixture;
 use super::*;
+use crate::scroll::text_was_drawn;
 use crate::ui::hit::HitId;
 
 /// So few lines that most texts do not fit: what a phone's keyboard leaves, and more.
@@ -78,6 +79,31 @@ fn went_up(before: &[Vec<Cell>], after: &[Vec<Cell>]) -> bool {
     changed.split_last().is_some_and(|(_, others)| {
         others.len() >= 2 && others.iter().all(|at| after[*at] == before[*at + 1])
     })
+}
+
+/// Also one that has only a few lines in the inventory, where nothing scrolls.
+#[test]
+fn every_window_that_is_a_text_is_one_to_the_wheel() {
+    let mut wrong = Vec::new();
+    let mut texts = 0;
+    for fixture in windows() {
+        let mut seat = window(&fixture);
+        text_was_drawn();
+        seat.screen();
+        if !text_was_drawn() || seat.app.modal.is_none() {
+            continue;
+        }
+        texts += 1;
+        if seat.app.modal_text().is_none() {
+            wrong.push(format!(
+                "the window `{}` draws a `scroll::Text`, and the wheel does not scroll it. Name \
+                 the text in `modal_text` in engine/src/app/popups.rs",
+                fixture.name
+            ));
+        }
+    }
+    none(&wrong);
+    assert!(texts >= 6, "{texts}");
 }
 
 #[test]

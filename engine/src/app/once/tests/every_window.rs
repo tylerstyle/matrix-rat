@@ -1,11 +1,10 @@
 //! A key that is held down, in every window there is: what goes on by every press of it goes on
 //! while it is held, and what takes a row away takes one.
 
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::ui::rows_in_view::{LISTS, Seat};
-
-/// Low enough that a text of some lines does not fit.
-const LOW: u16 = 12;
 
 /// The keys that also are letters, and scroll a text.
 const SCROLL: [&str; 3] = ["j", "k", "space"];
@@ -15,40 +14,29 @@ fn windows() -> impl Iterator<Item = &'static str> {
     all.map(|window| window.name)
 }
 
-/// What is on a low screen.
-fn low(browser: &mut Browser) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(100, LOW)).unwrap();
-    let app = &mut browser.app;
-    terminal.draw(|frame| ui::draw(frame, app)).unwrap();
-    terminal.backend().to_string()
-}
-
+/// It is asked of the text itself: whether there is more of it than fits does not matter.
 #[test]
 fn a_letter_that_scrolls_by_every_press_scrolls_on_while_it_is_held() {
+    const MIDDLE: usize = 5;
     let mut wrong = Vec::new();
-    let mut scrolled = 0;
+    let mut scrolled = BTreeSet::new();
     for window in windows() {
         for name in SCROLL {
             let mut browser = Browser::with(window);
-            // (In a list a letter moves, or does something with a row.)
-            if browser.app.target_text().is_some() || browser.app.list_keys().is_some() {
+            // (A notice may come between two words: a letter that is held was being typed.)
+            if matches!(browser.app.modal, Some(Modal::Toast(_))) {
                 continue;
             }
-            low(&mut browser);
-            // (From the end where there is something in the way of the key.)
-            if name == "k" {
-                browser.app.on_event(InputEvent::Key(named("end")));
-            }
-            let mut seen = vec![low(&mut browser)];
-            for _ in 0..2 {
-                browser.app.on_event(InputEvent::Key(named(name)));
-                seen.push(low(&mut browser));
-            }
-            let moves = seen[0] != seen[1] && seen[1] != seen[2] && seen[0] != seen[2];
-            if !moves || browser.commands.try_recv().is_ok() {
+            let Some(text) = browser.app.modal_text() else {
+                continue;
+            };
+            text.scroll = MIDDLE;
+            browser.app.on_event(InputEvent::Key(named(name)));
+            let after = browser.app.modal_text().map(|text| text.scroll);
+            if after.is_none_or(|after| after == MIDDLE) {
                 continue;
             }
-            scrolled += 1;
+            scrolled.insert(window);
             let kind = KeyEventKind::Repeat;
             let held = KeyEvent {
                 kind,
@@ -63,7 +51,7 @@ fn a_letter_that_scrolls_by_every_press_scrolls_on_while_it_is_held() {
         }
     }
     none(&wrong);
-    assert!(scrolled >= 9, "{scrolled}");
+    assert!(scrolled.len() >= 5, "{scrolled:?}");
 }
 
 /// Also with something typed in the field of the window, in which Del then has nothing to delete.

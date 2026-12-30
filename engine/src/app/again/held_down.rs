@@ -207,7 +207,8 @@ fn a_key_that_is_held_down_on_a_row_asks_and_does_not_answer() {
         let sent = screen.sent();
         assert!(
             sent.is_empty(),
-            "{what}: the key that asked goes on to answer while it is held. Name it in \
+            "{what}: the key that asked goes on to answer while it is held. By `App::pressed` in \
+             engine/src/app/question.rs none does. What asks in its own way is named in \
              `key_answers` in engine/src/app/held.rs. {sent:?}"
         );
         screen.app.on_event(InputEvent::Key(key));
