@@ -1,5 +1,5 @@
 //! What the pane says where there are no messages to show: no room is open, the open one is an
-//! invitation, or nothing of it is loaded.
+//! invitation or one we asked to be let into, or nothing of it is loaded.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;

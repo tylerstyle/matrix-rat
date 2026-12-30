@@ -2,6 +2,7 @@ use ratatui::layout::Rect;
 
 use super::{draw_banners, format_call_banner, replaced};
 use crate::action::Action;
+use crate::matrix::RingingCall;
 use crate::model::RoomKind;
 use crate::theme::{DEFAULT_THEME, Theme};
 use crate::ui::hit::{Button, HitId};
@@ -203,14 +204,33 @@ fn every_line_over_the_messages_takes_one_row_and_leaves_the_rest() {
         let buffer = terminal.backend().buffer();
         assert_eq!(row_text(buffer, 2 + taken, 0, 80).trim(), "", "{height}");
     }
-    // An invitation has none of them.
+    // An invitation has none of them. A call that rings is shown over it all the same.
     app.rooms[open].kind = RoomKind::Invite;
-    app.hits.clear();
     let area = Rect::new(3, 2, 70, 6);
-    let mut left = Rect::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
-    terminal
-        .draw(|frame| left = draw_banners(frame, &mut app, open, area))
-        .unwrap();
-    assert_eq!(left, area);
+    for ringing_call in [None, Some(ring())] {
+        app.hits.clear();
+        let taken = u16::from(ringing_call.is_some());
+        app.ringing_call = ringing_call;
+        let mut left = Rect::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+        terminal
+            .draw(|frame| left = draw_banners(frame, &mut app, open, area))
+            .unwrap();
+        assert_eq!(left, Rect::new(3, 2 + taken, 70, 6 - taken));
+        for action in [Action::OpenCall, Action::DeclineCall] {
+            let at = app.hits.rect_of(HitId::Do(action)).map(|rect| rect.y);
+            assert_eq!(at, (taken > 0).then_some(2), "{action:?}");
+        }
+    }
+}
+
+/// A call that rings in some other room.
+fn ring() -> RingingCall {
+    RingingCall {
+        room_id: "!other:example.org".to_owned(),
+        room_name: "Other".to_owned(),
+        caller: "Ann".to_owned(),
+        event_id: "$ring".to_owned(),
+    }
 }

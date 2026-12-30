@@ -341,7 +341,9 @@ fn in_every_small_window_the_view_is_among_the_rows_and_shows_the_message_asked_
                 reveal_unread: asked & 8 > 0,
                 ..TimelineState::default()
             };
-            let shown = room.place(&mut view, height, if asked & 16 > 0 { 4 } else { 0 });
+            // The find bar is open in half of them.
+            let covered = if asked & 16 > 0 { 4 } else { 0 };
+            let shown = room.place(&mut view, height, covered);
             assert_eq!(shown.len(), height.min(all));
             let own = |n: &usize| room.rows[*n].msg == Some(selected);
             if asked & 4 > 0
@@ -350,7 +352,10 @@ fn in_every_small_window_the_view_is_among_the_rows_and_shows_the_message_asked_
                 assert!(shown.contains(&first), "row {first} is not in {shown:?}");
                 // It ends in view, or begins as far up as it can.
                 let whole = shown.clone().filter(own).count() == (0..all).filter(own).count();
-                assert!(whole || shown.start + 4 >= first, "{first} in {shown:?}");
+                assert!(
+                    whole || shown.start + covered >= first,
+                    "{first} in {shown:?}"
+                );
             }
             tried += 1;
         }

@@ -114,7 +114,7 @@ pub(super) struct ImageRow {
     pub(super) rows: u16,
 }
 
-/// One row of the space the emoji of a message drawn big take (see [`super::jumbo`]).
+/// One row of the space the emoji of a message drawn big take (see [`crate::ui::jumbo`]).
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq))]
 pub(super) struct BigRow {

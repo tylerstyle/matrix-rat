@@ -24,12 +24,15 @@
 //! | `cache.rs` | the kept rows, and what they depend on |
 //! | `memo.rs` | which messages are as they were, so that their rows are kept |
 //! | **A frame** | |
-//! | `title.rs`, `banners.rs` | around the messages: the title, lines above them |
+//! | `title.rs` | the pane's frame: its title, the way out of a thread, who is typing |
+//! | `banners.rs` | lines over the messages: a call, a replaced room, a new identity, older messages |
 //! | `empty.rs` | what the pane says where it has no messages |
 //! | `place.rs` | where the view stands among the rows |
 //! | `view.rs` | the rows in view are drawn, with the clicks on them |
 //! | `wanted.rs` | what the messages in view still lack is asked for |
 //! | `corners.rs` | over the messages: pills in the corners, the scrollbar |
+//! | **Tests only** | |
+//! | `changes.rs` | what stands next to a message whose change waits or was refused |
 
 mod banners;
 mod cache;
