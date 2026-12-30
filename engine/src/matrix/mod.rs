@@ -1245,7 +1245,7 @@ impl Worker {
         )
         .telling(keeper.outbox(), client);
         let late_devices =
-            late_devices::LateDevices::new(active.crypto.clone(), self.fenced.clone());
+            late_devices::LateDevices::new(active.crypto.clone(), self.fence_is_up.subscribe());
         // What does not go through the send queue asks here before it goes out.
         let door = direct::Door::new(
             keeper.outbox(),
@@ -1260,7 +1260,7 @@ impl Worker {
         };
         // Before `sync.start()` so to-device decryption failures in the very first sync
         // response are observed and can repair a wedged 1-to-1 Olm session.
-        let unwedge = unwedge::Unwedge::start(client.clone()).await;
+        let unwedge = unwedge::Unwedge::start(client.clone(), door.clone()).await;
         // An answer of the server taken in. One listener for the whole session, made anew
         // only once it has heard one: a new one each time round the loop would miss an answer
         // that comes while another branch is at work (and the first answer after a start comes
@@ -1439,9 +1439,9 @@ impl Worker {
         let mut previews = Previews::default();
         // (On the heap, for the size of this loop's future.)
         let mut names = Box::new(names::Names::default());
-        let mut verifier = verify::Verifier::start(client, &active.crypto, self.events.clone())
-            .with_direct_chats(direct_chats.clone())
-            .with_door(door.clone());
+        let mut verifier =
+            verify::Verifier::start(client, &active.crypto, self.events.clone(), door.clone())
+                .with_direct_chats(direct_chats.clone());
         if caught_up_at_start {
             verifier.caught_up();
         }
@@ -1493,7 +1493,8 @@ impl Worker {
         .with_bridges(bridges.clone())
         .with_direct_chats(direct_chats)
         .with_door(door.clone());
-        let mut devices = devices::Devices::new(client.clone(), self.events.clone());
+        let mut devices =
+            devices::Devices::new(client.clone(), self.events.clone()).with_door(door.clone());
         let mut identities =
             identity::Identities::new(client.clone(), self.events.clone()).with_door(door.clone());
         devices.offer_recovery_hint(&self.options);
@@ -1512,7 +1513,8 @@ impl Worker {
             self.events.clone(),
             ignored.clone(),
             left.clone(),
-        );
+        )
+        .with_door(door.clone());
         let mut emote_mgr = emotes::EmoteManager::new(
             client.clone(),
             self.events.clone(),
@@ -1931,6 +1933,7 @@ impl Worker {
                             looked_at_keys = true;
                             session_tasks.spawn(own_keys::after_start(
                                 client.clone(),
+                                door.clone(),
                                 active.crypto.clone(),
                                 keys_went_up,
                                 std::sync::Arc::clone(&self.fenced),
@@ -2308,14 +2311,14 @@ impl Worker {
                     }
                     Some(MatrixCmd::Recover { key }) => {
                         // Can take a while (downloads keys); must not block the loop.
-                        let client = client.clone();
+                        let (client, door) = (client.clone(), door.clone());
                         let events = self.events.clone();
                         let key = RecoveryKey::typed(&key);
                         let then = devices.after_recovery(key.clone());
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
                             let unlocking = recovery::unlock(&client, &key);
-                            let looking = recovery::recovered(&client);
+                            let looking = recovery::recovered(&client, &door);
                             if recovery::told(events.clone(), unlocking, looking).await {
                                 recovery::fetch_caught(events, then).await;
                             }

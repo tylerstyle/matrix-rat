@@ -42,12 +42,14 @@ use zeroize::Zeroizing;
 use super::answer::{self, Listener as _, afterwards, answer, caught};
 use super::crypto_handle::CryptoHandle;
 use super::dehydrated::{BeforeNewKey, CatchCmd, CatchOutcome, Catcher, Catching, Fetching, Rest};
+use super::direct::{Door, Unsaid};
 use super::grant::{self, GrantEnd, GrantStep, GrantSupport};
 use super::recovery::new_key::{self, Made, Which};
 use super::recovery::{self, RecoveryKey, RecoveryOutcome};
 use super::requests;
 use super::{MatrixEvent, WorkerOptions};
 use crate::rt::{self, AbortHandle, JoinHandle, JoinSet};
+use crate::time::Instant;
 
 // ----- what the UI sees ---------------------------------------------------------------
 
@@ -425,6 +427,8 @@ pub struct Devices {
     granting: Option<Granting>,
     /// How long its code is good for ([`grant::PATIENCE`]; shorter in tests).
     patience: Duration,
+    /// Closed while another page has the stores: nobody asks for keys then.
+    door: Door,
 }
 
 /// An exchange with another device that is under way (or has ended by itself).
@@ -450,7 +454,14 @@ impl Devices {
             budget: requests::STEP,
             granting: None,
             patience: grant::PATIENCE,
+            door: Door::default(),
         }
+    }
+
+    /// With the session's door (the default never closes).
+    pub(super) fn with_door(mut self, door: Door) -> Self {
+        self.door = door;
+        self
     }
 
     /// Looks after the device that catches messages while the account is logged out, from
@@ -462,6 +473,7 @@ impl Devices {
         }
         let catcher = Catcher::new(
             self.client.clone(),
+            self.door.clone(),
             crypto.clone(),
             self.events.clone(),
             self.refresh.clone(),
@@ -505,7 +517,7 @@ impl Devices {
         let client = self.client.clone();
         let events = self.events.clone();
         let refresh = self.refresh.clone();
-        let budget = self.budget;
+        let (door, budget) = (self.door.clone(), self.budget);
         match command {
             DevicesCmd::Watch(watch_id) => {
                 if let Some(old) = self.watcher.take() {
@@ -520,7 +532,15 @@ impl Devices {
                         "devices::watch",
                         events.clone(),
                         MatrixEvent::Devices(ended),
-                        watch(client, self.catcher.clone(), events, refresh, id, budget),
+                        watch(
+                            client,
+                            door,
+                            self.catcher.clone(),
+                            events,
+                            refresh,
+                            id,
+                            budget,
+                        ),
                     )));
                 }
             }
@@ -581,7 +601,7 @@ impl Devices {
                         if outcome == SignOutOutcome::Done {
                             // The crypto store forgets the device when the keys are
                             // fetched again.
-                            own_keys_again(&client, budget).await;
+                            own_keys_again(&client, &door, budget).await;
                         }
                         outcome
                     },
@@ -634,7 +654,7 @@ impl Devices {
             DevicesCmd::SetUpRecovery { request, password } => {
                 let catcher = self.catcher.clone();
                 self.new_key(request, async move {
-                    set_up_recovery(&client, catcher.as_ref(), password).await
+                    set_up_recovery(&client, &door, catcher.as_ref(), password).await
                 });
             }
             DevicesCmd::ResetRecoveryKey { request, may_lose } => {
@@ -709,7 +729,7 @@ impl Devices {
                         if end == GrantStep::Done {
                             tracing::info!("a device was added with a QR code");
                             // So that the list shows the new device's keys.
-                            own_keys_again(&client, budget).await;
+                            own_keys_again(&client, &door, budget).await;
                         }
                         end
                     },
@@ -866,10 +886,10 @@ impl Drop for Devices {
 
 /// Fetches the keys of the account's devices, one of which has gone or come. That it has is told
 /// whatever becomes of this.
-async fn own_keys_again(client: &Client, budget: Duration) {
+async fn own_keys_again(client: &Client, door: &Door, budget: Duration) {
     let fetching = async {
         if let Some(user) = client.user_id() {
-            let _ = client.encryption().request_user_identity(user).await;
+            let _ = door.ask_for_identity(client, user, budget).await;
         }
     };
     afterwards("devices::own_keys_again", budget, fetching).await;
@@ -881,10 +901,11 @@ const CATCH_FAILED: &str = "Something went wrong on this device.";
 /// while the account is logged out cleared away once the user has the key.
 pub(super) async fn set_up_recovery(
     client: &Client,
+    door: &Door,
     catcher: Option<&Catcher>,
     password: Option<Zeroizing<String>>,
 ) -> Made<Rest> {
-    let before = recovery::ready_to_set_up(client, password);
+    let before = recovery::ready_to_set_up(client, door, password);
     new_key::make(client, Which::First, before, |_, ()| async move {
         let rest = match catcher {
             Some(catcher) => Some(catcher.after_set_up().await),
@@ -945,6 +966,7 @@ pub(super) async fn new_recovery_key(
 /// news is not recognisable and waits for the clock.
 async fn watch(
     client: Client,
+    door: Door,
     catcher: Option<Catcher>,
     events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
@@ -967,11 +989,13 @@ async fn watch(
     let mut server = ServerBackup::Unknown;
     let mut upload = BackupUpload::Unknown;
     let mut fetch = true;
+    // What the last look could not ask for behind the write fence is asked for right after it.
+    let mut was_fenced = false;
     loop {
         if fetch {
             // Each look within its budget: one that is never answered would leave the
             // popup at "loading" for good (in the browser nothing else ends it).
-            let now = rt::timeout(budget, list(&client, &mut asked))
+            let now = rt::timeout(budget, list(&client, &door, &mut asked, budget))
                 .await
                 .unwrap_or_else(|_| {
                     Err(format!(
@@ -979,6 +1003,7 @@ async fn watch(
                         requests::TOO_SLOW
                     ))
                 });
+            was_fenced = door.is_fenced();
             if last_list.as_ref() != Some(&now) {
                 let _ = events.send(MatrixEvent::Devices(DevicesEvent::List {
                     watch: id,
@@ -1049,6 +1074,7 @@ async fn watch(
                     }
                 }
                 () = refresh.notified() => break true,
+                () = door.while_fenced(), if was_fenced => break true,
                 () = &mut poll => break true,
             }
         };
@@ -1063,11 +1089,16 @@ async fn watch(
 /// knows about its keys. `asked` remembers the devices whose keys were asked for
 /// because the store had none: each is asked about once, so that a session that
 /// simply has no keys (a bot, a bridge, an old web login) costs one request, not one
-/// per look.
+/// per look. A question that the write fence of `door` cut short was not asked.
+///
+/// The caller waits for `budget`. The list is there also where nobody answers for the keys in time.
 pub(super) async fn list(
     client: &Client,
+    door: &Door,
     asked: &mut HashSet<OwnedDeviceId>,
+    budget: Duration,
 ) -> Result<SessionList, String> {
+    let began = Instant::now();
     let (Some(user_id), Some(own)) = (client.user_id(), client.device_id()) else {
         return Err("Not logged in".to_owned());
     };
@@ -1090,12 +1121,21 @@ pub(super) async fn list(
     if keyless.iter().any(|device| !asked.contains(device)) {
         // The store hears of a new device with a later sync; ask for the keys now, so
         // that a session is not shown as having none while they are on their way.
-        if let Err(err) = encryption.request_user_identity(user_id).await {
-            tracing::debug!(why = %crate::logsafe::kind(&err), "could not fetch our own keys");
+        let asks = || {
+            // (The other half of what is left is for the stores.)
+            let limit = budget.saturating_sub(began.elapsed()) / 2;
+            door.ask_for_identity(client, user_id, limit)
+        };
+        let told = door.unless_fenced(asks).await;
+        let told = told.unwrap_or_else(|blocked| Err(Unsaid::Blocked(blocked)));
+        if let Err(unsaid) = &told {
+            tracing::debug!(why = %unsaid.why(), "could not fetch our own keys");
+        }
+        if !matches!(told, Err(Unsaid::Blocked(_))) {
+            asked.extend(keyless);
         }
         known = encryption.get_user_devices(user_id).await.ok();
     }
-    asked.extend(keyless);
     let vouched = matches!(
         encryption.get_user_identity(user_id).await,
         Ok(Some(identity)) if identity.is_verified()

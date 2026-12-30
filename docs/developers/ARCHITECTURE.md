@@ -117,7 +117,9 @@ write the rule a second time next to your code.
 | What goes to the server past the queue (forwarding, the end of a poll, an agent's message) | the `Door` in `matrix/direct.rs` |
 | Whether a room is encrypted, asked before something goes there | `matrix/direct/encrypted.rs` |
 | Loading who is in a room | `Door::load_members` in `matrix/direct/members.rs` |
-| Which page may write the browser's stores | the write fence, `matrix/fence.rs`. Which tab has the session is settled in `web/src/lock.rs`. |
+| Asking which identity somebody has, and which devices | `Door::ask_for_identity` in `matrix/direct/identities.rs` |
+| Opening a timeline | `Door::open_timeline` in `matrix/direct/timelines.rs` |
+| Which page may write the browser's stores | the write fence, `matrix/fence.rs`, and the gate in front of the databases, `web/db_gate.js`; the head of `fence.rs` says what each is for. Which tab has the session is settled in `web/src/lock.rs`. |
 | Adding a listener to the browser's page | `web/src/listener.rs`, which logs one that the browser did not take. `web/src/listen.rs` says in which order they come, and `web/check/smoke/listeners.mjs` lists them all. |
 | Which rooms go when one is left | `older_versions` in `replaced.rs`. The worker, which leaves them, and the app, which says what is lost with them, both ask it. |
 | What is not sent yet, before a logout or before a room is left | `app/queued.rs`. It adds what the app has itself to what the worker counts (`Queued` in `matrix/waited.rs`). |

@@ -363,7 +363,7 @@ async fn a_recovery_key_that_is_faster_than_this_devices_keys_leaves_it_signed_a
         });
         let mut phone = house.another("SECOND", &recovery_key).await;
         assert!(!phone.is_signed().await, "the signature was dropped");
-        let brought = recovery::recovered(&phone.client).await;
+        let brought = recovery::recovered(&phone.client, &Door::default()).await;
         assert_eq!(brought, recovery::Recovered::All);
         assert!(phone.is_signed().await && house.has_signed("SECOND"));
         phone.catcher.after_recovery(&recovery_key).await;
@@ -418,13 +418,13 @@ async fn a_device_that_cannot_be_signed_is_refused_after_a_few_tries_and_signed_
     let (signatures, queries) = house.asked_about_keys();
     let limit = Duration::from_secs(20);
     let tries = [Duration::ZERO; 3];
-    assert!(!recovery::signed_here(&phone.client, &tries, limit).await);
+    assert!(!recovery::signed_here(&phone.client, &Door::default(), &tries, limit).await);
     // (Once more, for whether the account's identity is there at all.)
     assert_eq!(house.asked_about_keys(), (signatures + 3, queries + 7));
     // Not longer than it may take.
     let long = [Duration::from_secs(600)];
     let limit = Duration::from_millis(50);
-    assert!(!recovery::signed_here(&phone.client, &long, limit).await);
+    assert!(!recovery::signed_here(&phone.client, &Door::default(), &long, limit).await);
     house.log();
     phone.catcher.after_recovery(&recovery_key).await;
     assert_eq!(house.log(), ["read", "read"], "nothing was replaced");
@@ -444,6 +444,54 @@ async fn a_device_that_cannot_be_signed_is_refused_after_a_few_tries_and_signed_
     let before = house.asked_about_keys();
     assert!(phone.catcher.may_create().await.is_ok());
     assert_eq!(house.asked_about_keys(), before);
+}
+
+/// Whether this device is signed cannot be asked there. That is said as it is, whoever wants to change
+/// the stored device next does not wait for the end of the fence, and right after it the look is had
+/// that could not be had.
+#[tokio::test(flavor = "multi_thread")]
+async fn behind_the_write_fence_nobody_holds_the_stored_device_and_the_next_look_comes_right_after()
+{
+    const SOON: Duration = Duration::from_secs(20);
+    let house = House::open().await;
+    let (first, recovery_key) = house.first().await;
+    first.turns_on(&recovery_key).await;
+    house.trouble(Trouble {
+        no_signatures: true,
+        ..Trouble::default()
+    });
+    let mut phone = house.another("SECOND", &recovery_key).await;
+    phone.catcher.after_recovery(&recovery_key).await;
+    house.trouble(Trouble::default());
+    assert!(!house.has_signed("SECOND"));
+
+    let fence = tokio::sync::watch::Sender::new(true);
+    phone.catcher.door = Door::behind(&fence);
+    phone.catcher.limits.request = Duration::from_secs(600);
+    let turning = phone.catcher.handle(CatchCmd::On {
+        key: recovery_key.clone(),
+        may_lose: false,
+    });
+    let outcome = tokio::time::timeout(SOON, turning).await;
+    let CatchOutcome::Failed(why) = outcome.expect("it waits for the fence") else {
+        panic!("it is on");
+    };
+    assert_eq!(why, "Could not turn it on: another tab is in use.");
+
+    let looks = tokio::spawn(phone.catcher.clone().look_after());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let lane = tokio::time::timeout(SOON, phone.catcher.lane()).await;
+    drop(lane.expect("the look holds the stored device"));
+    assert!(!house.has_signed("SECOND"));
+    fence.send_replace(false);
+    let is_signed = async {
+        while !house.has_signed("SECOND") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let is_signed = tokio::time::timeout(SOON, is_signed).await;
+    assert!(is_signed.is_ok(), "the next look comes hours later");
+    looks.abort();
 }
 
 /// Without the self-signing key there is nothing to be done here: no request is made.
@@ -1689,9 +1737,15 @@ async fn the_stored_device_never_counts_as_another_device_of_the_account() {
             .is_none()
     );
     // The server lists it with the logins; the list of sessions does not.
-    let list = devices::list(&phone.client, &mut Default::default())
-        .await
-        .unwrap();
+    let budget = Duration::from_secs(30);
+    let list = devices::list(
+        &phone.client,
+        &Door::default(),
+        &mut Default::default(),
+        budget,
+    )
+    .await
+    .unwrap();
     assert_eq!(list.sessions.len(), 1);
     assert!(list.sessions[0].current);
     // A second login counts everywhere.

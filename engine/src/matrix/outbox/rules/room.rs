@@ -53,8 +53,8 @@ pub(super) struct Need {
 /// A question that is under way.
 struct Asked {
     number: u64,
-    /// The room waits no longer for the answer.
-    until: Instant,
+    /// The room waits no longer for the answer. `None`: see [`Need::is_fenced_off`].
+    until: Option<Instant>,
     no_network: bool,
 }
 
@@ -77,11 +77,12 @@ impl Need {
         if !self.is_due(number) {
             return None;
         }
-        match &self.asked {
-            Some(asked) if asked.number == number => (now < asked.until).then_some(asked.until),
-            // About to be asked for, now or once nothing else holds the room.
-            Some(_) | None => Some(now + ANSWER),
-        }
+        let asked = self.asked.as_ref().filter(|asked| asked.number == number);
+        // (Without a limit it is about to be asked for, now, once nothing else holds the room, or
+        // once whoever has asked before has given up.)
+        let until = asked.and_then(|asked| asked.until);
+        let until = until.unwrap_or(now + ANSWER);
+        (now < until).then_some(until)
     }
 
     /// Whether to ask for `number` now. The limit runs from here on, and not from the end of the
@@ -95,7 +96,7 @@ impl Need {
         if asks {
             self.asked = Some(Asked {
                 number,
-                until: now + ANSWER,
+                until: Some(now + ANSWER),
                 no_network: false,
             });
         }
@@ -123,6 +124,22 @@ impl Need {
         }
     }
 
+    /// The question `number` was given up, and has said nothing: it is as if it had not been asked.
+    pub(super) fn was_cut_short(&mut self, number: u64) {
+        self.asked.take_if(|asked| asked.number == number);
+    }
+
+    /// The write fence is up, so whoever has asked gives up and says so. That may be heard long after the
+    /// time of the question, as a page that is frozen does nothing meanwhile. So from now on its time
+    /// is never up: that nobody has answered would be no fault of the server.
+    pub(super) fn is_fenced_off(&mut self) {
+        // (It has said so already if it did not get out.)
+        self.asked.take_if(|asked| asked.no_network);
+        if let Some(asked) = &mut self.asked {
+            asked.until = None;
+        }
+    }
+
     /// The question `number` did not get out. It is not asked again before its time is up or the
     /// number rises: without a network it would fail again at once, and again.
     pub(super) fn has_no_network(&mut self, number: u64) {
@@ -131,11 +148,15 @@ impl Need {
         {
             asked.no_network = true;
         }
+        // (Behind the fence it has no time that could be up.)
+        self.asked
+            .take_if(|asked| asked.no_network && asked.until.is_none());
     }
 
     /// Lets the room go on without an answer if its time is up at `now`.
     pub(super) fn gives_up(&mut self, now: Instant) -> Option<GivenUp> {
-        let asked = self.asked.take_if(|asked| asked.until <= now)?;
+        let is_over = |asked: &mut Asked| asked.until.is_some_and(|until| until <= now);
+        let asked = self.asked.take_if(is_over)?;
         self.done = asked.number;
         self.this_time_only = true;
         Some(if asked.no_network {
@@ -147,7 +168,7 @@ impl Need {
 
     /// When its question is given up.
     pub(super) fn next(&self) -> Option<Instant> {
-        self.asked.as_ref().map(|asked| asked.until)
+        self.asked.as_ref().and_then(|asked| asked.until)
     }
 
     /// What was asked no longer counts, unless `it_lasts` and there was an answer.

@@ -11,6 +11,9 @@
 //   it is stored whole, and what another tab reads waits for it. Nothing was refused then.
 // - After a refusal the SDK's memory is ahead of its stores: the gate does not open again
 //   (`reopen` says so), and the page loads again (`web/src/lock.rs`).
+// - What the page had asked the server for before it froze is given up at the write fence, so that
+//   its answer is not refused here, nor stored after this opens again. How the two go together is
+//   in the head of `engine/src/matrix/fence.rs`.
 // - The demo, a page that stopped before its start, and any other page of the origin never arm
 //   it: there the browser's own functions stay as they are.
 const dbGate = (() => {

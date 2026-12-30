@@ -24,7 +24,9 @@
 //!
 //! What the user is told if it fails, and what a second try needs then, is in `tries`. Whether a room
 //! is encrypted has to be known before all that, and is asked behind the door, too (`encrypted`). So
-//! is who is in it, for whoever wants to know (`members`).
+//! is who is in it, for whoever wants to know (`members`), and which identity somebody has
+//! (`identities`). Timelines are opened there for the same reason (`timelines`): the SDK asks the first
+//! of these by itself for that.
 //!
 //! The bytes of a big file in the browser go up beside the queue as well (`big_upload`), but not the
 //! message about them. They are not for anybody yet, so they only wait until the door
@@ -59,12 +61,16 @@ use crate::rt;
 use crate::time::Instant;
 
 mod encrypted;
+mod identities;
 mod members;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
+mod timelines;
 mod tries;
 
 pub(super) use encrypted::Unsaid;
+#[cfg(test)]
+pub(super) use identities::identity_now;
 pub use tries::{Attempt, DirectSend};
 pub(super) use tries::{NotSent, Try, Way};
 
@@ -388,11 +394,11 @@ impl Door {
         };
         // Both at once, as for the queues.
         let for_members = late_devices::ANSWER.min(until.saturating_duration_since(Instant::now()));
-        let (looked, ()) = futures::join!(
+        let (looked, asked) = futures::join!(
             self.see_to_the_members(room, number, blind, for_members),
             self.ask_for_devices(room, until),
         );
-        looked
+        looked.and(asked)
     }
 
     /// Waits until it is known again who is in which room, for as long as the queues wait for that
@@ -421,15 +427,16 @@ impl Door {
 
     /// Asks for the devices of the people in `room`, until `until` at the latest, unless the
     /// server told of them in this outage already. (Without an answer they are asked for again
-    /// before the next message. But if the server was silent, nobody waits for it any more.)
-    async fn ask_for_devices(&self, room: &Room, until: Instant) {
+    /// before the next message. But if the server was silent, nobody waits for it any more.) Says so if
+    /// the write fence has cut that short: whoever wants to know has to ask again.
+    async fn ask_for_devices(&self, room: &Room, until: Instant) -> Result<(), Blocked> {
         let session = self.0.outbox.session();
         let (outage, is_waited_for) = {
             let session = session.borrow();
             (session.outage(), session.waits_for_devices())
         };
         if !is_waited_for || self.with_told(outage, |rooms| rooms.contains(room.room_id())) {
-            return;
+            return Ok(());
         }
         let id = room.room_id().to_owned();
         match self.0.late_devices.ask_room(room, until).await {
@@ -444,7 +451,9 @@ impl Door {
                 answer: Devices::Silent,
             }),
             Devices::Known | Devices::LeftOut | Devices::NoNetwork => {}
+            Devices::Fenced => return Err(Blocked::Fenced),
         }
+        Ok(())
     }
 
     /// The rooms of which the server told the devices in `outage`.
@@ -473,5 +482,35 @@ impl Door {
             () = self.0.outbox.until_fenced() => Err(GivenUp::Fenced),
             sent = rt::timeout(limit, sending) => sent.map_err(|_| GivenUp::TimedOut),
         }
+    }
+
+    /// What `begins` a question whose answer the SDK writes down, for somebody who cannot wait for the
+    /// end of the write fence, as the worker's loop, or who can ask again: while the fence is up it is
+    /// given up. If that is down again already, as after a page was frozen, it begins anew.
+    pub(super) async fn unless_fenced<O: Future>(
+        &self,
+        begins: impl Fn() -> O,
+    ) -> Result<O::Output, Blocked> {
+        loop {
+            tokio::select! {
+                // The fence first, as in [`Door::send`].
+                biased;
+                () = self.0.outbox.until_fenced() => {}
+                ended = begins() => return Ok(ended),
+            }
+            if self.0.outbox.is_fenced() {
+                return Err(Blocked::Fenced);
+            }
+        }
+    }
+
+    /// Whether the write fence is up.
+    pub(super) fn is_fenced(&self) -> bool {
+        self.0.outbox.is_fenced()
+    }
+
+    /// Ends when it is down, maybe at once.
+    pub(super) async fn while_fenced(&self) {
+        self.0.outbox.while_fenced().await;
     }
 }

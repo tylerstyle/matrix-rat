@@ -171,7 +171,9 @@ impl Stage {
         )
         .await;
         let (client, room) = client_of(&server, SearchIndexStoreKind::InMemory).await;
-        let timeline = super::room_timeline(&room).await.unwrap();
+        let timeline = super::room_timeline(&crate::matrix::direct::Door::default(), &room)
+            .await
+            .unwrap();
         if all {
             show_all(&timeline).await;
         }

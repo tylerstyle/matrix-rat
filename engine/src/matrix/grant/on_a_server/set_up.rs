@@ -166,7 +166,7 @@ async fn an_identity_is_taken_once_it_is_approved_and_no_password_is_sent_for_it
 
     let client = plain_browser_login(&name, &password).await;
     let me = client.user_id().expect("logged in").to_owned();
-    let there = on_server(&client, &me).await;
+    let there = on_server(&client, &crate::matrix::direct::Door::default(), &me).await;
     assert!(matches!(there, Ok(OnServer::Another)));
     // Not with the password either, although it is the right one.
     let mut page = None;
@@ -188,7 +188,7 @@ async fn an_identity_is_taken_once_it_is_approved_and_no_password_is_sent_for_it
     approves(page, &name, &password).await;
     match (publish(&client, &me, None, true).await, an_approval) {
         (Ok(()), true) => {
-            let there = on_server(&client, &me).await;
+            let there = on_server(&client, &crate::matrix::direct::Door::default(), &me).await;
             assert!(matches!(there, Ok(OnServer::Ours)));
         }
         // Tuwunel 2.1 has the page, but this request goes through with the password alone,
