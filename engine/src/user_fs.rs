@@ -19,7 +19,7 @@
 //!    target), and the link itself is remembered ([`LinkAliases`]) so a later path under
 //!    the same link is checked against its target's key without touching the disk.
 //! 3. [`run_user_path_read_progress`]: bounded detached-thread execution for the Matrix
-//!    worker's user-path reads (`matrix/upload.rs` and `matrix/people/own_profile.rs`),
+//!    worker's user-path reads (`matrix/upload/batch.rs` and `matrix/people/own_profile.rs`),
 //!    separating a short open/metadata hang timeout (the only phase that marks a mount hung) from a
 //!    progress-based chunk-read idle bound and decode bound so slow-but-moving reads of
 //!    large files on healthy network mounts succeed. A read the waiter gave up on is
@@ -98,7 +98,7 @@ pub(crate) struct ReadBounds {
 }
 
 impl ReadBounds {
-    /// Bounds for uploading a user file from disk (`matrix/upload.rs`): 5 s open/stat
+    /// Bounds for uploading a user file from disk (`matrix/upload/batch.rs`): 5 s open/stat
     /// hang check; then one 64 KiB chunk every `idle_timeout` at least, and the whole file
     /// within 30 min (about 55 KB/s for a 100 MB file); `decode_timeout` to decode.
     pub(crate) const fn for_upload(idle_timeout: Duration, decode_timeout: Duration) -> Self {
