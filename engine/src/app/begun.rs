@@ -195,7 +195,11 @@ mod tests {
     }
 
     fn drawn(app: &mut App) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        drawn_at(app, (100, 30))
+    }
+
+    fn drawn_at(app: &mut App, (width, height): (u16, u16)) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| ui::draw(f, app)).unwrap();
         format!("{}", terminal.backend())
     }
@@ -294,10 +298,14 @@ mod tests {
     }
 
     fn login_again() -> MatrixEvent {
+        login_again_as(ME)
+    }
+
+    fn login_again_as(user_id: &str) -> MatrixEvent {
         MatrixEvent::NeedReauth {
             target: ReauthTarget {
                 homeserver: "https://example.org".into(),
-                user_id: ME.into(),
+                user_id: user_id.into(),
                 device_id: "DEV1".into(),
                 kind: ReauthKind::Password,
                 client_id: None,
@@ -739,6 +747,64 @@ mod tests {
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         logged_in(&mut app, ME);
         assert!(app.modal.is_none(), "{:?}", app.modal);
+    }
+
+    /// "Log out" on the login screen would lose it: the question counts it with the drafts, in
+    /// full and in short, and nobody else's. So does the one in the settings, if another window
+    /// has kept this one from opening again.
+    #[test]
+    fn the_question_before_a_logout_counts_a_message_that_is_kept() {
+        let (mut app, _commands) = begun("see you");
+        app.on_matrix(login_again());
+        let store_has = |app: &mut App, drafts: &[&str]| {
+            let drafts = drafts.iter().map(|room| ((*room).to_owned(), None));
+            app.on_matrix(MatrixEvent::Queued {
+                request: None,
+                queued: crate::matrix::Queued::Nothing,
+                drafts: drafts.collect(),
+            });
+        };
+        for (in_store, full, short) in [
+            (
+                &[][..],
+                "1 draft is not sent yet: logging out drops it.",
+                "1 draft",
+            ),
+            (
+                &[RATS][..],
+                "2 drafts are not sent yet: logging out drops them.",
+                "2 drafts",
+            ),
+        ] {
+            store_has(&mut app, in_store);
+            assert_eq!(app.losses_at_login().as_deref(), Some(full));
+            assert!(app.logout_offer_in_short().ends_with(&format!(", {short}")));
+            for size in [(80, 24), (41, 12)] {
+                app.perform(Action::LoginLogout);
+                let screen = drawn_at(&mut app, size);
+                assert!(screen.contains(short), "{size:?}\n{screen}");
+                assert!(screen.contains("Log out "), "{size:?}\n{screen}");
+                press(&mut app, KeyCode::Esc);
+                app.after_a_pause();
+            }
+        }
+
+        // The window that is open as the login comes stays, and the message waits on.
+        let other = crate::modal::ToastPopup::unasked("Something else");
+        app.modal = Some(Modal::Toast(other));
+        logged_in(&mut app, ME);
+        assert_eq!(
+            app.logout_losses_in_short().as_deref(),
+            Some("Lost: 1 draft, maybe more")
+        );
+
+        // It is not the other account's.
+        let (mut app, _commands) = begun("see you");
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        logged_in(&mut app, "@other:example.org");
+        app.on_matrix(login_again_as("@other:example.org"));
+        store_has(&mut app, &[]);
+        assert_eq!(app.losses_at_login(), None);
     }
 
     /// The part of the app that talks to the server fails: the window stays with the message.
