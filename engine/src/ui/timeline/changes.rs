@@ -1,4 +1,5 @@
-//! What stands next to a message while a change of ours to it waits, or was refused.
+//! Tests of what stands next to a message while a change of ours to it waits, or was refused. What they
+//! look at is made in several files of the timeline.
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;

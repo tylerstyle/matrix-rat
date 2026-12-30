@@ -45,9 +45,7 @@ pub use table::{MAX_MESSAGE_TABLE_ROWS, MAX_TABLE_CELL_LINES, MAX_TABLE_COLS, MA
 pub use table::{MAX_TABLE_CELL_BYTES, Table};
 pub use tags::decode_entities;
 pub(crate) use tags::{attribute, is_emoticon};
-#[cfg(any(test, feature = "fuzzing"))]
-pub use wrap::WrappedRow;
-pub use wrap::wrap;
+pub use wrap::{WrappedRow, wrap};
 
 /// Stands in for a custom emoji whose name is not known.
 pub const EMOTICON_PLACEHOLDER: &str = ":?:";
