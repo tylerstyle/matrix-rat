@@ -5,6 +5,7 @@
 
 use super::details::NotifyLevel;
 use super::{Failed, STEPS, UPGRADE_TIMEOUT, VIA_MAX, failed, leaving, room};
+use crate::matrix::invited;
 use crate::matrix::own_lists::DirectChats;
 use crate::matrix::requests::{self, STEP};
 use crate::rt;
@@ -73,7 +74,7 @@ pub(in crate::matrix) async fn join(
         }
     }
     // Where does it lead? A room we are in already is simply shown. (Not one left here,
-    // which can look joined while it is not, see `super::left`: that is joined for real.)
+    // which can look joined while it is not, see `crate::matrix::left`: that is joined for real.)
     let room_id = match <&RoomId>::try_from(&*target) {
         Ok(room_id) => room_id.to_owned(),
         Err(alias) => {
@@ -94,6 +95,9 @@ pub(in crate::matrix) async fn join(
         .is_some_and(|room| room.state() == RoomState::Joined && !left.gone(&room))
     {
         return Ok(room_id.to_string());
+    }
+    if let Some(room) = client.get_room(&room_id) {
+        invited::readable(&room, invited::PATIENCE).await;
     }
     let before = client.get_room(&room_id).map(|room| room.state());
     // By its id: the address has been looked up once already.
@@ -257,7 +261,7 @@ pub(super) async fn direct_chat(
     if client.user_id() == Some(&*user) {
         return Err("That is your own user ID.".into());
     }
-    // Not a chat left here: it can look joined while it is not (see `super::left`), and
+    // Not a chat left here: it can look joined while it is not (see `crate::matrix::left`), and
     // is kept out of the list, so opening it would wait for nothing. A new one is made.
     if let Some(existing) = client.get_dm_rooms(&user).find(|room| !left.gone(room)) {
         return Ok(Some(Chat::There(existing.room_id().to_string())));

@@ -1,12 +1,14 @@
 use crate::action::Pane;
 use crate::app::App;
 use crate::app::text_field::TextKind;
-use crate::app::text_field::tests::cases::{Case, RECOVERY, cases, info, lines, own_profile};
+use crate::app::text_field::tests::cases::{
+    Case, RECOVERY, cases, info, lines, new_popup, own_profile,
+};
 use crate::app::text_field::tests::{demo, draw_at, edit, press, screen, shell};
 use crate::devices::{KeysStage, SessionStage};
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers, ShellCommand};
 use crate::lineedit::LineEdit;
-use crate::manage::{OnTop, RoleChooser, SettingSubview};
+use crate::manage::{NewPopup, OnTop, RoleChooser, SettingSubview, Stage};
 use crate::matrix::RoomDetails;
 use crate::modal::{Modal, ReasonConfirmPopup, ReportForm};
 use crate::people::OwnProfilePopup;
@@ -145,6 +147,22 @@ fn an_empty_first_line_is_no_secret_however_it_is_pasted() {
         |_| "\r\n\n hunter2 \n",
         |what, _, there, _| {
             if there.as_deref() != Some(" hunter2 ") {
+                wrong.push((what.to_owned(), there));
+            }
+        },
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A password may be made of spaces, a recovery key not.
+#[test]
+fn a_password_of_spaces_is_pasted_the_same_by_the_terminal_and_by_the_buttons() {
+    let mut wrong = Vec::new();
+    into_secrets(
+        |_| "\r\n   \n",
+        |what, case, there, _| {
+            let given = if case.kind == RECOVERY { "" } else { "   " };
+            if there.as_deref() != Some(given) {
                 wrong.push((what.to_owned(), there));
             }
         },
@@ -425,7 +443,7 @@ fn a_secret_for_a_field_that_waits_goes_nowhere() {
 /// password goes into no other field, and is not told.
 #[test]
 fn a_secret_that_comes_late_goes_into_no_other_field() {
-    let mut wrong = Vec::new();
+    let (mut wrong, mut same) = (Vec::new(), 0);
     for asked in lines().filter(|case| matches!(case.kind, TextKind::Secret { .. })) {
         for (at, now) in cases().into_iter().enumerate() {
             let (mut app, _commands) = demo();
@@ -438,11 +456,13 @@ fn a_secret_that_comes_late_goes_into_no_other_field() {
             let [crate::app::OsRequest::ReadClipboard { id }] = requests.as_slice() else {
                 panic!("the clipboard was not asked for: {requests:?}");
             };
+            let opened = app.modal_gen;
             app.modal = None;
             (now.setup)(&mut app);
-            // (The same field, or the passphrase of the other file of keys.)
+            // As if it were the same window: what is there tells the fields apart.
+            app.modal_gen = opened;
             if app.current_paste_target() == wanted {
-                assert!(matches!(now.kind, TextKind::Secret { .. }), "{}", now.label);
+                same += 1;
                 continue;
             }
             app.on_clipboard_paste(*id, LATE.to_owned());
@@ -452,5 +472,63 @@ fn a_secret_that_comes_late_goes_into_no_other_field() {
             }
         }
     }
+    let secrets = |case: &Case| matches!(case.kind, TextKind::Secret { .. });
+    assert_eq!(same, lines().filter(secrets).count(), "each is only itself");
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Asks for the clipboard as the key bar's Paste does: the number of that request.
+fn asks_for_the_clipboard(app: &mut App) -> u64 {
+    app.set_platform(crate::platform::Platform::Browser);
+    app.set_key_bar(true);
+    shell(app, ShellCommand::Paste);
+    match app.take_os_requests().as_slice() {
+        [crate::app::OsRequest::ReadClipboard { id }] => *id,
+        requests => panic!("the clipboard was not asked for: {requests:?}"),
+    }
+}
+
+/// The pages for a room and for a space have the same fields in the same places, and one gets
+/// from one to the other without closing the window: what was asked for on one page goes into no
+/// field of another.
+#[test]
+fn a_paste_that_comes_late_goes_into_no_other_page_of_its_window() {
+    let pages = [
+        Stage::Direct,
+        Stage::Create,
+        Stage::CreateSpace,
+        Stage::Browse,
+        Stage::Invite,
+    ];
+    for asked in pages {
+        for now in pages {
+            let (mut app, _commands) = demo();
+            new_popup(&mut app, asked);
+            let id = asks_for_the_clipboard(&mut app);
+            let Some(Modal::New(popup)) = &mut app.modal else {
+                panic!("the window is gone");
+            };
+            popup.stage = now;
+            app.on_clipboard_paste(id, LATE.to_owned());
+            let went_in = app.text_focus().is_some_and(|f| f.text().contains(LATE));
+            assert_eq!(went_in, asked == now, "{asked:?}, then {now:?}");
+            if asked != now {
+                assert_eq!(leaked(&mut app), Vec::<&str>::new(), "{asked:?}, {now:?}");
+                let said = crate::app::tests::toast_text(&app);
+                assert_eq!(said, Some("Paste cancelled: another field is active"));
+            }
+        }
+    }
+}
+
+/// A window of the same kind that takes the place of the one that asked is another window.
+#[test]
+fn a_paste_that_comes_late_goes_into_no_window_opened_since() {
+    let (mut app, _commands) = demo();
+    app.open_modal(Modal::New(Box::new(NewPopup::new(Stage::Create))));
+    let id = asks_for_the_clipboard(&mut app);
+    app.open_modal(Modal::New(Box::new(NewPopup::new(Stage::Create))));
+    assert!(app.text_focus().is_some());
+    app.on_clipboard_paste(id, LATE.to_owned());
+    assert_eq!(leaked(&mut app), Vec::<&str>::new());
 }

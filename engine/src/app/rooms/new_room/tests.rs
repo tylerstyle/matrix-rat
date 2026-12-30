@@ -931,7 +931,7 @@ fn preview_and_knock_flow_and_pending_withdraw() {
     app.on_event(key(KeyCode::Esc));
     sent(&mut commands);
 
-    // The timeline's Withdraw pill asks there too (`super::again` has what answers it).
+    // The timeline's Withdraw pill asks there too (`crate::app::again` has what answers it).
     all_commands(&mut commands);
     app.perform(Action::WithdrawKnock);
     assert!(screen(&mut app, &mut terminal).contains("Enter again to withdraw"));

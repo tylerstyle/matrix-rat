@@ -7,14 +7,20 @@
 //! longer than everything else in the list.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use futures::StreamExt;
 use matrix_sdk::deserialized_responses::MemberEvent;
 use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
 use matrix_sdk::{Room, RoomState};
 
+use crate::rt;
+
 /// So many invitations are read at a time.
 const AT_ONCE: usize = 16;
+
+/// So long somebody who accepts an invitation waits for it to be readable (see [`readable`]).
+pub(super) const PATIENCE: Duration = Duration::from_secs(2);
 
 /// What an invitation says.
 pub(super) struct Invited {
@@ -47,6 +53,23 @@ pub(super) async fn read_one(room: &Room) -> Option<Invited> {
     };
     let by = us.event().sender().to_owned();
     Some(Invited { by, direct })
+}
+
+/// Waits until the invitation to `room` can be read, but no longer than `at_most`. There is nothing to
+/// wait for in a room we are not invited to.
+///
+/// The SDK has a room among the invitations a moment before it has saved what is in the one to this
+/// room. To join in between is to join as if nobody had invited: the keys to past messages are taken
+/// only from whoever did, and that is looked up once, before the join.
+pub(super) async fn readable(room: &Room, at_most: Duration) {
+    let read = async {
+        while room.state() == RoomState::Invited && read_one(room).await.is_none() {
+            rt::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    if rt::timeout(at_most, read).await.is_err() {
+        tracing::warn!("an invitation could not be read before it was accepted");
+    }
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
