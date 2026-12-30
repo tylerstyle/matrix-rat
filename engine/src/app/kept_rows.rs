@@ -128,7 +128,8 @@ impl Seat {
 
     /// Frames as long as the app asks for them, as both shells draw them. How many there were.
     fn frames(&mut self, after: &str) -> usize {
-        const MOST: usize = 10;
+        // (The browser prepares two new pictures in a frame, and the tests have up to 24.)
+        const MOST: usize = 20;
         for drawn in 0..MOST {
             if !self.app.take_dirty() {
                 return drawn;
