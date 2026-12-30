@@ -1,5 +1,5 @@
 ---
-source: engine/src/app/people/tests.rs
+source: engine/src/app/people/own_profile/tests.rs
 expression: "screen(&mut app, &mut terminal)"
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────────────────────────╮"
