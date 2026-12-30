@@ -264,6 +264,7 @@ pub(super) fn lay_out(
         colour_tries: if memo.is_cut_short() { colour_tries } else { 0 },
         memo,
         anchor: None,
+        just_drawn: false,
     }
 }
 

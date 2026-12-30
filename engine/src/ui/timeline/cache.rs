@@ -3,6 +3,9 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+#[cfg(any(test, feature = "fuzzing"))]
+use ratatui::text::Span;
+
 use super::lay::{EmoteView, Lay, PreviewView};
 use super::memo;
 use super::place::Anchor;
@@ -119,6 +122,8 @@ pub struct RowCache {
     pub(super) colour_tries: u8,
     /// What was at the bottom of the view when it was last drawn scrolled up.
     pub(super) anchor: Option<Anchor>,
+    /// Whether the last frame drew them, until [`outdated_by_drawing`] was asked after it.
+    pub(super) just_drawn: bool,
 }
 
 impl RowCache {
@@ -151,6 +156,7 @@ impl std::fmt::Debug for RowCache {
             .field("colour_tries", &self.colour_tries)
             .field("memo", &self.memo)
             .field("anchor", &self.anchor)
+            .field("just_drawn", &self.just_drawn)
             .finish_non_exhaustive()
     }
 }
@@ -179,6 +185,20 @@ pub(super) fn current_rows(app: &mut App, open: usize, width: usize) -> RowCache
         view.scroll = scroll;
     }
     cache
+}
+
+/// Whether the rows that the last frame drew are of before already. What is drawn asks for pictures, ends
+/// the pauses of those that failed, and drops what was not used for long: each may change what the rows
+/// are laid out from, after they were. Only another frame shows it then. Asked once after every frame.
+/// Rows that were not drawn in it ask for nothing: the next one may not draw them either, and so on.
+pub(crate) fn outdated_by_drawing(app: &mut App) -> bool {
+    let drawn = |cache: &mut RowCache| std::mem::take(&mut cache.just_drawn);
+    if !app.row_cache.as_mut().is_some_and(drawn) {
+        return false;
+    }
+    let room = app.open_index().and_then(|open| app.rooms.get(open));
+    room.zip(app.row_cache.as_ref())
+        .is_some_and(|(room, kept)| RowKey::now(app, room, kept.key.width) != kept.key)
 }
 
 /// Lays `room` out as `key` has it. What is right still among the rows of `previous` is kept.
@@ -233,11 +253,11 @@ pub(crate) fn outdated_row(app: &App) -> Option<usize> {
     }
     let fresh = lay_out(app, room, key, None);
     let (rows, now) = (&kept.rows, &fresh.rows);
-    // Code that was left without colours for lack of time may have them by now: only its place counts.
+    // Code that was left without colours for lack of time may have them by now. Nothing else may differ.
     let same = |row: usize| match (rows.get(row), now.get(row)) {
         (Some(old), Some(new)) => {
             let cut_short = kept.memo.cut_short(old.source) || fresh.memo.cut_short(new.source);
-            old == new || (cut_short && old.source == new.source)
+            old == new || (cut_short && without_colours(old) == without_colours(new))
         }
         (old, new) => old.is_none() && new.is_none(),
     };
@@ -245,6 +265,14 @@ pub(crate) fn outdated_row(app: &App) -> Option<usize> {
     (0..rows.len().max(now.len()))
         .find(|&row| !same(row))
         .or_else(|| (asks(kept) != asks(&fresh)).then_some(rows.len()))
+}
+
+/// `row` with what it says in one piece: colours divide a line of code, and change nothing else of it.
+#[cfg(any(test, feature = "fuzzing"))]
+fn without_colours(row: &Row) -> Row {
+    let mut plain = row.clone();
+    plain.line.spans = vec![Span::raw(row.line.to_string())];
+    plain
 }
 
 /// The rows that are kept, as a test compares them.
@@ -264,6 +292,7 @@ crate::app::fresh::fields!(RowCache {
     memo,
     colour_tries,
     anchor,
+    just_drawn,
 });
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -283,3 +312,6 @@ crate::app::fresh::fields!(RowKey {
     dates,
     big,
 });
+
+#[cfg(test)]
+mod tests;

@@ -60,7 +60,7 @@ the compiler says so.
 |---|---|
 | `app/inventory.rs` | every window has a way out by key and by tap and fits a phone, every action can be reached without `Ctrl`, `Alt` and `Esc` |
 | `app/random.rs` | random keys, clicks and sizes: nothing panics, every click target is on the screen, `Esc` leads home, no message is drawn as it was before |
-| `app/kept_rows.rs` | the rows of the messages, kept from frame to frame, are laid out again when a setting or anything else that they depend on changes |
+| `app/kept_rows.rs` | the rows of the messages, kept from frame to frame, are laid out again when a setting or anything else that they depend on changes; the frame for it comes by itself, and an app that nobody touches comes to rest |
 | `app/fresh.rs` | after a logout nothing of the session is left in the app |
 | `app/samples.rs` | one of every event that a worker can send, for the others in this table |
 | `app/tests.rs`, `modal/tests.rs` | nothing private in the `Debug` output |

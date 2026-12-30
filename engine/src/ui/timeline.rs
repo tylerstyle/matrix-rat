@@ -77,6 +77,7 @@ pub(crate) use cache::COLOUR_TRIES;
 pub use cache::RowCache;
 #[cfg(test)]
 pub(crate) use cache::kept_rows;
+pub(crate) use cache::outdated_by_drawing;
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) use cache::outdated_row;
 
@@ -140,6 +141,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
 
     // Kept for the next frame.
     cache.anchor = seen.anchor(&app.timeline, &app.rooms[open].messages);
+    cache.just_drawn = true;
     app.row_cache = Some(cache);
 }
 

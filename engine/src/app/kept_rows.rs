@@ -5,18 +5,23 @@
 //! that is missing there, or one whose number was not raised, leaves on the screen what was right
 //! before, until the next message comes. Each input is changed here in the way the app itself does it;
 //! the random runs (`app/random.rs`) look for the same after every step.
+//!
+//! A frame is drawn only when the app asks for one, as in the terminal and in the browser: rows that would
+//! be right in the next frame are wrong if there is none. And an app that nobody touches stops asking.
 
 use std::time::Duration;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::layout::Rect;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::samples::{self, Asked};
 use super::{App, random};
 use crate::config::LinkPreviews;
-use crate::images::testing::{decoded, kitty};
+use crate::images::testing::{decoded, kitty, remote_image};
 use crate::images::{Graphics, ImageStore};
+use crate::input::InputEvent;
 use crate::matrix::{
     EmoteCatalog, MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary,
 };
@@ -72,7 +77,7 @@ impl Seat {
             .position(|room| room.id == samples::ROOM);
         seat.app.show_room(open.unwrap());
         seat.tell_messages(|_| {});
-        seat.draw();
+        seat.frames("the room was opened");
         seat
     }
 
@@ -95,11 +100,25 @@ impl Seat {
         });
     }
 
+    /// The user changes a setting, with a key after which there is a frame.
+    fn set(&mut self, setting: Setting, delta: i8) {
+        self.app.change_setting(setting, delta);
+        self.app.mark_dirty();
+    }
+
     /// One frame, and what the run loop does after it.
     fn draw(&mut self) {
+        self.draw_with(|_| {});
+    }
+
+    /// One frame, in which `over` is drawn after everything else, and what the run loop does after it.
+    fn draw_with(&mut self, over: impl FnOnce(&mut App)) {
         let app = &mut self.app;
         self.terminal
-            .draw(|frame| crate::ui::draw(frame, app))
+            .draw(|frame| {
+                crate::ui::draw(frame, app);
+                over(app);
+            })
             .unwrap();
         self.app.after_draw();
         while let Ok(command) = self.commands.try_recv() {
@@ -107,17 +126,63 @@ impl Seat {
         }
     }
 
-    /// Draws until nothing is laid out again, and gives the rows as they were kept. None of them is out
-    /// of date then.
-    fn rows(&mut self, after: &str) -> Vec<String> {
-        for _ in 0..3 {
+    /// Frames as long as the app asks for them, as both shells draw them. How many there were.
+    fn frames(&mut self, after: &str) -> usize {
+        const MOST: usize = 10;
+        for drawn in 0..MOST {
+            if !self.app.take_dirty() {
+                return drawn;
+            }
             self.draw();
         }
+        panic!("after {after}, the app goes on asking for frames");
+    }
+
+    /// The rows when the app asks for no more frames. None of them is out of date then: one that nobody
+    /// asked for has the same.
+    fn rows(&mut self, after: &str) -> Vec<String> {
+        self.frames(after);
         let rows = crate::ui::kept_rows(&self.app);
+        self.draw();
+        assert!(
+            rows == crate::ui::kept_rows(&self.app),
+            "after {after}, rows are of before, and no frame is asked for"
+        );
         if let Some(row) = crate::ui::outdated_row(&self.app) {
             panic!("after {after}, row {row} is of before: {:?}", rows.get(row));
         }
         rows
+    }
+
+    /// The worker answers all that was asked for since its last answers: links, custom emoji, and
+    /// pictures, unless it says `why_not`. How many answers there were.
+    fn answer(&mut self, why_not: Option<&str>) -> usize {
+        let browser = self.app.platform().is_browser();
+        let mut answers = Vec::new();
+        for command in std::mem::take(&mut self.told) {
+            answers.push(match command {
+                MatrixCmd::FetchImage { key, .. } => MatrixEvent::Image {
+                    key,
+                    full: false,
+                    result: why_not.map_or_else(|| Ok(decoded(16, 16)), |why| Err(why.to_owned())),
+                },
+                MatrixCmd::LinkPreview { url } => MatrixEvent::LinkPreview {
+                    url,
+                    result: Some(page()),
+                },
+                MatrixCmd::FetchEmotePicture { url } if browser => emoji_file(&url),
+                MatrixCmd::FetchEmotePicture { url } => MatrixEvent::EmotePicture {
+                    url,
+                    result: Ok(decoded(16, 16)),
+                },
+                _ => continue,
+            });
+        }
+        let number = answers.len();
+        for answer in answers {
+            self.app.on_matrix(answer);
+        }
+        number
     }
 
     fn index(&self, id: &str) -> usize {
@@ -132,10 +197,9 @@ impl Seat {
 
 const TODAY: jiff::civil::Date = jiff::civil::date(2026, 12, 16);
 
-/// One of everything, and what only some rooms have: where an older room goes on, a message of today's,
-/// one of emoji alone.
-fn messages() -> Vec<Message> {
-    let of = |id: &str, body: &str| Message {
+/// One of today's messages.
+fn message(id: &str, body: &str) -> Message {
+    Message {
         id: id.to_owned(),
         item: Some(crate::model::ItemRef::Event(format!("${id}"))),
         sender: "greta".to_owned(),
@@ -145,13 +209,37 @@ fn messages() -> Vec<Message> {
         date: Some(TODAY),
         body: body.to_owned(),
         ..Message::default()
-    };
-    let mut created = of("g0", "greta created the room");
+    }
+}
+
+/// One of everything, and what only some rooms have: where an older room goes on, a message of today's,
+/// one of emoji alone.
+fn messages() -> Vec<Message> {
+    let mut created = message("g0", "greta created the room");
     created.kind = MsgKind::System;
     created.continues = true;
     let mut messages = sample::all();
-    messages.extend([created, of("g1", "Good morning"), of("g2", "🎉")]);
+    messages.extend([created, message("g1", "Good morning"), message("g2", "🎉")]);
     messages
+}
+
+/// What the homeserver says of a page.
+fn page() -> Raw {
+    Raw {
+        title: Some("The plan".to_owned()),
+        site: None,
+        description: Some("What the page says about itself.".to_owned()),
+    }
+}
+
+/// A custom emoji's picture as it comes to the browser.
+fn emoji_file(url: &str) -> MatrixEvent {
+    MatrixEvent::EmoteBytes {
+        url: url.to_owned(),
+        bytes: vec![1; 8],
+        mime: "image/png",
+        original: (64, 64),
+    }
 }
 
 type Step = fn(&mut Seat);
@@ -163,20 +251,16 @@ fn preview_arrives(seat: &mut Seat) {
     assert!(seat.asked(link));
     seat.app.on_matrix(MatrixEvent::LinkPreview {
         url: sample::LINK.to_owned(),
-        result: Some(Raw {
-            title: Some("The plan".to_owned()),
-            site: None,
-            description: Some("What the page says about itself.".to_owned()),
-        }),
+        result: Some(page()),
     });
 }
 
 /// Previews are off until they are switched on: in rooms that are not encrypted, as this one.
 fn previews_on(seat: &mut Seat) {
     assert_eq!(seat.app.link_previews, LinkPreviews::Off);
-    seat.app.change_setting(Setting::LinkPreviews, 1);
+    seat.set(Setting::LinkPreviews, 1);
     assert_eq!(seat.app.link_previews, LinkPreviews::Unencrypted);
-    seat.draw();
+    seat.frames("previews were switched on");
 }
 
 fn preview_shown(seat: &mut Seat) {
@@ -202,6 +286,8 @@ fn translated(seat: &mut Seat) {
     let done = NoteState::Done("Guten Morgen".to_owned());
     let notes = &mut seat.app.notes.notes;
     notes.set_from("$a1", NoteKind::Translation, done, made_from);
+    // As the end of the program that translates does.
+    seat.app.mark_dirty();
 }
 
 /// Each input of the rows: what it is, what goes before, and its change, after which they are others.
@@ -215,12 +301,15 @@ const CHANGES: &[(&str, Step, Step)] = &[
     }),
     ("a wider window", nothing, |seat| {
         seat.terminal = Terminal::new(TestBackend::new(150, 200)).unwrap();
+        seat.app.on_event(InputEvent::Resize(150, 200));
     }),
     ("another theme", nothing, |seat| {
-        seat.app.change_setting(Setting::Theme, 1);
+        seat.set(Setting::Theme, 1);
     }),
     ("a spoiler uncovered", nothing, |seat| {
         seat.app.timeline.selected = Some(seat.index("b2"));
+        // As the key that selects it does.
+        seat.app.mark_dirty();
     }),
     ("a picture that came", nothing, |seat| {
         picture_arrives(seat, Ok(decoded(400, 100)));
@@ -241,7 +330,7 @@ const CHANGES: &[(&str, Step, Step)] = &[
     ("previews switched off", preview_shown, |seat| {
         for _ in 0..LinkPreviews::ALL.len() {
             if seat.app.link_previews != LinkPreviews::Off {
-                seat.app.change_setting(Setting::LinkPreviews, 1);
+                seat.set(Setting::LinkPreviews, 1);
             }
         }
     }),
@@ -272,6 +361,8 @@ const CHANGES: &[(&str, Step, Step)] = &[
     ("a translation", nothing, translated),
     ("another language to translate into", translated, |seat| {
         seat.app.set_translate_language("fr");
+        // As the key that ends the field does.
+        seat.app.mark_dirty();
     }),
     ("the older room this one goes on from", nothing, |seat| {
         seat.tell_room(|room| room.lineage.predecessor = Some("!older:example.org".to_owned()));
@@ -290,25 +381,23 @@ const CHANGES: &[(&str, Step, Step)] = &[
             seat.app.on_tick();
         },
         |seat| {
-            seat.app.change_setting(Setting::DateStyle, 1);
+            seat.set(Setting::DateStyle, 1);
         },
     ),
-    (
-        "emoji drawn big, or not",
-        |seat| {
-            seat.app.set_text_sizing(true);
-        },
-        |seat| {
-            seat.app.change_setting(Setting::BigEmoji, 1);
-        },
-    ),
-    ("a terminal that draws larger text", nothing, |seat| {
-        seat.app.set_text_sizing(true);
+    ("emoji drawn big, or not", larger_text, |seat| {
+        seat.set(Setting::BigEmoji, 1)
     }),
+    ("a terminal that draws larger text", nothing, larger_text),
     ("no marks of who has read", nothing, |seat| {
-        seat.app.change_setting(Setting::ReadMarkers, 1);
+        seat.set(Setting::ReadMarkers, 1);
     }),
 ];
+
+/// The shell finds that out before the first frame.
+fn larger_text(seat: &mut Seat) {
+    seat.app.set_text_sizing(true);
+    seat.app.mark_dirty();
+}
 
 fn emoji_arrives(seat: &mut Seat, url: &str) {
     seat.app.on_matrix(MatrixEvent::EmotePicture {
@@ -337,7 +426,7 @@ fn whatever_the_rows_are_made_from_lays_them_out_again_when_it_changes() {
 fn a_room_that_becomes_a_chat_with_one_person_says_read_at_once() {
     let mut seat = Seat::new(Platform::Terminal, kitty());
     let says = |seat: &mut Seat, what: &str| {
-        seat.draw();
+        seat.frames(what);
         let screen = seat.terminal.backend().to_string();
         screen.contains(what)
     };
@@ -375,6 +464,115 @@ fn a_picture_that_waited_in_vain_for_another_download_is_asked_for_again() {
     }
 }
 
+/// The picture of a custom emoji that the page could not show has a pause, with its name in the messages.
+/// Something drawn over them, a list to choose emoji from, may end it before the tick finds it over.
+#[test]
+fn a_custom_emoji_whose_pause_ends_as_it_is_drawn_over_the_messages_is_among_them_at_once() {
+    let mut seat = Seat::new(Platform::Browser, Graphics::halfblocks());
+    seat.app.on_matrix(emoji_file(sample::BLOB));
+    let pictured = seat.rows("its picture came");
+    let (id, ..) = seat.app.images.emote_image(sample::BLOB).unwrap();
+    seat.app.on_browser_avatar_failed(id);
+    assert!(seat.rows("the page could not show it") != pictured);
+    seat.clock.pass(Duration::from_secs(1));
+    seat.draw_with(|app| {
+        let place = Rect::new(4, 2, 2, 1);
+        assert!(app.images.place_emote(sample::BLOB, place, false));
+    });
+    assert!(seat.rows("its pause ended over the messages") == pictured);
+}
+
+/// As much is in the stores as they hold, and the messages have some of it, the first to be dropped, and
+/// some that is not there yet: what a frame asks for takes the place of what is on the screen, which the
+/// next one asks for again.
+#[test]
+fn an_app_that_nobody_touches_comes_to_rest() {
+    /// The messages have the first ones that were kept, and these.
+    const NEW: std::ops::Range<usize> = 1000..1012;
+    let picture = |n: usize| format!("mxc://example.org/picture{n}");
+    let emoji = |n: usize| format!("mxc://example.org/emoji{n}");
+    let link = |n: usize| format!("https://example.org/{n}");
+    for (platform, graphics) in [
+        (Platform::Browser, Graphics::halfblocks()),
+        (Platform::Terminal, kitty()),
+    ] {
+        for why_not in [
+            None,
+            Some("not a picture"),
+            Some(crate::matrix::BUSY_DOWNLOAD),
+        ] {
+            let what = format!("{why_not:?} on {platform:?}");
+            let mut seat = Seat::new(platform, graphics);
+            previews_on(&mut seat);
+            for n in 0..256 {
+                let images = &mut seat.app.images;
+                images.begin_frame();
+                images.request(&remote_image(&picture(n), None));
+                images.on_loaded(&picture(n), false, Err("not a picture".to_owned()));
+                images.request_emote(&emoji(n));
+                if platform.is_browser() {
+                    images.on_emote_bytes(&emoji(n), vec![1; 8], "image/png", (64, 64));
+                } else {
+                    images.on_emote(&emoji(n), Ok(decoded(16, 16)));
+                }
+                if n < crate::previews::MAX_ENTRIES {
+                    seat.app.previews.request(&link(n));
+                    seat.app.previews.on_loaded(&link(n), Some(page()));
+                }
+            }
+            let of = |n: usize| {
+                let mut shows = message(&format!("picture{n}"), "cat.png");
+                shows.image = Some(remote_image(&picture(n), Some((16, 16))));
+                let mut says = message(&format!("text{n}"), &format!("See {} :cat:", link(n)));
+                says.html = Some(format!(
+                    "See <a href=\"{0}\">{0}</a> <img data-mx-emoticon src=\"{1}\" alt=\":cat:\">",
+                    link(n),
+                    emoji(n)
+                ));
+                [shows, says]
+            };
+            seat.terminal = Terminal::new(TestBackend::new(120, 300)).unwrap();
+            seat.tell_messages(|messages| *messages = NEW.chain(0..12).flat_map(of).collect());
+            seat.rows(&what);
+            let mut rounds = 0;
+            while seat.answer(why_not) > 0 {
+                seat.rows(&what);
+                rounds += 1;
+                assert!(rounds < 30, "{what}: one answer asks for the next");
+            }
+            assert!(rounds > 0, "{what}: nothing was asked for");
+
+            // Notices go in the first ten seconds.
+            let (mut frames, mut answers) = (0, 0);
+            for tick in 0..160 {
+                seat.clock.pass(Duration::from_millis(250));
+                seat.app.on_tick();
+                let drawn = seat.frames(&what);
+                answers += seat.answer(why_not);
+                if tick >= 40 {
+                    frames += drawn;
+                }
+            }
+            if why_not == Some(crate::matrix::BUSY_DOWNLOAD) {
+                // Each is asked for again after every pause of ten seconds, and only then.
+                assert!((24..=24 * 4).contains(&answers), "{what}: {answers}");
+            } else {
+                assert_eq!((frames, answers), (0, 0), "{what}");
+            }
+        }
+    }
+}
+
+/// The rows of before are still kept while there are no messages, and are not what is drawn.
+#[test]
+fn an_empty_room_comes_to_rest_too() {
+    let mut seat = Seat::new(Platform::Terminal, kitty());
+    seat.tell_messages(Vec::clear);
+    assert!(seat.frames("its messages went") > 0);
+    picture_arrives(&mut seat, Ok(decoded(400, 100)));
+    assert!(seat.frames("a picture came") > 0);
+}
+
 /// Also what the list above does not think of: every setting, and whatever a worker says.
 #[test]
 fn no_setting_and_nothing_a_worker_says_leaves_rows_of_before() {
@@ -386,7 +584,7 @@ fn no_setting_and_nothing_a_worker_says_leaves_rows_of_before() {
                 }
                 let mut seat = Seat::new(platform, graphics);
                 for delta in [1, 1, -1] {
-                    seat.app.change_setting(setting, delta);
+                    seat.set(setting, delta);
                     seat.rows(&format!("{setting:?} on {platform:?}"));
                 }
             }
