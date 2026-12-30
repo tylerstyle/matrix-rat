@@ -1689,9 +1689,15 @@ async fn the_stored_device_never_counts_as_another_device_of_the_account() {
             .is_none()
     );
     // The server lists it with the logins; the list of sessions does not.
-    let list = devices::list(&phone.client, &Door::default(), &mut Default::default())
-        .await
-        .unwrap();
+    let budget = Duration::from_secs(30);
+    let list = devices::list(
+        &phone.client,
+        &Door::default(),
+        &mut Default::default(),
+        budget,
+    )
+    .await
+    .unwrap();
     assert_eq!(list.sessions.len(), 1);
     assert!(list.sessions[0].current);
     // A second login counts everywhere.

@@ -1907,8 +1907,8 @@ async fn find_member_avatar(
         .1
 }
 
-/// How the person stands, and with which identity. Not known where the server would have to be asked
-/// while the write fence of `door` is up.
+/// How the person stands, and with which identity. Not known where the server would have to say it and
+/// does not, or is not asked, as the write fence of `door` is up.
 pub(super) async fn lookup_verify_status(
     client: &Client,
     door: &Door,
@@ -1918,8 +1918,8 @@ pub(super) async fn lookup_verify_status(
     let existing = match enc.get_user_identity(target).await {
         Ok(Some(identity)) => Some(identity),
         Ok(None) => match door.ask_for_identity(client, target, KEYS_TIMEOUT).await {
-            Err(Unsaid::Blocked(_)) => return (UserVerifyStatus::Unknown, None),
-            asked => asked.ok().flatten(),
+            Ok(asked) => asked,
+            Err(_) => return (UserVerifyStatus::Unknown, None),
         },
         Err(_) => return (UserVerifyStatus::Unknown, None),
     };

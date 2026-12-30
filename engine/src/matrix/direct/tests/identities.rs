@@ -1,6 +1,5 @@
 //! Who somebody is, asked right before the write fence goes up: the answer is not written down any
-//! more, as the stores are another page's then. Here it is an old answer each time, from before they
-//! had a new identity on a new device.
+//! more. Here it is an old one each time, from before they had a new identity on a new device.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -18,7 +17,7 @@ use crate::matrix::direct::{Blocked, Door, Unsaid};
 use crate::matrix::invite::tests as inviting;
 use crate::matrix::invite::{self, Doubt};
 use crate::matrix::spaces::fake::{ME, Reply, Request, Server};
-use crate::matrix::{UserVerifyStatus, devices, people, verify};
+use crate::matrix::{DevicesCmd, UserVerifyStatus, devices, matrix_event_channel, people, verify};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -164,8 +163,8 @@ async fn who_somebody_was_is_not_written_down_when_the_answer_comes_behind_the_w
     stage.knows(&["FIRST"]).await;
 }
 
-/// Another page has had the stores meanwhile, however short that was. Whoever misses the answer asks for
-/// a new one.
+/// Then nothing but the fence keeps the old answer out (`matrix::fence`). Whoever misses it asks for a
+/// new one.
 #[tokio::test]
 async fn an_answer_from_before_the_write_fence_is_not_written_down_after_it_either() {
     let in_between = [true, false];
@@ -237,6 +236,17 @@ async fn a_look_at_somebody_that_the_write_fence_cuts_short_says_that_it_is_not_
 }
 
 #[tokio::test]
+async fn nor_is_it_known_where_the_server_does_not_say_which_keys_somebody_has() {
+    let (_server, client, _room) = inviting::alice_in(vec![], None, move |request| {
+        let forbidden = json!({ "errcode": "M_FORBIDDEN", "error": "no" }).to_string();
+        asks_for(them(), request).then(|| Reply::Status(403, forbidden))
+    })
+    .await;
+    let seen = people::lookup_verify_status(&client, &Door::default(), them()).await;
+    assert_eq!(seen, (UserVerifyStatus::Unknown, None));
+}
+
+#[tokio::test]
 async fn whoever_is_invited_as_the_write_fence_goes_up_counts_as_unchecked() {
     let stage = Stage::who_met_them().await;
     let look = || invite::doubt(&stage.room, &stage.door, them().as_str());
@@ -256,10 +266,8 @@ async fn a_verification_that_the_write_fence_stops_says_that_another_tab_is_in_u
     assert_eq!(said.err().as_deref(), Some(why));
 }
 
-/// A session without keys is asked about once, and not again with each look. A question that was cut
-/// short was none.
-#[tokio::test]
-async fn a_session_whose_keys_the_write_fence_kept_away_is_asked_about_at_the_next_look() {
+/// Alice has another session, without keys, and a server that says so when there is a permit.
+async fn with_a_session_without_keys() -> Stage {
     let me = <&UserId>::try_from(ME).unwrap();
     let (way, begun) = (
         Arc::new(Semaphore::new(0)),
@@ -284,16 +292,24 @@ async fn a_session_whose_keys_the_write_fence_kept_away_is_asked_about_at_the_ne
     begun.store(true, Ordering::SeqCst);
     let fence = watch::Sender::new(false);
     let door = Door::behind(&fence);
-    let stage = Stage {
+    Stage {
         server,
         client,
         room,
         fence,
         door,
         way,
-    };
+    }
+}
+
+/// A session without keys is asked about once, and not again with each look. A question that was cut
+/// short was none.
+#[tokio::test]
+async fn a_session_whose_keys_the_write_fence_kept_away_is_asked_about_at_the_next_look() {
+    let me = <&UserId>::try_from(ME).unwrap();
+    let stage = with_a_session_without_keys().await;
     let (before, mut asked) = (stage.asked(me), HashSet::new());
-    let look = devices::list(&stage.client, &stage.door, &mut asked);
+    let look = devices::list(&stage.client, &stage.door, &mut asked, LIMIT);
     let list = stage.cut_short((me, before + 1), look).await;
     assert_eq!(
         list.unwrap().sessions.len(),
@@ -303,8 +319,48 @@ async fn a_session_whose_keys_the_write_fence_kept_away_is_asked_about_at_the_ne
     stage.fence.send_replace(false);
     stage.way.add_permits(10);
     for looks in ["at the next look", "no more after that"] {
-        let list = devices::list(&stage.client, &stage.door, &mut asked).await;
+        let list = devices::list(&stage.client, &stage.door, &mut asked, LIMIT).await;
         assert_eq!(list.unwrap().sessions.len(), 2);
         assert_eq!(stage.asked(me), before + 2, "{looks}");
     }
+}
+
+/// That nobody answers for the keys of one session does not take the whole list away.
+#[tokio::test]
+async fn the_sessions_are_there_in_time_also_if_nobody_answers_for_the_keys_of_one() {
+    let stage = with_a_session_without_keys().await;
+    let (budget, mut asked) = (Duration::from_secs(2), HashSet::new());
+    let look = devices::list(&stage.client, &stage.door, &mut asked, budget);
+    let list = tokio::time::timeout(budget, look).await;
+    let list = list.expect("not in the time that they are waited for");
+    assert_eq!(list.unwrap().sessions.len(), 2);
+    assert_eq!(asked.len(), 1, "it is not asked about again");
+}
+
+/// And not half a minute later.
+#[tokio::test]
+async fn the_sessions_are_looked_at_again_as_soon_as_the_write_fence_is_down() {
+    let stage = with_a_session_without_keys().await;
+    stage.way.add_permits(1);
+    stage.fence.send_replace(true);
+    let (events, _told) = matrix_event_channel();
+    let mut devices = devices::Devices::new(stage.client.clone(), events);
+    devices = devices.with_door(stage.door.clone());
+    let me = <&UserId>::try_from(ME).unwrap();
+    let before = stage.asked(me);
+    devices.handle(DevicesCmd::Watch(Some(1)));
+    let looks = || inviting::count(&stage.server, |request| request.path.ends_with("/devices"));
+    let is_quiet = async {
+        // (It looks a few times as it begins, as what it listens to is told for the first time.)
+        let mut seen = 0;
+        while seen == 0 || seen != looks() {
+            seen = looks();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, is_quiet).await.unwrap();
+    assert_eq!(stage.asked(me), before, "behind the fence");
+    stage.fence.send_replace(false);
+    let asked = tokio::time::timeout(Duration::from_secs(10), stage.is_asked(me, before + 1));
+    assert!(asked.await.is_ok(), "it waits for the clock");
 }

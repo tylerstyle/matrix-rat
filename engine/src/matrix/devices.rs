@@ -49,6 +49,7 @@ use super::recovery::{self, RecoveryKey, RecoveryOutcome};
 use super::requests;
 use super::{MatrixEvent, WorkerOptions};
 use crate::rt::{self, AbortHandle, JoinHandle, JoinSet};
+use crate::time::Instant;
 
 // ----- what the UI sees ---------------------------------------------------------------
 
@@ -988,11 +989,13 @@ async fn watch(
     let mut server = ServerBackup::Unknown;
     let mut upload = BackupUpload::Unknown;
     let mut fetch = true;
+    // What the last look could not ask for behind the write fence is asked for right after it.
+    let mut was_fenced = false;
     loop {
         if fetch {
             // Each look within its budget: one that is never answered would leave the
             // popup at "loading" for good (in the browser nothing else ends it).
-            let now = rt::timeout(budget, list(&client, &door, &mut asked))
+            let now = rt::timeout(budget, list(&client, &door, &mut asked, budget))
                 .await
                 .unwrap_or_else(|_| {
                     Err(format!(
@@ -1000,6 +1003,7 @@ async fn watch(
                         requests::TOO_SLOW
                     ))
                 });
+            was_fenced = door.is_fenced();
             if last_list.as_ref() != Some(&now) {
                 let _ = events.send(MatrixEvent::Devices(DevicesEvent::List {
                     watch: id,
@@ -1070,6 +1074,7 @@ async fn watch(
                     }
                 }
                 () = refresh.notified() => break true,
+                () = door.while_fenced(), if was_fenced => break true,
                 () = &mut poll => break true,
             }
         };
@@ -1085,11 +1090,15 @@ async fn watch(
 /// because the store had none: each is asked about once, so that a session that
 /// simply has no keys (a bot, a bridge, an old web login) costs one request, not one
 /// per look. A question that the write fence of `door` cut short was not asked.
+///
+/// The caller waits for `budget`. The list is there also where nobody answers for the keys in time.
 pub(super) async fn list(
     client: &Client,
     door: &Door,
     asked: &mut HashSet<OwnedDeviceId>,
+    budget: Duration,
 ) -> Result<SessionList, String> {
+    let began = Instant::now();
     let (Some(user_id), Some(own)) = (client.user_id(), client.device_id()) else {
         return Err("Not logged in".to_owned());
     };
@@ -1112,8 +1121,13 @@ pub(super) async fn list(
     if keyless.iter().any(|device| !asked.contains(device)) {
         // The store hears of a new device with a later sync; ask for the keys now, so
         // that a session is not shown as having none while they are on their way.
-        let told = door.ask_for_identity(client, user_id, requests::BOTH_TRIES);
-        let told = told.await;
+        let asks = || {
+            // (The other half of what is left is for the stores.)
+            let limit = budget.saturating_sub(began.elapsed()) / 2;
+            door.ask_for_identity(client, user_id, limit)
+        };
+        let told = door.unless_fenced(asks).await;
+        let told = told.unwrap_or_else(|blocked| Err(Unsaid::Blocked(blocked)));
         if let Err(unsaid) = &told {
             tracing::debug!(why = %unsaid.why(), "could not fetch our own keys");
         }
