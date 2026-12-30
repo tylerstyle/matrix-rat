@@ -15,6 +15,7 @@ use matrix_sdk_ui::timeline::{
     self, EventSendState, EventTimelineItem, RedactError, SendTarget, Timeline, TimelineEventItemId,
 };
 
+use super::to_send::Went;
 use super::{NOT_IN_THIS_ROOM, Timelines, is_joined};
 use crate::locks::lock_or_recover;
 use crate::matrix::outbox::Outbox;
@@ -90,6 +91,7 @@ impl Timelines {
             } => {
                 let cache = self.pinned_cache.clone();
                 let (outbox, left) = (self.outbox.clone(), self.left.clone());
+                let went = self.went.clone();
                 let rid = room_id.clone();
                 let clean_reason = reason
                     .as_deref()
@@ -106,7 +108,7 @@ impl Timelines {
                     if !is_on_its_way {
                         would_go(timeline.room(), &left, &outbox)?;
                     }
-                    delete(&timeline, &target, clean_reason.as_deref())
+                    delete(&timeline, &went, &target, clean_reason.as_deref())
                         .await
                         .sdk()?;
                     match item {
@@ -243,21 +245,35 @@ async fn our_reaction(
 }
 
 /// Deletes `target`. The app may know of a message in the send queue before the timeline does,
-/// which hears of it a moment later: that is waited for, as the user wants it gone.
+/// which hears of it a moment later: that is waited for, as the user wants it gone. And the app may
+/// call a message by its number there for a moment longer than the timeline does. That forgets it if
+/// what comes back from the server does not say it: then `went` knows which message it was.
 async fn delete(
     timeline: &Timeline,
+    went: &Went,
     target: &TimelineEventItemId,
     reason: Option<&str>,
 ) -> Result<(), timeline::Error> {
-    let done = timeline.redact(target, reason).await;
-    let is_ours = matches!(target, TimelineEventItemId::TransactionId(_));
-    let is_missing = |done: &Result<(), timeline::Error>| {
-        is_ours
-            && matches!(
-                done,
-                Err(timeline::Error::RedactError(RedactError::ItemNotFound(_)))
-            )
+    let TimelineEventItemId::TransactionId(number) = target else {
+        return timeline.redact(target, reason).await;
     };
+    let is_missing = |done: &Result<(), timeline::Error>| {
+        matches!(
+            done,
+            Err(timeline::Error::RedactError(RedactError::ItemNotFound(_)))
+        )
+    };
+    let goes = async || {
+        let done = timeline.redact(target, reason).await;
+        match went.sent_as(number) {
+            Some(sent) if is_missing(&done) => {
+                let sent = TimelineEventItemId::EventId(sent);
+                timeline.redact(&sent, reason).await
+            }
+            _ => done,
+        }
+    };
+    let done = goes().await;
     if !is_missing(&done) {
         return done;
     }
@@ -265,7 +281,7 @@ async fn delete(
     let (_, news) = timeline.subscribe().await;
     pin_mut!(news);
     loop {
-        let done = timeline.redact(target, reason).await;
+        let done = goes().await;
         if !is_missing(&done) || !matches!(rt::timeout_at(until, news.next()).await, Ok(Some(_))) {
             return done;
         }
