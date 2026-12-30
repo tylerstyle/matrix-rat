@@ -164,3 +164,49 @@ fn drafts_are_not_printed() {
     };
     assert_eq!(format!("{command:?}"), "ForgetDrafts(1 threads)");
 }
+
+/// A room of the list, as the worker reports it.
+pub(super) fn listed_room(id: &str, name: &str) -> crate::matrix::RoomSummary {
+    crate::matrix::RoomSummary {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        category: crate::matrix::RoomCategory::Room,
+        notifications: 0,
+        preview: None,
+        server_notifications: 0,
+        mention: false,
+        mentions: 0,
+        unread: false,
+        marked_unread: false,
+        avatar: None,
+        alias: None,
+        direct: false,
+        muted: false,
+        encrypted: true,
+        call_participants: 0,
+        lineage: Default::default(),
+    }
+}
+
+/// An app logged in to rooms A and B, with A open, whose worker's commands are kept.
+pub(super) fn logged_in_to_a_and_b() -> (
+    App,
+    tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixCmd>,
+) {
+    let (handle, commands) = crate::matrix::MatrixHandle::for_test();
+    let mut app = App::new_in_scheme(
+        &crate::config::Config::default(),
+        Box::new(crate::storage::MemStorage::default()),
+        Box::new(crate::probes::TestProbes::default()),
+        Some(handle),
+        crate::theme::ColorScheme::Dark,
+    );
+    app.on_matrix(crate::matrix::MatrixEvent::LoggedIn {
+        user_id: "@alice:x".to_owned(),
+    });
+    app.on_matrix(crate::matrix::MatrixEvent::Rooms(vec![
+        listed_room("!a:x", "Room A"),
+        listed_room("!b:x", "Room B"),
+    ]));
+    (app, commands)
+}
