@@ -60,6 +60,10 @@ disallowed-methods = [
     # Nor this: the SDK puts who somebody is, and which devices they have, in the place of what is
     # stored. That is given up behind the write fence too, in one place.
     { path = "matrix_sdk::encryption::Encryption::request_user_identity", reason = "writes who somebody is and which devices they have over what is stored, also behind the write fence; use `Door::ask_for_identity`" },
+    # Nor these: the SDK asks whether a room is encrypted as it opens the first timeline of one that it
+    # does not know, and writes the answer down. That is given up behind the write fence too.
+    { path = "matrix_sdk_ui::timeline::TimelineBuilder::build", reason = "asks whether a room is encrypted and writes the answer down, also behind the write fence; use `Door::open_timeline`" },
+    { path = "matrix_sdk_ui::timeline::RoomExt::timeline", reason = "asks whether a room is encrypted and writes the answer down, also behind the write fence; use `Door::open_timeline`" },
     # Nor these: a JPEG's decoder is told no limit for what it keeps besides the pixels (over
     # 1 GiB for a file of 50 KB); `images::decode_pixels` checks that before it decodes.
     { path = "image::DynamicImage::from_decoder", reason = "decodes a JPEG without a limit for its memory; use `images::decode_pixels`" },

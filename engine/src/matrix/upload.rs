@@ -1134,7 +1134,10 @@ mod tests {
             .await;
             let client = fake::client(&server).await;
             let room = client.get_room(<&RoomId>::try_from(ROOM).unwrap()).unwrap();
-            let timeline = room.timeline().await.unwrap();
+            let timeline = crate::matrix::direct::Door::default()
+                .open_timeline(&room, || room.timeline_builder())
+                .await
+                .unwrap();
             let photo = Prepared {
                 name: "photo.png".to_owned(),
                 bytes: vec![1, 2, 3],

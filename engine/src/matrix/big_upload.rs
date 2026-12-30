@@ -2662,7 +2662,12 @@ mod tests {
             .await;
             let client = fake::impatient_client(&server, Duration::from_secs(600)).await;
             let room = client.get_room(room_id!("!room:localhost")).unwrap();
-            let timeline = Arc::new(room.timeline().await.unwrap());
+            let timeline = Arc::new(
+                Door::default()
+                    .open_timeline(&room, || room.timeline_builder())
+                    .await
+                    .unwrap(),
+            );
             let asked = |what: &str| {
                 let requests = server.requests();
                 requests.iter().filter(|r| r.path.contains(what)).count()

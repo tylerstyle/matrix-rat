@@ -16,6 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::building::room_timeline;
 use super::{PAGE, is_joined};
 use crate::logsafe;
+use crate::matrix::direct::Door;
 use crate::matrix::{MatrixEvent, SdkResult, paging};
 use crate::rt;
 
@@ -43,6 +44,7 @@ pub(super) async fn note_read(
 /// timeline is open comes with it. A room for which the server does not answer `within` that time
 /// counts as one that could not be, and does not hold up the others.
 pub(super) async fn mark_rooms_read(
+    door: &Door,
     rooms: Vec<(Room, Option<Arc<Timeline>>)>,
     receipt: ReceiptType,
     flags: &UnreadFlags,
@@ -65,7 +67,7 @@ pub(super) async fn mark_rooms_read(
             )]
             let timeline = match open {
                 Some(timeline) => timeline,
-                None => Arc::new(room_timeline(&room).await?),
+                None => Arc::new(room_timeline(door, &room).await?),
             };
             mark_room_read(&timeline, receipt.clone(), flags, left, read_here).await
         };

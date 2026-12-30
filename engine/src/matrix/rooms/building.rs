@@ -18,8 +18,11 @@ use super::{
 };
 use crate::logsafe;
 use crate::matrix::answer::answer;
+use crate::matrix::direct::Door;
 use crate::matrix::{SdkResult, threads};
 use crate::rt::{self, JoinHandle};
+
+const NOT_OPENED: &str = "could not open the room's messages";
 
 impl Timelines {
     pub(super) fn spawn_standalone_build(
@@ -29,7 +32,7 @@ impl Timelines {
         thread: Option<String>,
         key: String,
     ) -> JoinHandle<()> {
-        let late_members = self.late_members.clone();
+        let (door, late_members) = (self.door.clone(), self.late_members.clone());
         let of_thread = thread.clone();
         rt::spawn(answer(
             "rooms::standalone_build",
@@ -43,7 +46,7 @@ impl Timelines {
                 Err(error) => OpenedTimeline::CachedFailed { key, error },
             },
             Err(anyhow!("timeline setup stopped unexpectedly")),
-            async move { build_timeline(&room, of_thread.as_deref(), &late_members).await },
+            async move { build_timeline(&door, &room, of_thread.as_deref(), &late_members).await },
         ))
     }
 
@@ -73,7 +76,11 @@ impl Timelines {
         }
         let room = self.room(room_id)?;
         let thread = self.thread.clone();
-        let timeline = build_timeline(&room, thread.as_deref(), &self.late_members).await?;
+        // The worker's loop waits here, and is needed while the write fence is up. (On the heap, as
+        // the build itself is.)
+        let building = build_timeline(&self.door, &room, thread.as_deref(), &self.late_members);
+        let timeline = self.door.unless_fenced(&room, Box::pin(building)).await;
+        let timeline = timeline.map_err(|blocked| anyhow!("{NOT_OPENED}: {blocked}"))??;
         self.cache_timeline(&room, room_id, thread.as_deref(), timeline.clone());
         Ok(timeline)
     }
@@ -206,16 +213,17 @@ impl Timelines {
 /// The room's list of members is looked at beside it: what is asked for the room next knows
 /// whether that is whole, and the first message need not wait for it.
 pub(super) async fn build_timeline(
+    door: &Door,
     room: &Room,
     thread: Option<&str>,
     late_members: &crate::matrix::late_members::LateMembers,
 ) -> Result<Arc<Timeline>> {
-    // (On the heap, as the build itself is: see `room_timeline`.)
+    // (On the heap, as the build itself is: see `Door::open_timeline`.)
     let compared = Box::pin(late_members.compare(room));
     let build = async {
         match thread {
-            Some(root) => threads::open(room, root).await,
-            None => room_timeline(room).await,
+            Some(root) => threads::open(door, room, root).await,
+            None => room_timeline(door, room).await,
         }
     };
     let ((), timeline) = tokio::join!(compared, build);
@@ -231,23 +239,18 @@ pub(super) async fn build_timeline(
 }
 
 /// The timeline of a room as the app shows it.
-pub(super) async fn room_timeline(room: &Room) -> Result<Timeline> {
-    let build = room
-        .timeline_builder()
-        .with_internal_id_prefix(crate::matrix::next_timeline_prefix())
-        .with_focus(TimelineFocus::Live {
-            // Replies in a thread are shown in the thread (see `threads`).
-            hide_threaded_events: true,
-        })
-        .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
-        .build();
-    // On the heap: the SDK's build is a future of some 13 KB, which every command that
-    // waits for a timeline would carry otherwise, in its own future and, in a build
-    // without optimisation, again on the stack for each place in `Timelines::handle`
-    // that waits (see `the_futures_of_handling_a_command_stay_small`).
-    Box::pin(build)
-        .await
-        .sdk_context("could not open the room's messages")
+pub(super) async fn room_timeline(door: &Door, room: &Room) -> Result<Timeline> {
+    let builder = || {
+        room.timeline_builder()
+            .with_internal_id_prefix(crate::matrix::next_timeline_prefix())
+            .with_focus(TimelineFocus::Live {
+                // Replies in a thread are shown in the thread (see `threads`).
+                hide_threaded_events: true,
+            })
+            .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
+    };
+    let opened = door.open_timeline(room, builder).await;
+    opened.sdk_context(NOT_OPENED)
 }
 
 #[cfg(test)]

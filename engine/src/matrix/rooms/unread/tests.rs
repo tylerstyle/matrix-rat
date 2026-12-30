@@ -1121,7 +1121,11 @@ async fn a_room_the_server_does_not_answer_for_does_not_keep_the_others_unread()
         client.get_room(id).unwrap()
     });
     // Opened before, with its message: opening it takes the SDK a while.
-    let shown = std::sync::Arc::new(super::room_timeline(&open).await.unwrap());
+    let shown = std::sync::Arc::new(
+        super::room_timeline(&crate::matrix::direct::Door::default(), &open)
+            .await
+            .unwrap(),
+    );
     let came = async {
         while shown.latest_event_id().await.is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1137,7 +1141,9 @@ async fn a_room_the_server_does_not_answer_for_does_not_keep_the_others_unread()
         super::UnreadFlags::start(events, left.clone()),
         Default::default(),
     );
+    let door = crate::matrix::direct::Door::default();
     let marking = super::mark_rooms_read(
+        &door,
         rooms,
         super::receipt_type(false),
         &flags,

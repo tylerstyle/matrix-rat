@@ -25,7 +25,8 @@
 //! What the user is told if it fails, and what a second try needs then, is in `tries`. Whether a room
 //! is encrypted has to be known before all that, and is asked behind the door, too (`encrypted`). So
 //! is who is in it, for whoever wants to know (`members`), and which identity somebody has
-//! (`identities`).
+//! (`identities`). Timelines are opened there for the same reason (`timelines`): the SDK asks the first
+//! of these by itself for that.
 //!
 //! The bytes of a big file in the browser go up beside the queue as well (`big_upload`), but not the
 //! message about them. They are not for anybody yet, so they only wait until the door
@@ -64,6 +65,7 @@ mod identities;
 mod members;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
+mod timelines;
 mod tries;
 
 pub(super) use encrypted::Unsaid;

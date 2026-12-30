@@ -14,6 +14,7 @@ use crate::matrix::agent::tests::{
     SAID, next, room_answering, room_saying, said, shown, text_event,
 };
 use crate::matrix::convert::Repeats;
+use crate::matrix::direct::Door;
 use crate::matrix::safety::IgnoredSet;
 
 /// A watched room is told when what its messages say changes, and not for every
@@ -26,7 +27,13 @@ async fn a_watched_room_is_told_again_only_when_a_message_changed() {
     let (_server, room) = room_saying(&[("$a", BOB, "hello")]).await;
     let (events, mut told) = crate::matrix::matrix_event_channel();
     let (ignore, ignored) = watch::channel(IgnoredSet::default());
-    let watching = tokio::spawn(watch_room(room, SAID.to_owned(), events, ignored));
+    let watching = tokio::spawn(watch_room(
+        Door::default(),
+        room,
+        SAID.to_owned(),
+        events,
+        ignored,
+    ));
     loop {
         match next(&mut told).await {
             AgentEvent::Watched { messages, .. } if !messages.is_empty() => {
@@ -220,6 +227,7 @@ async fn a_watched_room_whose_timeline_grew_is_followed_in_a_new_one() {
         pause: Duration::from_millis(50),
     };
     let watching = tokio::spawn(watch_room_keeping(
+        Door::default(),
         room.clone(),
         SAID.to_owned(),
         events,

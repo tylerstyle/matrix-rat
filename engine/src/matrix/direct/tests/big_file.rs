@@ -92,7 +92,12 @@ impl Stage {
         let server = fake::Server::answering(rooms, Box::new(answer)).await;
         let client = fake::impatient_client(&server, Duration::from_secs(10)).await;
         let room = client.get_room(room_id!("!room:localhost")).unwrap();
-        let timeline = Arc::new(room.timeline().await.unwrap());
+        let timeline = Arc::new(
+            Door::default()
+                .open_timeline(&room, || room.timeline_builder())
+                .await
+                .unwrap(),
+        );
         assert!(room.encryption_state().is_unknown());
         is_open.store(true, Ordering::SeqCst);
         let (events_tx, events) = matrix_event_channel();

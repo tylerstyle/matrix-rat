@@ -285,7 +285,7 @@ pub(super) async fn shown_in(
     room: Room,
     ids: &[&str],
 ) -> Vector<Arc<TimelineItem>> {
-    let timeline = open(&room).await.unwrap();
+    let timeline = open(&Door::default(), &room).await.unwrap();
     for _ in 0..500 {
         let items = timeline.items().await;
         let there = ids.iter().all(|id| {

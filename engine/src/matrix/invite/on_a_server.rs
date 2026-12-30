@@ -55,7 +55,9 @@ async fn room_with_a_past(owner: &Client) -> Room {
 /// of older messages only after `paginate_backwards` has returned, and a new one starts over.
 async fn opened(client: &Client, room_id: &RoomId) -> Timeline {
     let room = client.get_room(room_id).unwrap();
-    room.timeline().await.unwrap()
+    let door = Door::default();
+    let opened = door.open_timeline(&room, || room.timeline_builder()).await;
+    opened.unwrap()
 }
 
 /// The messages that can be read in it now.

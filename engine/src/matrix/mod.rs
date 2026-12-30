@@ -1510,7 +1510,8 @@ impl Worker {
             self.events.clone(),
             ignored.clone(),
             left.clone(),
-        );
+        )
+        .with_door(door.clone());
         let mut emote_mgr = emotes::EmoteManager::new(
             client.clone(),
             self.events.clone(),

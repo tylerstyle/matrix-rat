@@ -184,8 +184,13 @@ async fn each_built_timeline_gets_its_own_item_id_prefix() {
     let parsed = <&matrix_sdk::ruma::RoomId>::try_from(room_id).unwrap();
     let room = client.get_room(parsed).expect("synced room");
 
-    let first = crate::matrix::rooms::room_timeline(&room).await.unwrap();
-    let second = crate::matrix::rooms::room_timeline(&room).await.unwrap();
+    let first = crate::matrix::rooms::room_timeline(&crate::matrix::direct::Door::default(), &room)
+        .await
+        .unwrap();
+    let second =
+        crate::matrix::rooms::room_timeline(&crate::matrix::direct::Door::default(), &room)
+            .await
+            .unwrap();
     let first_ids: HashSet<String> = first
         .items()
         .await
@@ -208,4 +213,42 @@ async fn each_built_timeline_gets_its_own_item_id_prefix() {
         "ids collided across timelines: {first_ids:?} vs {second_ids:?}"
     );
     drop(server);
+}
+
+/// Of a room that was only just joined the SDK asks the server whether it is encrypted, and that waits
+/// for the end of the write fence. The worker's loop does not: the end of the session, say, has to get
+/// through to it. A room that is opened waits beside it.
+#[tokio::test]
+async fn the_loop_of_the_worker_waits_for_no_timeline_behind_the_write_fence() {
+    use crate::matrix::MatrixCmd;
+    use crate::matrix::direct::Door;
+    use crate::matrix::left::LeftRooms;
+    use crate::matrix::rooms::tests::timeline_where;
+    use crate::matrix::spaces::fake;
+
+    const LIMIT: Duration = Duration::from_secs(20);
+    let rooms = serde_json::json!({ "join": { "!r:localhost": fake::joined(false, vec![]) } });
+    let server = fake::Server::start(rooms).await;
+    let client = fake_client_with_cache(&server.url).await;
+    let (timelines, mut events) = timelines_of(client, &LeftRooms::default());
+    let fence = tokio::sync::watch::Sender::new(true);
+    let mut timelines = timelines.with_door(Door::behind(&fence));
+
+    let opened = tokio::time::timeout(LIMIT, timelines.timeline("!r:localhost")).await;
+    let why = opened.expect("it waits for the fence").err().unwrap();
+    let another = "could not open the room's messages: another tab is in use";
+    assert_eq!(why.to_string(), another);
+
+    let opens = MatrixCmd::OpenRoom {
+        room_id: "!r:localhost".to_owned(),
+        generation: 1,
+    };
+    let opens = tokio::time::timeout(LIMIT, timelines.handle_in_session(opens)).await;
+    opens.expect("the loop is held up");
+    let waits = tokio::time::timeout(Duration::from_millis(300), timelines.settle_open());
+    assert!(waits.await.is_err(), "it is open behind the fence");
+    fence.send_replace(false);
+    let opened = tokio::time::timeout(LIMIT, timelines.settle_open()).await;
+    opened.expect("it is not opened after the fence");
+    timeline_where(&mut events, "!r:localhost", 1, |_| true).await;
 }

@@ -2447,7 +2447,7 @@ async fn both_ways(
     let room = client.get_room(<&RoomId>::try_from(ROOM).unwrap()).unwrap();
     let own = user_id!("@alice:localhost");
     let ignored = std::collections::HashSet::new();
-    let timeline = super::open(&room).await.unwrap();
+    let timeline = super::open(&Door::default(), &room).await.unwrap();
     let (mut items, mut changes) = timeline.subscribe().await;
     // It begins with the newest few; the others were synced, too, and no server has more.
     for _ in 0..events.len() {
@@ -3534,7 +3534,7 @@ async fn archive_via_legacy_timeline(
     progress: &Progress<'_>,
     now: crate::archive::Stamp,
 ) -> Result<Archived> {
-    let timeline = open(room).await?;
+    let timeline = open(&Door::default(), room).await?;
     let since = span.since(u64::try_from(now.at.timestamp().as_millisecond()).unwrap_or(0));
     let (items, cut) = load(&timeline, ARCHIVE_EVENTS, progress, |items| match span {
         Span::Loaded => event_count(items) >= held,
@@ -4285,7 +4285,7 @@ async fn archive_option_a_matches_legacy_timeline_byte_for_byte() {
     // legacy path paginates to satisfy `held = 50`, and Option A's `Span::Loaded` must
     // then produce the exact same Markdown from `RoomEventCache` without touching the
     // server.
-    let open_tl = open(&alice_room)
+    let open_tl = open(&Door::default(), &alice_room)
         .await
         .expect("open live timeline to keep cache");
     let old_loaded_more = archive_via_legacy_timeline(
@@ -4946,7 +4946,7 @@ async fn bench_native_5k_archive() {
     alice.sync_once(SyncSettings::default()).await.unwrap();
     let room = alice.get_room(&room_id).unwrap();
     // As in a room that is open: somebody listens to its live timeline.
-    let open_timeline = open(&room).await.unwrap();
+    let open_timeline = open(&Door::default(), &room).await.unwrap();
     let (mut items, mut changes) = open_timeline.subscribe().await;
     let before = event_count(&items);
     let updates = Arc::new(AtomicUsize::new(0));
@@ -5982,4 +5982,22 @@ async fn panicked_archive_task_delivers_failure_reply() {
         }
         other => panic!("unexpected event: {other:?}"),
     }
+}
+
+/// The user can ask for the summary again, and is told why there is none.
+#[tokio::test]
+async fn a_summary_behind_the_write_fence_says_that_another_tab_is_in_use() {
+    use crate::matrix::rooms::tests::fake_client_with_cache;
+    use crate::matrix::spaces::fake;
+
+    let rooms = serde_json::json!({ "join": { "!r:localhost": fake::joined(false, vec![]) } });
+    let server = fake::Server::start(rooms).await;
+    let client = fake_client_with_cache(&server.url).await;
+    let room = client.get_room(matrix_sdk::ruma::room_id!("!r:localhost"));
+    let fence = watch::Sender::new(true);
+    let door = Door::behind(&fence);
+    let opened = tokio::time::timeout(Duration::from_secs(20), open(&door, &room.unwrap())).await;
+    let why = opened.expect("it waits for the fence").err().unwrap();
+    let another = "could not open the room's messages: another tab is in use";
+    assert_eq!(why.to_string(), another);
 }
