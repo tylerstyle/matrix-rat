@@ -248,6 +248,90 @@ fn what_goes_over_into_the_queue_is_never_missing() {
     }
 }
 
+/// The worker says of a send that it is over a moment after it told of its last file. By then it may
+/// have looked, and counted them. The question says what it said, or the user would have to read it
+/// once more.
+#[test]
+fn the_end_of_a_send_changes_nothing_once_its_files_are_counted() {
+    type Second = fn(&mut Stage, u64);
+    let goes: Second = |stage, send| stage.told_of(send, 1, None);
+    let is_refused: Second = |stage, send| stage.told_of(send, 1, Some("it cannot be read"));
+    let is_out: Second = |stage, send| {
+        let (at, taken) = (1, true);
+        let out = MatrixEvent::FileTakenOut { send, at, taken };
+        stage.app.on_matrix(out);
+    };
+    for asks in BOTH {
+        for (second, queued, lost) in [
+            (goes, Queued::Nothing, "nothing"),
+            (goes, Queued::Something(2), "2 messages"),
+            (is_refused, Queued::Nothing, "1 file"),
+            (is_refused, Queued::Something(1), "1 message and 1 file"),
+            (is_out, Queued::Something(1), "1 message"),
+        ] {
+            for stopped in [false, true] {
+                let mut stage = Stage::new(asks);
+                let send = stage.sends(vec![small("one.txt"), small("two.txt")], "look");
+                stage.asks(A, Queued::Nothing);
+                stage.told_of(send, 0, None);
+                second(&mut stage, send);
+                stage.app.on_tick();
+                stage.finds(queued);
+                assert_eq!(stage.lost(), lost, "{asks:?}, stopped: {stopped}");
+                if stopped {
+                    stage.app.on_matrix(MatrixEvent::FilesPartlySent {
+                        send,
+                        from: 2,
+                        reason: "stopped".to_owned(),
+                    });
+                } else {
+                    stage.all_sent(send);
+                }
+                assert_eq!(stage.lost(), lost, "{asks:?}, stopped: {stopped}");
+                stage.app.on_tick();
+                assert!(stage.asked().is_empty(), "there is nothing new to ask");
+            }
+        }
+    }
+}
+
+/// The session ends, or the worker crashes, and its last word names files of which it had not told:
+/// they are in the send queue, or may be.
+#[test]
+fn a_file_that_went_as_the_session_ended_is_never_missing() {
+    for asks in BOTH {
+        for (crashes, unsure, lost) in [
+            (false, false, "some messages"),
+            (false, true, "some messages"),
+            // (What was not sent comes back with the next worker.)
+            (true, false, "some messages and 1 file"),
+            (true, true, "some messages and 1 file"),
+        ] {
+            let mut stage = Stage::new(asks);
+            let send = stage.sends(vec![small("one.txt"), small("two.txt")], "");
+            stage.asks(A, Queued::Nothing);
+            if unsure {
+                stage.told_of(send, 0, None);
+                stage.app.on_tick();
+                stage.finds(Queued::Nothing);
+                assert_eq!(stage.lost(), "1 file", "{asks:?}");
+            }
+            if crashes {
+                stage.app.on_matrix(MatrixEvent::WorkerCrashing);
+            }
+            stage.app.on_matrix(match unsure {
+                true => MatrixEvent::FilesUnsure { send, from: 1 },
+                false => MatrixEvent::FilesPartlySent {
+                    send,
+                    from: 1,
+                    reason: "stopped".to_owned(),
+                },
+            });
+            assert_eq!(stage.lost(), lost, "{asks:?}, {crashes}, {unsure}");
+        }
+    }
+}
+
 /// The worker looked before the file went over, and answers after it. That answer does not know of
 /// the file.
 #[test]
