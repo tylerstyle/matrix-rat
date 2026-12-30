@@ -1,6 +1,14 @@
 use super::*;
 
-fn inline(id: u64, x: u16, y: u16, w: u16, h: u16, skip: u16, total: u16) -> PicturePlacement {
+pub(super) fn inline(
+    id: u64,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    skip: u16,
+    total: u16,
+) -> PicturePlacement {
     PicturePlacement {
         id,
         anim_id: None,
@@ -16,7 +24,7 @@ fn inline(id: u64, x: u16, y: u16, w: u16, h: u16, skip: u16, total: u16) -> Pic
     }
 }
 
-fn no_anim<'a>() -> AnimContext<'a> {
+pub(super) fn no_anim<'a>() -> AnimContext<'a> {
     static NO: fn(u64) -> bool = |_| false;
     AnimContext {
         allowed: false,
@@ -25,62 +33,7 @@ fn no_anim<'a>() -> AnimContext<'a> {
     }
 }
 
-#[test]
-fn band_rects_preserve_aspect_without_cropping_across_clips() {
-    let scale = BackingScale::new(9.0, 18.0, 2.0);
-    // 400x200 landscape bitmap in 20x10 cells (box 360x360 dev px at 2x).
-    // Fitted image inside 360x360: 360x180 centered vertically -> y0 = 90, y1 = 270.
-    let whole = picture_band_rects(400, 200, 20, 10, 0, 10, scale).unwrap();
-    assert!(whole.non_empty);
-    assert!(whole.canvas_w <= 400 && whole.canvas_h <= 200);
-    assert_eq!(
-        (whole.sx, whole.sy, whole.sw, whole.sh),
-        (0.0, 0.0, 400.0, 200.0)
-    );
-    let on_screen_aspect = (whole.dw / f64::from(whole.canvas_w) * 360.0)
-        / (whole.dh / f64::from(whole.canvas_h) * 360.0);
-    assert!((on_screen_aspect - 2.0).abs() < 0.05, "{on_screen_aspect}");
-
-    // Top-clipped (skip = 5, h = 5): visible band y in [180, 360], overlaps image [180, 270]
-    // -> bottom half of source bitmap (sy = 100, sh = 100), drawn at top of canvas (dy = 0).
-    let top_clipped = picture_band_rects(400, 200, 20, 5, 5, 10, scale).unwrap();
-    assert!(top_clipped.non_empty);
-    assert!(top_clipped.canvas_w <= 400 && top_clipped.canvas_h <= 200);
-    assert!((top_clipped.sy - 100.0).abs() < 1e-6, "{top_clipped:?}");
-    assert!((top_clipped.sh - 100.0).abs() < 1e-6, "{top_clipped:?}");
-    assert!((top_clipped.dy - 0.0).abs() < 1e-6, "{top_clipped:?}");
-    assert!((top_clipped.sw - 400.0).abs() < 1e-6, "{top_clipped:?}");
-
-    // Bottom-clipped (skip = 0, h = 5): visible band y in [0, 180], overlaps image [90, 180]
-    // -> top half of source bitmap (sy = 0, sh = 100), drawn at bottom half of canvas.
-    let bot_clipped = picture_band_rects(400, 200, 20, 5, 0, 10, scale).unwrap();
-    assert!(bot_clipped.non_empty);
-    assert!((bot_clipped.sy - 0.0).abs() < 1e-6, "{bot_clipped:?}");
-    assert!((bot_clipped.sh - 100.0).abs() < 1e-6, "{bot_clipped:?}");
-    assert!(bot_clipped.dy > 0.0, "{bot_clipped:?}");
-
-    // Both-clipped middle band (skip = 3, h = 4): visible band [108, 252], inside [90, 270].
-    let mid = picture_band_rects(400, 200, 20, 4, 3, 10, scale).unwrap();
-    assert!(mid.non_empty);
-    assert!((mid.sy - 20.0).abs() < 1e-6, "{mid:?}");
-    assert!((mid.sh - 160.0).abs() < 1e-6, "{mid:?}");
-    assert!((mid.dy - 0.0).abs() < 1e-6, "{mid:?}");
-    assert!((mid.dh - f64::from(mid.canvas_h)).abs() < 1e-6, "{mid:?}");
-
-    // Portrait 80x240 in 10x12 cells (180x432 dev px at 2x): never crops, never upscales backing.
-    let portrait = picture_band_rects(80, 240, 10, 12, 0, 12, scale).unwrap();
-    assert!(portrait.non_empty);
-    assert!(portrait.canvas_w <= 80 && portrait.canvas_h <= 240);
-    assert_eq!(
-        (portrait.sx, portrait.sy, portrait.sw, portrait.sh),
-        (0.0, 0.0, 80.0, 240.0)
-    );
-    let p_aspect = (portrait.dw / f64::from(portrait.canvas_w) * 180.0)
-        / (portrait.dh / f64::from(portrait.canvas_h) * 432.0);
-    assert!((p_aspect - (80.0 / 240.0)).abs() < 0.02, "{p_aspect}");
-}
-
-fn geometry(w: u16, h: u16) -> PictureGeometry {
+pub(super) fn geometry(w: u16, h: u16) -> PictureGeometry {
     PictureGeometry {
         x: 0,
         y: 0,
@@ -91,81 +44,11 @@ fn geometry(w: u16, h: u16) -> PictureGeometry {
     }
 }
 
-#[test]
-fn a_tiny_thumbnail_declared_large_gets_no_play_badge_and_does_not_panic() {
-    // The review's case: an 8x8 thumbnail whose event declares 1920x1080, placed in a
-    // 40x12 cell box. The backing canvas is capped at the bitmap (about 8x5), where the
-    // badge's minimum size is larger than its maximum.
-    let scale = BackingScale::new(9.0, 18.0, 2.0);
-    let rects = picture_band_rects(8, 8, 40, 12, 0, 12, scale).unwrap();
-    assert!(rects.canvas_w <= 8 && rects.canvas_h <= 8);
-    assert!(play_mark_visible(0, 40, 12, 12));
-    assert_eq!(play_badge(geometry(40, 12), scale, rects), None);
-    // Only the bottom two rows of a picture 160 pixels wide: a canvas 16 pixels high.
-    let band = picture_band_rects(160, 90, 40, 2, 10, 12, scale).unwrap();
-    assert!(band.canvas_h < 20);
-    assert!(play_mark_visible(10, 40, 2, 12));
-    assert_eq!(play_badge(geometry(40, 2), scale, band), None);
-}
-
-#[test]
-fn the_play_badge_fits_the_canvas_for_every_size_or_is_left_out() {
-    let sides = [1, 2, 7, 8, 16, 23, 24, 25, 39, 40, 64, 199, 200, 320, 1920];
-    for scale in [
-        BackingScale::new(9.0, 18.0, 2.0),
-        BackingScale::new(7.5, 15.0, 1.0),
-        BackingScale::new(10.0, 20.0, 3.0),
-    ] {
-        for src_w in sides {
-            for src_h in sides {
-                for (w, total) in [(6, 2), (6, 12), (40, 2), (40, 12), (80, 30)] {
-                    for h in 2..=total {
-                        let skip = total - h;
-                        let Some(rects) =
-                            picture_band_rects(src_w, src_h, w, h, skip, total, scale)
-                        else {
-                            continue;
-                        };
-                        let Some(b) = play_badge(geometry(w, h), scale, rects) else {
-                            continue;
-                        };
-                        let (cw, ch) = (f64::from(rects.canvas_w), f64::from(rects.canvas_h));
-                        assert!(b.w >= 14.0 && b.h >= 10.0, "{src_w}x{src_h} in {w}x{h}");
-                        let inside =
-                            |at: f64, len: f64, room: f64| at >= 0.0 && at + len <= room + 1e-9;
-                        assert!(inside(b.x, b.w, cw), "{src_w}x{src_h} in {w}x{h}");
-                        assert!(inside(b.y, b.h, ch), "{src_w}x{src_h} in {w}x{h}");
-                        assert!(b.radius >= 0.0 && b.radius <= b.h / 2.0);
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn an_ordinary_video_thumbnail_keeps_its_play_badge() {
-    let scale = BackingScale::new(9.0, 18.0, 2.0);
-    let rects = picture_band_rects(320, 180, 40, 12, 0, 12, scale).unwrap();
-    let badge = play_badge(geometry(40, 12), scale, rects).expect("a badge");
-    assert!(badge.w >= 14.0 && badge.h >= 10.0);
-    assert!(badge.y + badge.h <= f64::from(rects.canvas_h));
-}
-
-#[test]
-fn play_mark_visibility_checks_bottom_row_and_minimum_box() {
-    assert!(play_mark_visible(0, 6, 2, 2));
-    assert!(play_mark_visible(8, 10, 2, 10));
-    assert!(!play_mark_visible(0, 10, 8, 10)); // bottom clipped
-    assert!(!play_mark_visible(0, 5, 2, 2)); // too narrow
-    assert!(!play_mark_visible(0, 10, 1, 1)); // too short
-}
-
-struct FakeHost {
-    placements: Vec<PicturePlacement>,
-    sizes: HashMap<u64, (u32, u32)>,
-    failed: Vec<u64>,
-    succeeded: Vec<u64>,
+pub(super) struct FakeHost {
+    pub(super) placements: Vec<PicturePlacement>,
+    pub(super) sizes: HashMap<u64, (u32, u32)>,
+    pub(super) failed: Vec<u64>,
+    pub(super) succeeded: Vec<u64>,
 }
 
 impl PictureHost for FakeHost {
@@ -184,16 +67,16 @@ impl PictureHost for FakeHost {
 }
 
 #[derive(Clone)]
-struct FakeSlot {
+pub(super) struct FakeSlot {
     geom: PictureGeometry,
     backing: (u32, u32),
     still_id: u64,
 }
 
 #[derive(Default)]
-struct FakeOps {
-    creates: usize,
-    repaints: usize,
+pub(super) struct FakeOps {
+    pub(super) creates: usize,
+    pub(super) repaints: usize,
     geom_updates: usize,
     destroys: usize,
     fail_id: Option<u64>,
@@ -324,163 +207,6 @@ fn keyed_reconciliation_reuses_on_scroll_repaints_on_clip_and_destroys_on_failur
     assert_eq!(host.failed, vec![20]);
     assert_eq!(slots.len(), 0);
     assert!(!slots.contains_id(20));
-}
-
-#[test]
-fn viewer_zoomed_rects_handles_identity_zoom_pan_and_bounds() {
-    let scale = BackingScale::new(10.0, 20.0, 2.0);
-    // Box 20x10 cells -> 400x400 dev px. Image 4000x2000 (2:1).
-    let base = picture_band_rects(4000, 2000, 20, 10, 0, 10, scale).unwrap();
-    let ident = viewer_zoomed_rects(4000, 2000, 20, 10, scale, ViewerTransform::default()).unwrap();
-    assert_eq!(ident, base);
-
-    // 2x centered zoom: 1x fit is 400x200 in 400x400; 2x is 800x400 -> fills full 400x400
-    // box, cropping left/right quarters of source (sx=1000, sw=2000, sy=0, sh=2000).
-    let z2 = viewer_zoomed_rects(
-        4000,
-        2000,
-        20,
-        10,
-        scale,
-        ViewerTransform {
-            scale: 2.0,
-            pan_x_css: 0.0,
-            pan_y_css: 0.0,
-        },
-    )
-    .unwrap();
-    assert!(z2.non_empty);
-    assert_eq!((z2.canvas_w, z2.canvas_h), (400, 400));
-    assert!((z2.sx - 1000.0).abs() < 1e-6, "{z2:?}");
-    assert!((z2.sw - 2000.0).abs() < 1e-6, "{z2:?}");
-    assert!((z2.sy - 0.0).abs() < 1e-6, "{z2:?}");
-    assert!((z2.sh - 2000.0).abs() < 1e-6, "{z2:?}");
-    assert!((z2.dx - 0.0).abs() < 1e-6, "{z2:?}");
-    assert!((z2.dy - 0.0).abs() < 1e-6, "{z2:?}");
-    assert!((z2.dw - 400.0).abs() < 1e-6, "{z2:?}");
-    assert!((z2.dh - 400.0).abs() < 1e-6, "{z2:?}");
-
-    // 5x centered zoom: zoom_w = 2000, zoom_h = 1000 -> crops center 400/2000 = 800 src_w,
-    // 400/1000 = 800 src_h (sx=1600, sy=600, sw=800, sh=800).
-    let z5 = viewer_zoomed_rects(
-        4000,
-        2000,
-        20,
-        10,
-        scale,
-        ViewerTransform {
-            scale: 5.0,
-            pan_x_css: 0.0,
-            pan_y_css: 0.0,
-        },
-    )
-    .unwrap();
-    assert!((z5.sx - 1600.0).abs() < 1e-6, "{z5:?}");
-    assert!((z5.sy - 600.0).abs() < 1e-6, "{z5:?}");
-    assert!((z5.sw - 800.0).abs() < 1e-6, "{z5:?}");
-    assert!((z5.sh - 800.0).abs() < 1e-6, "{z5:?}");
-
-    // Panning right (+100 CSS px = +200 dev px) shifts image right, showing more of the left
-    // side (sx decreases by 200 / (0.1 * 5) = 400 -> sx=1200).
-    let panned = viewer_zoomed_rects(
-        4000,
-        2000,
-        20,
-        10,
-        scale,
-        ViewerTransform {
-            scale: 5.0,
-            pan_x_css: 100.0,
-            pan_y_css: -50.0,
-        },
-    )
-    .unwrap();
-    assert!((panned.sx - 1200.0).abs() < 1e-6, "{panned:?}");
-    assert!((panned.sy - 800.0).abs() < 1e-6, "{panned:?}");
-    assert!((panned.sw - 800.0).abs() < 1e-6, "{panned:?}");
-    assert!((panned.sh - 800.0).abs() < 1e-6, "{panned:?}");
-
-    // Wide 3:1 image (1200x400) inside a tall portrait phone box (1080x1920 dev px) keeps
-    // full device-pixel backing across zoom scales (never crushed by the short height axis
-    // and never reallocating backing dimensions as scale changes).
-    let phone = BackingScale::new(10.0, 20.0, 3.0);
-    let wide_15 = viewer_zoomed_rects(
-        1200,
-        400,
-        36,
-        32,
-        phone,
-        ViewerTransform {
-            scale: 1.5,
-            pan_x_css: 0.0,
-            pan_y_css: 0.0,
-        },
-    )
-    .unwrap();
-    let wide_30 = viewer_zoomed_rects(
-        1200,
-        400,
-        36,
-        32,
-        phone,
-        ViewerTransform {
-            scale: 3.0,
-            pan_x_css: 0.0,
-            pan_y_css: 0.0,
-        },
-    )
-    .unwrap();
-    assert_eq!((wide_15.canvas_w, wide_15.canvas_h), (1080, 1920));
-    assert_eq!((wide_30.canvas_w, wide_30.canvas_h), (1080, 1920));
-
-    // Transform change repaints ONLY viewer slot without touching inline slots.
-    let mut slots = PictureSlots::default();
-    let mut ops = FakeOps::default();
-    let mut host = FakeHost {
-        placements: vec![
-            inline(10, 0, 0, 10, 5, 0, 5),
-            PicturePlacement {
-                id: 99,
-                anim_id: None,
-                x: 1,
-                y: 1,
-                width: 20,
-                height: 10,
-                skip: 0,
-                total_rows: 10,
-                kind: PictureKind::Viewer,
-                plays: false,
-                gif_badge: false,
-            },
-        ],
-        sizes: HashMap::from([(10, (400, 300)), (99, (4000, 2000))]),
-        failed: Vec::new(),
-        succeeded: Vec::new(),
-    };
-    slots.sync_with_host(
-        &mut host,
-        (10.0, 20.0),
-        2.0,
-        1,
-        ViewerTransform::default(),
-        no_anim(),
-        &mut ops,
-    );
-    assert_eq!((ops.creates, ops.repaints), (2, 0));
-    slots.sync_with_host(
-        &mut host,
-        (10.0, 20.0),
-        2.0,
-        1,
-        ViewerTransform {
-            scale: 2.0,
-            pan_x_css: 0.0,
-            pan_y_css: 0.0,
-        },
-        no_anim(),
-        &mut ops,
-    );
-    assert_eq!((ops.creates, ops.repaints), (2, 1));
 }
 
 #[test]
@@ -1073,21 +799,4 @@ fn paused_placements_stay_pinned_and_avoid_evict_refetch_loop() {
             .count(),
         1
     );
-}
-
-#[test]
-fn dpr_watch_state_rearms_after_consumed_even_on_a_b_a_transition() {
-    let mut watch = DprWatchState::default();
-    assert!(watch.needs_arm(2.0));
-    watch.mark_armed(2.0);
-    assert!(!watch.needs_arm(2.0));
-    assert!(watch.needs_arm(1.0));
-
-    watch.on_fired();
-    assert!(watch.needs_arm(2.0));
-    watch.mark_armed(2.0);
-    assert!(!watch.needs_arm(2.0));
-
-    watch.clear();
-    assert!(watch.needs_arm(2.0));
 }
