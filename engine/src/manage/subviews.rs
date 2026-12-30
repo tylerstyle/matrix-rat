@@ -373,7 +373,8 @@ pub fn validate_permissions_draft(
     Ok(())
 }
 
-/// Interactive Room Settings subview opened from an [`InfoRow::Setting`].
+/// Interactive Room Settings subview opened from an
+/// [`InfoRow::Setting`](crate::manage::InfoRow::Setting).
 #[derive(Clone)]
 pub enum SettingSubview {
     JoinRule {

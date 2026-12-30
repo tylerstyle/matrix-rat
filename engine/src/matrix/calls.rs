@@ -210,7 +210,7 @@ impl Calls {
 
     /// Registers the session's `m.rtc.notification` listener.
     ///
-    /// Captures a [`matrix_sdk::client::WeakClient`] instead of a strong `Client` so the
+    /// Captures a `matrix_sdk::client::WeakClient` instead of a strong `Client` so the
     /// handler never forms a `Client -> handler -> Client` cycle, and returns an
     /// [`EventHandlerDropGuard`] so unwinding the session unregisters it automatically.
     pub(super) fn register_handler(&self) -> EventHandlerDropGuard {

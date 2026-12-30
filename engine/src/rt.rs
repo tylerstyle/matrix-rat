@@ -3,7 +3,7 @@
 //!
 //! On the terminal these are tokio's own items, re-exported or wrapped without a change of
 //! behaviour, so nothing changes there. The browser has no tokio runtime: there they are
-//! [`local`]'s, on `wasm_bindgen_futures::spawn_local` and gloo-timers (the glue at the end
+//! `local`'s, on `wasm_bindgen_futures::spawn_local` and gloo-timers (the glue at the end
 //! of this file), with a `JoinHandle` and a `JoinSet` of our own (`local` says why).
 //!
 //! Deadlines are `crate::time::Instant`, the crate's one clock: there is no second `Instant`
@@ -92,7 +92,7 @@ pub async fn yield_turn() {
     tokio::task::yield_now().await;
 }
 
-/// The browser's half: [`local`] on the page's one thread and gloo's timers.
+/// The browser's half: `local` on the page's one thread and gloo's timers.
 #[cfg(target_family = "wasm")]
 mod browser {
     use std::future::{Future, IntoFuture};

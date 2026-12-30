@@ -53,7 +53,7 @@ pub(super) async fn prepare_messages(
 /// Marks our messages still on their way as held up when something in the room could
 /// not be sent: a failure blocks the room's send queue (one the server refused) or
 /// stops it (one taken as passing), so nothing after it goes out until it is tried
-/// again or discarded. Done on the whole list after [`Reuse`](super::convert::Reuse):
+/// again or discarded. Done on the whole list after [`Reuse`](crate::matrix::convert::Reuse):
 /// whether a message is held depends on other items, and a message `Reuse` hands back
 /// unchanged must still follow them. Only what is loaded is seen.
 ///

@@ -46,7 +46,7 @@ pub enum SyncStatus {
     /// The server answers.
     Synced,
     /// It runs, and for longer than a long poll takes no answer has come
-    /// ([`sync_retry::PATIENCE`]).
+    /// ([`sync_retry::PATIENCE`](super::sync_retry::PATIENCE)).
     NoAnswer,
     Offline,
     Error(String),

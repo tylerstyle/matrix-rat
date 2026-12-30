@@ -47,7 +47,7 @@ size is the zoom for people who need one, so its upper end is generous.
   bytes to the page, the browser decodes them at the size that is shown (`createImageBitmap`), and a
   canvas over the grid's cells draws from that.
 - **The size is read from the file's header first,** by the `imagesize` crate, and a picture beyond the
-  limits (`DecodeLimits` in `engine/src/images.rs`) is refused before the browser decodes anything:
+  limits (`DecodeLimits` in `engine/src/images/limits.rs`) is refused before the browser decodes anything:
   `createImageBitmap` knows no limit of ours. A file whose size cannot be read is not given to it.
 - **HEIC** is decoded by Safari only. Elsewhere such a picture stays a file to save.
 - **A canvas never lies above a window.** A picture clears its cells, and at the end of each frame a

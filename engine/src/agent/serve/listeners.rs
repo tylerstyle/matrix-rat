@@ -161,8 +161,8 @@ impl Watch {
     }
 
     /// Hands what `news` makes to every listener that has room for it. One that has no
-    /// room has not been reading for [`Limits::backlog`] messages and is dropped: its
-    /// connection sees the channel close.
+    /// room has not been reading for [`Limits::backlog`](crate::agent::serve::Limits::backlog)
+    /// messages and is dropped: its connection sees the channel close.
     pub(super) fn tell_all(&mut self, news: impl Fn() -> News) {
         self.listeners
             .retain(|listener| match listener.try_send(news()) {

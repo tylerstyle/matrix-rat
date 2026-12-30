@@ -1032,7 +1032,7 @@ pub enum ColorScheme {
 }
 
 /// True when the user asked programs not to use colour: `NO_COLOR` set to anything but
-/// nothing (https://no-color.org).
+/// nothing (<https://no-color.org>).
 #[cfg(any(not(target_family = "wasm"), test))]
 pub fn no_color_wanted() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())

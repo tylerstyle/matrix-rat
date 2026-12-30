@@ -23,7 +23,7 @@ pub(in crate::app) enum LineTarget {
 /// Which text target is in focus, without what it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) enum Target {
-    /// The composer; `focused` as [`TextFocus::focused`].
+    /// The composer; `focused` as [`TextFocus::focused`](super::TextFocus::focused).
     Composer {
         focused: bool,
     },

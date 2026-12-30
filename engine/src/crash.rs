@@ -2,7 +2,7 @@
 //!
 //! Shared between the terminal binary and the browser shell:
 //! - [`BuildInfo::current`] exposes offline-safe build metadata emitted by `engine/build.rs`.
-//! - [`place`] strips home directories, usernames, `/build/source/`, `/nix/store/<hash>-`,
+//! - [`place()`] strips home directories, usernames, `/build/source/`, `/nix/store/<hash>-`,
 //!   Cargo registry indices, and git checkout prefixes from `Location::file()`.
 //! - [`CrashNote`] formats and strictly validates the allowlisted 8-line local crash note
 //!   (`<= 512` bytes write cap, `<= 1024` bytes read cap): never panic payloads, message

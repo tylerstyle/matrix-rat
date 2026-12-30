@@ -45,7 +45,8 @@ impl Timelines {
         self.settle_open().await;
     }
 
-    /// What the session loop has no arm for itself ([`super::home::Home::Timelines`]).
+    /// What the session loop has no arm for itself
+    /// ([`Home::Timelines`](crate::matrix::home::Home::Timelines)).
     pub async fn handle_in_session(&mut self, command: MatrixCmd) {
         #[expect(
             clippy::wildcard_enum_match_arm,

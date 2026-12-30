@@ -86,7 +86,7 @@ impl App {
     }
 
     /// What a logout also deletes: the stores set aside at earlier logins of the
-    /// account ([`MatrixEvent::EarlierStores`]), if any.
+    /// account ([`MatrixEvent::EarlierStores`](crate::matrix::MatrixEvent::EarlierStores)), if any.
     pub(crate) fn earlier_stores_lost(&self) -> Option<String> {
         match self.earlier_stores {
             0 => None,

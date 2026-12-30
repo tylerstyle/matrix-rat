@@ -108,7 +108,7 @@ fn existing_files_with_hook<'a>(
     (!paths.is_empty()).then_some(paths)
 }
 
-/// Pure syntactic pre-check for [`dropped_files`]: returns `true` only when `text` could
+/// Pure syntactic pre-check for [`dropped_files_with_hook`]: returns `true` only when `text` could
 /// possibly parse as one or more absolute / `~/` / `file:` paths, without touching the
 /// filesystem. Normal text pastes skip off-thread statting completely.
 pub fn looks_like_dropped_paths(text: &str) -> bool {
@@ -223,17 +223,19 @@ pub fn candidate_complete_dir(typed: &str) -> PathBuf {
     }
 }
 
-/// The files a paste stands for, if it consists of nothing but the paths of existing
-/// files: what a terminal types when files are dropped on it (one per line or
-/// separated by spaces, plain, quoted, backslash-escaped or as `file://` addresses).
-/// Anything else is text.
+/// [`dropped_files_with_hook`], without one.
 #[cfg(test)]
 pub fn dropped_files(text: &str) -> Option<Vec<PathBuf>> {
     dropped_files_with_hook(text, &|_| {})
 }
 
-/// [`dropped_files`], invoking `on_path` right before each path is statted on disk so a
-/// detached-thread runner knows which exact folder/mount is currently being touched.
+/// The files a paste stands for, if it consists of nothing but the paths of existing
+/// files: what a terminal types when files are dropped on it (one per line or
+/// separated by spaces, plain, quoted, backslash-escaped or as `file://` addresses).
+/// Anything else is text.
+///
+/// Invokes `on_path` right before each path is statted on disk, so that a runner on a detached
+/// thread knows which folder or mount is being touched.
 pub fn dropped_files_with_hook(text: &str, on_path: &dyn Fn(&Path)) -> Option<Vec<PathBuf>> {
     let text = text.trim();
     if text.is_empty() || text.len() > MAX_DROP_TEXT || text.contains('\0') {
@@ -250,15 +252,17 @@ pub fn dropped_files_with_hook(text: &str, on_path: &dyn Fn(&Path)) -> Option<Ve
 
 // ----- the /upload command -----------------------------------------------------------
 
-/// The files an `/upload` argument names: one path (which may contain spaces), or
-/// several written as a shell would take them. Relative paths count from the folder the
-/// app was started in.
+/// [`command_files_with_hook`], without one.
 #[cfg(test)]
 pub fn command_files(argument: &str) -> Result<Vec<Chosen>, String> {
     command_files_with_hook(argument, &|_| {})
 }
 
-/// [`command_files`], invoking `on_path` right before each path is checked on disk.
+/// The files an `/upload` argument names: one path (which may contain spaces), or
+/// several written as a shell would take them. Relative paths count from the folder the
+/// app was started in.
+///
+/// Invokes `on_path` right before each path is checked on disk.
 pub fn command_files_with_hook(
     argument: &str,
     on_path: &dyn Fn(&Path),

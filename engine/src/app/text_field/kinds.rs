@@ -7,8 +7,8 @@ use std::fmt;
 use zeroize::Zeroizing;
 
 /// The text target a shell's own text field mirrors: what it holds, where its caret
-/// is, and what it is for. From [`App::text_focus`]; compared with what the field shows
-/// after each event, so equal values mean nothing to write.
+/// is, and what it is for. From [`App::text_focus`](crate::app::App::text_focus); compared with
+/// what the field shows after each event, so equal values mean nothing to write.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TextFocus {
     pub(super) kind: TextKind,
@@ -62,13 +62,14 @@ impl TextFocus {
     }
 
     /// The label of the shell's submit button (Send, Log in, Next, …): what
-    /// [`ShellCommand::Submit`] does here.
+    /// [`ShellCommand::Submit`](crate::input::ShellCommand::Submit) does here.
     pub fn submit_label(&self) -> &'static str {
         self.submit
     }
 
-    /// Whether [`ShellCommand::Submit`] currently does something for this target. When
-    /// `false`, `mr.text_field=always`'s button is shown greyed out and ignores taps.
+    /// Whether [`ShellCommand::Submit`](crate::input::ShellCommand::Submit) currently does
+    /// something for this target. When `false`, `mr.text_field=always`'s button is shown greyed out
+    /// and ignores taps.
     pub fn submit_enabled(&self) -> bool {
         self.submit_enabled
     }
@@ -80,7 +81,8 @@ impl TextFocus {
 
     /// Whether the field takes what is typed. Not while the messages have the focus:
     /// the field shows the draft then, but a letter typed is not to reach the messages'
-    /// one-key actions; a tap on the field sends [`ShellCommand::FocusText`] first.
+    /// one-key actions; a tap on the field sends
+    /// [`ShellCommand::FocusText`](crate::input::ShellCommand::FocusText) first.
     pub fn focused(&self) -> bool {
         self.focused
     }

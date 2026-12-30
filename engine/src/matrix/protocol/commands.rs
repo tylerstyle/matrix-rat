@@ -400,7 +400,8 @@ pub enum MatrixCmd {
     /// around the send queue (`big_upload`). In a thread when it comes in an
     /// [`MatrixCmd::InThread`].
     BigUpload(BigUploadCmd),
-    /// The app has told the user what waited in earlier sessions ([`Waited`]).
+    /// The app has told the user what waited in earlier sessions
+    /// ([`Waited`](crate::matrix::waited::Waited)).
     WaitedTold,
     /// Whether something waits to be sent, before a logout, or before the room `room_id` is left:
     /// then only there and in the older versions that are left with it. Answered with

@@ -4,7 +4,7 @@
 //! matrix-sdk 0.21's own `rehydrate` is not used: it writes each key it finds over the
 //! one we have, without the comparison a key from the sync or an import goes through, so
 //! that a copy that starts later would take away messages this device could read
-//! (`dehydrated_sdk` shows it). Here the stored device is opened next to an [`OlmMachine`]
+//! (`dehydrated_sdk` shows it). Here the stored device is opened next to an `OlmMachine`
 //! that lives in memory and is gone afterwards; what it finds is compared with our store
 //! and only then saved ([`merged`]).
 //!

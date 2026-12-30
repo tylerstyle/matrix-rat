@@ -64,9 +64,10 @@ fn avatar_file_check(path: &std::path::Path, limit: Option<u64>) -> Result<(), S
     Ok(())
 }
 
-/// Checks a picked avatar (in the browser: bytes) as [`validate_avatar_path`] checks a
-/// typed path: a picture this app can read, by its content, within the server's limit.
-/// The file picker's `accept` and the type the file came with are no check.
+/// Checks a picked avatar (in the browser: bytes) as
+/// [`validate_avatar_path_with_hooks`] checks a typed path: a picture this app can read, by its
+/// content, within the server's limit. The file picker's `accept` and the type the file came with
+/// are no check.
 pub(crate) fn validate_avatar_source(
     source: &crate::files::Source,
     limit: Option<u64>,

@@ -57,11 +57,7 @@ pub(super) fn store_config_in(dir: &Path, passphrase: &str) -> matrix_sdk::Sqlit
 /// Said when the stores of a session do not open.
 const STORES_NOT_OPENED: &str = "could not open the local stores";
 
-/// For a saved session: uses the known URL and makes no network request, so the app
-/// starts from its local stores even when offline.
-///
-/// `back_pagination`: with the SDK's back-pagination queue (see
-/// [`crate::matrix::WorkerOptions::back_pagination`]), which cannot be added later.
+/// [`offline_client_tracked`], for a client that no slot has to know.
 #[cfg(test)]
 pub(in crate::matrix) async fn offline_client(
     paths: &Paths,
@@ -75,6 +71,12 @@ pub(in crate::matrix) async fn offline_client(
 }
 
 /// Opens the profile's stores ([`open_client`]), with its search index.
+///
+/// For a saved session: uses the known URL and makes no network request, so the app
+/// starts from its local stores even when offline.
+///
+/// `back_pagination`: with the SDK's back-pagination queue (see
+/// [`crate::matrix::WorkerOptions::back_pagination`]), which cannot be added later.
 pub(in crate::matrix) async fn offline_client_tracked(
     paths: &Paths,
     homeserver: &str,

@@ -101,7 +101,8 @@ pub struct MatrixHandle {
     /// `UnknownToken`, and shutdown cannot write to shared stores or `mr.session`.
     pub(super) fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
-    /// Whether the fence is up, for everyone who waits for it with an [`Unfenced`].
+    /// Whether the fence is up, for everyone who waits for it with an
+    /// [`Unfenced`](super::fence::Unfenced).
     pub(super) fence_is_up: tokio::sync::watch::Sender<bool>,
     #[cfg(not(target_family = "wasm"))]
     client_slot: ActiveClientSlot,
@@ -209,14 +210,14 @@ pub struct WorkerOptions {
     /// with `back_pagination`; changed at any time by [`MatrixCmd::SearchHistory`].
     pub search_history: bool,
     /// After login, find out whether to offer setting up recovery
-    /// ([`DevicesEvent::RecoveryHint`]): a request to the server, and a wait of up to two
-    /// minutes. Only where someone can see the offer.
+    /// ([`DevicesEvent::RecoveryHint`](super::devices::DevicesEvent::RecoveryHint)): a request to
+    /// the server, and a wait of up to two minutes. Only where someone can see the offer.
     pub recovery_hint: bool,
     /// Look after the device that catches messages while the account is logged out
     /// (`dehydrated`). Only the app: a daemon has no use for it, nor a way to ask.
     pub catch_messages: bool,
-    /// Bring back what waited to be sent when an earlier session ended ([`waited`]). Only the
-    /// app: a daemon has nobody to look at a draft, and leaves it to the app.
+    /// Bring back what waited to be sent when an earlier session ended ([`waited`](super::waited)).
+    /// Only the app: a daemon has nobody to look at a draft, and leaves it to the app.
     pub take_waited: bool,
     /// How long a running sync may go without an answer before it counts as stalled
     /// ([`SYNC_STALL`]; shorter in tests).
@@ -495,7 +496,7 @@ async fn supervise_spawned_worker(
     drop(events);
 }
 
-/// Waits until every answer owed on `events` was given ([`Owed`]).
+/// Waits until every answer owed on `events` was given ([`Owed`](super::Owed)).
 #[cfg(not(target_family = "wasm"))]
 pub(super) async fn until_answers_given(events: &crate::matrix::MatrixEventTx) {
     while events.answers_owed() > 0 {

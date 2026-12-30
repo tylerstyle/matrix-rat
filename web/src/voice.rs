@@ -156,7 +156,7 @@ pub enum ControlDecision {
     ReplyCancelled,
 }
 
-/// Decides how [`crate::voice_dom::VoiceRecorder`] handles `control` for `id`.
+/// Decides how `voice_dom::VoiceRecorder` handles `control` for `id`.
 pub fn classify_control(
     control: RecordControl,
     active: Option<ActiveTakeState>,
