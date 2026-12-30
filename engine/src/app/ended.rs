@@ -22,7 +22,8 @@ const TOLD_BY_THE_STORE: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub(crate) struct Ended {
-    /// By account, what no store has noted.
+    /// By account, what no store has noted, until the user could read of it
+    /// ([`App::notice_is_drawn`]).
     by_account: HashMap<String, Unsent>,
     /// The files that a send left behind, or several one right after the other, and the words on the
     /// status line that say so. A login screen that comes right then takes these away before anybody
@@ -49,7 +50,7 @@ impl Ended {
         self.by_account.get(account).copied().unwrap_or_default()
     }
 
-    /// It is told, or somebody else sees to it.
+    /// It was on the screen, or somebody else sees to it.
     pub(super) fn take(&mut self, account: &str) -> Unsent {
         self.by_account.remove(account).unwrap_or_default()
     }
@@ -133,7 +134,7 @@ impl App {
         let Some(me) = self.user_id.clone() else {
             return;
         };
-        let unsent = self.ended.take(&me);
+        let unsent = self.ended.of(&me);
         if !unsent.is_empty() {
             let waited = Waited {
                 unsent,

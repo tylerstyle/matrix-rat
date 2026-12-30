@@ -1,3 +1,4 @@
+mod late;
 mod once;
 
 use std::time::Duration;
@@ -53,6 +54,14 @@ fn records(app: &mut App, room: &str) {
     let long = Duration::from_secs(3);
     let voice = VoiceNote::from_bytes(b"OggS".to_vec(), long, vec![100, 1024]);
     app.attach.add_voice((room.to_owned(), None), voice, 4);
+}
+
+/// The profile cannot be opened any more. No store is asked to note anything then.
+fn is_blocked(app: &mut App) {
+    app.on_matrix(MatrixEvent::Blocked {
+        hold: crate::matrix::Hold::Keyring,
+        reason: "the keyring is locked".into(),
+    });
 }
 
 /// The server ends the session: for good, or until the user logs in again.
@@ -311,10 +320,7 @@ fn a_recording_counts_also_where_no_store_is_there_to_note_it() {
     let clock = GivenClock::start();
     let (mut app, mut commands) = logged_in();
     let _control = app.start_test_recording(Duration::from_secs(5));
-    app.on_matrix(MatrixEvent::Blocked {
-        hold: crate::matrix::Hold::Keyring,
-        reason: "the keyring is locked".into(),
-    });
+    is_blocked(&mut app);
     assert_eq!(to_note(&mut commands), []);
     logs_in(&mut app, ME);
     let words = "Still waiting when the session ended, and not sent: 1 voice message.";

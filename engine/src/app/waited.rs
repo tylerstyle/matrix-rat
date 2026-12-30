@@ -61,7 +61,7 @@ impl App {
     pub(super) fn on_waited(&mut self, mut waited: Waited) {
         // (With what it could not note.)
         if let Some(me) = &self.user_id {
-            waited.unsent.add(&self.ended.take(me));
+            waited.unsent.add(&self.ended.of(me));
         }
         self.waited.noted = true;
         if waited.is_empty() {
@@ -108,6 +108,10 @@ impl App {
         // (As it will be shown.)
         let text = crate::text::sanitize_line(&words);
         let until_read = !waited.unsent.is_empty();
+        // (What was said before and is still to be shown is a part of this.)
+        if let Some(before) = self.waited.said.take().filter(|said| !said.drawn) {
+            self.tell_later.retain(|other| *other != before.text);
+        }
         match until_read {
             false => self.show_toast(text.as_str()),
             true => self.tell_until_read(&text),
@@ -136,7 +140,13 @@ impl App {
             said.until_read = true;
             return;
         }
-        said.drawn |= there;
+        if there && !said.drawn {
+            said.drawn = true;
+            // Not before: a session that ends until then has it still to tell, with its own.
+            if let Some(me) = &self.user_id {
+                self.ended.take(me);
+            }
+        }
     }
 
     /// Every tick. Once the user could see it, no start says it again. (Is it not shown in this
