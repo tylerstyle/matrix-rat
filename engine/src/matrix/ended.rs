@@ -2,7 +2,6 @@
 //! can still have the last of its drafts written there ([`super::MatrixCmd::KeepDrafts`]), and how
 //! much else went with the session. From there the next one takes both ([`super::waited`]).
 
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use zeroize::Zeroizing;
@@ -40,14 +39,15 @@ impl Ended {
         self.session = Some((active.target.user_id.clone(), passphrase));
     }
 
-    /// Writes `drafts` of `user_id` into its store, and that so much else was `unsent`.
+    /// Writes `drafts` of `user_id` into its store, and that so much else was `unsent`. Not once it
+    /// is `fenced`: another page has the session then.
     pub(super) async fn keep(
         &self,
         paths: &Paths,
         user_id: &str,
         drafts: Vec<LastDraft>,
         unsent: &Unsent,
-        fence: &AtomicBool,
+        fenced: impl Fn() -> bool,
     ) -> Kept {
         /// A login may be waiting behind it.
         const AT_MOST: Duration = Duration::from_secs(8);
@@ -55,7 +55,7 @@ impl Ended {
         else {
             return Kept::default();
         };
-        if waited::fenced(fence) {
+        if fenced() {
             return Kept::default();
         }
         let mut kept = Kept::default();
@@ -63,13 +63,13 @@ impl Ended {
             let Some(store) = session::open_state_store(paths, passphrase).await? else {
                 return Ok(());
             };
-            let fenced = || waited::fenced(fence);
             let firsts = &self.firsts;
-            let written = drafts::last::put(&store, firsts, drafts, fenced, &mut kept.places).await;
+            let written =
+                drafts::last::put(&store, firsts, drafts, &fenced, &mut kept.places).await;
             // (A note is read from any old store: one that the app does not hear of would be told
             // twice.)
             let noted = match self.gives_drafts {
-                true => waited::note_unsent(&store, unsent, fenced).await,
+                true => waited::note_unsent(&store, unsent, &fenced).await,
                 false => Ok(false),
             };
             kept.noted = matches!(noted, Ok(true));
@@ -84,8 +84,11 @@ impl Ended {
         if let Some(why) = why {
             tracing::warn!(%why, "could not store the last of a session that has ended");
         }
-        if !self.gives_drafts || waited::fenced(fence) {
-            return Kept::default();
+        // (What is noted by now stays so, whoever has the session: kept by the app as well it would
+        // be told twice. If the limit came while it was written nobody knows, and the app keeps it:
+        // rather twice than never.)
+        if !self.gives_drafts || fenced() {
+            kept.places.clear();
         }
         kept
     }
@@ -93,6 +96,8 @@ impl Ended {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::matrix::{sqlite_store_config, test_folder};
 
@@ -120,12 +125,13 @@ mod tests {
                 text: text.to_owned(),
                 below_stored: false,
             };
-            let fence = AtomicBool::new(fenced);
             let unsent = Unsent {
                 files,
                 ..Unsent::default()
             };
-            let kept = ended.keep(&paths, user, vec![last], &unsent, &fence).await;
+            let kept = ended
+                .keep(&paths, user, vec![last], &unsent, || fenced)
+                .await;
             (kept.places.len(), kept.noted)
         };
         let mut ended = Ended::default();
@@ -166,6 +172,42 @@ mod tests {
             let (is_there, count) = stored().await;
             assert_eq!((is_there.as_str(), count), there, "{text}");
         }
+
+        // Another page may get the session at any moment, also right after the note was written: the
+        // app hears of it if it was, and only then.
+        ended.gives_drafts = true;
+        let mut heard = Vec::new();
+        loop {
+            let before = stored().await.1;
+            let looks = Cell::new(0);
+            let unsent = Unsent {
+                files: 1,
+                ..Unsent::default()
+            };
+            let fenced = || {
+                looks.set(looks.get() + 1);
+                looks.get() > heard.len()
+            };
+            let kept = ended.keep(&paths, ALICE, vec![], &unsent, fenced).await;
+            let count = stored().await.1 - before;
+            assert_eq!(
+                count,
+                usize::from(kept.noted),
+                "after {} looks",
+                heard.len()
+            );
+            assert!(kept.places.is_empty());
+            let was_fenced = looks.get() > heard.len();
+            heard.push(kept.noted);
+            if !was_fenced {
+                break;
+            }
+        }
+        assert_eq!(
+            heard,
+            [false, false, true, true],
+            "it was closed at each look"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

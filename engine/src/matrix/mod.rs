@@ -933,7 +933,8 @@ impl Worker {
                     drafts,
                     unsent,
                 } => {
-                    let kept = ended.keep(paths, &user_id, drafts, &unsent, fenced).await;
+                    let fence = || waited::fenced(fenced);
+                    let kept = ended.keep(paths, &user_id, drafts, &unsent, fence).await;
                     let ended::Kept { places, noted } = kept;
                     if places.is_empty() && !noted {
                         continue;
