@@ -17,7 +17,7 @@ use super::{Failed, STEPS, failed};
 use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::left::LeftRooms;
 use crate::matrix::requests;
-use crate::replaced::back_from;
+use crate::replaced::{Links, older_versions};
 use crate::rt;
 use crate::way_out::WayOut;
 
@@ -27,22 +27,18 @@ mod tests;
 /// The rooms that go along when `room` is left, the newest first.
 pub(in crate::matrix) fn older_rooms(room: &Room) -> Vec<Room> {
     let client = room.client();
-    let older = back_from(&room.room_id().to_owned(), |newer| {
-        replaced_by_it(&client.get_room(newer)?)
+    let joined = |id: &OwnedRoomId| {
+        let room = client.get_room(id);
+        room.filter(|room| room.state() == RoomState::Joined)
+    };
+    let older = older_versions(&room.room_id().to_owned(), |id| {
+        let room = joined(id)?;
+        Some(Links {
+            replaced: room.predecessor_room().map(|older| older.room_id),
+            goes_on_in: room.successor_room().map(|newer| newer.room_id),
+        })
     });
-    let older = older.iter().filter_map(|older| client.get_room(older));
-    older.collect()
-}
-
-/// The room that `newer` replaced, if both say so and we are in both.
-fn replaced_by_it(newer: &Room) -> Option<OwnedRoomId> {
-    let older = newer.predecessor_room()?.room_id;
-    let older = newer.client().get_room(&older)?;
-    let goes_on_in = older.successor_room()?.room_id;
-    let in_both = [newer, &older]
-        .iter()
-        .all(|room| room.state() == RoomState::Joined);
-    (in_both && goes_on_in == newer.room_id()).then(|| older.room_id().to_owned())
+    older.iter().filter_map(joined).collect()
 }
 
 /// What leaving a room needs of the session.

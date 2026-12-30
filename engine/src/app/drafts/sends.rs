@@ -108,7 +108,7 @@ impl Drafts {
     /// The text of the sends from `scope` that are out, which the store is to keep
     /// until the send queue holds them, in the order it was written (whatever sent it).
     /// `None` if none is out.
-    fn held_text(&self, scope: &Scope) -> Option<String> {
+    pub(super) fn held_text(&self, scope: &Scope) -> Option<String> {
         let mut held: Vec<&Handed> = self
             .handed
             .values()
@@ -251,7 +251,7 @@ impl App {
             return Back::Dropped;
         }
         // A room that was left meanwhile has no conversation for it to go back to.
-        if !self.rooms.iter().any(|room| room.id == scope.0) {
+        if !self.has_drafts_of(&scope.0) {
             return Back::Nowhere;
         }
         if self.draft_scope().as_ref() == Some(&scope) {

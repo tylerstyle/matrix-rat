@@ -33,6 +33,7 @@ impl App {
         scopes.extend(self.drafts.aside.keys().cloned());
         scopes.extend(self.attach.stashes().cloned());
         scopes.extend(self.drafts.told.iter().cloned());
+        scopes.extend(self.drafts.handed.values().map(|sent| sent.scope.clone()));
         if let Some((room, Some(_))) = &open {
             scopes.insert((room.clone(), None));
         }
@@ -42,9 +43,13 @@ impl App {
                 true => self.draft_text(&scope),
                 false => self.waiting_draft(&scope)?,
             };
-            // (Without one here, the store may have one that is still on its way.)
             let is_one = !text.trim().is_empty();
-            (is_one || self.drafts.told.contains(&scope)).then_some((scope, is_one))
+            // Without one here, the store may have one that is still on its way. But of a text that
+            // is with the worker the store has it from here, until the send queue does
+            // (`Drafts::to_store`): that is a message, which nobody is to count twice.
+            let knows =
+                self.drafts.told.contains(&scope) || self.drafts.held_text(&scope).is_some();
+            (is_one || knows).then_some((scope, is_one))
         });
         let refused = self.refused_drafts().into_iter();
         let refused = refused.map(|(scope, text)| (scope, !text.trim().is_empty()));

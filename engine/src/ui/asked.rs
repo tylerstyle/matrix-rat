@@ -47,7 +47,7 @@ pub(crate) fn question_words(app: &App) -> Option<String> {
                 popup.confirm_prompt(question, touch).map(keys)
             }
             (About::Row(question), Modal::RoomInfo(info)) => {
-                Some(keys(roominfo::confirm_prompt(info, question, None, touch)))
+                Some(keys(roominfo::confirm_prompt(info, question, touch)))
             }
             (About::Address(_), _) => Some(roominfo::short_confirm(touch).to_owned()),
             (About::LastAdmin { .. }, _) => Some(roominfo::last_admin(touch).to_owned()),

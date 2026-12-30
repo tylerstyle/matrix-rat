@@ -33,6 +33,7 @@ impl Timelines {
                 key,
                 shortcode,
             } => {
+                let on_its_way = self.beside.goes(&room_id);
                 let extra = shortcode
                     .as_deref()
                     .and_then(crate::matrix::emotes::reaction_shortcode);
@@ -54,6 +55,7 @@ impl Timelines {
                 let (outbox, left) = (self.outbox.clone(), self.left.clone());
                 let door = self.door.clone();
                 self.spawn(what, async move {
+                    let _on_its_way = on_its_way;
                     // (It is not given up halfway: the SDK would not put it back then.)
                     if ours == Some(false) {
                         door.check_live(timeline.room())
@@ -79,6 +81,7 @@ impl Timelines {
                 item,
                 reason,
             } => {
+                let on_its_way = self.beside.goes(&room_id);
                 let cache = self.pinned_cache.clone();
                 let (outbox, left) = (self.outbox.clone(), self.left.clone());
                 let rid = room_id.clone();
@@ -90,6 +93,7 @@ impl Timelines {
                     &room_id,
                     "Could not delete",
                     move |timeline| async move {
+                        let _on_its_way = on_its_way;
                         let target = item_id(&item)?;
                         // The deletion of what is at the server goes through the queue. (What never
                         // went is just taken out.)

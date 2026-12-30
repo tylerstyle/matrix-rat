@@ -329,6 +329,34 @@ fn an_invitation_and_a_request_to_join_are_given_up_without_a_word_of_it() {
     }
 }
 
+/// An invitation, or a request to join, is accepted while its window is open: what was said of the
+/// room just before, when the user was in it last, does not stand for it, and it is asked about at
+/// once.
+#[test]
+fn a_room_that_was_just_joined_is_asked_about_anew() {
+    let _clock = GivenClock::start();
+    for kind in [RoomKind::Invite, RoomKind::Knock] {
+        let (mut app, mut commands) = connected();
+        let room = open_room(&app);
+        let request = opens_info(&mut app, &mut commands);
+        answer(&mut app, request, Queued::Nothing, Vec::new());
+        app.modal = None;
+        let index = app.active;
+        app.rooms[index].kind = kind;
+        app.perform(Action::LeaveRoom);
+        assert!(asked(&mut commands).is_empty());
+        app.rooms[index].kind = RoomKind::Room;
+        app.open_pending_room();
+        let about: Vec<_> = asked(&mut commands)
+            .into_iter()
+            .map(|(_, room)| room)
+            .collect();
+        assert_eq!(about, [Some(room)], "{kind:?}");
+        let lost = app.leaving_loses();
+        assert_eq!(lost.as_deref(), Some("messages not sent yet may be lost"));
+    }
+}
+
 /// The keys are whole and in their place, whatever is lost, and the row that is pressed stays
 /// where it was as the words change.
 #[test]

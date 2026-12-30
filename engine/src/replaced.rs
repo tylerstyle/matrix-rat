@@ -147,6 +147,27 @@ pub fn superseded<'a>(
     out
 }
 
+/// What a room that the user is in says of the room it replaced, and of the one it continues in.
+pub struct Links<Id> {
+    pub replaced: Option<Id>,
+    pub goes_on_in: Option<Id>,
+}
+
+/// The older versions of the room `newest` that are left with it, the newest first: the user is in
+/// each of them, and each and the room after it name one another. `links`: what a room says, none
+/// of a room that the user is not in. The one that leaves the rooms and the one that says what is
+/// lost with them both ask this, so that they mean the same rooms.
+pub fn older_versions<Id: Clone + Eq + Hash>(
+    newest: &Id,
+    links: impl Fn(&Id) -> Option<Links<Id>>,
+) -> Vec<Id> {
+    back_from(newest, |newer| {
+        let older = links(newer)?.replaced?;
+        let goes_on_in = links(&older)?.goes_on_in?;
+        (goes_on_in == *newer).then_some(older)
+    })
+}
+
 /// Goes back from the room `newest` to the one `before` it, and so on, for what is left with it: to
 /// each room once, and not to more than [`OLDER`].
 pub fn back_from<Id: Clone + Eq + Hash>(
