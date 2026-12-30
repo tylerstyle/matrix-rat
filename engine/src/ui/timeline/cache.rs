@@ -1,10 +1,16 @@
-//! The rows of the open room are kept from frame to frame, with everything that they depend on.
+//! The rows of the open room are kept from frame to frame, with everything that they depend on: they are
+//! laid out again only when some of that changed, and then only the messages that it touches.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use super::lay::{EmoteView, Lay, PreviewView};
 use super::memo;
 use super::place::Anchor;
 use super::row::Row;
+use crate::app::App;
 use crate::config::LinkPreviews;
 use crate::dates::Dates;
+use crate::model::Room;
 use crate::ui::jumbo;
 
 /// Everything the rows depend on: they are laid out again when any of it changes.
@@ -34,6 +40,39 @@ pub(super) struct RowKey {
     pub(super) dates: Dates,
     /// Whether messages of a few emoji are drawn big: the setting, and what can.
     pub(super) big: jumbo::Support,
+}
+
+impl RowKey {
+    /// What the rows of `room` depend on, as it is now, in a pane of `width` columns.
+    fn now(app: &App, room: &Room, width: usize) -> Self {
+        // The people themselves, not how many: one may take another's place.
+        let mut ignored = DefaultHasher::new();
+        app.ignored_users.hash(&mut ignored);
+        Self {
+            room: room.id.clone(),
+            messages: app.timeline_rev,
+            width,
+            theme: app.theme_rev.to_string(),
+            // Spoilers are uncovered while their message is selected.
+            revealed: app
+                .timeline
+                .selected
+                .filter(|i| room.messages.get(*i).is_some_and(|m| m.has_spoiler())),
+            images: app.images.layout_rev,
+            previews: (
+                app.previews.rev,
+                app.link_previews,
+                room.encrypted,
+                ignored.finish(),
+            ),
+            emotes: app.emotes.rev,
+            emote_pictures: app.images.emote_rev(),
+            notes: app.notes().rev,
+            way_back: room.lineage.predecessor.is_some(),
+            dates: app.dates(),
+            big: jumbo::Support::of(app),
+        }
+    }
 }
 
 /// Hand-written: the room's id and the theme's name stay out of logs.
@@ -109,6 +148,66 @@ impl std::fmt::Debug for RowCache {
             .field("anchor", &self.anchor)
             .finish_non_exhaustive()
     }
+}
+
+/// The rows of the room at `open`, `width` columns wide: those of the last frame, with what changed since
+/// laid out again. They are taken out of the app: who draws them puts them back into `App::row_cache`.
+pub(super) fn current_rows(app: &mut App, open: usize, width: usize) -> RowCache {
+    let room = &app.rooms[open];
+    let key = RowKey::now(app, room, width);
+    let mut previous = app.row_cache.take();
+    if let Some(cache) = previous.take_if(|cache| cache.key == key) {
+        return cache;
+    }
+    let anchor = previous
+        .as_mut()
+        .filter(|old| old.key.room == key.room)
+        .and_then(|old| old.anchor.take());
+    let view = PreviewView {
+        store: &app.previews,
+        mode: app.link_previews,
+        encrypted: room.encrypted,
+        ignored: &app.ignored_users,
+    };
+    let emote_view = EmoteView {
+        catalog: &app.emotes.catalog,
+        ignored: &app.ignored_users,
+    };
+    let lay = Lay::new(
+        width,
+        &app.theme,
+        key.revealed,
+        &app.images,
+        Some(&view),
+        &emote_view,
+    )
+    .with_dates(key.dates)
+    .with_big(key.big);
+    // Transcripts and translations go under their messages.
+    let notes = memo::NoteView {
+        notes: app.notes(),
+        current: &|message, kind, note| app.note_current(message, kind, note),
+    };
+    // Only the messages that changed are laid out again (see `memo`).
+    let cache = memo::lay_out(
+        room,
+        &lay,
+        &notes,
+        app.theme_rev,
+        app.read_markers,
+        key,
+        previous,
+    );
+    // Reading older messages (or paging forwards in a detached view): keep the
+    // same bottom row on screen when messages arrive below or change height.
+    let view = &mut app.timeline;
+    if let Some(anchor) = anchor
+        && (view.scroll > 0 || view.detached)
+        && let Some(scroll) = anchor.hold(&cache.rows, &room.messages, view.scroll)
+    {
+        view.scroll = scroll;
+    }
+    cache
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

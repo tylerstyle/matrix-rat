@@ -44,11 +44,7 @@ mod row;
 mod sound;
 mod title;
 
-use std::hash::{DefaultHasher, Hash, Hasher};
-
-use cache::RowKey;
 use corners::corner_pills;
-use lay::{EmoteView, Lay, PreviewView};
 use place::{Anchor, place_view};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -59,7 +55,6 @@ use row::INDENT;
 use sound::sound_row;
 
 use super::hit::HitId;
-use super::jumbo;
 use crate::app::App;
 use crate::images::EMOTE_CELLS;
 use crate::model::SendState;
@@ -99,91 +94,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
 
     // The last column is kept free for the scrollbar.
     let content = Rect::new(inner.x, inner.y, inner.width - 1, inner.height);
-    // Spoilers are uncovered while their message is selected.
-    let revealed = app
-        .timeline
-        .selected
-        .filter(|i| room.messages.get(*i).is_some_and(|m| m.has_spoiler()));
-    let key = RowKey {
-        room: room.id.clone(),
-        messages: app.timeline_rev,
-        width: content.width as usize,
-        theme: app.theme_rev.to_string(),
-        revealed,
-        images: app.images.layout_rev,
-        previews: (
-            app.previews.rev,
-            app.link_previews,
-            room.encrypted,
-            // The people themselves, not how many: one may take another's place.
-            {
-                let mut hasher = DefaultHasher::new();
-                app.ignored_users.hash(&mut hasher);
-                hasher.finish()
-            },
-        ),
-        emotes: app.emotes.rev,
-        emote_pictures: app.images.emote_rev(),
-        notes: app.notes().rev,
-        way_back: room.lineage.predecessor.is_some(),
-        dates: app.dates(),
-        big: jumbo::Support::of(app),
-    };
-    let previous = app.row_cache.take();
-    let mut cache = match previous {
-        Some(cache) if cache.key == key => cache,
-        mut previous => {
-            let anchor = previous
-                .as_mut()
-                .filter(|old| old.key.room == key.room)
-                .and_then(|old| old.anchor.take());
-            let view = PreviewView {
-                store: &app.previews,
-                mode: app.link_previews,
-                encrypted: room.encrypted,
-                ignored: &app.ignored_users,
-            };
-            let emote_view = EmoteView {
-                catalog: &app.emotes.catalog,
-                ignored: &app.ignored_users,
-            };
-            let lay = Lay::new(
-                content.width as usize,
-                theme,
-                revealed,
-                &app.images,
-                Some(&view),
-                &emote_view,
-            )
-            .with_dates(key.dates)
-            .with_big(key.big);
-            // Transcripts and translations go under their messages.
-            let notes = memo::NoteView {
-                notes: app.notes(),
-                current: &|message, kind, note| app.note_current(message, kind, note),
-            };
-            // Only the messages that changed are laid out again (see `memo`).
-            let cache = memo::lay_out(
-                room,
-                &lay,
-                &notes,
-                app.theme_rev,
-                app.read_markers,
-                key,
-                previous,
-            );
-            // Reading older messages (or paging forwards in a detached view): keep the
-            // same bottom row on screen when messages arrive below or change height.
-            let view = &mut app.timeline;
-            if let Some(anchor) = anchor
-                && (view.scroll > 0 || view.detached)
-                && let Some(scroll) = anchor.hold(&cache.rows, &room.messages, view.scroll)
-            {
-                view.scroll = scroll;
-            }
-            cache
-        }
-    };
+    let mut cache = cache::current_rows(app, open, content.width.into());
+    let room = &app.rooms[open];
+    let theme = &app.theme;
     let rows = &cache.rows;
     // The sound that loads or plays, where it is in this room: rows of its message look
     // different meanwhile, without being laid out again.
