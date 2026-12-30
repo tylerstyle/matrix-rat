@@ -53,6 +53,9 @@ Send nothing to `matrix-rust-sdk` that an AI wrote ([DECISIONS.md](DECISIONS.md#
 | `late_members.rs` | Somebody who has just joined cannot read what is written next, on a server that tells of them in the timeline only. | the SDK takes member changes from the timeline |
 | `late_devices.rs` | What waited during an outage goes out before new devices are known, and these can never read it. | the SDK asks after an outage by itself, with a time limit |
 | `direct/members.rs` | A page of the browser app that has given its stores to another page still writes an old list of members into them. | the SDK's stores know a write fence |
+| `direct/identities.rs` | The same for who somebody is and which devices they have. | the same |
+| `late_devices.rs`, `CryptoHandle::ask_for_devices` | The same for the devices of the people in a room, which are asked for after an outage. | the same |
+| `direct/timelines.rs` | The same for whether a room is encrypted. The SDK asks for that by itself when it opens the first timeline of a room that was only just joined. | the same |
 | `names.rs` | Rooms are called "2 people", or after somebody who is no longer invited. | the SDK works the name out again when the members are loaded, and when one changes in the timeline |
 | `still_joined.rs` | A room that was just joined looks like an invitation, also after a restart. | a late answer no longer wins over a join |
 | `left.rs` | A room that was left comes back into the list. | an answer that was late, or names the room once more, no longer brings it back |
@@ -111,6 +114,8 @@ Send nothing to `matrix-rust-sdk` that an AI wrote ([DECISIONS.md](DECISIONS.md#
 | `Room::display_name`: it can overwrite the name that the sync has just stored | `matrix::room_display_name` |
 | `Room::leave` | `manage::leaving`, which decides on the older rooms that go along |
 | Whatever loads the members of a room: `members`, `get_member` and others | `Door::load_members`, or `Door::anew_after_the_fence` |
+| Asking for somebody's identity: `request_user_identity` | `Door::ask_for_identity`, or `Door::ask_for_identity_whenever` where the answer is missed as long as it is not there |
+| Opening a timeline: `TimelineBuilder::build`, `RoomExt::timeline` | `Door::open_timeline`, within `Door::unless_fenced` where nobody can wait, as in the worker's loop |
 | Decoding a picture without a limit | `images::decode_pixels` |
 | Turning a send queue on or off, `Client::resume` | tell the `Outbox` what happened |
 | `now_or_never` and wakers that do nothing | `engine/src/wakers.rs` |
