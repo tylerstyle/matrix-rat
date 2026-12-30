@@ -111,17 +111,20 @@ fn no_file_beside_it_is_written_over() {
     assert_eq!(read(&file, EVE).as_deref(), Some("of eve"));
 }
 
-/// A file that nobody can read is set aside as such, and the account's own is there at the next
-/// start. One of a later version stays where it is.
+/// A file that nobody can read, or that names nobody, is set aside as such, and the account's own
+/// is there at the next start. One of a later version stays where it is.
 #[test]
 fn only_a_file_that_can_be_read_is_put_aside_for_its_account() {
-    let (_dir, file) = folder("unreadable");
-    write(&file, ANN, "of ann");
-    write(&file, BOB, "of bob");
-    std::fs::write(&file, "{").unwrap();
-    let loaded = load_pending_drafts_for_user(&file, ANN);
-    assert_eq!(loaded, PendingDraftsLoad::DamagedSetAside);
-    assert_eq!(read(&file, ANN).as_deref(), Some("of ann"));
+    let of_nobody = serde_json::to_vec(&draft_of("", "of nobody")).unwrap();
+    for unreadable in [b"{".to_vec(), of_nobody] {
+        let (_dir, file) = folder("unreadable");
+        write(&file, ANN, "of ann");
+        write(&file, BOB, "of bob");
+        std::fs::write(&file, unreadable).unwrap();
+        let loaded = load_pending_drafts_for_user(&file, ANN);
+        assert_eq!(loaded, PendingDraftsLoad::DamagedSetAside);
+        assert_eq!(read(&file, ANN).as_deref(), Some("of ann"));
+    }
 
     let (_dir, file) = folder("later");
     write(&file, ANN, "of ann");
