@@ -63,6 +63,7 @@ the compiler says so.
 | `app/fresh.rs` | after a logout nothing of the session is left in the app |
 | `app/samples.rs` | one of every event that a worker can send, for the others in this table |
 | `app/tests.rs`, `modal/tests.rs` | nothing private in the `Debug` output |
+| `app/decided.rs`, `pages.rs`, `app/worker_restart/every_request.rs`, and the files named `every_…` | nothing is forgotten about a new command, window or message: [ADDING.md](ADDING.md) says which test asks for what |
 
 ## Stored screens
 
@@ -75,8 +76,9 @@ INSTA_UPDATE=always cargo test -p matrix-rat-engine --lib doctor
 git diff -- '*.snap'
 ```
 
-**Read every changed file before you commit it.** It is the only moment that anybody looks. Store few of
-them, for how something looks. For what something does, compare the one line or the one value.
+**Read every changed file before you commit it.** It is the only moment that anybody looks. Every kind of
+window has one (`app/stored_screens.rs`). Store few besides, for how something looks. For what something
+does, compare the one line or the one value.
 
 Nothing of your computer may be in a frame: no time, no path, no version of a terminal. `doctor::sample`
 shows how to give fixed facts instead.

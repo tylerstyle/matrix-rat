@@ -1,15 +1,17 @@
 # Adding a command, a window, a setting, a message
 
 Which places a new thing needs, in the order in which you meet them: what you write, what the compiler
-then asks for, what a test asks for, and what nobody asks for. The last group is where things are
-forgotten. How the parts belong together is in [ARCHITECTURE.md](ARCHITECTURE.md). Paths here start at
-`engine/src/` unless they name another folder.
+then asks for, and what a test asks for. A test that fails says in plain words what is missing, and in
+which file. What nobody asks for is little, and is named with why. How the parts belong together is in
+[ARCHITECTURE.md](ARCHITECTURE.md). Paths here start at `engine/src/` unless they name another folder.
 
 **The compiler asks** because a `match` on one of our own enums names every variant (the lint
 `wildcard_enum_match_arm`). So add the variant first and follow the errors. Many arms are long lists of
 variants for which nothing is to be done. Do not just join the list that is nearest: read what the
-function decides. **Nobody asks** where the code picks a few variants with `matches!` or `if let`, or
-matches on an `Option` of the enum with a `_`.
+function decides. The compiler does not ask where the code picks a few variants with `matches!` or
+`if let`, or matches on an `Option` of the enum with a `_`. If you write such a place, and something
+forgotten there would do harm, write the test that asks for it too: one that goes through all commands, or
+all windows, and finds by what they do that one is missing. Those named here show how.
 
 To see every place that an example has, search for it: `grep -rn 'Modal::Keywords' engine/src`.
 
@@ -42,16 +44,19 @@ The example is `Action::Doctor`, which opens "What the app found here".
   situation, add that to `SITUATIONS`.
 - `app/inventory.rs`: a way to it on a phone (`every_action_has_a_way_without_esc_ctrl_or_alt`).
 - `palette/tests.rs`: whether the palette lists it as its row says. With `Listed` it is there by itself;
-  with `Own`, like this one, it needs a line in `collect_actions` (`palette/actions.rs`).
+  with `Own`, like this one, it needs a line in `collect_actions` (`palette/actions.rs`). Another test
+  there finds it by each of its words.
+- `app/decided.rs`: whether it belongs into the menu of a message, a room or the composer
+  (`menu/entries.rs`), and whether both apps can do it (`platform.rs`). A command that is in no menu, or
+  that both apps offer, is named there: so somebody has decided it.
+- `app/once/steps.rs`: whether its row is right about a held key. What goes one step farther with every
+  press goes on while the key is held, and nothing else does.
+- `pages.rs`: its line in `docs/KEYS.md`.
 
 **Nobody asks:**
 
-- `menu/entries.rs`, if it belongs into the menu of a message, a room or the composer.
-- `platform.rs`, if the browser or the terminal cannot do it. Otherwise it is offered there too.
 - `keeps_viewer` in `app/palette.rs`, if a picture or a video stays open when the command is picked in
-  the palette above it.
-- Whether the row is right about a held key, if the action goes on: `app/once/tests.rs` has such tests.
-- `docs/KEYS.md`.
+  the palette above it. That is a matter of taste, and without it the command is done all the same.
 
 A **slash command** is a `RoomCommand` in `app/commands.rs`: its name, its usage line and what it does.
 Add it to the completions in `complete.rs` as well; a test fails if it is missing there.
@@ -103,33 +108,40 @@ If it lies on another one, a test asks for the pair in `is_allowed_parent_child_
 
 **The tests ask:**
 
-- `modal/tests.rs`: a sample with private words in `every_popup`, and the count `KINDS`. The test that
-  windows keep their content out of `Debug` reads it, and so does the one that draws each in tiny sizes.
-- `app/inventory.rs`: a name in `modal_variant`, its state in `popup_state`, and an entry in `fixtures`
-  for each page it has. The tests there have a list and a count of all kinds. The random runs in
-  `app/random.rs` open it from there, and ask in `focused_button` which button has the focus.
+- `modal/tests.rs`: a line in `kinds!`, with the name of its stored screen, and a sample with private
+  words in `every_popup`. The test that windows keep their content out of `Debug` reads it, and so does
+  the one that draws each in tiny sizes.
+- `app/stored_screens.rs`: that stored screen, at 80x24 ([TESTING.md](TESTING.md#stored-screens)), so
+  that nobody breaks its look without having seen it.
+- `app/inventory.rs`: a name in `modal_variant`, its state in `popup_state`, and an entry in `fixtures`.
+  If the window has pages, `app/inventory/every_page.rs` asks for a name for each in `pages!`, and for an
+  entry for each.
+- `app/random/windows.rs`: a number for each entry of `fixtures`, at the end of `WINDOWS`, by which the
+  random runs open it. In `focused_button` in `app/random.rs` the compiler asks which of its buttons has
+  the focus.
 
-**Nobody asks:**
+The tests in this table open every window of `fixtures`, press keys and look at what comes of it. So they
+know a new one as soon as it is there:
 
-| Where | What happens without it |
+| Test | What it asks for |
 |---|---|
-| `open_place` in `app/lists.rs`, for a list (or an arm of its own in `App::move_in_list`) | its keys and the wheel move nothing |
-| `TABLE` in `app/lists/tests.rs` and `LISTS` in `ui/rows_in_view.rs`, for a list | no test looks at its keys, or whether the selected row stays in sight |
-| `App::modal_text`, if it only scrolls a text | the wheel does nothing |
-| `shows_a_text` in `app/once.rs`, if letters scroll it | a held `j` scrolls one line and stops |
-| `deletes_a_row` in `app/once.rs`, if Del takes a row away | a held Del can take away row after row |
-| `App::resume_after_restart`, if the worker keeps it up to date | nothing new comes into it after a restart of the worker |
-| `stands_in` in `app/question.rs`, if it asks "Press again" | the question is over before anybody can answer it. The same if its drawing does not call `App::question_is_shown`. |
-| `key_answers` in `app/held.rs`, if another key than Enter asks | the key that asks, held down, answers too |
-| `question_words` in `ui/asked.rs`, if it asks | no test sees whether the question fits into the window |
-| `cases` in `app/text_field/tests/cases.rs`, for a text field whose `InputTarget` was there before | no test types, pastes or clicks into it |
-| a stored screen at 80x24 ([TESTING.md](TESTING.md#stored-screens)) | a later change can break its look |
+| `app/lists/tests/every_window.rs` | for a list: `open_place` in `app/lists.rs` (or an arm of its own in `App::move_in_list`), so that its keys and the wheel move it, a line in `TABLE` in `app/lists/tests.rs`, and one in `LISTS` in `ui/rows_in_view.rs`. For a text: `App::modal_text`, so that the wheel scrolls it. |
+| `app/once/tests/every_window.rs` | `shows_a_text` in `app/once.rs`, if letters scroll it: a held `j` goes on. `deletes_a_row` there, if Del takes a row away: a held Del takes one. |
+| `app/worker_restart/every_request.rs` | `App::resume_after_restart`, if it asks the worker for something as it opens, and `App::clear_in_flight_for_restart` for what it waits for |
+| `app/text_field/tests/every_window.rs` | a case for each of its text fields in `cases` in `app/text_field/tests/cases.rs`, which the tests type, paste and click into |
+
+**With a question** ("Press again"), its kind is an `About` in `app/question.rs`. The compiler asks
+there which window it `stands_in`, and in `app/again/every_kind.rs` how it comes to be asked. The tests
+there ask for the rest: that the question is still there once it has been drawn
+(`App::question_is_shown`), that the key that asked it does not answer it too while it is held (none
+does that is asked by `App::pressed`), and that its words fit into the window (`question_words` in
+`ui/asked.rs`).
 
 ## Say something in the status line
 
 **You write** a variant of `Thing` in `ui/status/items.rs`. **The compiler asks** in `item`, below it, for
-its long words, its short ones and what a click does. **Nobody asks** who says it, and at which place:
-`THINGS` in `ui/status/terminal.rs` and in `ui/status/browser.rs`. A thing that is in neither is never said.
+its long words, its short ones and what a click does. **A test asks** (`ui/status/items/tests.rs`) who
+says it, and at which place: `THINGS` in `ui/status/terminal.rs` and in `ui/status/browser.rs`.
 
 ## Add a setting
 
@@ -139,7 +151,7 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 
 1. `config.rs`: the field of `Config` with its default, and its line in `Config::parse`. A value that is
    not understood keeps the default and is told to the user.
-2. `modal/settings.rs`: a line in `settings!`, at its place in the menu.
+2. `modal/settings.rs`: a line in `settings!`, at its place in the menu, with which of the two apps has it.
 3. `app.rs`: a field of `App`, filled from the config in the constructor.
 
 **The compiler asks:**
@@ -159,13 +171,8 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 - `app/fresh.rs`: the field in `fields!` for `App`, which does not compile without it, and its name in
   the list `STAYS`.
 - `palette/settings.rs`: its entry in `collect_settings`, with the words it is found by.
-
-**Nobody asks:**
-
-- The name in `save_setting` must be the one in `Config::parse`. Otherwise the change is gone after the
-  next start.
-- `platform.rs`, if the terminal or the browser cannot do it. Otherwise it is offered there too.
-- `docs/SETTINGS.md`: the table.
+- `app/settings/kept.rs`: that a changed value is there at the next start, so that the name in
+  `save_setting` is the one in `Config::parse`, and its row in the table of `docs/SETTINGS.md`.
 
 ## Add a message to the worker
 
@@ -211,11 +218,9 @@ Before you call something of the SDK, look at [SDK-WORKAROUNDS.md](SDK-WORKAROUN
 - `matrix/outbox/sdk_tests/ways.rs`: whether it goes through the send queue, past it, or writes nothing.
 - `app/samples.rs`: a sample of the event, for the tests that let the app hear everything a worker can
   say.
-
-**Nobody asks:**
-
-- `App::clear_in_flight_for_restart`: a field of `App` that waits for the answer. After a restart of the
-  worker the answer never comes, and what waits for it waits for good.
-- `App::heard_while_logged_out`: an event that the app has to hear although no session is there. Every
-  other one is dropped then. That is right for most; name such a one in `late` in `app/late_news.rs`, so
-  that a test sees it dropped.
+- `app/worker_restart/every_request.rs`: `App::clear_in_flight_for_restart`, for a field of `App` that
+  waits for the answer. After a restart of the worker the answer never comes, and what waits for it
+  waits for good. The test asks for everything twice, with a restart between.
+- `app/late_news.rs`: whether the app has to hear the event although no session is there
+  (`App::heard_while_logged_out`). Every other one is dropped then. That is right for most; name such a
+  one in `late` there.
