@@ -14,7 +14,6 @@ use crate::text::{sanitize_line, truncate, width, wrap, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 use crate::ui::field::{Field, form_field};
 use crate::ui::hit::InputTarget;
-use crate::ui::image::{Avatar, avatar_tile, draw_avatar};
 use crate::ui::modal::{centered, popup, row};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -190,10 +189,9 @@ pub(super) fn draw_setting_subview(
             notice,
             ..
         } => {
-            draw_picture_subview(
+            super::picture::draw(
                 frame,
                 app,
-                &theme,
                 area,
                 info,
                 path,
@@ -870,135 +868,6 @@ fn draw_spaces_subview(
         error.or(info.error.as_deref()),
         None,
         "At least one space is needed.",
-    );
-}
-
-#[expect(clippy::too_many_arguments)]
-fn draw_picture_subview(
-    frame: &mut Frame,
-    app: &mut App,
-    theme: &Theme,
-    area: Rect,
-    info: &InfoPopup,
-    path: &mut crate::lineedit::LineEdit,
-    focus: usize,
-    error: Option<&str>,
-    notice: Option<&str>,
-) {
-    let Some(rect) = centered(area, 68, 13) else {
-        return;
-    };
-    // In the browser the field is the file picker's: a tap or Enter opens it.
-    let browser = app.platform.is_browser();
-    let inner = popup(
-        frame,
-        app,
-        area,
-        rect,
-        "Room picture",
-        if browser {
-            "Tab focus · Enter apply · Esc back"
-        } else {
-            "Tab path/focus · Enter apply · Esc back"
-        },
-    );
-    if inner.width < 14 || inner.height < 3 {
-        return;
-    }
-    let room = inner.width as usize;
-    let busy = info.busy.is_some();
-    let avatar_url = info.details.as_ref().and_then(|d| d.avatar_url.clone());
-    let has_avatar = avatar_url.is_some();
-    let (header_y, field_y, hint_y, buttons_y) = match inner.height {
-        3 => (None, 0, None, 1),
-        4 => (Some(0), 1, None, 2),
-        5 => (Some(0), 1, Some(2), 3),
-        6 => (Some(0), 1, Some(2), 4),
-        _ => (Some(0), 2, Some(3), 5),
-    };
-
-    if let Some(hy) = header_y {
-        let header_rect = row(inner, hy);
-        let tile_rect = Rect::new(header_rect.x, header_rect.y, 2.min(header_rect.width), 1);
-        let label = if has_avatar {
-            format!("{} · Picture set", sanitize_line(&info.name))
-        } else {
-            format!("{} · No picture set", sanitize_line(&info.name))
-        };
-        crate::ui::draw_line(
-            frame.buffer_mut(),
-            header_rect,
-            &Line::from(vec![
-                avatar_tile(theme, &info.room_id, &info.name),
-                Span::raw(" "),
-                Span::styled(
-                    truncate(&label, room.saturating_sub(3)),
-                    theme.style(Role::Text),
-                ),
-            ]),
-        );
-        if let Some(url) = avatar_url.as_deref()
-            && tile_rect.width >= 2
-        {
-            let direct = info.details.as_ref().is_some_and(|d| d.direct)
-                || info.kind == crate::model::RoomKind::Person;
-            let avatar = Avatar::whole(tile_rect, crate::images::AvatarKind::from_direct(direct));
-            draw_avatar(frame, &mut app.images, theme, url, avatar, false);
-        }
-    }
-
-    let label = if browser { "Picture" } else { "Image path" };
-    let picture = Field::new(label, path, InputTarget::RoomSettingAvatar)
-        .focused(focus == 0)
-        .waiting(busy)
-        .picker(browser);
-    form_field(frame, &mut app.hits, theme, row(inner, field_y), picture);
-    if let Some(hy) = hint_y {
-        frame.render_widget(
-            Line::from(Span::styled(
-                fit(
-                    if browser {
-                        "Tap Picture to choose an image, or drop one here."
-                    } else {
-                        "Drop an image file or press Tab inside Image path to complete."
-                    },
-                    room,
-                ),
-                theme.style(Role::Muted),
-            )),
-            row(inner, hy),
-        );
-    }
-    // Tab goes to each of them: in shorter words where there is no room for all, as on a phone.
-    let mut buttons = Vec::new();
-    for (set, remove) in [
-        ("[Set picture]", "[Remove picture]"),
-        ("[Set picture]", "[Remove]"),
-        ("[Set]", "[Remove]"),
-    ] {
-        buttons = vec![(1, set), (2, remove), (3, "[Back]")];
-        buttons.retain(|(slot, _)| has_avatar || *slot != 2);
-        if buttons.iter().map(|(_, l)| width(l) + 1).sum::<usize>() <= room + 1 {
-            break;
-        }
-    }
-    draw_slot_buttons(
-        frame,
-        app,
-        theme,
-        row(inner, buttons_y),
-        focus,
-        busy,
-        &buttons,
-    );
-    draw_subview_status(
-        frame,
-        theme,
-        row(inner, inner.height - 1),
-        info.busy,
-        error.or(info.error.as_deref()),
-        notice.or(info.notice.as_deref()),
-        "Enter submits · Esc goes back",
     );
 }
 
