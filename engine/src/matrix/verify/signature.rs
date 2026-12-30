@@ -14,7 +14,7 @@ use tokio::sync::Notify;
 use super::hurry::HURRY;
 use super::own_identity::{own_identity_verified, refresh_own_keys};
 use super::signing_keys::has_signing_keys;
-use super::verification_states;
+use super::status::verification_states;
 use crate::matrix::direct::Door;
 use crate::rt;
 
@@ -91,7 +91,7 @@ const ASK_FOR_SIGNATURE: [u64; 4] = if cfg!(test) {
 /// Goes on waiting for it while it can still come: until the last of [`ASK_FOR_SIGNATURE`]. A
 /// sync can bring it in between, and later than that the status says so ([`watch_security`]).
 ///
-/// [`watch_security`]: super::watch_security
+/// [`watch_security`]: super::status::watch_security
 pub(super) async fn signed_at_last(client: &Client, door: &Door) -> Signature {
     let encryption = client.encryption();
     let mut states = verification_states(&encryption);

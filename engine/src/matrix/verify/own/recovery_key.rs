@@ -7,7 +7,8 @@ use serde_json::json;
 
 use super::{OTHER, Pair, makes_the_identity, me};
 use crate::matrix::direct::Door;
-use crate::matrix::verify::{DeviceTrust, IdentityChecks, security};
+use crate::matrix::verify::DeviceTrust;
+use crate::matrix::verify::status::{IdentityChecks, security};
 use crate::matrix::{Recovered, recovery};
 
 /// Not every app keeps the account's main key in its recovery. Then the recovery key opens the

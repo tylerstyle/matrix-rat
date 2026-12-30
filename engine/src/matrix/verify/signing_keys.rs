@@ -8,8 +8,8 @@ use std::time::Duration;
 use matrix_sdk::Client;
 use tokio::sync::Notify;
 
-use super::recovery_here;
 use super::signature::{Signature, own_signature};
+use super::status::recovery_here;
 use crate::matrix::RecoveryStatus;
 use crate::matrix::crypto_handle::CryptoHandle;
 use crate::rt;
