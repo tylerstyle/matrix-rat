@@ -643,15 +643,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     for (hit_id, rect) in pinned_status_hits {
         // (A high window may cover a part of the pill, on the upper one of two rows: then the
         // place is the window's.)
-        let free = |pill: Rect| {
-            pill.columns().all(|cell| {
-                app.hits
-                    .at_rect(cell.x, cell.y)
-                    .is_some_and(|(_, id)| id == HitId::Backdrop)
-            })
-        };
         if let Some(pill_rect) = rect
-            && free(pill_rect)
+            && app.hits.is_beside_windows(pill_rect)
         {
             if app.platform.is_browser() {
                 undim_backdrop(app, status_area);
