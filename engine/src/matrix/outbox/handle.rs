@@ -127,8 +127,7 @@ impl Outbox {
     }
 
     /// Ends when it is up or was, since this began: maybe at once, and also if it is down again by
-    /// the time that anybody looks. What was on its way then is old, as another page has had the
-    /// stores.
+    /// the time that anybody looks. What was on its way then is old (see `matrix::fence`).
     pub(in crate::matrix) async fn until_fenced(&self) {
         self.0.gate.fence_from_now().until_so().await;
     }

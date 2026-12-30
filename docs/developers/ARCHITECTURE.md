@@ -119,7 +119,7 @@ write the rule a second time next to your code.
 | Loading who is in a room | `Door::load_members` in `matrix/direct/members.rs` |
 | Asking which identity somebody has, and which devices | `Door::ask_for_identity` in `matrix/direct/identities.rs` |
 | Opening a timeline | `Door::open_timeline` in `matrix/direct/timelines.rs` |
-| Which page may write the browser's stores | the write fence, `matrix/fence.rs`. Which tab has the session is settled in `web/src/lock.rs`. |
+| Which page may write the browser's stores | the write fence, `matrix/fence.rs`, and the gate in front of the databases, `web/db_gate.js`; the head of `fence.rs` says what each is for. Which tab has the session is settled in `web/src/lock.rs`. |
 | Adding a listener to the browser's page | `web/src/listener.rs`, which logs one that the browser did not take. `web/src/listen.rs` says in which order they come, and `web/check/smoke/listeners.mjs` lists them all. |
 | Which rooms go when one is left | `matrix/manage/leaving.rs` |
 | When the list of rooms is made, and when every room is looked at for it | `RoomsDue` in `matrix/room_list/due.rs`. What ends for one room (a check, a name) goes on from a queue: a look at all rooms for each of them is rooms times rooms. A room waits in such a queue once (`RoomQueue` in `matrix/room_queue.rs`), however often something is said of it. |

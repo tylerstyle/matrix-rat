@@ -1,16 +1,17 @@
 //! Which identity somebody has now, and which devices, asked of the server. This is the one place that
 //! has the SDK do it: `clippy.toml` bans its method everywhere else.
 //!
-//! The SDK writes the answer into its store, and everybody goes by that from then on. A page that has
-//! given its stores to another one may still wait for such an answer, and by the time it comes the
-//! other page may have a newer one. So nobody asks while the write fence is up, and whoever has asked
-//! gives up when it goes up.
+//! The SDK writes the answer into its store, and everybody goes by that from then on. What a page asked
+//! for before its write fence went up is old when it comes. So nobody asks while the fence is up, and
+//! whoever has asked gives up when it goes up. (What the fence is for beside the gate in front of the
+//! databases is in `matrix::fence`.)
 //!
 //! Then the SDK's question is dropped. It gets no answer after that, as the fence is looked at before
 //! it is asked to go on ([`Door::send`]). An answer that came before the fence can be in the middle of
-//! being written: that is one transaction for the whole of it, which is taken back if it is not
-//! through. What the SDK works out from an answer once it is written (how this device stands, say) is left
-//! out then, as it is where the time for one is over.
+//! being written. The identities and the devices are one transaction, which is taken back if it is not
+//! through. After it the SDK writes, one by one, what it knows by now of those who sent it room keys,
+//! and last that these people are up to date. What it has not come to of that is left out, as it is
+//! where the time for an answer is over. Without the last it asks for them again by itself.
 //!
 //! Nothing goes out here, so no pause is waited for either.
 

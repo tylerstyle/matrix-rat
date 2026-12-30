@@ -5,6 +5,21 @@
 //! the stores are its own again ([`super::MatrixHandle::disarm_write_fence`]). In the terminal the
 //! stores have a lock of their own, and the fence stays down.
 //!
+//! It is one of two things that keep the stores in the browser. The other is the gate in front of the
+//! browser's databases (`web/db_gate.js`), which is shut at the same moments:
+//!
+//! - The gate refuses every write, also one that the SDK begins by itself, and undoes those that are
+//!   under way. It cannot say what was in them. So if it has refused one, the SDK's memory is ahead of its
+//!   stores, and a page that is still the owner has to load again.
+//! - The fence keeps it from coming to that: whoever has asked the server for something gives up, before
+//!   the SDK hears the answer. So that gets neither into the stores nor into the memory, and is asked for
+//!   anew once the fence is down.
+//!
+//! If a page was frozen and the gate had nothing to refuse, it opens again, for whatever comes. An answer
+//! to a question from before that may come only then, when the sync has told of something newer. That
+//! one is kept out by the fence alone, which counts for whoever asked before it went up, also when it
+//! is down again ([`WentUp`]).
+//!
 //! Whoever is about to write asks whether it is up. Here is how those hear of its end who have to
 //! make up for what they could not write ([`Unfenced`]), and those of its beginning who have asked the
 //! server for something that they are to write down ([`WentUp`]). (What is sent waits for its end, and
@@ -53,7 +68,7 @@ impl Unfenced {
 }
 
 /// Whether the write fence is up or was, since somebody asked for something. Also if it is down again
-/// by the time that they look: another page has had the stores meanwhile, and what was asked for before
+/// by the time that they look: the page may have been frozen for long, and what was asked for before
 /// that is old.
 pub(super) struct WentUp(watch::Receiver<bool>);
 
@@ -66,10 +81,10 @@ impl WentUp {
     }
 
     pub(super) fn is_so(&self) -> bool {
-        // (It was down, so whatever was told of it since, it went up.)
-        self.0.has_changed().unwrap_or(false)
-            || *self.0.borrow()
-            || super::is_browser_write_fenced_any()
+        let is_up = self.0.borrow();
+        // (It was down, so whatever was told of it since, it went up. The receiver itself says nothing of
+        // that any more once nobody is left who could move the fence.)
+        is_up.has_changed() || *is_up || super::is_browser_write_fenced_any()
     }
 
     /// Ends when it is so, maybe at once.
@@ -140,6 +155,20 @@ mod tests {
             // (Whoever waits for it changes nothing for who looks later.)
             assert_eq!(now(pin!(since.until_so())).await.is_some(), is_so);
             assert_eq!(since.is_so(), is_so);
+        }
+    }
+
+    /// The end of a session lets go of the fence while somebody may still wait for an answer.
+    #[tokio::test]
+    async fn that_the_fence_went_up_is_known_also_once_nobody_is_left_who_could_move_it() {
+        for moves in [&[true, false][..], &[true], &[]] {
+            let fence = watch::Sender::new(false);
+            let since = WentUp::from_now(&fence.subscribe());
+            for is_up in moves {
+                fence.send_replace(*is_up);
+            }
+            drop(fence);
+            assert_eq!(since.is_so(), !moves.is_empty(), "{moves:?}");
         }
     }
 

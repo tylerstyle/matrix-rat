@@ -14,10 +14,9 @@
 //! written later is asked about then, once in each outage. What goes out past the queues asks for its
 //! own room ([`LateDevices::ask_room`], see `direct`).
 //!
-//! The SDK keeps an answer in its store. In the browser another page may have that by the time it
-//! comes, and knows of newer devices. So nobody asks while the write fence is up, and whoever has
-//! asked gives up when it goes up ([`Devices::Fenced`]): the question has to be asked again once it is
-//! down.
+//! The SDK keeps an answer in its store. One to a question from before the write fence went up is old
+//! (see `fence`). So nobody asks while that is up, and whoever has asked gives up when it goes up
+//! ([`Devices::Fenced`]): the question has to be asked again once it is down.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -632,8 +631,8 @@ pub(super) mod tests {
         Stage::new(rooms, Box::new(answer)).await
     }
 
-    /// Another page has had the stores meanwhile, however short that was, and knows better by now. So an
-    /// answer from before is not kept, and does not count: whoever wants to know has to ask again.
+    /// Also if the fence is down again by the time that the answer comes: it is from before, so it is not
+    /// kept, and does not count. Whoever wants to know has to ask again.
     #[tokio::test]
     async fn an_answer_about_devices_from_before_the_write_fence_is_not_kept() {
         for comes_down in [false, true] {
