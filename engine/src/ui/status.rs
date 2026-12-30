@@ -58,5 +58,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+/// What stands on `area`, the rows of the status line, so far in this frame.
+pub(super) fn written(frame: &mut Frame, area: Rect) -> String {
+    let there = frame.buffer_mut();
+    let cells = area.positions().filter_map(|at| there.cell(at));
+    cells.map(|cell| cell.symbol()).collect()
+}
+
 #[cfg(test)]
 mod tests;

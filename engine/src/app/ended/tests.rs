@@ -1,3 +1,4 @@
+mod cut;
 mod late;
 mod once;
 
@@ -211,41 +212,6 @@ fn what_the_worker_tells_and_what_only_the_app_knows_is_one_sentence() {
     assert_eq!(is_told(&mut app, &clock, &mut commands).0, "");
 }
 
-/// The files that a send left behind are named on the status line. Whoever has read that need not
-/// hear it again; but a login screen may take it away at once.
-#[test]
-fn files_that_a_cut_send_left_behind_count_as_long_as_nobody_could_read_of_them() {
-    let _clock = GivenClock::start();
-    for (unsure, read, files) in [(false, false, 2), (true, false, 2), (false, true, 0)] {
-        let (mut app, mut commands) = logged_in();
-        for _ in 0..3 {
-            app.puts_a_file_in_the_box(HERE);
-        }
-        app.perform(Action::Send);
-        let sent = std::iter::from_fn(|| commands.try_recv().ok());
-        let mut sent = sent.filter_map(|command| match command {
-            MatrixCmd::SendFiles { send, .. } => Some(send),
-            _ => None,
-        });
-        let send = sent.next().expect("they are sent");
-        drop(sent);
-        app.on_matrix(match unsure {
-            true => MatrixEvent::FilesUnsure { send, from: 1 },
-            false => MatrixEvent::FilesPartlySent {
-                send,
-                from: 1,
-                reason: "Could not send".into(),
-            },
-        });
-        if read {
-            app.toast = None;
-        }
-        ends(&mut app, true);
-        let noted: usize = to_note(&mut commands).iter().map(|(files, ..)| files).sum();
-        assert_eq!(noted, files, "unsure: {unsure}, read: {read}");
-    }
-}
-
 /// One that the worker has not answered for may have gone, but nobody will know. One that is in the
 /// send queue is told of from there.
 #[test]
@@ -264,53 +230,6 @@ fn files_with_the_worker_are_lost_but_for_those_in_the_send_queue() {
         ends(&mut app, for_good);
         assert_eq!(to_note(&mut commands), [(2, 0, 0)], "for good: {for_good}");
     }
-}
-
-/// As the session ends the worker answers all sends at once. Nobody has read what the first one was
-/// told with by the time that the second takes its place, so the files of both count.
-#[test]
-fn what_several_cut_sends_left_behind_counts_together() {
-    let _clock = GivenClock::start();
-    let (mut app, mut commands) = logged_in();
-    for files in [3, 2] {
-        for _ in 0..files {
-            app.puts_a_file_in_the_box(HERE);
-        }
-        app.perform(Action::Send);
-    }
-    let last = app.attach.last_send();
-    for send in [last - 1, last] {
-        app.on_matrix(MatrixEvent::FilesPartlySent {
-            send,
-            from: 1,
-            reason: "Could not send".into(),
-        });
-    }
-    ends(&mut app, true);
-    assert_eq!(to_note(&mut commands), [(3, 0, 0)]);
-}
-
-/// Whoever leaves a room was told what goes with it, and nothing is said of its files. They do not
-/// count because something else happens to be on the status line.
-#[test]
-fn files_of_a_room_that_was_left_are_nothing_to_tell() {
-    let (mut app, mut commands) = logged_in();
-    for _ in 0..3 {
-        app.puts_a_file_in_the_box(HERE);
-    }
-    app.perform(Action::Send);
-    let send = app.attach.last_send();
-    app.rooms.retain(|room| room.id != HERE);
-    app.show_toast("Something else");
-    app.on_matrix(MatrixEvent::FilesPartlySent {
-        send,
-        from: 1,
-        reason: "Could not send".into(),
-    });
-    let said = app.toast.as_ref().map(|(text, _)| text.as_str());
-    assert_eq!(said, Some("Something else"), "it stays");
-    ends(&mut app, true);
-    assert_eq!(to_note(&mut commands), []);
 }
 
 /// A voice message that is being recorded goes, too. Where the profile only cannot be opened, no

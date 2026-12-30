@@ -25,12 +25,53 @@ pub(crate) struct Ended {
     /// By account, what no store has noted, until the user could read of it
     /// ([`App::notice_is_drawn`]).
     by_account: HashMap<String, Unsent>,
-    /// The files that a send left behind, or several one right after the other, and the words on the
-    /// status line that say so. A login screen that comes right then takes these away before anybody
-    /// has read them.
-    cut: Option<(Files, String)>,
+    cut: Cut,
     /// When the session there is had its first answer.
     caught_up: Option<Instant>,
+}
+
+/// The files that sends left behind in this session, as far as nobody has read of them. The status
+/// line says it of each, and a login screen that comes right then takes that away, or the next thing
+/// to say does.
+#[derive(Default, PartialEq)]
+struct Cut {
+    /// Of the sends before the last, those whose words were never on the screen.
+    unread: Files,
+    last: Option<CutSend>,
+}
+
+#[derive(PartialEq)]
+struct CutSend {
+    files: Files,
+    /// What the status line says of it.
+    words: String,
+    /// Whether that was on the screen.
+    drawn: bool,
+}
+
+impl Cut {
+    /// Another send, of which the status line says `words` from now on.
+    fn comes(&mut self, files: Files, words: String) {
+        if let Some(before) = self.last.take().filter(|send| !send.drawn) {
+            self.unread.add(before.files);
+        }
+        self.last = Some(CutSend {
+            files,
+            words,
+            drawn: false,
+        });
+    }
+
+    /// Of how many nobody has read, while the status line says `toast`. Words that were on the
+    /// screen count as read once they are gone from there, not before: they may have come only now.
+    fn lost(&self, toast: Option<&str>) -> Files {
+        let mut all = self.unread;
+        let unread = |send: &&CutSend| !send.drawn || toast == Some(send.words.as_str());
+        if let Some(send) = self.last.as_ref().filter(unread) {
+            all.add(send.files);
+        }
+        all
+    }
 }
 
 /// Hand-written: whose accounts they are is told to nobody, nor how much it was.
@@ -38,7 +79,7 @@ impl std::fmt::Debug for Ended {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Ended")
             .field("accounts", &self.by_account.len())
-            .field("cut", &self.cut.is_some())
+            .field("cut", &(self.cut != Cut::default()))
             .field("caught_up", &self.caught_up.is_some())
             .finish()
     }
@@ -63,7 +104,7 @@ impl Ended {
     /// The session is over, and counted (`App::count_what_ends`): the next one has an answer of its
     /// own to wait for.
     pub(super) fn reset_session(&mut self) {
-        self.cut = None;
+        self.cut = Cut::default();
         self.caught_up = None;
     }
 
@@ -82,14 +123,13 @@ impl App {
         let Some(me) = self.user_id.clone() else {
             return;
         };
-        let cut = self.ended.cut.take();
-        let cut = cut.filter(|(_, said)| self.says(said));
-        let cut = cut.map_or(Files::default(), |(files, _)| files);
-        let here = self.attach.end_with_the_session(&self.big_uploads);
+        let toast = self.toast.as_ref().map(|(text, _)| text.as_str());
+        let mut files = self.ended.cut.lost(toast);
+        files.add(self.attach.end_with_the_session(&self.big_uploads));
         let written = self.reload_loses().edit;
         let lost = Unsent {
-            files: here.files + cut.files,
-            voice: here.voice + cut.voice + usize::from(self.recording().is_some()),
+            files: files.files,
+            voice: files.voice + usize::from(self.recording().is_some()),
             changes: self.edits.count() + usize::from(written),
             ..Unsent::default()
         };
@@ -102,26 +142,27 @@ impl App {
     /// files from the one at `from` on were not sent, and are not in the message box again. (Nothing
     /// is said where they are, as the worker crashes, or where the user has left their room.)
     pub(super) fn send_is_cut(&mut self, send: u64, from: usize, tells: impl FnOnce(&mut Self)) {
-        let mut files = self.attach.unsent_of(send, from);
+        let files = self.attach.unsent_of(send, from);
         let before = self.toast.take();
         tells(self);
-        let Some((said, _)) = &self.toast else {
-            self.toast = before;
-            return;
-        };
-        // Of another such send that may have been said only a moment ago.
-        if let Some((earlier, words)) = self.ended.cut.take()
-            && before.is_some_and(|(text, _)| text == words)
-        {
-            files.files += earlier.files;
-            files.voice += earlier.voice;
+        match &self.toast {
+            Some((words, _)) => self.ended.cut.comes(files, words.clone()),
+            None => self.toast = before,
         }
-        self.ended.cut = Some((files, said.clone()));
     }
 
-    /// Whether the status line says `words`.
-    fn says(&self, words: &str) -> bool {
-        self.toast.as_ref().is_some_and(|(text, _)| text == words)
+    /// Whether the status line says it of such a send, and that was not on the screen yet.
+    pub(crate) fn cut_send_is_to_be_read(&self) -> bool {
+        let send = self.ended.cut.last.as_ref().filter(|send| !send.drawn);
+        let toast = self.toast.as_ref().map(|(text, _)| text);
+        send.is_some_and(|send| toast == Some(&send.words))
+    }
+
+    /// A frame has shown it.
+    pub(crate) fn cut_send_is_drawn(&mut self) {
+        if let Some(send) = &mut self.ended.cut.last {
+            send.drawn = true;
+        }
     }
 
     /// Every tick: what no store has noted is told once the worker had time to tell the rest.

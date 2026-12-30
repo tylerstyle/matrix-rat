@@ -13,6 +13,13 @@ pub(in crate::app) struct Files {
     pub(in crate::app) voice: usize,
 }
 
+impl Files {
+    pub(in crate::app) fn add(&mut self, other: Self) {
+        self.files += other.files;
+        self.voice += other.voice;
+    }
+}
+
 impl AttachState {
     /// Every file that waits in a message box, and those with the worker, which has not said yet
     /// what became of them. (What waits behind a big upload is in neither: that is only in the
