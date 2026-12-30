@@ -70,7 +70,7 @@ pub enum NotReady {
     /// Why, as a sentence for the user (without its full stop, as all of them here).
     Reason(String),
     /// It is a picture, called this, whose metadata was to be removed
-    /// ([`Metadata::Remove`]), and it cannot be. Told apart from the rest: nothing of a
+    /// ([`Metadata::Remove`](crate::picture_metadata::Metadata::Remove)), and it cannot be. Told apart from the rest: nothing of a
     /// send goes then, and an agent hears it in other words than the user, who can turn
     /// the setting off.
     Metadata(String),

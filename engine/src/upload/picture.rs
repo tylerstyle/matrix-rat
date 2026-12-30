@@ -328,8 +328,8 @@ pub fn probe_small_version_box(bytes: &[u8], full_file_len: u64) -> SmallVersion
     }
 }
 
-/// What the browser makes a small version at for `bytes` ([`DECODE_HERE`](super::prepare::DECODE_HERE)): only for a
-/// file sent as a picture (its [`size`] read as [`prepare_bytes`](super::prepare_bytes) reads it), larger than
+/// What the browser makes a small version at for `bytes` (`DECODE_HERE` in `prepare.rs`): only for
+/// a file sent as a picture (its [`size`] read as `prepare_bytes` there reads it), larger than
 /// the box, and one the browser may decode outside wasm memory as it may a picture
 /// received ([`check_browser_bitmap_header`](crate::images::check_browser_bitmap_header):
 /// its kind, and its size within
