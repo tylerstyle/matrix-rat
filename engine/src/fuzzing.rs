@@ -1141,7 +1141,7 @@ fn emote_packs(text: &str) {
 }
 
 fn check_pack(pack: &worker::EmotePack) {
-    // matrix/emotes.rs's MAX_IMAGES_PER_PACK and MAX_NAME_WIDTH.
+    // matrix/emotes/events.rs's MAX_IMAGES_PER_PACK and MAX_NAME_WIDTH.
     assert!(
         pack.emojis.len() <= 300 && pack.stickers.len() <= 300,
         "a pack over its images"
@@ -1491,7 +1491,7 @@ fn poll(value: &serde_json::Value) {
     let Some(poll) = &message.poll else {
         panic!("a poll made no poll");
     };
-    // matrix/convert.rs's TEXT_CHARS and ID_BYTES.
+    // matrix/convert/polls.rs's TEXT_CHARS and ID_BYTES.
     assert_shown(&poll.question, "a poll's question");
     assert!(
         poll.question.chars().count() <= 600,
