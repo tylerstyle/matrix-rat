@@ -179,6 +179,8 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 - `palette/settings.rs`: its entry in `collect_settings`, with the words it is found by.
 - `app/settings/kept.rs`: that a changed value is there at the next start, so that the name in
   `save_setting` is the one in `Config::parse`, and its row in the table of `docs/SETTINGS.md`.
+- `app/kept_rows.rs`: if messages look different with it, its value in `RowKey` (`ui/timeline/cache.rs`).
+  Otherwise the open room is drawn as before until its next message.
 
 ## Add a message to the worker
 

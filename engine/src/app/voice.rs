@@ -417,20 +417,21 @@ impl App {
         (self.audio.take.is_some() || !self.attach.voices.is_empty()) && !self.audio.leaving_anyway
     }
 
-    /// Whether leaving now (quitting, or loading the browser's page again) waits, and
-    /// why, in a toast: a voice message recorded here would be lost. It holds once: a
-    /// second try within [`crate::recovery::LEAVE_AGAIN`] goes ahead (and the page's
-    /// update then too, see [`App::reload_loses`]).
-    pub(super) fn voice_holds_leaving(&mut self, how: crate::recovery::Leave) -> bool {
-        use crate::recovery::{LEAVE_AGAIN, Leave};
+    /// Whether loading the browser's page again waits, and why, in a toast: a voice
+    /// message recorded here would be lost. It holds once: a second try within
+    /// [`crate::recovery::LEAVE_AGAIN`] goes ahead (and the page's update then too, see
+    /// [`App::reload_loses`]). Quitting asks by itself (`app::quitting`).
+    pub(super) fn voice_holds_leaving(&mut self) -> bool {
+        use crate::recovery::LEAVE_AGAIN;
         if !self.voice_at_stake() {
             self.audio.leave_asked = None;
             return false;
         }
         let now = Instant::now();
-        let again = self.audio.leave_asked.is_some_and(|(asked, at)| {
-            asked == how && now.saturating_duration_since(at) < LEAVE_AGAIN
-        });
+        let again = self
+            .audio
+            .leave_asked
+            .is_some_and(|at| now.saturating_duration_since(at) < LEAVE_AGAIN);
         if again {
             self.audio.leave_asked = None;
             // Chosen: an update that waits for it goes ahead, and the page no longer
@@ -438,18 +439,14 @@ impl App {
             self.audio.leaving_anyway = true;
             return false;
         }
-        self.audio.leave_asked = Some((how, now));
+        self.audio.leave_asked = Some(now);
         let what = if self.audio.take.is_some() {
             "A voice message is being recorded"
         } else {
             "A voice message is not sent yet"
         };
-        let again = match how {
-            Leave::Quit => "Quit",
-            Leave::Reload => "Reload",
-        };
         self.show_toast(format!(
-            "{what}. {again} again to leave anyway: it would be lost."
+            "{what}. Reload again to leave anyway: it would be lost."
         ));
         true
     }
@@ -603,6 +600,7 @@ impl App {
         self.stop_audio();
         // A new recording: an earlier "leave anyway" was not about this one.
         self.audio.leaving_anyway = false;
+        self.quitting.something_came();
         self.audio.next_id += 1;
         let id = self.audio.next_id;
         let limits = Limits::default();

@@ -119,6 +119,20 @@ impl Rules {
 
     /// Takes in that `input` happened at `now`.
     pub(super) fn hear(&mut self, input: Input, now: Instant) {
+        if let Input::Devices {
+            number,
+            rooms,
+            answer: Devices::Fenced,
+        } = &input
+        {
+            // Before anything else, as that may be heard long after the time of the question. (While the
+            // fence is up nobody asks, so it cannot go round.)
+            for room in rooms {
+                if let Some(room) = self.rooms.get_mut(room) {
+                    room.devices.was_cut_short(*number);
+                }
+            }
+        }
         // (Whether somebody was woken for it or not, what is over before the input comes is over.)
         self.gives_up(now);
         match input {
@@ -208,8 +222,8 @@ impl Rules {
                         Devices::Known => room.devices.answered(number),
                         Devices::LeftOut | Devices::Silent => room.devices.left_out(number),
                         Devices::NoNetwork => room.devices.has_no_network(number),
-                        // (While the fence is up nobody asks, so that cannot go round.)
-                        Devices::Fenced => room.devices.was_cut_short(number),
+                        // (Seen to above.)
+                        Devices::Fenced => {}
                     }
                 }
             }
@@ -314,6 +328,15 @@ impl Rules {
         }
     }
 
+    /// The write fence is up, or was a moment ago. That has to be known before anything else is heard: the
+    /// time of a question may have run out while the page was frozen. (Those for the members are asked
+    /// anew by a new number, `looks`.)
+    pub(super) fn fence_went_up(&mut self) {
+        for room in self.rooms.values_mut() {
+            room.devices.is_fenced_off();
+        }
+    }
+
     /// Which switches the owner has to turn now: the rooms, and whether each goes on. It turns them
     /// at once and in this order, those that go off first.
     ///
@@ -321,11 +344,7 @@ impl Rules {
     /// any other room would make it begin its work there.
     pub(super) fn switches(&mut self, now: Instant, fenced: bool) -> Vec<(OwnedRoomId, bool)> {
         if fenced {
-            // First of all: the time of a question may have run out while the page was frozen. (Those for
-            // the members are asked anew by a new number, `looks`.)
-            for room in self.rooms.values_mut() {
-                room.devices.is_fenced_off();
-            }
+            self.fence_went_up();
         }
         self.gives_up(now);
         let (mut go_off, mut go_on) = (Vec::new(), Vec::new());

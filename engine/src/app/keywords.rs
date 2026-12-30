@@ -240,6 +240,7 @@ mod tests {
     use crate::keywords::KeywordsPopup;
     use crate::matrix::{KeywordsCmd, KeywordsEvent, MatrixCmd, MatrixEvent, MatrixHandle};
     use crate::modal::{Modal, Setting};
+    use crate::time::given::GivenClock;
     use crate::ui;
 
     fn key(code: KeyCode) -> InputEvent {
@@ -513,11 +514,14 @@ mod tests {
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Delete));
         assert_eq!(app.window_asks(), None);
+        let clock = GivenClock::start();
         app.on_matrix(done(request, Ok(())));
         assert_eq!(keywords(&app), ["alpha", "beta"]);
 
-        // With the mouse: the mark on the selected row asks, the second click removes.
+        // With the mouse: the mark on the selected row asks, the second click removes. (There was
+        // none while the other one was being removed, and it stands on the row.)
         let text = screen(&mut app, &mut terminal);
+        clock.pass(crate::verify::GUARD);
         let (col, row) = find(&text, "remove ");
         let (_, alpha_row) = find(&text, "alpha");
         assert_eq!(

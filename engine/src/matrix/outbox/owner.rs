@@ -246,6 +246,10 @@ where
         self.now = now;
         self.pace.turns(now, matches!(heard, Heard::Time(_)));
         let fence_moved = matches!(heard, Heard::Fence);
+        // (After the look at the clock: if it did not go up until here, it had not at that time either.)
+        if fence_moved || self.fence_went_up() {
+            self.rules.fence_went_up();
+        }
         // Before what was heard: it is of the time after the sleep.
         let overdue = if let Heard::Told(Told::Overdue(due)) = &heard {
             Some(*due)
@@ -365,6 +369,12 @@ where
             self.fenced = true;
             self.turns_them();
         }
+    }
+
+    /// Whether the fence is up, or was since the last turn. (That it was seen is not noted.)
+    fn fence_went_up(&self) -> bool {
+        let is_up = *self.fence.borrow() || crate::matrix::is_browser_write_fenced_any();
+        is_up || self.fence.has_changed().unwrap_or(false)
     }
 
     /// Says why the gate let a room not through. The rest is not tried then.

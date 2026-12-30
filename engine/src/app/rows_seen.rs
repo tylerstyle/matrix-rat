@@ -5,8 +5,9 @@
 //! click comes. So of every row it is noted, as it is drawn, which entry stands in it ([`names`]).
 //! A click where another entry is by now is not taken. Nor is one where the row of another entry
 //! stood until a moment ago ([`GUARD`]), whatever is there now: another row, a button that has come
-//! up from below the list, or the same entry's button that signs it out. The user may still go by
-//! what they saw. They are told to try again.
+//! up from below the list, or the same entry's button that signs it out. And none on a row that has
+//! come to where a button or a field of the window stood. The user may still go by what they saw.
+//! They are told to try again.
 //!
 //! What the user does to a list, by typing or with the wheel, they expect to see: there is no
 //! such moment after it ([`App::acts`]).
@@ -57,9 +58,35 @@ impl Row {
     }
 }
 
-/// What is on top of the others here.
-fn top(rows: &[Row], place: Position) -> Option<&Row> {
-    rows.iter().rev().find(|row| row.at.contains(place))
+/// What was on top of the others at a place.
+#[derive(Clone, Copy)]
+struct Top<'a> {
+    row: &'a Row,
+    /// It belongs to a window, or is what closes it: under a window all else is covered. (The keys
+    /// of the bar on a phone have ground of their own under them, also where no window is open.)
+    in_window: bool,
+}
+
+impl<'a> Top<'a> {
+    fn at(rows: &'a [Row], place: Position) -> Option<Self> {
+        let top = rows.iter().rposition(|row| row.at.contains(place))?;
+        Some(Self::number(rows, top, place))
+    }
+
+    /// Of `rows` the one with this number, clicked at `place`.
+    fn number(rows: &'a [Row], number: usize, place: Position) -> Self {
+        let mut below = rows[..=number].iter();
+        Self {
+            row: &rows[number],
+            in_window: below.any(|row| row.id == HitId::Backdrop && row.at.contains(place)),
+        }
+    }
+
+    /// Whether this is something in a window that a click does something with. Nobody aims at the
+    /// ground of a window, or at what is around it.
+    fn is_control(self) -> bool {
+        self.in_window && !matches!(self.row.id, HitId::Overlay | HitId::Backdrop)
+    }
 }
 
 /// A frame that was on the screen until another one was drawn, a moment ago.
@@ -86,6 +113,8 @@ pub(super) struct RowsSeen {
     acted: bool,
     /// A list has changed since the last frame, and not by what the user did.
     by_others: bool,
+    /// The click that is handled now was not taken.
+    refused: bool,
     hashes: RandomState,
 }
 
@@ -110,7 +139,8 @@ impl RowsSeen {
         if last.len() == self.rows.len() && last.iter().zip(&self.rows).all(is_as_before) {
             return;
         }
-        if self.before.is_empty() && (by_user || !last.iter().any(Row::is_in_list)) {
+        let mut both = last.iter().chain(&self.rows);
+        if self.before.is_empty() && (by_user || !both.any(Row::is_in_list)) {
             return;
         }
         self.before.push(Frame {
@@ -123,44 +153,42 @@ impl RowsSeen {
     }
 
     /// Whether a click on what was drawn at `at` as `id` is for the entry `now`, which that is
-    /// by now. `in_window`: a window is open.
-    fn is_meant(
-        &self,
-        click: Position,
-        (at, id): (Rect, HitId),
-        now: Option<u64>,
-        in_window: bool,
-    ) -> bool {
+    /// by now.
+    fn is_meant(&self, click: Position, (at, id): (Rect, HitId), now: Option<u64>) -> bool {
         // (A message, and with it what is part of it, has another number once it was followed.)
-        let same = |row: &&Row| row.at == at && (row.id == id || names::in_message(id));
-        let Some(row) = self.rows.iter().rev().find(same) else {
+        let same = |row: &Row| row.at == at && (row.id == id || names::in_message(id));
+        let Some(number) = self.rows.iter().rposition(same) else {
             return true;
         };
-        if now != row.seen {
+        let is = Top::number(&self.rows, number, click);
+        if now != is.row.seen {
             return false;
         }
-        if names::in_message(id) || (now.is_none() && !in_window) {
+        if names::in_message(id) || (now.is_none() && !is.in_window) {
             return true;
         }
         // Back from frame to frame: what was on top here?
-        let mut later = Some(row);
+        let mut later = Some(is);
         for frame in self
             .before
             .iter()
             .rev()
             .filter(|frame| frame.may_be_meant())
         {
-            let was = top(&frame.rows, click);
-            let is_same_as = |other: Option<&Row>| match (was, other) {
-                (Some(was), Some(other)) => was.is_same(other),
-                (None, None) => true,
-                (Some(_), None) | (None, Some(_)) => false,
+            let was = Top::at(&frame.rows, click);
+            let has_changed = match (was, later) {
+                (Some(was), Some(later)) => !was.row.is_same(later.row),
+                (None, None) => false,
+                (Some(_), None) | (None, Some(_)) => true,
             };
-            if frame.by_user && !is_same_as(later) {
+            if frame.by_user && has_changed {
                 // The user has brought here what came next, and goes by nothing older.
                 return true;
             }
-            if was.is_some_and(Row::is_in_list) && !is_same_as(Some(row)) {
+            if let Some(was) = was
+                && !was.row.is_same(is.row)
+                && (was.row.is_in_list() || (is.row.is_in_list() && was.is_control()))
+            {
                 return false;
             }
             later = was;
@@ -196,6 +224,9 @@ impl App {
     /// themselves.
     pub(super) fn rows_after_input(&mut self) {
         self.with_rows(|seen, names| {
+            if std::mem::take(&mut seen.refused) {
+                return;
+            }
             seen.acted = true;
             for row in &mut seen.rows {
                 row.known = names.of(row.id);
@@ -208,16 +239,20 @@ impl App {
         let Some(hit) = self.hits.at_rect(column, row) else {
             return true;
         };
-        let in_window = self.modal.is_some();
         let meant = self.with_rows(|seen, names| {
-            let click = Position::new(column, row);
-            seen.is_meant(click, hit, names.of(hit.1), in_window)
+            seen.is_meant(Position::new(column, row), hit, names.of(hit.1))
         });
         if !meant {
             self.dirty = true;
             self.show_toast(JUST_CHANGED);
         }
         meant
+    }
+
+    /// The click that is handled now is not taken: it changes nothing, and what others change
+    /// meanwhile stays theirs.
+    pub(super) fn click_is_refused(&mut self) {
+        self.rows_seen.refused = true;
     }
 }
 
@@ -227,6 +262,7 @@ crate::app::fresh::fields!(RowsSeen {
     before,
     acted,
     by_others,
+    refused,
     hashes
 });
 

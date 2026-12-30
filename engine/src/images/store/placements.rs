@@ -382,8 +382,14 @@ impl ImageStore {
         total_rows: u16,
         kind: AvatarKind,
     ) -> bool {
+        let paused = self.avatar_retry_at(id).is_some();
         if Self::retry_in_cooldown(&mut self.avatar_retries, id) {
             return false;
+        }
+        // The pause ended here, so `ImageStore::tick` will not find it over: the lines that show a
+        // custom emoji by its name are laid out again all the same.
+        if paused && self.emotes.has_file(id) {
+            self.emotes.rev += 1;
         }
         self.avatar_placements.push(AvatarPlacement {
             id,
