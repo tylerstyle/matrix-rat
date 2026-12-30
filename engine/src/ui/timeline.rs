@@ -1,26 +1,35 @@
 //! The timeline: the messages of the open room, from its title to the scrollbar.
 //!
 //! Each message is laid out into rows of one line each. The rows of a room are kept from frame
-//! to frame, and only the messages that changed are laid out again; [`draw`] then decides which
-//! rows are in view and paints them, with everything that lies over them.
+//! to frame, and only the messages that changed are laid out again. A frame is drawn in the order in
+//! which [`draw`] names its parts: what stands around the messages, the rows in view, and what lies
+//! over them.
 //!
 //! | File | What is in it |
 //! |---|---|
+//! | **A message's rows** | |
 //! | `lay.rs` | what all messages are laid out with alike, and what comes of it |
 //! | `flow.rs` | what a message takes from those before it: a new day, its sender's name |
-//! | `message.rs` | the rows of one message, from top to bottom |
+//! | `message.rs` | the rows of one message, from top to bottom, and those that need no file of their own |
 //! | `row.rs` | one row |
+//! | `header.rs` | the row that names the sender, with time and date |
+//! | `text.rs` | the text, with its links, custom emoji and the label that copies code |
 //! | `marker.rs` | what stands after the text: "(edited)", "sending", "not sent" |
-//! | `picture.rs` | rows that are kept free for a picture or big emoji |
+//! | `picture.rs` | rows that are kept free for a picture or for emoji, and what is painted over them |
 //! | `sound.rs` | the rows of a voice message that change while it plays |
 //! | `poll.rs`, `preview.rs`, `reactions.rs` | a poll, the preview of a link, the chips of the reactions |
 //! | `notes.rs` | transcripts and translations under a message, and the buttons that ask for them |
 //! | `receipts.rs` | who has read up to where, at the end of a row |
-//! | `memo.rs` | which messages are as they were, so that their rows are kept |
+//! | **Kept from frame to frame** | |
 //! | `cache.rs` | the kept rows, and what they depend on |
+//! | `memo.rs` | which messages are as they were, so that their rows are kept |
+//! | **A frame** | |
+//! | `title.rs`, `banners.rs` | around the messages: the title, lines above them |
+//! | `empty.rs` | what the pane says where it has no messages |
 //! | `place.rs` | where the view stands among the rows |
-//! | `title.rs`, `banners.rs`, `corners.rs` | around the messages: the title, lines above them, pills in the corners |
-//! | `empty.rs` | what stands there where no messages are |
+//! | `view.rs` | the rows in view are drawn, with the clicks on them |
+//! | `wanted.rs` | what the messages in view still lack is asked for |
+//! | `corners.rs` | over the messages: pills in the corners, the scrollbar |
 
 mod banners;
 mod cache;

@@ -96,7 +96,7 @@ pub(super) fn mark(row: &mut Row, read_by: &ReadBy, direct: bool, max_width: usi
         row.line.spans.push(Span::raw(" ".repeat(at - text)));
         row.line.spans.extend(spans);
         put_back(row, end, aligned);
-        // A voice or audio message that plays keeps it (see `draw`).
+        // A voice or audio message that plays keeps it (see `view`).
         if let Some(part) = &mut row.audio {
             part.marker = marker_width as u16;
         }

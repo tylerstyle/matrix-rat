@@ -1,9 +1,10 @@
 use ratatui::layout::Rect;
 
-use super::{format_call_banner, replaced};
+use super::{draw_banners, format_call_banner, replaced};
 use crate::action::Action;
+use crate::model::RoomKind;
 use crate::theme::{DEFAULT_THEME, Theme};
-use crate::ui::hit::HitId;
+use crate::ui::hit::{Button, HitId};
 use crate::ui::timeline::draw;
 use crate::ui::timeline::tests::row_text;
 
@@ -167,4 +168,49 @@ fn a_low_chat_with_both_banners_draws_what_fits() {
             assert!(!below.trim().is_empty(), "{height}: {below:?}");
         }
     }
+}
+
+/// A call, a replaced room, someone's new identity and older messages, all at once: each has its row, one
+/// under the other, and the messages get the rest. Where there is no row left, nothing more is drawn, and
+/// nothing outside of the pane.
+#[test]
+fn every_line_over_the_messages_takes_one_row_and_leaves_the_rest() {
+    let mut app = replaced_and_warned();
+    let open = app.open_index().expect("a room is open");
+    app.rooms[open].call_participants = 2;
+    app.timeline.detached = true;
+    let lines = [
+        HitId::Do(Action::OpenCall),
+        HitId::Do(Action::GoToNewRoom),
+        accepts(&app),
+        HitId::Button(Button::JumpToNewest),
+    ];
+    for height in 0..=6u16 {
+        app.hits.clear();
+        let area = Rect::new(3, 2, 70, height);
+        let mut left = Rect::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+        terminal
+            .draw(|frame| left = draw_banners(frame, &mut app, open, area))
+            .unwrap();
+        let taken = height.min(4);
+        assert_eq!(left, Rect::new(3, 2 + taken, 70, height - taken));
+        for (row, hit) in (0..).zip(lines) {
+            let at = app.hits.rect_of(hit).map(|rect| rect.y);
+            assert_eq!(at, (row < taken).then_some(2 + row), "{height}: {hit:?}");
+        }
+        let buffer = terminal.backend().buffer();
+        assert_eq!(row_text(buffer, 2 + taken, 0, 80).trim(), "", "{height}");
+    }
+    // An invitation has none of them.
+    app.rooms[open].kind = RoomKind::Invite;
+    app.hits.clear();
+    let area = Rect::new(3, 2, 70, 6);
+    let mut left = Rect::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+    terminal
+        .draw(|frame| left = draw_banners(frame, &mut app, open, area))
+        .unwrap();
+    assert_eq!(left, area);
 }

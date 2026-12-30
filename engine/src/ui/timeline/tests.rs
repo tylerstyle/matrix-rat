@@ -1,3 +1,5 @@
+//! What the tests of the timeline's files share: messages, and looks at rows.
+
 use super::row::{DOT, Row};
 use crate::model::Message;
 

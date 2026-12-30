@@ -64,7 +64,7 @@ leaves out `engine/src/` in front of the engine's files.
 |---|---|
 | The app's state and what happens on a key or click | `app.rs`, `app/` (a file per feature) |
 | What a user can do, and its keys, menus and palette entries | `action.rs`, with a row for each action in `action/table.rs`; `keymap.rs`, `menu.rs`, `palette.rs` |
-| Drawing, and what a click hits | `ui/`, `ui/timeline.rs` for the messages, `ui/hit.rs` |
+| Drawing, and what a click hits | `ui/`, `ui/timeline.rs` and `ui/timeline/` for the messages, `ui/hit.rs` |
 | Windows and text fields | `modal.rs`, `modal/` (a file per window), `lineedit.rs` |
 | A new chat, Room info, inviting, room addresses | `manage.rs`, `manage/` |
 | Message text | `rich.rs`, `rich/` (received HTML), `format.rs` (typed Markdown), `highlight.rs` (code), `complete.rs` |
