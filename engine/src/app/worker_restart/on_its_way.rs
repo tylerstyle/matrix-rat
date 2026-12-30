@@ -2,7 +2,7 @@
 //! or more to it than being asked again: `open_window` goes through all of them.
 
 use super::super::needs::{SELECTED, Seat};
-use super::super::samples::{ME, ROOM};
+use super::super::samples::{self, ME, ROOM};
 use super::ways::{another_worker, restart};
 use crate::action::{Action, Pane};
 use crate::app::tests::type_text;
@@ -401,4 +401,49 @@ fn emoji_picked_while_there_is_no_connection_have_the_custom_ones_once_there_is(
         asked += usize::from(matches!(command, MatrixCmd::EnsureEmotePacks { .. }));
     }
     assert_eq!(asked, 1);
+}
+
+/// The rooms of which a preview was asked for.
+fn previews(commands: &[MatrixCmd]) -> Vec<&str> {
+    let previews = commands.iter().filter_map(|command| match command {
+        MatrixCmd::Manage(ManageCmd::Preview { target, .. }) => Some(target.as_str()),
+        _ => None,
+    });
+    previews.collect()
+}
+
+fn told(seat: &mut Seat) -> Vec<MatrixCmd> {
+    std::iter::from_fn(|| seat.commands.try_recv().ok()).collect()
+}
+
+#[test]
+fn a_room_looked_at_while_there_is_no_connection_is_previewed_once_there_is() {
+    let mut seat = Seat::new();
+    browse(&mut seat);
+    a_room_is_listed(&mut seat, false);
+    seat.app.on_worker_crashed(true);
+    press(&mut seat, KeyCode::Down);
+    press(&mut seat, KeyCode::Enter);
+    let Some(Modal::New(popup)) = &seat.app.modal else {
+        panic!("the window stays");
+    };
+    assert_eq!(popup.stage, Stage::Preview);
+    another_worker(&mut seat);
+    let commands = told(&mut seat);
+    assert_eq!(previews(&commands), ["!public:example.org"]);
+
+    // One that has come is not asked for again.
+    let (_, preview) = samples::MANAGE
+        .iter()
+        .find(|(kind, _)| *kind == "Preview")
+        .unwrap();
+    let came = preview(&samples::Asked {
+        app: &seat.app,
+        commands: &commands,
+    });
+    for event in came {
+        seat.app.on_matrix(MatrixEvent::Manage(event));
+    }
+    restart(&mut seat);
+    assert!(previews(&told(&mut seat)).is_empty());
 }

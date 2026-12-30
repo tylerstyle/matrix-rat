@@ -49,19 +49,24 @@ impl App {
         }
     }
 
-    /// After a restart of the worker: the preview that the one before it did not bring.
+    /// After a restart of the worker: the preview that the one before it did not bring, or for
+    /// which there was none to ask. (Then the window offers to join without one, and goes on
+    /// doing so until it comes.)
     pub(in crate::app) fn ask_preview_again(&mut self) {
-        let Some(Modal::New(popup)) = &self.modal else {
+        let request = self.next_request();
+        let Some(Modal::New(popup)) = &mut self.modal else {
             return;
         };
-        if let Some(request) = popup.preview_request.filter(|_| popup.preview_loading) {
-            let (target, via) = (popup.preview_target.clone(), popup.preview_via.clone());
-            self.manage(ManageCmd::Preview {
-                request,
-                target,
-                via,
-            });
+        if popup.stage != Stage::Preview || popup.preview.is_some() {
+            return;
         }
+        popup.preview_request = Some(request);
+        let (target, via) = (popup.preview_target.clone(), popup.preview_via.clone());
+        self.manage(ManageCmd::Preview {
+            request,
+            target,
+            via,
+        });
     }
 
     /// After a restart of the worker: the rooms of a server's list, or the people, that the one
