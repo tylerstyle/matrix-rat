@@ -232,7 +232,7 @@ pub(super) fn remove_halves(_: &OnDisk, path: &Path) {
     crate::storage::remove_written_halves(path);
 }
 
-/// matrix-rat's own mark of the form the profile is kept in ([`format`](mod@crate::format)).
+/// matrix-rat's own mark of the form the profile is kept in ([`format`](mod@format)).
 pub(super) fn format_file(paths: &Paths) -> PathBuf {
     paths.data_dir.join("format")
 }

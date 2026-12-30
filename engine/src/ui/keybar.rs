@@ -280,6 +280,9 @@ struct RecordChip {
 /// 15. Drop `↵` (`< 15` cols; the arrows stay).
 ///
 /// `Paste`/`Pst` sits flush at the right edge when present.
+///
+/// With `record` the chip of a voice recording takes 4 columns of a bar that has 18 or more: left
+/// of `Paste`, or at the right edge without it. All else has to fit into the rest.
 fn layout_keys_with_record(
     area: Rect,
     paste_enabled: bool,
