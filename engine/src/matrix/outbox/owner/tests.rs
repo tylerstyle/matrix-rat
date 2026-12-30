@@ -414,8 +414,14 @@ async fn whoever_was_looked_for_as_the_fence_went_up_is_looked_for_again() {
     until("both are looked for", || world.asked() == (1, 2)).await;
     cuts.add_permits(1);
     until("both are looked for again", || world.asked() == (1, 4)).await;
+    // The owner hears of the other cut while both are still looked for. (If it asked for everybody a
+    // third time, there are answers for that, too.)
+    let turns = || world.clocks.turns.load(Ordering::SeqCst);
+    let before = turns();
     cuts.add_permits(1);
-    answers.add_permits(2);
+    let is_heard = || cuts.available_permits() == 0 && turns() > before;
+    until("it hears of the other cut", is_heard).await;
+    answers.add_permits(4);
     for room in [HERE, THERE] {
         world.stage.only_these_go(room, &["hello"]).await;
     }
