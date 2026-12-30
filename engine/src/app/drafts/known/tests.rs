@@ -1,9 +1,10 @@
 use crate::action::{Action, Pane};
 use crate::app::App;
 use crate::app::attach::Scope;
+use crate::app::drafts::Hand;
 use crate::app::drafts::file::PendingDraft;
+use crate::app::drafts::offline::OfflineDraft;
 use crate::app::drafts::tests::{key, listed, logged_in_to_a_and_b, type_text};
-use crate::app::drafts::{Hand, OfflineDraft};
 use crate::input::KeyCode;
 use crate::matrix::{MatrixEvent, RoomSummary};
 use crate::model::{ItemRef, Message};
