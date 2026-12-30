@@ -121,6 +121,7 @@ write the rule a second time next to your code.
 | Adding a listener to the browser's page | `web/src/listener.rs`, which logs one that the browser did not take. `web/src/listen.rs` says in which order they come, and `web/check/smoke/listeners.mjs` lists them all. |
 | Which rooms go when one is left | `matrix/manage/leaving.rs` |
 | When the list of rooms is made, and when every room is looked at for it | `RoomsDue` in `matrix/room_list/due.rs`. What ends for one room (a check, a name) goes on from a queue: a look at all rooms for each of them is rooms times rooms. A room waits in such a queue once (`RoomQueue` in `matrix/room_queue.rs`), however often something is said of it. |
+| What quitting the terminal app would lose | `app/quitting.rs`. One question names all of it. A new kind of thing that goes with the app is a field of its `Lost`. |
 | Levels and permissions of a room | `matrix/levels.rs` |
 | What may be done to a person in a room | `person.rs` |
 | "Press again to confirm" | `app/question.rs` |

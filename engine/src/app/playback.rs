@@ -75,9 +75,9 @@ pub struct AudioState {
     pub(super) recorder: Result<Recorder, NoRecorder>,
     /// The recording that runs, if one does (see `voice.rs`).
     pub(super) take: Option<super::voice::Take>,
-    /// When leaving (quit, or a reload of the page) was last held up because it would
-    /// lose a voice message recorded here (see `voice.rs`).
-    pub(super) leave_asked: Option<(crate::recovery::Leave, Instant)>,
+    /// When a reload of the page was last held up because it would lose a voice message
+    /// recorded here (see `voice.rs`).
+    pub(super) leave_asked: Option<Instant>,
     /// The user chose to leave anyway: what was recorded no longer holds a reload.
     /// Cleared when a new recording begins.
     pub(super) leaving_anyway: bool,

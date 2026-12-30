@@ -92,7 +92,7 @@ fn quitting_with_a_voice_message_not_sent_asks_first() {
 
     let _path = done(&mut app, &dir, 12);
     assert_eq!(app.attachments().len(), 1);
-    app.audio.leave_asked = None;
+    app.quitting.was_long_ago();
     app.perform(Action::Quit);
     assert!(!app.should_quit());
     assert_eq!(
@@ -205,8 +205,8 @@ fn a_question_before_leaving_is_not_answered_for_the_next_session() {
     // Nor does "leave anyway" hold for a recording that waits there without one having
     // been begun (that takes it back).
     let (mut app, _request) = session();
-    assert!(app.voice_holds_leaving(crate::recovery::Leave::Reload));
-    assert!(!app.voice_holds_leaving(crate::recovery::Leave::Reload));
+    assert!(app.voice_holds_leaving());
+    assert!(!app.voice_holds_leaving());
     assert!(!app.voice_at_stake(), "chosen");
     next_session(&mut app);
     let note = VoiceNote::from_bytes(b"OggS".to_vec(), Duration::from_secs(3), vec![100]);

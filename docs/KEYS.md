@@ -16,7 +16,7 @@ changes in it.
 | `Alt-N` | opens the next room with something new |
 | `Ctrl-P` | the command palette: finds any command by its name |
 | `F1`, `F2` | all keys, settings |
-| `Ctrl-Q` | quits |
+| `Ctrl-Q` | quits. It asks first if that loses something, such as a voice message that you have not sent |
 
 The mouse works, too: click to focus or open, right-click for a menu, scroll anything, drag the edge of
 the room list.

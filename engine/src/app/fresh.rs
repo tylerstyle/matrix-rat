@@ -410,6 +410,7 @@ fields!(App {
     drafts,
     offline_drafts,
     waited,
+    quitting,
     queued,
     sends_wait,
     edits,
@@ -759,6 +760,7 @@ const BEGUN: &[Begun] = &[
     }),
     ("a recording, and to leave", BROWSER, |stage| {
         stage.app.perform(Action::RecordVoice);
+        stage.app.voice_holds_leaving();
         stage.app.quit_asked();
     }),
     ("a voice message that waits", BROWSER, |stage| {
