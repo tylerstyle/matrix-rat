@@ -546,7 +546,7 @@ impl Stage {
     /// Whether bob, who asks the server anew, has the device, and as one signed by ann.
     async fn known_to_bob(&self, device: &OwnedDeviceId) -> Option<bool> {
         let encryption = self.bob.encryption();
-        let _ = encryption.request_user_identity(&self.ann_id).await;
+        let _ = crate::matrix::direct::identity_now(&self.bob, &self.ann_id).await;
         encryption
             .get_device(&self.ann_id, device)
             .await

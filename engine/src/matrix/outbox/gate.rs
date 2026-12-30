@@ -28,6 +28,8 @@ use matrix_sdk::send_queue::RoomSendQueue;
 use matrix_sdk::{Client, RoomState};
 use tokio::sync::watch;
 
+use crate::matrix::fence::WentUp;
+
 pub(super) struct Gate {
     /// Whether the write fence is up.
     fence: watch::Receiver<bool>,
@@ -150,6 +152,11 @@ impl Gate {
     /// again.
     pub(super) fn is_fenced(&self) -> bool {
         *self.fence.borrow() || crate::matrix::is_browser_write_fenced_any()
+    }
+
+    /// For whoever has to know whether it goes up from now on.
+    pub(super) fn fence_from_now(&self) -> WentUp {
+        WentUp::from_now(&self.fence)
     }
 
     pub(super) fn why_shut(&self) -> Option<Shut> {

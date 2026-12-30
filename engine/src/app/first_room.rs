@@ -12,7 +12,6 @@
 use std::time::Duration;
 
 use super::App;
-use crate::input::{InputEvent, KeyEventKind, MouseEventKind, ShellCommand};
 use crate::modal::Modal;
 use crate::time::Instant;
 
@@ -98,28 +97,7 @@ impl App {
         )
     }
 
-    /// The user did something: the room on screen is the one it was done with. (A mouse
-    /// that only moves, a key or button that comes up, and the terminal's or browser's
-    /// window say nothing. Nor does the page's own text field where it gets the focus, or says
-    /// what is in it already: a page does both by itself as a window goes. A tap on it comes
-    /// from [`App::field_tapped`].)
-    pub(super) fn first_room_used(&mut self, event: &InputEvent) {
-        let used = match event {
-            InputEvent::Key(key) => key.kind != KeyEventKind::Release,
-            InputEvent::Mouse(mouse) => {
-                !matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Up(_))
-            }
-            InputEvent::Edit { text, .. } => !self.active_text_matches(text),
-            InputEvent::Shell(command) => *command != ShellCommand::FocusText,
-            InputEvent::Paste(_) | InputEvent::Scroll { .. } => true,
-            InputEvent::Resize(..) | InputEvent::FocusGained | InputEvent::FocusLost => false,
-        };
-        if used {
-            self.first_room_touched();
-        }
-    }
-
-    /// The user did something with what is on screen.
+    /// The user did something ([`App::acts`]): the room on screen is the one it was done with.
     pub(super) fn first_room_touched(&mut self) {
         if !self.first_room_covered() {
             self.keep_first_room();
@@ -202,7 +180,10 @@ mod tests {
     use super::*;
     use crate::action::Pane;
     use crate::config::Config;
-    use crate::input::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, ShellCommand};
+    use crate::input::{
+        InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind, ShellCommand,
+    };
     use crate::matrix::{
         MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary, SyncStatus,
     };

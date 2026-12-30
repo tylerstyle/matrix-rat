@@ -6,6 +6,7 @@ use std::time::Duration;
 use futures::StreamExt;
 
 use crate::matrix::collect::{apply_diffs, archive};
+use crate::matrix::direct::Door;
 use crate::model::Message;
 use crate::time::Zone;
 
@@ -36,7 +37,9 @@ async fn both_ways(
     let room = client.get_room(<&RoomId>::try_from(ROOM).unwrap()).unwrap();
     let own = user_id!("@alice:localhost");
     let ignored = std::collections::HashSet::new();
-    let timeline = crate::matrix::collect::open(&room).await.unwrap();
+    let timeline = crate::matrix::collect::open(&Door::default(), &room)
+        .await
+        .unwrap();
     let (mut items, mut changes) = timeline.subscribe().await;
     // It begins with the newest few; the others were synced, too, and no server has more.
     for _ in 0..events.len() {

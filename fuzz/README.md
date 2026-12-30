@@ -97,8 +97,14 @@ be pressed again stays where it is and its question can be read, a new recovery 
 or says that it is cut, the palette opens). What does not hold yet is in the table `KNOWN`
 there, each with its shortest input: the rule is off for exactly that, and a test fails when
 an entry holds after all, so that it is taken out. A rule that is broken and not fixed at once
-goes into that table; a panic of the app goes into `OPEN`, as with the other targets. The
-steps of a case:
+goes into that table; a panic of the app goes into `OPEN`, as with the other targets.
+
+The first byte is the number of the window that is open at the start, in `WINDOWS` in
+`engine/src/app/random/windows.rs`. The numbers past the end of that list begin again at its first
+window, and so change with every new one. Take the length of the list from such a number before you
+keep a case; a test asks for it.
+
+The steps of a case:
 
 ```sh
 STEPS=1 RUN="$(od -An -v -tx1 fuzz/regressions/app_events/<file>)" \

@@ -379,10 +379,11 @@ impl InfoPopup {
             }
         }
         if let Some(details) = &self.details {
-            if self.filter.is_empty() {
+            let wanted = self.looks_for();
+            if wanted.is_empty() {
                 rows.extend((0..details.members.len()).map(InfoRow::Member));
             } else {
-                let needle = self.filter.to_lowercase();
+                let needle = wanted.to_lowercase();
                 let mut lower_buf = String::new();
                 let mut matches_needle = |s: &str| {
                     lower_buf.clear();

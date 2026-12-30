@@ -547,8 +547,7 @@ impl App {
                 "Open",
                 popup.thread_at(popup.place.selected).is_some()
                     || (popup.place.selected == popup.shown.len()
-                        && popup.load == crate::modal::ThreadsLoad::More
-                        && popup.next.is_some()),
+                        && popup.load == crate::modal::ThreadsLoad::More),
                 Go,
             ),
             Modal::Keywords(popup) => line(

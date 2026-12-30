@@ -87,7 +87,7 @@ impl App {
 
     /// Which keys move in what the open window lists. `None` where it lists nothing, and while
     /// a field, a question or a request on its way has the keys.
-    fn list_keys(&self) -> Option<Keys> {
+    pub(super) fn list_keys(&self) -> Option<Keys> {
         match self.modal.as_ref()? {
             Modal::Gallery(_) | Modal::Pinned(_) | Modal::Identities(_) => Some(Keys::FREE),
             Modal::Threads(_) | Modal::Keywords(_) | Modal::Stickers(_) => Some(Keys::TYPED),

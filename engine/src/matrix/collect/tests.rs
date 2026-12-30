@@ -423,3 +423,21 @@ async fn panicked_archive_task_delivers_failure_reply() {
         other => panic!("unexpected event: {other:?}"),
     }
 }
+
+/// The user can ask for the summary again, and is told why there is none.
+#[tokio::test]
+async fn a_summary_behind_the_write_fence_says_that_another_tab_is_in_use() {
+    use crate::matrix::rooms::tests::fake_client_with_cache;
+    use crate::matrix::spaces::fake;
+
+    let rooms = serde_json::json!({ "join": { "!r:localhost": fake::joined(false, vec![]) } });
+    let server = fake::Server::start(rooms).await;
+    let client = fake_client_with_cache(&server.url).await;
+    let room = client.get_room(matrix_sdk::ruma::room_id!("!r:localhost"));
+    let fence = watch::Sender::new(true);
+    let door = Door::behind(&fence);
+    let opened = tokio::time::timeout(Duration::from_secs(20), open(&door, &room.unwrap())).await;
+    let why = opened.expect("it waits for the fence").err().unwrap();
+    let another = "could not open the room's messages: another tab is in use";
+    assert_eq!(why.to_string(), another);
+}

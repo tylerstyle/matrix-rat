@@ -98,6 +98,29 @@ struct PendingDraftsVersion {
     version: u32,
 }
 
+/// What the bytes of such a file are. Whoever asks whose it is ([`accounts`]) and whoever reads it
+/// go by this one answer.
+#[cfg(not(target_family = "wasm"))]
+pub(super) enum Content {
+    /// The drafts of an account, which it names.
+    Whole(PendingDraftsFile),
+    OfALaterVersion,
+    Damaged,
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn content_of(bytes: &[u8]) -> Content {
+    match serde_json::from_slice::<PendingDraftsVersion>(bytes) {
+        Ok(found) if found.version > PENDING_DRAFTS_VERSION => return Content::OfALaterVersion,
+        Ok(found) if found.version == PENDING_DRAFTS_VERSION => {}
+        Ok(_) | Err(_) => return Content::Damaged,
+    }
+    match serde_json::from_slice::<PendingDraftsFile>(bytes) {
+        Ok(file) if !file.owner.is_empty() => Content::Whole(file),
+        Ok(_) | Err(_) => Content::Damaged,
+    }
+}
+
 /// Result of inspecting `pending-drafts.json` once a session reaches `LoggedIn`.
 /// Never deletes the file on load: callers remove it only after flushing the drafts to
 /// the live worker of the matching account.
@@ -239,19 +262,11 @@ pub fn load_pending_drafts_for_user(path: &Path, user_id: &str) -> PendingDrafts
     if read_res.is_err() || bytes.len() > limits::MAX_BYTES {
         return set_aside();
     }
-    match serde_json::from_slice::<PendingDraftsVersion>(&bytes) {
-        Ok(found) if found.version > PENDING_DRAFTS_VERSION => {
-            return PendingDraftsLoad::Locked;
-        }
-        Ok(found) if found.version == PENDING_DRAFTS_VERSION => {}
-        Ok(_) | Err(_) => return set_aside(),
-    }
-    let Ok(mut file) = serde_json::from_slice::<PendingDraftsFile>(&bytes) else {
-        return set_aside();
+    let mut file = match content_of(&bytes) {
+        Content::Whole(file) => file,
+        Content::OfALaterVersion => return PendingDraftsLoad::Locked,
+        Content::Damaged => return set_aside(),
     };
-    if file.owner.is_empty() {
-        return set_aside();
-    }
     if file.owner != user_id {
         return PendingDraftsLoad::OtherOwner;
     }

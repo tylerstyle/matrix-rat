@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::{Folder, Home, PASSWORD, Trip, makes_the_identity, me, serving};
 use crate::matrix::crypto_handle::tests::session;
+use crate::matrix::direct::Door;
 use crate::matrix::recovery::tests::uploads;
 use crate::matrix::spaces::fake;
 use crate::matrix::verify::{
@@ -45,14 +46,15 @@ async fn kept_in(dir: &std::path::Path, server: &str, known: bool) -> Client {
 
 /// How this device stands as it starts, the account's keys just fetched.
 async fn stands(client: &Client) -> (Identity, DeviceTrust, bool) {
-    let keys = client.encryption();
-    keys.request_user_identity(me()).await.unwrap();
+    crate::matrix::direct::identity_now(client, me())
+        .await
+        .unwrap();
     says(client, &mut IdentityChecks::default()).await
 }
 
 /// What is said of it now.
 async fn says(client: &Client, checks: &mut IdentityChecks) -> (Identity, DeviceTrust, bool) {
-    let now = security(client, me(), checks).await;
+    let now = security(client, &Door::default(), me(), checks).await;
     (now.identity, now.device, now.replaced)
 }
 
@@ -506,6 +508,7 @@ async fn hears(
     let (tx, mut events) = crate::matrix::matrix_event_channel();
     let watching = tokio::spawn(watch_security(
         client,
+        Door::default(),
         tx,
         Arc::default(),
         Arc::default(),
@@ -741,7 +744,7 @@ async fn one_answer_says_how_the_device_and_the_identity_stand() {
 
         let once = async |checks: &mut IdentityChecks| {
             let before = asked(&server, "/keys/query");
-            let now = security(&client, me(), checks).await;
+            let now = security(&client, &Door::default(), me(), checks).await;
             let asked = asked(&server, "/keys/query") - before;
             (now, asked)
         };

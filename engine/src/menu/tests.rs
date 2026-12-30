@@ -42,8 +42,8 @@ const CONNECTED: MessageFacts = MessageFacts {
     notes: crate::palette::NoteCaps {
         transcribe: crate::palette::NoteOffer::NotThis,
         translate: crate::palette::NoteOffer::NotThis,
-        transcribe_again: false,
-        translate_again: false,
+        transcribe_again: crate::palette::NoteOffer::NotThis,
+        translate_again: crate::palette::NoteOffer::NotThis,
     },
     can_keep: false,
     picture_plays: false,

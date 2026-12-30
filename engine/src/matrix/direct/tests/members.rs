@@ -1,6 +1,6 @@
-//! A list of members that is on its way as the write fence goes up is not written down any more: the
-//! stores are another page's then, which takes from the list who gets the key of a message. Carol
-//! is on that list here, and has left by the time it comes.
+//! A list of members that is on its way as the write fence goes up is not written down any more: whoever
+//! sends a message takes from the stored one who gets its key. Carol is on that list here, and has
+//! left by the time it comes.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -158,8 +158,8 @@ async fn a_list_that_comes_when_the_write_fence_is_up_is_not_written_down() {
     stage.knows(&[ME], false).await;
 }
 
-/// Another page has had the stores meanwhile, however short that was. Whoever needs the list asks for a
-/// new one.
+/// Then nothing but the fence keeps the old list out (`matrix::fence`). Whoever needs it asks for a new
+/// one.
 #[tokio::test]
 async fn a_list_from_before_the_write_fence_is_not_written_down_after_it_either() {
     let stage = Stage::new().await;

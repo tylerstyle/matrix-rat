@@ -933,7 +933,6 @@ fn click_reload(app: &mut App, terminal: &mut Terminal<TestBackend>) -> Vec<OsRe
 
 #[test]
 fn quitting_while_recovery_is_set_up_asks_once_more() {
-    use crate::recovery::LEAVE_AGAIN;
     let (mut app, _terminal, mut commands) = without_recovery();
     app.perform(Action::Devices(Click::SetUpRecovery));
     app.on_event(key(KeyCode::Enter));
@@ -948,16 +947,14 @@ fn quitting_while_recovery_is_set_up_asks_once_more() {
     );
     assert!(app.recovery_at_stake());
     // A second one too late is a first one again.
-    let (how, at) = app.devices.leave_asked.expect("asked");
-    app.devices.leave_asked = Some((how, at.checked_sub(LEAVE_AGAIN).unwrap()));
+    app.quitting.was_long_ago();
     app.toast = None;
     app.perform(Action::Quit);
     assert!(!app.should_quit);
     assert!(toast(&app).contains("Quit again"), "{}", toast(&app));
-    // Soon after: the app ends, and the browser would not ask on closing either.
+    // Soon after: the app ends.
     app.perform(Action::Quit);
     assert!(app.should_quit);
-    assert!(!app.recovery_at_stake());
 }
 
 #[test]

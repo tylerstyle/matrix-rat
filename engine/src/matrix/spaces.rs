@@ -1345,6 +1345,7 @@ pub(super) mod fake {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use crate::matrix::crypto_handle::CryptoHandle;
+    use crate::time::Instant;
 
     /// Who the client is signed in as.
     pub const ME: &str = "@alice:localhost";
@@ -1358,6 +1359,8 @@ pub(super) mod fake {
         pub path: String,
         pub query: String,
         pub body: String,
+        /// When it was there.
+        pub at: Instant,
     }
 
     /// A test's own answer to a request.
@@ -1575,6 +1578,7 @@ pub(super) mod fake {
             path: unescape(path),
             query: query.to_owned(),
             body: String::from_utf8_lossy(&data[head_end..]).into_owned(),
+            at: Instant::now(),
         })
     }
 

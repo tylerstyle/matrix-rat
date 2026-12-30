@@ -261,6 +261,10 @@ fn a_paste_of_nothing_changes_no_field_and_no_window() {
     let mut wrong = Vec::new();
     for (at, case) in lines().enumerate() {
         for nothing in ["", "\n\r\n", "\u{7}\n"] {
+            // (In a message, a line break is something.)
+            if case.kind == TextKind::Composer && !nothing.is_empty() {
+                continue;
+            }
             let (mut app, _commands) = demo();
             (case.setup)(&mut app);
             let before = screen(&mut app);

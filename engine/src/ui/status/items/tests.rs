@@ -1,25 +1,76 @@
 use super::{Item, Thing, item};
 use crate::app::App;
+use crate::ui::rows_in_view::none;
 use crate::ui::status::fit::segs_width;
+use crate::ui::status::{browser, terminal};
 
-const ALL: [Thing; 11] = [
-    Thing::Recording,
+/// Makes [`ALL`] from one list, which does not compile while a thing is missing in it.
+macro_rules! things {
+    ($($thing:ident,)*) => {
+        const ALL: &[Thing] = &[$(Thing::$thing),*];
+
+        const _: fn(Thing) = |thing| match thing {
+            $(Thing::$thing => {})*
+        };
+    };
+}
+
+things! {
+    Recording,
+    Playback,
+    Speed,
+    Upload,
+    Reading,
+    Mentions,
+    Reminder,
+    DoNotDisturb,
+    Note,
+    Waits,
+    Crash,
+}
+
+/// The terminal does not say them in its list, where it is said why.
+const NOT_IN_THE_TERMINAL: &[Thing] = &[
     Thing::Playback,
     Thing::Speed,
     Thing::Upload,
     Thing::Reading,
     Thing::Mentions,
-    Thing::Reminder,
-    Thing::DoNotDisturb,
-    Thing::Note,
-    Thing::Waits,
     Thing::Crash,
 ];
 
 fn said(app: &App) -> Vec<Item> {
-    ALL.into_iter()
-        .filter_map(|thing| item(app, thing))
-        .collect()
+    ALL.iter().filter_map(|thing| item(app, *thing)).collect()
+}
+
+#[test]
+fn everything_there_is_to_say_is_said_by_both_apps_or_left_out_on_purpose() {
+    let mut wrong = Vec::new();
+    for thing in ALL {
+        if !browser::THINGS.contains(thing) {
+            wrong.push(format!(
+                "the browser never says `Thing::{thing:?}`: add it to THINGS in \
+                 engine/src/ui/status/browser.rs, at the place that it is worth"
+            ));
+        }
+        match (
+            terminal::THINGS.contains(thing),
+            NOT_IN_THE_TERMINAL.contains(thing),
+        ) {
+            (true, false) | (false, true) => {}
+            (true, true) => wrong.push(format!(
+                "the terminal says `Thing::{thing:?}`: take it out of NOT_IN_THE_TERMINAL in \
+                 engine/src/ui/status/items/tests.rs"
+            )),
+            (false, false) => wrong.push(format!(
+                "the terminal never says `Thing::{thing:?}`: add it to THINGS in \
+                 engine/src/ui/status/terminal.rs, at the place that it is worth. If the terminal \
+                 is not to say it, say why above that list, and name it in NOT_IN_THE_TERMINAL in \
+                 engine/src/ui/status/items/tests.rs"
+            )),
+        }
+    }
+    none(&wrong);
 }
 
 #[test]

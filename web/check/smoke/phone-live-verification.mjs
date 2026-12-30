@@ -4,7 +4,7 @@ import { info, ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { eventListeners } from "./driver/devtools.mjs";
 import { expectedFailures, networkUrls } from "./driver/network.mjs";
 import { Page } from "./driver/page.mjs";
-import { isSyncedScreen, putAwayOffers } from "./driver/login.mjs";
+import { isSyncedScreen, putAwayOffers, WINDOW_READ } from "./driver/login.mjs";
 import { ask } from "./driver/server.mjs";
 import { switchToRoom } from "./driver/chat.mjs";
 import {
@@ -94,6 +94,8 @@ export async function firstContact({ aPage, aTmp, cPage, cTmp, cUser, phPass }) 
   let autoPopup = false;
   let verifyShortOk = false;
   let cRequested = false;
+  // The first click came while the rows of the window were still changing, and the app said so.
+  let refused = false;
   let inviteListed = false;
   let utdSeen = false;
   let popupBeforeKey = true;
@@ -151,12 +153,24 @@ export async function firstContact({ aPage, aTmp, cPage, cTmp, cUser, phPass }) 
       patterns: [{ urlPattern: "*/org.matrix.simplified_msc3575/sync*", requestStage: "Response" }],
     });
 
+    const isRequested = (t) => /Verification requested|Waiting for|You asked to verify|invitation/i.test(t);
     if (verifyBtnPt) await cPage.click(verifyBtnPt[0], verifyBtnPt[1]);
     cRequested = await cPage.waitFor(
-      (t) => /Verification requested|Waiting for|You asked to verify|invitation/i.test(t),
-      "ph_c verification request sent",
+      (t) => {
+        refused ||= t.includes("The list just changed");
+        return refused || isRequested(t);
+      },
+      "ph_c verification request sent, or the click refused",
       15000,
     );
+    // (An answer of the server may have moved the rows right before the click: then nothing is
+    // done, and the user is asked to try again, as here.)
+    if (refused) {
+      await sleep(WINDOW_READ);
+      const again = await findCenter(cPage, "Verify user");
+      if (again) await cPage.click(again[0], again[1]);
+      cRequested = await cPage.waitFor(isRequested, "ph_c verification request sent at the second click", 15000);
+    }
     if (!cRequested) {
       const pickPopup = (t) => t.split("\n").filter((l) => /[╭╰].*User|Verify|Loading|no cross-signing|keys|Error|Cannot|Accept|Decline|Waiting|requested|direct/i.test(l)).join(" | ");
       info(`[phone-c-desktop] before=(${pickPopup(whoisBefore)}) click=(${JSON.stringify(verifyBtnPt)}) after=(${pickPopup(await cPage.text())})`);
@@ -313,7 +327,7 @@ export async function firstContact({ aPage, aTmp, cPage, cTmp, cUser, phPass }) 
     inviteListed && heldEncSyncCount > 0 && utdSeen && !popupBeforeKey &&
     !!autoPopup && verifyShortOk && aCompare && cCompare &&
     sasMatched && aDone && cDone && postVerifySync && stillVerified,
-    JSON.stringify({ cSync: cLogin.synced, cRec: cRecSetup.why, whoisReady, cRequested, inviteListed, sawSyncCount, sawUnknownSyncCount, heldEncSyncCount, utdSeen, popupBeforeKey, autoPopup, verifyShortOk, aCompare, cCompare, aNamesLen: aNames.length, cNamesLen: cNames.length, sasMatched, aDone, cDone, postVerifySync, stillVerified }));
+    JSON.stringify({ cSync: cLogin.synced, cRec: cRecSetup.why, whoisReady, refused, cRequested, inviteListed, sawSyncCount, sawUnknownSyncCount, heldEncSyncCount, utdSeen, popupBeforeKey, autoPopup, verifyShortOk, aCompare, cCompare, aNamesLen: aNames.length, cNamesLen: cNames.length, sasMatched, aDone, cDone, postVerifySync, stillVerified }));
 }
 
 // What is typed goes only where it was meant to go. ph_c logs in on a phone as well and verifies it

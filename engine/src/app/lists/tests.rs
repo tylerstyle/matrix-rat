@@ -254,7 +254,12 @@ fn the_same_keys_move_in_every_list() {
                 wrong.push(format!("{name}: {what}"));
             }
         };
-        other("Down does nothing", &[DOWN], &[]);
+        other(
+            "Down does nothing: its rows are moved by `open_place`, or by an arm of their own in \
+             `move_in_list`, in engine/src/app/lists.rs",
+            &[DOWN],
+            &[],
+        );
         other("PgDn does nothing", &[page_down], &[]);
         other(
             "PgUp does nothing",
@@ -645,3 +650,5 @@ fn over_a_picture_the_help_and_the_palette_go_by_the_keymap() {
         assert!(app.modal.is_none() && app.images.viewer_open());
     }
 }
+
+mod every_window;

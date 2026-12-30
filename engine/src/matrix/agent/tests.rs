@@ -285,7 +285,7 @@ pub(super) async fn shown_in(
     room: Room,
     ids: &[&str],
 ) -> Vector<Arc<TimelineItem>> {
-    let timeline = open(&room).await.unwrap();
+    let timeline = open(&Door::default(), &room).await.unwrap();
     for _ in 0..500 {
         let items = timeline.items().await;
         let there = ids.iter().all(|id| {
@@ -524,9 +524,7 @@ async fn serve_sends_reads_and_listens_in_an_encrypted_room_and_leaves_it_unread
             .next()
             .is_none()
         {
-            person
-                .encryption()
-                .request_user_identity(&own_user)
+            crate::matrix::direct::identity_now(&person, &own_user)
                 .await
                 .expect("the person asks for the agent's devices");
             tokio::time::sleep(Duration::from_millis(200)).await;

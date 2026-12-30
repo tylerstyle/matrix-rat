@@ -23,6 +23,7 @@ use matrix_sdk_base::crypto::types::DeviceKeys;
 use tokio::sync::Notify;
 
 use super::crypto_handle::CryptoHandle;
+use super::direct::Door;
 use super::recovery::sign_after_start;
 use crate::{logsafe, rt};
 
@@ -133,6 +134,7 @@ enum OnServer {
 /// only put on keys it has ([`sign_after_start`]). `went_up`: [`went_up_before`].
 pub(super) async fn after_start(
     client: Client,
+    door: Door,
     crypto: CryptoHandle,
     went_up: bool,
     fenced: Arc<AtomicBool>,
@@ -151,7 +153,7 @@ pub(super) async fn after_start(
         crate::reply_guard::run_or_reply_on_panic("own_keys::look", work, || {}).await;
     }
     if !fenced() && !found.get().missing() {
-        sign_after_start(client, waits.pauses).await;
+        sign_after_start(client, door, waits.pauses).await;
     }
 }
 

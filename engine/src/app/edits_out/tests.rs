@@ -601,3 +601,25 @@ fn the_question_before_a_logout_knows_of_a_change_that_was_not_sent() {
     not_sent(&mut app, send);
     assert_eq!(app.unsent(), Queued::Something(0));
 }
+
+/// Nor is it forgotten once it is in the send queue, until the worker has looked there.
+#[test]
+fn a_change_that_goes_over_into_the_queue_is_never_missing() {
+    let (mut app, mut commands) = connected();
+    app.on_matrix(MatrixEvent::Queued {
+        request: None,
+        queued: Queued::Nothing,
+        drafts: Vec::new(),
+    });
+    let send = changes(&mut app, &mut commands, 1, "better");
+    app.on_matrix(MatrixEvent::EditQueued(send));
+    assert!(!app.edits.any());
+    assert_eq!(app.unsent(), Queued::Something(0));
+    app.ask_queued();
+    app.on_matrix(MatrixEvent::Queued {
+        request: app.queued_request(),
+        queued: Queued::Nothing,
+        drafts: Vec::new(),
+    });
+    assert_eq!(app.unsent(), Queued::Nothing);
+}

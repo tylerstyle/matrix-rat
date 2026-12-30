@@ -14,7 +14,7 @@ use crate::time::Instant;
 impl App {
     /// Asks what someone invited to the room of the open invitation could read of its past,
     /// if that is not known yet and no answer is on its way.
-    pub(super) fn ask_past_messages(&mut self) {
+    pub(in crate::app) fn ask_past_messages(&mut self) {
         let room_id = match &self.modal {
             Some(Modal::New(popup))
                 if popup.stage == Stage::Invite

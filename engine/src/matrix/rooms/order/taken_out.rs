@@ -25,9 +25,13 @@ use crate::upload::tests::{Scratch, bytes, png};
 use crate::user_fs::ReadProgress;
 use crate::user_fs::tests::OwnSlots;
 
+mod meanwhile;
+
 const FILES: [&str; 3] = ["one.txt", "two.txt", "three.txt"];
 const CAPTION: &str = "the three of them";
 const BEFORE: &str = "first this";
+/// What Del says of a file that is on the way into the send queue, or just got there.
+const TOO_LATE: &str = "This file is just being sent; cancel it again in a moment";
 
 /// Where the file is when the user takes it out.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,6 +42,9 @@ enum When {
     /// The files before it went, and all places where files are read are taken.
     WaitsToBeRead,
     IsRead,
+    /// It is ready, and nothing may be written into the send queue. (The write fence is up.)
+    WaitsToBeWritten,
+    /// It is in the send queue, and the app has not heard of that yet.
     Went,
 }
 
@@ -83,7 +90,6 @@ struct Sent {
     reads: Arc<Reads>,
     /// The one place where the files are read.
     place: OwnSlots,
-    send: u64,
     /// The places of those that went, as the app was told.
     went: Vec<usize>,
     /// How the whole message ended, once the app was told: whether all of it was sent.
@@ -167,8 +173,8 @@ impl Sent {
         };
 
         let (mut app, mut asked) = app_in(ROOM);
-        // As many as the app takes for being read: it shows the files of what is sent after them.
-        // (The worker does not hear of these.)
+        // As many as the app takes for being read: it has the files of what is sent after them
+        // noted as waiting. (The worker does not hear of these.)
         for n in 0..4 {
             let file = scratch.file(&format!("other-{n}.txt"), b"other");
             app.on_event(InputEvent::Paste(file.display().to_string()));
@@ -184,18 +190,16 @@ impl Sent {
             .for_each(|c| press(&mut app, KeyCode::Char(c)));
         press(&mut app, KeyCode::Enter);
         assert!(app.composer.is_empty() && app.attachments().is_empty());
-        let mut send = None;
+        app.a_second_passes();
+        let mut is_sent = false;
         while let Ok(command) = asked.try_recv() {
-            if let MatrixCmd::SendFiles { send: number, .. } = &command {
-                send = Some(*number);
-            }
-            if matches!(
-                command,
-                MatrixCmd::SendFiles { .. } | MatrixCmd::BigUpload(_)
-            ) {
+            let has_files = matches!(command, MatrixCmd::SendFiles { .. });
+            is_sent |= has_files;
+            if has_files || matches!(command, MatrixCmd::BigUpload(_)) {
                 stage.timelines.handle_in_session(command).await;
             }
         }
+        assert!(is_sent, "the worker gets it");
         let sent = Self {
             stage,
             app,
@@ -203,7 +207,6 @@ impl Sent {
             fence,
             reads,
             place,
-            send: send.expect("the worker gets it"),
             went: Vec::new(),
             ended: None,
             waiting: 0,
@@ -222,7 +225,7 @@ impl Sent {
     fn app_hears(&mut self, event: MatrixEvent) {
         match &event {
             MatrixEvent::FileOfSend { at, result, .. } => {
-                assert_eq!(*result, Ok(()));
+                assert!(result.is_ok());
                 self.went.push(*at);
             }
             MatrixEvent::FilesSent(_)
@@ -248,6 +251,18 @@ impl Sent {
             let event = next.await.expect("it goes on").expect("the lanes go on");
             self.app_hears(event);
         }
+        self.are_in_the_chat().await;
+    }
+
+    /// Until the chat has each message that went, in the place of its stand-in.
+    async fn are_in_the_chat(&mut self) {
+        let went =
+            |message: &crate::model::Message| message.local.is_some() && message.item.is_some();
+        while self.app.messages().iter().any(went) {
+            let next = tokio::time::timeout(Duration::from_secs(20), self.stage.events.recv());
+            let event = next.await.expect("it is there").expect("the lanes go on");
+            self.app_hears(event);
+        }
     }
 
     /// Until the app knows that `n` messages wait in the room.
@@ -259,15 +274,40 @@ impl Sent {
         }
     }
 
-    /// The files that the app shows as on their way, as they are shown.
+    /// The files that the app shows as on their way, as they are shown, without the four that the
+    /// worker does not know of.
     fn shown(&self) -> Vec<&str> {
         let messages = self.app.messages().iter();
         let on_way = messages.filter(|message| message.local.is_some());
-        on_way.map(|message| message.body.as_str()).collect()
+        let shown = on_way.map(|message| message.body.as_str());
+        shown.filter(|body| !body.contains("other-")).collect()
+    }
+
+    /// What the worker says until the file at `at` is in the send queue. The app has not heard it.
+    async fn goes_unheard(&mut self, at: usize) -> Vec<MatrixEvent> {
+        let mut unheard = Vec::new();
+        let is_it = |event: &MatrixEvent| matches!(event, MatrixEvent::FileOfSend { at: n, .. } if *n == at);
+        while !unheard.last().is_some_and(is_it) {
+            let next = tokio::time::timeout(Duration::from_secs(20), self.stage.events.recv());
+            unheard.push(next.await.expect("it goes").expect("the lanes go on"));
+        }
+        unheard
     }
 
     /// Del on the file `name`, which the app shows; the worker hears of it, and the app of that.
     async fn takes_out(&mut self, name: &str) {
+        self.asks_to_take_out(name).await;
+        let mut is_told = false;
+        while !is_told {
+            let next = tokio::time::timeout(Duration::from_secs(20), self.stage.events.recv());
+            let event = next.await.expect("an answer").expect("the lanes go on");
+            is_told = matches!(event, MatrixEvent::FileTakenOut { .. });
+            self.app_hears(event);
+        }
+        self.hears();
+    }
+
+    async fn asks_to_take_out(&mut self, name: &str) {
         let messages = self.app.messages();
         let is_it = |message: &crate::model::Message| message.body.contains(name);
         self.app.timeline.selected = messages.iter().position(is_it);
@@ -281,7 +321,6 @@ impl Sent {
         for command in asked {
             self.stage.timelines.handle_in_session(command).await;
         }
-        self.hears();
     }
 }
 
@@ -324,32 +363,30 @@ async fn taken_out(what: &str, at: usize, when: When, then: Then) {
             reads.has_begun(name).await;
             sent.have_gone(at).await;
         }
+        When::WaitsToBeWritten => {
+            reads.let_go(&FILES[..at]);
+            reads.has_begun(name).await;
+            sent.have_gone(at).await;
+            sent.fence.arm_write_fence();
+            reads.let_go(&[name]);
+            sent.place.wait_for(0, 0).await;
+        }
         When::Went => {
-            reads.let_go(&FILES[..=at]);
-            if let Some(next) = FILES.get(at + 1) {
-                reads.has_begun(next).await;
-            }
-            sent.have_gone(at + 1).await;
+            reads.let_go(&FILES[..at]);
+            reads.has_begun(name).await;
+            sent.have_gone(at).await;
         }
     }
     sent.hears();
 
     let noted_before = sent.shown().len();
-    if when == When::Went {
-        // Del and the news of it crossed.
-        assert!(!sent.shown().iter().any(|shown| shown.contains(name)));
-        let command = MatrixCmd::TakeFileOut {
-            send: sent.send,
-            at,
-        };
-        sent.stage.timelines.handle_in_session(command).await;
-        sent.hears();
-        assert_eq!(toast(&sent.app), "", "{what}");
-    } else {
-        sent.takes_out(name).await;
-    }
-    let out = matches!(when, When::BehindAText | When::WaitsToBeRead);
+    let out = when != When::Went;
     if out {
+        sent.takes_out(name).await;
+        // The next is read already while nothing may be written.
+        if let (When::WaitsToBeWritten, Some(next)) = (when, FILES.get(at + 1)) {
+            reads.has_begun(next).await;
+        }
         let said = format!("{name}: upload cancelled, nothing was sent");
         assert_eq!(toast(&sent.app), said, "{what}");
         assert_eq!(sent.shown().len(), noted_before - 1, "{what}");
@@ -363,10 +400,18 @@ async fn taken_out(what: &str, at: usize, when: When, then: Then) {
             .map(|n| n == 0 && sent.went.is_empty())
             .collect();
         assert_eq!(captions, first, "{what}");
-    } else if when == When::IsRead {
-        let said = "This file is being read; it can be cancelled after that";
-        assert_eq!(toast(&sent.app), said, "{what}");
-        assert_eq!(sent.shown().len(), noted_before, "{what}");
+    } else {
+        // Del and the news of it cross: the user hears of that, whichever comes first.
+        reads.let_go(&[name]);
+        let unheard = sent.goes_unheard(at).await;
+        sent.asks_to_take_out(name).await;
+        for event in unheard {
+            sent.app_hears(event);
+        }
+        sent.hears();
+        assert_eq!(toast(&sent.app), TOO_LATE, "{what}");
+        sent.are_in_the_chat().await;
+        assert_eq!(sent.shown().len(), noted_before - 1, "{what}");
     }
 
     let went = sent.went.clone();
@@ -385,6 +430,7 @@ async fn taken_out(what: &str, at: usize, when: When, then: Then) {
             sent.stage.timelines.handle_in_session(says(THEN)).await;
             sent.stage.timelines.lanes.empty().await;
             sent.hears();
+            sent.are_in_the_chat().await;
             expected = went.iter().chain(&left).copied().collect();
             assert_eq!(sent.went, expected, "{what}");
             assert_eq!(attached(&sent.app), [""; 0], "{what}");
@@ -488,6 +534,7 @@ async fn a_file_that_is_taken_out_never_goes_and_the_others_do() {
             When::BehindAText,
             When::WaitsToBeRead,
             When::IsRead,
+            When::WaitsToBeWritten,
             When::Went,
         ] {
             for then in [Then::GoesOn, Then::Ends, Then::Crashes, Then::Leaves] {
@@ -496,6 +543,35 @@ async fn a_file_that_is_taken_out_never_goes_and_the_others_do() {
             }
         }
     }
+}
+
+/// From the moment a file is shown until the server has it: whatever the app hears, and in
+/// whatever order, it is in the chat, and in the end it is there once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_shown_stays_in_the_chat() {
+    let (mut sent, _) = Sent::new(false, false).await;
+    let times = |sent: &Sent| {
+        let messages = sent.app.messages();
+        FILES.map(|name| messages.iter().filter(|m| m.body.contains(name)).count())
+    };
+    assert_eq!(times(&sent), [1; 3]);
+    assert_eq!(sent.shown().len(), 3);
+    sent.reads.let_go(&FILES);
+    let on_way = |sent: &Sent| {
+        let sending = crate::model::SendState::Sending;
+        let mut messages = sent.app.messages().iter();
+        messages.any(|m| m.state == sending && !m.body.contains("other-"))
+    };
+    while sent.ended.is_none() || on_way(&sent) {
+        let next = tokio::time::timeout(Duration::from_secs(20), sent.stage.events.recv());
+        let event = next.await.expect("it goes on").expect("the lanes go on");
+        sent.app_hears(event);
+        let times = times(&sent);
+        assert!(!times.contains(&0), "{times:?}");
+    }
+    assert_eq!(times(&sent), [1; 3]);
+    assert!(sent.shown().is_empty());
+    assert_eq!(sent.went, [0, 1, 2]);
 }
 
 /// One after the other, in each order: the caption is back in the composer, and what is written
@@ -529,37 +605,6 @@ async fn nothing_waits_behind_a_message_whose_files_are_all_taken_out() {
             drop(full);
         }
     }
-}
-
-/// A picture that was pasted is not read from the disk. It is begun as soon as its turn comes.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_pasted_picture_that_is_made_ready_is_not_taken_out() {
-    let mut stage = Stage::open().await;
-    let (begins, begun) = std::sync::mpsc::channel();
-    let (let_go, held) = std::sync::mpsc::channel::<()>();
-    let held = Mutex::new((begins, held));
-    let prepare = move |file, metadata, limit, _| {
-        let held = held.lock().unwrap();
-        held.0.send(()).unwrap();
-        held.1.recv().unwrap();
-        crate::matrix::upload::prepare(file, metadata, limit, None)
-    };
-    stage.timelines.uploads.prepare_with(Arc::new(prepare));
-    let pasted = bytes("pasted.png", "image/png", &png(20, 20)).into();
-    let command = sends_all(Metadata::Remove, vec![pasted], Vec::new());
-    stage.timelines.handle_in_session(command).await;
-    let begun = move || begun.recv_timeout(Duration::from_secs(20)).unwrap();
-    tokio::task::spawn_blocking(begun).await.unwrap();
-    let takes = MatrixCmd::TakeFileOut { send: 1, at: 0 };
-    stage.timelines.handle_in_session(takes).await;
-    let taken = std::iter::from_fn(|| stage.events.try_recv().ok()).find_map(|event| match event {
-        MatrixEvent::FileTakenOut { taken, .. } => Some(taken),
-        _ => None,
-    });
-    assert_eq!(taken, Some(false));
-    let_go.send(()).unwrap();
-    let went = in_time("the picture", stage.took_no_more_than(1)).await;
-    assert_eq!(says_what(&went[0]), format!("pasted.png: {CAPTION}"));
 }
 
 /// `files` with a caption.
@@ -621,14 +666,14 @@ async fn noted(scratch: &Scratch, names: &[&str]) -> Stage {
     stage
 }
 
-/// The worker crashes after each piece of work of the store while a file is being taken out. Once
-/// the app knows that it is out, the next start does not know the file any more. And the app hears
-/// of it before it hears that the next is sent, or all are: it would not listen any more.
+/// The worker crashes after each piece of work of the store while a file is being taken out. If
+/// the app knows by then that it is out, the next start does not know the file any more. And the app
+/// hears of it before it hears that the next is sent, or all are: it would not listen any more.
 #[test]
 fn the_next_start_does_not_know_a_file_that_the_app_knows_to_be_out() {
-    for at in [0, 1] {
+    for (at, is_read) in [(0, false), (1, false), (0, true), (1, true)] {
         let tries = (0..200).map(|pieces| {
-            let tries = async { in_time("a crash", crashes_meanwhile(at, pieces)).await };
+            let tries = async { in_time("a crash", crashes_meanwhile(at, is_read, pieces)).await };
             with_a_slow_store(tries)
         });
         // The worker is done with it only when the app was told.
@@ -637,40 +682,43 @@ fn the_next_start_does_not_know_a_file_that_the_app_knows_to_be_out() {
     }
 }
 
-/// The file at `at` of two is taken out. Whether the app was told of that when the worker crashed.
-async fn crashes_meanwhile(at: usize, pieces: usize) -> bool {
+/// The file at `at` of two is taken out, while it is read or while it waits for that. Whether the
+/// app was told of that when the worker crashed.
+async fn crashes_meanwhile(at: usize, is_read: bool, pieces: usize) -> bool {
     let scratch = Scratch::new("taken-out-crash");
     let mut names = [FILES[0], FILES[2]];
     names[at] = FILES[1];
     let mut stage = noted(&scratch, &names).await;
     let place = OwnSlots::new(&scratch.0, 1);
-    let (_full, _) = place.reads("another room's");
-    place.wait_for(1, 0).await;
+    let mut full = None;
+    let (let_go, held) = std::sync::mpsc::channel::<()>();
+    if is_read {
+        let held = Mutex::new(held);
+        let prepare = move |file: OutgoingFile, metadata, limit, progress: Option<ReadProgress>| {
+            if let Some(progress) = progress {
+                progress.opened();
+                let _ = held.lock().unwrap().recv();
+            }
+            crate::matrix::upload::prepare(file, metadata, limit, None)
+        };
+        stage.timelines.uploads.prepare_with(Arc::new(prepare));
+    } else {
+        full = Some(place.reads("another room's").0);
+        place.wait_for(1, 0).await;
+    }
     let mut files = names.map(|name| bytes(name, "text/plain", b"notes").into());
     files[at] = scratch.file(FILES[1], b"notes").into();
     let command = sends_all(Metadata::Keep, files.into(), vec![0, 1]);
     stage.timelines.handle_in_session(command).await;
-    place.wait_for(1, 1).await;
+    place.wait_for(1, usize::from(!is_read)).await;
     while stage.events.try_recv().is_ok() {}
 
     let mut store = Held::begin().await;
     let takes = MatrixCmd::TakeFileOut { send: 1, at };
-    {
-        let crashes = async {
-            for _ in 0..pieces {
-                store.one().await;
-            }
-        };
-        tokio::select! {
-            biased;
-            () = stage.timelines.handle_in_session(takes) => {}
-            () = crashes => {}
-        }
+    stage.timelines.handle_in_session(takes).await;
+    for _ in 0..pieces {
+        store.one().await;
     }
-    store.end().await;
-    // (What the message could do meanwhile if nothing held it.)
-    let goes_on = stage.timelines.lanes.empty();
-    let _ = tokio::time::timeout(Duration::from_millis(200), goes_on).await;
     let told: Vec<&str> = std::iter::from_fn(|| stage.events.try_recv().ok())
         .filter_map(|event| match event {
             MatrixEvent::FileTakenOut { taken, .. } => Some(if taken { "out" } else { "stays" }),
@@ -681,10 +729,13 @@ async fn crashes_meanwhile(at: usize, pieces: usize) -> bool {
         .collect();
     let is_out = told.first() == Some(&"out");
     assert!(is_out || told.is_empty(), "{at}, {pieces}: {told:?}");
-    let client = &stage.timelines.client;
-    let (noted, _) = take_interrupted(client, &AtomicBool::default()).await;
+    let client = stage.timelines.client.clone();
+    drop(stage.timelines);
+    store.end().await;
+    let (noted, _) = take_interrupted(&client, &AtomicBool::default()).await;
     let noted = noted.iter().any(|cut| cut.name == FILES[1]);
     assert!(!(is_out && noted), "{at}, {pieces}: it is noted");
+    drop((full, let_go));
     is_out
 }
 
@@ -826,7 +877,7 @@ fn a_file_that_is_refused_and_taken_out_counts_once() {
 async fn refused_and_taken_out(pieces: usize) -> Option<bool> {
     let scratch = Scratch::new("taken-out-refused");
     let mut stage = noted(&scratch, &FILES).await;
-    let place = OwnSlots::new(&scratch.0, 2);
+    let place = OwnSlots::impatient(&scratch.0, 2);
     let two = scratch.file(FILES[1], b"notes");
     let (_still_read, reading) = place.reads(FILES[1]);
     place.wait_for(1, 0).await;

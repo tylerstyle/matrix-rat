@@ -16,6 +16,7 @@ use crate::matrix::collect::{
     ARCHIVE_EVENTS, Archived, Items, OLDEST, Progress, apply_diffs, archive, event_key, load,
     member_names, messages_of, open, read_marker_item, undecryptable, without_repeats,
 };
+use crate::matrix::direct::Door;
 use crate::matrix::safety::IgnoredSet;
 use crate::time::Instant;
 
@@ -53,7 +54,7 @@ async fn archive_via_legacy_timeline(
     progress: &Progress<'_>,
     now: crate::archive::Stamp,
 ) -> Result<Archived> {
-    let timeline = open(room).await?;
+    let timeline = open(&Door::default(), room).await?;
     let since = span.since(u64::try_from(now.at.timestamp().as_millisecond()).unwrap_or(0));
     let (items, cut) = load(&timeline, ARCHIVE_EVENTS, progress, |items| match span {
         Span::Loaded => event_count(items) >= held,
@@ -746,7 +747,7 @@ async fn archive_option_a_matches_legacy_timeline_byte_for_byte() {
     // legacy path paginates to satisfy `held = 50`, and Option A's `Span::Loaded` must
     // then produce the exact same Markdown from `RoomEventCache` without touching the
     // server.
-    let open_tl = open(&alice_room)
+    let open_tl = open(&Door::default(), &alice_room)
         .await
         .expect("open live timeline to keep cache");
     let old_loaded_more = archive_via_legacy_timeline(
@@ -1101,7 +1102,7 @@ async fn bench_native_5k_archive() {
     alice.sync_once(SyncSettings::default()).await.unwrap();
     let room = alice.get_room(&room_id).unwrap();
     // As in a room that is open: somebody listens to its live timeline.
-    let open_timeline = open(&room).await.unwrap();
+    let open_timeline = open(&Door::default(), &room).await.unwrap();
     let (mut items, mut changes) = open_timeline.subscribe().await;
     let before = event_count(&items);
     let updates = Arc::new(AtomicUsize::new(0));

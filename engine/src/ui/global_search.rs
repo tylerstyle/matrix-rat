@@ -14,7 +14,7 @@ use crate::app::App;
 use crate::app::global_search::GlobalSearch;
 use crate::matrix::HistoryRun;
 use crate::matrix::search::first_term_match_span;
-use crate::text::{truncate, width};
+use crate::text::{truncate, width, wrap};
 use crate::theme::Role;
 
 const WIDTH: u16 = 78;
@@ -39,6 +39,18 @@ fn device_hint(run: &HistoryRun) -> Vec<String> {
             ON.to_owned(),
             "Fetching older messages stopped; it goes on at the next start".to_owned(),
         ],
+    }
+}
+
+/// The note under the matches in at most `rows` rows of `columns`: whole, as what to do stands at
+/// its end, or the start of it in one row where it takes more.
+fn note_lines(note: &str, columns: usize, rows: usize) -> Vec<String> {
+    const MOST_ROWS: usize = 3;
+    let lines = wrap(note, columns.max(1));
+    if lines.len() <= rows.min(MOST_ROWS) {
+        lines
+    } else {
+        vec![truncate(note, columns)]
     }
 }
 
@@ -131,8 +143,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut GlobalSear
         .as_deref()
         .or(fetching.then_some(STILL_FETCHING))
         .map(str::to_owned);
-    let show_note = note.is_some() && !state.hits.is_empty() && avail_rows >= 3;
-    let list_rows = avail_rows - usize::from(show_note);
+    let line_w = (inner.width as usize).saturating_sub(2);
+    let note_lines = match &note {
+        Some(note) if !state.hits.is_empty() && avail_rows >= 3 => {
+            note_lines(note, line_w, avail_rows - 2)
+        }
+        _ => Vec::new(),
+    };
+    let list_rows = avail_rows - note_lines.len();
     let card_rows: usize = if list_rows >= 2 { 2 } else { 1 };
     let cap = (list_rows / card_rows).max(1);
     let total = state.hits.len();
@@ -150,11 +168,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut GlobalSear
         } else {
             vec!["no matches".to_owned()]
         };
-        let line_w = (inner.width as usize).saturating_sub(2);
-        for (at, msg) in lines.iter().take(avail_rows).enumerate() {
+        let lines = lines.iter().flat_map(|line| wrap(line, line_w.max(1)));
+        for (at, msg) in lines.take(avail_rows).enumerate() {
             frame.render_widget(
                 Line::from(Span::styled(
-                    format!("  {}", truncate(msg, line_w)),
+                    format!("  {}", truncate(&msg, line_w)),
                     theme.style(Role::Muted),
                 )),
                 row(inner, list_y + at as u16),
@@ -263,15 +281,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut GlobalSear
         app.hits.add(card_rect, HitId::GlobalSearch(vis));
     }
 
-    if show_note && let Some(note) = &note {
-        let note_rect = row(inner, (list_y as usize + list_rows) as u16);
-        let note_w = (note_rect.width as usize).saturating_sub(2);
+    for (at, line) in note_lines.iter().enumerate() {
         frame.render_widget(
-            Line::from(Span::styled(
-                format!("  {}", truncate(note, note_w)),
-                theme.style(Role::Muted),
-            )),
-            note_rect,
+            Line::from(Span::styled(format!("  {line}"), theme.style(Role::Muted))),
+            row(inner, (list_y as usize + list_rows + at) as u16),
         );
     }
 }

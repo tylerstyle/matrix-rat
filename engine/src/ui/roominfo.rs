@@ -12,7 +12,7 @@ use crate::action::Action;
 use crate::app::App;
 use crate::app::question::About;
 use crate::manage::{
-    Click, Confirm, InfoPopup, InfoRow, RoomSetting, address_entries, confirm_keys, enter_or_tap,
+    Ask, Click, Confirm, InfoPopup, InfoRow, RoomSetting, address_entries, enter_or_tap,
     notify_label,
 };
 use crate::matrix::{RoomJoinRule, RoomKnockRequest, RoomMember, RoomRetention, SpaceChild};
@@ -136,7 +136,7 @@ pub(super) fn more_after(listed_to: usize, total: usize) -> &'static str {
 /// Where the row that asks stands, and the question `prompt` beside it, in a window of
 /// `height` rows of `room` columns. The row stays where it was (`stay`), or else is brought
 /// into view. Of the list: the line that row is, the line it goes from now, all its lines.
-/// `None` where the keys the question names cannot be read whole, or have no row at all.
+/// `None` where what has to be read whole of it, the keys at least, cannot be.
 pub(super) fn ask(
     prompt: &str,
     room: usize,
@@ -144,26 +144,30 @@ pub(super) fn ask(
     stay: Option<Stay>,
     (line, scroll, total): (usize, usize, usize),
 ) -> Option<(Stay, Words)> {
-    ask_span(prompt, room, height, stay, (line, scroll, total), 1)
+    let question = Ask::of(prompt.to_owned());
+    let list = (line, scroll, total);
+    ask_span(&question, MOST_HINT_ROWS, room, height, stay, list, 1)
 }
 
 /// Like [`ask`], keeping `span` consecutive list lines (e.g. a join request row together
-/// with its wrapped reason and button sub-row) clear of the question.
+/// with its wrapped reason and button sub-row) clear of the question, which has `most` rows.
 pub(super) fn ask_span(
-    prompt: &str,
+    question: &Ask,
+    most: usize,
     room: usize,
     height: u16,
     stay: Option<Stay>,
     (line, scroll, total): (usize, usize, usize),
     span: u16,
 ) -> Option<(Stay, Words)> {
-    let rows_of = |lines: usize| lines.min(MOST_HINT_ROWS).min(usize::from(height) - 1);
+    let prompt = question.words.as_str();
+    let rows_of = |lines: usize| lines.min(most).min(usize::from(height) - 1);
     if height < 2 {
         return None;
     }
     let span = span.max(1);
     let stay = stay.unwrap_or_else(|| {
-        let lines = wrap_hint_with_more(prompt, room, MORE, MOST_HINT_ROWS).len();
+        let lines = wrap_hint_with_more(prompt, room, MORE, most).len();
         let rows = usize::from(height) - rows_of(lines);
         let first = scroll::to_show(scroll, line..line + usize::from(span), rows, total);
         Stay {
@@ -180,7 +184,7 @@ pub(super) fn ask_span(
     // On the last rows, where the last one has `sign` at its end; or right above the row, and
     // the sign has the last row to itself. `None` with a sign where the list ends.
     let place = |sign: &'static str| {
-        let lines = wrap_hint_with_more(prompt, room, sign, MOST_HINT_ROWS).len();
+        let lines = wrap_hint_with_more(prompt, room, sign, most).len();
         let rows = scroll::question_rows(height, pressed(), lines);
         if rows.end == height {
             let more = if sign.is_empty() {
@@ -195,7 +199,7 @@ pub(super) fn ask_span(
                 more,
             });
         }
-        let mut lines = wrap_hint_with_more(prompt, room, "", MOST_HINT_ROWS);
+        let mut lines = wrap_hint_with_more(prompt, room, "", most);
         if lines.len() > usize::from(stay.row) {
             lines = wrap_hint_with_more(prompt, room, "", usize::from(stay.row));
         }
@@ -207,11 +211,10 @@ pub(super) fn ask_span(
             more: if listed < height { goes_on(listed) } else { "" },
         })
     };
-    let keys = confirm_keys(prompt);
     [MORE, ""]
         .into_iter()
         .filter_map(place)
-        .find(|words| words.lines.join(" ").starts_with(keys))
+        .find(|words| words.lines.join(" ").starts_with(&question.whole))
         .map(|words| (stay, words))
 }
 
@@ -390,7 +393,8 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         }
     } else if matches!(current, Some(InfoRow::Child(_))) && info.can_edit_children() {
         if app.key_bar {
-            "Enter open · Tap remove · Esc close"
+            // (No Del key there: the button `remove` stands with the room.)
+            "Enter open · Esc close"
         } else {
             "Enter open · Del remove · Esc close"
         }
@@ -618,7 +622,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     {
         entries.push(Entry::Text(Line::default()));
         entries.push(Entry::Members);
-        if !info.filter.is_empty() {
+        if !info.looks_for().is_empty() {
             entries.push(Entry::Text(Line::from(Span::styled(
                 "  no member matches",
                 theme.style(Role::Muted),
@@ -668,24 +672,38 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     });
     // The row that asks stays where it was. A question is only open while it can be read:
     // where it cannot, the second press must not count.
-    let prompt = match app.question() {
-        Some(About::Row(question)) if seen => Some(confirm_prompt(info, question, app.key_bar)),
-        _ => None,
+    let ways = match app.question() {
+        Some(About::Row(Confirm::Leave)) if seen => {
+            let lost = [app.question_loses(), app.question_loses_in_short()];
+            info.ways_to_ask_to_leave(lost, app.key_bar)
+        }
+        Some(About::Row(question)) if seen => {
+            let prompt = confirm_prompt(info, question, app.key_bar);
+            vec![Ask::of(sanitize_line(&prompt))]
+        }
+        _ => Vec::new(),
     };
-    let asked = prompt.as_ref().and_then(|prompt| {
+    let last_way = ways.len().saturating_sub(1);
+    let asked = ways.into_iter().enumerate().find_map(|(n, way)| {
+        // Where nothing shorter is left to say it covers more of the list, if it has to.
+        let most = match n == last_way {
+            true => MOST_HINT_ROWS.max(wrap_words(&way.whole, room).len() + 1),
+            false => MOST_HINT_ROWS,
+        };
         let line = selected_line.unwrap_or(info.scroll);
         let span = selected_line.map_or(1, |start| (selected_end - start + 1) as u16);
         let stay = Drawn::stay(info.drawn, inner, Some(line));
         let list = (line, info.scroll, entries.len());
-        ask_span(&sanitize_line(prompt), room, inner.height, stay, list, span)
+        let placed = ask_span(&way, most, room, inner.height, stay, list, span)?;
+        Some((placed, way.words))
     });
+    let (asked, prompt) = asked.unzip();
     let asks = asked.is_some();
     if asks {
         app.question_is_shown();
     }
     let blank = asked.as_ref().map_or(0, |(stay, _)| stay.blank);
     let joined = info.selected_child().map(|child| app.child_joined(child));
-    let prompt = prompt.filter(|_| asks);
     let (hint_text, hint_role) = status_text(info, prompt.as_deref(), current, joined, app.key_bar);
     let max_status_rows = if has_status {
         height
@@ -996,14 +1014,15 @@ fn wrap_hint_with_more(text: &str, room: usize, more: &str, max_rows: usize) -> 
 }
 
 /// What `question` says. The keys come first, up to the `·`: a narrow window may cut the
-/// explanation, never them (see `confirm_keys`).
+/// explanation, never them (see `confirm_keys`). (Before leaving, the window says what is lost, too:
+/// [`InfoPopup::ways_to_ask_to_leave`].)
 pub(super) fn confirm_prompt(info: &InfoPopup, question: &Confirm, touch: bool) -> String {
     let name = |user_id: &String| info.label(user_id);
     let key = if touch { "Tap" } else { "Del" };
     let enter = enter_or_tap(touch);
     let click = if touch { "Tap" } else { "Click" };
     match question {
-        Confirm::Leave => info.leave_confirm(touch),
+        Confirm::Leave => info.leave_confirm(None, touch),
         Confirm::Remove(user_id) => format!(
             "{key} again to remove, Esc to keep · {} will be out of the room",
             name(user_id)
@@ -1824,6 +1843,35 @@ fn child_buttons(child: &SpaceChild, joined: bool, can_edit: bool) -> Vec<(&'sta
     buttons
 }
 
+/// What a room of a space is, in fewer than `room` columns. Where not all of it fits, that it is
+/// suggested goes first (its button says so, too), then that it is a space: that we are not in it
+/// stays longest.
+fn child_tag(child: &SpaceChild, joined: bool, room: usize) -> (String, Role) {
+    for (space, suggested) in [(true, true), (true, false), (false, false)] {
+        let suggested = suggested && child.suggested;
+        let mut words = Vec::new();
+        if space && child.space {
+            words.push("space");
+        }
+        if suggested {
+            words.push("suggested");
+        }
+        if !joined {
+            words.push("not joined");
+        }
+        let tag = words.join(" · ");
+        if width(&tag) < room {
+            let role = if suggested {
+                Role::StatusKey
+            } else {
+                Role::Muted
+            };
+            return (tag, role);
+        }
+    }
+    (String::new(), Role::Muted)
+}
+
 /// A room of a space: its name (or id, where nobody could name it), what it is,
 /// and on the selected row what can be done.
 #[expect(clippy::too_many_arguments)]
@@ -1840,36 +1888,19 @@ fn child_row(
 ) {
     let joined = app.child_joined(child);
     let room = (rect.width as usize).saturating_sub(2);
-    let mut tags = Vec::new();
-    if child.space {
-        tags.push("space");
-    }
-    if child.suggested {
-        tags.push("suggested");
-    }
-    if !joined {
-        tags.push("not joined");
-    }
-    let mut tag = tags.join(" · ");
     let mut buttons = if with_buttons {
         child_buttons(child, joined, can_edit)
     } else {
         Vec::new()
     };
     let mut buttons_width: usize = buttons.iter().map(|(label, _)| width(label) + 1).sum();
-    let tag_width = width(&tag) + usize::from(!tag.is_empty());
-    // What does not fit gives way: first the tag next to the buttons, then the buttons.
-    if buttons_width + tag_width + 12 > room {
-        if buttons_width > 0 && buttons_width + 12 <= room {
-            tag.clear();
-        } else {
-            buttons.clear();
-            buttons_width = 0;
-            if tag_width + 12 > room {
-                tag.clear();
-            }
-        }
+    // What does not fit beside a few letters of the name gives way: first words of the tag,
+    // then the buttons.
+    if buttons_width + 12 > room {
+        buttons.clear();
+        buttons_width = 0;
     }
+    let (tag, role) = child_tag(child, joined, room.saturating_sub(buttons_width + 12));
     let tag_width = width(&tag) + usize::from(!tag.is_empty());
     let left = room.saturating_sub(tag_width + buttons_width);
     let (name, style) = if child.name.is_empty() {
@@ -1878,11 +1909,6 @@ fn child_row(
         (sanitize_line(&child.name), name_style)
     };
     let name = fit(&name, left);
-    let role = if child.suggested {
-        Role::StatusKey
-    } else {
-        Role::Muted
-    };
     let used = 2 + width(&name);
     let pad = (rect.width as usize).saturating_sub(used + width(&tag) + buttons_width);
     let spans = vec![

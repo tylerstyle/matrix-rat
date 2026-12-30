@@ -18,6 +18,9 @@ const BODY_COLUMNS: usize = 240;
 
 pub(super) enum NoticeOutcome {
     Show(Notice),
+    /// As [`Self::Show`], but the room's cache does not have the message: whether it is news the
+    /// server alone can say (see [`super::thrown_away`]).
+    Unplaced(Notice),
     Suppressed(String),
     Ignore,
 }
@@ -47,6 +50,7 @@ pub(super) async fn notice(
         .any(|action| action.is_highlight());
     let room_name = crate::matrix::names::room_name(room).await;
     let mut thread = None;
+    let mut place = Place::News;
     let (sender, body) = match &notification.event {
         RawAnySyncOrStrippedTimelineEvent::Sync(raw) => {
             thread = thread_of(raw.json().get());
@@ -66,7 +70,8 @@ pub(super) async fn notice(
             if is_ignored(client, ignored, event.sender()) {
                 return NoticeOutcome::Suppressed(room.room_id().to_string());
             }
-            if is_behind_us(room, event.event_id(), thread.as_deref()).await {
+            place = place_in_the_cache(room, event.event_id(), thread.as_deref()).await;
+            if place == Place::BehindUs {
                 return NoticeOutcome::Ignore;
             }
             let sender = crate::matrix::search::member_name(room, event.sender()).await;
@@ -88,14 +93,29 @@ pub(super) async fn notice(
             (String::new(), "You are invited to this room".to_owned())
         }
     };
-    NoticeOutcome::Show(Notice {
+    let notice = Notice {
         room_id: room.room_id().to_string(),
         room: sanitize_line(&room_name),
         sender: sanitize_line(&sender),
         body: truncate(sanitize_line(&body).trim(), BODY_COLUMNS),
         highlight,
         thread,
-    })
+    };
+    if place == Place::Unknown {
+        NoticeOutcome::Unplaced(notice)
+    } else {
+        NoticeOutcome::Show(notice)
+    }
+}
+
+/// Where a message stands in its room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Place {
+    /// It is none of the news: it was read, or written before we joined.
+    BehindUs,
+    News,
+    /// It is not among the messages that were looked at, so their order says nothing of it.
+    Unknown,
 }
 
 /// Whether `event_id` appears in `events` (oldest first) at or before any event
@@ -175,24 +195,77 @@ fn is_our_join(event: &TimelineEvent, own: &UserId) -> bool {
         })
 }
 
-/// Whether the message `event_id` of `room` (in `thread`, if it belongs to one) is none of the
-/// news there: it was read, or written before we joined.
+/// Where the message `event_id` of `room` (in `thread`, if it belongs to one) stands by what the
+/// room's cache holds. Store and event-cache reads only (no network).
 ///
-/// Store and event-cache reads only (no network). Checks both public (`m.read`) and
-/// private (`m.read.private`) receipts for `Unthreaded` and either `Thread(root)`
-/// (for an event in a thread — the room's `"main"` receipt says nothing about
-/// threads) or `Main` (for a main-timeline event).
-///
-/// So it is only when:
-/// - one of our own receipts points directly at `event_id`, or
-/// - `event_id` sits at or before one of those receipt events, or before our own join, in
-///   the room's cached stream (`RoomEventCache::events`, which the SDK updates from the sync
-///   response before running notification handlers).
-///
-/// When stream ordering between `event_id` and the receipt or the join cannot be established
-/// from the cache, returns `false` so the message is still announced rather than risking a
-/// missed notice.
-async fn is_behind_us(room: &Room, event_id: &EventId, thread: Option<&str>) -> bool {
+/// The SDK fills the cache from an answer of the server before it tells of the messages in it, so
+/// they are there by now, but for those that it does not take in at all ([`super::thrown_away`]).
+/// Where the cache cannot be read, a message is news: one told too many rather than one missed.
+async fn place_in_the_cache(room: &Room, event_id: &EventId, thread: Option<&str>) -> Place {
+    let receipts = own_receipts(room, thread).await;
+    if receipts.iter().any(|receipt| **receipt == *event_id) {
+        return Place::BehindUs;
+    }
+    let Some((cache, _handles)) = crate::matrix::cache::room(room).await else {
+        return Place::News;
+    };
+    match cache.events().await {
+        Ok(events) => place_among(&events, room.own_user_id(), event_id, &receipts),
+        Err(err) => {
+            tracing::debug!(
+                why = %crate::logsafe::event_cache(&err),
+                "could not read event cache for the order of a notice"
+            );
+            Place::News
+        }
+    }
+}
+
+/// Where the message `event_id` of `room` (in `thread`, if it belongs to one) stands among
+/// `events`, messages of the room in its order, oldest first.
+pub(super) async fn place(
+    room: &Room,
+    events: &[TimelineEvent],
+    event_id: &EventId,
+    thread: Option<&str>,
+) -> Place {
+    let receipts = own_receipts(room, thread).await;
+    place_among(events, room.own_user_id(), event_id, &receipts)
+}
+
+/// Where the message `event_id` stands among `events` (oldest first), if we (`own`) have read up to
+/// `receipts`. It is behind us if it is one of those, or stands before one, or before our own join.
+fn place_among(
+    events: &[TimelineEvent],
+    own: &UserId,
+    event_id: &EventId,
+    receipts: &[OwnedEventId],
+) -> Place {
+    if receipts.iter().any(|receipt| **receipt == *event_id) {
+        return Place::BehindUs;
+    }
+    if !has(events, event_id) {
+        return Place::Unknown;
+    }
+    if at_or_before_receipt_in_stream(events, event_id, receipts)
+        || before_we_joined(events, own, event_id)
+    {
+        Place::BehindUs
+    } else {
+        Place::News
+    }
+}
+
+pub(super) fn has(events: &[TimelineEvent], event_id: &EventId) -> bool {
+    let mut ids = events.iter().rev().filter_map(TimelineEvent::event_id);
+    ids.any(|id| id == event_id)
+}
+
+/// What our own receipts in `room` point at that count for its message, or for one in `thread`:
+/// the public (`m.read`) and the private one (`m.read.private`), each for the whole room and for
+/// the thread. (The room's `"main"` receipt says nothing about threads, and counts for the
+/// messages outside of them.)
+async fn own_receipts(room: &Room, thread: Option<&str>) -> Vec<OwnedEventId> {
     let own = room.own_user_id();
     let scoped = match thread {
         Some(root) => OwnedEventId::try_from(root).ok().map(ReceiptThread::Thread),
@@ -205,12 +278,7 @@ async fn is_behind_us(room: &Room, event_id: &EventId, thread: Option<&str>) -> 
     {
         for kind in [ReceiptType::Read, ReceiptType::ReadPrivate] {
             match room.load_user_receipt(kind, &receipt_thread, own).await {
-                Ok(Some((seen_at, _receipt))) => {
-                    if seen_at == event_id {
-                        return true;
-                    }
-                    receipts.push(seen_at);
-                }
+                Ok(Some((seen_at, _receipt))) => receipts.push(seen_at),
                 Ok(None) => {}
                 Err(err) => {
                     tracing::debug!(
@@ -221,22 +289,7 @@ async fn is_behind_us(room: &Room, event_id: &EventId, thread: Option<&str>) -> 
             }
         }
     }
-    let Some((cache, _handles)) = crate::matrix::cache::room(room).await else {
-        return false;
-    };
-    match cache.events().await {
-        Ok(events) => {
-            at_or_before_receipt_in_stream(&events, event_id, &receipts)
-                || before_we_joined(&events, own, event_id)
-        }
-        Err(err) => {
-            tracing::debug!(
-                why = %crate::logsafe::event_cache(&err),
-                "could not read event cache for the order of a notice"
-            );
-            false
-        }
-    }
+    receipts
 }
 
 #[cfg(test)]
