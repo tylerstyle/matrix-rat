@@ -283,6 +283,7 @@ impl App {
         self.grant_restarted();
         self.qr_login_restarted();
 
+        let why = self.offline_or_demo_reason();
         if let Some(modal) = &mut self.modal {
             match modal {
                 Modal::Recovery(form) => {
@@ -290,6 +291,7 @@ impl App {
                 }
                 Modal::New(popup) => {
                     popup.stop_waiting();
+                    popup.stop_looking(why);
                     popup.past_asked = None;
                     popup.stop_checking();
                 }

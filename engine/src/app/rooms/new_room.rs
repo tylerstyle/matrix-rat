@@ -32,13 +32,7 @@ impl App {
         let owned_target = target.to_owned();
         let via_clone = via.clone();
         self.open_new_with(Stage::Preview, move |popup| {
-            Self::prepare_preview_popup(
-                popup,
-                owned_target,
-                via_clone,
-                false,
-                has_matrix.then_some(request),
-            );
+            Self::prepare_preview_popup(popup, owned_target, via_clone, false, request, has_matrix);
         });
         if has_matrix {
             self.manage(ManageCmd::Preview {
@@ -49,18 +43,30 @@ impl App {
         }
     }
 
-    /// After a restart of the worker: the preview that the one before it did not bring, or for
-    /// which there was none to ask. (Then the window offers to join without one, and goes on
-    /// doing so until it comes.)
+    /// After a restart of the worker: the preview that the one before it was asked for, or for
+    /// which there was none to ask. Until it comes nobody joins the room unseen, unless they
+    /// write the reason already: without a connection the window offers that.
     pub(in crate::app) fn ask_preview_again(&mut self) {
+        let is_missing = matches!(
+            &self.modal,
+            Some(Modal::New(popup))
+                if popup.stage == Stage::Preview && popup.preview_request.is_some()
+        );
+        if !is_missing {
+            return;
+        }
         let request = self.next_request();
         let Some(Modal::New(popup)) = &mut self.modal else {
             return;
         };
-        if popup.stage != Stage::Preview || popup.preview.is_some() {
-            return;
-        }
         popup.preview_request = Some(request);
+        // (That a button found nobody to ask is over.)
+        popup.error = None;
+        let writes = popup.field_mut().is_some() || !popup.preview_reason.is_empty();
+        if !writes {
+            popup.preview_loading = true;
+            popup.focus = popup.default_preview_focus();
+        }
         let (target, via) = (popup.preview_target.clone(), popup.preview_via.clone());
         self.manage(ManageCmd::Preview {
             request,
@@ -69,34 +75,32 @@ impl App {
         });
     }
 
-    /// After a restart of the worker: the rooms of a server's list, or the people, that the one
-    /// before it was looking for. And people for whom there was none to ask.
+    /// After a restart of the worker: the people or the rooms of a server's list that the one
+    /// before it was looking for, or that were typed while there was none.
     pub(in crate::app) fn search_again(&mut self) {
         let Some(Modal::New(popup)) = &mut self.modal else {
             return;
         };
-        // (Only the worker that brought the first page can bring the next one.)
-        let rooms = popup.dir_searching || popup.dir_loading_more || popup.dir_has_more;
-        let people = popup.user_search_gen.is_some() && popup.user_results.is_empty();
-        if people {
+        let for_people = matches!(popup.stage, Stage::Direct | Stage::Invite);
+        if for_people && popup.user_search_gen.is_some() {
             popup.user_searching = true;
             self.user_search_debounce = Some(Instant::now());
         }
-        if rooms && popup.stage == Stage::Browse {
+        // (Behind the preview of one of the rooms the list is asked for as that closes.)
+        if popup.stage == Stage::Browse && popup.dir_wanted {
             self.start_dir_search();
-        } else if rooms {
-            // Behind the preview of one of the rooms: asked for as that closes.
-            popup.clear_dir_search();
         }
     }
 
-    /// From the preview of a room back to the list in which it was found.
+    /// From the preview of a room back to the list in which it was found. Without a connection
+    /// that is shown as far as it is there.
     pub(super) fn back_to_browse(&mut self) {
+        let live = self.worker_live();
         let Some(Modal::New(popup)) = &mut self.modal else {
             return;
         };
         popup.go(Stage::Browse);
-        if popup.dir_search_gen.is_none() {
+        if popup.dir_search_gen.is_none() || popup.dir_wanted && live {
             self.start_dir_search();
         }
     }
@@ -106,15 +110,16 @@ impl App {
         target: String,
         via: Vec<String>,
         from_browse: bool,
-        request: Option<u64>,
+        request: u64,
+        is_asked: bool,
     ) {
         popup.preview_from_browse = from_browse;
         popup.preview_target = target;
         popup.preview_via = via;
         popup.preview = None;
         popup.preview_reason.set("");
-        popup.preview_loading = request.is_some();
-        popup.preview_request = request;
+        popup.preview_loading = is_asked;
+        popup.preview_request = Some(request);
         popup.error = None;
         popup.busy = None;
         popup.focus = popup.default_preview_focus();
@@ -567,7 +572,7 @@ impl App {
             }
             self.dir_search_debounce = Some(Instant::now());
         } else {
-            popup.dir_error = Some(offline_reason.to_owned());
+            popup.dir_not_asked(offline_reason);
         }
     }
 
@@ -628,7 +633,7 @@ impl App {
                     let server = sanitize_line(popup.dir_server.as_str()).trim().to_owned();
                     Some((filter, (!server.is_empty()).then_some(server)))
                 } else {
-                    popup.dir_error = Some(offline_reason.to_owned());
+                    popup.dir_not_asked(offline_reason);
                     None
                 }
             }
@@ -772,7 +777,7 @@ impl App {
         if !self.worker_live() {
             let offline_reason = self.offline_or_demo_reason();
             if let Some(Modal::New(popup)) = &mut self.modal {
-                popup.dir_error = Some(offline_reason.to_owned());
+                popup.dir_not_asked(offline_reason);
             }
             return;
         }
@@ -839,7 +844,8 @@ impl App {
                 target.clone(),
                 via.clone(),
                 true,
-                has_matrix.then_some(request),
+                request,
+                has_matrix,
             );
         }
         if has_matrix {

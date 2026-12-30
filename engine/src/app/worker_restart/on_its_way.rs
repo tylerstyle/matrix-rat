@@ -231,6 +231,20 @@ fn people_whom_the_worker_refused_to_look_for_are_looked_for_again() {
     assert_eq!(searched(&mut seat), ["bo"]);
 }
 
+#[test]
+fn a_search_for_people_that_was_answered_is_not_made_again() {
+    for results in [Vec::new(), vec![bob()]] {
+        let mut seat = new_chat();
+        look_for(&mut seat, "bo", "bo");
+        let found = results.len();
+        people_found(&mut seat, results);
+        restart(&mut seat);
+        wait(&mut seat);
+        assert!(searched(&mut seat).is_empty(), "{found} found");
+        assert_eq!(new_popup(&seat).user_results.len(), found);
+    }
+}
+
 /// The list of a server's rooms is open.
 fn browse(seat: &mut Seat) {
     seat.app
@@ -278,6 +292,23 @@ fn a_list_of_rooms_that_goes_on_is_asked_for_again() {
     assert_eq!(searched(&mut seat), [""]);
 }
 
+/// The words that were typed into the list, as those that find people.
+#[test]
+fn rooms_typed_while_there_is_no_connection_are_looked_for_once_there_is() {
+    let mut seat = Seat::new();
+    browse(&mut seat);
+    a_room_is_listed(&mut seat, false);
+    seat.app.on_worker_crashed(true);
+    type_text(&mut seat.app, "tea");
+    wait(&mut seat);
+    seat.seen();
+    assert!(seat.window_text().contains("Not connected"));
+    another_worker(&mut seat);
+    assert_eq!(searched(&mut seat), ["tea"]);
+    seat.seen();
+    assert!(!seat.window_text().contains("Not connected"));
+}
+
 #[test]
 fn a_list_of_rooms_that_was_refused_is_asked_for_again() {
     let mut seat = Seat::new();
@@ -298,6 +329,39 @@ fn a_list_of_rooms_that_was_refused_is_asked_for_again() {
     assert_eq!(pages.count(), 1);
     refused(&mut seat, commands);
     assert_eq!(searched(&mut seat), [""]);
+}
+
+/// The server was asked, and that it does not answer is what there is to say.
+#[test]
+fn a_list_of_rooms_that_failed_is_not_asked_for_again() {
+    let mut seat = Seat::new();
+    browse(&mut seat);
+    let generation = new_popup(&seat).dir_search_gen.expect("a search");
+    let message = "The server did not answer".to_owned();
+    seat.app.on_matrix(MatrixEvent::DirectoryError {
+        generation,
+        message: message.clone(),
+    });
+    restart(&mut seat);
+    assert!(searched(&mut seat).is_empty());
+    seat.seen();
+    assert!(seat.window_text().contains(&message));
+}
+
+/// Enter shows the room of that address, but there is nobody to ask for it.
+#[test]
+fn an_address_entered_while_there_is_no_connection_says_so_only_until_there_is() {
+    let mut seat = Seat::new();
+    browse(&mut seat);
+    seat.app.on_worker_crashed(true);
+    type_text(&mut seat.app, "#tea:example.org");
+    press(&mut seat, KeyCode::Enter);
+    seat.seen();
+    assert!(seat.window_text().contains("Not connected"));
+    another_worker(&mut seat);
+    assert!(searched(&mut seat).is_empty());
+    seat.seen();
+    assert!(seat.window_text().contains("Enter shows the room"));
 }
 
 /// The list stands behind the preview of one of its rooms while the worker is restarted.
@@ -323,6 +387,31 @@ fn a_list_of_rooms_that_goes_on_is_asked_for_again_as_the_preview_closes() {
         let again: &[&str] = if has_more { &[""] } else { &[] };
         assert_eq!(searched(&mut seat), again, "more to come: {has_more}");
     }
+}
+
+/// What is there of it stays to be read, and the rest is asked for later.
+#[test]
+fn back_from_a_preview_without_a_connection_the_list_of_rooms_is_as_it_was() {
+    let mut seat = Seat::new();
+    browse(&mut seat);
+    a_room_is_listed(&mut seat, true);
+    seat.app.maybe_load_more_dir(false);
+    assert!(new_popup(&seat).dir_loading_more);
+    press(&mut seat, KeyCode::Enter);
+    seat.app.on_worker_crashed(true);
+    for _ in 0..2 {
+        assert_eq!(new_popup(&seat).stage, Stage::Preview);
+        press(&mut seat, KeyCode::Esc);
+        assert_eq!(new_popup(&seat).stage, Stage::Browse);
+        seat.seen();
+        let shown = seat.window_text();
+        assert!(shown.contains("1+ public rooms"), "{shown}");
+        assert!(!shown.contains("loading more"), "{shown}");
+        press(&mut seat, KeyCode::Enter);
+    }
+    press(&mut seat, KeyCode::Esc);
+    another_worker(&mut seat);
+    assert_eq!(searched(&mut seat), [""]);
 }
 
 /// From where the worker was asked for threads since the last call.
@@ -612,6 +701,55 @@ fn no_preview(seat: &mut Seat) {
             request,
             result: Err("The server does not know this room".into()),
         }));
+}
+
+#[test]
+fn a_preview_that_was_refused_is_asked_for_again() {
+    let mut seat = Seat::new();
+    let commands = looks_at_a_room(&mut seat);
+    assert_eq!(previews(&commands), ["!public:example.org"]);
+    refused(&mut seat, commands);
+    assert_eq!(previews(&told(&mut seat)), ["!public:example.org"]);
+    let buttons = new_popup(&seat).preview_buttons();
+    assert_eq!(buttons, [PreviewButton::Cancel], "nobody joins it unseen");
+}
+
+/// The answer was that there is none, and it stands there.
+#[test]
+fn a_preview_that_failed_is_not_asked_for_again() {
+    let mut seat = Seat::new();
+    looks_at_a_room(&mut seat);
+    no_preview(&mut seat);
+    restart(&mut seat);
+    assert!(previews(&told(&mut seat)).is_empty());
+    seat.seen();
+    let shown = seat.window_text();
+    assert!(shown.contains("does not know this room"), "{shown}");
+}
+
+/// Without a connection the window offers to join without it. Whoever has begun with that goes on.
+#[test]
+fn a_preview_that_comes_late_interrupts_nobody() {
+    for joins in [false, true] {
+        let mut seat = Seat::new();
+        looks_at_a_room(&mut seat);
+        seat.app.on_worker_crashed(true);
+        press(&mut seat, KeyCode::Up);
+        type_text(&mut seat.app, "Bob asked me to join");
+        another_worker(&mut seat);
+        assert_eq!(previews(&told(&mut seat)), ["!public:example.org"]);
+        if joins {
+            press(&mut seat, KeyCode::Down);
+            press(&mut seat, KeyCode::Enter);
+            assert_eq!(new_popup(&seat).busy, Some("Joining…"));
+        }
+        let before = new_popup(&seat).focus;
+        no_preview(&mut seat);
+        let popup = new_popup(&seat);
+        assert_eq!(popup.focus, before, "joins: {joins}");
+        assert_eq!(popup.error.is_none(), joins, "joins: {joins}");
+        assert_eq!(popup.preview_reason.as_str(), "Bob asked me to join");
+    }
 }
 
 /// With nobody in the list yet, and with those whom the first letters found.
