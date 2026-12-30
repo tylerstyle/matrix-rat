@@ -4525,11 +4525,8 @@ fn phone_round5_paste_request_ids_short_login_and_popup_nits() {
         );
     }
 
-    // Item 3 + Round 6 Item 1: Report short branch at 100x6 (inner height 3) with
-    // "Also ignore" toggle (`already_ignored = false`, so `can_ignore = true`) + error
-    // drops the toggle row when unfocused and off, but shows the toggle (letting the
-    // error give way) when the toggle has focus or `also_ignore` is on so the user can
-    // never focus/flip/submit an unseen toggle.
+    // A report that went wrong, in a window of three rows: whether the user is ignored, too, and
+    // why it did not work are in sight all the time, and with them what has the focus.
     let mut rep = App::demo();
     let mut rform = ReportForm::new(
         "!r:example.org".into(),
@@ -4541,51 +4538,27 @@ fn phone_round5_paste_request_ids_short_login_and_popup_nits() {
     assert!(rform.can_ignore);
     rform.error = Some("Server refused report".into());
     rep.modal = Some(Modal::Report(rform));
-    let rep_v = render(&mut rep, 100, 6);
-    assert!(rep_v.contains("Reason"), "{rep_v}");
-    assert!(rep_v.contains("Send report"), "{rep_v}");
-    assert!(
-        rep_v.contains("Server refused report"),
-        "error must not be cut at inner height 3 when toggle is unfocused/off:\n{rep_v}"
-    );
-    assert!(
-        !rep_v.contains("Also ignore"),
-        "unfocused off toggle must give way before the error at inner height 3:\n{rep_v}"
-    );
-
-    // Tab to the toggle: toggle must appear (error gives way).
-    rep.on_event(key(KeyCode::Tab));
-    let rep_focused_v = render(&mut rep, 100, 6);
-    assert!(rep_focused_v.contains("Reason"), "{rep_focused_v}");
-    assert!(
-        rep_focused_v.contains("[ ] Also ignore this user"),
-        "focused toggle must be shown at inner height 3:\n{rep_focused_v}"
-    );
-    assert!(rep_focused_v.contains("Send report"), "{rep_focused_v}");
-    assert!(
-        rep.hits.rect_of(HitId::ReportIgnoreToggle).is_some(),
-        "{rep_focused_v}"
-    );
-    assert!(
-        !rep_focused_v.contains("Server refused report"),
-        "error gives way when toggle is shown at inner height 3:\n{rep_focused_v}"
-    );
-
-    // Space turns `also_ignore` on, Tab moves focus to Send report: toggle must STAY
-    // shown while `also_ignore` is on (error gives way).
-    rep.on_event(key(KeyCode::Char(' ')));
-    rep.on_event(key(KeyCode::Tab));
-    let rep_checked_v = render(&mut rep, 100, 6);
-    assert!(rep_checked_v.contains("Reason"), "{rep_checked_v}");
-    assert!(
-        rep_checked_v.contains("[x] Also ignore this user"),
-        "checked toggle must stay visible even after focus leaves it:\n{rep_checked_v}"
-    );
-    assert!(rep_checked_v.contains("Send report"), "{rep_checked_v}");
-    assert!(
-        !rep_checked_v.contains("Server refused report"),
-        "error gives way while checked toggle is shown at inner height 3:\n{rep_checked_v}"
-    );
+    let rows = ["Reason", "Also ignore this user", "Send report"];
+    for (press, shown, mark) in [
+        (None, [0, 1], "[ ]"),
+        (Some(KeyCode::Tab), [0, 1], "[ ]"),
+        (Some(KeyCode::Char(' ')), [0, 1], "[x]"),
+        (Some(KeyCode::Tab), [1, 2], "[x]"),
+    ] {
+        if let Some(press) = press {
+            rep.on_event(key(press));
+        }
+        let rep_v = render(&mut rep, 100, 6);
+        for (n, row) in rows.iter().enumerate() {
+            assert_eq!(rep_v.contains(row), shown.contains(&n), "{row}:\n{rep_v}");
+        }
+        assert!(rep_v.contains(&format!("{mark} Also ignore")), "{rep_v}");
+        assert!(rep_v.contains("Server refused report"), "{rep_v}");
+        assert!(
+            rep.hits.rect_of(HitId::ReportIgnoreToggle).is_some(),
+            "{rep_v}"
+        );
+    }
 
     // Item 4 + Round 6 Item 3: roominfo one_field short branch at inner height 4 with
     // >= 2 search results caps result rows so Start chat / Invite button and any error

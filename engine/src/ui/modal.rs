@@ -19,8 +19,7 @@ use crate::matrix::ReauthKind;
 use crate::modal::{
     CUSTOM_CELL, CUSTOM_CELL_TOUCH, EMOJI_CELL, EMOJI_CELL_TOUCH, EMOJI_ROW_HEIGHT_TOUCH,
     EmojiPicker, GridRowKind, IgnoredUsersPopup, LoginForm, Modal, Pick, PinnedPopup,
-    ReasonConfirmKind, ReasonConfirmPopup, ReportForm, Setting, SettingKind, SettingsMenu,
-    ToastPopup,
+    ReasonConfirmKind, ReasonConfirmPopup, Setting, SettingKind, SettingsMenu, ToastPopup,
 };
 use crate::notify::NotificationPermission;
 use crate::rowguard::CHOOSE_ANOTHER;
@@ -67,7 +66,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         Modal::Menu(menu) => super::menu::draw(frame, app, area, menu),
         Modal::Keybinds(editor) => super::keybinds::draw(frame, app, area, editor),
         Modal::IgnoredUsers(popup) => ignored_users(frame, app, area, popup),
-        Modal::Report(form) => report(frame, app, area, form),
+        Modal::Report(form) => super::report::draw(frame, app, area, form),
         Modal::Pinned(popup) => pinned(frame, app, area, popup),
         Modal::ReasonConfirm(confirm) => reason_confirm(frame, app, area, confirm),
         Modal::Sessions(popup) => super::devices::draw_sessions(frame, app, area, popup),
@@ -2628,139 +2627,6 @@ fn ignored_users(
                 app.hits.add(btn_rect, HitId::IgnoredUnignore(index));
             }
         }
-    }
-}
-
-fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
-    let prompt = format!(
-        "Report {}'s message to the homeserver administrators.",
-        sanitize_line(&form.sender_name)
-    );
-    let box_w = 64u16.min(area.width.saturating_sub(2));
-    let inner_w = box_w.saturating_sub(4).max(1) as usize;
-    let prompt_lines = crate::text::wrap_at_spaces(&prompt, inner_w);
-    let full_prompt = u16::try_from(prompt_lines.len()).unwrap_or(u16::MAX);
-    // Keep desktop identical when the prompt fits in 1–2 rows (`prompt_slot = 2`,
-    // `height = 11` or `9`), and grow cleanly when a narrow viewport wraps to 3+ rows.
-    let prompt_slot = if full_prompt <= 2 {
-        2
-    } else {
-        full_prompt.saturating_add(1)
-    };
-    let controls_full = if form.can_ignore { 7u16 } else { 5u16 };
-    let height = prompt_slot.saturating_add(controls_full).saturating_add(2);
-    let Some(rect) = centered(area, 64, height) else {
-        return;
-    };
-    let footer = if form.can_ignore {
-        "Tab move · Space toggle · Enter send · Esc cancel"
-    } else {
-        "Tab move · Enter send · Esc cancel"
-    };
-    let inner = popup(frame, app, area, rect, "Report message", footer);
-    let theme = app.theme.clone();
-
-    let has_err = form.error.is_some();
-    let (prompt_h, reason_y, show_toggle, toggle_y, submit_row, show_err) =
-        if inner.height >= prompt_slot.saturating_add(controls_full) {
-            let ry = prompt_slot;
-            let ty = ry + 2;
-            let sy = if form.can_ignore { ry + 4 } else { ry + 2 };
-            (full_prompt, ry, form.can_ignore, ty, sy, has_err)
-        } else {
-            // Short screen: explanation gives way first; if even the controls + error
-            // exceed `inner.height` (e.g. inner height 3 with toggle + error), drop the
-            // toggle row unless it is focused or already enabled (in which case the
-            // error gives way so the user never focuses, flips, or submits with an
-            // unseen ignore toggle).
-            let toggle_needed =
-                form.can_ignore && (Some(form.focus) == form.toggle_slot() || form.also_ignore);
-            let show_toggle =
-                form.can_ignore && (inner.height >= 3 + u16::from(has_err) || toggle_needed);
-            let show_err = has_err && inner.height >= if show_toggle { 4 } else { 3 };
-            let err_rows = u16::from(show_err);
-            let min_controls = if show_toggle { 3 } else { 2 } + err_rows;
-            let gap_rt = u16::from(inner.height > min_controls);
-            let gap_tb = u16::from(show_toggle && inner.height >= min_controls + 2);
-            let controls = min_controls + gap_rt + gap_tb;
-            let spare = inner.height.saturating_sub(controls);
-            let (ph, pgap) = if spare >= 2 {
-                (full_prompt.min(spare - 1), 1)
-            } else {
-                (full_prompt.min(spare), 0)
-            };
-            let ry = ph + pgap;
-            let ty = ry + 1 + gap_rt;
-            let sy = if show_toggle {
-                ty + 1 + gap_tb
-            } else {
-                ry + 1 + gap_rt
-            };
-            (ph, ry, show_toggle, ty, sy, show_err)
-        };
-
-    for (i, line) in prompt_lines
-        .into_iter()
-        .take(usize::from(prompt_h))
-        .enumerate()
-    {
-        frame.render_widget(
-            Line::from(Span::styled(line, theme.style(Role::Muted))),
-            row(inner, i as u16),
-        );
-    }
-
-    let reason = Field::new("Reason", &mut form.reason, InputTarget::ReportReason)
-        .focused(form.focus == ReportForm::REASON);
-    form_field(frame, &mut app.hits, &theme, row(inner, reason_y), reason);
-
-    if show_toggle && let Some(toggle_slot) = form.toggle_slot() {
-        let rect = row(inner, toggle_y);
-        if rect.width > 0 {
-            let focused = form.focus == toggle_slot;
-            let mark = if form.also_ignore { "[x]" } else { "[ ]" };
-            let label_style = if focused {
-                theme.style(Role::TitleFocused)
-            } else {
-                theme.style(Role::Text)
-            };
-            crate::ui::draw_line(
-                frame.buffer_mut(),
-                rect,
-                &Line::from(vec![
-                    Span::styled(
-                        format!("{mark} "),
-                        theme.style(if form.also_ignore {
-                            Role::StatusOk
-                        } else {
-                            Role::Muted
-                        }),
-                    ),
-                    Span::styled("Also ignore this user", label_style),
-                ]),
-            );
-            app.hits.add(rect, HitId::ReportIgnoreToggle);
-        }
-    }
-
-    let btn_row = row(inner, submit_row);
-    let label = " Send report ";
-    if btn_row.width > 0 {
-        let w = (width(label) as u16).min(btn_row.width);
-        let btn_rect = Rect::new(btn_row.x, btn_row.y, w, 1);
-        let btn_focused = form.focus == form.submit_slot();
-        button(frame, &theme, btn_rect, label, btn_focused);
-        app.hits.add(btn_rect, HitId::ReportSubmit);
-    }
-
-    if show_err && let Some(error) = &form.error {
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(&sanitize_line(error), inner.width as usize),
-                theme.style(Role::Error),
-            )),
-            row(inner, submit_row + 1),
-        );
     }
 }
 
