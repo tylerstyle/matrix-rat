@@ -1,5 +1,6 @@
-//! The crash note: eight lines, of which each may hold only what is on a list. It is written
-//! without asking for memory, and read back with the same strictness.
+//! The crash note: eight lines, of which each may hold only what is on a list. It is put together
+//! without asking for memory, since the terminal's panic hook does that too, and read back as
+//! strictly as it is written.
 
 use core::fmt::{self, Write as _};
 

@@ -1,5 +1,6 @@
-//! Crashes of the terminal program: the panic hook, and the note it writes to the disk. In the hook
-//! nothing takes a lock and nothing asks for memory: the thread that failed may hold either.
+//! Crashes of the terminal program: the panic hook, and the note that is left on the disk. The hook
+//! puts the note together and writes it without a lock and without asking for memory, for the
+//! thread that failed may hold either. The terminal and the log come after that.
 //!
 //! `note_file.rs` has the note on the disk, `worker_slot.rs` the place where a thread in the
 //! background failed.

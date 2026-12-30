@@ -1,6 +1,6 @@
-//! A look at the room: its newest messages, and as many older ones as it takes to reach what is
-//! known. From that follows which of them came since the last look. Where a message stands is
-//! not enough: some are loaded later, and some change.
+//! A look at the room: its newest messages, and older ones until something known is reached or a
+//! limit. From that follows which of them came since the last look. Where a message stands is not
+//! enough: some are loaded later, and some change.
 
 use std::collections::HashMap;
 use std::time::Duration;

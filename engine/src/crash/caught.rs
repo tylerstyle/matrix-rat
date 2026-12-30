@@ -1,5 +1,5 @@
-//! Panics that the program expects and catches, above all those of the SDK. They are no crash:
-//! no note is written for them.
+//! Panics that the program expects and catches, above all those of the SDK. They are no crash: in
+//! the terminal program no note is written for them.
 
 #[cfg(not(target_family = "wasm"))]
 use super::native;

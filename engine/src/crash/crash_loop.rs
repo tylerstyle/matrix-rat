@@ -1,5 +1,5 @@
-//! Crashes that follow each other within a minute, in the browser: they say that the store of
-//! messages is broken, and it is emptied at the next start.
+//! Crashes that follow each other within a minute, in the browser: what the page keeps of the
+//! messages may be what breaks it, so that is emptied at the next start.
 
 use core::fmt::Write as _;
 
