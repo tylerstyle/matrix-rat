@@ -98,7 +98,7 @@ pub(crate) struct ReadBounds {
 }
 
 impl ReadBounds {
-    /// Bounds for uploading a user file from disk (`matrix/upload.rs`): 5 s open/stat
+    /// Bounds for uploading a user file from disk (`matrix/upload/batch.rs`): 5 s open/stat
     /// hang check; then one 64 KiB chunk every `idle_timeout` at least, and the whole file
     /// within 30 min (about 55 KB/s for a 100 MB file); `decode_timeout` to decode.
     pub(crate) const fn for_upload(idle_timeout: Duration, decode_timeout: Duration) -> Self {

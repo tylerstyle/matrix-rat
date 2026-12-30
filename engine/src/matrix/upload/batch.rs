@@ -3,8 +3,8 @@
 //!
 //! A [`Batch`] waits in the lane of its room until what was sent there before is in the queue. Then
 //! it takes its files in their order ([`Batch::run`]): each is read and made ready (`ready.rs`) and
-//! put into the queue, and the app is told. However a send ends, the app hears which files did not
-//! go ([`not_sent`]): so none is lost, and none is sent twice.
+//! put into the queue, and the app is told. However a send ends, the app hears which of its files
+//! did not go, or that this is not certain ([`not_sent`]): so none is lost without a word.
 
 use std::sync::Arc;
 
@@ -45,7 +45,8 @@ pub(in crate::matrix) struct Sent {
 }
 
 /// A send of files on its way into the send queue: a piece of its room's lane
-/// ([`crate::matrix::lanes`]), which runs it ([`Self::run`]) and owes its answer ([`Self::answer`]).
+/// ([`crate::matrix::lanes`]), which runs it ([`Self::run`]) and owes its answer
+/// ([`Self::answer`]).
 pub(in crate::matrix) struct Batch {
     sent: Sent,
     client: Client,
