@@ -8,9 +8,11 @@
 //! | `names.rs` | the names of rooms and people beside a line |
 //! | `words.rs` | the words searched for, and the piece of a message around them |
 //! | `index.rs` | taking away the index of rooms that were left |
+//! | `testing.rs` | messages and edits made up for tests, here and elsewhere in the worker |
 //!
-//! Here: [`Searcher`], which runs one search at a time, and what it finds ([`SearchHit`]). Threads,
-//! pins, notifications and the room list read messages, edits and names through the same files. The
+//! Here: [`Searcher`], which runs one search at a time, what it finds ([`SearchHit`]), and the
+//! browser's answer: it has no index, so it says that there is no search. Threads, pins,
+//! notifications and the room list read messages, edits and names through the same files. The
 //! window is `app/global_search.rs`; the search within the open chat is `app/search.rs`.
 
 mod edits;
