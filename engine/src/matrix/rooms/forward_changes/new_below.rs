@@ -45,7 +45,10 @@ impl Entry {
         Self {
             id: event.and_then(|event| Some(event.event_id()?.to_owned())),
             from: message.map(|event| event.sender().to_owned()),
-            older: event.and_then(|event| event.origin()) == Some(EventItemOrigin::Pagination),
+            older: matches!(
+                event.and_then(|event| event.origin()),
+                Some(EventItemOrigin::Pagination)
+            ),
         }
     }
 }
