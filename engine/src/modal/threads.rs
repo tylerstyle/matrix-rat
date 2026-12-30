@@ -184,7 +184,7 @@ impl ThreadsPopup {
         };
         let with_extra = match self.load {
             ThreadsLoad::Done | ThreadsLoad::Failed => true,
-            ThreadsLoad::More => self.next.is_none(),
+            ThreadsLoad::More => self.lacks_first_page(),
             ThreadsLoad::Loading => false,
         };
         let extra = self.local.iter().filter(|thread| {
@@ -204,6 +204,11 @@ impl ThreadsPopup {
         let last = self.rows().saturating_sub(1);
         self.place
             .select(kept.unwrap_or(self.place.selected.min(last)));
+    }
+
+    /// The server was not asked yet, or its answer did not come.
+    pub fn lacks_first_page(&self) -> bool {
+        self.load == ThreadsLoad::More && self.next.is_none()
     }
 
     /// The selection has come near the end of what is loaded, and the server has more.

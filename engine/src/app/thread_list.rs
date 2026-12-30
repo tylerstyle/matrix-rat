@@ -197,9 +197,14 @@ impl App {
         }
     }
 
-    /// After a restart of the worker: the page that the one before it was asked for, the first
-    /// one too, or that nobody could be asked for meanwhile.
+    /// After a restart of the worker: the page that the one before it was asked for, or that nobody
+    /// could be asked for meanwhile. The first one also where the threads that the loaded messages
+    /// know of fill the window: it is not known which others there are.
     pub(super) fn threads_again(&mut self) {
+        if matches!(&self.modal, Some(Modal::Threads(popup)) if popup.lacks_first_page()) {
+            self.load_more_threads();
+            return;
+        }
         self.maybe_load_more_threads(true);
         self.maybe_load_more_threads(false);
     }

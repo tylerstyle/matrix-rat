@@ -349,6 +349,27 @@ fn the_first_page_of_threads_is_asked_for_again() {
     assert_eq!(threads_asked(&mut seat), [None]);
 }
 
+/// What the loaded messages know of fills the window, and is not all.
+#[test]
+fn the_first_page_of_threads_is_asked_for_again_below_many_that_are_known() {
+    let mut seat = Seat::new();
+    let messages = super::super::needs::messages();
+    let root = messages.iter().find(|message| message.thread.is_some());
+    let root = root.expect("a message with a thread");
+    let roots = (0..40).map(|at| {
+        let mut root = root.clone();
+        root.id = format!("$root{at}:example.org");
+        root.item = Some(ItemRef::Event(root.id.clone()));
+        root
+    });
+    seat.say(roots.collect());
+    seat.app.perform(Action::OpenThreads);
+    assert_eq!(threads_asked(&mut seat), [None]);
+    seat.seen();
+    restart(&mut seat);
+    assert_eq!(threads_asked(&mut seat), [None]);
+}
+
 #[test]
 fn the_next_page_of_threads_is_asked_for_again() {
     let mut seat = Seat::new();
