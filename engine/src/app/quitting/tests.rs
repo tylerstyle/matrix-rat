@@ -9,16 +9,20 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
 use crate::action::{Action, Pane};
+use crate::app::attach::tests::told_of;
+use crate::app::recovery::SAVE_FIRST;
 use crate::app::voice::VoiceNote;
 use crate::child::Ran;
 use crate::clipboard::{self, Done, Tool};
+use crate::devices::{KeysPopup, KeysStage};
 use crate::input::{
     InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crate::manage::{NewPopup, Stage};
-use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
+use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RecoveryKey};
 use crate::modal::Modal;
 use crate::model::{ItemRef, Message, Room, RoomKind};
+use crate::recovery::ShownKey;
 use crate::time::given::GivenClock;
 use crate::ui::hit::HitId;
 use crate::upload::tests::Scratch;
@@ -63,10 +67,19 @@ fn pastes(app: &mut App, dir: &Path) {
     app.finish_paste(Done { id, result });
 }
 
-fn records(app: &mut App) {
+/// A voice message waits in `room`.
+fn records(app: &mut App, room: &str) {
     let long = Duration::from_secs(3);
     let voice = VoiceNote::from_bytes(b"OggS".to_vec(), long, vec![100, 1024]);
-    app.attach.add_voice(("!b".into(), None), voice, 4);
+    app.attach.add_voice((room.into(), None), voice, 4);
+}
+
+/// A file of the user's is attached.
+fn attaches(app: &mut App, dir: &Path) {
+    let path = dir.join("cat.png");
+    std::fs::write(&path, b"a picture").unwrap();
+    let file = crate::upload::check(&path).unwrap();
+    assert_eq!(app.attach_files(vec![file]), 1);
 }
 
 fn begins_a_message(app: &mut App) {
@@ -170,14 +183,7 @@ fn a_pasted_picture_is_asked_about_wherever_it_waits_and_a_file_is_not() {
     }
 
     let goes: [(&str, Waits); 3] = [
-        ("a file of the user's", |app, dir| {
-            let path = dir.join("cat.png");
-            std::fs::write(&path, b"a picture").unwrap();
-            assert_eq!(
-                app.attach_files(vec![crate::upload::check(&path).unwrap()]),
-                1
-            );
-        }),
+        ("a file of the user's", |app, dir| attaches(app, dir)),
         ("one that was taken out again", |app, dir| {
             pastes(app, dir);
             press(app, KeyCode::Char('c'), KeyModifiers::CONTROL);
@@ -212,7 +218,7 @@ fn one_question_names_all_that_would_be_lost() {
         assert!(!app.should_quit());
     };
     pastes(&mut app, &dir.0);
-    records(&mut app);
+    records(&mut app, "!b");
     asks(
         &mut app,
         "You would lose a voice message and a pasted picture. Quit again to leave anyway.",
@@ -234,6 +240,130 @@ fn one_question_names_all_that_would_be_lost() {
     app.devices.recovery_request = None;
     clock.pass(GUARD);
     app.perform(Action::Quit);
+    assert!(app.should_quit());
+}
+
+/// What is in the send queue is safe there, though its send is not answered yet: only what the
+/// worker still has to read is asked about.
+#[test]
+fn of_a_send_only_what_is_not_in_the_queue_yet_is_asked_about() {
+    let clock = GivenClock::start();
+    let dir = Scratch::new("quit-part");
+    let (mut app, _commands) = connected();
+    pastes(&mut app, &dir.0);
+    records(&mut app, "!a");
+    attaches(&mut app, &dir.0);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let send = app.attach.last_send();
+    assert!(app.attachments().is_empty());
+    let quits = |app: &mut App| {
+        // (No answer to the question before.)
+        clock.pass(LEAVE_AGAIN);
+        app.toast = None;
+        ctrl_q(app);
+        assert!(app.attach.sends_out(), "the file of the user's is not read");
+        said(app).to_owned()
+    };
+    assert_eq!(
+        quits(&mut app),
+        "You would lose a voice message and a pasted picture. Quit again to leave anyway."
+    );
+    told_of(&mut app, send, 0, None);
+    assert_eq!(
+        quits(&mut app),
+        "A voice message is not sent yet. Quit again to leave anyway: it would be lost."
+    );
+    assert!(!app.should_quit());
+    told_of(&mut app, send, 1, None);
+    assert_eq!(quits(&mut app), "");
+    assert!(app.should_quit());
+}
+
+/// That is no question, so no second Quit answers it.
+#[test]
+fn a_recovery_key_on_the_screen_holds_however_often_the_user_quits() {
+    let clock = GivenClock::start();
+    let dir = Scratch::new("quit-key");
+    let (mut app, _commands) = connected();
+    pastes(&mut app, &dir.0);
+    app.perform(Action::Quit);
+    assert_eq!(said(&app), ONE_PICTURE);
+    let key = RecoveryKey::new("a key of no account".to_owned());
+    app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+        stage: KeysStage::Key(ShownKey::new(key, false, false)),
+        focus: None,
+    })));
+    for _ in 0..3 {
+        clock.pass(GUARD);
+        app.toast = None;
+        app.perform(Action::Quit);
+        assert_eq!(said(&app), SAVE_FIRST);
+        assert!(!app.should_quit());
+    }
+    // It is saved: now the picture is asked about, and that is a question.
+    app.modal = None;
+    clock.pass(LEAVE_AGAIN);
+    app.perform(Action::Quit);
+    assert_eq!(said(&app), ONE_PICTURE);
+    assert!(!app.should_quit());
+    clock.pass(GUARD);
+    app.perform(Action::Quit);
+    assert!(app.should_quit());
+}
+
+#[test]
+fn an_answer_is_only_about_what_was_named() {
+    let named = Lost {
+        key: Some(Key::First),
+        voice: 1,
+        recording: false,
+        pictures: 1,
+        message: false,
+    };
+    let more = [
+        Lost {
+            key: Some(Key::New),
+            ..named
+        },
+        Lost { voice: 2, ..named },
+        Lost {
+            recording: true,
+            ..named
+        },
+        Lost {
+            pictures: 2,
+            ..named
+        },
+        Lost {
+            message: true,
+            ..named
+        },
+    ];
+    for lost in more {
+        assert!(!lost.is_all_in(&named), "{lost:?}");
+        // The other way round there is less, or the other key.
+        assert_eq!(named.is_all_in(&lost), lost.key == named.key, "{lost:?}");
+    }
+    assert!(named.is_all_in(&named) && Lost::default().is_all_in(&named));
+}
+
+/// One picture is taken out, and another is pasted: there are as many as were named, but nobody was
+/// asked about this one.
+#[test]
+fn a_picture_in_place_of_the_one_that_was_named_is_asked_about() {
+    let clock = GivenClock::start();
+    let dir = Scratch::new("quit-other");
+    let (mut app, _commands) = connected();
+    pastes(&mut app, &dir.0);
+    ctrl_q(&mut app);
+    press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(app.attachments().is_empty());
+    pastes(&mut app, &dir.0);
+    clock.pass(GUARD);
+    ctrl_q(&mut app);
+    assert!(!app.should_quit());
+    clock.pass(GUARD);
+    ctrl_q(&mut app);
     assert!(app.should_quit());
 }
 
@@ -370,7 +500,7 @@ fn the_question_fits_a_narrow_window() {
         let (mut app, _commands) = connected();
         pastes(&mut app, &dir.0);
         pastes(&mut app, &dir.0);
-        records(&mut app);
+        records(&mut app, "!b");
         app.devices.recovery_request = Some(1);
         draw(&mut app, columns, rows);
         app.perform(Action::Quit);

@@ -1,8 +1,8 @@
 //! The user asks to quit (a key, the palette), and something would be lost with the app: a recovery
 //! key that is being made, a voice message, a pasted picture, a message begun to somebody there is
 //! no chat with yet. One question names all of it, and quitting once more within a few seconds goes
-//! ahead. (Files that were attached or dropped are not among it: they stay where they were. Drafts
-//! are kept.)
+//! ahead, unless something new came in between. (Files that were attached or dropped are not among
+//! it: they stay where they were. Drafts are kept.)
 //!
 //! A signal or a closed window asks nothing ([`App::quit`]). The browser has no Quit; whatever would
 //! load its page again asks for each of them by itself ([`App::apply_update`]).
@@ -50,12 +50,22 @@ struct Thing {
 }
 
 impl Lost {
-    /// Nothing of it is missing in `named`.
+    /// Nothing of it is missing in `named`. (A recording that has ended meanwhile is a voice message
+    /// like any other: that is not more than was named.)
     fn is_all_in(&self, named: &Self) -> bool {
-        self.key.is_some() <= named.key.is_some()
-            && self.voice <= named.voice
-            && self.pictures <= named.pictures
-            && self.message <= named.message
+        // Every field is named, so that a new one is not left out.
+        let Self {
+            key,
+            voice,
+            recording,
+            pictures,
+            message,
+        } = *self;
+        key.is_none_or(|key| named.key == Some(key))
+            && voice <= named.voice
+            && recording <= named.recording
+            && pictures <= named.pictures
+            && message <= named.message
     }
 
     fn things(&self) -> Vec<Thing> {
@@ -149,6 +159,14 @@ impl Thing {
                 short: format!("{n} {short}s"),
             },
         }
+    }
+}
+
+impl Quitting {
+    /// A picture or a recording has just begun to be among what would be lost: the last question was
+    /// not about this one, even if it named as many.
+    pub(super) fn something_came(&mut self) {
+        self.asked = None;
     }
 }
 

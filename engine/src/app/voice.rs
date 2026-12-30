@@ -600,6 +600,7 @@ impl App {
         self.stop_audio();
         // A new recording: an earlier "leave anyway" was not about this one.
         self.audio.leaving_anyway = false;
+        self.quitting.something_came();
         self.audio.next_id += 1;
         let id = self.audio.next_id;
         let limits = Limits::default();

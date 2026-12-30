@@ -103,6 +103,50 @@ fn quitting_with_a_voice_message_not_sent_asks_first() {
     assert!(app.should_quit(), "asked twice: it goes");
 }
 
+/// The question named a voice message, and that one is gone before the user quits again: the one
+/// being recorded now is another, and nobody was asked about it.
+#[test]
+fn a_recording_in_place_of_the_one_that_was_named_is_asked_about() {
+    let dir = Bin::new("quit-other", &[]);
+    let clock = GivenClock::start();
+    type Goes = fn(&mut App);
+    let ways: [(&str, bool, Goes); 2] = [
+        ("one that waited, taken out", true, |app| {
+            app.remove_attachment(0);
+            assert!(app.attachments().is_empty());
+        }),
+        ("one being recorded, given up", false, |app| {
+            assert!(app.cancel_recording());
+        }),
+    ];
+    for (what, waits, goes) in ways {
+        let mut app = offered();
+        app.set_focus(Pane::Composer);
+        app.perform(Action::RecordVoice);
+        let _request = recording(&mut app);
+        if waits {
+            done(&mut app, &dir, 12);
+        }
+        app.perform(Action::Quit);
+        assert!(!app.should_quit(), "{what}");
+        goes(&mut app);
+        clock.pass(GUARD);
+        app.perform(Action::RecordVoice);
+        let _request = recording(&mut app);
+        app.toast = None;
+        app.perform(Action::Quit);
+        assert!(!app.should_quit(), "{what}");
+        assert!(
+            toast(&app).starts_with("A voice message is being recorded. Quit again"),
+            "{what}: {}",
+            toast(&app)
+        );
+        clock.pass(GUARD);
+        app.perform(Action::Quit);
+        assert!(app.should_quit(), "{what}");
+    }
+}
+
 #[test]
 fn ctrl_q_that_is_held_down_does_not_throw_a_voice_message_away() {
     crate::app::again::ctrl_q_that_is_held_down_does_not_quit(|| {
