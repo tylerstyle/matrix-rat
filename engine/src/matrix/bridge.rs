@@ -1,5 +1,5 @@
 //! Room bridge state (`m.bridge` and `uk.half-shot.bridge`, MSC2346) and UI-only
-//! suppression of [`Shield::SenderMismatch`](crate::model::Shield) for the room's own bridge bot.
+//! suppression of [`Shield::SenderMismatch`](crate::model::Shield::SenderMismatch) for the room's own bridge bot.
 //!
 //! `matrix-sdk-ui 0.21.0`'s `SyncService` hardcodes `DEFAULT_REQUIRED_STATE` without
 //! `m.bridge` or `uk.half-shot.bridge`, and under MSC4186 (`State::After`) `matrix-sdk-base`
