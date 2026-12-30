@@ -75,3 +75,34 @@ async fn files_in_the_message_box_are_told_after_the_next_login() {
         }
     }
 }
+
+/// The worker looks once more for what "Log out" at the login screen loses, as soon as the store has
+/// the last drafts. Where it was given none, nothing of that has changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_worker_does_not_look_again_for_what_is_lost_where_it_was_given_no_draft() {
+    let stage = Stage::new("files-no-look").await;
+    let mut alice = Person::starts(&stage.root);
+    alice.logs_in(&stage.server).await;
+    alice.app.puts_a_file_in_the_box(ROOM);
+    *stage.turns.ended.lock().unwrap() = Some(Ended::Softly);
+    alice.worker.send(MatrixCmd::NudgeSync);
+    let end = tokio::time::Instant::now() + Duration::from_secs(60);
+    let is_noted = loop {
+        let event = tokio::time::timeout_at(end, alice.events.recv()).await;
+        let event = event.expect("it says so").expect("the worker runs");
+        let kept = match &event {
+            MatrixEvent::DraftsKept { places, noted, .. } => Some(places.is_empty() && *noted),
+            _ => None,
+        };
+        alice.takes(event);
+        if let Some(kept) = kept {
+            break kept;
+        }
+    };
+    assert!(is_noted, "it has noted the file, and no draft");
+    // (It answers one command after the other, so what it does with that comes before the end.)
+    alice.app.shut_down_worker();
+    while let Some(event) = alice.events.recv().await {
+        assert_ne!(event.describe(), "Queued", "it has looked again");
+    }
+}

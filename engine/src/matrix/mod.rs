@@ -939,6 +939,7 @@ impl Worker {
                     if places.is_empty() && !noted {
                         continue;
                     }
+                    let has_drafts = !places.is_empty();
                     let kept = MatrixEvent::DraftsKept {
                         user_id,
                         places,
@@ -946,8 +947,9 @@ impl Worker {
                     };
                     let _ = events.send(kept);
                     // What the form's "Log out" loses was counted before the store had these.
-                    if let Some((_, passphrase, ..)) =
-                        reauth.as_ref().filter(|_| options.take_waited)
+                    if let Some((_, passphrase, ..)) = reauth
+                        .as_ref()
+                        .filter(|_| options.take_waited && has_drafts)
                     {
                         Queued::tell_of_ended(paths, passphrase, fenced, events).await;
                     }
