@@ -904,16 +904,42 @@ async fn no_members_are_asked_for_in_a_new_room_whose_answer_says_that_we_are_in
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A room that we joined here, and the sync has not brought: the check waits for that, but not
-/// for good.
+/// A room that we joined here, and the sync has not brought: the check waits until the SDK has
+/// saved what the server says of it, but not for good.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_waits_for_what_the_server_says_of_a_room_and_not_for_good() {
+    use matrix_sdk::config::SyncSettings;
+    use serde_json::json;
+
+    use crate::matrix::spaces::fake;
+
     const NEW: &str = "!new:localhost";
-    let client = Server::default().client().await;
+    // With our membership.
+    let brings_it = json!({
+        "next_batch": "s2",
+        "rooms": { "join": { NEW: fake::joined(false, vec![]) } },
+    });
+    let answer = move |request: &fake::Request| {
+        if request.path.ends_with("/join") {
+            return Some(fake::Reply::Json(json!({ "room_id": NEW }).to_string()));
+        }
+        let is_second = request.path.ends_with("/sync") && request.query.contains("since=s1");
+        is_second.then(|| fake::Reply::Json(brings_it.to_string()))
+    };
+    let server = fake::Server::answering(json!({}), Box::new(answer)).await;
+    let client = fake::client(&server).await;
     let id = RoomId::parse(NEW).unwrap();
     let room = client.join_room_by_id(&id).await.unwrap();
     assert!(!room.is_state_partially_or_fully_synced());
-    let gives_up = OwnMembers::knows_us(room, Duration::from_millis(50));
-    let known = tokio::time::timeout(Duration::from_secs(20), gives_up).await;
+    let (moment, long) = (Duration::from_millis(50), Duration::from_secs(20));
+
+    let gives_up = OwnMembers::knows_us(room.clone(), moment);
+    let known = tokio::time::timeout(long, gives_up).await;
     assert_eq!(known, Ok(false));
+
+    let mut check = std::pin::pin!(OwnMembers::knows_us(room, long));
+    let at_once = tokio::time::timeout(moment, &mut check).await;
+    assert!(at_once.is_err(), "it did not wait: {at_once:?}");
+    client.sync_once(SyncSettings::default()).await.unwrap();
+    assert!(check.await);
 }
