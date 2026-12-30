@@ -12,9 +12,10 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 
+use super::note::{StackBuf, format_location_into, format_note_into};
 use super::{
     CrashNote, CrashPart, MAX_NOTE_READ_BYTES, MAX_NOTE_WRITE_BYTES, MAX_WHERE_LEN, RAW_PANIC_ENV,
-    StackBuf, format_location_into, format_note_into, now_utc_secs,
+    now_utc_secs,
 };
 use crate::paths::Paths;
 use crate::platform::Platform;
