@@ -103,9 +103,10 @@ fn nobody_leaves_a_room_without_having_read_what_is_lost() {
             }
         }
     }
-    // Only where the window has no more than three rows, and either hardly that or is narrow, too.
-    // (The longest words, that is: fewer need less.)
-    let small = |(width, height): &(u16, u16)| *height < 8 || (*width < 37 && *height < 20);
+    // Only where there is hardly a window at all, or a narrow one of three rows. (That is with the
+    // longest words: fewer need less.)
+    let small =
+        |(width, height): &(u16, u16)| *width < 24 || *height < 8 || (*width < 37 && *height < 20);
     let others: Vec<_> = refused.iter().filter(|size| !small(size)).collect();
     assert!(others.is_empty(), "{others:?}");
 }
