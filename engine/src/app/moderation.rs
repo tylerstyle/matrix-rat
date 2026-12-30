@@ -678,6 +678,8 @@ impl App {
             let preview = sanitize_line(&copy.body);
             dest.preview = (!preview.is_empty()).then_some(preview);
             dest.messages.push(copy);
+            // It may be the open room: its rows are laid out again.
+            self.timeline_rev += 1;
             self.show_forward_toast(to_room_id, String::new());
         }
     }
@@ -1697,6 +1699,30 @@ mod tests {
             [MatrixCmd::OpenEvent { room_id, event_id, thread_root: None, .. }]
                 if room_id == ROOM_A && event_id == "$remote:example.org"
         ));
+    }
+
+    #[test]
+    fn a_message_forwarded_into_the_open_room_of_the_demo_is_drawn_at_once() {
+        let mut app = App::demo();
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        screen(&mut app, &mut terminal);
+        let room = app.room_id().unwrap();
+        let before = app.messages().len();
+        let message = app
+            .messages()
+            .iter()
+            .find(|message| App::can_forward_message(message))
+            .unwrap();
+        let target = ForwardTarget {
+            from_room_id: room.clone(),
+            event_id: message.id.clone(),
+            preview: String::new(),
+        };
+
+        app.forward_to_room(target, room);
+        assert_eq!(app.messages().len(), before + 1);
+        screen(&mut app, &mut terminal);
+        assert_eq!(ui::outdated_row(&app), None);
     }
 
     #[test]

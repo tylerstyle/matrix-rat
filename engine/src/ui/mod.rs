@@ -53,6 +53,8 @@ pub use composer::Mic;
 #[cfg(test)]
 pub use composer::SYMBOLS;
 pub use jumbo::JumboPlacement;
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) use status::height as status_height;
 pub(crate) use status::notice_fits;
 pub(crate) use status::sync_status_label;
 #[cfg(test)]
