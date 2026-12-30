@@ -61,7 +61,7 @@ pub(in crate::matrix) fn extract_event_text(
 }
 
 /// The edit among `relations` that `original` (a text message or a file) shows: the newest
-/// one that counts (see [`super::source::valid_edit`]). One that does not count hides no
+/// one that counts (see [`valid_edit`]). One that does not count hides no
 /// other, and of two from the same moment the later in the list is taken, as in the
 /// timeline.
 pub(in crate::matrix) fn latest_edit<'a>(

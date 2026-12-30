@@ -149,7 +149,7 @@ async fn resolve_hit(
 ) -> Option<SearchHit> {
     let room = client.get_room(room_id)?;
     // Not from a room left here, which can look joined while it is not (see
-    // `super::left`): its messages are kept in the index until the session ends.
+    // `matrix/left.rs`): its messages are kept in the index until the session ends.
     if room.state() != RoomState::Joined || left.gone(&room) {
         return None;
     }

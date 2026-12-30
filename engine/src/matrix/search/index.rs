@@ -40,7 +40,7 @@ fn prune_search_dir(search_dir: &Path, joined_room_ids: &HashSet<String>) {
 }
 
 /// Returns the IDs of every currently joined room. Not those left in this session,
-/// which can look joined while they are not (see `super::left`): their index goes too.
+/// which can look joined while they are not (see `matrix/left.rs`): their index goes too.
 pub(in crate::matrix) fn joined_room_ids(client: &Client, left: &LeftRooms) -> HashSet<String> {
     client
         .joined_rooms()
