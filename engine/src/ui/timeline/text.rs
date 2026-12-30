@@ -346,3 +346,6 @@ fn styled(segment: &Segment, base: Style, theme: &Theme, reveal: bool) -> (Strin
     }
     (segment.text.clone(), style)
 }
+
+#[cfg(test)]
+mod tests;

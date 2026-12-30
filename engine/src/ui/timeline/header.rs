@@ -89,3 +89,6 @@ fn stamp(message: &Message, room: usize, lay: &Lay) -> Option<String> {
     .or_else(|| fits(&message.time).then(|| message.time.clone()))
     .filter(|stamp| !stamp.is_empty())
 }
+
+#[cfg(test)]
+mod tests;
