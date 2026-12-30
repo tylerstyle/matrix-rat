@@ -38,6 +38,7 @@ use matrix_sdk_base::crypto::{CryptoStoreError, OlmError, SessionRecipientCollec
 
 use super::answer::caught;
 use super::direct::Door;
+use super::invited;
 use super::manage::{explain, failed, room};
 use super::on_server::{self, NoState};
 use super::own_lists::{DirectChats, NotChanged};
@@ -957,6 +958,7 @@ pub(super) async fn join(
     room: &Room,
     direct: &DirectChats,
 ) -> Result<matrix_sdk::Result<()>, NotChanged> {
+    invited::readable(room, invited::PATIENCE).await;
     let before = room.state();
     let join = async {
         match room.join().await {
@@ -2653,5 +2655,78 @@ pub(in crate::matrix) mod tests {
         // One that is refused is a failure as before.
         let (_server, _client, room) = invited_to_a_chat(Some((403, "M_FORBIDDEN"))).await;
         assert!(matches!(join(&room, &direct).await, Ok(Err(_))));
+    }
+
+    /// The SDK has a room among the invitations before it can say who invited. Nobody gets in in
+    /// between, by the invitation or by the room's address: the keys to past messages are taken from
+    /// whoever invited, if that is known by then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invitation_is_accepted_once_it_says_who_it_is_from() {
+        for by_address in [false, true] {
+            let syncs = AtomicUsize::new(0);
+            let server = fake::Server::answering(
+                json!({}),
+                Box::new(move |request| {
+                    if request.path.ends_with("/sync") {
+                        let sync = syncs.fetch_add(1, Ordering::SeqCst);
+                        let mut invited = fake::invited(false);
+                        let events = invited["invite_state"]["events"].as_array_mut().unwrap();
+                        events.push(json!({
+                            "type": "m.room.member", "state_key": BOB, "sender": BOB,
+                            "content": { "membership": "join" },
+                        }));
+                        if sync == 0 {
+                            events.retain(|event| event["state_key"] != fake::ME);
+                        }
+                        let rooms = json!({ "invite": { ROOM: invited } });
+                        let news = json!({ "next_batch": format!("s{sync}"), "rooms": rooms });
+                        return Some(Reply::Json(news.to_string()));
+                    }
+                    (request.method == "POST" && request.path.contains("/join"))
+                        .then(|| Reply::Json(json!({ "room_id": ROOM }).to_string()))
+                }),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            let room = client.get_room(<&RoomId>::try_from(ROOM).unwrap()).unwrap();
+            assert_eq!(room.state(), RoomState::Invited);
+            assert!(invited::read_one(&room).await.is_none());
+
+            let direct = DirectChats::default();
+            let accept = async {
+                if by_address {
+                    let left = crate::matrix::left::LeftRooms::default();
+                    let joined = crate::matrix::manage::join(&client, &left, &direct, ROOM, &[]);
+                    assert!(joined.await.is_ok());
+                } else {
+                    assert!(matches!(join(&room, &direct).await, Ok(Ok(()))));
+                }
+            };
+            let hear = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let asked = count(&server, |r| r.path.contains("/join"));
+                assert_eq!(asked, 0, "by address: {by_address}");
+                client.sync_once(Default::default()).await.unwrap();
+            };
+            tokio::join!(accept, hear);
+            assert_eq!(room.state(), RoomState::Joined);
+            let from = client.get_pending_key_bundle_details_for_room(room.room_id());
+            assert!(from.await.unwrap().is_some(), "by address: {by_address}");
+        }
+    }
+
+    /// An invitation that never says who it is from is waited for only so long.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invitation_that_cannot_be_read_holds_nobody_up_for_long() {
+        let mut nameless = fake::invited(false);
+        let events = nameless["invite_state"]["events"].as_array_mut().unwrap();
+        events.retain(|event| event["state_key"] != fake::ME);
+        let server = fake::Server::start(json!({ "invite": { ROOM: nameless } })).await;
+        let client = fake::client(&server).await;
+        let room = client.get_room(<&RoomId>::try_from(ROOM).unwrap()).unwrap();
+        assert!(invited::read_one(&room).await.is_none());
+        let wait = invited::readable(&room, Duration::from_millis(50));
+        let long = Duration::from_secs(20);
+        assert!(tokio::time::timeout(long, wait).await.is_ok());
     }
 }

@@ -198,7 +198,7 @@ stays in view, or the newest one at the bottom when it was followed.
   (`files::Source`). An archive or a file to save comes back to the app and goes out as a download.
 - **Sending:** at most 100 MiB, or the server's limit where that is smaller. A file over 20 MB is never
   held whole: it is read, encrypted and uploaded in slices, around the SDK's send queue
-  (`engine/src/matrix/big_upload.rs`). No picture is decoded in wasm to send it.
+  (`engine/src/matrix/big_upload.rs` and the files in `big_upload/`). No picture is decoded in wasm to send it.
 - **Saving:** at most 100 MB on phones and 250 MB on computers, checked against the size the message
   states, the server's `Content-Length` and the bytes as they come. Opening a file downloads it, too:
   opening needs a gesture, and a finished download has none.

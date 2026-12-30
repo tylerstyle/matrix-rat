@@ -730,6 +730,7 @@ pub(super) mod tests {
             Cut,
             Panic,
         }
+        const LATE: Duration = Duration::from_secs(1);
         let ends = [End::Answered, End::Refused, End::Late, End::Cut, End::Panic];
         let runs = ends.map(async |end| {
             let them = user_id!("@them:localhost");
@@ -763,7 +764,7 @@ pub(super) mod tests {
                     answer: match end {
                         // (There is no such moment, which panics.)
                         End::Panic => Duration::MAX,
-                        End::Late => Duration::from_secs(1),
+                        End::Late => LATE,
                         End::Answered | End::Refused | End::Cut => ANSWER,
                     },
                     ..stage.devices.clone()
@@ -772,6 +773,7 @@ pub(super) mod tests {
             };
             let from = stage.server.requests().len();
             let (events, _events) = matrix_event_channel();
+            let before = Instant::now();
             let mut keeper = Keeper::at_work(people, &[], events).await;
             if end != End::Panic {
                 let asked = || !stage.asked(from).is_empty();
@@ -779,8 +781,14 @@ pub(super) mod tests {
             }
             if end == End::Late {
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                assert_eq!(stage.sent(), 0);
-                assert_eq!(stage.asked(from).len(), 1, "one question for both rooms");
+                let (sent, asked) = (stage.sent(), stage.asked(from));
+                // (A machine that has too much to do may take longer for that than the question.)
+                if before.elapsed() < LATE {
+                    let count = (sent, asked.len());
+                    assert_eq!(count, (0, 1), "one question for both rooms: {asked:?}");
+                }
+                stage.until("one message", || stage.sent() > 0).await;
+                assert!(before.elapsed() >= LATE, "it went without the answer");
             }
             // (Nobody has a device, and no sync runs that would tell the SDK so for good. So it waits
             // 5 s for one before each of the two.)

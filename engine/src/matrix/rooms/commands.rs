@@ -909,11 +909,11 @@ impl Timelines {
     }
 
     /// Files, through the send queue or (the browser's big ones) in slices; called from
-    /// `handle` on the heap (see there).
+    /// `handle_in_session` on the heap (see there).
     async fn handle_files(&mut self, command: MatrixCmd) {
         #[expect(
             clippy::wildcard_enum_match_arm,
-            reason = "only called from handle for files"
+            reason = "only called from handle_in_session for files"
         )]
         match command {
             MatrixCmd::SendFiles {
@@ -994,7 +994,7 @@ impl Timelines {
     async fn handle_poll_or_sticker(&mut self, command: MatrixCmd) {
         #[expect(
             clippy::wildcard_enum_match_arm,
-            reason = "only called from handle for poll and sticker commands"
+            reason = "only called from handle_in_session for poll and sticker commands"
         )]
         match command {
             MatrixCmd::SendSticker {
