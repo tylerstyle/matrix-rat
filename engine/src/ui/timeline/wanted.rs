@@ -26,11 +26,15 @@ pub(super) fn ask(app: &mut App, open: usize, seen: &InView, cache: &RowCache) {
             );
         }
     }
-    // Pictures within a page of the view are fetched ahead.
+    // Pictures within a page of the view are fetched ahead. One that was put off, as another download
+    // took too long, has no place among the rows but a line that says so, and is asked for again from
+    // there.
     for row in seen.near() {
-        if row.image.is_some_and(|slot| slot.row == 0)
-            && let Some(message) = app.rooms[open].messages.get(row.source)
+        if let Some(message) = app.rooms[open].messages.get(row.source)
             && let Some(info) = &message.image
+            && row
+                .image
+                .map_or_else(|| app.images.is_put_off(&info.key), |slot| slot.row == 0)
         {
             app.images.request(info);
         }

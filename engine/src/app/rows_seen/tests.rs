@@ -9,14 +9,15 @@ use crate::action::{Action, Pane};
 use crate::devices::{Click as DevicesClick, DevicesState};
 use crate::files::Source;
 use crate::input::{
-    InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind, ShellCommand,
+    InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode, MouseButton,
+    MouseEvent, MouseEventKind, ShellCommand,
 };
-use crate::manage::{Click as ManageClick, SettingSubview};
+use crate::manage::{Click as ManageClick, NewPopup, SettingSubview, Stage};
 use crate::matrix::{
-    EmoteCatalog, EmotePack, MatrixEvent, MatrixHandle, Session, SessionTrust, StickerItem,
+    EmoteCatalog, EmotePack, MatrixEvent, MatrixHandle, PastMessages, Session, SessionTrust,
+    StickerItem,
 };
-use crate::modal::{Modal, PollVotePopup};
+use crate::modal::{Modal, PollVotePopup, StickerPicker};
 use crate::model::{PollAnswer, PollInfo, Reaction, SendState};
 use crate::time::given::GivenClock;
 use crate::ui::rows_in_view::{LISTS, Seat, none};
@@ -144,12 +145,11 @@ const MORE: &[Opened] = &[
             .into();
     }),
     ("stickers of a pack that can be added", |app| {
-        assert!(app.open_stickers(""));
         let mut catalog = packs(&["rat00", "rat01"]);
         catalog.packs[0].room_id = Some("!rats:example.org".into());
         catalog.packs[0].state_key = Some("rats".into());
-        let room_id = app.room_id();
-        app.on_matrix(MatrixEvent::EmotePacks { room_id, catalog });
+        let picker = StickerPicker::new("!room:example.org".into(), "", &catalog, false);
+        app.modal = Some(Modal::Stickers(picker));
     }),
     ("completions", |app| {
         app.set_focus(Pane::Composer);
@@ -628,10 +628,10 @@ fn three(top: u16, first: u64) -> Vec<Row> {
     (0..3).map(row).collect()
 }
 
-/// Whether a click on the row in this line is taken, in a window.
+/// Whether a click on the row in this line is taken.
 fn meant(seen: &RowsSeen, line: u16) -> bool {
-    let row = seen.rows.iter().find(|row| row.at.y == line).unwrap();
-    seen.is_meant(Position::new(3, line), (row.at, row.id), row.seen, true)
+    let row = seen.rows.iter().rfind(|row| row.at.y == line).unwrap();
+    seen.is_meant(Position::new(3, line), (row.at, row.id), row.seen)
 }
 
 /// A line that comes above a list moves its rows, and all of them are the same ones.
@@ -652,9 +652,9 @@ fn a_click_waits_where_the_rows_were_pushed_down_a_line() {
     }
 }
 
-/// The same in a window, while something comes that nobody did, or that does nothing: the mouse on
+/// The same in a window, while something comes that nobody did, or that nothing takes: the mouse on
 /// its way to the row, the last key and button let go, the window that gets the focus with the
-/// click, and what a page does by itself.
+/// click, the Shift that is held for it, and what a page does by itself.
 #[test]
 fn what_is_no_act_makes_nothing_the_users_own_doing() {
     let clock = GivenClock::start();
@@ -666,13 +666,27 @@ fn what_is_no_act_makes_nothing_the_users_own_doing() {
             modifiers: KeyModifiers::NONE,
         })
     };
+    let key = |code| InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    let mut wrong = Vec::new();
     for event in [
         mouse(MouseEventKind::Moved),
         mouse(MouseEventKind::Up(MouseButton::Left)),
+        mouse(MouseEventKind::Down(MouseButton::Middle)),
+        mouse(MouseEventKind::Drag(MouseButton::Left)),
+        mouse(MouseEventKind::Drag(MouseButton::Right)),
+        mouse(MouseEventKind::ScrollLeft),
+        mouse(MouseEventKind::ScrollRight),
+        InputEvent::Scroll {
+            column: 5,
+            row: 5,
+            lines: 0,
+        },
         InputEvent::Key(KeyEvent {
             kind: KeyEventKind::Release,
             ..KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)
         }),
+        key(KeyCode::Modifier(ModifierKeyCode::LeftShift)),
+        key(KeyCode::CapsLock),
         InputEvent::Resize(80, 24),
         InputEvent::FocusLost,
         InputEvent::FocusGained,
@@ -685,29 +699,31 @@ fn what_is_no_act_makes_nothing_the_users_own_doing() {
     ] {
         let case = format!("{event:?}");
         let mut seat = list("sessions");
-        // All is well, which takes one line above the list, and then it is not, which takes three.
-        for vouched in [true, false] {
-            seat.look();
-            clock.pass(GUARD);
-            let Some(Ok(list)) = &mut seat.app.devices.list else {
-                panic!("no sessions");
-            };
-            list.vouched = vouched;
-            for session in &mut list.sessions {
-                session.trust = SessionTrust::Verified;
-            }
-        }
-        let third = HitId::Do(Action::Devices(DevicesClick::Row(2)));
-        let cell = row(&seat.app, third);
+        let cell = pushed_down(&mut seat, &clock);
         seat.app.on_event(event);
         seat.look();
-        assert_ne!(seat.app.hits.at(cell.0, cell.1), Some(third), "{case}");
+        assert_ne!(seat.app.hits.at(cell.0, cell.1), Some(THIRD), "{case}");
         click(&mut seat.app, cell);
-        assert!(refused(&seat.app), "{case}");
+        if !refused(&seat.app) {
+            wrong.push(format!("{case}: the click after it was taken at once"));
+        }
         clock.pass(GUARD);
         click(&mut seat.app, cell);
         assert!(!refused(&seat.app), "{case}");
     }
+    none(&wrong);
+
+    // The wheel is one: whoever turns it looks at what comes.
+    let mut seat = list("sessions");
+    let cell = pushed_down(&mut seat, &clock);
+    seat.app.on_event(InputEvent::Scroll {
+        column: cell.0,
+        row: cell.1,
+        lines: 1,
+    });
+    seat.look();
+    click(&mut seat.app, cell);
+    assert!(!refused(&seat.app));
 }
 
 /// Others are signed out elsewhere, and the window gets smaller: the buttons for the highlighted
@@ -780,32 +796,187 @@ fn a_row_that_was_gone_for_a_moment_is_still_the_one_that_is_meant() {
     assert!((4..7).all(|line| meant(&seen, line)));
 }
 
+/// Something that has no entry, on this line.
+fn other(id: HitId, line: u16) -> Row {
+    Row {
+        at: Rect::new(0, line, 20, 1),
+        id,
+        seen: None,
+        known: None,
+    }
+}
+
+/// These rows in a window that covers the first 20 lines.
+fn in_a_window(rows: impl IntoIterator<Item = Row>) -> Vec<Row> {
+    let ground = [HitId::Backdrop, HitId::Overlay].map(ground);
+    ground.into_iter().chain(rows).collect()
+}
+
+/// This, on the first 20 lines.
+fn ground(id: HitId) -> Row {
+    Row {
+        at: Rect::new(0, 0, 20, 20),
+        ..other(id, 0)
+    }
+}
+
 /// A list gets shorter, and what stands below it comes up: a button that has no entry.
 #[test]
 fn a_button_is_not_clicked_where_a_row_of_the_window_stood() {
     let clock = GivenClock::start();
-    let below = |line: u16| Row {
-        at: Rect::new(0, line, 20, 1),
-        id: HitId::GalleryMore,
-        seen: None,
-        known: None,
-    };
-    let list = |rows: usize, line: u16| {
-        let mut all: Vec<Row> = three(4, 0).into_iter().take(rows).collect();
-        all.push(below(line));
-        all
+    let list = |rows: usize| {
+        let button = other(HitId::GalleryMore, 4 + rows as u16);
+        three(4, 0).into_iter().take(rows).chain([button])
     };
     let mut seen = RowsSeen::default();
-    seen.drawn(list(3, 7));
+    seen.drawn(in_a_window(list(3)));
     assert!(meant(&seen, 7));
-    seen.drawn(list(2, 6));
+    seen.drawn(in_a_window(list(2)));
     assert!(!meant(&seen, 6));
-    // Where no window is open, nothing is held up: a room can be opened where one was.
-    let (at, id) = (Rect::new(0, 6, 20, 1), HitId::GalleryMore);
-    assert!(seen.is_meant(Position::new(3, 6), (at, id), None, false));
     clock.pass(GUARD);
     assert!(meant(&seen, 6));
+
+    // Where no window is open, nothing is held up: a room can be opened where one was, and the key
+    // bar of a phone, which has ground under it, takes a tap where it has just come.
+    for under in [None, Some(HitId::Overlay)] {
+        let screen = |rows| under.map(ground).into_iter().chain(list(rows)).collect();
+        let mut seen = RowsSeen::default();
+        seen.drawn(screen(3));
+        seen.drawn(screen(2));
+        assert!(meant(&seen, 6), "{under:?}");
+    }
 }
+
+/// The other way round: a list gets longer, and a row comes to where a button was.
+#[test]
+fn a_row_is_not_clicked_where_a_button_of_the_window_stood() {
+    let clock = GivenClock::start();
+    let mut seen = RowsSeen::default();
+    seen.drawn(in_a_window([other(HitId::GalleryMore, 5)]));
+    seen.drawn(in_a_window(three(4, 0)));
+    assert!(!meant(&seen, 5));
+    // Nobody aims at the ground of a window: the first entries that come can be clicked at once.
+    assert!(meant(&seen, 4) && meant(&seen, 6));
+    clock.pass(GUARD);
+    assert!(meant(&seen, 5));
+
+    // What stood there before the window was open is not in its list: a message, or a key of the
+    // bar on a phone.
+    for (under, id) in [
+        (None, HitId::Message(1)),
+        (Some(HitId::Overlay), HitId::GalleryMore),
+    ] {
+        let mut seen = RowsSeen::default();
+        seen.drawn(
+            under
+                .map(ground)
+                .into_iter()
+                .chain([other(id, 5)])
+                .collect(),
+        );
+        seen.drawn(in_a_window(three(4, 0)));
+        assert!(meant(&seen, 5), "{id:?}");
+    }
+}
+
+/// More people are found, and the window gets higher: one of them comes to where the button stood
+/// that begins the chat with whoever was typed, or invites them. In an invitation with the switch for
+/// the past, that is what they come to.
+#[test]
+fn nobody_is_picked_where_a_button_stood_before_they_were_found() {
+    let clock = GivenClock::start();
+    let shareable = Some(PastMessages::Shareable);
+    for (stage, past, button) in [
+        (Stage::Direct, None, ManageClick::Submit),
+        (Stage::Invite, None, ManageClick::Submit),
+        (Stage::Invite, shareable, ManageClick::Flip(NewPopup::SHARE)),
+    ] {
+        for before in [0, 1] {
+            let case = format!("{stage:?}, {button:?}, {before} found before");
+            let mut seat = list("people found");
+            let popup = people(&mut seat.app);
+            let mut found = std::mem::take(&mut popup.user_results);
+            found.truncate(5);
+            (popup.stage, popup.user_more) = (stage, false);
+            popup.room = Some(("!room:example.org".into(), "Rats".into()));
+            popup.past = past;
+            popup.user_results = found[..before].to_vec();
+            seat.look();
+            clock.pass(GUARD);
+            seat.look();
+            let button = HitId::Do(Action::Manage(button));
+            // (The line under the switch belongs to it.)
+            let at = seat.app.hits.rect_of(button).unwrap();
+            let cell = on_top(&seat.app, (at, button)).unwrap();
+            people(&mut seat.app).user_results = found;
+            seat.look();
+            let there = seat.app.hits.at(cell.0, cell.1);
+            assert!(
+                matches!(there, Some(HitId::UserSearchRow(_))),
+                "{case}: {there:?}"
+            );
+            let state_before = state(&seat.app);
+            click(&mut seat.app, cell);
+            assert!(refused(&seat.app), "{case}");
+            assert_eq!(state(&seat.app), state_before, "{case}");
+            clock.pass(GUARD);
+            click(&mut seat.app, cell);
+            assert!(!refused(&seat.app), "{case}");
+        }
+    }
+}
+
+/// The window for a new chat.
+fn people(app: &mut App) -> &mut NewPopup {
+    let Some(Modal::New(popup)) = &mut app.modal else {
+        panic!("no new chat");
+    };
+    popup
+}
+
+/// A click that is refused changes nothing: what others change after it is still theirs.
+#[test]
+fn a_click_that_is_not_taken_is_no_act() {
+    let clock = GivenClock::start();
+    let mut seat = list("sessions");
+    let cell = pushed_down(&mut seat, &clock);
+    seat.look();
+    click(&mut seat.app, cell);
+    assert!(refused(&seat.app));
+    // The lines above the list go again, and with them all rows are where they were.
+    all_is_well(&mut seat, true);
+    seat.look();
+    click(&mut seat.app, cell);
+    assert!(refused(&seat.app));
+    clock.pass(GUARD);
+    click(&mut seat.app, cell);
+    assert!(!refused(&seat.app));
+}
+
+/// Whether this device can say of the sessions that they are verified: that takes one line above
+/// the list, and three if not.
+fn all_is_well(seat: &mut Seat, vouched: bool) {
+    let Some(Ok(list)) = &mut seat.app.devices.list else {
+        panic!("no sessions");
+    };
+    list.vouched = vouched;
+    for session in &mut list.sessions {
+        session.trust = SessionTrust::Verified;
+    }
+}
+
+/// The sessions, a moment after all was well, and now it is not: that is not drawn yet. Where the
+/// third of them stands.
+fn pushed_down(seat: &mut Seat, clock: &GivenClock) -> Cell {
+    all_is_well(seat, true);
+    seat.look();
+    clock.pass(GUARD);
+    let cell = row(&seat.app, THIRD);
+    all_is_well(seat, false);
+    cell
+}
+
+const THIRD: HitId = HitId::Do(Action::Devices(DevicesClick::Row(2)));
 
 /// News has changed a list, and at once the user opens another one in its place: they do not go
 /// by the first one any more.

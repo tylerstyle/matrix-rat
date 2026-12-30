@@ -483,6 +483,20 @@ impl Model {
             if matches!(event, Event::Fenced) && people == People::Devices {
                 fenced = true;
             }
+            let is_it = |id: &u64, rooms: &[OwnedRoomId]| {
+                *id == number && rooms.iter().any(|id| id == room)
+            };
+            // (That counts whenever it is said.)
+            if let Event::Heard(Input::Devices {
+                number,
+                rooms,
+                answer: Devices::Fenced,
+            }) = event
+                && people == People::Devices
+                && is_it(number, rooms)
+            {
+                return End::CutShort;
+            }
             if at >= asked_at + ANSWER && !fenced {
                 end = index;
                 break;
@@ -490,9 +504,6 @@ impl Model {
             if fenced && no_network {
                 return End::CutShort;
             }
-            let is_it = |id: &u64, rooms: &[OwnedRoomId]| {
-                *id == number && rooms.iter().any(|id| id == room)
-            };
             match event {
                 Event::Heard(Input::Devices {
                     number,
@@ -503,7 +514,8 @@ impl Model {
                     Devices::LeftOut | Devices::Silent => return End::Answered(index, false),
                     Devices::NoNetwork if fenced => return End::CutShort,
                     Devices::NoNetwork => no_network = true,
-                    Devices::Fenced => return End::CutShort,
+                    // (Seen to above.)
+                    Devices::Fenced => {}
                 },
                 Event::Heard(Input::Members { number, rooms })
                     if people == People::Members && is_it(number, rooms) =>

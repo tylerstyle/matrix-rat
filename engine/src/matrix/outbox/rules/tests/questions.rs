@@ -353,6 +353,26 @@ fn a_question_from_before_the_page_was_frozen_is_asked_again_however_long_that_w
     }
 }
 
+/// The answer says so after the time of the question, and nobody has heard of the fence before that.
+#[test]
+fn a_question_that_was_cut_short_is_no_silence_however_late_that_is_heard() {
+    for late in [Duration::ZERO, ANSWER, ANSWER * 2] {
+        let mut world = after_an_outage();
+        let (number, rooms) = world.asked_for_devices().remove(0);
+        world.now += late;
+        world.hear(Input::Devices {
+            number,
+            rooms: rooms.clone(),
+            answer: Devices::Fenced,
+        });
+        assert!(world.rules.session.waits_for_devices(), "{late:?}");
+        assert_eq!(world.says(), "people");
+        assert_eq!(world.asked_for_devices(), [(number, rooms)]);
+        world.wait(ANSWER);
+        assert_eq!(world.says(), "goes", "the next one has a time of its own");
+    }
+}
+
 /// It had been told before the fence went up, and nobody says it a second time. The network may be back
 /// by the time that the page goes on.
 #[test]

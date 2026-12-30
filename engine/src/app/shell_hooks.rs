@@ -157,25 +157,10 @@ impl App {
         self.should_quit
     }
 
-    /// Ends the app at the shell's next turn (a signal, a closed window).
+    /// Ends the app at the shell's next turn (a signal, a closed window). Nothing holds it up, as
+    /// it does where the user asks for it ([`Self::quit_asked`]).
     pub fn quit(&mut self) {
         self.should_quit = true;
-    }
-
-    /// The user asked to quit (a key, the palette, a command, a menu). Quitting would
-    /// throw a recovery key away unseen: one on screen is saved first, and one being
-    /// made is left only when asked twice. So is a voice message recorded here and not
-    /// sent, and a message begun to somebody there is no chat with yet. (The shell ending the app, by a signal or a closed window, is not held up:
-    /// [`Self::quit`].)
-    pub(crate) fn quit_asked(&mut self) {
-        if !self.recovery_holds_leaving(crate::recovery::Leave::Quit)
-            && !self.voice_holds_leaving(crate::recovery::Leave::Quit)
-            && !self.message_holds_leaving(crate::recovery::Leave::Quit)
-        {
-            self.should_quit = true;
-        } else {
-            self.asks_for_it_again();
-        }
     }
 
     /// Whether something changed since the last frame, cleared by asking: the shell

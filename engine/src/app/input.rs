@@ -11,7 +11,8 @@ use super::{App, lists, typed};
 use crate::action::{Action, Pane};
 use crate::app::composer::ComposeMode;
 use crate::input::{
-    InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind, ShellCommand,
+    InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    ShellCommand,
 };
 use crate::keymap::{self, Context};
 use crate::lineedit::EditOutcome;
@@ -266,22 +267,51 @@ impl App {
         }
     }
 
-    /// Whether the user does something with this event, which goes by what they see. A mouse that
-    /// only moves, a key or button that comes up, a new size, and a window that gets the focus or
-    /// loses it say nothing. Nor does the page's own text field where it gets the focus, or says
-    /// what is in it already (a page does both by itself as a window goes; a tap on the field comes
-    /// from [`App::field_tapped`]), or where nothing takes its text.
+    /// Whether the user does something with this event, which goes by what they see: only what
+    /// something takes. Nobody does a new size, or the focus of the window. A page's own text field
+    /// gets the focus by itself as a window goes, and says what is in it already (a tap on it comes
+    /// from [`App::field_tapped`]).
     ///
-    /// To be asked before the event is taken: what was typed is in the field after that.
+    /// To be asked before the event is taken: what was typed is in the field after that. (That a
+    /// frame is wanted then says less: a new size wants one, too, and so does news.)
     pub(super) fn acts(&self, event: &InputEvent) -> bool {
         match event {
-            InputEvent::Key(key) => key.kind != KeyEventKind::Release,
-            InputEvent::Mouse(mouse) => {
-                !matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Up(_))
-            }
+            InputEvent::Key(key) => match key.kind {
+                // (Held for the click that follows, or for the next key.)
+                KeyEventKind::Press | KeyEventKind::Repeat => !matches!(
+                    key.code,
+                    KeyCode::Modifier(_)
+                        | KeyCode::CapsLock
+                        | KeyCode::NumLock
+                        | KeyCode::ScrollLock
+                ),
+                KeyEventKind::Release => false,
+            },
+            InputEvent::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown => true,
+                MouseEventKind::Drag(MouseButton::Left) => self.dragging_splitter,
+                MouseEventKind::Down(MouseButton::Middle)
+                | MouseEventKind::Drag(MouseButton::Right | MouseButton::Middle)
+                | MouseEventKind::Up(_)
+                | MouseEventKind::Moved
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight => false,
+            },
+            InputEvent::Scroll { lines, .. } => *lines != 0,
             InputEvent::Edit { text, .. } => self.is_changed_by(text),
-            InputEvent::Shell(command) => *command != ShellCommand::FocusText,
-            InputEvent::Paste(_) | InputEvent::Scroll { .. } => true,
+            InputEvent::Paste(_) => true,
+            InputEvent::Shell(command) => match command {
+                ShellCommand::Submit
+                | ShellCommand::Palette
+                | ShellCommand::Paste
+                | ShellCommand::SendComposer
+                | ShellCommand::Enter
+                | ShellCommand::RecordVoice
+                | ShellCommand::ViewerStep(_) => true,
+                ShellCommand::FocusText => false,
+            },
             InputEvent::Resize(..) | InputEvent::FocusGained | InputEvent::FocusLost => false,
         }
     }

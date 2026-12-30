@@ -97,6 +97,12 @@ impl Memo {
     pub(super) fn is_cut_short(&self) -> bool {
         self.laid.iter().any(|laid| laid.cut_short)
     }
+
+    /// Whether the message at `i` is one of those.
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(super) fn cut_short(&self, i: usize) -> bool {
+        self.laid.get(i).is_some_and(|laid| laid.cut_short)
+    }
 }
 
 /// Hand-written: the room's id stays out of logs.
@@ -126,6 +132,11 @@ struct Laid {
     emote_wants: usize,
 }
 
+/// Whether `room` is a chat with one person: a read marker says "read" there, as nobody else can have.
+pub(super) fn one_person(room: &Room) -> bool {
+    room.kind == RoomKind::Person
+}
+
 /// Lays out the rows of `room` as [`RowCache`] holds them, with notes and read
 /// markers, keeping those of `previous` that are what they would be laid out as now.
 /// `theme`: the theme's revision (see `RowKey`).
@@ -144,7 +155,7 @@ pub(super) fn lay_out(
         width: lay.max_width,
         theme,
         read_markers,
-        direct: room.kind == RoomKind::Person,
+        direct: one_person(room),
         way_back: lay.way_back,
         dates: lay.dates,
         big: lay.big,
@@ -253,6 +264,7 @@ pub(super) fn lay_out(
         colour_tries: if memo.is_cut_short() { colour_tries } else { 0 },
         memo,
         anchor: None,
+        just_drawn: false,
     }
 }
 

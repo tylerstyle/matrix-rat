@@ -2,6 +2,8 @@
 //! Tab completion (in the browser: its file picker, and the files it hands over,
 //! `App::on_files`), and the files waiting in the composer until Enter sends them.
 
+mod lost;
+
 use std::collections::HashMap;
 
 use super::{App, ComposeMode};
@@ -1918,7 +1920,7 @@ crate::app::fresh::fields!(AttachState {
 });
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::PathBuf;
 
     use ratatui::Terminal;
@@ -3043,7 +3045,7 @@ mod tests {
     }
 
     /// The worker's word on the file at `at` of `send`: refused, or in the send queue.
-    fn told_of(app: &mut App, send: u64, at: usize, refused: Option<&str>) {
+    pub(in crate::app) fn told_of(app: &mut App, send: u64, at: usize, refused: Option<&str>) {
         app.on_matrix(MatrixEvent::FileOfSend {
             send,
             at,

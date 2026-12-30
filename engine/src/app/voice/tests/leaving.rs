@@ -118,7 +118,7 @@ fn quitting_with_a_voice_message_not_sent_asks_first() {
 
     let _path = done(&mut app, &dir, 12);
     assert_eq!(app.attachments().len(), 1);
-    app.audio.leave_asked = None;
+    app.quitting.was_long_ago();
     app.perform(Action::Quit);
     assert!(!app.should_quit());
     assert_eq!(
@@ -127,6 +127,50 @@ fn quitting_with_a_voice_message_not_sent_asks_first() {
     );
     app.perform(Action::Quit);
     assert!(app.should_quit(), "asked twice: it goes");
+}
+
+/// The question named a voice message, and that one is gone before the user quits again: the one
+/// being recorded now is another, and nobody was asked about it.
+#[test]
+fn a_recording_in_place_of_the_one_that_was_named_is_asked_about() {
+    let dir = Bin::new("quit-other", &[]);
+    let clock = GivenClock::start();
+    type Goes = fn(&mut App);
+    let ways: [(&str, bool, Goes); 2] = [
+        ("one that waited, taken out", true, |app| {
+            app.remove_attachment(0);
+            assert!(app.attachments().is_empty());
+        }),
+        ("one being recorded, given up", false, |app| {
+            assert!(app.cancel_recording());
+        }),
+    ];
+    for (what, waits, goes) in ways {
+        let mut app = offered();
+        app.set_focus(Pane::Composer);
+        app.perform(Action::RecordVoice);
+        let _request = recording(&mut app);
+        if waits {
+            done(&mut app, &dir, 12);
+        }
+        app.perform(Action::Quit);
+        assert!(!app.should_quit(), "{what}");
+        goes(&mut app);
+        clock.pass(GUARD);
+        app.perform(Action::RecordVoice);
+        let _request = recording(&mut app);
+        app.toast = None;
+        app.perform(Action::Quit);
+        assert!(!app.should_quit(), "{what}");
+        assert!(
+            toast(&app).starts_with("A voice message is being recorded. Quit again"),
+            "{what}: {}",
+            toast(&app)
+        );
+        clock.pass(GUARD);
+        app.perform(Action::Quit);
+        assert!(app.should_quit(), "{what}");
+    }
 }
 
 #[test]
@@ -231,8 +275,8 @@ fn a_question_before_leaving_is_not_answered_for_the_next_session() {
     // Nor does "leave anyway" hold for a recording that waits there without one having
     // been begun (that takes it back).
     let (mut app, _request) = session();
-    assert!(app.voice_holds_leaving(crate::recovery::Leave::Reload));
-    assert!(!app.voice_holds_leaving(crate::recovery::Leave::Reload));
+    assert!(app.voice_holds_leaving());
+    assert!(!app.voice_holds_leaving());
     assert!(!app.voice_at_stake(), "chosen");
     next_session(&mut app);
     let note = VoiceNote::from_bytes(b"OggS".to_vec(), Duration::from_secs(3), vec![100]);

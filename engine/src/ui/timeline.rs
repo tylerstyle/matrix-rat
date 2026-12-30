@@ -33,6 +33,7 @@
 //! | `corners.rs` | over the messages: pills in the corners, the scrollbar |
 //! | **Tests only** | |
 //! | `changes.rs` | what stands next to a message whose change waits or was refused |
+//! | `samples.rs` | a room with one of everything that messages are laid out from |
 
 mod banners;
 mod cache;
@@ -54,6 +55,8 @@ mod preview;
 mod reactions;
 mod receipts;
 mod row;
+#[cfg(test)]
+pub(crate) mod samples;
 mod sound;
 mod text;
 mod title;
@@ -72,6 +75,11 @@ use crate::modal::Modal;
 #[cfg(test)]
 pub(crate) use cache::COLOUR_TRIES;
 pub use cache::RowCache;
+#[cfg(test)]
+pub(crate) use cache::kept_rows;
+pub(crate) use cache::outdated_by_drawing;
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) use cache::outdated_row;
 
 /// Draws the timeline into `area`. `popup`: where the completion popup goes over it
 /// later in this frame.
@@ -133,6 +141,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
 
     // Kept for the next frame.
     cache.anchor = seen.anchor(&app.timeline, &app.rooms[open].messages);
+    cache.just_drawn = true;
     app.row_cache = Some(cache);
 }
 

@@ -411,6 +411,7 @@ fields!(App {
     drafts,
     offline_drafts,
     waited,
+    quitting,
     queued,
     sends_wait,
     edits,
@@ -760,6 +761,7 @@ const BEGUN: &[Begun] = &[
     }),
     ("a recording, and to leave", BROWSER, |stage| {
         stage.app.perform(Action::RecordVoice);
+        stage.app.voice_holds_leaving();
         stage.app.quit_asked();
     }),
     ("a voice message that waits", BROWSER, |stage| {
@@ -1727,6 +1729,7 @@ const STAYS: &[Stays] = &[
             "row_cache.key.theme",
             "row_cache.key.width",
             "row_cache.rows",
+            "rows_seen.rows",
             "timeline.page",
             "title_written",
             "video_bottom_rows",
@@ -1937,6 +1940,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "jumbo.placements",
             "jumbo.standing",
             "rows_seen.by_others",
+            "rows_seen.refused",
             "should_quit",
             "suspend_requested",
             "typing_from",
@@ -1949,6 +1953,8 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "row_cache.anchor",
             "row_cache.colour_tries",
             "row_cache.emote_wants",
+            "row_cache.just_drawn",
+            "row_cache.key.direct",
             "row_cache.key.emotes",
             "row_cache.key.revealed",
             "row_cache.key.room",

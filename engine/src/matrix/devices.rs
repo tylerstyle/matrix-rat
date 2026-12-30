@@ -42,7 +42,7 @@ use zeroize::Zeroizing;
 use super::answer::{self, Listener as _, afterwards, answer, caught};
 use super::crypto_handle::CryptoHandle;
 use super::dehydrated::{BeforeNewKey, CatchCmd, CatchOutcome, Catcher, Catching, Fetching, Rest};
-use super::direct::{Door, Unsaid};
+use super::direct::{Blocked, Door, Unsaid};
 use super::grant::{self, GrantEnd, GrantStep, GrantSupport};
 use super::recovery::new_key::{self, Made, Which};
 use super::recovery::{self, RecoveryKey, RecoveryOutcome};
@@ -981,21 +981,18 @@ async fn watch(
     let mut devices = encryption.devices_stream().await.ok().map(Box::pin);
     let mut backup_states = Box::pin(backups.state_stream());
     let mut uploads = Box::pin(backups.wait_for_steady_state().subscribe_to_progress());
-    // Devices without keys whose keys were asked for: once is enough per opening.
-    let mut asked = HashSet::new();
+    let mut keyless = Keyless::default();
     let mut last_list = None;
     let mut last_backup = None;
     let mut last_catching = None;
     let mut server = ServerBackup::Unknown;
     let mut upload = BackupUpload::Unknown;
     let mut fetch = true;
-    // What the last look could not ask for behind the write fence is asked for right after it.
-    let mut was_fenced = false;
     loop {
         if fetch {
             // Each look within its budget: one that is never answered would leave the
             // popup at "loading" for good (in the browser nothing else ends it).
-            let now = rt::timeout(budget, list(&client, &door, &mut asked, budget))
+            let now = rt::timeout(budget, list(&client, &door, &mut keyless, budget))
                 .await
                 .unwrap_or_else(|_| {
                     Err(format!(
@@ -1003,7 +1000,6 @@ async fn watch(
                         requests::TOO_SLOW
                     ))
                 });
-            was_fenced = door.is_fenced();
             if last_list.as_ref() != Some(&now) {
                 let _ = events.send(MatrixEvent::Devices(DevicesEvent::List {
                     watch: id,
@@ -1074,7 +1070,8 @@ async fn watch(
                     }
                 }
                 () = refresh.notified() => break true,
-                () = door.while_fenced(), if was_fenced => break true,
+                // (It may be down already: the page was frozen, and has gone on.)
+                () = door.while_fenced(), if keyless.is_cut_short => break true,
                 () = &mut poll => break true,
             }
         };
@@ -1085,20 +1082,29 @@ async fn watch(
     }
 }
 
+/// The sessions of which the store has no keys, from one look at them to the next.
+#[derive(Default)]
+pub(super) struct Keyless {
+    /// Their keys were asked for. Each is asked about once, so that a session that simply
+    /// has no keys (a bot, a bridge, an old web login) costs one request, not one per look.
+    pub(super) asked: HashSet<OwnedDeviceId>,
+    /// The write fence cut the question of the last look short: that one was not asked.
+    is_cut_short: bool,
+}
+
 /// The account's sessions as the server lists them, each with what the crypto store
-/// knows about its keys. `asked` remembers the devices whose keys were asked for
-/// because the store had none: each is asked about once, so that a session that
-/// simply has no keys (a bot, a bridge, an old web login) costs one request, not one
-/// per look. A question that the write fence of `door` cut short was not asked.
+/// knows about its keys. It is asked for those of which the store has none, unless they are
+/// among the `keyless` that were asked about before.
 ///
 /// The caller waits for `budget`. The list is there also where nobody answers for the keys in time.
 pub(super) async fn list(
     client: &Client,
     door: &Door,
-    asked: &mut HashSet<OwnedDeviceId>,
+    keyless: &mut Keyless,
     budget: Duration,
 ) -> Result<SessionList, String> {
     let began = Instant::now();
+    keyless.is_cut_short = false;
     let (Some(user_id), Some(own)) = (client.user_id(), client.device_id()) else {
         return Err("Not logged in".to_owned());
     };
@@ -1108,7 +1114,7 @@ pub(super) async fn list(
         .map_err(|err| format!("Could not load the sessions: {err}"))?;
     let encryption = client.encryption();
     let mut known = encryption.get_user_devices(user_id).await.ok();
-    let keyless: Vec<OwnedDeviceId> = response
+    let without: Vec<OwnedDeviceId> = response
         .devices
         .iter()
         .filter(|device| {
@@ -1118,7 +1124,7 @@ pub(super) async fn list(
         })
         .map(|device| device.device_id.clone())
         .collect();
-    if keyless.iter().any(|device| !asked.contains(device)) {
+    if without.iter().any(|device| !keyless.asked.contains(device)) {
         // The store hears of a new device with a later sync; ask for the keys now, so
         // that a session is not shown as having none while they are on their way.
         let asks = || {
@@ -1131,8 +1137,9 @@ pub(super) async fn list(
         if let Err(unsaid) = &told {
             tracing::debug!(why = %unsaid.why(), "could not fetch our own keys");
         }
+        keyless.is_cut_short = matches!(told, Err(Unsaid::Blocked(Blocked::Fenced)));
         if !matches!(told, Err(Unsaid::Blocked(_))) {
-            asked.extend(keyless);
+            keyless.asked.extend(without);
         }
         known = encryption.get_user_devices(user_id).await.ok();
     }

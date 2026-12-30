@@ -210,14 +210,14 @@ impl App {
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && !self.click_is_on_what_is_seen(mouse.column, mouse.row)
         {
-            return;
+            return self.click_is_refused();
         }
         if self.menu_mouse(&mouse, hit) {
             return;
         }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) && self.clicked_unseen(hit)
         {
-            return;
+            return self.click_is_refused();
         }
         #[expect(
             clippy::wildcard_enum_match_arm,
