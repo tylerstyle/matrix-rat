@@ -27,7 +27,7 @@ use crate::matrix::identity::tests::new_identity;
 use crate::matrix::invited;
 use crate::matrix::manage::{Change, ManageCmd, ManageEvent, RoomJoinRule};
 use crate::matrix::own_lists::DirectChats;
-use crate::matrix::verify::tests::{first_device, new_account, plain_login, wait_for};
+use crate::matrix::testing::{first_device, new_account, plain_login, wait_for};
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle};
 
 const BUDGET: Duration = Duration::from_secs(20);

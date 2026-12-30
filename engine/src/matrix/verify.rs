@@ -451,4 +451,4 @@ fn could_not(what: &'static str, err: &(dyn std::error::Error + 'static)) -> Str
 pub(super) mod on_a_server;
 
 #[cfg(test)]
-pub(super) mod tests;
+mod tests;

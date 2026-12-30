@@ -3,11 +3,6 @@ use std::time::Duration;
 use super::{VerifyCmd, VerifyUpdate};
 use crate::matrix::{MatrixCmd, MatrixEvent};
 
-// `invite/on_a_server.rs` still takes them from here.
-pub(in crate::matrix) use crate::matrix::testing::{
-    first_device, new_account, plain_login, wait_for,
-};
-
 #[test]
 fn debug_output_hides_the_password() {
     let command = MatrixCmd::Verification(VerifyCmd::SetUp {
