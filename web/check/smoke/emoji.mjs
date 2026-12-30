@@ -1,11 +1,14 @@
 // The emoji window on a phone, and the emoji that are pictures from a room's own pack.
 
-import { noted, ok, sessionUrl, sleep } from "./driver/run.mjs";
+import { noted, ok, sessionUrl, sleep, until } from "./driver/run.mjs";
 import { expectedFailures } from "./driver/network.mjs";
 import { demoUrl, GRID, Page } from "./driver/page.mjs";
-import { afterLogin, isSyncedScreen } from "./driver/login.mjs";
+import { logInOn } from "./driver/login.mjs";
+import { ask, createRoom, sendMessage, upload } from "./driver/server.mjs";
+import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
+import { openRoomOn } from "./driver/chat.mjs";
 
-// --- 2a'. The emoji window of a phone answers a tap: the outline, the flash and the line with
+// --- The emoji window of a phone answers a tap: the outline, the flash and the line with
 // the message (demo) ---
 
 export async function emojiTap() {
@@ -504,62 +507,26 @@ export async function emojiTap() {
   }
 }
 
-// --- 5a-6b. Browser custom emoji pictures (m.room.image_pack + inline <img>) ----------
+// --- Browser custom emoji pictures (m.room.image_pack + inline <img>) ----------------
 
 export async function emojiWeb() {
-  const homeserver = new URL(sessionUrl).origin;
-  const cs = async (method, path, token, body, contentType = "application/json") => {
-    const headers = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (body !== undefined && body !== null) headers["Content-Type"] = contentType;
-    const res = await fetch(`${homeserver}${path}`, {
-      method,
-      headers,
-      body: body === undefined || body === null
-        ? undefined
-        : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
-      signal: AbortSignal.timeout(15000),
-    });
-    const text = await res.text();
-    let json = null;
-    try { json = text ? JSON.parse(text) : null; } catch {}
-    return { ok: res.ok, status: res.status, json, text };
-  };
-  let bobToken = null;
-  let roomId = null;
+  let bobToken = "";
+  let roomId = "";
   const emotePage = await Page.open("emoji-web-custom", null, 1280, 800);
   try {
-    const login = await cs("POST", "/_matrix/client/v3/login", null, {
-      type: "m.login.password",
-      identifier: { type: "m.id.user", user: "bob" },
-      password: "bobpass",
-      initial_device_display_name: "smoke emoji-web",
-    });
-    bobToken = login.json?.access_token ?? null;
-    if (bobToken) noted.secret("token", bobToken);
-    if (login.json?.user_id) noted.named("user", login.json.user_id);
-
-    const created = bobToken ? await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "Emoji Web Room",
-      preset: "private_chat",
-    }) : { ok: false };
-    roomId = created.json?.room_id ?? null;
-    if (roomId) noted.named("room", roomId);
+    bobToken = (await logInAtServer("bob", "bobpass", "smoke emoji-web")).access_token;
+    roomId = await createRoom(bobToken, "Emoji Web Room");
 
     // 1x1 solid orange PNG custom emoji (valid magic bytes, tiny static payload).
     const tinyPng = Buffer.from(
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
       "base64",
     );
-    const up = roomId ? await cs(
-      "POST", "/_matrix/media/v3/upload?filename=ratblob.png", bobToken, tinyPng, "image/png",
-    ) : { ok: false };
-    const mxc = up.json?.content_uri ?? null;
-    if (mxc) noted.named("medium", mxc.replace(/^mxc:\/\/[^/]+\//, ""));
+    const mxc = roomId ? await upload(bobToken, "ratblob.png", tinyPng, "image/png") : null;
 
-    const packRes = mxc ? await cs(
+    const packRes = mxc ? await ask(
       "PUT",
-      `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state/m.room.image_pack/`,
+      `rooms/${encodeURIComponent(roomId)}/state/m.room.image_pack/`,
       bobToken,
       {
         pack: { display_name: "Smoke Pack" },
@@ -585,82 +552,45 @@ export async function emojiWeb() {
             ? `alpha ${i}`
             : (i < 16 ? `beta ${i - 8}` : `big ${i}`);
           const tagged = Buffer.concat([tinyPng, Buffer.from(shortcode)]);
-          jobs.push(
-            cs("POST", `/_matrix/media/v3/upload?filename=${shortcode}.png`, bobToken, tagged, "image/png")
-              .then((res) => {
-                const uri = res.json?.content_uri;
-                if (uri) {
-                  noted.named("medium", uri.replace(/^mxc:\/\/[^/]+\//, ""));
-                  bigImages[shortcode] = { url: uri, body };
-                  bigUploaded++;
-                }
-              }),
-          );
+          jobs.push(upload(bobToken, `${shortcode}.png`, tagged, "image/png").then((url) => {
+            if (!url) return;
+            bigImages[shortcode] = { url, body };
+            bigUploaded++;
+          }));
         }
         await Promise.all(jobs);
       }
     }
-    const bigPackRes = bigUploaded >= 250 ? await cs(
+    const bigPackRes = bigUploaded >= 250 ? await ask(
       "PUT",
-      `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state/m.room.image_pack/big`,
+      `rooms/${encodeURIComponent(roomId)}/state/m.room.image_pack/big`,
       bobToken,
       {
         pack: { display_name: "Big Smoke Pack" },
         images: bigImages,
       },
     ) : { ok: false, status: 0 };
-    const msgRes = mxc ? await cs(
-      "PUT",
-      `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/ew-1`,
-      bobToken,
-      {
-        msgtype: "m.text",
-        body: "hi :ratblob:",
-        format: "org.matrix.custom.html",
-        formatted_body: `hi <img data-mx-emoticon src="${mxc}" alt=":ratblob:" title=":ratblob:" height="32" />`,
-      },
-    ) : { ok: false };
+    const msgRes = mxc ? await sendMessage(bobToken, roomId, {
+      msgtype: "m.text",
+      body: "hi :ratblob:",
+      format: "org.matrix.custom.html",
+      formatted_body: `hi <img data-mx-emoticon src="${mxc}" alt=":ratblob:" title=":ratblob:" height="32" />`,
+    }) : { ok: false };
     ok("emoji-web: custom emote pack and inline emoticon message posted",
       !!(packRes.ok && bigPackRes.ok && msgRes.ok),
       `pack=${packRes.status}, bigPack=${bigPackRes.status} (${bigUploaded}), msg=${msgRes.status}`);
 
     await emotePage.navigate(sessionUrl);
-    await emotePage.waitText("Log in to Matrix", 60000);
-    await emotePage.clearField();
-    await emotePage.type(homeserver);
-    await emotePage.key("Tab", "Tab", 9);
-    await emotePage.type("bob");
-    await emotePage.key("Tab", "Tab", 9);
-    await emotePage.type("bobpass");
-    await emotePage.key("Enter", "Enter", 13);
-    await emotePage.waitFor((t) => isSyncedScreen(t), "synced session for emoji-web", 60000);
-    await afterLogin(emotePage, "bob");
-    await emotePage.key("k", "KeyK", 75, 2); // Ctrl-K room filter
-    await sleep(100);
-    await emotePage.type("Emoji Web Room");
-    await emotePage.waitFor(
-      (t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Emoji Web")),
-      "Emoji Web Room in the list",
-      8000,
-    );
-    await emotePage.key("Enter", "Enter", 13);
+    await logInOn(emotePage, "bob", "bobpass");
+    await openRoomOn(emotePage, "Emoji Web Room");
     await emotePage.waitFor(
       (t) => t.includes("#Emoji Web Room") && t.includes("hi "),
       "Emoji Web Room message",
       20000,
     );
 
-    const pollEval = async (fn, ms) => {
-      const end = Date.now() + ms;
-      while (Date.now() < end) {
-        if (await fn()) return true;
-        await sleep(50);
-      }
-      return false;
-    };
-
     // Inline timeline custom emoji renders as square blob: <img> inside #avatars.
-    const timelineEmote = await pollEval(() => emotePage.eval(`(() => {
+    const timelineEmote = await until(() => emotePage.eval(`(() => {
       const wrap = document.querySelector('#avatars .mr-avatar-emote');
       const img = wrap ? wrap.querySelector('img') : null;
       if (!img || !img.complete || img.naturalWidth <= 0) return false;
@@ -672,7 +602,7 @@ export async function emojiWeb() {
     // Open #emoji-overlay, scroll to Custom packs, verify toggle + square blob: <img> tile
     // and that mounted <img> count stays bounded (<= 128) while off-screen tiles keep fallback.
     await emotePage.key("e", "KeyE", 69, 1);
-    const packsReady = await pollEval(() => emotePage.eval(`(() => {
+    const packsReady = await until(() => emotePage.eval(`(() => {
       const ov = document.getElementById('emoji-overlay');
       return !!ov && !ov.hidden && ov.querySelectorAll('.mr-ep-pack-toggle').length >= 2;
     })()`), 20000);
@@ -683,7 +613,7 @@ export async function emojiWeb() {
         .find((el) => el.textContent?.includes('Smoke Pack') && !el.textContent?.includes('Big Smoke Pack'));
       if (sc && sec) { sc.scrollTop = sec.offsetTop; sc.dispatchEvent(new Event('scroll')); }
     })()`);
-    const pickerEmote = await pollEval(() => emotePage.eval(`(() => {
+    const pickerEmote = await until(() => emotePage.eval(`(() => {
       const ov = document.getElementById('emoji-overlay');
       if (!ov || ov.hidden) return false;
       const toggle = ov.querySelector('.mr-ep-pack-toggle');
@@ -710,7 +640,7 @@ export async function emojiWeb() {
         resolve(true);
       });
     })`);
-    const midPackBound = await pollEval(() => emotePage.eval(`(() => {
+    const midPackBound = await until(() => emotePage.eval(`(() => {
       const ov = document.getElementById('emoji-overlay');
       if (!ov || ov.hidden) return false;
       const imgs = ov.querySelectorAll('img.mr-ep-emote-img');
@@ -751,7 +681,7 @@ export async function emojiWeb() {
       };
     })()`);
     await setSearchOnce("zxqalpha");
-    const alphaLoaded = await pollEval(async () => {
+    const alphaLoaded = await until(async () => {
       const st = await readCustomSearch();
       return st.total === 8 && st.custom === 8 && st.loaded === 8
         && st.labels.every((l) => l.startsWith("zxqalpha"));
@@ -769,7 +699,7 @@ export async function emojiWeb() {
       }));
     })`);
     await setSearchOnce("zxqbeta");
-    const betaLoaded = await pollEval(async () => {
+    const betaLoaded = await until(async () => {
       const st = await readCustomSearch();
       return st.total === 8 && st.custom === 8 && st.loaded === 8
         && st.labels.every((l) => l.startsWith("zxqbeta"));
@@ -787,7 +717,7 @@ export async function emojiWeb() {
     await emotePage.cmd("Emulation.setTouchEmulationEnabled", {
       enabled: true, configuration: "mobile", maxTouchPoints: 2,
     });
-    const landscapeEmote = await pollEval(() => emotePage.eval(`(() => {
+    const landscapeEmote = await until(() => emotePage.eval(`(() => {
       const ov = document.getElementById('emoji-overlay');
       const img = ov?.querySelector('img.mr-ep-emote-img');
       if (!ov || ov.hidden || !ov.classList.contains('mr-ep-sheet') || !img || !img.complete) return false;
@@ -811,7 +741,7 @@ export async function emojiWeb() {
       return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2, name: cell.getAttribute('aria-label') } : null;
     })()`);
     if (customTile) await emotePage.tap(customTile.x, customTile.y);
-    const customShown = !!customTile && await pollEval(() => emotePage.eval(`(() => {
+    const customShown = !!customTile && await until(() => emotePage.eval(`(() => {
       const marked = [...document.querySelectorAll('#emoji-scroll .mr-ep-cell.selected')];
       return marked.length === 1 && marked[0].getAttribute('aria-label') === ${JSON.stringify(customTile.name)}
         && document.getElementById('emoji-draft-before').textContent.trimEnd().endsWith(':' + ${JSON.stringify(customTile.name)} + ':');
@@ -831,21 +761,21 @@ export async function emojiWeb() {
         draft: document.getElementById('emoji-draft-before').textContent.length })`);
       // The message box shows the text behind the open window, too, and the window keeps the
       // keys until it is gone.
-      await pollEval(async () => !(await line()).open, 5000);
+      await until(async () => !(await line()).open, 5000);
       await emotePage.key("e", "KeyE", 69, 1);
       let spot = null;
-      await pollEval(async () => (spot = await emotePage.eval(`(() => {
+      await until(async () => (spot = await emotePage.eval(`(() => {
         const r = document.querySelector('#emoji-overlay:not([hidden]) .mr-ep-cell')?.getBoundingClientRect();
         return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
       })()`)) !== null, 5000);
       if (spot) await emotePage.tap(spot.x, spot.y);
-      await pollEval(() => emotePage.eval(`document.getElementById('emoji-said').textContent !== ''`), 5000);
+      await until(() => emotePage.eval(`document.getElementById('emoji-said').textContent !== ''`), 5000);
       const written = await line();
       const kept = await emotePage.eval("JSON.parse(localStorage.getItem('mr.session'))?.tokens?.access ?? ''");
       if (kept) noted.secret("token", kept);
       // (Whatever the app asks for just then is refused, with the sync.)
       allowed({ under: "/_matrix/client/", status: 401 });
-      const out = kept ? await cs("POST", "/_matrix/client/v3/logout", kept, {}) : { ok: false };
+      const out = kept ? await ask("POST", "logout", kept, {}) : { ok: false };
       const asked = await emotePage.waitFor((t) => t.includes("Log in to Matrix") || t.includes("Re-authenticate session"), "the login's end", 60000);
       if ((await emotePage.text()).includes("Re-authenticate session")) {
         allowed({ path: "/_matrix/client/v3/refresh", status: 403 });
@@ -871,12 +801,6 @@ export async function emojiWeb() {
     await endWithWindow();
   } finally {
     await emotePage.close().catch(() => {});
-    if (bobToken) {
-      if (roomId) {
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
-        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
-      }
-      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
-    }
+    await leaveAndLogOut(bobToken, [roomId]);
   }
 }

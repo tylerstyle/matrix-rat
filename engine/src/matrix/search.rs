@@ -26,6 +26,7 @@ use tokio::sync::watch;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::MatrixEvent;
+use super::answer;
 use super::collect::{bundled_edit_encryption_info, extract_bundled_edit_json};
 #[cfg(any(not(target_family = "wasm"), test))]
 use super::convert;
@@ -150,7 +151,7 @@ impl Searcher {
         let events = self.events.clone();
         let ignored = self.ignored.clone();
         let left = self.left.clone();
-        self.task = Some(rt::spawn(run_guarded_search(
+        self.task = Some(rt::spawn(searching(
             generation,
             events.clone(),
             async move {
@@ -166,22 +167,20 @@ impl Searcher {
     }
 }
 
-/// Panic-guarded wrapper for global message search so a panic finishes the loading state
-/// with an explicit error note instead of spinning forever.
-async fn run_guarded_search(
+/// Does `work`, the search `generation`, which tells what it finds and then that it is done;
+/// that is told with a note if it panics.
+fn searching(
     generation: u64,
     events: crate::matrix::MatrixEventTx,
-    work: impl std::future::Future<Output = ()>,
-) {
-    crate::reply_guard::run_or_reply_on_panic("search::global", work, move || {
-        let _ = events.send(MatrixEvent::SearchResults {
-            generation,
-            hits: Vec::new(),
-            done: true,
-            note: Some("Search stopped unexpectedly.".to_owned()),
-        });
-    })
-    .await;
+    work: impl Future<Output = ()>,
+) -> impl Future<Output = ()> {
+    let stopped = MatrixEvent::SearchResults {
+        generation,
+        hits: Vec::new(),
+        done: true,
+        note: Some("Search stopped unexpectedly.".to_owned()),
+    };
+    answer::watch("search::global", events, stopped, work)
 }
 
 impl Drop for Searcher {
@@ -2170,7 +2169,7 @@ mod tests {
     #[tokio::test]
     async fn panicking_global_search_emits_done_results_with_error_note() {
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        super::run_guarded_search(7, tx, async {
+        super::searching(7, tx, async {
             panic!("synthetic global search panic");
         })
         .await;

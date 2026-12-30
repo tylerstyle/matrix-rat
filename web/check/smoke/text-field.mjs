@@ -5,11 +5,11 @@ import { noted, ok, pageUrl, sleep } from "./driver/run.mjs";
 import { send } from "./driver/devtools.mjs";
 import { demoUrl, fits, GRID, Page, sizeNote } from "./driver/page.mjs";
 
-// --- 2d. Invisible phone overlay field & mr.text_field=always (Task 129 / step 15) ---
+// --- Invisible phone overlay field & mr.text_field=always ----------------------------
 
 export async function field() {
   // On a computer #field is invisible and takes no click by default; mr.text_field = "always"
-  // restores step 15's visible 52 px row + Send button (greyed while empty, enabled once typed).
+  // brings back the visible 52 px row + Send button (greyed while empty, enabled once typed).
   const desk = await Page.open("field-desk", demoUrl, 900, 600);
   await desk.waitText("Rooms");
   const deskDefault = await desk.fieldState();
@@ -36,7 +36,7 @@ export async function field() {
     deskAlways.send?.visible === true && deskAlways.send?.disabled === true &&
     deskTyped.send?.disabled === false && fits(deskAlwaysG),
     `${sizeNote(deskAlwaysG)}, h=${deskAlways.height}px, emptyDisabled=${deskAlways.send?.disabled}, typedDisabled=${deskTyped.send?.disabled}`);
-  // Restored S4 case: clicking timeline blurs Composer, then clicking #field-text directly
+  // Clicking timeline blurs Composer, then clicking #field-text directly
   // focuses it and activates Composer again.
   await desk.click(deskAlwaysG.term.left + deskAlwaysG.columns * 0.6 * deskAlwaysG.cellW,
     deskAlwaysG.term.top + deskAlwaysG.rows * 0.4 * deskAlwaysG.cellH);
@@ -55,7 +55,7 @@ export async function field() {
     `blurred=${deskBlurred.activeId || "-"}, direct=${deskDirect.activeId || "-"}, cur=${deskDirectCur?.count}`);
   await desk.close();
 
-  // M1: phone with mr.keybar=never falls back to visible 52 px Bar with Send button so
+  // Phone with mr.keybar=never falls back to visible 52 px Bar with Send button so
   // Send stays reachable while soft-keyboard Enter inserts line breaks.
   const noKbPhone = await Page.open("field-phone-nokb", null, 390, 844);
   await noKbPhone.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
@@ -225,7 +225,7 @@ export async function field() {
   await phone.pressSendBlock(21);
   await sleep(150);
 
-  // Task 142 Item 1: Android Gboard exact events on coarse pointer:
+  // Android Gboard exact events on coarse pointer:
   // Letters arrive as keydown Unidentified / code "" / keyCode 229 + insertText;
   // Enter arrives as keydown Enter / code "Enter" / keyCode 13 (isComposing false).
   // Before any hardware letter is seen, Gboard's Enter MUST insert a new line (two lines
@@ -280,7 +280,7 @@ export async function field() {
   await phone.pressSendBlock(21);
   await sleep(150);
 
-  // Task 142 Item 1: Once a physical hardware printable key (length 1, keyCode != 229) is
+  // Once a physical hardware printable key (length 1, keyCode != 229) is
   // seen on the field, hardware Enter (code=Enter) in Composer sends immediately.
   await phone.type("hw-enter-msg");
   await phone.waitText("hw-enter-msg", 5000);
@@ -292,7 +292,7 @@ export async function field() {
     afterHwEnter.ta?.value === "" && afterHwEnter.activeId === "field-text" && hwSent,
     `len=${afterHwEnter.ta?.value?.length}, active=${afterHwEnter.activeId}, sent=${hwSent}`);
 
-  // L1: focused overlay <textarea> keeps computed font-size >= 16px against iOS zoom while
+  // Focused overlay <textarea> keeps computed font-size >= 16px against iOS zoom while
   // matching grid cell advance and line height so a tap on line 2+ lands on the exact same
   // character as the engine's own click mapping.
   await phone.cmd("Input.insertText", { text: "abcdefghijkl\n0123456789xy" });
@@ -334,7 +334,7 @@ export async function field() {
   await phone.key("Backspace", "Backspace", 8);
   await phone.waitGone("0123456789xy", 5000);
 
-  // L6: a touch swipe starting on a grid key-bar cell (e.g. ↑) stays a swipe and does NOT
+  // A touch swipe starting on a grid key-bar cell (e.g. ↑) stays a swipe and does NOT
   // press ↑ (which on an empty focused composer would jump focus to Timeline and blur #field-text).
   const kbBeforeSwipe = await phone.keybarState();
   const upPt = kbBeforeSwipe.keys.up;
@@ -349,7 +349,7 @@ export async function field() {
     !!upPt && scrolledOrKeptFocus && (await phone.text()) !== undefined,
     `active=${activeAfterKbSwipe || "-"}, changed=${(await phone.text()) !== textBeforeKbSwipe}`);
 
-  // S1: real ClipboardEvent("paste", { clipboardData }) through focused overlay #field-text
+  // Real ClipboardEvent("paste", { clipboardData }) through focused overlay #field-text
   // is left to the native field (defaultPrevented === false), and a real Chromium paste command
   // delivers clipboard text into the engine composer. (The OS Paste callout UI itself is not
   // testable headless.)
@@ -411,7 +411,7 @@ export async function field() {
   const paletteField = await phone.fieldState();
   const paletteCur = await phone.gridCursor();
   const paletteKb = await phone.keybarState();
-  // S3: overlay rect over Command palette query cells matches exact focused cells.
+  // Overlay rect over Command palette query cells matches exact focused cells.
   const paletteCells = await phone.eval(`(() => {
     const g = ${GRID}; if (!g) return null;
     for (const row of g.children) {
@@ -483,7 +483,7 @@ export async function field() {
   await phone.pressBar("esc", 13);
   await phone.waitGone("This help", 5000);
 
-  // Task 142 Item 2: at shrunk phone height (390x446, soft keyboard up) with Command
+  // At shrunk phone height (390x446, soft keyboard up) with Command
   // palette AND Create-room dialog open, the key bar stays directly above "3 Message"
   // and the composer box keeps its bottom border row directly above the status line.
   await phone.cmd("Emulation.setDeviceMetricsOverride", {
@@ -571,7 +571,7 @@ export async function field() {
   const timelineCur = await phone.gridCursor();
   const timelineKb = await phone.keybarState();
   await phone.screenshot("6h-phone-timeline-dimmed-paste.png");
-  // Task 149 item 3: tapping dimmed Paste on Timeline focus is completely inert (no toast, no paste).
+  // Tapping dimmed Paste on Timeline focus is completely inert (no toast, no paste).
   const textBeforeDimPaste = await phone.text();
   if (timelineKb.keys?.paste) {
     await phone.tap(timelineKb.keys.paste[0], timelineKb.keys.paste[1], 141);
@@ -595,7 +595,7 @@ export async function field() {
     `timeline=${afterTimelineTap.activeId || "-"}, pe=${afterTimelineTap.pointerEvents}, cur=${timelineCur?.count}, sent=${sentFromTimeline}`);
 
   // Phone Paste path 2: composer long-press menu offers "Paste" -> navigator.clipboard.readText()
-  // inside live user activation (S2), plus Task 149 item 5 empty "" clipboard toast.
+  // inside live user activation; an empty clipboard says so.
   await phone.eval(`(() => {
     window.__clipReads = 0;
     window.__clipReadActive = null;
@@ -636,7 +636,7 @@ export async function field() {
     emptyClipToast && hasPasteMenu && menuPasted && clipReads === 2 && clipReadActive === true,
     `synPrev=${syntheticPaste.defaultPrevented}, nativePaste=${nativePasteCount}/${nativeOverlayPasted}, emptyToast=${emptyClipToast}, menu=${hasPasteMenu}, pasted=${menuPasted}, reads=${clipReads}, active=${clipReadActive}`);
 
-  // Task 160 item 2 (touch): Alt tap toggles Off <-> Latched (never locks), touch
+  // Alt tap toggles Off <-> Latched (never locks), touch
   // long-press (>= 450 ms) locks with toast "Alt is locked: tap Alt to release" and
   // distinct inverted+underlined style, and a tap releases it.
   await phone.pressBar("alt", 271);
@@ -659,7 +659,7 @@ export async function field() {
     phoneAltTap1.alt?.bg !== phoneAltLocked.alt?.bg,
     `${phoneAltTap1.alt?.state} -> ${phoneAltTap2.alt?.state} -> hold=${phoneAltLocked.alt?.state}(toast=${altLockToast}) -> ${phoneAltReleased.alt?.state}`);
 
-  // Task 160 item 3: first-tap Paste survives Chrome's clipboard permission prompt:
+  // First-tap Paste survives Chrome's clipboard permission prompt:
   // (a) readText resolves after 1.5 s with blur, visibilitychange (hidden->visible), and
   //     focus in between -> lands once in the composer;
   // (b) Android Chrome NotAllowedError ("Document is not focused") while unfocused with
@@ -771,7 +771,7 @@ export async function field() {
     retryLanded && retryCount === 1 && retryReads === 2,
     `landed=${retryLanded}, count=${retryCount}, reads=${retryReads}`);
 
-  // Task 183 Part 2: non-collapsed selection in focused overlay #field-text paints the
+  // A non-collapsed selection in focused overlay #field-text paints the
   // selected range in the grid with --mr-primary (Role::Pill non-bold), hides mr-cursor,
   // and clears highlight + restores mr-cursor when collapsed.
   await phone.pressSendBlock(279);
@@ -851,7 +851,7 @@ export async function field() {
     `opacity=${selField.opacity}, worldBg=${selPainted?.worldBgs?.[0]}/${primaryBg}, curHidden=${selCurHidden?.count}, left=${selCurBefore?.x}->${selCurAfterLeft?.x}, restored=${selCurRestored?.count}@${selCurRestored?.x}`);
 
   // Login screen on phone: key bar sits directly above status line with "Next"; overlay rect
-  // matches Homeserver, Username, and Password cells (M3/S3); tapping Username focuses overlay;
+  // matches Homeserver, Username, and Password cells; tapping Username focuses overlay;
   // tapping grid "Next" swaps to <input id="field-secret" type="password"> with "Log in" keeping
   // focus open; leaving Password immediately clears #field-secret.
   const loginFieldCells = (label) => phone.eval(`(() => {
@@ -888,7 +888,7 @@ export async function field() {
   })()`);
   const onHome = await phone.fieldState();
   const homeErr = boxErr(onHome.rect, await loginFieldCells("Homeserver"));
-  // Task 142 item 5: a 40-char Homeserver address at phone width scrolls horizontally to
+  // A 40-char Homeserver address at phone width scrolls horizontally to
   // keep the caret visible with a leading `…` marker and uses single-line overlay styling.
   const homePt = await phone.find("Homeserver");
   let longHome = { hasEllipsis: false, showsEnd: false, hasLineClass: false, row: "" };
@@ -915,7 +915,7 @@ export async function field() {
     longHome.hasEllipsis && longHome.showsEnd && longHome.hasLineClass,
     `row=${JSON.stringify(longHome.row)}, lineClass=${longHome.hasLineClass}`);
 
-  // Task 144 item 2 & 8(b): focused `.mr-field-line` keeps `pointer-events: none` (and
+  // Focused `.mr-field-line` keeps `pointer-events: none` (and
   // `#field.mr-field-overlay` uses `opacity: 1` for full-opacity iOS edit callouts), so a tap
   // past the leading `…` goes through `#term` -> `LineEdit::place()` -> `setSelectionRange`
   // onto the exact tapped grapheme.
@@ -997,7 +997,7 @@ export async function field() {
   const onPass = await phone.fieldState();
   const passErr = boxErr(onPass.rect, await loginFieldCells("Password"));
   const passKb = await phone.keybarState();
-  // Task 144 item 8(a): Paste key on phone key bar reads clipboard inside the tap gesture
+  // Paste key on phone key bar reads clipboard inside the tap gesture
   // and pastes into the focused secret field (#field-secret).
   await send("Browser.grantPermissions", {
     permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
@@ -1080,7 +1080,7 @@ export async function field() {
     `loginRow=${loginKb.row}/${loginKb.rows}, compTop=${loginBoxBottom.compTop}, hasBottom=${loginBoxBottom.hasBottomBorder}, rectErr=(H:${homeErr.toFixed(1)},U:${userErr.toFixed(1)},P:${passErr.toFixed(1)}), home=${onHome.line?.type}/${onHome.line?.inputMode}, user=${onUser.activeId}/${onUser.line?.autocomplete}, pass=${onPass.activeId}/${onPass.sec?.autocomplete}, swap=${loginFocusStart}->${JSON.stringify(loginFocusSwaps)}, typedLen=${passTyped.sec?.valueLen}, left=${leftPass.activeId}/${leftPass.mountedCount}/pw=${leftPass.passwordCount}, secDetached=${JSON.stringify(secDetached)}`);
   await phone.close();
 
-  // --- Candidate 4 (web3-ime): Safari post-compositionend Enter guard, 1-tick re-read &
+  // --- Input methods: Safari post-compositionend Enter guard, 1-tick re-read &
   // cancellation, and hybrid pointerType modality ---
   const imePage = await Page.open("ime-desktop", null, 1280, 800);
   await imePage.navigate(pageUrl);
@@ -1233,7 +1233,7 @@ export async function field() {
     `coarse=${hybridCoarse}, before=${hybridBefore.pointerEvents}, touch=${hybridTouch.pointerEvents}/${hybridTouch.activeId}/${hybridTouchKind}, mouse=${hybridMouse.pointerEvents}/${hybridMouse.activeId}/${hybridMouseKind}`);
   await hybrid.close();
 
-  // Task 268: iOS WebKit gives the focus to a text control whose selection is set inside a
+  // iOS WebKit gives the focus to a text control whose selection is set inside a
   // tap, which woke the keyboard's accessory bar (^ v ✓) with no keyboard under it.
   // Headless Chromium does not, so the page does it here: a setSelectionRange on
   // #field-text or #field-secret without the focus focuses the control first, and is

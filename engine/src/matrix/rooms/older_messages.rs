@@ -32,6 +32,7 @@ impl Timelines {
         let events = self.events.clone();
         let ctl = self.forward_ctl.clone();
         let paging = Paging::spawn_with(
+            (page_failed(generation), None),
             async move {
                 let timeline_for_capture = Arc::clone(&timeline);
                 let timeline_for_page = Arc::clone(&timeline);
@@ -216,6 +217,14 @@ pub(super) fn first_event_id(items: &Vector<Arc<TimelineItem>>) -> Option<String
     })
 }
 
+/// The page of older messages for `generation` was not loaded, and may be asked for again.
+pub(super) fn page_failed(generation: u64) -> MatrixEvent {
+    MatrixEvent::PaginateFailed {
+        generation,
+        newer: false,
+    }
+}
+
 /// Runs one back-page step for `generation`, capturing the first real event item BEFORE
 /// paging so a joined live timeline can fence `Paginated` on that page's own diff effect.
 pub(super) async fn paginate_back_with_fence<F, Fut, G, Gut>(
@@ -262,13 +271,7 @@ where
         ),
         Err(err) => {
             tracing::warn!(why = %logsafe::kind(&err), "could not load older messages");
-            (
-                MatrixEvent::PaginateFailed {
-                    generation,
-                    newer: false,
-                },
-                None,
-            )
+            (page_failed(generation), None)
         }
     }
 }

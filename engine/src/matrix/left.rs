@@ -463,26 +463,55 @@ fn not_in_after_all<'a>(
         .collect()
 }
 
-/// A stand-in homeserver, for tests of what the worker does with the rooms it knows:
-/// a client that has had one sync answer from it knows the rooms in that answer, and
-/// what it asks later is answered from the same few things.
+/// Why there is no room to work with. Whoever tells the user has words of its own for it, that
+/// say what was wanted of the room; those here are for where nothing more is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NoRoom {
+    NotAnId,
+    Unknown,
+    NotIn,
+}
+
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotAnId => "invalid room id",
+            Self::Unknown => "this room is not known",
+            Self::NotIn => "the account is not in this room",
+        })
+    }
+}
+
+impl std::error::Error for NoRoom {}
+
+/// The room with this id, whatever the account is to it.
+pub(super) fn known_room(client: &Client, room_id: &str) -> Result<Room, NoRoom> {
+    let id = RoomId::parse(room_id).map_err(|_| NoRoom::NotAnId)?;
+    client.get_room(&id).ok_or(NoRoom::Unknown)
+}
+
 /// The room with this id, if the account is in it (and has not left it in this
 /// session, whatever a late sync answer makes it look like).
+pub(super) fn room_here(client: &Client, left: &LeftRooms, room_id: &str) -> Result<Room, NoRoom> {
+    let room = known_room(client, room_id)?;
+    if room.state() != RoomState::Joined || left.gone(&room) {
+        return Err(NoRoom::NotIn);
+    }
+    Ok(room)
+}
+
+/// [`room_here`], for whoever has no words of its own for why there is none.
 pub(super) fn joined_room(
     client: &Client,
     left: &LeftRooms,
     room_id: &str,
 ) -> anyhow::Result<Room> {
-    let id = RoomId::parse(room_id).map_err(|_| anyhow::anyhow!("invalid room id"))?;
-    let room = client
-        .get_room(&id)
-        .ok_or_else(|| anyhow::anyhow!("this room is not known"))?;
-    if room.state() != RoomState::Joined || left.gone(&room) {
-        anyhow::bail!("the account is not in this room");
-    }
-    Ok(room)
+    Ok(room_here(client, left, room_id)?)
 }
 
+/// A stand-in homeserver, for tests of what the worker does with the rooms it knows:
+/// a client that has had one sync answer from it knows the rooms in that answer, and
+/// what it asks later is answered from the same few things.
 #[cfg(test)]
 pub(super) mod testing {
     use std::sync::{Arc, Mutex};
@@ -987,6 +1016,33 @@ mod tests {
         left.mark(room);
         for state in [RoomState::Joined, RoomState::Left, RoomState::Banned] {
             assert!(left.gone_as(room, state));
+        }
+    }
+
+    /// Whoever looks a room up is told which of the three it was: each has words for them.
+    #[tokio::test]
+    async fn a_room_to_work_with_is_there_or_it_is_said_why_not() {
+        use crate::matrix::spaces::fake;
+
+        let rooms = serde_json::json!({
+            "join": { "!here:localhost": fake::joined(false, vec![]) },
+            "leave": { "!was:localhost": { "timeline": { "events": [] } } },
+        });
+        let server = fake::Server::start(rooms).await;
+        let client = fake::client(&server).await;
+        let left = LeftRooms::default();
+        let look = |room: &str| room_here(&client, &left, room).map(|_| ());
+
+        assert_eq!(look("!here:localhost"), Ok(()));
+        assert_eq!(look("not a room"), Err(NoRoom::NotAnId));
+        assert_eq!(look("!never:localhost"), Err(NoRoom::Unknown));
+        assert_eq!(look("!was:localhost"), Err(NoRoom::NotIn));
+        // Left a moment ago: a late answer has it look joined.
+        left.mark(room_id!("!here:localhost"));
+        assert_eq!(look("!here:localhost"), Err(NoRoom::NotIn));
+        // What is there at all is another question.
+        for room in ["!here:localhost", "!was:localhost"] {
+            assert!(known_room(&client, room).is_ok());
         }
     }
 

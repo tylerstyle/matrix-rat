@@ -8,7 +8,7 @@
 //! - [`JoinHandle::is_finished`] reads a flag the task sets as it ends, however it ends:
 //!   with its output, aborted, panicked, or dropped by its executor. matrix-sdk-common's
 //!   browser handle answers `is_aborted()`, so a task that ended normally never reads as
-//!   finished (`matrix/paging.rs` and `matrix/media.rs` rely on it).
+//!   finished (`matrix/paging.rs` and `matrix/media/play.rs` rely on it).
 //! - [`JoinSet`] runs each task as soon as it is spawned, as tokio's does: the worker's sets
 //!   only call `spawn`, `try_join_next` and `abort_all`, and a `FuturesUnordered`, which
 //!   runs its futures only while `join_next` polls it, would leave theirs unpolled.
