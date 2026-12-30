@@ -154,7 +154,8 @@ async fn a_logout_names_all_drafts_before_it_and_at_the_login_screen() {
             .until("the answer", |app| app.queued.is_answered())
             .await;
         let losses = alice.app.logout_losses().unwrap_or_default();
-        assert!(losses.contains(words), "{losses}");
+        // (From its beginning: a message that waits as well would stand before the drafts.)
+        assert!(losses.starts_with(words), "{losses}");
         alice.app.modal = None;
     };
     says(&mut alice, "3 drafts are not sent yet").await;

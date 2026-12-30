@@ -703,7 +703,10 @@ async fn a_third_login_brings_only_what_was_not_sent() {
         alice.is_logged_out(&stage).await;
         alice.logs_in(&stage.server).await;
         if sent {
+            let told = |app: &App| has_rooms(app) && app.has_heard_what_ended();
+            alice.until("what the worker has to tell", told).await;
             alice.opens(ROOM);
+            assert_eq!(alice.app.composer.text(), "", "it was sent");
             alice.writes(AFTER_IT);
             alice
                 .until("the next to go out", |_| stage.has(AFTER_IT))
