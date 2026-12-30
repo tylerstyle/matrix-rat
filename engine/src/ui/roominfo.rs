@@ -1,6 +1,7 @@
 //! Drawing the room popups: "New chat or room" (join, direct chat, create, invite) and
 //! "Room info" with its member list. Also the two small ways in for the mouse.
 
+mod confirm;
 mod moderation;
 mod new_room;
 mod picture;

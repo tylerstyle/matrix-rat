@@ -197,16 +197,19 @@ fn the_upgrade_confirmation_can_be_read_whole_at_any_size() {
             (41, 24) => insta::assert_snapshot!("room_settings_upgrade_confirm_phone", first),
             _ => {}
         }
-        // Walked down a row at a time: each step shows one more row of the text.
+        // Walked down a row at a time: each step shows one more row of the text. Where it scrolls,
+        // no row is blank below it.
         let mut rows = upgrade_rows(&first);
-        let shown = rows.len() - 4;
+        let buttons = rows.iter().position(|row| row.contains("[Upgrade room]"));
+        let buttons = buttons.expect("the buttons are drawn");
+        let shown = if scrolls { buttons } else { buttons - 1 };
         let mut read = rows[..shown].to_vec();
         let mut steps = 0;
         loop {
-            assert!(rows[shown + 1].contains("[Upgrade room]"), "{size}");
-            assert!(rows[shown + 1].contains("[Cancel]"), "{size}");
+            assert!(rows[buttons].contains("[Upgrade room]"), "{size}");
+            assert!(rows[buttons].contains("[Cancel]"), "{size}");
             assert!(
-                rows[shown + 3].contains("The new room opens when"),
+                rows.last().unwrap().contains("The new room opens when"),
                 "{size}"
             );
             if !rows[shown - 1].contains('▼') {

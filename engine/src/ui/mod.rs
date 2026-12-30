@@ -13,7 +13,6 @@ mod devices;
 mod dialog;
 mod doctor;
 mod field;
-#[expect(dead_code, reason = "the windows come to it one after the other")]
 mod form;
 mod gallery;
 mod global_search;
