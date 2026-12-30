@@ -13,7 +13,8 @@ use tokio::sync::Notify;
 
 use super::hurry::HURRY;
 use super::own_identity::{own_identity_verified, refresh_own_keys};
-use super::{has_signing_keys, verification_states};
+use super::signing_keys::has_signing_keys;
+use super::verification_states;
 use crate::matrix::direct::Door;
 use crate::rt;
 

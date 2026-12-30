@@ -9,9 +9,8 @@ use serde_json::Value;
 use super::{OTHER, Pair, THIS, me, room_with, secret_requests_on};
 use crate::matrix::crypto_handle::tests::them;
 use crate::matrix::spaces::fake::Reply;
-use crate::matrix::verify::{
-    Answer, DeviceTrust, KEY_WAIT, MAX_SECRET_RETRIES, VerifyCmd, VerifyStage, has_signing_keys,
-};
+use crate::matrix::verify::signing_keys::{KEY_WAIT, MAX_SECRET_RETRIES, has_signing_keys};
+use crate::matrix::verify::{Answer, DeviceTrust, VerifyCmd, VerifyStage};
 
 /// Retry schedule for tests that expect secret recovery after dropped initial requests,
 /// spaced far enough apart that each retry is flushed to the wire before the next slot
