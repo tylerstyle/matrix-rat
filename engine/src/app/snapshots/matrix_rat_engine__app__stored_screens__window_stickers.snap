@@ -18,7 +18,7 @@ expression: "drawn(\"stickers\")"
 "│       │                                                              │      ┃│"
 "│       │                                                              │      ┃│"
 "│       ╰────────────────────────── Enter send · ↑↓ select · Esc close ╯      ┃│"
-"│                      ││  cargo test                                     copy┃│"
+"│                      ││  cargo test (edited)                            copy┃│"
 "│                      ││   👍 2                                              ┃│" Hidden by multi-width symbols: [(29, " ")]
 "│                      ││· ▶ voice.ogg                             transcribe ┃│"
 "│                      │╰──────────────────────────────────────────────────────╯"
