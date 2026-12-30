@@ -3,8 +3,10 @@
 
 use super::*;
 
+type Ends = fn(&mut App);
+
 /// How a session ends: for good, until the user logs in again, or as its profile cannot be opened.
-const ENDS: [(&str, fn(&mut App)); 3] = [
+const ENDS: [(&str, Ends); 3] = [
     ("for good", |app| ends(app, true)),
     ("until a login", |app| ends(app, false)),
     ("blocked", is_blocked),
