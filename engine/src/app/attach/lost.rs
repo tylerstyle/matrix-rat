@@ -1,6 +1,9 @@
-//! How many files of the app go with a session that the server ends (`app::ended`).
+//! What waits in the message boxes or is with the worker, and goes: with the app, because the files
+//! are ours, voice messages recorded here and pictures from the clipboard (`app::quitting`); or with
+//! a session that the server ends, whatever it is (`app::ended`).
 
 use super::{AttachState, Chosen};
+use crate::clipboard::TempPicture;
 
 /// So many files, and the voice messages recorded here beside them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -10,15 +13,31 @@ pub(in crate::app) struct Files {
 }
 
 impl AttachState {
-    /// All that wait in a message box, and those with the worker that has not said what became of
-    /// them: one of these may have gone, but nobody will know. (Those that are being read are
-    /// files, too.)
-    pub(in crate::app) fn all_unsent(&self) -> Files {
+    /// Every file that waits in a message box, and those with the worker, which has not said yet
+    /// what became of them. (What waits behind a big upload is in neither: that is only in the
+    /// browser, which has no Quit, and whose store has it noted.)
+    fn unsent(&self) -> impl Iterator<Item = &Chosen> {
         let waiting = self.pending.values().flatten();
-        let handed = self.handed.values();
-        let handed = handed.flat_map(|send| send.files.iter().skip(send.from).flatten());
-        let mut all = self.count(waiting.chain(handed));
-        all.files += self.reading_files + usize::from(self.reading.is_some());
+        waiting.chain(self.on_their_way().map(|(_, file)| file))
+    }
+
+    pub(in crate::app) fn voices_unsent(&self) -> usize {
+        self.count(self.unsent()).voice
+    }
+
+    pub(in crate::app) fn pasted_unsent(&self) -> usize {
+        let waits = |picture: &&TempPicture| {
+            self.unsent()
+                .any(|file| file.path() == Some(picture.path()))
+        };
+        self.pasted.iter().filter(waits).count()
+    }
+
+    /// All of these, and those that are being read. One that is with the worker may have gone, but
+    /// nobody will know.
+    pub(in crate::app) fn all_unsent(&self) -> Files {
+        let mut all = self.count(self.unsent());
+        all.files += self.reading_files;
         all
     }
 
@@ -28,7 +47,7 @@ impl AttachState {
         self.count(handed.flat_map(|send| send.files.iter().skip(from).flatten()))
     }
 
-    fn count<'a>(&self, files: impl Iterator<Item = &'a Chosen>) -> Files {
+    pub(in crate::app) fn count<'a>(&self, files: impl IntoIterator<Item = &'a Chosen>) -> Files {
         let mut all = Files::default();
         for file in files {
             match self.voice(file) {

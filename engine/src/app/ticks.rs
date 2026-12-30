@@ -22,6 +22,7 @@ impl App {
         }
         self.date_tick();
         self.tick_fs_queries();
+        self.files_out_tick();
         self.older_retry_tick(crate::time::Instant::now());
         self.verify_tick();
         self.tell_later_tick();

@@ -105,10 +105,7 @@ fn collect_listed(ctx: &PaletteContext, out: &mut Vec<Entry>) {
     let mut seen: Vec<Action> = Vec::new();
     for binding in bindings {
         let action = binding.action;
-        let listed = match action.facts().palette {
-            InPalette::Listed | InPalette::WithKey => true,
-            InPalette::Own | InPalette::Never => false,
-        };
+        let listed = action.facts().palette == InPalette::Listed;
         // Prefer the clearer binding when two default keys share an action: Ctrl-K over Alt-R
         // for finding/filtering rooms, and `o` over `v` for opening links/pictures/files.
         let clearer_one_comes =
@@ -266,8 +263,8 @@ pub(super) fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::PauseAudio => ctx.audio.can_pause,
         Action::PlaybackSpeed => ctx.audio.speed_refused.is_none(),
         Action::Transcribe => ctx.notes.transcribe.possible(),
-        Action::TranscribeAgain => ctx.notes.transcribe_again,
-        Action::TranslateAgain => ctx.notes.translate_again,
+        Action::TranscribeAgain => ctx.notes.transcribe_again.possible(),
+        Action::TranslateAgain => ctx.notes.translate_again.possible(),
         Action::Translate => ctx.notes.translate.possible(),
         Action::Open => sel.can_open,
         Action::OpenThread => sel.can_open_thread,
@@ -459,6 +456,8 @@ pub(super) fn title<'a>(
         // Greyed with the reason where it is not set up.
         Action::Transcribe => note_title(ctx.notes.transcribe, crate::notes::NoteKind::Transcript),
         Action::Translate => note_title(ctx.notes.translate, crate::notes::NoteKind::Translation),
+        Action::TranscribeAgain => again_title(ctx.notes.transcribe_again, description),
+        Action::TranslateAgain => again_title(ctx.notes.translate_again, description),
         // Greyed with the reason where there is no summary command.
         Action::CatchUp => match ctx.no_summary {
             Some(why) => Cow::Owned(format!("Catch up on unread messages ({why})")),
@@ -527,6 +526,19 @@ fn note_title(offer: NoteOffer, kind: crate::notes::NoteKind) -> Cow<'static, st
         | NoteOffer::Stop
         | NoteOffer::Hide
         | NoteOffer::Show) => Cow::Borrowed(offer.title(kind)),
+    }
+}
+
+/// The same for making a transcript or a translation anew: it keeps its name, with the reason where
+/// it is not set up.
+fn again_title(offer: NoteOffer, description: &str) -> Cow<'_, str> {
+    match offer {
+        NoteOffer::Unavailable(why) => Cow::Owned(format!("{description} ({why})")),
+        NoteOffer::NotThis
+        | NoteOffer::Run
+        | NoteOffer::Stop
+        | NoteOffer::Hide
+        | NoteOffer::Show => Cow::Borrowed(description),
     }
 }
 

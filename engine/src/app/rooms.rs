@@ -222,12 +222,12 @@ impl App {
             self.fs_queries.clear_avatar_and_drops();
             return;
         }
-        if let Some(Modal::New(popup)) = &mut self.modal
+        if let Some(Modal::New(popup)) = &self.modal
             && popup.busy.is_none()
             && popup.stage == Stage::Preview
             && popup.preview_from_browse
         {
-            popup.go(Stage::Browse);
+            self.back_to_browse();
             return;
         }
         let back_to_choose = matches!(

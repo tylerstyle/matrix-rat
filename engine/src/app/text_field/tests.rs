@@ -1,4 +1,5 @@
 pub(super) mod cases;
+mod every_window;
 mod submit;
 mod taps;
 
@@ -564,8 +565,9 @@ fn auto_focus_enabled_only_for_keyboard_first_and_inline_edit_targets() {
     assert!(app.text_focus().unwrap().auto_focus());
 
     // Check every case in `cases()`: PaletteQuery, SearchQuery, GlobalSearchQuery,
-    // InfoEdit, and Settings DownloadDir auto-focus; Composer, Sidebar filter,
-    // RoomInfo filter, Login, Recovery, Emoji, Verify, New, PollForm, etc. are false.
+    // InfoEdit, Settings DownloadDir and the first message of a new chat (what is typed goes
+    // on in it) auto-focus; Composer, Sidebar filter, RoomInfo filter, Login, Recovery, Emoji,
+    // Verify, the other fields of New, PollForm, etc. are false.
     for case in cases() {
         let (mut app, _commands) = demo();
         (case.setup)(&mut app);
@@ -579,6 +581,9 @@ fn auto_focus_enabled_only_for_keyboard_first_and_inline_edit_targets() {
         ) || matches!(
             &app.modal,
             Some(Modal::RoomInfo(info)) if info.on_top.field().is_some()
+        ) || matches!(
+            &app.modal,
+            Some(Modal::New(popup)) if popup.takes_message()
         );
         assert_eq!(
             focus.auto_focus(),

@@ -15,10 +15,7 @@ use crate::manage::Pending;
 use crate::matrix::{ManageCmd, RoomCategory, RoomSummary};
 use crate::modal::Modal;
 use crate::model::Room;
-use crate::replaced::Links;
-
-/// The most rooms followed along a chain of replaced rooms (as `crate::replaced` does).
-const CHAIN_MAX: usize = 64;
+use crate::replaced::{CHAIN_MAX, Links};
 
 /// What the app keeps of replaced rooms.
 #[derive(Default)]
@@ -149,16 +146,7 @@ impl App {
     pub(super) fn outgoing_for(&self, room_id: &str) -> bool {
         self.recording_in(room_id)
             || self.attach.outgoing_in(room_id)
-            || self.on_its_way_from(room_id)
-    }
-
-    /// The part of it that has left the message box: a text or files that the send queue does not
-    /// have yet, a big upload, a change of a message. (While a send from another room is out, files
-    /// that wait in the box here pass for one: that lasts a moment, and nothing is kept silent
-    /// about.)
-    pub(super) fn on_its_way_from(&self, room_id: &str) -> bool {
-        self.drafts.texts_out_in(room_id)
-            || (self.attach.outgoing_in(room_id) && self.attach.sends_out())
+            || self.drafts.texts_out_in(room_id)
             || self.big_uploads.in_room(room_id)
             || self.edits.in_room(room_id)
     }

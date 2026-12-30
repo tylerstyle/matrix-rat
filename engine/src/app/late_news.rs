@@ -1,14 +1,16 @@
 //! What still comes of a session that has ended, and what a login needs to hear: the two
 //! sides of [`App::heard_while_logged_out`].
 
+use std::collections::BTreeSet;
+
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::question::About;
-use super::{App, ComposeMode};
+use super::{App, ComposeMode, samples};
 use crate::matrix::{
-    Archived, Attempt, BigUploadState, BigUploadUpdate, CollectEvent, DateJumpError,
+    AgentEvent, Archived, Attempt, BigUploadState, BigUploadUpdate, CollectEvent, DateJumpError,
     DetachedTimeline, DevicesEvent, DirectSend, DirectoryPage, EditHistory, EmoteCatalog,
     EmotePack, EventSource, HistoryRun, Hold, IdentityEvent, Interrupted, KeywordsEvent,
     ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, Notice, OwnKeys, OwnProfile,
@@ -20,6 +22,7 @@ use crate::matrix::{
 use crate::modal::{Modal, Setting};
 use crate::model::Message;
 use crate::platform::Platform;
+use crate::ui::rows_in_view::none;
 use crate::way_out::WayOut;
 
 type Started = (App, Terminal<TestBackend>, UnboundedReceiver<MatrixCmd>);
@@ -114,9 +117,53 @@ fn state(app: &mut App, terminal: &mut Terminal<TestBackend>) -> String {
     )
 }
 
+/// News inside of other news that is of the session too: none of it is heard once that has ended.
+/// The names are those of `whole_kind_of` in `samples.rs`, which makes one of each.
+const OF_THE_SESSION: &str = "\
+    Queued(asked) \
+    Manage(Opened) Manage(NoDirectChat) Manage(Left) Manage(Done) Manage(StepDone) \
+    Manage(PastMessages) Manage(PersonChecked) Manage(Invited) Manage(Info) Manage(Gone) \
+    Manage(Access) Manage(Preview) Manage(Knocked) Manage(SpaceCreated) Manage(SpaceEdited) \
+    Devices(List) Devices(Backup) Devices(Catching) Devices(Catch) Devices(CatchesAfterLogout) \
+    Devices(Fetching) Devices(Renamed) Devices(SignedOut) Devices(Exported) Devices(Imported) \
+    Devices(Recovery) Devices(RecoveryKeySaved) Devices(GrantSupport) Devices(Grant) \
+    Devices(RecoveryHint) Devices(KeyUnconfirmed) \
+    Keywords(List) Keywords(Done) Keywords(WatchEnded) \
+    Push(Offer) Push(Registered) Push(Unregistered) \
+    Identity(Changed) Identity(Resolved) Identity(WatchEnded) \
+    Saved(Details) \
+    Collect(Progress) Collect(Unread) Collect(Gallery) Collect(GalleryDone) \
+    Agent(Sent) Agent(Read) Agent(Watched) Agent(WatchEnded) Agent(Reacted) Agent(Found) \
+    Agent(Fetched)";
+
+/// One or more of every event, with a question on its way that has an answer of a kind that also
+/// comes unasked.
+fn samples_of_all(app: &App) -> impl Iterator<Item = MatrixEvent> {
+    let one = |commands: &[MatrixCmd]| {
+        let asked = samples::Asked { app, commands };
+        let made = samples::EVENTS.iter().flat_map(|(_, make)| make(&asked));
+        made.collect::<Vec<_>>()
+    };
+    let asked = one(&[MatrixCmd::AskQueued {
+        request: 1,
+        room_id: None,
+    }]);
+    one(&[]).into_iter().chain(asked)
+}
+
 /// Everything the worker may still say of a session that has ended. (One that is not
 /// here is held back all the same, unless `heard_while_logged_out` names it.)
-fn late(generation: u64) -> Vec<MatrixEvent> {
+fn late(app: &App) -> Vec<MatrixEvent> {
+    let named = |event: &MatrixEvent| {
+        let kind = samples::whole_kind_of(event);
+        OF_THE_SESSION.split_whitespace().any(|name| name == kind)
+    };
+    let inside = samples_of_all(app).filter(named);
+    inside.chain(by_hand(app.generation)).collect()
+}
+
+/// What is not inside of other news, and what is as well where it matters what it says.
+fn by_hand(generation: u64) -> Vec<MatrixEvent> {
     let notice = || Notice {
         room_id: "!a".into(),
         room: "Alpha".into(),
@@ -304,7 +351,7 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
         MatrixEvent::FileOfSend {
             send: 1,
             at: 0,
-            result: refused(),
+            result: Err("the server said no".into()),
         },
         MatrixEvent::FileTakenOut {
             send: 1,
@@ -579,7 +626,43 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
             room_id: a(),
             result: Err(DateJumpError::Failed),
         },
+        MatrixEvent::Agent(AgentEvent::WatchEnded {
+            room_id: a(),
+            reason: "left".into(),
+        }),
     ]
+}
+
+/// The app hears an event without a session, or it drops it: one of the two holds for each kind,
+/// also for each that comes inside of another.
+#[test]
+fn every_event_is_heard_without_a_session_or_seen_to_be_dropped() {
+    let (app, _, _) = session();
+    let kinds = |events: Vec<MatrixEvent>| -> BTreeSet<String> {
+        events.iter().map(samples::whole_kind_of).collect()
+    };
+    let dropped = kinds(late(&app));
+    let unheard = samples_of_all(&app).filter(|event| !App::heard_while_logged_out(event));
+    let mut wrong = Vec::new();
+    for kind in kinds(unheard.collect()).difference(&dropped) {
+        wrong.push(format!(
+            "nobody has decided whether the app hears `{kind}` while no session is there. If it \
+             has to, name it in `heard_while_logged_out` in engine/src/app/matrix_events.rs. If \
+             not, add one to `by_hand` in engine/src/app/late_news.rs, or its name to \
+             `OF_THE_SESSION` there if it comes inside of another: then the tests see that \
+             nothing comes of it"
+        ));
+    }
+    let made = kinds(samples_of_all(&app).collect());
+    for name in OF_THE_SESSION.split_whitespace() {
+        if !made.contains(name) {
+            wrong.push(format!(
+                "there is no `{name}` any more: take it out of `OF_THE_SESSION` in \
+                 engine/src/app/late_news.rs"
+            ));
+        }
+    }
+    none(&wrong);
 }
 
 /// The worker's tasks end with the session, but what they had sent by then, or send while
@@ -600,7 +683,7 @@ fn what_comes_late_from_an_ended_session_is_neither_kept_nor_shown() {
         state(&mut app, &mut terminal);
         app.take_os_requests();
         while commands.try_recv().is_ok() {}
-        for event in late(app.generation) {
+        for event in late(&app) {
             let what = format!("{event:?}");
             let before = state(&mut app, &mut terminal);
             app.on_matrix(event);
@@ -657,9 +740,9 @@ fn nothing_a_session_was_told_is_left_when_it_has_ended() {
             app.timeline_rev = 0;
             state(&mut app, &mut terminal)
         };
-        let generation = session().0.generation;
+        let (one, _, _) = session();
         let told_nothing = after(None);
-        let events = || late(generation).into_iter();
+        let events = || late(&one).into_iter();
         for (event, again) in events().zip(events()) {
             let told = after(Some(event));
             if told != told_nothing {

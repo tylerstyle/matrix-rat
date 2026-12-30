@@ -13,8 +13,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use super::{Announcer, ReadHere, late_news};
 use crate::locks::lock_or_recover;
 use crate::matrix::left::LeftRooms;
-use crate::matrix::notify::Told;
 use crate::matrix::notify::tests::{cached, late_room, now_ms, timeline_message_json};
+use crate::matrix::notify::thrown_away::Line;
 use crate::matrix::safety::IgnoredSet;
 use crate::matrix::{MatrixCmd, MatrixEvent};
 use crate::paths::Paths;
@@ -32,7 +32,7 @@ fn announcer(client: &Client) -> (Announcer, crate::matrix::MatrixEventRx) {
         ignored,
         left: LeftRooms::default(),
         read_here: ReadHere::default(),
-        told: Told::default(),
+        line: Line::default(),
     };
     (announcer, said)
 }

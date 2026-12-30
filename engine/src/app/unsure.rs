@@ -47,7 +47,7 @@ impl App {
         if from == 0 {
             return self.files_back(send, MAYBE_SENT);
         }
-        self.files_partly_back(send, from, |unsent, count| {
+        self.files_partly_back(send, from, from.saturating_add(1), |unsent, count| {
             if unsent == 1 {
                 format!(
                     "It is not known whether the last of {count} files was sent. Look before you \

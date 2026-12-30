@@ -9,6 +9,7 @@ use tokio::sync::Notify;
 
 use super::house::{APP, House, Phone, Trouble};
 use super::start::{App, ends, goes_on};
+use crate::matrix::direct::Door;
 use crate::matrix::own_keys::{Found, Waits, after_start, look};
 use crate::matrix::spaces::fake;
 use crate::matrix::{
@@ -340,7 +341,16 @@ async fn only_keys_that_the_server_has_are_signed_and_by_the_page_that_has_the_d
         let (client, crypto) = (phone.client.clone(), phone.crypto.clone());
         let fenced = Arc::new(AtomicBool::new(fenced));
         let found = Found::new(Arc::default(), Arc::default());
-        after_start(client, crypto, true, fenced, found.clone(), AT_ONCE).await;
+        after_start(
+            client,
+            Door::default(),
+            crypto,
+            true,
+            fenced,
+            found.clone(),
+            AT_ONCE,
+        )
+        .await;
         (found.get(), house.asked_about_keys().0 - signatures)
     };
     assert_eq!(starts(&others, false).await, (OwnKeys::Lost, 0));

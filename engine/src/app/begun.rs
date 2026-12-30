@@ -9,7 +9,7 @@ use super::question::{About, Pressed};
 use super::typed::Input;
 use crate::manage::{NewPopup, Stage};
 use crate::modal::Modal;
-use crate::recovery::{LEAVE_AGAIN, Leave};
+use crate::recovery::LEAVE_AGAIN;
 use crate::time::Instant;
 
 /// Said instead of going where another window or room would take the place of the message.
@@ -27,11 +27,11 @@ pub(super) struct KeptChat {
     message: Zeroizing<String>,
 }
 
-/// Leaving the app or the page while a message is begun.
+/// Loading the page again while a message is begun.
 #[derive(Debug, Default)]
 pub(super) struct Leaving {
-    /// It was asked about: how the user wanted to leave, and when.
-    asked: Option<(Leave, Instant)>,
+    /// When it was asked about.
+    asked: Option<Instant>,
     /// And chosen: the message holds nothing up any more, until more of it is typed.
     anyway: bool,
 }
@@ -78,39 +78,39 @@ impl App {
         }
     }
 
-    /// Whether leaving the app or the page now would lose a message begun to somebody there is
-    /// no chat with yet.
+    /// Whether loading the page again now would lose a message begun to somebody there is no chat
+    /// with yet, and the user has not chosen to do it anyway.
     pub(super) fn message_at_stake(&self) -> bool {
+        self.message_unsent() && !self.manage.leaving.anyway
+    }
+
+    /// Such a message is there, in its window or kept until that can open.
+    pub(super) fn message_unsent(&self) -> bool {
         let kept = match self.user_id.as_deref() {
             Some(owner) => self.offline_drafts.kept_chats.contains_key(owner),
             None => !self.offline_drafts.kept_chats.is_empty(),
         };
-        (kept || self.message_written()) && !self.manage.leaving.anyway
+        kept || self.message_written()
     }
 
-    /// Whether leaving now waits, and why, in a toast: that message would be lost. As for a
-    /// voice message ([`App::voice_holds_leaving`]) it holds once.
-    pub(super) fn message_holds_leaving(&mut self, how: Leave) -> bool {
+    /// Whether loading the page again waits, and why, in a toast: that message would be lost. As
+    /// for a voice message ([`App::voice_holds_leaving`]) it holds once.
+    pub(super) fn message_holds_leaving(&mut self) -> bool {
         if !self.message_at_stake() {
             self.manage.leaving.asked = None;
             return false;
         }
         let now = Instant::now();
-        let again = self.manage.leaving.asked.take().is_some_and(|(asked, at)| {
-            asked == how && now.saturating_duration_since(at) < LEAVE_AGAIN
-        });
+        let asked = self.manage.leaving.asked.take();
+        let again = asked.is_some_and(|at| now.saturating_duration_since(at) < LEAVE_AGAIN);
         if again {
             self.manage.leaving.anyway = true;
             return false;
         }
-        self.manage.leaving.asked = Some((how, now));
-        let again = match how {
-            Leave::Quit => "Quit",
-            Leave::Reload => "Reload",
-        };
-        self.show_toast(format!(
-            "The message you began is not sent. {again} again to leave anyway: it would be lost."
-        ));
+        self.manage.leaving.asked = Some(now);
+        self.show_toast(
+            "The message you began is not sent. Reload again to leave anyway: it would be lost.",
+        );
         true
     }
 
@@ -866,8 +866,7 @@ mod tests {
     fn quitting_with_a_message_begun_asks_anew_later_and_for_a_reload() {
         let (mut app, _commands) = begun("see you");
         app.perform(Action::Quit);
-        let (_, at) = app.manage.leaving.asked.as_mut().expect("it asked");
-        *at = at.checked_sub(LEAVE_AGAIN).unwrap();
+        app.quitting.was_long_ago();
         app.perform(Action::Quit);
         assert!(!app.should_quit(), "too late for an answer");
 

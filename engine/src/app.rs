@@ -17,6 +17,8 @@ mod commands;
 mod complete;
 mod composer;
 mod crash;
+#[cfg(test)]
+mod decided;
 mod details;
 mod devices;
 mod direct_retry;
@@ -30,6 +32,7 @@ mod emotes;
 mod ended;
 mod external_editor;
 mod files;
+mod finger;
 mod first_room;
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) mod fresh;
@@ -42,6 +45,8 @@ mod identity;
 mod input;
 #[cfg(any(test, feature = "fuzzing"))]
 mod inventory;
+#[cfg(test)]
+mod kept_rows;
 mod keybinds;
 mod keywords;
 #[cfg(test)]
@@ -81,6 +86,7 @@ mod push;
 mod qr_login;
 pub(crate) mod question;
 mod queued;
+mod quitting;
 #[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
 pub(crate) mod random;
 mod recovery;
@@ -88,6 +94,7 @@ mod replaced;
 mod rooms;
 mod rooms_bar;
 mod rowguard;
+mod rows_seen;
 mod safety;
 #[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
 mod samples;
@@ -101,6 +108,8 @@ mod shell_hooks;
 mod sidebar;
 mod spaces;
 mod status;
+#[cfg(test)]
+mod stored_screens;
 mod text_field;
 mod themes;
 mod thread;
@@ -131,6 +140,7 @@ pub use drafts::{
 pub use emoji_browser::{
     BrowserDraftLine, BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
 };
+pub use finger::Touched;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use fs_query::AVATAR_PREPARE_TIMEOUT;
 #[cfg(not(target_family = "wasm"))]
@@ -247,6 +257,10 @@ pub struct App {
     asked: Option<held::Asked>,
     /// What the user's clicks asked (see `twice`).
     clicks: twice::Clicks,
+    /// Which entries stand in the rows of the last frame (see `rows_seen`).
+    rows_seen: rows_seen::RowsSeen,
+    /// What the finger came down on whose touch is handled as a click now (see `finger`).
+    touched: Option<finger::Touched>,
     /// What the open window asks to be pressed again (see `question`).
     asking: question::Asking,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
@@ -502,6 +516,8 @@ pub struct App {
     pub(crate) waited: waited::ToTell,
     /// What went with an earlier session, and is not told yet.
     pub(crate) ended: ended::Ended,
+    /// What the user was asked before quitting.
+    pub(crate) quitting: quitting::Quitting,
     /// What waits to be sent now, in whichever room.
     pub(crate) queued: queued::Seen,
     /// What waits before it is in the send queue, for longer than a moment.
@@ -697,6 +713,7 @@ impl std::fmt::Debug for App {
             .field("offline_drafts", &self.offline_drafts)
             .field("waited", &self.waited)
             .field("ended", &self.ended)
+            .field("quitting", &self.quitting)
             .field("queued", &self.queued)
             .field("saving", &self.saving.len())
             .field("saved", &self.saved.len())
@@ -926,6 +943,8 @@ impl App {
             moved_by: None,
             asked: None,
             clicks: twice::Clicks::default(),
+            rows_seen: rows_seen::RowsSeen::default(),
+            touched: None,
             asking: question::Asking::default(),
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
@@ -1061,6 +1080,7 @@ impl App {
             big_uploads: Default::default(),
             waited: Default::default(),
             ended: Default::default(),
+            quitting: Default::default(),
             queued: Default::default(),
             sends_wait: Default::default(),
             edits: Default::default(),
@@ -1217,6 +1237,7 @@ impl App {
             big_uploads,
             waited,
             queued,
+            quitting,
             sends_wait,
             edits,
             drafts,
@@ -1247,6 +1268,8 @@ impl App {
             timeline_viewer,
             ringing_call,
             clicks,
+            rows_seen,
+            touched,
             os_requests,
             audio,
             video,
@@ -1397,6 +1420,8 @@ impl App {
         rooms.clear();
         // They stand for the rooms and messages by their positions (see `drawn`).
         hits.clear();
+        *rows_seen = Default::default();
+        *touched = None;
         // The whole list kept for a replaced room that was open would list them again.
         *replaced = Default::default();
         *active = 0;
@@ -1465,6 +1490,8 @@ impl App {
         direct_retries.clear();
         sends_wait.clear();
         *edits = Default::default();
+        // (It was asked about things of the session that ends.)
+        *quitting = Default::default();
         drafts.clear();
         offline_drafts.clear_owner_if_empty();
         *unread = Default::default();

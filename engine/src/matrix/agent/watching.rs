@@ -22,6 +22,7 @@ use crate::agent::proto::Msg;
 use crate::logsafe;
 use crate::matrix::MatrixEvent;
 use crate::matrix::convert::Repeats;
+use crate::matrix::direct::Door;
 use crate::matrix::paging::{self, PageError};
 use crate::matrix::safety::IgnoredSet;
 use crate::rt::{self, JoinHandle};
@@ -74,12 +75,13 @@ pub(super) fn spawn_guarded_watch(
 
 /// Tells the newest messages of `room` now and whenever its timeline changes.
 pub(super) async fn watch_room(
+    door: Door,
     room: Room,
     room_id: String,
     events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
 ) {
-    watch_room_keeping(room, room_id, events, ignored, WATCH_KEEP, || {}).await;
+    watch_room_keeping(door, room, room_id, events, ignored, WATCH_KEEP, || {}).await;
 }
 
 /// [`watch_room`], keeping `keep` of the room's timeline: one that has grown beyond it
@@ -88,6 +90,7 @@ pub(super) async fn watch_room(
 /// tells apart what it has told already from what is new. `opening` is called before
 /// each timeline is opened.
 async fn watch_room_keeping(
+    door: Door,
     room: Room,
     room_id: String,
     events: crate::matrix::MatrixEventTx,
@@ -111,7 +114,7 @@ async fn watch_room_keeping(
     };
     loop {
         opening();
-        match watch_timeline(&room, &mut ignored, keep.items, &tell).await {
+        match watch_timeline(&door, &room, &mut ignored, keep.items, &tell).await {
             Ok(Followed::Grown) => {}
             Ok(Followed::Ended) => return ended("the room's messages are no longer followed"),
             Ok(Followed::Gone) => return,
@@ -128,12 +131,13 @@ async fn watch_room_keeping(
 /// Follows `room` in a timeline of its own (see [`follow`]) until it ends, nobody
 /// listens, or it holds more than `keep` items. The timeline is let go of on return.
 async fn watch_timeline(
+    door: &Door,
     room: &Room,
     ignored: &mut watch::Receiver<IgnoredSet>,
     keep: usize,
     tell: impl FnMut(Vec<Msg>) -> bool,
 ) -> Result<Followed> {
-    let timeline = open(room).await?;
+    let timeline = open(door, room).await?;
     let own = room.own_user_id().to_owned();
     let (mut items, changes) = timeline.subscribe().await;
     pin_mut!(changes);

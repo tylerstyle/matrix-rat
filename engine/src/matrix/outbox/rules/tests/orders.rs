@@ -106,6 +106,7 @@ impl Play {
 
     /// The switches of the rules are those that the model wants. How many there were.
     fn switches(&mut self) -> usize {
+        self.model.turns(self.now, self.fenced);
         let expected = self
             .rooms
             .clone()
@@ -315,6 +316,7 @@ impl Play {
             }
             42 if self.dice.one_in(20) => self.hear("over", Input::Over),
             43 if self.dice.one_in(8) => self.comes_and_goes(),
+            44 => self.freezes(),
             42..=51 => self.answer(),
             _ => {
                 let long = [1, 100, 700, 2_000, 3_900, 6_000, 12_000, 31_000, 125_000];
@@ -332,6 +334,26 @@ impl Play {
             self.hear("answered", Input::Answered);
             self.wait(seconds(3));
         }
+    }
+
+    /// The page is frozen behind the write fence, and nobody looks at anything meanwhile. The owner may
+    /// have heard of the fence before that. If not, it is down again by the time that it does
+    /// (`Run::turns_switches`).
+    fn freezes(&mut self) {
+        let long = [100, 3_900, 6_000, 125_000][self.dice.below(4)];
+        let is_heard = self.dice.one_in(2);
+        self.steps
+            .push(format!("frozen for {long} ms, heard: {is_heard}"));
+        self.fenced = true;
+        if is_heard {
+            self.turn();
+        }
+        self.now += Duration::from_millis(long);
+        if !is_heard {
+            self.turn();
+        }
+        self.fenced = false;
+        self.turn();
     }
 
     /// One of the questions is answered, now or long after its time, by the dice.
@@ -400,12 +422,19 @@ impl Play {
                     Devices::LeftOut,
                     Devices::NoNetwork,
                     Devices::Silent,
-                ][self.dice.below(6)];
-                let rooms = if self.dice.one_in(4) {
-                    self.dice.some_of(&rooms)
+                    Devices::Fenced,
+                ][self.dice.below(7)];
+                // (There is an answer for each, or a room would wait behind the fence for good.)
+                let (rooms, others) = if self.dice.one_in(4) {
+                    let some = self.dice.some_of(&rooms);
+                    rooms.into_iter().partition(|room| some.contains(room))
                 } else {
-                    rooms
+                    (rooms, vec![])
                 };
+                if !others.is_empty() {
+                    let rooms = others;
+                    self.open.push(Question::Devices { number, rooms });
+                }
                 let name = format!("devices of {}: {answer:?}", self.names(&rooms));
                 self.hear(
                     &name,
@@ -436,7 +465,7 @@ impl Play {
         ] {
             self.hear(name, input);
         }
-        for _ in 0..10 {
+        for round in 0..10 {
             for question in std::mem::take(&mut self.open) {
                 match question {
                     Question::Waiting { number, .. } => self.hear(
@@ -445,6 +474,15 @@ impl Play {
                             number,
                             found: Some(BTreeMap::new()),
                             still: vec![],
+                        },
+                    ),
+                    // (Whoever was cut short says so, however late.)
+                    Question::Devices { number, rooms } if round == 0 => self.hear(
+                        "devices: cut short",
+                        Input::Devices {
+                            number,
+                            rooms,
+                            answer: Devices::Fenced,
                         },
                     ),
                     Question::Devices { .. } | Question::Members { .. } => {}

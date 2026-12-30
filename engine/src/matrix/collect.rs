@@ -51,6 +51,7 @@ use tokio::sync::watch;
 
 use super::answer::{Missed, answer, answer_within};
 use super::convert::Repeats;
+use super::direct::Door;
 use super::paging::{self, PageError};
 use super::safety::IgnoredSet;
 use super::{MatrixEvent, SdkResult};
@@ -366,6 +367,8 @@ pub struct Collector {
     events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: super::left::LeftRooms,
+    /// Closed while another page has the stores.
+    door: Door,
     /// The collection that runs, if one does.
     running: JoinSet<()>,
 }
@@ -382,8 +385,15 @@ impl Collector {
             events,
             ignored,
             left,
+            door: Door::default(),
             running: JoinSet::new(),
         }
+    }
+
+    /// With the session's door (the default never closes).
+    pub(super) fn with_door(mut self, door: Door) -> Self {
+        self.door = door;
+        self
     }
 
     /// Starts what `command` asks for, in place of what ran, and returns at once.
@@ -460,15 +470,15 @@ impl Collector {
     fn summary_text(&mut self, request: u64, room_id: &str, wanted: Wanted) {
         let room = super::left::joined_room(&self.client, &self.left, room_id);
         let events = self.events.clone();
-        let ignored = self.ignored.clone();
+        let (door, ignored) = (self.door.clone(), self.ignored.clone());
         let work = async move {
             let progress = Progress::new(&events, request);
             let room = room?;
             match wanted {
                 Wanted::Unread { from, newest } => {
-                    unread(&room, from, newest, &ignored, &progress).await
+                    unread(&door, &room, from, newest, &ignored, &progress).await
                 }
-                Wanted::Last(count) => last(&room, count, &ignored, &progress).await,
+                Wanted::Last(count) => last(&door, &room, count, &ignored, &progress).await,
             }
         };
         self.running.spawn(answer_within(
@@ -583,18 +593,20 @@ impl<'a> Progress<'a> {
 
 /// A room's live timeline for looking at: with what was said in threads, and with the
 /// account's read marker shown in it (which nothing here moves).
-async fn open(room: &Room) -> Result<Timeline> {
-    let build = room
-        .timeline_builder()
-        .with_internal_id_prefix(super::next_timeline_prefix())
-        .with_focus(TimelineFocus::Live {
-            hide_threaded_events: false,
-        })
-        .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
-        .build();
-    rt::timeout(OPEN_TIMEOUT, build)
+async fn open(door: &Door, room: &Room) -> Result<Timeline> {
+    let builder = || {
+        room.timeline_builder()
+            .with_internal_id_prefix(super::next_timeline_prefix())
+            .with_focus(TimelineFocus::Live {
+                hide_threaded_events: false,
+            })
+            .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
+    };
+    let opening = door.unless_fenced(|| door.open_timeline(&builder));
+    rt::timeout(OPEN_TIMEOUT, opening)
         .await
         .map_err(|_| anyhow!("opening the room's messages timed out"))?
+        .map_err(|blocked| anyhow!("could not open the room's messages: {blocked}"))?
         .sdk_context("could not open the room's messages")
 }
 
@@ -1076,13 +1088,14 @@ fn slots(
 
 /// Collects what is unread in `room`.
 async fn unread(
+    door: &Door,
     room: &Room,
     from: Option<String>,
     newest: usize,
     ignored: &watch::Receiver<IgnoredSet>,
     progress: &Progress<'_>,
 ) -> Result<UnreadText> {
-    let timeline = open(room).await?;
+    let timeline = open(door, room).await?;
     let own = room.own_user_id().to_owned();
     // Every sign of how far the account has read: its read marker, its receipt (as
     // the server has it, and as the timeline places it among what it shows), and
@@ -1131,12 +1144,13 @@ async fn unread(
 
 /// Collects the last `count` messages of `room`, read or not.
 async fn last(
+    door: &Door,
     room: &Room,
     count: usize,
     ignored: &watch::Receiver<IgnoredSet>,
     progress: &Progress<'_>,
 ) -> Result<UnreadText> {
-    let timeline = open(room).await?;
+    let timeline = open(door, room).await?;
     let own = room.own_user_id().to_owned();
     // Not borrowed across the waits below.
     let ignored = ignored.borrow().clone();

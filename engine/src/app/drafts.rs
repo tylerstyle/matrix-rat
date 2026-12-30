@@ -55,8 +55,6 @@ mod orders;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use aside::AsideDraft;
-#[cfg(not(target_family = "wasm"))]
-use file::PENDING_DRAFTS_VERSION;
 use sends::Handed;
 use unseen::Unseen;
 

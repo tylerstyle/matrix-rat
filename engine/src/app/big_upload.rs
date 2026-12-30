@@ -8,10 +8,13 @@
 //! as `"◌ waiting"` stand-ins (also cancellable with Del). Text written meanwhile goes out
 //! at once; the files land in pick order as each finishes.
 //!
-//! The terminal app has no such files. There the worker gets every send at once, so that what
-//! is written after it goes out after it, but reads the files of a few at a time only. The
-//! files of a further one have stand-ins as well, which say `"◌ sending"` until each is read
-//! and in the send queue.
+//! All other files go through the send queue, in the browser and in the terminal app: the worker
+//! gets such a send at once, so that what is written after it goes out after it. Before a file is
+//! in the queue it is read and made ready, and what was sent before it in its room goes first. If
+//! that takes longer than a second ([`SHOWN_AFTER`]) the files not there yet have stand-ins as
+//! well, which say `"◌ sending"` and can be taken back (Del), also while they are read. A small
+//! picture is there sooner, and nothing flickers. Such a stand-in stays until the conversation
+//! shows the message itself, which Del takes back as any that is on its way.
 //!
 //! Each upload is a small state machine: queued (waiting for any preceding `SendFiles` run
 //! or active upload) -> running (encrypting, then uploading) until the worker says it was
@@ -24,6 +27,7 @@
 //! failure says to attach it again.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use super::App;
 use super::attach::Scope;
@@ -35,12 +39,20 @@ use crate::images::human_size;
 use crate::matrix::{
     BigUploadCmd, BigUploadState, BigUploadUpdate, Interrupted, MatrixCmd, WaitingFile,
 };
-use crate::model::{LocalUpload, Message, OWN_NAME, SendState};
+use crate::model::{ItemRef, LocalUpload, Message, OWN_NAME, SendState};
+use crate::time::Instant;
 use crate::upload::Chosen;
 
 /// The worker notes a file waiting behind an upload under this number and up: the
 /// uploads' own numbers count from 1, and stay far below.
 const WAITING_FILE: u64 = 1 << 62;
+
+/// The files of a send have stand-ins once it is with the worker for this long.
+const SHOWN_AFTER: Duration = Duration::from_secs(1);
+
+/// The stand-in of a file in the send queue waits no longer than this for the message, which is
+/// there after a few milliseconds. It may have come and gone while the app was stopped.
+const MESSAGE_WITHIN: Duration = Duration::from_secs(2);
 
 /// What a failure adds: how to try again, and what a reload does.
 const AGAIN: &str = "try again while this page is open; after a reload, attach the file again";
@@ -57,11 +69,12 @@ pub(super) struct DeferredFile {
 /// A `SendFiles` group with stand-ins. In the browser an in-memory one that appeared *after* a
 /// `Source::Picked` file (in the same mixed send or a later Send in the same scope): it waits
 /// until that preceding big upload finishes, so files arrive in the room in pick order (`H3-2`,
-/// `uploads N1`, `N3`, `N4`). In the terminal app one with files on the disk, handed to the
-/// worker while that reads as many as it can at a time.
+/// `uploads N1`, `N3`, `N4`). Any other goes to the worker at once.
 pub(super) struct DeferredSend {
     /// The big upload picked before it, whose end it waits for.
     pub(super) waits_for: Option<u64>,
+    /// The worker has its files noted as waiting ([`WaitingFile`]).
+    pub(super) noted: bool,
     pub(super) send_id: u64,
     pub(super) scope: Scope,
     pub(super) thread_root: Option<String>,
@@ -82,6 +95,7 @@ impl std::fmt::Debug for DeferredSend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeferredSend")
             .field("waits_for", &self.waits_for)
+            .field("noted", &self.noted)
             .field("send_id", &self.send_id)
             .field("thread", &self.thread_root.is_some())
             .field("files", &self.files.len())
@@ -154,13 +168,37 @@ impl DeferredSend {
     }
 }
 
-/// A send that is with the worker, behind as many as that reads at a time: the stand-ins of its
-/// files that are not in the send queue yet.
+/// A send that is with the worker: the stand-ins of its files that are not in the conversation
+/// yet.
 struct ReadNow {
     send_id: u64,
     scope: Scope,
-    /// Each with its place in the send and in the order of all.
-    files: Vec<(usize, u64, Message)>,
+    /// When the worker got it.
+    since: Instant,
+    /// They are on the screen where the conversation is open: since it took too long
+    /// ([`SHOWN_AFTER`]), or since it waited for a big upload. That stays so.
+    shown: bool,
+    files: Vec<FileOut>,
+}
+
+/// One file of a [`ReadNow`].
+struct FileOut {
+    /// Its place in the send, and in the order of all.
+    at: usize,
+    order: u64,
+    /// Its stand-in. In the send queue it has the message's own number (`Message::item`).
+    message: Message,
+    /// Since when it is in the send queue. The message itself takes the stand-in's place.
+    queued: Option<Instant>,
+    /// What the server calls its message, if that is known already.
+    went: Option<ItemRef>,
+}
+
+/// The user has asked the worker to take out a file (Del), and has heard nothing of the file since.
+struct Asked {
+    send: u64,
+    at: usize,
+    room_id: String,
 }
 
 /// A file that waited, and that the worker may still have noted ([`WaitingFile`]) though it is
@@ -177,6 +215,9 @@ pub(crate) struct BigUploads {
     list: Vec<BigUpload>,
     deferred: Vec<DeferredSend>,
     read_now: Vec<ReadNow>,
+    /// The worker may answer that it was too late, and the user is to hear that: also if the whole
+    /// send is answered by then.
+    asked: Vec<Asked>,
     /// Known from a restart of the connection until the rooms of the next session come: what
     /// that found noted is told of before them ([`App::on_big_uploads_interrupted`]).
     not_lost: Vec<NotLost>,
@@ -210,6 +251,7 @@ impl std::fmt::Debug for BigUploads {
             .field("list", &self.list)
             .field("deferred", &self.deferred)
             .field("read_now", &self.read_now.len())
+            .field("asked", &self.asked.len())
             .field("not_lost", &self.not_lost.len())
             .field("next", &self.next)
             .field(
@@ -227,6 +269,7 @@ impl BigUploads {
             list,
             deferred,
             read_now,
+            asked,
             not_lost,
             interrupted,
             interrupted_more,
@@ -240,6 +283,7 @@ impl BigUploads {
         list.clear();
         deferred.clear();
         read_now.clear();
+        asked.clear();
         not_lost.clear();
         // Those of the session that ended, not told yet, are not the next one's.
         interrupted.clear();
@@ -261,8 +305,8 @@ impl BigUploads {
         noted
     }
 
-    /// Any big upload, or file behind one, was handled in this session or an earlier one
-    /// of this page: the worker may have notes of it.
+    /// Any file was sent in this session or an earlier one of this page: the worker may have
+    /// notes of it.
     fn ever_noted(&self) -> bool {
         self.next > 0 || self.next_deferred > 0
     }
@@ -295,48 +339,142 @@ impl BigUploads {
     /// never had them). Of those it had nothing is shown any more either.
     pub(super) fn take_deferred(&mut self) -> Vec<DeferredSend> {
         self.read_now.clear();
+        self.asked.clear();
         std::mem::take(&mut self.deferred)
     }
 
-    /// Some file that waits, or waited, has a stand-in.
+    /// Some file that waits, or is with the worker, may have a stand-in.
     pub(super) fn shows_deferred(&self) -> bool {
         !self.deferred.is_empty() || !self.read_now.is_empty()
     }
 
-    /// `send` goes to the worker behind others: its files are shown as on their way until the
-    /// worker has told of each ([`Self::read_file_of`]). One that waited behind a big upload is
-    /// in the browser's memory, and in the send queue a moment later.
+    /// `send` goes to the worker. Its files are shown as on their way once that has taken a
+    /// second ([`Self::beat`]); those that were shown as waiting stay.
     pub(super) fn show_as_read(&mut self, send: &DeferredSend) {
-        if send.waits_for.is_some() {
-            return;
-        }
-        let shown = send.messages(true).enumerate();
+        let messages = send.messages(true).enumerate();
         self.read_now.push(ReadNow {
             send_id: send.send_id,
             scope: send.scope.clone(),
-            files: shown
-                .map(|(at, (order, message))| (at, order, message))
+            since: Instant::now(),
+            shown: send.waits_for.is_some(),
+            files: messages
+                .map(|(at, (order, message))| FileOut {
+                    at,
+                    order,
+                    message,
+                    queued: None,
+                    went: None,
+                })
                 .collect(),
         });
     }
 
-    /// The worker told of the file at `at` of `send`: its stand-in goes. False if it had none.
-    pub(super) fn read_file_of(&mut self, send: u64, at: usize) -> bool {
+    /// The worker told of the file at `at` of `send`. In the send queue it is the message
+    /// `queued`, and its stand-in stays until the conversation shows that. A refused one is shown
+    /// no more. False if nothing of it was on the screen.
+    pub(super) fn read_file_of(&mut self, send: u64, at: usize, queued: Option<&ItemRef>) -> bool {
         let Some(read) = self.read_now.iter_mut().find(|read| read.send_id == send) else {
             return false;
         };
-        let before = read.files.len();
-        read.files.retain(|(place, ..)| *place != at);
-        read.files.len() < before
+        let Some(place) = read.files.iter().position(|file| file.at == at) else {
+            return false;
+        };
+        match queued.filter(|_| read.shown) {
+            Some(queued) => {
+                let file = &mut read.files[place];
+                file.message.item = Some(queued.clone());
+                file.queued = Some(Instant::now());
+            }
+            None => {
+                read.files.remove(place);
+            }
+        }
+        read.shown
     }
 
-    /// The send, and the place in it, of the file with the worker that has the stand-in `id`.
-    fn place_of(&self, id: u64) -> Option<(u64, usize)> {
+    /// `send` is answered: none of its files is on its way to the send queue any more. False if
+    /// nothing of it was on the screen.
+    fn settled(&mut self, send: u64) -> bool {
+        let Some(at) = self.read_now.iter().position(|read| read.send_id == send) else {
+            return false;
+        };
+        let read = &mut self.read_now[at];
+        let shown = read.shown;
+        read.files.retain(|file| file.queued.is_some());
+        if read.files.is_empty() {
+            self.read_now.remove(at);
+        }
+        shown
+    }
+
+    /// The conversation `scope` is to show `messages`: the files among them need no stand-in. With
+    /// a quick server one may be sent before the first list that has it is made, and stands there
+    /// by what the server calls it.
+    fn are_there(&mut self, scope: &Scope, messages: &[Message]) {
+        let is_there = |item: &ItemRef| messages.iter().any(|it| it.item.as_ref() == Some(item));
+        for read in self.read_now.iter_mut().filter(|read| read.scope == *scope) {
+            read.files.retain(|file| {
+                let mut called = file.message.item.iter().chain(&file.went);
+                !called.any(is_there)
+            });
+        }
+        self.read_now.retain(|read| !read.files.is_empty());
+    }
+
+    /// The message that is `number` in the send queue is called `event_id` by the server. False if
+    /// it is none of these files.
+    pub(super) fn went(&mut self, number: &str, event_id: &str) -> bool {
+        let is_it = |item: &ItemRef| matches!(item, ItemRef::Transaction(its) if its == number);
+        let mut files = self.read_now.iter_mut().flat_map(|read| &mut read.files);
+        let Some(file) = files.find(|file| file.message.item.as_ref().is_some_and(is_it)) else {
+            return false;
+        };
+        file.went = Some(ItemRef::Event(event_id.to_owned()));
+        true
+    }
+
+    /// The time goes on: stand-ins come and go by themselves. True if some did.
+    fn beat(&mut self) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
+        for read in &mut self.read_now {
+            if !read.shown && now.saturating_duration_since(read.since) >= SHOWN_AFTER {
+                read.shown = true;
+                changed = true;
+            }
+            let before = read.files.len();
+            read.files.retain(|file| {
+                let waits = |since| now.saturating_duration_since(since) < MESSAGE_WITHIN;
+                file.queued.is_none_or(waits)
+            });
+            changed |= read.files.len() < before;
+        }
+        self.read_now.retain(|read| !read.files.is_empty());
+        changed
+    }
+
+    /// The file with the worker that has the stand-in `id`, and its send.
+    fn with_the_worker(&self, id: u64) -> Option<(&ReadNow, &FileOut)> {
         let is_it = |shown: &Message| shown.local.is_some_and(|local| local.id == id);
         self.read_now.iter().find_map(|read| {
-            let (at, ..) = read.files.iter().find(|(.., shown)| is_it(shown))?;
-            Some((read.send_id, *at))
+            let file = read.files.iter().find(|file| is_it(&file.message))?;
+            Some((read, file))
         })
+    }
+
+    /// The worker says what becomes of the file at `at` of `send`: the room of that, if the user has
+    /// pressed Del on it and has heard nothing of it since.
+    pub(super) fn answered(&mut self, send: u64, at: usize) -> Option<String> {
+        let mut asked = self.asked.iter();
+        let place = asked.position(|asked| (asked.send, asked.at) == (send, at))?;
+        Some(self.asked.remove(place).room_id)
+    }
+
+    /// The user is told of the files of `send` that were not sent: of all if there is no `at`.
+    /// What the worker says of Del on them is no news then.
+    pub(super) fn told_of(&mut self, send: u64, at: Option<usize>) {
+        let is_told = |asked: &Asked| asked.send == send && at.is_none_or(|at| asked.at == at);
+        self.asked.retain(|asked| !is_told(asked));
     }
 
     /// The user took out the file at `at` of `send`. The caption, if it was shown with that, goes
@@ -345,13 +483,13 @@ impl BigUploads {
         let Some(read) = self.read_now.iter_mut().find(|read| read.send_id == send) else {
             return;
         };
-        if let Some(place) = read.files.iter().position(|(n, ..)| *n == at) {
-            let (.., gone) = read.files.remove(place);
+        if let Some(place) = read.files.iter().position(|file| file.at == at) {
+            let gone = read.files.remove(place).message;
             if let Some((_, caption)) = gone.body.split_once('\n')
-                && let Some((.., next)) = read.files.get_mut(place)
+                && let Some(next) = read.files.get_mut(place)
             {
-                next.body.push('\n');
-                next.body.push_str(caption);
+                next.message.body.push('\n');
+                next.message.body.push_str(caption);
             }
         }
     }
@@ -435,13 +573,40 @@ impl BigUploads {
             .any(|file| voice.matches_source(&file.chosen.source))
     }
 
+    /// The small files that wait behind a large one, each with its conversation.
+    pub(super) fn behind(&self) -> impl Iterator<Item = (&Scope, &Chosen)> {
+        self.deferred.iter().flat_map(|send| {
+            let files = send.files.iter();
+            files.map(|file| (&send.scope, &file.chosen))
+        })
+    }
+
+    /// Whether those of `send` do.
+    pub(super) fn is_behind(&self, send: u64) -> bool {
+        self.deferred.iter().any(|waits| waits.send_id == send)
+    }
+
+    /// The large files that are on their way or wait to be tried again. Not one that was cancelled.
+    fn not_cancelled(&self) -> impl Iterator<Item = &BigUpload> {
+        let all = self.list.iter();
+        all.filter(|upload| upload.phase != Phase::Cancelling)
+    }
+
+    /// The room of each of these.
+    pub(super) fn rooms_of_large(&self) -> impl Iterator<Item = &str> {
+        self.not_cancelled().map(|upload| upload.scope.0.as_str())
+    }
+
+    /// Whether `upload` is one of these.
+    pub(super) fn is_on_its_way(&self, upload: u64) -> bool {
+        self.not_cancelled().any(|it| it.id == upload)
+    }
+
     /// Some upload to room `room_id` is on its way or waits to be tried again: the room
     /// stays listed, where its stand-in and its bar lead. A cancelled one does not
     /// count: it is no longer shown.
     pub(super) fn in_room(&self, room_id: &str) -> bool {
-        self.list
-            .iter()
-            .any(|upload| upload.scope.0 == room_id && upload.phase != Phase::Cancelling)
+        self.rooms_of_large().any(|room| room == room_id)
             || self.deferred.iter().any(|d| d.scope.0 == room_id)
             || self.read_now.iter().any(|send| send.scope.0 == room_id)
     }
@@ -695,8 +860,9 @@ impl App {
 
     /// A `SendFiles` run with stand-ins. Behind a big upload (`waits_for`) it waits, and they
     /// say `"◌ waiting"` and can be cancelled (`H3-2`, `uploads N1`, `N3`); else the worker
-    /// gets it now. Its caption's text is held as the draft (`Hand::Files(send_id)`) by the
-    /// caller.
+    /// gets it now, and they are shown if that takes long. Its caption's text is held as the
+    /// draft (`Hand::Files(send_id)`) by the caller. `noted`: the worker is to know of its files
+    /// as waiting, for the next start to tell of them.
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors send_attachments payload fields for deferred dispatch"
@@ -704,6 +870,7 @@ impl App {
     pub(super) fn defer_small_send(
         &mut self,
         waits_for: Option<u64>,
+        noted: bool,
         send_id: u64,
         scope: &Scope,
         files: Vec<Chosen>,
@@ -743,6 +910,7 @@ impl App {
             .collect();
         let send = DeferredSend {
             waits_for,
+            noted,
             send_id,
             scope: scope.clone(),
             thread_root,
@@ -758,16 +926,14 @@ impl App {
         };
         // Each is noted as under way: a page closed before they go has them told at the
         // next start.
-        let files = send
-            .files
-            .iter()
-            .map(|file| WaitingFile {
+        if send.noted {
+            let files = send.files.iter().map(|file| WaitingFile {
                 upload: WAITING_FILE + file.id,
                 name: file.chosen.name.clone(),
                 size: file.chosen.size,
-            })
-            .collect();
-        self.note_waiting(scope, files);
+            });
+            self.note_waiting(scope, files.collect());
+        }
         if send.waits_for.is_some() {
             self.big_uploads.deferred.push(send);
         } else {
@@ -924,10 +1090,7 @@ impl App {
         // the end of a session the answer comes first, and the worker would have left
         // the session by the time it heard.
         self.big_uploads.dispatched.remove(&send_id);
-        let shown = !self.big_uploads.read_now.is_empty();
-        self.big_uploads
-            .read_now
-            .retain(|read| read.send_id != send_id);
+        let shown = self.big_uploads.settled(send_id);
         let mut unblocked = false;
         for upload in &mut self.big_uploads.list {
             if upload.wait_for_send == Some(send_id) {
@@ -1053,7 +1216,10 @@ impl App {
             };
             let hand = Hand::Big(upload.id);
             let finished_id = upload.id;
-            self.big_uploads.list.remove(at);
+            let room = self.big_uploads.list.remove(at).scope.0;
+            if update.state != (BigUploadState::Cancelled { sent: false }) {
+                self.queued.went_over(&room);
+            }
             if update.state == (BigUploadState::Cancelled { sent: true }) {
                 self.draft_queued(hand);
                 self.show_toast(said);
@@ -1077,6 +1243,7 @@ impl App {
             // caption is no draft any more.
             BigUploadState::Sent => {
                 let upload = self.big_uploads.list.remove(at);
+                self.queued.went_over(&upload.scope.0);
                 self.draft_queued(Hand::Big(upload.id));
                 finished_id = Some(upload.id);
             }
@@ -1137,16 +1304,37 @@ impl App {
     /// Del on the stand-in at `index`: a running upload is cancelled (its stand-in
     /// goes; the worker's answer says whether anything was sent), a waiting deferred file
     /// is removed without stalling subsequent uploads (`uploads N3`), and a failed one is
-    /// discarded. One that is with the worker goes if that has not begun to read it, which it
-    /// says ([`Self::on_file_taken_out`]). False if it is no stand-in.
+    /// discarded. One that is with the worker goes if that has not begun to write it into the send
+    /// queue, which it says ([`Self::on_file_taken_out`]). In that it is a message on its way, and
+    /// deleted as any other. False if it is no stand-in.
     pub(super) fn drop_big_upload_at(&mut self, index: usize) -> bool {
         let Some(local) = self.big_upload_at(index) else {
             return false;
         };
         if local.reading {
-            if let Some((send, at)) = self.big_uploads.place_of(local.id) {
-                self.send_matrix(MatrixCmd::TakeFileOut { send, at });
+            if !self.worker_live() {
+                self.show_toast("Not connected; cannot cancel the upload right now");
+                return true;
             }
+            let Some((read, file)) = self.big_uploads.with_the_worker(local.id) else {
+                return true;
+            };
+            let (send, at, room_id) = (read.send_id, file.at, read.scope.0.clone());
+            if let Some(item) = file.message.item.clone() {
+                // (The caption went with it, and stays with it.)
+                self.big_uploads.read_file_of(send, at, None);
+                self.send_matrix(MatrixCmd::Redact {
+                    room_id,
+                    item,
+                    reason: None,
+                });
+                self.show_big_uploads();
+                return true;
+            }
+            // (Once is enough if the user is impatient.)
+            self.big_uploads.told_of(send, Some(at));
+            self.big_uploads.asked.push(Asked { send, at, room_id });
+            self.send_matrix(MatrixCmd::TakeFileOut { send, at });
             return true;
         }
         if local.waiting {
@@ -1383,6 +1571,9 @@ impl App {
         self.big_uploads
             .read_now
             .retain(|send| send.scope.0 != room_id);
+        self.big_uploads
+            .asked
+            .retain(|asked| asked.room_id != room_id);
         for send in gone_sends {
             self.forget_waiting_files(&send);
             self.forget_hand(Hand::Files(send.send_id));
@@ -1437,9 +1628,9 @@ impl App {
                 self.big_uploads
                     .read_now
                     .iter()
-                    .filter(|send| send.scope == scope)
+                    .filter(|send| send.shown && send.scope == scope)
                     .flat_map(|send| &send.files)
-                    .map(|(_, order, message)| (*order, message.clone())),
+                    .map(|file| (file.order, file.message.clone())),
             )
             .collect();
         ordered.sort_by_key(|(order, _)| *order);
@@ -1448,7 +1639,8 @@ impl App {
 
     /// An update of the open conversation's messages (`messages`), with the stand-ins
     /// of its big uploads at the end: not in a slice around an older message (`detached`),
-    /// whose end is not the conversation's. Stand-ins left in other rooms' messages go.
+    /// whose end is not the conversation's. A file that is among the messages by now needs none
+    /// any more. Stand-ins left in other rooms' messages go.
     pub(super) fn with_big_uploads(
         &mut self,
         mut messages: Vec<Message>,
@@ -1457,9 +1649,41 @@ impl App {
         self.strip_other_rooms();
         messages.retain(|message| message.local.is_none());
         if !detached {
+            if let Some(scope) = self.attach_scope() {
+                self.big_uploads.are_there(&scope, &messages);
+            }
             messages.extend(self.big_upload_messages());
         }
         messages
+    }
+
+    /// Messages of ours are with the server: the number that each had in the send queue, and what
+    /// the server calls it. The conversation may show one already whose stand-in is still there.
+    pub(super) fn files_went(&mut self, went: &[(String, String)]) {
+        let mut any = false;
+        for (number, event_id) in went {
+            any |= self.big_uploads.went(number, event_id);
+        }
+        if any {
+            self.show_big_uploads();
+        }
+    }
+
+    /// For the tests: every send that is with the worker has been there for a second.
+    #[cfg(test)]
+    pub(crate) fn a_second_passes(&mut self) {
+        for read in &mut self.big_uploads.read_now {
+            read.since -= SHOWN_AFTER;
+        }
+        self.files_out_tick();
+    }
+
+    /// The time goes on: a file that is on its way for long is shown.
+    pub(super) fn files_out_tick(&mut self) {
+        if self.big_uploads.beat() {
+            self.show_big_uploads();
+            self.dirty = true;
+        }
     }
 
     /// Shows the big uploads as they are now: their stand-ins at the end of the open
@@ -1479,7 +1703,13 @@ impl App {
                 .deferred
                 .iter()
                 .map(|send| &send.scope)
-                .chain(self.big_uploads.read_now.iter().map(|send| &send.scope))
+                .chain(
+                    self.big_uploads
+                        .read_now
+                        .iter()
+                        .filter(|send| send.shown)
+                        .map(|send| &send.scope),
+                )
                 .any(|waits| Some(waits) == scope.as_ref()));
         if !shown && !wanted {
             return;
@@ -1506,6 +1736,7 @@ crate::app::fresh::fields!(BigUploads {
     list,
     deferred,
     read_now,
+    asked,
     not_lost,
     next,
     next_deferred,
@@ -1635,7 +1866,7 @@ mod tests {
         app.messages().iter().find(|message| {
             message
                 .local
-                .is_some_and(|local| !local.waiting && local.id == upload)
+                .is_some_and(|local| !local.waiting && !local.reading && local.id == upload)
         })
     }
 
@@ -2133,6 +2364,52 @@ mod tests {
         assert_eq!(label(&app, 2), "◌ uploading 0%");
     }
 
+    /// A file in the page's memory is shown as on its way once that takes longer than a second,
+    /// as one on the disk is. One that waited behind a big upload is in the chat already, and
+    /// stays there as it goes on, until the message itself is there.
+    #[test]
+    fn a_small_file_is_shown_while_it_waits_and_until_its_message_is_there() {
+        let (mut app, mut receiver) = connected();
+        let labels = |app: &App| -> Vec<String> {
+            let messages = app.messages().iter();
+            messages.map(Message::sending_label).collect()
+        };
+        app.on_files(vec![small("notes.txt")]);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(file_sends(&commands(&mut receiver)), [1]);
+        assert!(app.messages().is_empty());
+        app.a_second_passes();
+        assert_eq!(labels(&app), ["◌ sending"]);
+        app.on_matrix(MatrixEvent::FilesNotSent {
+            send: 1,
+            reason: "notes.txt is too large".to_owned(),
+        });
+        assert!(app.messages().is_empty());
+        app.remove_attachment(0);
+
+        app.on_files(vec![big("film.mp4"), small("notes.txt")]);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(labels(&app), ["◌ encrypting…", "◌ waiting"]);
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        assert_eq!(file_sends(&commands(&mut receiver)), [2]);
+        assert_eq!(labels(&app), ["◌ sending"]);
+        let number = ItemRef::Transaction("notes".to_owned());
+        app.on_matrix(MatrixEvent::FileOfSend {
+            send: 2,
+            at: 0,
+            result: Ok(number.clone()),
+        });
+        app.on_matrix(MatrixEvent::FilesSent(2));
+        assert_eq!(labels(&app), ["◌ sending"]);
+        let there = Message {
+            item: Some(number),
+            ..remote("notes")
+        };
+        timeline(&mut app, vec![there]);
+        assert_eq!(app.messages().len(), 1);
+        assert!(app.messages()[0].local.is_none());
+    }
+
     /// A picture whose metadata the worker could not remove waits on its stand-in; tried
     /// again after the setting was turned off it goes as it is. Files that waited behind it
     /// go as the setting is when their turn comes.
@@ -2422,7 +2699,7 @@ mod tests {
         assert_eq!(toast(&app), "film.mp4: upload cancelled, nothing was sent");
         assert_eq!(
             format!("{:?}", app.big_uploads),
-            "BigUploads { list: [], deferred: [], read_now: 0, not_lost: 0, next: 1, \
+            "BigUploads { list: [], deferred: [], read_now: 0, asked: 0, not_lost: 0, next: 1, \
              interrupted: 0 }"
         );
     }
@@ -2949,7 +3226,7 @@ mod tests {
             !s2.iter().any(|c| matches!(c, MatrixCmd::SendFiles { .. })),
             "p6.jpg overtook spilled p4/p5: {s2:?}"
         );
-        assert!(waiting_stand_in(&app, 1).is_some());
+        assert!(waiting_stand_in(&app, 4).is_some());
 
         // Settle 1..3 -> p4 starts -> settles -> p5 starts -> settles -> p6 dispatches!
         app.on_matrix(MatrixEvent::FilesSent(send1));

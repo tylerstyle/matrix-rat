@@ -217,12 +217,12 @@ fn the_question_before_a_logout_tells_of_a_big_upload_that_failed() {
         state: BigUploadState::Failed("too large for the server".into()),
     }));
     assert!(!app.sends_out(), "nothing is on its way any more");
-    let some = [
-        Some("Some messages are not sent yet: logging out drops them.".to_owned()),
-        Some("Lost: unsent messages".to_owned()),
+    let one = [
+        Some("1 file is not sent yet: logging out drops it.".to_owned()),
+        Some("Lost: 1 unsent file".to_owned()),
     ];
     let said = in_that_room_and_another(&mut app, &mut commands);
-    assert_eq!(said, [some.clone(), some]);
+    assert_eq!(said, [one.clone(), one]);
 }
 
 /// The saved messages are on this device only, so they do not come back with the next login. The

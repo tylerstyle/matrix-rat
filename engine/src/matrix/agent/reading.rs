@@ -14,6 +14,7 @@ use tokio::sync::watch;
 use super::messages::messages;
 use crate::agent::proto::Msg;
 use crate::matrix::convert::Repeats;
+use crate::matrix::direct::Door;
 use crate::matrix::paging::{self, PageError};
 use crate::matrix::safety::IgnoredSet;
 use crate::time::Instant;
@@ -38,16 +39,16 @@ pub(super) const SETTLE: Duration = Duration::from_secs(2);
 
 /// A room's live timeline for looking at: with what was said in threads, and without
 /// following the read marker (which nothing here moves).
-pub(super) async fn open(room: &Room) -> Result<Timeline> {
-    let build = room
-        .timeline_builder()
-        .with_internal_id_prefix(crate::matrix::next_timeline_prefix())
-        .with_focus(TimelineFocus::Live {
-            // A reply in a thread is an answer like any other.
-            hide_threaded_events: false,
-        })
-        .build();
-    rt::timeout(OPEN_TIMEOUT, build)
+pub(super) async fn open(door: &Door, room: &Room) -> Result<Timeline> {
+    let builder = || {
+        room.timeline_builder()
+            .with_internal_id_prefix(crate::matrix::next_timeline_prefix())
+            .with_focus(TimelineFocus::Live {
+                // A reply in a thread is an answer like any other.
+                hide_threaded_events: false,
+            })
+    };
+    rt::timeout(OPEN_TIMEOUT, door.open_timeline(builder))
         .await
         .map_err(|_| anyhow!("opening the room's messages timed out"))?
         .context("could not open the room's messages")
@@ -58,11 +59,12 @@ pub(super) async fn open(room: &Room) -> Result<Timeline> {
 /// reached, or the budget of requests and of time is used up; what is there by then
 /// is the answer.
 pub(super) async fn read_latest(
+    door: &Door,
     room: &Room,
     limit: usize,
     ignored: &watch::Receiver<IgnoredSet>,
 ) -> Result<Vec<Msg>> {
-    let timeline = open(room).await?;
+    let timeline = open(door, room).await?;
     let own = room.own_user_id().to_owned();
     let (mut items, changes) = timeline.subscribe().await;
     pin_mut!(changes);

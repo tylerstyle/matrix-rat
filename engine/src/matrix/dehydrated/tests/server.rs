@@ -198,7 +198,7 @@ impl Two {
         let encryption = self.bob.encryption();
         let mut seen = (0, 0);
         for _ in 0..60 {
-            let _ = encryption.request_user_identity(&alice).await;
+            let _ = crate::matrix::direct::identity_now(&self.bob, &alice).await;
             if let Ok(all) = encryption.get_user_devices(&alice).await {
                 let dehydrated: Vec<_> = all
                     .devices()

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use matrix_sdk::RoomState;
@@ -10,7 +10,7 @@ use crate::matrix::left::LeftRooms;
 use crate::matrix::manage::tests::{commands, next_manage, told, unanswered};
 use crate::matrix::manage::{ManageCmd, ManageEvent, head};
 use crate::matrix::spaces::fake::{self, Reply};
-use crate::replaced::{OLDER, back_from};
+use crate::replaced::{CHAIN_MAX, Lineage, back_from, superseded};
 use crate::way_out::WayOut;
 
 mod server;
@@ -357,8 +357,8 @@ fn the_way_back_goes_to_each_room_once_and_not_on_for_ever() {
         (2, Some(0), 1),
         (3, Some(0), 2),
         (3, Some(1), 2),
-        (OLDER + 1, None, OLDER),
-        (OLDER + 3, None, OLDER),
+        (CHAIN_MAX + 1, None, CHAIN_MAX),
+        (CHAIN_MAX + 3, None, CHAIN_MAX),
     ] {
         // (Each is asked about by its name alone.)
         let before = |room: &OwnedRoomId| {
@@ -374,6 +374,29 @@ fn the_way_back_goes_to_each_room_once_and_not_on_for_ever() {
             expected,
             "{rooms} rooms, the oldest after {oldest_after:?}"
         );
+    }
+}
+
+/// However often a room was replaced: one that the list still shows is not left with another.
+#[test]
+fn the_rooms_left_with_one_are_those_that_the_room_list_leaves_out_for_it() {
+    // Room 0 is the newest.
+    let name = |n: usize| format!("!r{n}:localhost");
+    for rooms in [1, 2, 50, CHAIN_MAX, CHAIN_MAX + 1, CHAIN_MAX + 2, 101, 120] {
+        let lineage = |n: usize| Lineage {
+            tombstoned: n > 0,
+            successor: n.checked_sub(1).map(name),
+            predecessor: (n + 1 < rooms).then(|| name(n + 1)),
+            ..Lineage::default()
+        };
+        let all: Vec<(String, Lineage)> = (0..rooms).map(|n| (name(n), lineage(n))).collect();
+        let hidden = superseded(all.iter().map(|(id, lineage)| (id.as_str(), lineage, true)));
+        let before = |room: &String| {
+            let (_, lineage) = all.iter().find(|(id, _)| id == room).unwrap();
+            lineage.predecessor.clone()
+        };
+        let go: HashSet<String> = back_from(&name(0), before).into_iter().collect();
+        assert_eq!(hidden, go, "{rooms} rooms");
     }
 }
 

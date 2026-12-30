@@ -247,7 +247,10 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
     assert!(!shown.contains("secret"), "{shown}");
     // One file of a send: which place, and whether it goes, never its name.
     for (result, told) in [
-        (Ok(()), "ok: true"),
+        (
+            Ok(crate::model::ItemRef::Transaction("secret".to_owned())),
+            "ok: true",
+        ),
         (Err("notes.txt is gone".to_owned()), "ok: false"),
     ] {
         let event = MatrixEvent::FileOfSend {

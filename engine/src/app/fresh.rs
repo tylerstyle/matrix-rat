@@ -55,7 +55,7 @@ use crate::matrix::{
 };
 use crate::menu::Run;
 use crate::modal::{LoginForm, Modal, Setting, SettingKind};
-use crate::model::Room;
+use crate::model::{ItemRef, Room};
 use crate::platform::Platform;
 use crate::saved::{LoadProblem, SavedState};
 use crate::storage::MemStorage;
@@ -283,6 +283,8 @@ fields!(App {
     moved_by,
     asked,
     clicks,
+    rows_seen,
+    touched,
     asking,
     pending_pastes,
     next_paste_id,
@@ -411,6 +413,7 @@ fields!(App {
     offline_drafts,
     waited,
     ended,
+    quitting,
     queued,
     sends_wait,
     edits,
@@ -761,6 +764,7 @@ const BEGUN: &[Begun] = &[
     }),
     ("a recording, and to leave", BROWSER, |stage| {
         stage.app.perform(Action::RecordVoice);
+        stage.app.voice_holds_leaving();
         stage.app.quit_asked();
     }),
     ("a voice message that waits", BROWSER, |stage| {
@@ -808,9 +812,19 @@ const BEGUN: &[Begun] = &[
         stage.app.perform(Action::Send);
         let send = stage.app.attach.last_send();
         let refused = Err("The server said no".to_owned());
-        for (at, result) in [Ok(()), refused].into_iter().enumerate() {
+        let went = Ok(ItemRef::Transaction("notes".to_owned()));
+        for (at, result) in [went, refused].into_iter().enumerate() {
             stage.hear(MatrixEvent::FileOfSend { send, at, result });
         }
+    }),
+    ("a file that is taken back", BOTH, |stage| {
+        stage.app.on_files(vec![small("notes.txt")]);
+        stage.app.perform(Action::Send);
+        stage.app.a_second_passes();
+        let mut shown = stage.app.messages().iter();
+        stage.app.timeline.selected = shown.rposition(|it| it.local.is_some());
+        stage.app.set_focus(Pane::Timeline);
+        stage.app.perform(Action::Delete);
     }),
     ("the clipboard is read", TERMINAL, |stage| {
         stage.app.request_paste_with(vec![Tool::WlPaste]);
@@ -1718,6 +1732,7 @@ const STAYS: &[Stays] = &[
             "row_cache.key.theme",
             "row_cache.key.width",
             "row_cache.rows",
+            "rows_seen.rows",
             "timeline.page",
             "title_written",
             "video_bottom_rows",
@@ -1889,6 +1904,10 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "what the entries of lists are made into numbers with: it tells nothing of them",
+        &["rows_seen.hashes"],
+    ),
+    (
         "counters: they count on, and nothing here counts them",
         &[
             "bookmarks.next_request",
@@ -1928,8 +1947,11 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "jumbo.pending",
             "jumbo.placements",
             "jumbo.standing",
+            "rows_seen.by_others",
+            "rows_seen.refused",
             "should_quit",
             "suspend_requested",
+            "touched",
             "typing_from",
             "worker_restart_requested",
         ],
@@ -1940,6 +1962,8 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "row_cache.anchor",
             "row_cache.colour_tries",
             "row_cache.emote_wants",
+            "row_cache.just_drawn",
+            "row_cache.key.direct",
             "row_cache.key.emotes",
             "row_cache.key.revealed",
             "row_cache.key.room",
@@ -2093,6 +2117,10 @@ const BY_DEBUG: &[(&str, &[&str])] = &[
         ],
     ),
     ("their text leaves nothing out", &["hits", "manage.leaving"]),
+    (
+        "numbers, which each app makes in a way of its own: the rows they are of are in `hits`",
+        &["rows_seen.hashes", "rows_seen.rows"],
+    ),
 ];
 
 /// That what `part` left is allowed: its fields and fillings are told, nothing in them.

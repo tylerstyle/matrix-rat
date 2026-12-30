@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use matrix_sdk::config::SyncSettings;
 
+use super::asks_for_older;
 use crate::complete::MentionMark;
 use crate::format::parse_with_mentions;
 use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
@@ -315,8 +316,15 @@ async fn alice_jumps_to_unloaded_message_across_more_than_60_events() {
         generation: 1,
     });
     tokio::time::timeout(Duration::from_secs(30), async {
+        // (One page: a second one would bring msg-000, too.)
+        let mut has_asked = false;
         loop {
-            match events.recv().await.expect("worker event") {
+            let event = events.recv().await.expect("worker event");
+            if !has_asked && let Some(ask) = asks_for_older(&event) {
+                handle.send(ask);
+                has_asked = true;
+            }
+            match event {
                 MatrixEvent::Error(err) | MatrixEvent::ActionFailed(err) => panic!("{err}"),
                 MatrixEvent::Timeline {
                     room_id: ev_room,

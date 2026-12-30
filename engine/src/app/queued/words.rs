@@ -7,11 +7,12 @@ use crate::text::join_and;
 
 /// What is not sent of the rooms that a question is about.
 pub(super) struct Waits {
-    /// In the send queue, or handed over for it; so are files that have left the message box.
+    /// In the send queue, files among them, or a text or a change that is on its way there.
     pub(super) messages: Queued,
-    /// Voice messages recorded here that wait in the message box, and one being recorded.
+    /// Voice messages recorded here that wait in the message box or are on their way from there to
+    /// the send queue, and one being recorded.
     pub(super) voice: usize,
-    /// Other files that wait in the message box, or are being read for it.
+    /// Other files there or on their way, and those being read for the message box.
     pub(super) files: usize,
     pub(super) drafts: usize,
 }

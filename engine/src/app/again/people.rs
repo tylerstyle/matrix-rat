@@ -9,7 +9,7 @@ use crate::action::Action;
 use crate::app::App;
 use crate::app::question::NO_ROOM;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
-use crate::manage::{Click, InfoRow, OnTop, RoleChooser, SettingSubview};
+use crate::manage::{Click, InfoRow, OnTop, RoleChooser, SettingSubview, SpaceRef};
 use crate::matrix::{
     ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, Membership, RoomCategory, RoomMember,
     RoomSummary, UserProfile,
@@ -217,9 +217,35 @@ pub(super) fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
             popup.reveal = true;
         })
     };
+    let out_of_its_space = Screen::open(SIZE, "extra: room info populated", |app| {
+        let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+            panic!("room info");
+        };
+        info.set_space_context(
+            Some(SpaceRef {
+                id: "!work:example.org".into(),
+                name: "Work".into(),
+                can_edit: true,
+            }),
+            false,
+        );
+        info.select(InfoRow::RemoveFromSpace);
+        info.reveal = true;
+    });
+    let mut not_ignored_any_more = user_info(UserAction::IgnoreToggle, None);
+    let bob = "@bob:example.org".to_owned();
+    let is_ignored = MatrixEvent::IgnoredUsers(vec![bob]);
+    not_ignored_any_more.app.on_matrix(is_ignored);
+    not_ignored_any_more.draw();
     let mut all = asking_rows();
     all.retain(|(what, ..)| *what != "a keyword");
     all.extend([
+        ("a room out of its space", out_of_its_space, enter),
+        (
+            "not ignored any more, in user info",
+            not_ignored_any_more,
+            enter,
+        ),
         ("leaving", room_info(InfoRow::Leave, None), enter),
         (
             "the last admin",
@@ -338,7 +364,7 @@ fn a_list_key_takes_a_question_about_people_back_also_where_the_list_ends() {
             assert!(sent.is_empty(), "{what}: {code:?}: {sent:?}");
         }
     }
-    assert_eq!(seen, 18);
+    assert_eq!(seen, 20);
 }
 
 /// There is one question: what else is pressed at the same row asks its own, or opens a page.

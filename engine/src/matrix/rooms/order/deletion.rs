@@ -86,3 +86,19 @@ async fn a_deletion_the_server_does_not_answer_holds_up_its_room_alone_and_no_st
     assert_eq!(stage.answers(1).await, [(0, Some(why))]);
     assert_eq!(stage.taken.lock().unwrap().len(), 2);
 }
+
+/// The user presses Del on a message that waits to be sent, and has just gone to an older part of
+/// the room, which shows no such messages. It is taken back all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_waits_is_taken_back_from_an_older_part_of_the_room() {
+    let mut stage = Stage::open().await;
+    stage.sends(false).await;
+    stage.timelines.handle_in_session(says("not this")).await;
+    let item = stage.waits(None).await;
+    stage.jumps().await;
+    stage.timelines.handle_in_session(deletes(item)).await;
+    stage.none_waits().await;
+    stage.sends(true).await;
+    stage.timelines.handle_in_session(says(THEN)).await;
+    assert_eq!(stage.took(1).await[0]["body"], THEN);
+}

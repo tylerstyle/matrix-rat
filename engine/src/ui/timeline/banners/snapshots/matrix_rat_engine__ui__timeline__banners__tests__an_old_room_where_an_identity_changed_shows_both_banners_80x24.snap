@@ -1,5 +1,5 @@
 ---
-source: engine/src/ui/timeline.rs
+source: engine/src/ui/timeline/banners/tests.rs
 expression: "format!(\"{}\", terminal.backend())"
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #rust ─────────────────────────────────────────────╮"

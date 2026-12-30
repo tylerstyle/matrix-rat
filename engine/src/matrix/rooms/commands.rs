@@ -119,11 +119,11 @@ impl Timelines {
                     generation,
                     paginate: false,
                 });
-                let late_members = self.late_members.clone();
+                let (door, late_members) = (self.door.clone(), self.late_members.clone());
                 let of_thread = thread.clone();
                 let opening = async move {
                     let of_thread = of_thread.as_deref();
-                    let timeline = build_timeline(&room, of_thread, &late_members).await?;
+                    let timeline = build_timeline(&door, &room, of_thread, &late_members).await?;
                     let need_page = match of_thread {
                         Some(root) => thread_needs_page(&timeline.items().await, root),
                         None => false,
@@ -685,9 +685,11 @@ impl Timelines {
                 let flags = self.unread_flags.clone();
                 let left = self.left.clone();
                 let read_here = self.read_here.clone();
+                let door = self.door.clone();
                 self.spawn("Could not mark everything as read", async move {
-                    let marking =
-                        mark_rooms_read(rooms, receipt, &flags, &left, &read_here, BOTH_TRIES);
+                    let marking = mark_rooms_read(
+                        &door, rooms, receipt, &flags, &left, &read_here, BOTH_TRIES,
+                    );
                     match marking.await {
                         0 => Ok(()),
                         failed => bail!("{failed} rooms could not be marked"),
@@ -937,10 +939,10 @@ impl Timelines {
                     reply_to,
                     noted,
                 };
-                self.send_files(&room_id, sent).await;
+                self.send_files(&room_id, sent);
             }
             MatrixCmd::TakeFileOut { send, at } => {
-                self.uploads.take_out(send, at, &self.lanes).await;
+                self.uploads.take_out(send, at, &self.lanes);
             }
             MatrixCmd::BigUpload(BigUploadCmd::Start {
                 upload,
@@ -967,11 +969,7 @@ impl Timelines {
                 }
                 Err(err) => {
                     tracing::warn!(why = %logsafe::kind_any(&err), "no timeline for a big upload");
-                    self.big_uploads.refuse(
-                        upload,
-                        attempt,
-                        "the room's messages could not be opened",
-                    );
+                    self.big_uploads.refuse(upload, attempt, &err.to_string());
                 }
             },
             MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }) => {

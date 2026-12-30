@@ -45,7 +45,7 @@ async fn a_message_in_a_room_left_here_is_not_announced() {
     let (_, ignored) = watch::channel(IgnoredSet::default());
     let left = LeftRooms::default();
     let outcome = notice(notification(), &room, &client, &ignored, &left).await;
-    assert!(matches!(outcome, NoticeOutcome::Show(notice) if notice.body == "still there?"));
+    assert!(matches!(outcome, NoticeOutcome::Unplaced(notice) if notice.body == "still there?"));
     left.mark(room_id);
     let outcome = notice(notification(), &room, &client, &ignored, &left).await;
     assert!(matches!(outcome, NoticeOutcome::Ignore));
@@ -152,7 +152,8 @@ async fn notice_ignores_read_events_but_announces_late_arriving_messages() {
     );
 
     // 2. Exact match on our own receipt suppresses even with an empty timeline cache
-    // and no `ts`, while someone else's receipt never suppresses our notice.
+    // and no `ts`, while someone else's receipt never suppresses our notice. (Whether that
+    // one is news the cache cannot say, without the message.)
     let exact_ev = timeline_message_json("$exact:localhost", newer_ts, "exact match", None);
     let bobs_ev = timeline_message_json("$bobs_only:localhost", newer_ts, "bob read it", None);
     let (server, client, room) = fake_room_with_stream(
@@ -175,7 +176,7 @@ async fn notice_ignores_read_events_but_announces_late_arriving_messages() {
     ));
     assert!(matches!(
         notice(notification_for(&bobs_ev), &room, &client, &ignored, &left).await,
-        NoticeOutcome::Show(n) if n.body == "bob read it"
+        NoticeOutcome::Unplaced(n) if n.body == "bob read it"
     ));
     assert_eq!(
         server.requests().len(),

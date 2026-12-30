@@ -12,6 +12,7 @@ use serde_json::Value;
 use super::{OTHER, OURS, Pair, THIS, known_to_the_server, me};
 use crate::matrix::MatrixEvent;
 use crate::matrix::crypto_handle::tests::{FLOW, event, person};
+use crate::matrix::direct::Door;
 use crate::matrix::spaces::fake;
 use crate::matrix::verify::{Answer, TWO_AT_ONCE, Target, Verifier, VerifyCmd, VerifyStage};
 
@@ -124,7 +125,7 @@ async fn two_people_who_both_begin_compare() {
         let (kind, yes) = theirs.accepts(&ours, &asked).await;
         let yes = event(them, &kind, "$yes:localhost", yes);
         let (tx, mut events) = crate::matrix::matrix_event_channel();
-        let mut verifier = Verifier::start(&client, &handle, tx);
+        let mut verifier = Verifier::start(&client, &handle, tx, Door::default());
         let request = client
             .encryption()
             .get_verification_request(them, FLOW)

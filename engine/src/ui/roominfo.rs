@@ -393,7 +393,8 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         }
     } else if matches!(current, Some(InfoRow::Child(_))) && info.can_edit_children() {
         if app.key_bar {
-            "Enter open · Tap remove · Esc close"
+            // (No Del key there: the button `remove` stands with the room.)
+            "Enter open · Esc close"
         } else {
             "Enter open · Del remove · Esc close"
         }
@@ -621,7 +622,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     {
         entries.push(Entry::Text(Line::default()));
         entries.push(Entry::Members);
-        if !info.filter.is_empty() {
+        if !info.looks_for().is_empty() {
             entries.push(Entry::Text(Line::from(Span::styled(
                 "  no member matches",
                 theme.style(Role::Muted),
@@ -1842,6 +1843,35 @@ fn child_buttons(child: &SpaceChild, joined: bool, can_edit: bool) -> Vec<(&'sta
     buttons
 }
 
+/// What a room of a space is, in fewer than `room` columns. Where not all of it fits, that it is
+/// suggested goes first (its button says so, too), then that it is a space: that we are not in it
+/// stays longest.
+fn child_tag(child: &SpaceChild, joined: bool, room: usize) -> (String, Role) {
+    for (space, suggested) in [(true, true), (true, false), (false, false)] {
+        let suggested = suggested && child.suggested;
+        let mut words = Vec::new();
+        if space && child.space {
+            words.push("space");
+        }
+        if suggested {
+            words.push("suggested");
+        }
+        if !joined {
+            words.push("not joined");
+        }
+        let tag = words.join(" · ");
+        if width(&tag) < room {
+            let role = if suggested {
+                Role::StatusKey
+            } else {
+                Role::Muted
+            };
+            return (tag, role);
+        }
+    }
+    (String::new(), Role::Muted)
+}
+
 /// A room of a space: its name (or id, where nobody could name it), what it is,
 /// and on the selected row what can be done.
 #[expect(clippy::too_many_arguments)]
@@ -1858,36 +1888,19 @@ fn child_row(
 ) {
     let joined = app.child_joined(child);
     let room = (rect.width as usize).saturating_sub(2);
-    let mut tags = Vec::new();
-    if child.space {
-        tags.push("space");
-    }
-    if child.suggested {
-        tags.push("suggested");
-    }
-    if !joined {
-        tags.push("not joined");
-    }
-    let mut tag = tags.join(" · ");
     let mut buttons = if with_buttons {
         child_buttons(child, joined, can_edit)
     } else {
         Vec::new()
     };
     let mut buttons_width: usize = buttons.iter().map(|(label, _)| width(label) + 1).sum();
-    let tag_width = width(&tag) + usize::from(!tag.is_empty());
-    // What does not fit gives way: first the tag next to the buttons, then the buttons.
-    if buttons_width + tag_width + 12 > room {
-        if buttons_width > 0 && buttons_width + 12 <= room {
-            tag.clear();
-        } else {
-            buttons.clear();
-            buttons_width = 0;
-            if tag_width + 12 > room {
-                tag.clear();
-            }
-        }
+    // What does not fit beside a few letters of the name gives way: first words of the tag,
+    // then the buttons.
+    if buttons_width + 12 > room {
+        buttons.clear();
+        buttons_width = 0;
     }
+    let (tag, role) = child_tag(child, joined, room.saturating_sub(buttons_width + 12));
     let tag_width = width(&tag) + usize::from(!tag.is_empty());
     let left = room.saturating_sub(tag_width + buttons_width);
     let (name, style) = if child.name.is_empty() {
@@ -1896,11 +1909,6 @@ fn child_row(
         (sanitize_line(&child.name), name_style)
     };
     let name = fit(&name, left);
-    let role = if child.suggested {
-        Role::StatusKey
-    } else {
-        Role::Muted
-    };
     let used = 2 + width(&name);
     let pad = (rect.width as usize).saturating_sub(used + width(&tag) + buttons_width);
     let spans = vec![

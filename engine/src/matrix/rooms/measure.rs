@@ -540,7 +540,9 @@ pub(super) async fn show_all(timeline: &Timeline) -> Vector<Arc<TimelineItem>> {
 /// holds for a room, made the real way.
 pub(crate) async fn sample_messages(messages: usize) -> Vec<Message> {
     let fixture = fixture(messages).await;
-    let timeline = super::room_timeline(&fixture.room).await.unwrap();
+    let timeline = super::room_timeline(&crate::matrix::direct::Door::default(), &fixture.room)
+        .await
+        .unwrap();
     let items = show_all(&timeline).await;
     let mut forward = Forward::new();
     forward.on_change(&fixture.room, &items).await.0
@@ -573,7 +575,9 @@ async fn measure_worker_cost_of_an_open_room() {
 
     // The live timeline, opened as `Timelines` opens it.
     let h0 = heap_in_use();
-    let first = super::room_timeline(room).await.unwrap();
+    let first = super::room_timeline(&crate::matrix::direct::Door::default(), room)
+        .await
+        .unwrap();
     let h1 = heap_in_use();
     let shown_first = first.subscribe().await.0.len();
     let items = show_all(&first).await;
@@ -591,7 +595,9 @@ async fn measure_worker_cost_of_an_open_room() {
     );
     // A second one on the same room shares the event cache: only its own items count.
     let h1 = heap_in_use();
-    let second = super::room_timeline(room).await.unwrap();
+    let second = super::room_timeline(&crate::matrix::direct::Door::default(), room)
+        .await
+        .unwrap();
     let (items2, changes2) = second.subscribe().await;
     let h2 = heap_in_use();
     println!(
@@ -916,7 +922,9 @@ async fn measure_search_index_of_a_room() {
 #[tokio::test]
 async fn messages_are_made_without_room_to_spare() {
     let fixture = fixture(300).await;
-    let timeline = super::room_timeline(&fixture.room).await.unwrap();
+    let timeline = super::room_timeline(&crate::matrix::direct::Door::default(), &fixture.room)
+        .await
+        .unwrap();
     let items = show_all(&timeline).await;
     let own = fixture.room.own_user_id().to_owned();
     let mut reuse = super::super::convert::Reuse::default();
