@@ -1,0 +1,411 @@
+//! The store of a session that has ended for good is set aside, and the next one takes what waited in
+//! it (`matrix::waited`). Each part of that may fail here.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Result, anyhow};
+use futures::FutureExt as _;
+
+use super::{Dice, Fate, World, listing, words_of};
+use crate::app::drafts::{PendingDraftsLoad, Scope};
+use crate::matrix::waited::{Found, Look, Note, Place, Stores, bring_back};
+use crate::matrix::{MatrixEvent, below_stored};
+
+/// The store of a session that has ended for good, set aside at the next login.
+pub(super) struct Aside {
+    pub(super) name: String,
+    /// What waited in it to be sent.
+    waited: Vec<(Scope, String)>,
+    /// Its drafts, and the places it names as those that have one.
+    pub(super) store: HashMap<Scope, String>,
+    pub(super) list: HashSet<Scope>,
+    note: Note,
+    /// It says of itself that its drafts are the last there were. (It may be of an older build,
+    /// or that could not be written.)
+    gives_drafts: bool,
+    marked: bool,
+}
+
+impl Aside {
+    /// The drafts it gives, in the order of their places. (That of a thread nobody finds that is
+    /// not named.)
+    pub(super) fn drafts(&self) -> impl Iterator<Item = (Scope, String)> {
+        let found = |scope: &Scope| {
+            let listed = scope.1.is_none() || self.list.contains(scope);
+            self.gives_drafts && listed || self.note.places.contains(scope)
+        };
+        let places = World::scopes()
+            .into_iter()
+            .filter(move |scope| found(scope));
+        let drafts = places.filter_map(|scope| {
+            let draft = self.store.get(&scope)?.clone();
+            Some((scope, draft))
+        });
+        drafts.filter(|(_, draft)| !draft.trim().is_empty())
+    }
+
+    /// Everything that comes back from it.
+    fn texts(&self) -> Vec<(Scope, String)> {
+        self.waited.iter().cloned().chain(self.drafts()).collect()
+    }
+
+    /// The drafts it does not name: with very many rooms a start may not come to them.
+    fn unnamed(&self) -> Vec<(Scope, String)> {
+        let named = |scope: &Scope| self.list.contains(scope) || self.note.places.contains(scope);
+        self.drafts().filter(|(scope, _)| !named(scope)).collect()
+    }
+}
+
+/// What the start of a session works on (`matrix::waited`). Each part of that may fail.
+struct Shelf<'a> {
+    dice: RefCell<&'a mut Dice>,
+    calm: bool,
+    full: bool,
+    asides: RefCell<&'a mut Vec<Aside>>,
+    note: RefCell<&'a mut Note>,
+    store: RefCell<&'a mut HashMap<Scope, String>>,
+    list: RefCell<&'a mut HashSet<Scope>>,
+    /// Which stores this start could not read, and which it did.
+    unreadable: RefCell<Vec<String>>,
+    found: RefCell<Vec<String>>,
+}
+
+impl Shelf<'_> {
+    fn fails(&self, one_in: usize) -> bool {
+        !self.calm && self.dice.borrow_mut().one_in(one_in)
+    }
+}
+
+impl Stores for Shelf<'_> {
+    type Aside = (usize, String);
+
+    async fn asides(&self) -> Vec<(usize, String)> {
+        let asides = self.asides.borrow();
+        let left = asides.iter().enumerate().filter(|(_, aside)| !aside.marked);
+        left.map(|(at, aside)| (at, aside.name.clone())).collect()
+    }
+
+    fn name<'a>(&self, (_, name): &'a (usize, String)) -> &'a str {
+        name
+    }
+
+    async fn look_into(&self, (at, _): &(usize, String), rest: Option<&str>) -> Look {
+        if self.fails(12) {
+            return Look::TookTooLong;
+        }
+        let aside = &self.asides.borrow()[*at];
+        if self.fails(12) {
+            self.unreadable.borrow_mut().push(aside.name.clone());
+            return Look::Unreadable;
+        }
+        self.found.borrow_mut().push(aside.name.clone());
+        let texts = aside.waited.clone();
+        if rest.is_some() {
+            return Look::Found(Box::new(Found {
+                texts,
+                drafts: aside.unnamed(),
+                only_drafts: true,
+                ..Found::default()
+            }));
+        }
+        let mut drafts: Vec<(Scope, String)> = aside.drafts().collect();
+        let asked_to = self.fails(8).then(String::new);
+        if asked_to.is_some() {
+            let unnamed = aside.unnamed();
+            drafts.retain(|draft| !unnamed.contains(draft));
+        }
+        Look::Found(Box::new(Found {
+            texts,
+            drafts,
+            asked_to,
+            rest: aside.note.rest.clone(),
+            untold: aside.note.untold.clone(),
+            taken: aside.note.taken.clone(),
+            ..Found::default()
+        }))
+    }
+
+    async fn mark(&self, (at, _): &(usize, String)) {
+        if !self.fails(5) {
+            self.asides.borrow_mut()[*at].marked = true;
+        }
+    }
+
+    async fn note(&self) -> Result<Note> {
+        match self.fails(20) {
+            true => Err(anyhow!("no")),
+            false => Ok(self.note.borrow().clone()),
+        }
+    }
+
+    async fn write_note(&self, note: &Note) -> Result<()> {
+        if self.fails(5) {
+            return Err(anyhow!("no"));
+        }
+        **self.note.borrow_mut() = note.clone();
+        Ok(())
+    }
+
+    async fn draft(&self, place: &Place) -> Result<String> {
+        Ok(self.store.borrow().get(place).cloned().unwrap_or_default())
+    }
+
+    async fn list(&self, places: &[&Place]) -> Result<()> {
+        if self.full || self.fails(12) {
+            return Err(anyhow!("no"));
+        }
+        let places = places.iter().map(|place| (*place).clone());
+        self.list.borrow_mut().extend(places);
+        Ok(())
+    }
+
+    async fn write_draft(&self, place: &Place, text: String) -> Result<()> {
+        if self.full || self.fails(12) {
+            return Err(anyhow!("no"));
+        }
+        assert!(self.list.borrow().contains(place), "it is not named yet");
+        self.store.borrow_mut().insert(place.clone(), text);
+        Ok(())
+    }
+
+    fn fenced(&self) -> bool {
+        false
+    }
+}
+
+impl World {
+    /// Whether one in `n` times; never without [`Self::waiting`].
+    pub(super) fn waiting_rolls(&mut self, n: usize) -> bool {
+        self.waiting.as_mut().is_some_and(|dice| dice.one_in(n))
+    }
+
+    /// The store of a session that has ended for good is set aside, and messages wait in it.
+    pub(super) fn set_aside(&mut self, store: HashMap<Scope, String>, gives_drafts: bool) {
+        let mut waited = Vec::new();
+        for scope in Self::scopes() {
+            while self.waiting_rolls(2) {
+                waited.push((scope.clone(), self.word(&scope)));
+            }
+        }
+        // Some of those the user has sent do, too.
+        for (scope, words) in std::mem::take(&mut self.sent) {
+            let sent = |word: &String| self.words[word].1 == Fate::Sent;
+            if words.iter().all(sent) && self.waiting_rolls(2) {
+                let there = self.texts_of(&scope).join(" ");
+                for word in &words {
+                    self.words.get_mut(word).expect("a word").1 = Fate::Written;
+                    if !words_of(&there).any(|it| it == word) {
+                        // (Nobody has seen it where it comes back.)
+                        self.in_view.remove(word);
+                    }
+                    if self.may_return.contains(word) {
+                        self.may_double.insert(word.clone());
+                    }
+                }
+                waited.push((scope, words.join(" ")));
+            }
+        }
+        let aside = Aside {
+            name: format!("aside {}", self.asides.len()),
+            waited,
+            store,
+            list: std::mem::take(&mut self.list),
+            note: std::mem::take(&mut self.note),
+            gives_drafts,
+            marked: false,
+        };
+        let drafts: Vec<(Scope, String)> = aside.drafts().collect();
+        self.steps
+            .push(format!("  waited: {}", listing(&aside.waited)));
+        self.steps
+            .push(format!("  drafts set aside: {}", listing(&drafts)));
+        self.asides.push(aside);
+    }
+
+    /// It was sent, and is in the draft of the store set aside last as well, which was to be
+    /// stored without it, and could not be.
+    pub(super) fn sent_and_still_a_draft(&mut self) {
+        let Some(aside) = self.asides.last() else {
+            return;
+        };
+        let drafts = aside.drafts();
+        let drafts = drafts.filter(|(scope, _)| !self.confirmed.contains_key(scope));
+        let drafts: Vec<String> = drafts.map(|(_, text)| text).collect();
+        let drafts: HashSet<&str> = drafts.iter().flat_map(|text| words_of(text)).collect();
+        let waited = aside.waited.iter().flat_map(|(_, text)| words_of(text));
+        let both = waited.filter(|word| drafts.contains(word));
+        let both: Vec<String> = both.map(str::to_owned).collect();
+        self.may_double.extend(both.iter().cloned());
+        self.may_return.extend(both);
+    }
+
+    /// The start of a session, before the app hears of it.
+    pub(super) fn what_waited_comes_back(&mut self, calm: bool) {
+        let Some(mut dice) = self.waiting.take() else {
+            return;
+        };
+        let shelf = Shelf {
+            dice: RefCell::new(&mut dice),
+            calm,
+            full: self.full,
+            asides: RefCell::new(&mut self.asides),
+            note: RefCell::new(&mut self.note),
+            store: RefCell::new(&mut self.store),
+            list: RefCell::new(&mut self.list),
+            unreadable: RefCell::default(),
+            found: RefCell::default(),
+        };
+        let taken = bring_back(&shelf).now_or_never();
+        let taken = taken.expect("nothing here waits");
+        let (came_back, note) = (taken.came_back, taken.note);
+        let (unreadable, found) = (shelf.unreadable.take(), shelf.found.take());
+        self.waiting = Some(dice);
+        // (None: it cannot say where.)
+        let places = came_back.clone().unwrap_or_else(|| Self::scopes().into());
+        if !places.is_empty() {
+            self.come_above_what_is_kept(&places);
+            self.events.push_back(MatrixEvent::DraftsCameBack {
+                places: came_back.clone(),
+                note,
+            });
+        }
+        self.come_again(&unreadable, &found);
+        let left: Vec<_> = self.left_aside().map(|aside| &aside.name).collect();
+        let said = format!(
+            "  drafts came back: {came_back:?}, taken {:?}, left {left:?}, the store {:?}",
+            self.note.taken, self.store
+        );
+        self.steps.push(said);
+    }
+
+    /// The notice of what waited is on the screen, some time after the app has its rooms, and no
+    /// start says it again (`app::waited`).
+    pub(super) fn notice(&mut self, calm: bool) {
+        let listed = !self.app.rooms.is_empty() && self.events.is_empty();
+        let may = self.up && self.session && listed && self.app.offline_drafts.file_is_settled();
+        if may && (calm || self.waiting_rolls(3)) {
+            self.note.untold = None;
+        }
+    }
+
+    /// What is still to come from a store set aside.
+    pub(super) fn still_to_come(&self, aside: &Aside) -> Vec<(Scope, String)> {
+        let of = |note: &Note| note.rest.contains_key(&aside.name);
+        let rest = of(&self.note) || self.asides.iter().any(|other| of(&other.note));
+        match rest {
+            true => aside.unnamed(),
+            false => aside.texts(),
+        }
+    }
+
+    /// The stores that a start still looks into, if nothing is in its way.
+    pub(super) fn left_aside(&self) -> impl Iterator<Item = &Aside> {
+        let taken = |by: &Note, aside: &Aside| {
+            by.taken.contains(&aside.name) && !by.rest.contains_key(&aside.name)
+        };
+        self.asides.iter().filter(move |aside| {
+            let others = self.asides.iter();
+            let mut others = others.filter(|other| !other.marked && !taken(&self.note, other));
+            !aside.marked && !taken(&self.note, aside) && !others.any(|it| taken(&it.note, aside))
+        })
+    }
+
+    /// Everything that is kept for `places` goes below what the store has now. Where it is
+    /// another version of what is there (it was not stored any more as the session ended, or
+    /// the drafts file has it), both stay.
+    fn come_above_what_is_kept(&mut self, places: &[Place]) {
+        for scope in places {
+            let stored = self.store.get(scope).cloned().unwrap_or_default();
+            // The app has let go of it, or does as it hears that, which it does before this.
+            let confirmed = self.confirmed.get(scope).map(|(text, _)| text);
+            let read = match &self.read {
+                Some((_, PendingDraftsLoad::Ready(drafts))) => &drafts[..],
+                _ => &[],
+            };
+            let unmerged = &self.app.offline_drafts.unmerged_file;
+            let files = self.file.iter().chain(&self.change);
+            let files = files.flat_map(|file| &file.drafts).chain(read);
+            let files = files.chain(unmerged.iter().flat_map(|(_, drafts)| drafts));
+            let files = files.filter(|it| (&it.room_id, &it.thread) == (&scope.0, &scope.1));
+            let files = files.map(|it| self.but_confirmed(scope, &it.text));
+            let files: Vec<String> = files.collect();
+            let kept = self.texts_of(scope).into_iter();
+            let kept = kept.filter(|text| Some(text) != confirmed).chain(files);
+            let others = kept.filter(|text| below_stored(&stored, text) != stored);
+            let others: Vec<String> = others.collect();
+            for word in words_of(&stored) {
+                let gone = match self.words[word].1 {
+                    Fate::Sent | Fate::Deleted => confirmed.is_none(),
+                    Fate::Replaced => true,
+                    Fate::Written | Fate::Open => false,
+                };
+                let twice = others
+                    .iter()
+                    .any(|text| words_of(text).any(|it| it == word));
+                if gone || twice {
+                    self.may_return.insert(word.to_owned());
+                }
+                if twice {
+                    self.may_double.insert(word.to_owned());
+                }
+            }
+        }
+    }
+
+    /// `text`, which the app or its file has for `scope`, without the draft that only the store has
+    /// from now on, where that is above or below a text of its own. If it is in there all the same,
+    /// it must not come back twice. (Another version of it may, beside it.)
+    pub(super) fn but_confirmed(&self, scope: &Scope, text: &str) -> String {
+        let older = |whole: &str| words_of(whole).any(|word| self.in_file.contains(word));
+        let confirmed = self.confirmed.get(scope);
+        let Some((whole, _)) = confirmed.filter(|(it, _)| !it.is_empty() && !older(it)) else {
+            return text.to_owned();
+        };
+        let mut own: Vec<&str> = text.split("\n\n").collect();
+        let whole: Vec<&str> = whole.split("\n\n").collect();
+        if own.starts_with(&whole) {
+            own.drain(..whole.len());
+        } else if own.ends_with(&whole) {
+            own.truncate(own.len() - whole.len());
+        }
+        own.join("\n\n")
+    }
+
+    /// What a start could not finish the next one does again: until then the user has some of
+    /// it here already, to change it, to send it or to delete it. `unreadable` and `found`: the
+    /// stores this start could not read, and those it did.
+    fn come_again(&mut self, unreadable: &[String], found: &[String]) {
+        let mut again: Vec<String> = Vec::new();
+        let taken = |aside: &Aside| {
+            let note = &self.note;
+            note.taken.contains(&aside.name) && !note.rest.contains_key(&aside.name)
+        };
+        let left = |aside: &&Aside| !aside.marked && !taken(aside);
+        for aside in self.asides.iter().filter(left) {
+            for (scope, text) in self.still_to_come(aside) {
+                let mut here = self.texts_of(&scope);
+                here.extend(self.store.get(&scope).cloned());
+                let files = self.file.iter().chain(&self.change);
+                here.extend(files.flat_map(|it| &it.drafts).map(|it| it.text.clone()));
+                let here: HashSet<&str> = here.iter().flat_map(|text| words_of(text)).collect();
+                let here = words_of(&text).filter(|word| here.contains(word));
+                again.extend(here.map(str::to_owned));
+            }
+            // Only this one knew that those were done with, and it could not be read, while they
+            // were.
+            if !unreadable.contains(&aside.name) {
+                continue;
+            }
+            let known = |it: &&Aside| aside.note.taken.contains(&it.name);
+            let others = self.asides.iter().filter(known);
+            for other in others.filter(|other| found.contains(&other.name)) {
+                let texts = other.texts();
+                let words = texts.iter().flat_map(|(_, text)| words_of(text));
+                again.extend(words.map(str::to_owned));
+            }
+        }
+        self.may_return.extend(again.iter().cloned());
+        self.may_double.extend(again);
+    }
+}

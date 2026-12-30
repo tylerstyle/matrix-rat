@@ -42,7 +42,7 @@ Send nothing to `matrix-rust-sdk` that an AI wrote ([DECISIONS.md](DECISIONS.md#
 | `token_rejected` in the worker | A server that refuses to renew the login with "forbidden" (403) leaves the app offline for good, with no way to log in. Ours takes it for a session that has ended and keeps the device. | the SDK takes that answer for the end of the session |
 | `stop_sync` in the worker | A sync that is stopped right after its start goes on. Ours waits a moment, and tells it again. | the SDK's `stop` cannot be missed |
 | `latest.rs` | A room can miss its line in the room list after the first sync. And an edited message is judged by the encryption of the original, not of the edit. | the SDK listens before the first answer comes in, and looks at the edit's own encryption |
-| `convert.rs`, `EventDedup` | Nothing that we know of. An event that is twice in a timeline is shown once. The causes were mended in the SDK by 0.21.0 (#7284, #7570). | nobody has seen its line in the log for a few releases |
+| `convert/repeats.rs`, `EventDedup` | Nothing that we know of. An event that is twice in a timeline is shown once. The causes were mended in the SDK by 0.21.0 (#7284, #7570). | nobody has seen its line in the log for a few releases |
 | `search_history.rs` | Search in busy rooms does not reach back 13 weeks. The SDK takes ten batches for each room and week. | the SDK has no such limit |
 | `media_store.rs` | In the browser a file takes about 21 times its size in memory while it is stored. Ours keeps large ones out of the SDK's store. | the SDK encrypts and stores the bytes as they are, without JSON and base64 |
 

@@ -1,8 +1,13 @@
 //! The server ends the session: what the app says of its drafts then, what it lets go of, and
 //! what the user finds after the next login ([`super::super::last`]).
 
-use super::*;
-use crate::matrix::LastDraft;
+use std::time::Duration;
+
+use super::{ME, OLD, Run, Store};
+use crate::action::Action;
+use crate::app::drafts::{App, PendingDraft, Scope};
+use crate::input::KeyCode;
+use crate::matrix::{LastDraft, MatrixCmd, MatrixEvent};
 
 impl Run {
     /// What the worker is asked to write into the store of the session that has just ended.

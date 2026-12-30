@@ -239,7 +239,7 @@ async fn a_look_at_somebody_that_the_write_fence_cuts_short_says_that_it_is_not_
 async fn nor_is_it_known_where_the_server_does_not_say_which_keys_somebody_has() {
     let (_server, client, _room) = inviting::alice_in(vec![], None, move |request| {
         let forbidden = json!({ "errcode": "M_FORBIDDEN", "error": "no" }).to_string();
-        asks_for(them(), request).then(|| Reply::Status(403, forbidden))
+        asks_for(them(), request).then_some(Reply::Status(403, forbidden))
     })
     .await;
     let seen = people::lookup_verify_status(&client, &Door::default(), them()).await;

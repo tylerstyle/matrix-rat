@@ -6,7 +6,7 @@ Vendored from the crates.io release 0.10.0 (`https://github.com/ruma/ruma`): `Ca
 standalone license file). Upstream `[dev-dependencies]` (`assert_matches`, `strass`) and
 `tests/` integration suite are omitted so no extra crates are pulled into the workspace
 `Cargo.lock`; unit tests for the bounds live in `src/html.rs` and are also exercised from
-`engine/src/matrix/convert.rs`.
+`engine/src/matrix/convert/says/tests.rs`.
 
 ## 1. Input, attribute, node, depth, and output limits with iterative drop
 - **Files:** `src/html.rs`, `src/helpers.rs`, `src/sanitizer_config/clean.rs`
