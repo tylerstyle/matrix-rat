@@ -56,12 +56,15 @@ impl App {
             return;
         }
         let request = self.next_request();
+        let nobody_to_ask = self.offline_or_demo_reason();
         let Some(Modal::New(popup)) = &mut self.modal else {
             return;
         };
         popup.preview_request = Some(request);
-        // (That a button found nobody to ask is over.)
-        popup.error = None;
+        // (That is over. What came of a button is not.)
+        if popup.error.as_deref() == Some(nobody_to_ask) {
+            popup.error = None;
+        }
         let writes = popup.field_mut().is_some() || !popup.preview_reason.is_empty();
         if !writes {
             popup.preview_loading = true;

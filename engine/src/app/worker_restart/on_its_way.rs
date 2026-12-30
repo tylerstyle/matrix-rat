@@ -801,3 +801,18 @@ fn people_typed_while_there_is_no_connection_are_looked_for_once_there_is() {
     wait(&mut seat);
     assert_eq!(searched(&mut seat), ["bob"]);
 }
+
+/// What came of a button is no answer to the question what room that is.
+#[test]
+fn an_error_of_a_button_stays_while_the_room_is_previewed_again() {
+    let banned = "You are banned from this room";
+    let mut seat = Seat::new();
+    looks_at_a_room(&mut seat);
+    match &mut seat.app.modal {
+        Some(Modal::New(popup)) => popup.error = Some(banned.into()),
+        _ => panic!("the window stays"),
+    }
+    restart(&mut seat);
+    assert_eq!(previews(&told(&mut seat)), ["!public:example.org"]);
+    assert_eq!(new_popup(&seat).error.as_deref(), Some(banned));
+}
