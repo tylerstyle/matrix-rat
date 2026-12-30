@@ -1,0 +1,706 @@
+use super::RAW_PANIC_ENV;
+use super::caught::{catch_unwind_future, catch_unwind_sync};
+use super::native::{
+    self, install_panic_hook, read_note_file, record_worker_panic, scope_survivable_task,
+    set_note_path, supervise_worker_task,
+};
+use super::note::CrashPart;
+
+#[cfg(not(target_family = "wasm"))]
+#[inline(never)]
+fn child_trigger_first_panic(canary: &str) -> ! {
+    panic!("{canary}");
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline(never)]
+fn child_trigger_caught_paging_panic(canary: &str) -> ! {
+    panic!("{canary}");
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline(never)]
+fn child_trigger_uncaught_worker_panic(canary: &str) -> ! {
+    panic!("{canary}");
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline(never)]
+fn child_trigger_unsupervised_bg_panic(canary: &str) -> ! {
+    panic!("{canary}");
+}
+
+/// Subprocess helper invoked by `panic_hook_redacts_payloads_across_all_modes`.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn child_panic_helper() {
+    let Ok(mode) = std::env::var("MR_CRASH_CHILD_MODE") else {
+        return;
+    };
+    let dir =
+        std::path::PathBuf::from(std::env::var("MR_CRASH_CHILD_DIR").expect("MR_CRASH_CHILD_DIR"));
+    let paths = crate::paths::Paths {
+        config_dir: dir.join("config"),
+        data_dir: dir.join("data"),
+        log_dir: dir.join("log"),
+        runtime_dir: dir.join("run"),
+        profile: "test".to_owned(),
+    };
+    let canary = "CANARY_SECRET_BODY @alice:secret.org /home/alice/private.key";
+
+    match mode.as_str() {
+        "ui" => {
+            std::fs::create_dir_all(&paths.log_dir).unwrap();
+            install_panic_hook(CrashPart::Ui);
+            set_note_path(&paths);
+            let _guard = crate::logging::init(&paths).unwrap();
+            panic!("{canary}");
+        }
+        "serve" => {
+            std::fs::create_dir_all(&paths.log_dir).unwrap();
+            install_panic_hook(CrashPart::Serve);
+            set_note_path(&paths);
+            let _guard = crate::logging::init(&paths).unwrap();
+            panic!("{canary}");
+        }
+        "mcp" => {
+            std::fs::create_dir_all(&paths.log_dir).unwrap();
+            install_panic_hook(CrashPart::Mcp);
+            set_note_path(&paths);
+            panic!("{canary}");
+        }
+        "mcp-bg" => {
+            std::fs::create_dir_all(&paths.log_dir).unwrap();
+            install_panic_hook(CrashPart::Mcp);
+            set_note_path(&paths);
+            let handle = std::thread::spawn(move || {
+                panic!("{canary}");
+            });
+            let _ = handle.join();
+        }
+        "doctor-reinstall" => {
+            // Finding #11: second `install_panic_hook(Ui)` (as `TerminalGuard::enter`
+            // does during `doctor`) must NOT overwrite `CrashPart::Doctor`.
+            std::fs::create_dir_all(&paths.log_dir).unwrap();
+            install_panic_hook(CrashPart::Doctor);
+            install_panic_hook(CrashPart::Ui);
+            assert_eq!(native::active_part(), CrashPart::Doctor);
+            set_note_path(&paths);
+            panic!("{canary}");
+        }
+        "nested-drop" => {
+            // Finding #3: a second panic inside a `Drop` destructor during unwinding
+            // (and Rust's subsequent cleanup abort) must NOT overwrite the first panic's
+            // crash note or emit duplicate stderr lines.
+            struct PanickingDrop(&'static str);
+            impl Drop for PanickingDrop {
+                fn drop(&mut self) {
+                    panic!("secondary drop panic {}", self.0);
+                }
+            }
+            std::fs::create_dir_all(&paths.log_dir).unwrap();
+            install_panic_hook(CrashPart::Ui);
+            set_note_path(&paths);
+            let _guard = PanickingDrop(canary);
+            child_trigger_first_panic(canary);
+        }
+        "restore-aborts" => {
+            // Finding #9: discriminating test proving `last-crash.txt` is written
+            // BEFORE `restore()` runs. If `restore()` aborts/exits immediately (exit 77),
+            // the note file must already be durably renamed on disk.
+            fn abort_in_restore() {
+                // SAFETY: `_exit` terminates immediately without further writes.
+                unsafe { libc::_exit(77) };
+            }
+            std::fs::create_dir_all(&paths.log_dir).unwrap();
+            install_panic_hook(CrashPart::Ui);
+            set_note_path(&paths);
+            native::set_restore_override_for_test(abort_in_restore);
+            child_trigger_first_panic(canary);
+        }
+        "mcp-survivable-then-fatal" => {
+            // Terminal N1: on `mcp`'s `current_thread` runtime, a panic inside a
+            // spawned `JoinSet` task wrapped in `scope_survivable_task` (or a caught
+            // `catch_unwind_sync`) runs on the interface thread, MUST NOT write
+            // `last-crash.txt` or latch `FATAL_PANIC_RECORDED`, so a subsequent real
+            // fatal panic still writes its own location to `last-crash.txt`.
+            std::fs::create_dir_all(&paths.log_dir).unwrap();
+            install_panic_hook(CrashPart::Mcp);
+            set_note_path(&paths);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let mut calls: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+                calls.spawn(scope_survivable_task(async move {
+                    child_trigger_caught_paging_panic(canary);
+                }));
+                let joined = calls.join_next().await.expect("task completed");
+                assert!(joined.unwrap_err().is_panic());
+                assert!(
+                    !paths.crash_note_file().exists(),
+                    "survived MCP JoinSet task must not write last-crash.txt"
+                );
+                let caught = catch_unwind_sync(|| {
+                    child_trigger_caught_paging_panic(canary);
+                });
+                assert!(caught.is_err());
+                assert!(
+                    !paths.crash_note_file().exists(),
+                    "caught main-thread unwind must not write last-crash.txt"
+                );
+            });
+            // Now trigger the real fatal panic on the main thread.
+            child_trigger_first_panic(canary);
+        }
+        "tls-teardown" => {
+            // Finding #12: trigger a panic inside a `pthread_key_create` destructor
+            // deferred to pass 2 of `PTHREAD_DESTRUCTOR_ITERATIONS`, after std's TLS
+            // guard key has completed `std::rt::thread_cleanup()` -> `drop_current()`
+            // in pass 1 (regardless of pthread key index order). Under the old hook,
+            // `std::thread::current()` panicked inside the hook ("panicked while
+            // processing panic") and wrote no note; our hook uses `try_with` +
+            // `pthread_self()` fallback and writes the sanitized note cleanly.
+            static TLS_MARKER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+            static PTHREAD_KEY: std::sync::OnceLock<libc::pthread_key_t> =
+                std::sync::OnceLock::new();
+            static PASS_1: u8 = 1;
+            static PASS_2: u8 = 2;
+            struct DummyTlsDrop;
+            impl Drop for DummyTlsDrop {
+                fn drop(&mut self) {}
+            }
+            thread_local! {
+                static PRIME_STD_TLS_GUARD: std::cell::RefCell<Option<DummyTlsDrop>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            extern "C" fn after_std_tls_dtor(val: *mut libc::c_void) {
+                if std::ptr::eq(val.cast::<u8>(), &raw const PASS_1) {
+                    // Pass 1: re-arm for pass 2 so std's `DTORS` guard key is
+                    // guaranteed to have run `drop_current()` before we panic.
+                    if let Some(&key) = PTHREAD_KEY.get() {
+                        // SAFETY: `key` was created by `pthread_key_create` and `PASS_2`
+                        // is a valid non-null static sentinel.
+                        unsafe {
+                            libc::pthread_setspecific(
+                                key,
+                                (&raw const PASS_2).cast_mut().cast::<libc::c_void>(),
+                            );
+                        }
+                    }
+                    return;
+                }
+                if let Some(marker) = TLS_MARKER.get() {
+                    let drop_tls_gone = PRIME_STD_TLS_GUARD.try_with(|_| ()).is_err();
+                    let std_current_gone = catch_unwind_sync(|| {
+                        let _ = std::thread::current();
+                    })
+                    .is_err();
+                    let line = format!(
+                        "drop_tls_gone={},std_current_gone={}",
+                        u8::from(drop_tls_gone),
+                        u8::from(std_current_gone),
+                    );
+                    let _ = std::fs::write(marker, line);
+                }
+                panic!("CANARY_SECRET_BODY pthread_key dtor");
+            }
+            std::fs::create_dir_all(&paths.log_dir).unwrap();
+            let _ = TLS_MARKER.set(dir.join("tls-marker.txt"));
+            install_panic_hook(CrashPart::Cli);
+            set_note_path(&paths);
+            let handle = std::thread::spawn(|| {
+                let _ = std::thread::current();
+                PRIME_STD_TLS_GUARD.with(|s| *s.borrow_mut() = Some(DummyTlsDrop));
+                let mut key: libc::pthread_key_t = 0;
+                // SAFETY: valid pointer to `key` and C-ABI destructor fn.
+                let rc = unsafe { libc::pthread_key_create(&mut key, Some(after_std_tls_dtor)) };
+                assert_eq!(rc, 0, "pthread_key_create failed");
+                let _ = PTHREAD_KEY.set(key);
+                // SAFETY: non-null static sentinel causes glibc to invoke pass 1 on exit.
+                let rc = unsafe {
+                    libc::pthread_setspecific(
+                        key,
+                        (&raw const PASS_1).cast_mut().cast::<libc::c_void>(),
+                    )
+                };
+                assert_eq!(rc, 0, "pthread_setspecific failed");
+            });
+            let _ = handle.join();
+        }
+        "raw-panic-optin" => {
+            // Finding #13: opt-in `MATRIX_RAT_RAW_PANIC=1` chains the default hook.
+            std::fs::create_dir_all(&paths.log_dir).unwrap();
+            install_panic_hook(CrashPart::Cli);
+            set_note_path(&paths);
+            child_trigger_first_panic(canary);
+        }
+        "push-gateway" => {
+            install_panic_hook(CrashPart::PushGateway);
+            let _ = crate::logging::init_stderr();
+            // Panic on a background worker thread (like an axum request handler).
+            let handle = std::thread::spawn(move || {
+                panic!("{canary}");
+            });
+            let _ = handle.join();
+        }
+        "ui-bg-editor" => {
+            std::fs::create_dir_all(&paths.log_dir).unwrap();
+            install_panic_hook(CrashPart::Ui);
+            set_note_path(&paths);
+            let _guard = crate::logging::init(&paths).unwrap();
+            // Terminal is released (e.g. `$EDITOR` or `Ctrl-Z`): background panic must
+            // write ZERO bytes to stdout/stderr and write NO crash note on its own.
+            let handle = std::thread::spawn(move || {
+                let _ = catch_unwind_sync(|| {
+                    child_trigger_caught_paging_panic(canary);
+                });
+            });
+            handle.join().unwrap();
+        }
+        "worker-supervisor" => {
+            // Finding #14 & #23: distinguish caught `#5416` location vs uncaught worker
+            // location by exact line number, including a caught panic occurring *after*
+            // the uncaught worker panic before `record_worker_panic()` runs.
+            std::fs::create_dir_all(&paths.log_dir).unwrap();
+            install_panic_hook(CrashPart::Ui);
+            set_note_path(&paths);
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                // 1. Caught `#5416` panic via `catch_unwind_future` -> no note, empty slot.
+                let caught = rt.spawn(async move {
+                    let res = catch_unwind_future(async move {
+                        child_trigger_caught_paging_panic(canary);
+                    })
+                    .await;
+                    assert!(res.is_err());
+                });
+                caught.await.unwrap();
+                assert!(!paths.crash_note_file().exists());
+                assert!(native::worker_slot_is_empty_for_test());
+
+                // 2. Finding #14 / N3: an UNSUPERVISED background thread panics FIRST
+                //    (un-drained), setting `supervised = false`. Then a SUPERVISED worker
+                //    task panics inside `supervise_worker_task`, which MUST overwrite the
+                //    unsupervised slot and mark `supervised = true`!
+                let early_bg = std::thread::spawn(move || {
+                    child_trigger_unsupervised_bg_panic(canary);
+                });
+                assert!(early_bg.join().is_err());
+                assert!(!native::worker_slot_is_empty_for_test());
+                assert!(!native::worker_slot_is_supervised_for_test());
+
+                let uncaught = rt.spawn(supervise_worker_task(async move {
+                    child_trigger_uncaught_worker_panic(canary);
+                }));
+                let join_err = uncaught.await.unwrap_err();
+                assert!(join_err.is_panic());
+                assert!(
+                    native::worker_slot_is_supervised_for_test(),
+                    "supervise_worker_task must publish with supervised = true"
+                );
+
+                // 3. Another caught `#5416` panic *after* the uncaught worker panic,
+                //    before the supervisor calls `record_worker_panic()`: must NOT
+                //    clobber the uncaught worker panic's exact line!
+                let caught_after = rt.spawn(async move {
+                    let res = catch_unwind_future(async move {
+                        child_trigger_caught_paging_panic(canary);
+                    })
+                    .await;
+                    assert!(res.is_err());
+                });
+                caught_after.await.unwrap();
+
+                // 4. Unsupervised background thread panic after supervised worker panic:
+                //    must NOT clobber the supervised worker panic either!
+                let other_bg = std::thread::spawn(move || {
+                    child_trigger_unsupervised_bg_panic(canary);
+                });
+                assert!(other_bg.join().is_err());
+
+                assert!(record_worker_panic());
+            });
+        }
+        other => panic!("unknown mode: {other}"),
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn panic_hook_redacts_payloads_across_all_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let exe = std::env::current_exe().expect("test binary path");
+    let run_child_env = |mode: &str, dir: &std::path::Path, extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(&exe);
+        cmd.args(["--exact", "crash::tests::child_panic_helper", "--nocapture"])
+            .env("MR_CRASH_CHILD_MODE", mode)
+            .env("MR_CRASH_CHILD_DIR", dir)
+            .env_remove(RAW_PANIC_ENV);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn child test")
+    };
+    let run_child = |mode: &str, dir: &std::path::Path| run_child_env(mode, dir, &[]);
+
+    let forbidden = [
+        "CANARY_SECRET_BODY",
+        "@alice",
+        "secret.org",
+        "/home/alice",
+        "private.key",
+    ];
+
+    // 1. UI, Serve, MCP, Doctor (after second install_panic_hook(Ui)):
+    //    sanitized stderr, sanitized log, 0600 last-crash.txt, zero canary.
+    for (mode, expected_part) in [
+        ("ui", CrashPart::Ui),
+        ("serve", CrashPart::Serve),
+        ("mcp", CrashPart::Mcp),
+        ("doctor-reinstall", CrashPart::Doctor),
+    ] {
+        let dir =
+            std::env::temp_dir().join(format!("mr-crash-child-{mode}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = run_child(mode, &dir);
+        assert!(
+            !out.status.success(),
+            "{mode} should exit non-zero on panic"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("engine/src/crash/tests.rs:"),
+            "{mode} stderr missing sanitized place: {stderr}"
+        );
+        for secret in forbidden {
+            assert!(
+                !stderr.contains(secret),
+                "{mode} stderr leaked {secret}: {stderr}"
+            );
+        }
+        if mode == "mcp" {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for secret in forbidden {
+                assert!(!stdout.contains(secret), "mcp stdout leaked {secret}");
+            }
+        }
+        let note_path = dir.join("log").join("last-crash.txt");
+        let meta = std::fs::symlink_metadata(&note_path)
+            .unwrap_or_else(|e| panic!("{mode} missing last-crash.txt: {e}"));
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let raw_note = std::fs::read_to_string(&note_path).unwrap();
+        for secret in forbidden {
+            assert!(!raw_note.contains(secret), "{mode} note leaked {secret}");
+        }
+        let parsed = read_note_file(&note_path).expect("valid crash note");
+        assert_eq!(parsed.part, expected_part);
+        assert!(
+            parsed.location.starts_with("engine/src/crash/tests.rs:"),
+            "{mode} location: {}",
+            parsed.location
+        );
+        for entry in std::fs::read_dir(dir.join("log")).unwrap().flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("matrix-rat.log")
+            {
+                let log = std::fs::read_to_string(entry.path()).unwrap();
+                for secret in forbidden {
+                    assert!(!log.contains(secret), "{mode} log leaked {secret}: {log}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. Finding #3: Nested panic inside Drop during unwinding — FIRST panic wins
+    //    (both in `last-crash.txt` and single stderr banner).
+    {
+        let dir =
+            std::env::temp_dir().join(format!("mr-crash-child-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = run_child("nested-drop", &dir);
+        assert!(!out.status.success());
+        let expected_line =
+            line_of_fn_panic_in_source(include_str!("tests.rs"), "fn child_trigger_first_panic");
+        let expected_loc = format!("engine/src/crash/tests.rs:{expected_line}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr.matches("matrix-rat stopped unexpectedly").count(),
+            1,
+            "nested panic must emit only ONE banner: {stderr}"
+        );
+        assert!(
+            stderr.contains(&expected_loc),
+            "stderr must report first panic ({expected_loc}): {stderr}"
+        );
+        for secret in forbidden {
+            assert!(!stderr.contains(secret), "nested stderr leaked {secret}");
+        }
+        let parsed =
+            read_note_file(&dir.join("log").join("last-crash.txt")).expect("nested crash note");
+        assert_eq!(
+            parsed.location, expected_loc,
+            "first panic must win in last-crash.txt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3. Finding #12: Panic inside a post-std `pthread_key_create` destructor (after
+    //    `drop_current()` has torn down Rust TLS) does not double-panic on
+    //    `std::thread::current()`, writes sanitized crash note with zero canary.
+    {
+        let dir = std::env::temp_dir().join(format!("mr-crash-child-tls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = run_child("tls-teardown", &dir);
+        assert!(!out.status.success(), "pthread_key dtor aborts after hook");
+        let marker = std::fs::read_to_string(dir.join("tls-marker.txt"))
+            .expect("pthread_key destructor ran");
+        assert_eq!(
+            marker, "drop_tls_gone=1,std_current_gone=1",
+            "destructor must execute AFTER Rust Drop-TLS and std::thread::current() are torn down"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("engine/src/crash/tests.rs:"),
+            "tls teardown stderr missing sanitized place: {stderr}"
+        );
+        assert!(
+            !stderr.contains("panicked while processing panic"),
+            "hook must not double-panic after TLS teardown: {stderr}"
+        );
+        for secret in forbidden {
+            assert!(!stderr.contains(secret), "tls stderr leaked {secret}");
+        }
+        let parsed =
+            read_note_file(&dir.join("log").join("last-crash.txt")).expect("tls crash note");
+        assert_eq!(parsed.part, CrashPart::Cli);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3b. Finding #9: discriminating test — if `restore()` aborts immediately (exit 77),
+    //     `last-crash.txt` MUST already be durably written before `restore()` ran.
+    {
+        let dir =
+            std::env::temp_dir().join(format!("mr-crash-child-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = run_child("restore-aborts", &dir);
+        assert_eq!(
+            out.status.code(),
+            Some(77),
+            "expected _exit(77) inside restore override: {out:?}"
+        );
+        let parsed = read_note_file(&dir.join("log").join("last-crash.txt"))
+            .expect("last-crash.txt must already exist before restore() runs");
+        let first_line =
+            line_of_fn_panic_in_source(include_str!("tests.rs"), "fn child_trigger_first_panic");
+        assert_eq!(parsed.part, CrashPart::Ui);
+        assert_eq!(
+            parsed.location,
+            format!("engine/src/crash/tests.rs:{first_line}")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3c. Terminal N1: survived MCP JoinSet task panic + caught main-thread unwind do NOT
+    //     write `last-crash.txt` or latch `FATAL_PANIC_RECORDED`; a subsequent real fatal
+    //     panic writes its own exact line.
+    {
+        let dir = std::env::temp_dir().join(format!("mr-crash-child-mcpn1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = run_child("mcp-survivable-then-fatal", &dir);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("matrix-rat background task panicked"),
+            "survived MCP task must print background warning: {stderr}"
+        );
+        assert_eq!(
+            stderr.matches("matrix-rat stopped unexpectedly").count(),
+            1,
+            "only the real fatal panic prints stopped unexpectedly: {stderr}"
+        );
+        for secret in forbidden {
+            assert!(!stderr.contains(secret), "mcp-n1 stderr leaked {secret}");
+        }
+        let parsed = read_note_file(&dir.join("log").join("last-crash.txt"))
+            .expect("fatal panic after survived task must write last-crash.txt");
+        let fatal_line =
+            line_of_fn_panic_in_source(include_str!("tests.rs"), "fn child_trigger_first_panic");
+        assert_eq!(parsed.part, CrashPart::Mcp);
+        assert_eq!(
+            parsed.location,
+            format!("engine/src/crash/tests.rs:{fatal_line}"),
+            "last-crash.txt must hold the SECOND (fatal) location, not the survived task's"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 4. Finding #13: MCP background thread panic prints sanitized stderr line, zero stdout
+    //    leak, zero canary.
+    {
+        let dir = std::env::temp_dir().join(format!("mr-crash-child-mcpbg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = run_child("mcp-bg", &dir);
+        assert!(out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("matrix-rat background task panicked (engine/src/crash/tests.rs:"),
+            "mcp background panic missing sanitized stderr line: {stderr}"
+        );
+        for secret in forbidden {
+            assert!(!stderr.contains(secret), "mcp-bg stderr leaked {secret}");
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for secret in forbidden {
+            assert!(!stdout.contains(secret), "mcp-bg stdout leaked {secret}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 5. Finding #13: PushGateway survived handler panic uses survived-handler wording
+    //    (never "stopped unexpectedly"), zero canary, NO crash file.
+    {
+        let dir = std::env::temp_dir().join(format!("mr-crash-child-pg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = run_child("push-gateway", &dir);
+        assert!(out.status.success(), "push-gateway helper caught join");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("matrix-rat push-gateway handler panicked (engine/src/crash/tests.rs:"),
+            "push-gateway stderr missing handler wording: {stderr}"
+        );
+        assert!(
+            !stderr.contains("stopped unexpectedly"),
+            "survived handler panic must not claim server stopped: {stderr}"
+        );
+        for secret in forbidden {
+            assert!(
+                !stderr.contains(secret),
+                "push-gateway stderr leaked {secret}: {stderr}"
+            );
+        }
+        assert!(
+            !dir.join("log").exists(),
+            "push-gateway must write no files"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 6. Finding #13: Opt-in `MATRIX_RAT_RAW_PANIC=1` chains Rust's default hook (for
+    //    developer debugging / RUST_BACKTRACE), whereas default OFF redacts it.
+    {
+        let dir = std::env::temp_dir().join(format!("mr-crash-child-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = run_child_env("raw-panic-optin", &dir, &[(RAW_PANIC_ENV, "1")]);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("matrix-rat stopped unexpectedly (engine/src/crash/tests.rs:"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("CANARY_SECRET_BODY"),
+            "MATRIX_RAT_RAW_PANIC=1 should chain default hook: {stderr}"
+        );
+        // The local crash note itself MUST STILL remain strictly redacted!
+        let raw_note = std::fs::read_to_string(dir.join("log").join("last-crash.txt")).unwrap();
+        for secret in forbidden {
+            assert!(
+                !raw_note.contains(secret),
+                "crash note must stay redacted even under MATRIX_RAT_RAW_PANIC=1"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 7. Background panic while `$EDITOR` is active (A7-2): zero stderr, zero note file.
+    {
+        let dir = std::env::temp_dir().join(format!("mr-crash-child-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = run_child("ui-bg-editor", &dir);
+        assert!(out.status.success(), "ui-bg-editor failed: {:?}", out);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.is_empty(),
+            "background UI panic wrote to stderr during $EDITOR: {stderr:?}"
+        );
+        assert!(
+            !dir.join("log").join("last-crash.txt").exists(),
+            "caught background panic must not write last-crash.txt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 8. Finding #14 & #23: Worker supervisor P6 — caught `#5416` panic (before OR after
+    //    the uncaught panic) AND unsupervised background panics cannot clobber the
+    //    supervised worker's exact uncaught location.
+    {
+        let dir =
+            std::env::temp_dir().join(format!("mr-crash-child-worker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = run_child("worker-supervisor", &dir);
+        assert!(out.status.success(), "worker-supervisor failed: {:?}", out);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.is_empty(),
+            "worker panic must stay silent on stderr: {stderr:?}"
+        );
+        let note_path = dir.join("log").join("last-crash.txt");
+        let parsed = read_note_file(&note_path).expect("supervisor wrote worker note");
+        assert_eq!(parsed.part, CrashPart::Worker);
+        // Verify exact line of `child_trigger_uncaught_worker_panic`, NOT the line of
+        // `child_trigger_caught_paging_panic`.
+        let uncaught_fn_line = line_of_fn_panic_in_source(
+            include_str!("tests.rs"),
+            "fn child_trigger_uncaught_worker_panic",
+        );
+        let caught_fn_line = line_of_fn_panic_in_source(
+            include_str!("tests.rs"),
+            "fn child_trigger_caught_paging_panic",
+        );
+        assert_ne!(uncaught_fn_line, caught_fn_line);
+        assert_eq!(
+            parsed.location,
+            format!("engine/src/crash/tests.rs:{uncaught_fn_line}"),
+            "must record exact uncaught worker line, not caught paging line ({caught_fn_line})"
+        );
+        let raw = std::fs::read_to_string(&note_path).unwrap();
+        for secret in forbidden {
+            assert!(!raw.contains(secret), "worker note leaked {secret}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn line_of_fn_panic_in_source(src: &str, fn_sig: &str) -> usize {
+    let mut saw_fn = false;
+    for (idx, line) in src.lines().enumerate() {
+        if line.contains(fn_sig) {
+            saw_fn = true;
+        } else if saw_fn && line.contains("panic!(") {
+            return idx + 1;
+        }
+    }
+    panic!("could not locate panic! inside {fn_sig}");
+}

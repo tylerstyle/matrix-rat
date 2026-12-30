@@ -71,7 +71,8 @@ leaves out `engine/src/` in front of the engine's files.
 | Pictures, sound, video | `images.rs`, `audio.rs`, `movie.rs`, `transcode.rs`; `matrix/media.rs` and `matrix/media/` for what is fetched; the picture viewer in `app/media/` |
 | The Matrix worker | `matrix/protocol.rs` (what the app and the worker say to each other), `matrix/mod.rs` (the session's loop), and beside it `rooms.rs`, `manage.rs`, `verify.rs`, `search.rs`, `notify.rs` and others |
 | Logging in, and the session and its stores on the disk | `matrix/session.rs`, `matrix/session/` |
-| Agents and scripts | `agent/` (`serve`, `mcp`, `send`, `read`, `listen`) |
+| Agents and scripts | `agent/` (`serve`, `mcp`, `send`, `read`, `listen`); what they say to each other in `agent/proto.rs`, `agent/proto/` |
+| A crash and its note | `crash.rs`, `crash/`; its window in `app/crash.rs`, a new worker in `app/worker_restart.rs` |
 | Settings, themes | `config.rs`, `theme.rs`; `themes/` and `contrib/themes/` at the root |
 | The desktop | `notify.rs`, `portal.rs` (light and dark), `focus.rs`, `clipboard.rs`, `editor.rs` |
 | Starting a program of the user's (player, recorder, ffmpeg, a command from the settings) | `child.rs`, `child/`; whoever needs one uses it from there |

@@ -70,7 +70,14 @@ impl OwnMembers {
         let Some(Ok((task, outcome))) = ended else {
             return false;
         };
-        let (true, Some(outcome)) = (self.late_counting.ended(&task), outcome) else {
+        if !self.late_counting.ended(&task) {
+            return false;
+        }
+        // It can have changed while it was counted. (If not, that is seen when its turn comes.)
+        if !outcome.as_ref().is_some_and(|outcome| outcome.done) {
+            self.to_count.push(task.room_id.clone(), ());
+        }
+        let Some(outcome) = outcome else {
             return false;
         };
         if outcome.done {
@@ -223,56 +230,45 @@ impl OwnMembers {
         }
     }
 
-    /// Spawns bounded background tasks to refresh late counts for rooms in [`Self::late`]
-    /// whose unread count or read receipt changed.
-    pub(super) fn refresh_late(
-        &mut self,
-        rooms: &matrix_sdk_ui::eyeball_im::Vector<matrix_sdk_ui::room_list_service::RoomListItem>,
-    ) {
-        if self.late.is_empty() {
+    /// Counts the messages without rules in `room` again, in the background, if it is one of
+    /// [`Self::late`] and its unread count or read receipt changed.
+    pub(super) fn count_again(&mut self, room: &Room) {
+        let id = room.room_id();
+        // (One that is being counted has its turn again after that: see `Self::took_late`.)
+        if self.late_counting.rooms.contains_key(id) {
             return;
         }
-        if self.late_tasks.is_empty() {
-            self.late_counting.rooms.clear();
+        let Some(known) = self.late.get(id) else {
+            return;
+        };
+        let unread = room.num_unread_messages();
+        if unread == 0 {
+            self.late_cached.remove(id);
+            self.late_stamp.remove(id);
+            return;
         }
-        for room in rooms {
-            let id = room.room_id();
-            if !self.late.contains_key(id) {
-                continue;
-            }
-            let unread = room.num_unread_messages();
-            if unread == 0 {
-                self.late_cached.remove(id);
-                self.late_stamp.remove(id);
-                continue;
-            }
-            let stamp: LateStamp = (
-                unread,
-                counted(room),
-                room.read_receipts()
-                    .latest_active
-                    .map(|receipt| receipt.event_id),
-            );
-            if self.late_stamp.get(id) == Some(&stamp) || self.late_counting.rooms.contains_key(id)
-            {
-                continue;
-            }
-            if self.late_tasks.len() >= Self::CHECKS_AT_ONCE {
-                break;
-            }
-            let known = self.late.get(id).cloned().unwrap_or_default();
-            self.late_stamp.insert(id.to_owned(), stamp);
-            let task = self.late_counting.start(id.to_owned());
-            let room: Room = (**room).clone();
-            self.late_tasks.spawn(async move {
-                let work = Self::compute_late_counts(room, known);
-                let outcome = crate::crash::catch_unwind_future(work).await.ok();
-                if outcome.is_none() {
-                    tracing::warn!("own-member late-count task panicked");
-                }
-                (task, outcome)
-            });
+        let stamp: LateStamp = (
+            unread,
+            counted(room),
+            room.read_receipts()
+                .latest_active
+                .map(|receipt| receipt.event_id),
+        );
+        if self.late_stamp.get(id) == Some(&stamp) {
+            return;
         }
+        let known = known.clone();
+        self.late_stamp.insert(id.to_owned(), stamp);
+        let task = self.late_counting.start(id.to_owned());
+        let room = room.clone();
+        self.late_tasks.spawn(async move {
+            let work = Self::compute_late_counts(room, known);
+            let outcome = crate::crash::catch_unwind_future(work).await.ok();
+            if outcome.is_none() {
+                tracing::warn!("own-member late-count task panicked");
+            }
+            (task, outcome)
+        });
     }
 }
 
