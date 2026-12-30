@@ -207,6 +207,11 @@ impl App {
         if matches!(mouse.kind, MouseEventKind::Down(_)) {
             self.enter_let_go();
         }
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && !self.click_is_on_what_is_seen(mouse.column, mouse.row)
+        {
+            return;
+        }
         if self.menu_mouse(&mouse, hit) {
             return;
         }

@@ -99,8 +99,9 @@ comes back the way that everything comes.
    something changed, the app is marked as dirty.
 6. **The shell draws a frame** when the app is dirty: `ui::draw` (`ui/mod.rs`), the messages in
    `ui/timeline.rs`. The `HitMap` is made anew with it. News can change a list before that: then
-   `app/drawn.rs` moves the places of the last frame along, so that a click still means what the user
-   sees.
+   `app/drawn.rs` moves the places of messages and rooms in the last frame along, so that a click still
+   means what the user sees. In every other list a click where something else is by now is refused
+   (`app/rows_seen.rs`).
 
 ## Who decides
 
@@ -130,7 +131,7 @@ write the rule a second time next to your code.
 | Which keys move in a window's list | `App::list_move` in `app/lists.rs` |
 | Changing a text field, and what follows (a list is filtered, an error goes) | `App::edit_line` in `app/text_field/line.rs`. Keys, pastes, clicks and a phone's keyboard all come through it. |
 | What a paste puts into a field, passwords and recovery keys too | `App::on_paste` in `app/text_field/paste.rs` |
-| Rows that change while the user aims at one | `rowguard.rs` |
+| Rows that change while the user aims at one | Clicks, in every window: `app/rows_seen.rs`. Keys too, where a key acts at once: `rowguard.rs` |
 
 `clippy.toml` refuses many calls that would go around an owner, and names the owner in the message.
 

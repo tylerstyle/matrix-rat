@@ -97,9 +97,13 @@ window among those without a field in `focused_text`: it compiles, and nothing c
 typed on a phone.
 
 **With a new `HitId`** it asks in `App::on_mouse` (what a click does), `App::cursor_kind_at` (the
-pointer in the browser) and `HitId::message_mut` (`ui/hit.rs`: is it a part of a message in the list).
-If it lies on another one, a test asks for the pair in `is_allowed_parent_child_hit`
-(`app/inventory.rs`).
+pointer in the browser), `HitId::message_mut` (`ui/hit.rs`: is it a part of a message in the list) and
+`Names::of` (`app/rows_seen/names.rs`: which entry of a list it is, by its id and not by its number, so that
+a click on a list that has just changed does nothing to another entry). If it lies on another one, a test
+asks for the pair in `is_allowed_parent_child_hit` (`app/inventory.rs`).
+
+**With rows** the tests in `app/rows_seen/tests.rs` ask how news can change the list (`change`), or why it
+cannot change (`HELD_OTHERWISE`).
 
 **The tests ask:**
 

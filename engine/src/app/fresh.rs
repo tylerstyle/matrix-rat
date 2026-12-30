@@ -283,6 +283,7 @@ fields!(App {
     moved_by,
     asked,
     clicks,
+    rows_seen,
     asking,
     pending_pastes,
     next_paste_id,
@@ -1892,6 +1893,10 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "what the entries of lists are made into numbers with: it tells nothing of them",
+        &["rows_seen.hashes"],
+    ),
+    (
         "counters: they count on, and nothing here counts them",
         &[
             "bookmarks.next_request",
@@ -1931,6 +1936,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "jumbo.pending",
             "jumbo.placements",
             "jumbo.standing",
+            "rows_seen.by_others",
             "should_quit",
             "suspend_requested",
             "typing_from",
@@ -2095,6 +2101,10 @@ const BY_DEBUG: &[(&str, &[&str])] = &[
         ],
     ),
     ("their text leaves nothing out", &["hits", "manage.leaving"]),
+    (
+        "numbers, which each app makes in a way of its own: the rows they are of are in `hits`",
+        &["rows_seen.hashes", "rows_seen.rows"],
+    ),
 ];
 
 /// That what `part` left is allowed: its fields and fillings are told, nothing in them.

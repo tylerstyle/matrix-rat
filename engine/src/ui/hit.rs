@@ -437,7 +437,6 @@ impl HitMap {
     }
 
     /// Every registered `(rect, id)` pair in draw order (later entries sit on top).
-    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn entries(&self) -> &[(Rect, HitId)] {
         &self.entries
     }

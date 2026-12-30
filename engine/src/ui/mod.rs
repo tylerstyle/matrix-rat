@@ -663,6 +663,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     image::verify(frame, app);
     app.question_frame_done();
     app.notice_is_drawn();
+    app.rows_are_drawn();
 }
 
 pub fn max_sidebar(screen_width: u16) -> u16 {
