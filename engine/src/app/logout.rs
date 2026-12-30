@@ -49,7 +49,7 @@ impl App {
     }
 
     /// What a logout at the login screen loses beside what it always says there: what
-    /// still waits to be sent, drafts, and the stores of earlier logins.
+    /// still waits to be sent, drafts, the saved messages, and the stores of earlier logins.
     pub(crate) fn losses_at_login(&self) -> Option<String> {
         let unsent = self.unsent_words();
         let unsent = unsent.map(|(some, them)| format!("{some}: logging out drops {them}."));

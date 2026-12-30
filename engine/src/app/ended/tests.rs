@@ -237,6 +237,26 @@ fn files_that_a_cut_send_left_behind_count_as_long_as_nobody_could_read_of_them(
     }
 }
 
+/// One that the worker has not answered for may have gone, but nobody will know. One that is in the
+/// send queue is told of from there.
+#[test]
+fn files_with_the_worker_are_lost_but_for_those_in_the_send_queue() {
+    for for_good in [true, false] {
+        let (mut app, mut commands) = logged_in();
+        for _ in 0..3 {
+            app.puts_a_file_in_the_box(HERE);
+        }
+        app.perform(Action::Send);
+        app.on_matrix(MatrixEvent::FileOfSend {
+            send: app.attach.last_send(),
+            at: 0,
+            result: Ok(ItemRef::Transaction("first".into())),
+        });
+        ends(&mut app, for_good);
+        assert_eq!(to_note(&mut commands), [(2, 0, 0)], "for good: {for_good}");
+    }
+}
+
 /// As the session ends the worker answers all sends at once. Nobody has read what the first one was
 /// told with by the time that the second takes its place, so the files of both count.
 #[test]
