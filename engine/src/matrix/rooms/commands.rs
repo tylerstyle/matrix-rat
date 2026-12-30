@@ -1039,6 +1039,7 @@ impl Timelines {
                 poll_event_id,
                 number,
             } => {
+                let on_its_way = self.beside.goes(&room_id);
                 let before = self.all_queued_so_far(&room_id);
                 let ended = self.ended_polls.clone();
                 let send = DirectSend::PollEnd {
@@ -1052,6 +1053,7 @@ impl Timelines {
                     &room_id,
                     "Could not end poll",
                     move |timeline| async move {
+                        let _on_its_way = on_its_way;
                         let poll_id = EventId::parse(&poll_event_id)
                             .map_err(|_| anyhow!("invalid poll event id"))?;
                         let end = polls::end(&timeline, &poll_id, before, way).await;

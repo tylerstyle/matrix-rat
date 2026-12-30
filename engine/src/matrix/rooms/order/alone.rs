@@ -140,6 +140,45 @@ async fn a_sticker_a_poll_and_a_vote_that_were_not_sent_at_the_end_say_so() {
     assert!(stage.taken.lock().unwrap().is_empty());
 }
 
+/// What goes out without a turn in the lane of its room is not sent yet either: a reaction and a
+/// deletion before the send queue has them, and the end of a poll, which goes to the server past
+/// it once the votes before it are out. (On one thread: nothing goes on before the test waits.)
+#[tokio::test]
+async fn a_reaction_a_deletion_and_the_end_of_a_poll_are_known_to_wait() {
+    let came = || ItemRef::Event(CAME.0.to_owned());
+    let reaction = MatrixCmd::ToggleReaction {
+        room_id: ROOM.to_owned(),
+        item: came(),
+        key: "\u{1f400}".to_owned(),
+        shortcode: None,
+    };
+    let end = MatrixCmd::EndPoll {
+        room_id: ROOM.to_owned(),
+        poll_event_id: "$poll:localhost".to_owned(),
+        number: None,
+    };
+    for (what, command) in [
+        ("a reaction", reaction),
+        ("a deletion", deletes(came())),
+        ("the end of a poll", end),
+    ] {
+        let mut stage = Stage::open().await;
+        assert!(!stage.timelines.alone_waits(&Which::All), "{what}");
+        stage.timelines.handle_in_session(command).await;
+        assert!(stage.timelines.alone_waits(&Which::All), "{what}");
+        let only = |room: &str| Which::These(vec![RoomId::parse(room).unwrap()]);
+        assert!(stage.timelines.alone_waits(&only(ROOM)), "{what}");
+        assert!(!stage.timelines.alone_waits(&only(THERE)), "{what}");
+        let out = async {
+            while stage.timelines.alone_waits(&Which::All) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let out = tokio::time::timeout(Duration::from_secs(20), out).await;
+        assert!(out.is_ok(), "{what} is said to wait for good");
+    }
+}
+
 /// The question before a logout says that something is not sent yet, and the app knows only of what
 /// it keeps the text or the files of.
 #[tokio::test(flavor = "multi_thread")]

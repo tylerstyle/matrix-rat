@@ -31,6 +31,7 @@ use crate::rt::{self, JoinHandle};
 use crate::time::Instant;
 
 mod as_written;
+mod beside;
 mod building;
 mod commands;
 mod forward_changes;
@@ -299,6 +300,8 @@ pub struct Timelines {
     door: Door,
     /// What is sent, room by room, in the order it was written in.
     lanes: Lanes,
+    /// What goes out without a turn there.
+    beside: beside::Beside,
     /// What became of the messages that went out lately.
     went: to_send::Went,
     /// Has [`Self::went`] told.
@@ -367,6 +370,7 @@ impl Timelines {
             actions: rt::JoinSet::new(),
             lookups: rt::JoinSet::new(),
             lanes,
+            beside: beside::Beside::default(),
             left,
             direct_chats: Default::default(),
             late_members,

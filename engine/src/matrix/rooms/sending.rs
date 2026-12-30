@@ -358,10 +358,10 @@ impl Timelines {
         .alone()
     }
 
-    /// Whether something waits for its turn in `which` rooms that the app does not know of: a
-    /// sticker, a poll, a vote.
+    /// Whether something is on its way in `which` rooms that the app does not know of: a sticker,
+    /// a poll or a vote that waits for its turn, or what needs none ([`super::beside`]).
     pub(in crate::matrix) fn alone_waits(&self, which: &Which) -> bool {
-        self.lanes.alone_waits(|room| which.has(room))
+        self.lanes.alone_waits(|room| which.has(room)) || self.beside.waits(which)
     }
 }
 
