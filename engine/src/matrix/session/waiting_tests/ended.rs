@@ -28,12 +28,12 @@ async fn reads(alice: &mut Person) -> String {
     }
 }
 
-/// Two files in the message box, and a message that waits, as the server ends the session: for good,
-/// or until the user logs in again. The next login tells all of it in one sentence, once, also if
-/// the app was closed at the login screen.
+/// A file in each of two message boxes as the server ends the session: for good, or until the user
+/// logs in again. The next login tells of both in one sentence, once, also if the app was closed at
+/// the login screen.
 #[tokio::test(flavor = "multi_thread")]
 async fn files_in_the_message_box_are_told_after_the_next_login() {
-    const FILES: &str = "ot sent: 2 files.";
+    const FILES: &str = "Still waiting when the session ended, and not sent: 2 files.";
     for ended in [Ended::ForGood, Ended::Softly] {
         for closed in [false, true] {
             let what = format!("{ended:?}, closed: {closed}");
@@ -64,12 +64,11 @@ async fn files_in_the_message_box_are_told_after_the_next_login() {
                         .await;
                 }
             }
-            let read = reads(&mut alice).await;
-            assert!(read.ends_with(FILES), "{what}: {read:?}");
+            assert_eq!(reads(&mut alice).await, FILES, "{what}");
             alice.quits().await;
 
+            // (It would be said once the server has answered, which `reads` waits for.)
             let mut alice = Person::starts(&stage.root);
-            alice.until("the rooms", has_rooms).await;
             assert_eq!(reads(&mut alice).await, "", "{what}: once");
             alice.quits().await;
         }
@@ -103,6 +102,7 @@ async fn the_worker_does_not_look_again_for_what_is_lost_where_it_was_given_no_d
     // (It answers one command after the other, so what it does with that comes before the end.)
     alice.app.shut_down_worker();
     while let Some(event) = alice.events.recv().await {
-        assert_ne!(event.describe(), "Queued", "it has looked again");
+        let looked = matches!(event, MatrixEvent::Queued { .. });
+        assert!(!looked, "it has looked again");
     }
 }

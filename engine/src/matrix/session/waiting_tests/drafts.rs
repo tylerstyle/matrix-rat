@@ -160,8 +160,13 @@ async fn a_logout_names_all_drafts_before_it_and_at_the_login_screen() {
     says(&mut alice, "3 drafts are not sent yet").await;
     alice.has_drafted(OTHER, ELSEWHERE).await;
     says(&mut alice, "3 drafts are not sent yet").await;
+    // (Until the server's answer is there it still waits.)
+    stage.turns.answers_late.store(true, Ordering::SeqCst);
     alice.sends().await;
-    alice.until("it to go out", |_| stage.has(ELSEWHERE)).await;
+    alice
+        .until("it to go out", |app| is_sent(app, ELSEWHERE))
+        .await;
+    stage.turns.answers_late.store(false, Ordering::SeqCst);
     says(&mut alice, "2 drafts are not sent yet").await;
     alice.types("one more");
     says(&mut alice, "3 drafts are not sent yet").await;

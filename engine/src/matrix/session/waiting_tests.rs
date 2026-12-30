@@ -325,6 +325,16 @@ impl Person {
             .await;
     }
 
+    /// The same with [`WRITTEN`], until it is sent. That the server has it is not enough: as long as
+    /// its answer is not there the text waits in the send queue, and would come back from there.
+    async fn sends_it(&mut self, stage: &Stage) {
+        stage.turns.answers_late.store(true, Ordering::SeqCst);
+        self.sends().await;
+        self.until("it to go out", |app| is_sent(app, WRITTEN))
+            .await;
+        stage.turns.answers_late.store(false, Ordering::SeqCst);
+    }
+
     /// The message is in the composer of its room, and was not sent by itself.
     async fn has_it_back(&mut self, stage: &Stage) {
         self.opens(ROOM);
@@ -652,8 +662,7 @@ async fn what_waited_is_there_after_a_restart_and_a_login_that_failed() {
     let mut alice = Person::starts(&stage.root);
     alice.until("the rooms", has_rooms).await;
     alice.has_it_back(&stage).await;
-    alice.sends().await;
-    alice.until("it to go out", |_| stage.has(WRITTEN)).await;
+    alice.sends_it(&stage).await;
     assert!(!said(&alice.app).contains("waiting"));
     alice.quits().await;
 }
@@ -689,8 +698,7 @@ async fn a_third_login_brings_only_what_was_not_sent() {
         alice.told().await;
         if sent {
             alice.has_it_back(&stage).await;
-            alice.sends().await;
-            alice.until("it to go out", |_| stage.has(WRITTEN)).await;
+            alice.sends_it(&stage).await;
         }
         alice.is_logged_out(&stage).await;
         alice.logs_in(&stage.server).await;
