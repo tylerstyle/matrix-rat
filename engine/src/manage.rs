@@ -130,6 +130,21 @@ pub fn enter_or_tap(touch: bool) -> &'static str {
     if touch { "Tap" } else { "Enter" }
 }
 
+/// A question as it is put to the user: all its words, and the beginning of them that has to be read
+/// whole before any answer counts. A narrow window may cut the rest.
+pub struct Ask {
+    pub words: String,
+    pub whole: String,
+}
+
+impl Ask {
+    /// Of one in which only the keys have to be, see [`confirm_keys`].
+    pub fn of(words: String) -> Self {
+        let whole = confirm_keys(&words).to_owned();
+        Self { words, whole }
+    }
+}
+
 /// The part of a confirmation that names the keys: `prompt` up to its first `·`.
 pub fn confirm_keys(prompt: &str) -> &str {
     prompt.split('·').next().unwrap_or(prompt).trim_end()

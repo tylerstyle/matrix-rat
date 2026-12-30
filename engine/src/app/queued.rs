@@ -86,6 +86,11 @@ impl Seen {
 
 #[cfg(test)]
 impl App {
+    /// The number that the worker was asked with last, until it has answered.
+    pub(crate) fn queued_request(&self) -> Option<u64> {
+        self.queued.request
+    }
+
     /// All that the question before a logout is made of, for a test that finds it wrong.
     pub(crate) fn unsent_in_parts(&self) -> String {
         let said = match self.queued.said {

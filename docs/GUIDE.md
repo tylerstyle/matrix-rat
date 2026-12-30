@@ -282,7 +282,8 @@ again; what has a `✕` by then stays until you press `Enter` or `Del` on it.
 
 When you leave a room in matrix-rat, what waited there is gone, and so are your drafts there. The same goes for
 the older versions of the room that you leave with it. The question before it says what you lose, in the same
-way as the one before you log out.
+way as the one before you log out. If the window is too small to show that, matrix-rat asks you to enlarge it
+and does not leave.
 
 On a `✕`, press `Enter` to try again or `Del` to throw it away. `Del` puts the text of a message back into
 the message box, but not a file, a sticker, a poll or an edit. **Until you have dealt with it, what you

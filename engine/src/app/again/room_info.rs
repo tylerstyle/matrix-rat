@@ -5,15 +5,18 @@ use super::people::asking_about_people;
 use super::soon_after::SOON;
 use super::{SIZES, Screen, press_and_see};
 use crate::action::Action;
+use crate::app::question::NO_ROOM;
+use crate::app::voice::VoiceNote;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::manage::{Click, Confirm, InfoRow, RoomSetting, SettingSubview};
-use crate::matrix::{ManageCmd, MatrixCmd, RoomDetails};
+use crate::matrix::{ManageCmd, MatrixCmd, MatrixEvent, Queued, RoomDetails};
 use crate::modal::Modal;
 use crate::model::{ItemRef, RoomKind};
 use crate::platform::Platform;
 use crate::time::given::GivenClock;
 use crate::ui;
 use crate::ui::hit::HitId;
+use crate::upload::Chosen;
 use crate::verify::GUARD;
 
 #[test]
@@ -50,6 +53,104 @@ fn a_second_tap_on_leave_room_leaves_it() {
         }
         assert!(seen > 0, "{size:?}");
     }
+}
+
+/// All that a question to leave can have to say, in a window of any size: either what is lost was
+/// to be read, in full or in few words, or nothing is asked, the app says why, and no Enter leaves.
+#[test]
+fn nobody_leaves_a_room_without_having_read_what_is_lost() {
+    let everything =
+        "128 messages, 12 voice messages, 34 files and 56 drafts not sent yet are lost";
+    let everything_in_short = "lost: 174 unsent, 56 drafts";
+    let (unknown, unknown_in_short) = (
+        "messages not sent yet may be lost",
+        "lost: maybe unsent messages",
+    );
+    let _clock = GivenClock::start();
+    let mut refused = Vec::new();
+    for (all, older) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (full, short) = match all {
+            true => (everything, everything_in_short),
+            false => (unknown, unknown_in_short),
+        };
+        for width in (20..=48).chain([56, 60, 64, 72, 80, 100]) {
+            for height in (6..=16).chain([20, 24, 30]) {
+                let size = (width, height);
+                let mut screen = asks_to_leave(size, all, older);
+                let words = super::words_in_window(&screen);
+                let keys = format!("{}, Esc to stay", screen.asks("to leave"));
+                let reads = [full, short].map(|lost| words.contains(&format!("{keys} · {lost}")));
+                let asks = screen.app.window_asks().is_some();
+                assert_eq!(asks, reads != [false; 2], "{size:?}\n{}", screen.text());
+                if !asks {
+                    refused.push(size);
+                    let told = screen.app.toast.as_ref().map(|(text, _)| text.as_str());
+                    assert_eq!(told, Some(NO_ROOM), "{size:?}\n{}", screen.text());
+                }
+                // It says that the older versions are left, too, as soon as there is any room for it
+                // (at 41x16 the window has three rows).
+                if older && width >= 41 && height >= 20 {
+                    let too = "its older versions are left, too";
+                    assert!(words.contains(too), "{size:?}\n{}", screen.text());
+                }
+                screen.sent();
+                screen.app.after_a_pause();
+                screen.key(KeyCode::Enter);
+                let sent = screen.sent();
+                let leaves =
+                    |it: &MatrixCmd| matches!(it, MatrixCmd::Manage(ManageCmd::Leave { .. }));
+                assert_eq!(sent.iter().any(leaves), asks, "{size:?}\n{}", screen.text());
+            }
+        }
+    }
+    // Only where the window has no more than three rows, and either hardly that or is narrow, too.
+    // (The longest words, that is: fewer need less.)
+    let small = |(width, height): &(u16, u16)| *height < 8 || (*width < 37 && *height < 20);
+    let others: Vec<_> = refused.iter().filter(|size| !small(size)).collect();
+    assert!(others.is_empty(), "{others:?}");
+}
+
+/// The window about a room in which `all` kinds of things wait, or nobody knows of any, with the
+/// question whether to leave it, as it is drawn. `older`: other versions of it are left, too.
+fn asks_to_leave(size: (u16, u16), all: bool, older: bool) -> Screen {
+    let mut screen = Screen::open(size, "extra: room info populated", |app| {
+        let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+            panic!("room info");
+        };
+        info.select(InfoRow::Leave);
+        info.reveal = true;
+        if let Some(details) = &mut info.details {
+            details.older_rooms = older;
+        }
+        app.ask_what_leaving_loses();
+    });
+    if all {
+        let Some(Modal::RoomInfo(info)) = &screen.app.modal else {
+            panic!("room info");
+        };
+        let room = info.room_id.clone();
+        let here = (room.clone(), None);
+        let file = Chosen {
+            source: std::path::PathBuf::from("/rat.png").into(),
+            name: "rat.png".to_owned(),
+            size: 1,
+        };
+        let files = vec![file; 34];
+        screen.app.attach.pending.insert(here.clone(), files);
+        for _ in 0..12 {
+            let voice = VoiceNote::from_bytes(b"OggS".to_vec(), GUARD, vec![1]);
+            screen.app.attach.add_voice(here.clone(), voice, 4);
+        }
+        let threads = (0..56).map(|n| (room.clone(), Some(format!("$root{n}"))));
+        screen.app.on_matrix(MatrixEvent::Queued {
+            request: screen.app.queued_request(),
+            queued: Queued::Something(128),
+            drafts: threads.collect(),
+        });
+    }
+    screen.draw();
+    screen.key(KeyCode::Enter);
+    screen
 }
 
 /// Another button than the one that asks is no answer: the question about an address goes,

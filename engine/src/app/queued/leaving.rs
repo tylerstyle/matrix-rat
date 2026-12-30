@@ -46,3 +46,9 @@ impl App {
 
 #[cfg(test)]
 mod tests;
+
+    /// The same in few words, for a window with little room.
+    pub(crate) fn leaving_loses_in_short(&self) -> Option<String> {
+        let waits = self.not_sent_in(&self.rooms_to_leave()?);
+        waits.in_short().map(|all| format!("lost: {all}"))
+    }

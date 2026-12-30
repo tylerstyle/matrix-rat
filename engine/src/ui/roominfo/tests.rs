@@ -1,6 +1,6 @@
 use super::*;
 use crate::app::question::About;
-use crate::manage::{OnTop, SettingSubview};
+use crate::manage::{OnTop, SettingSubview, confirm_keys};
 use crate::matrix::{RoomDetails, RoomHistory};
 use crate::modal::Modal;
 use ratatui::Terminal;
@@ -939,7 +939,7 @@ fn every_question_about_a_room_asks_for_a_tap_on_a_phone() {
         (Knock, "Tap again to withdraw, Esc to keep waiting"),
     ] {
         let info = InfoPopup::new("!room:example.org", "Room", kind);
-        let tap = confirm_prompt(&info, &Confirm::Leave, None, true);
+        let tap = confirm_prompt(&info, &Confirm::Leave, true);
         assert_eq!(confirm_keys(&tap), leave);
         for confirm in [
             Confirm::Leave,
@@ -950,9 +950,9 @@ fn every_question_about_a_room_asks_for_a_tap_on_a_phone() {
             Confirm::RemoveFromSpace("!space:example.org".into()),
             Confirm::RemoveChild("!child:example.org".into()),
         ] {
-            let tap = confirm_prompt(&info, &confirm, None, true);
+            let tap = confirm_prompt(&info, &confirm, true);
             assert!(tap.starts_with("Tap again to "), "{tap}");
-            let key = confirm_prompt(&info, &confirm, None, false);
+            let key = confirm_prompt(&info, &confirm, false);
             let (name, rest) = key.split_once(' ').unwrap();
             assert!(matches!(name, "Enter" | "Del" | "Click"), "{key}");
             assert_eq!(tap, format!("Tap {rest}"));
@@ -961,7 +961,7 @@ fn every_question_about_a_room_asks_for_a_tap_on_a_phone() {
     let mut space = InfoPopup::new("!space:example.org", "Team", Room);
     space.space = true;
     assert_eq!(
-        confirm_prompt(&space, &Confirm::Leave, None, true),
+        confirm_prompt(&space, &Confirm::Leave, true),
         "Tap again to leave, Esc to stay · the rooms in it are not left"
     );
 }
@@ -986,19 +986,19 @@ fn what_is_lost_with_a_room_comes_right_after_the_keys() {
                 ..RoomDetails::default()
             });
             assert_eq!(
-                confirm_prompt(&info, &Confirm::Leave, lost, false),
+                info.leave_confirm(lost, false),
                 format!("{keys} · 1 draft is lost{older} · {more}")
             );
             assert_eq!(
-                confirm_prompt(&info, &Confirm::Leave, None, false),
+                info.leave_confirm(None, false),
                 format!("{keys}{older} · {more}")
             );
         }
     }
     for kind in [Invite, Knock] {
         let info = InfoPopup::new("!room:example.org", "Room", kind);
-        let words = confirm_prompt(&info, &Confirm::Leave, lost, false);
-        assert_eq!(words, confirm_prompt(&info, &Confirm::Leave, None, false));
+        let words = info.leave_confirm(lost, false);
+        assert_eq!(words, info.leave_confirm(None, false));
     }
 }
 

@@ -14,7 +14,7 @@ use super::subviews::{
     AddressEntry, Asked, BRIDGED_NO_UPGRADE, PERMISSIONS_NOT_YET, RoomSetting, SettingSubview,
     UPGRADED_ALREADY, address_entries, follow_allow,
 };
-use super::{FIELD_MAX, enter_or_tap};
+use super::{Ask, FIELD_MAX, enter_or_tap};
 use crate::lineedit::LineEdit;
 use crate::lists::Move;
 use crate::matrix::{
@@ -885,9 +885,27 @@ impl InfoPopup {
         }
     }
 
-    /// The question before leaving: the keys first, so that a narrow window cuts the
-    /// explanation and not them. `Self::confirm_keys` is the part that must fit. `lost`: what is
-    /// lost with the room, which comes next.
+    /// The ways to ask before leaving, each of which needs less room than the one before. What is
+    /// lost with the room (`lost`, and the same in few words) has to be read whole, as the keys do:
+    /// it is what Enter means. That older versions are left, too, does as long as there is room.
+    pub fn ways_to_ask_to_leave(&self, lost: [Option<&str>; 2], touch: bool) -> Vec<Ask> {
+        let older = self.details.as_ref().is_some_and(|it| it.older_rooms);
+        let [full, in_short] = lost;
+        let mut ways = Vec::new();
+        for with_older in [older, false] {
+            for lost in [full, in_short.or(full)] {
+                let words = self.leave_confirm(lost, touch);
+                let parts = 1 + usize::from(lost.is_some()) + usize::from(with_older);
+                let whole: Vec<&str> = words.split(" · ").take(parts).collect();
+                let whole = whole.join(" · ");
+                ways.push(Ask { words, whole });
+            }
+        }
+        ways
+    }
+
+    /// The question before leaving: the keys first, then what is lost with the room (`lost`). A
+    /// narrow window cuts what comes after that.
     pub fn leave_confirm(&self, lost: Option<&str>, touch: bool) -> String {
         let again = enter_or_tap(touch);
         if self.invited() {

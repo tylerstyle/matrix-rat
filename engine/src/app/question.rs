@@ -170,6 +170,8 @@ struct Question {
     shown: Option<Instant>,
     /// What it says is lost, as the user may have read it.
     losses: Option<String>,
+    /// The same in few words, for a window with little room.
+    losses_in_short: Option<String>,
 }
 
 /// Hand-written, for the place and the texts: only what is asked, how it came and whether it
@@ -246,6 +248,7 @@ impl Asking {
                 by,
                 shown: None,
                 losses: None,
+                losses_in_short: None,
             });
         }
     }
@@ -256,11 +259,13 @@ impl Asking {
 
     /// What the open question says is lost by a yes. Where that has become something else,
     /// nobody has read it yet; where nothing is lost any more, there is nothing to read, and
-    /// what comes to be lost after that is news.
-    fn loses(&mut self, losses: Option<String>) {
+    /// what comes to be lost after that is news. `in_short`: the same in few words, where the
+    /// question has any.
+    fn loses(&mut self, losses: Option<String>, in_short: Option<String>) {
         let Some(open) = &mut self.open else {
             return;
         };
+        open.losses_in_short = in_short;
         if open.shown.is_none() || losses.is_none() {
             open.losses = losses;
         } else if losses != open.losses {
@@ -458,18 +463,26 @@ impl App {
         };
         let (here, stands) = (self.here(), about.stands_in(self));
         self.asking.check(here, stands);
-        let losses = match self.question() {
-            Some(About::Logout) => self.logout_losses(),
-            Some(About::LogoutAtLogin) => self.losses_at_login(),
-            Some(About::Row(Confirm::Leave)) => self.leaving_loses(),
+        // (The words before a logout are not drawn with the question.)
+        let (losses, in_short) = match self.question() {
+            Some(About::Logout) => (self.logout_losses(), None),
+            Some(About::LogoutAtLogin) => (self.losses_at_login(), None),
+            Some(About::Row(Confirm::Leave)) => {
+                (self.leaving_loses(), self.leaving_loses_in_short())
+            }
             _ => return,
         };
-        self.asking.loses(losses);
+        self.asking.loses(losses, in_short);
     }
 
     /// What the open question says is lost by a yes, where it says it in the middle of its words.
     pub(crate) fn question_loses(&self) -> Option<&str> {
         self.asking.open.as_ref()?.losses.as_deref()
+    }
+
+    /// The same in few words.
+    pub(crate) fn question_loses_in_short(&self) -> Option<&str> {
+        self.asking.open.as_ref()?.losses_in_short.as_deref()
     }
 
     /// For what draws the question: see [`Asking::is_shown`].
@@ -692,7 +705,7 @@ mod tests {
                 shows(&mut asking);
             }
             if news {
-                asking.loses(Some("your keys".into()));
+                asking.loses(Some("your keys".into()), None);
             }
             assert_eq!(asking.frame_done(), unseen);
             assert!(!asking.frame_done(), "told once");
@@ -785,20 +798,20 @@ mod tests {
         let mut asking = Asking::default();
         let losses = |losses: &str| Some(losses.to_owned());
         // (Nothing is asked.)
-        asking.loses(losses("a store"));
+        asking.loses(losses("a store"), None);
         assert_eq!(asking.press(About::Logout, window), Pressed::Asks);
         // It has not been read yet, whatever it says.
-        asking.loses(losses("a store"));
-        asking.loses(losses("two stores"));
+        asking.loses(losses("a store"), None);
+        asking.loses(losses("two stores"), None);
         shows(&mut asking);
         // Not where it says the same, or that nothing is lost any more.
         let rested = |asking: &Asking| asking.open.as_ref().unwrap().has_rested();
-        asking.loses(losses("two stores"));
-        asking.loses(None);
+        asking.loses(losses("two stores"), None);
+        asking.loses(None, None);
         assert!(rested(&asking));
         // Lost again after that, or something else: the screen said otherwise meanwhile.
         for news in ["two stores", "a store and messages"] {
-            asking.loses(losses(news));
+            asking.loses(losses(news), None);
             assert_eq!(asking.press(About::Logout, window), Pressed::Waits);
             shows(&mut asking);
             assert_eq!(asking.press(About::Logout, window), Pressed::Waits);

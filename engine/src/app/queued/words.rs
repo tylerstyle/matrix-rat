@@ -50,6 +50,38 @@ impl Waits {
         let is_one = number + self.voice + self.files + self.drafts == 1;
         Some((join_and(&all), is_one))
     }
+
+    /// All of it in few words, for where there is room for two or three lines, on a phone with its
+    /// keyboard open. So all but the drafts is one number: of messages, if it is not only files or
+    /// only voice messages, and without that word beside drafts. None where nothing waits.
+    pub(super) fn in_short(&self) -> Option<String> {
+        let drafts = so_many(self.drafts, "draft");
+        let number = match (self.messages, self.voice + self.files) {
+            (Queued::Something(0), _) => "some".to_owned(),
+            (Queued::Something(n), boxed) => (n + boxed).to_string(),
+            (Queued::Nothing, 0) => return drafts,
+            (Queued::Nothing, boxed) => boxed.to_string(),
+            // Nobody knows whether there are more.
+            (Queued::Unknown, 0) => {
+                return Some(match drafts {
+                    Some(drafts) => format!("{drafts}, maybe more"),
+                    None => "maybe unsent messages".to_owned(),
+                });
+            }
+            (Queued::Unknown, boxed) => format!("{boxed}+"),
+        };
+        let what = match (self.messages, self.voice, self.files) {
+            (Queued::Nothing, 0, _) => "file",
+            (Queued::Nothing, _, 0) => "voice message",
+            _ => "message",
+        };
+        Some(match (drafts, number.as_str()) {
+            (Some(drafts), _) => format!("{number} unsent, {drafts}"),
+            (None, "some") => "unsent messages".to_owned(),
+            (None, "1") => format!("1 unsent {what}"),
+            (None, _) => format!("{number} unsent {what}s"),
+        })
+    }
 }
 
 /// `1 file`, `2 files`; nothing for none.
@@ -80,37 +112,9 @@ impl App {
         Some((format!("{all} {is} not sent yet"), it))
     }
 
-    /// The same, in few words: where these stand there is room for two lines, on a phone with its
-    /// keyboard open. So all but the drafts is one number: of messages, if it is not only files or
-    /// only voice messages, and without that word beside drafts.
+    /// The same, in few words ([`Waits::in_short`]).
     pub(in crate::app) fn unsent_in_short(&self) -> Option<String> {
-        let waits = self.not_sent_in(&Rooms::All);
-        let drafts = so_many(waits.drafts, "draft");
-        let number = match (waits.messages, waits.voice + waits.files) {
-            (Queued::Something(0), _) => "some".to_owned(),
-            (Queued::Something(n), boxed) => (n + boxed).to_string(),
-            (Queued::Nothing, 0) => return drafts,
-            (Queued::Nothing, boxed) => boxed.to_string(),
-            // Nobody knows whether there are more.
-            (Queued::Unknown, 0) => {
-                return Some(match drafts {
-                    Some(drafts) => format!("{drafts}, maybe more"),
-                    None => "maybe unsent messages".to_owned(),
-                });
-            }
-            (Queued::Unknown, boxed) => format!("{boxed}+"),
-        };
-        let what = match (waits.messages, waits.voice, waits.files) {
-            (Queued::Nothing, 0, _) => "file",
-            (Queued::Nothing, _, 0) => "voice message",
-            _ => "message",
-        };
-        Some(match (drafts, number.as_str()) {
-            (Some(drafts), _) => format!("{number} unsent, {drafts}"),
-            (None, "some") => "unsent messages".to_owned(),
-            (None, "1") => format!("1 unsent {what}"),
-            (None, _) => format!("{number} unsent {what}s"),
-        })
+        self.not_sent_in(&Rooms::All).in_short()
     }
 }
 
