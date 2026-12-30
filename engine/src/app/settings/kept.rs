@@ -147,7 +147,8 @@ fn the_page_of_settings_names_every_setting_and_where_it_is_in_the_menu() {
             if setting == Setting::ThemePairing {
                 continue;
             }
-            for name in written_by(platform, setting).unwrap() {
+            // (Where nothing was kept, the test above says so.)
+            for name in written_by(platform, setting).unwrap_or_default() {
                 program.insert((name, setting.label().to_owned()));
             }
         }
