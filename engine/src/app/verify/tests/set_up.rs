@@ -388,7 +388,8 @@ fn only_a_new_message_moves_the_words_of_a_set_up_that_were_scrolled_by_hand() {
 /// Also the page after one that had a message.
 #[test]
 fn a_page_of_the_set_up_without_a_message_begins_at_its_first_line() {
-    for low in LOW_WINDOWS {
+    // (A terminal of 80x12 has all the words where there is no message.)
+    for low in [(40, 24, true), (41, 22, true), (80, 10, false)] {
         let (mut app, mut terminal, _commands) = asked_for_the_password(low);
         let begins = |app: &mut App, terminal: &mut Terminal<TestBackend>, first: &str| {
             let screen = redraw(app, terminal);
