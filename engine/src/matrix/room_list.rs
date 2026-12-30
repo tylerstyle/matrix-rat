@@ -20,7 +20,7 @@ use crate::rt;
 
 pub(super) use due::{Came, RoomsDue};
 
-/// Rooms shown before the user scrolls for more. Paging arrives with the timeline work.
+/// The page of the room list: more rooms than anybody is in, so there is never a second one.
 const ROOM_PAGE: usize = 10_000;
 
 /// Single-slot coalescing off-loop runner for `spaces::summarize` so SQLite reads for

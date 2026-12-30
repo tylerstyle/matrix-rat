@@ -31,12 +31,14 @@ impl Keeper {
         let fence = watch::channel(false).1;
         let manner = Manner::new(Duration::ZERO, pauses);
         let mut keeper = Self::new(client.clone(), fence, events, manner).await;
-        keeper.begin(client, people, || {
-            stream::iter([true]).chain(stream::pending())
-        });
+        // Before the owner begins, so that it hears of them first. The sync's answer ends an outage,
+        // and whoever was asked for in the outage would be asked for once more.
         let outbox = keeper.outbox();
         outbox.tell(Input::Began);
         outbox.tell(Input::Answered);
+        keeper.begin(client, people, || {
+            stream::iter([true]).chain(stream::pending())
+        });
         keeper
     }
 }

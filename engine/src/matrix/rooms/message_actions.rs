@@ -19,11 +19,12 @@ use crate::model::ItemRef;
 
 impl Timelines {
     /// Reactions, deletions, and trying again or discarding what could not be sent;
-    /// called from `handle` on the heap (see there).
+    /// called from `handle_in_session` on the heap (see there).
     pub(super) async fn handle_change(&mut self, command: MatrixCmd) {
         #[expect(
             clippy::wildcard_enum_match_arm,
-            reason = "only called from handle for reactions, deletions, retries and discards"
+            reason = "only called from handle_in_session for reactions, deletions, retries and \
+                      discards"
         )]
         match command {
             MatrixCmd::ToggleReaction {

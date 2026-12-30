@@ -87,8 +87,7 @@ impl ActiveClientSlot {
         alive
     }
 
-    /// Waits up to `timeout` for the previous `Client` to drop, polling briefly.
-    /// Returns `true` once no strong `Client` remains, `false` if still alive.
+    /// Waits up to `timeout` until nobody holds the previous `Client` any more: whether it is so.
     pub async fn wait_until_dropped(&self, timeout: Duration) -> bool {
         super::between_sessions::wait_weak_client_dropped(|| self.is_alive(), timeout).await
     }
