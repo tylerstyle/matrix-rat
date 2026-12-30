@@ -1593,6 +1593,15 @@ class SmokeScriptTests(unittest.TestCase):
             self.assertFalse((record / "trunk-args").exists())
             self.assertFalse((record / "crash-dist").exists())
 
+    def test_the_crash_note_panic_part_in_a_list_is_refused_before_anything_starts(self) -> None:
+        # Its steps need the hooked build: against dist/ every one of them would fail.
+        for parts in ("voice,crash-note-panic", "crash-note-panic,voice", "voice,crash-note-panic,files"):
+            with self.subTest(parts=parts), tempfile.TemporaryDirectory() as td_str:
+                done, record = self._run(Path(td_str), {"SMOKE_ONLY": parts})
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertIn("ask for it alone", done.stderr)
+                self.assertEqual(list(record.iterdir()), [], "something was started")
+
     @staticmethod
     def _smoke_sources() -> str:
         """The whole Chromium check: smoke.mjs, which lists the parts, and the files of smoke/."""

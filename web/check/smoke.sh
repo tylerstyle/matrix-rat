@@ -49,7 +49,16 @@ SMOKE_SHARD_LIVE_PHONE="old-logins,olm-unwedge,wake,phone-live,new-chat,first-ro
 
 # The part crash-note-panic needs the hooked build, which dist/ is not: asked for alone, it
 # is built into a temp dir as at the end of a full run, and check/crash-panic.sh runs it
-# (and this script again, with SMOKE_DIST set).
+# (and this script again, with SMOKE_DIST set). In a list with other parts it would run
+# against dist/ and fail in every step, so such a list is refused.
+case ",${SMOKE_ONLY:-}," in
+  ,crash-note-panic,) ;;
+  *,crash-note-panic,*)
+    if [ -z "$custom_dist" ]; then
+      echo "smoke: crash-note-panic needs a build of its own: ask for it alone (SMOKE_ONLY=crash-note-panic)" >&2
+      exit 2
+    fi ;;
+esac
 if [ "${SMOKE_ONLY:-}" = crash-note-panic ] && [ -z "$custom_dist" ]; then
   crash_work="$(mktemp -d)"
   trap 'rm -rf "$crash_work"' EXIT
