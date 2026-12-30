@@ -1,6 +1,6 @@
 use ratatui::layout::Rect;
 
-use super::{draw_replaced_banner, format_call_banner};
+use super::{format_call_banner, replaced};
 use crate::action::Action;
 use crate::theme::{DEFAULT_THEME, Theme};
 use crate::ui::hit::HitId;
@@ -22,7 +22,7 @@ fn the_banner_of_a_replaced_room_keeps_its_button_at_any_width() {
         terminal
             .draw(|frame| {
                 let rect = Rect::new(0, 0, cols, 1);
-                draw_replaced_banner(frame, &mut hits, &theme, rect, text, true);
+                replaced((text.to_owned(), true)).draw(frame, &mut hits, &theme, rect);
             })
             .unwrap();
         let shown = format!("{}", terminal.backend());
@@ -42,14 +42,8 @@ fn the_banner_of_a_replaced_room_keeps_its_button_at_any_width() {
     terminal
         .draw(|frame| {
             let rect = Rect::new(0, 0, 40, 1);
-            draw_replaced_banner(
-                frame,
-                &mut hits,
-                &theme,
-                rect,
-                " This room was closed",
-                false,
-            );
+            let closed = " This room was closed".to_owned();
+            replaced((closed, false)).draw(frame, &mut hits, &theme, rect);
         })
         .unwrap();
     assert!(format!("{}", terminal.backend()).contains("This room was closed"));

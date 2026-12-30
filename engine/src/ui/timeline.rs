@@ -20,12 +20,14 @@
 //! | `cache.rs` | the kept rows, and what they depend on |
 //! | `place.rs` | where the view stands among the rows |
 //! | `title.rs`, `banners.rs`, `corners.rs` | around the messages: the title, lines above them, pills in the corners |
+//! | `empty.rs` | what stands there where no messages are |
 
 mod banners;
 mod cache;
 #[cfg(test)]
 mod changes;
 mod corners;
+mod empty;
 mod flow;
 mod lay;
 mod marker;
@@ -44,7 +46,6 @@ mod title;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use banners::{draw_call_banner, draw_replaced_banner};
 use cache::RowKey;
 use corners::corner_pills;
 use lay::{EmoteView, Lay, PreviewView};
@@ -56,19 +57,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 use row::INDENT;
 use sound::sound_row;
-use title::timeline_title;
 
-use super::hit::{Button, HitId};
+use super::hit::HitId;
 use super::jumbo;
-use super::pills::{Pill, pill_row};
-use crate::action::{Action, Pane};
 use crate::app::App;
 use crate::images::EMOTE_CELLS;
-use crate::model::{RoomKind, SendState};
-use crate::text::{line_width, truncate, width};
+use crate::model::SendState;
+use crate::text::{line_width, width};
 use crate::theme::Role;
 
-pub use banners::format_call_banner;
 #[cfg(test)]
 pub(crate) use cache::COLOUR_TRIES;
 pub use cache::RowCache;
@@ -76,192 +73,27 @@ pub use cache::RowCache;
 /// Draws the timeline into `area`. `popup`: where the completion popup goes over it
 /// later in this frame.
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
-    // (A borrow of the list of rooms alone: the rest of the app is written to below.)
-    let room = match app.open_index() {
-        Some(open) => app.rooms.get(open),
-        None => None,
-    };
-    let Some(room) = room else {
-        let block = super::pane_block(app, Pane::Timeline, "No room");
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        app.hits.add(area, HitId::Pane(Pane::Timeline));
-        let text = if app.initial_sync_pending() {
-            " Connecting…"
-        } else {
-            " No rooms yet."
-        };
-        let line = Line::from(Span::styled(text, app.theme.style(Role::Muted)));
-        crate::ui::draw_line(frame.buffer_mut(), inner, &line);
+    let Some(open) = app.open_index().filter(|open| *open < app.rooms.len()) else {
+        empty::draw_no_room(frame, app, area);
         return;
     };
-    let prefix = if room.direct { "@" } else { "#" };
-    let in_thread = app.threads.open.is_some();
-    // The mouse's way out of a thread, at the right end of the title row.
-    let back = " ← back ";
-    let back_width = width(back) as u16;
-    // Pane border: 2 corner cells + " 2 " prefix (3) + trailing " " (1) = 6 cells.
-    let full_title_budget = usize::from(area.width.saturating_sub(6));
-    let title_budget = if in_thread && !room.bridges.is_empty() {
-        let with_back = usize::from(area.width.saturating_sub(back_width + 9));
-        let head_w = width("Thread · ") + width(prefix);
-        let via_w = width(" · via ") + width(&room.bridges.join(", "));
-        if with_back >= head_w + via_w + width(&room.name).min(2) {
-            with_back
-        } else {
-            full_title_budget
-        }
-    } else {
-        full_title_budget
-    };
-    let title = timeline_title(prefix, &room.name, &room.bridges, in_thread, title_budget);
-    let mut block = super::pane_block(app, Pane::Timeline, &title);
-    if let Some(who) = &room.typing {
-        block = block.title_bottom(Line::from(Span::styled(
-            format!(" {who} is typing… "),
-            app.theme.style(Role::Muted),
-        )));
-    }
-    let mut inner = block.inner(area);
-    frame.render_widget(block, area);
-    app.hits.add(area, HitId::Pane(Pane::Timeline));
-    super::roominfo::title_hit(&mut app.hits, area, &title);
-    if in_thread && area.width > back_width + width(&title) as u16 + 8 {
-        let rect = Rect::new(area.right() - back_width - 2, area.y, back_width, 1);
-        frame.render_widget(
-            Line::from(Span::styled(back, app.theme.style(Role::Pill))),
-            rect,
-        );
-        app.hits.add(rect, HitId::Do(Action::CloseThread));
-    }
+    let inner = title::draw_frame(frame, app, open, area);
     if inner.width < 2 || inner.height == 0 {
         return;
     }
-    let theme = &app.theme;
-    if let Some(ring) = app.ringing_call.clone() {
-        let banner_rect = Rect::new(inner.x, inner.y, inner.width, 1);
-        let text = if ring.room_id == room.id {
-            format!(" Incoming call from {}", ring.caller)
-        } else {
-            format!(" Incoming call from {} in {}", ring.caller, ring.room_name)
-        };
-        draw_call_banner(frame, &mut app.hits, theme, banner_rect, &text, true);
-        inner.y += 1;
-        inner.height = inner.height.saturating_sub(1);
-        if inner.height == 0 {
-            return;
-        }
-    } else if !room.is_pending() && room.call_participants > 0 {
-        let banner_rect = Rect::new(inner.x, inner.y, inner.width, 1);
-        let text = format!(" {}", format_call_banner(room.call_participants));
-        draw_call_banner(frame, &mut app.hits, theme, banner_rect, &text, false);
-        inner.y += 1;
-        inner.height = inner.height.saturating_sub(1);
-        if inner.height == 0 {
-            return;
-        }
-    }
-    // A room replaced by another one says so, and leads there.
-    if !room.is_pending()
-        && let Some((text, go)) = app.replaced_banner()
-    {
-        let banner_rect = Rect::new(inner.x, inner.y, inner.width, 1);
-        draw_replaced_banner(frame, &mut app.hits, theme, banner_rect, &text, go);
-        inner.y += 1;
-        inner.height = inner.height.saturating_sub(1);
-        if inner.height == 0 {
-            return;
-        }
-    }
-    // Someone's identity changed: said above the messages, never in the way of sending.
-    if !room.is_pending()
-        && let Some(banner) = app.identities.banner(&room.id)
-    {
-        let rows = super::identity::banner_rows(banner, inner.width, inner.height);
-        let banner_rect = Rect::new(inner.x, inner.y, inner.width, rows);
-        super::identity::draw_banner(frame, &mut app.hits, theme, banner_rect, banner);
-        inner.y += rows;
-        inner.height = inner.height.saturating_sub(rows);
-        if inner.height == 0 {
-            return;
-        }
-    }
-    if room.is_pending() {
-        let button = |label, action| Pill::new(label, HitId::Do(action));
-        let (prompt, pills) = if room.kind == RoomKind::Invite {
-            (
-                " You are invited to this room.",
-                vec![
-                    button(" Accept ", Action::AcceptInvite),
-                    button(" Decline ", Action::DeclineInvite),
-                ],
-            )
-        } else {
-            (
-                " You asked to join this room — waiting for approval.",
-                vec![button(" Withdraw ", Action::WithdrawKnock)],
-            )
-        };
-        let line = Line::from(Span::styled(prompt, theme.style(Role::Muted)));
-        crate::ui::draw_line(frame.buffer_mut(), inner, &line);
-        if inner.height > 2 {
-            let under = Rect::new(inner.x + 1, inner.y + 2, inner.width - 1, inner.height - 2);
-            pill_row(frame, &mut app.hits, theme, under, &pills);
-        }
+    let inner = banners::draw_banners(frame, app, open, inner);
+    if inner.height == 0 {
         return;
     }
-    if app.timeline.detached {
-        let banner_rect = Rect::new(inner.x, inner.y, inner.width, 1);
-        let new_note = if app.timeline.detached_new > 0 {
-            format!(" · {} new", app.timeline.detached_new)
-        } else {
-            String::new()
-        };
-        let text = match app.keymap.jump_to_newest_label() {
-            Some(key) => {
-                format!(" viewing older messages{new_note} · {key} / click to return to now")
-            }
-            None => format!(" viewing older messages{new_note} · click to return to now"),
-        };
-        let label = truncate(&text, banner_rect.width as usize);
-        frame.render_widget(
-            Line::from(Span::styled(label, theme.style(Role::Banner))),
-            banner_rect,
-        );
-        app.hits
-            .add(banner_rect, HitId::Button(Button::JumpToNewest));
-        inner.y += 1;
-        inner.height = inner.height.saturating_sub(1);
-        if inner.height == 0 {
-            return;
-        }
+    // (A borrow of the list of rooms alone: the rest of the app is written to below.)
+    let room = &app.rooms[open];
+    let theme = &app.theme;
+    if room.is_pending() {
+        empty::draw_pending(frame, &mut app.hits, theme, room, inner);
+        return;
     }
     if room.messages.is_empty() {
-        let ready =
-            !app.timeline.loading_older && (app.sync.is_none() || app.timeline.reached_start);
-        // What could not be loaded is not an empty room.
-        let failed = !app.timeline.loading_older && app.timeline.older_failed.is_some();
-        let text = if failed {
-            " Could not load the messages; trying again soon."
-        } else if ready {
-            " No messages yet."
-        } else {
-            " Loading messages…"
-        };
-        frame.render_widget(
-            Line::from(Span::styled(text, theme.style(Role::Muted))),
-            inner,
-        );
-        // Ask for history: an empty view may just not have loaded any yet.
-        app.timeline.want_older = true;
-        app.timeline.at_top = true;
-        app.timeline.want_newer = false;
-        app.timeline.view_full = false;
-        if ready {
-            // Nothing visible exists (e.g. an empty room or all messages ignored),
-            // so treat the frame as drawn to let unread/read-marker settling finish.
-            app.timeline.drawn = true;
-        }
+        empty::draw_no_messages(frame, app, inner);
         return;
     }
 
