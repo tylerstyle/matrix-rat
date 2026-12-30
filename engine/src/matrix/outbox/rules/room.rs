@@ -143,14 +143,15 @@ impl Need {
     /// The question `number` did not get out. It is not asked again before its time is up or the
     /// number rises: without a network it would fail again at once, and again.
     pub(super) fn has_no_network(&mut self, number: u64) {
-        if let Some(asked) = &mut self.asked
-            && asked.number == number
-        {
-            asked.no_network = true;
-        }
+        let asked = self.asked.as_mut();
+        let Some(asked) = asked.filter(|asked| asked.number == number) else {
+            return;
+        };
+        asked.no_network = true;
         // (Behind the fence it has no time that could be up.)
-        self.asked
-            .take_if(|asked| asked.no_network && asked.until.is_none());
+        if asked.until.is_none() {
+            self.asked = None;
+        }
     }
 
     /// Lets the room go on without an answer if its time is up at `now`.

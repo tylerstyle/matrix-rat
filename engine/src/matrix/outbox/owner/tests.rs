@@ -63,6 +63,8 @@ struct People {
     looks: Arc<Looks>,
     devices: Arc<Mutex<Vec<Rooms>>>,
     members: Arc<Mutex<Vec<Members>>>,
+    /// Nobody answers for the devices.
+    has_no_devices: bool,
     /// What an answer about members takes, if it does not come at once.
     answers: Option<Arc<Semaphore>>,
     /// Whoever looks for members by the first number that is asked by is cut short by the fence, each
@@ -154,6 +156,9 @@ impl AsksForPeople for People {
 
     async fn devices(self, rooms: Vec<OwnedRoomId>) -> Vec<(Vec<OwnedRoomId>, Devices)> {
         self.devices.lock().unwrap().push(rooms.clone());
+        if self.has_no_devices {
+            std::future::pending::<()>().await;
+        }
         vec![(rooms, Devices::Known)]
     }
 
