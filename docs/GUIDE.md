@@ -264,6 +264,7 @@ others again. A sticker, a poll or a vote does not come back. A big file in the 
 | Behind the message | Means |
 |---|---|
 | `◌ sending`, `◌ waiting` | It is on its way, or waits for one before it |
+| `◌ encrypting…`, `◌ uploading…` | A file on its way, with the percentage where it is known |
 | `✕ not sent: … · trying again` | The network or the server had trouble. It goes out by itself |
 | `✕ not sent: …` | It failed, for the reason that stands there. You decide |
 
@@ -395,7 +396,7 @@ was, but you have to attach it again.
 You can go on writing at once: what you send next goes out after the files, in the
 [order you sent it](#when-a-message-does-not-go-out).
 
-A file that takes longer than a second stands in the chat with `◌ sending`. `Del` on it
+A file that takes longer than a second stands in the chat with `◌ sending`, then `◌ uploading…`. `Del` on it
 [takes it back](#when-a-message-does-not-go-out).
 
 A file can be as large as your server allows, and up to 100 MiB in the browser. If you close the
