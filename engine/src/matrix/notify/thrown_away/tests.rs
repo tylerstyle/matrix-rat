@@ -7,20 +7,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use matrix_sdk::ruma::MilliSecondsSinceUnixEpoch;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
-use super::NEWEST;
+use super::{Line, Message, NEWEST};
+use crate::locks::lock_or_recover;
+use crate::matrix::left::LeftRooms;
 use crate::matrix::left::testing::BOB;
 use crate::matrix::notify::tests::{now_ms, timeline_message_json};
 use crate::matrix::spaces::fake;
 use crate::matrix::verify::tests::worker_paths;
 use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, RoomCategory, SecretStoreMode,
-    WorkerOptions, spawn_with,
+    WorkerOptions, matrix_event_channel, spawn_with,
 };
 
 const ROOM: &str = "!lively:localhost";
+/// The server does not say.
+const NO: &str = r#"{"errcode":"M_FORBIDDEN","error":"no"}"#;
 
 /// Bob writes `body`.
 fn says(body: &str) -> Value {
@@ -138,10 +143,7 @@ impl Stage {
                     return Some(match order {
                         Order::Told => fake::Reply::Json(there),
                         Order::Held => fake::Reply::Held(held.clone(), there),
-                        Order::Refused => {
-                            let no = json!({ "errcode": "M_FORBIDDEN", "error": "no" });
-                            fake::Reply::Status(403, no.to_string())
-                        }
+                        Order::Refused => fake::Reply::Status(403, NO.to_owned()),
                         Order::Never => fake::Reply::Never,
                     });
                 }
@@ -325,6 +327,7 @@ async fn what_comes_while_the_server_is_asked_is_told_in_its_order() {
     assert_eq!(stage.told, [""; 0]);
     stage.order.add_permits(1000);
     stage.tells(&["after 0", "after 1", "after 2"]).await;
+    assert_eq!(stage.questions(), 1);
     stage.end().await;
 }
 
@@ -349,4 +352,71 @@ async fn the_session_ends_while_the_server_is_asked() {
         .await;
     let ended = tokio::time::timeout(super::PATIENCE / 2, stage.end()).await;
     ended.expect("the worker stops at once");
+}
+
+/// The SDK tells of one message after the other, and here the server has answered each time before
+/// the next. It is asked again only for a message that it has not told of, and not again at once if
+/// it did not answer.
+#[tokio::test]
+async fn the_server_is_asked_once_although_the_messages_come_one_by_one() {
+    for (order, told) in [
+        (Order::Told, &["after 0", "after 1"][..]),
+        (
+            Order::Refused,
+            &["before 0", "before 1", "after 0", "after 1"][..],
+        ),
+    ] {
+        let there = [
+            says("before 0"),
+            says("before 1"),
+            we("join", Some("invite")),
+            says("after 0"),
+            says("after 1"),
+        ];
+        let newest_first: Vec<_> = there.iter().rev().collect();
+        let chunk = json!({ "start": "now", "chunk": newest_first }).to_string();
+        let answer = move |request: &fake::Request| {
+            is_question(request).then(|| match order {
+                Order::Refused => fake::Reply::Status(403, NO.to_owned()),
+                Order::Told | Order::Held | Order::Never => fake::Reply::Json(chunk.clone()),
+            })
+        };
+        let rooms = json!({ "join": { ROOM: fake::joined(false, vec![]) } });
+        let server = fake::Server::answering(rooms, Box::new(answer)).await;
+        let client = fake::client(&server).await;
+        let room = client.rooms().pop().expect("the room");
+        let (line, left) = (Line::default(), LeftRooms::default());
+        let (events, mut said) = matrix_event_channel();
+        let questions = || server.requests().iter().filter(|r| is_question(r)).count();
+        let comes = async |body: &str| {
+            let message = Message {
+                id: id_of(body).try_into().unwrap(),
+                sent: MilliSecondsSinceUnixEpoch::now(),
+                thread: None,
+                is_news: false,
+                event: MatrixEvent::Error(body.to_owned()),
+            };
+            line.take(&room, message, &events, &left);
+            let through = async {
+                while !lock_or_recover(&line.waits).rooms.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let through = tokio::time::timeout(Duration::from_secs(20), through).await;
+            through.expect("the message is seen to");
+        };
+        for body in ["before 0", "before 1", "after 0", "after 1"] {
+            comes(body).await;
+        }
+        let bodies: Vec<_> = std::iter::from_fn(|| said.try_recv().ok())
+            .map(|event| match event {
+                MatrixEvent::Error(body) => body,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(bodies, told);
+        assert_eq!(questions(), 1);
+        comes("not in the answer").await;
+        assert_eq!(questions(), if order == Order::Told { 2 } else { 1 });
+    }
 }
