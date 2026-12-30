@@ -39,6 +39,7 @@ mod people;
 mod pills;
 mod poll;
 mod qr_login;
+mod reason_confirm;
 mod recovery;
 mod report;
 mod roominfo;

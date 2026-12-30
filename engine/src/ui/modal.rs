@@ -6,7 +6,7 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
-use super::field::{FIELD_LABEL, Field, form_field};
+use super::field::{Field, form_field};
 use super::hit::{HitId, InputTarget};
 use super::text_popup::{TextPopup, draw_in, room_for_text};
 use crate::action::Action;
@@ -18,8 +18,8 @@ use crate::keymap::Context;
 use crate::matrix::ReauthKind;
 use crate::modal::{
     CUSTOM_CELL, CUSTOM_CELL_TOUCH, EMOJI_CELL, EMOJI_CELL_TOUCH, EMOJI_ROW_HEIGHT_TOUCH,
-    EmojiPicker, GridRowKind, IgnoredUsersPopup, LoginForm, Modal, Pick, PinnedPopup,
-    ReasonConfirmKind, ReasonConfirmPopup, Setting, SettingKind, SettingsMenu, ToastPopup,
+    EmojiPicker, GridRowKind, IgnoredUsersPopup, LoginForm, Modal, Pick, PinnedPopup, Setting,
+    SettingKind, SettingsMenu, ToastPopup,
 };
 use crate::notify::NotificationPermission;
 use crate::rowguard::CHOOSE_ANOTHER;
@@ -68,7 +68,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         Modal::IgnoredUsers(popup) => ignored_users(frame, app, area, popup),
         Modal::Report(form) => super::report::draw(frame, app, area, form),
         Modal::Pinned(popup) => pinned(frame, app, area, popup),
-        Modal::ReasonConfirm(confirm) => reason_confirm(frame, app, area, confirm),
+        Modal::ReasonConfirm(confirm) => super::reason_confirm::draw(frame, app, area, confirm),
         Modal::Sessions(popup) => super::devices::draw_sessions(frame, app, area, popup),
         Modal::Keys(popup) => super::devices::draw_keys(frame, app, area, popup),
         Modal::PollForm(form) => super::poll::draw_form(frame, app, area, form),
@@ -2771,211 +2771,6 @@ fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Pinned
                 &Line::from(vec![Span::raw("  "), Span::styled(snippet, sstyle)]),
             );
         }
-    }
-}
-
-fn reason_confirm(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReasonConfirmPopup) {
-    let w = area.width.saturating_sub(4).clamp(28, 60);
-    let h = 11u16.min(area.height.saturating_sub(2)).max(7);
-    let Some(rect) = centered(area, w, h) else {
-        return;
-    };
-    let (title, question, detail, action_label): (&str, &str, String, &str) = match &form.kind {
-        ReasonConfirmKind::Redact {
-            sender_name,
-            preview,
-            ..
-        } => {
-            let detail = if preview.is_empty() {
-                sender_name.clone()
-            } else {
-                format!("{sender_name}: {preview}")
-            };
-            (
-                " Delete message ",
-                "Delete this message from the room?",
-                detail,
-                "Delete",
-            )
-        }
-        ReasonConfirmKind::Ban {
-            user_id, user_name, ..
-        } => (
-            " Ban user ",
-            "Ban this user from the room?",
-            if user_name.is_empty() {
-                user_id.clone()
-            } else {
-                user_name.clone()
-            },
-            "Ban",
-        ),
-        ReasonConfirmKind::Kick {
-            user_id, user_name, ..
-        } => (
-            " Remove from room ",
-            "Remove this member from the room?",
-            if user_name.is_empty() {
-                user_id.clone()
-            } else {
-                user_name.clone()
-            },
-            "Remove",
-        ),
-        ReasonConfirmKind::Unban {
-            user_id, user_name, ..
-        } => (
-            " Unban user ",
-            "Let this user back into the room?",
-            if user_name.is_empty() {
-                user_id.clone()
-            } else {
-                user_name.clone()
-            },
-            "Unban",
-        ),
-    };
-    let inner = popup(
-        frame,
-        app,
-        area,
-        rect,
-        title,
-        "Tab move · Enter confirm · Esc cancel",
-    );
-    let theme = &app.theme;
-    if inner.width < 12 || inner.height < 3 {
-        return;
-    }
-
-    frame.render_widget(
-        Line::from(Span::styled(
-            truncate(question, inner.width as usize),
-            theme.style(Role::Text).add_modifier(Modifier::BOLD),
-        )),
-        row(inner, 0),
-    );
-    if inner.height >= 4 {
-        let detail_line = sanitize_line(&detail);
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(&detail_line, inner.width as usize),
-                theme.style(Role::Muted),
-            )),
-            row(inner, 1),
-        );
-    }
-
-    let reason_y = if inner.height >= 7 {
-        3
-    } else if inner.height >= 4 {
-        2
-    } else {
-        1
-    };
-    if let Some(error) = &form.error {
-        // Between the field and the buttons. Where it does not fit there and there is more room
-        // above the field, it takes the place of what stands there.
-        let width = inner.width as usize;
-        let mut lines = crate::text::wrap_at_spaces(&sanitize_line(error), width);
-        let (above, below) = (reason_y, inner.height.saturating_sub(reason_y + 2));
-        let (top, room) = match lines.len() <= below as usize || below >= above {
-            true => (reason_y + 1, below),
-            false => (0, above),
-        };
-        let cut = lines.len() > room as usize;
-        lines.truncate(room as usize);
-        if let Some(last) = lines.last_mut()
-            && cut
-        {
-            *last = truncate(&format!("{last}…"), width);
-        }
-        for y in top..top + room {
-            let text = lines.get((y - top) as usize).map_or("", String::as_str);
-            let line = super::roominfo::fit(text, width);
-            frame.render_widget(
-                Line::from(Span::styled(line, theme.style(Role::Error))),
-                row(inner, y),
-            );
-        }
-    }
-    let reason_rect = row(inner, reason_y);
-    app.hits
-        .add(reason_rect, HitId::InputLabel(InputTarget::ReasonConfirm));
-    let on_reason = form.on_reason();
-    let label = "Reason";
-    let input_x = reason_rect.x + FIELD_LABEL as u16;
-    let input_w = reason_rect.width.saturating_sub(FIELD_LABEL as u16) as usize;
-    let label_style = if on_reason {
-        theme.style(Role::TitleFocused).add_modifier(Modifier::BOLD)
-    } else {
-        theme.style(Role::Muted)
-    };
-    let (shown, cursor_col) = if form.reason.is_empty() && !on_reason {
-        ("(optional)".to_owned(), 0)
-    } else if form.reason.is_empty() {
-        (String::new(), 0)
-    } else {
-        let v = form.reason.view(input_w.saturating_sub(1), false);
-        (v.text, v.cursor_col)
-    };
-    let val_style = if form.reason.is_empty() && !on_reason {
-        theme.style(Role::Placeholder)
-    } else {
-        theme.style(Role::Text)
-    };
-    crate::ui::draw_line(
-        frame.buffer_mut(),
-        reason_rect,
-        &Line::from(vec![
-            Span::styled(format!("{label:<FIELD_LABEL$}"), label_style),
-            Span::styled(shown, val_style),
-        ]),
-    );
-    if input_w > 0 {
-        let input_rect = Rect::new(input_x, reason_rect.y, input_w as u16, 1);
-        app.hits
-            .add(input_rect, HitId::Input(InputTarget::ReasonConfirm));
-        if on_reason {
-            frame.set_cursor_position(Position::new(
-                (input_x + cursor_col as u16).min(reason_rect.right().saturating_sub(1)),
-                reason_rect.y,
-            ));
-        }
-    }
-
-    let btn_y = inner.bottom().saturating_sub(1);
-    let submit_text = format!(" [{action_label}] ");
-    let cancel_text = " [Cancel] ";
-    let submit_w = width(&submit_text) as u16;
-    let cancel_w = width(cancel_text) as u16;
-    if inner.width > submit_w + cancel_w {
-        let submit_rect = Rect::new(inner.x, btn_y, submit_w, 1);
-        let cancel_rect = Rect::new(inner.x + submit_w + 1, btn_y, cancel_w, 1);
-        let submit_focused = form.on_submit();
-        let cancel_focused = form.on_cancel();
-        let submit_style = if submit_focused {
-            theme
-                .style(Role::Error)
-                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
-        } else {
-            theme.style(Role::Error)
-        };
-        let cancel_style = if cancel_focused {
-            theme.style(Role::Pill).add_modifier(Modifier::BOLD)
-        } else {
-            theme.style(Role::Muted)
-        };
-        frame.render_widget(
-            Line::from(Span::styled(submit_text, submit_style)),
-            submit_rect,
-        );
-        frame.render_widget(
-            Line::from(Span::styled(cancel_text, cancel_style)),
-            cancel_rect,
-        );
-        app.hits.add(submit_rect, HitId::ReasonConfirmBtn(true));
-        app.hits.add(cancel_rect, HitId::ReasonConfirmBtn(false));
     }
 }
 

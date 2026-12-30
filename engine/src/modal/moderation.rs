@@ -318,10 +318,6 @@ impl ReasonConfirmPopup {
         self.focus == Self::REASON
     }
 
-    pub fn on_submit(&self) -> bool {
-        self.focus == Self::CONFIRM
-    }
-
     pub fn on_cancel(&self) -> bool {
         self.focus == Self::CANCEL
     }
