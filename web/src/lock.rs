@@ -1453,13 +1453,27 @@ async fn start_peer_owner(tab_id: String, transport: PeerTransport, fonts: Optio
             }
         });
     }
+    // Until the app listens for it itself (`on_pagehide`): a page that is left or loaded again while
+    // its fonts come takes its entry with it. The next one would say for as long as the entry is
+    // fresh that matrix-rat is open in another tab.
+    let left_early = web_sys::window().and_then(|window| {
+        let peer = Rc::downgrade(&session);
+        let leaves = move |_| {
+            if let Some(peer) = peer.upgrade() {
+                peer.cleanup_storage_keys(GateShut::nothing_open());
+            }
+        };
+        Listener::new(&window, "pagehide", leaves).ok()
+    });
     dom::wait_font_loads(fonts).await;
     if session.lost.get() {
         notify_dom::set_ownership_pending(false);
         return;
     }
     dom::hide_overlay();
-    match start_shell(false) {
+    let started = start_shell(false);
+    drop(left_early);
+    match started {
         Ok(shell) => {
             shell.set_page_note_if_none(page::ONE_TAB);
             *session.shell.borrow_mut() = Some(shell);

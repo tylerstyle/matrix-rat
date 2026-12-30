@@ -6,6 +6,8 @@
 
 use anyhow::Result;
 
+#[cfg(doc)]
+use super::MatrixCmd;
 use super::{
     DateJumpError, DetachedTimeline, RecoveryStatus, Retried, RoomSummary, SyncStatus, SyncTrouble,
     UserMatch,
@@ -59,7 +61,7 @@ pub enum MatrixEvent {
     /// [`Self::LoginFailed`] follows. One that was stopped in time ends without a word.
     LoginTooLateToStop,
     /// Whether the session's refreshed tokens are saved: `false` when a save failed
-    /// (the worker tries again every [`TOKENS_RETRY`] until one works), `true` once one
+    /// (the worker tries again every `TOKENS_RETRY` until one works), `true` once one
     /// worked after that. Without them, the next start would find a used-up token.
     SessionSaved(bool),
     /// The page the user has to open to continue a browser login.

@@ -25,12 +25,12 @@ pub(crate) struct ViewportWatch {
 
 impl ViewportWatch {
     /// Current visual-viewport metrics.
-    pub(super) fn metrics(&self) -> viewport::VisualViewportMetrics {
+    fn metrics(&self) -> viewport::VisualViewportMetrics {
         dom::visual_viewport_metrics(&self.viewport)
     }
 
     /// Takes `next` as written and says what changed since the pin written last.
-    pub(super) fn update(&self, next: Option<viewport::ViewportPin>) -> viewport::PinChange {
+    fn update(&self, next: Option<viewport::ViewportPin>) -> viewport::PinChange {
         let mut pins = self.pins.get();
         let change = pins.update(next);
         self.pins.set(pins);

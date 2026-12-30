@@ -1,0 +1,185 @@
+//! Whether the field gets the browser's focus, keeps it or loses it, which on a phone opens and closes
+//! the keyboard. A phone opens it only inside a tap or a key press, and nobody wants it unasked.
+
+use matrix_rat_engine::engine::{EnterHint, TextKind};
+
+use super::FieldTarget;
+use super::element::attrs_for;
+
+/// How the current shell work relates to a user gesture for focusing the native field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GestureFocus {
+    /// Background work (tick, matrix event, frame, focus-loss): never open a closed
+    /// keyboard, while keeping an open keyboard open across `<textarea>` <-> `<input>`
+    /// swaps.
+    #[default]
+    None,
+    /// Preserve existing keyboard state (`#field-send` button, soft-keyboard submit):
+    /// keep an open keyboard open across `<textarea>` <-> `<input>` swaps, and never
+    /// open a closed keyboard.
+    Preserve,
+    /// Hardware/software keydown, latched `beforeinput` chord, or key-bar button (`☰`,
+    /// `Tab`, `Enter`, arrows).
+    KeyOrBar,
+    /// Mouse click or touch tap on `#term`; `tapped_text_hit` is true when the tap
+    /// landed directly on a text input, its label, or the composer.
+    GridTap { tapped_text_hit: bool },
+}
+
+/// Whether the shell should synchronously call `.focus()` on the active native text field
+/// inside the current user gesture so mobile soft keyboards open (and stay open across
+/// `<textarea>` <-> `<input type=password>` swaps) without popping up unasked when
+/// opening passive/non-auto-focus popups, tapping rooms, returning to the room list,
+/// closing a viewer, or tapping Send with the keyboard closed.
+pub fn should_focus_after_gesture(
+    before: Option<FieldTarget>,
+    after: Option<FieldTarget>,
+    gesture: GestureFocus,
+    was_dom_focused: bool,
+) -> bool {
+    let Some(after) = after else {
+        return false;
+    };
+    if !after.focused {
+        return false;
+    }
+    let after_el = attrs_for(after.kind, EnterHint::Done).element;
+    let element_swapped =
+        before.is_none_or(|b| attrs_for(b.kind, EnterHint::Done).element != after_el);
+    match gesture {
+        GestureFocus::None | GestureFocus::Preserve => was_dom_focused && element_swapped,
+        GestureFocus::GridTap {
+            tapped_text_hit: true,
+        } => true,
+        GestureFocus::GridTap {
+            tapped_text_hit: false,
+        } => {
+            if was_dom_focused {
+                element_swapped && !should_blur_after_gesture(before, Some(after), gesture, true)
+            } else {
+                after.auto_focus && before != Some(after)
+            }
+        }
+        GestureFocus::KeyOrBar => {
+            if was_dom_focused {
+                element_swapped
+            } else {
+                after.auto_focus && before != Some(after)
+            }
+        }
+    }
+}
+
+/// Whether the shell should explicitly blur an already-focused native text field after
+/// `gesture` (for example, tapping a non-text row such as `"▸ Room settings"` or opening
+/// `Room info` from the command palette, so Android Chrome closes / does not re-pop the
+/// soft keyboard).
+pub fn should_blur_after_gesture(
+    before: Option<FieldTarget>,
+    after: Option<FieldTarget>,
+    gesture: GestureFocus,
+    was_dom_focused: bool,
+) -> bool {
+    if !was_dom_focused {
+        return false;
+    }
+    let Some(after) = after else {
+        return false;
+    };
+    match gesture {
+        GestureFocus::GridTap {
+            tapped_text_hit: false,
+        } => {
+            !after.auto_focus
+                && !(after.kind == TextKind::Composer
+                    && before.is_some_and(|b| b.label == "Find a command"))
+        }
+        GestureFocus::KeyOrBar | GestureFocus::Preserve => {
+            !after.auto_focus
+                && before != Some(after)
+                && matches!(after.label, "Filter" | "Filter rooms")
+        }
+        GestureFocus::None
+        | GestureFocus::GridTap {
+            tapped_text_hit: true,
+        } => false,
+    }
+}
+
+/// What one sync of the native field does with the DOM focus, decided from the targets,
+/// the gesture and the focus before any value is written, so that the value sync knows
+/// whether it may move a control's caret ([`FieldFocusPlan::may_set_caret`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldFocusPlan {
+    /// The target's control gets the focus inside this gesture (`.focus()`), then its caret.
+    Focus,
+    /// The control that has the focus keeps it.
+    Keep,
+    /// No control has the focus and none gets it: the keyboard stays closed.
+    StayClosed,
+    /// A control that has the focus loses it: the app's target is not focused, or the
+    /// gesture closes the keyboard ([`should_blur_after_gesture`]).
+    Release,
+}
+
+/// The [`FieldFocusPlan`] for one sync from `before` to `after` after `gesture`, with
+/// `was_dom_focused` telling whether `#field-text` or `#field-secret` had the DOM focus
+/// when the sync began.
+pub fn field_focus_plan(
+    before: Option<FieldTarget>,
+    after: Option<FieldTarget>,
+    gesture: GestureFocus,
+    was_dom_focused: bool,
+) -> FieldFocusPlan {
+    if !after.is_some_and(|target| target.focused)
+        || should_blur_after_gesture(before, after, gesture, was_dom_focused)
+        || secret_field_went(before, after, gesture)
+    {
+        FieldFocusPlan::Release
+    } else if should_focus_after_gesture(before, after, gesture, was_dom_focused) {
+        FieldFocusPlan::Focus
+    } else if was_dom_focused {
+        FieldFocusPlan::Keep
+    } else {
+        FieldFocusPlan::StayClosed
+    }
+}
+
+/// Whether the app took a field for a secret away by itself, and shows another field now, one
+/// for another secret included. The focus does not go on to that one: what the keyboard still
+/// sends was typed for the first. (Going from one field of a form to the next is a gesture of
+/// the user's.)
+fn secret_field_went(
+    before: Option<FieldTarget>,
+    after: Option<FieldTarget>,
+    gesture: GestureFocus,
+) -> bool {
+    let field = |target: FieldTarget| (target.kind, target.label);
+    matches!(gesture, GestureFocus::None)
+        && before.is_some_and(|before| {
+            matches!(before.kind, TextKind::Secret { .. })
+                && after.map(field) != Some(field(before))
+        })
+}
+
+impl FieldFocusPlan {
+    /// Whether the value sync may set the caret (`setSelectionRange`) of a control, given
+    /// whether that control has the DOM focus. Only of one that has it and keeps it: iOS
+    /// WebKit gives the focus to a control whose selection is set inside a tap, and that
+    /// wakes the keyboard's accessory bar (^ v ✓) with no keyboard under it when the
+    /// control was not meant to be focused, or is blurred right after. A control this sync
+    /// focuses gets its caret after `.focus()`.
+    pub fn may_set_caret(self, control_focused: bool) -> bool {
+        control_focused && matches!(self, Self::Focus | Self::Keep)
+    }
+
+    /// Whether a field control may have the DOM focus when the sync ends. When not, the
+    /// sync blurs the control that has it then, read again after the value was written
+    /// rather than taken from the start of the sync.
+    pub fn ends_focused(self) -> bool {
+        matches!(self, Self::Focus | Self::Keep)
+    }
+}
+
+#[cfg(test)]
+mod tests;

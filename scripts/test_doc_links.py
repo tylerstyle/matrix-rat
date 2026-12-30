@@ -6,6 +6,9 @@ there, and it has the heading that the link names (stdlib only):
 
 The notes of a release are also read on the release's own page, where a relative link leads
 nowhere. So those of the next one, which lie in docs/ until it is out, have none.
+
+Where the pages for developers say "`name` in `file`", that file defines the name: somebody who
+follows such a line looks for it there.
 """
 
 from __future__ import annotations
@@ -23,6 +26,8 @@ ADDRESS = r"<?([^()\s<>]+(?:\([^()\s]*\)[^()\s]*)?)>?"
 LINK = re.compile(TEXT + r"\(\s*" + ADDRESS + r"(?:\s+\"[^\"]*\")?\s*\)")
 BLOCK = re.compile(r"^( {0,3})(```+|~~~+).*?^ {0,3}\2[`~]*[ \t]*$", flags=re.M | re.S)
 SCHEME = re.compile(r"[a-z][a-z0-9+.-]*:")
+NAMED = re.compile(r"`(?:\w+::)*(\w+)(?:\(\))?` in\s+`([\w./-]+\.(?:rs|mjs|js|py|sh))`")
+DEFINES = r"\b(?:fn|struct|enum|trait|type|const|static|mod|macro_rules!|function|class|def|let) +"
 
 
 def read(page: Path) -> str:
@@ -64,6 +69,20 @@ def broken(page: Path, text: str) -> list[str]:
     return wrong
 
 
+def not_there(text: str) -> list[str]:
+    """What of "`name` in `file`" is not so. The file is named from the root, or from the folder
+    of the sources that the page speaks of."""
+    wrong = []
+    for name, file in NAMED.findall(BLOCK.sub("", text)):
+        folders = ["", "engine/src", "engine/src/matrix", "web/src", "web/check"]
+        found = [ROOT / folder / file for folder in folders if (ROOT / folder / file).is_file()]
+        if not found:
+            wrong.append(f"{file}: no such file")
+        elif not any(re.search(rf"{DEFINES}{name}\b", read(place)) for place in found):
+            wrong.append(f"{name}: not in {file}")
+    return wrong
+
+
 def pages() -> list[Path]:
     git = ["git", "-C", str(ROOT), "ls-files", "*.md"]
     listed = subprocess.run(git, capture_output=True, text=True, check=False).stdout.split("\n")
@@ -88,6 +107,22 @@ class DocLinks(unittest.TestCase):
         notes = ROOT.glob("docs/RELEASE-NOTES-*.md")
         wrong = [f"{page.name}: {link}" for page in notes for link in links(read(page))]
         self.assertEqual(wrong, [], "write docs/PAGE.md as plain words, or the whole address")
+
+    def test_what_is_said_to_be_in_a_file_is_there(self):
+        found = [page for page in pages() if page.name == "AGENTS.md" or "developers" in page.parts]
+        # (These two tell what was, on a day, and not where it is now.)
+        found = [page for page in found if page.name not in ("REVIEW-LOG.md", "DECISIONS.md")]
+        self.assertGreater(sum(len(NAMED.findall(read(page))) for page in found), 30)
+        wrong = [f"{page.relative_to(ROOT)}: {what}" for page in found for what in not_there(read(page))]
+        self.assertEqual(wrong, [], "\n".join(wrong))
+
+    def test_a_name_that_is_elsewhere_is_found(self):
+        there = "`home` in `matrix/home.rs`, `Changes` in `identity.rs`, `App::in_thread` in\n`app/thread.rs`"
+        self.assertEqual(len(NAMED.findall(there)), 3)
+        self.assertEqual(not_there(there), [])
+        for text in ["`in_thread` in `matrix/mod.rs`", "`home` in `matrix/nowhere.rs`"]:
+            self.assertEqual(len(not_there(text)), 1, text)
+            self.assertEqual(not_there(f"```\n{text}\n```\n"), [], "an example is no claim")
 
     def test_a_broken_link_is_found(self):
         page = ROOT / "docs" / "README.md"

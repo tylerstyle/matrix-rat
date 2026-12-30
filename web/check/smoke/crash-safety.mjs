@@ -863,7 +863,7 @@ export async function browserCrashSafety() {
     // "Use here", stops Tab A cleanly, and exiting Tab B cleans up mr.tab_owner/mr.tab_bus.
     // With the locks gone, the tab's entry in mr.tab_owner takes their place: whether the page
     // may still write as that goes is told in smoke.gate. A full storage is one that takes no
-    // such entry until the page is frozen.
+    // such entry until the page is frozen. With smoke.fonts the page's fonts never come, and it waits.
     const hideLocksScript = `(() => {
       if (!location.protocol.startsWith("http")) return;
       Object.defineProperty(Navigator.prototype, "locks", { configurable: true, get: () => undefined });
@@ -876,6 +876,12 @@ export async function browserCrashSafety() {
         try { indexedDB.open("mr-check"); } catch (_) { may = false; }
         this.setItem("smoke.gate", may ? "open" : "shut");
       };
+      if (localStorage.getItem("smoke.fonts") !== null) {
+        FontFaceSet.prototype.load = () => {
+          window.__fontsHeld = true;
+          return new Promise(() => {});
+        };
+      }
       if (sessionStorage.getItem("smoke.full") === null) return;
       let full = true;
       document.addEventListener("freeze", () => { full = false; }, true);
@@ -940,6 +946,17 @@ export async function browserCrashSafety() {
         !!tabAStopped?.shown && tabBReady &&
         keysAfterExit.owner === null && keysAfterExit.bus === null && keysAfterExit.gate === "shut",
         `fallbackLogs=${fallbackLogsAfter - fallbackLogsBefore}, barNote=${tabAState.barNote}, owner=${tabAState.owner}, keysAfterExit=${JSON.stringify(keysAfterExit)}`);
+
+      // Left before the app runs, while the page still waits for its fonts.
+      await noLockA.eval("localStorage.setItem('smoke.fonts', '1')");
+      await noLockB.navigate(sessionUrl);
+      const entered = await until(() => noLockA.eval("localStorage.getItem('mr.tab_owner') !== null"), 15000);
+      const fontsHeld = await noLockB.eval("window.__fontsHeld === true");
+      const leftEarly = await exitOf(noLockB, noLockA);
+      await noLockA.eval("localStorage.removeItem('smoke.fonts')");
+      ok("browser-crash-safety: without Web Locks, a page left while its fonts still come takes its entry along",
+        entered && fontsHeld && leftEarly.owner === null && leftEarly.bus === null,
+        `entered=${entered}, fontsHeld=${fontsHeld}, entry ${leftEarly.took}: ${leftEarly.owner}`);
 
       // Tab A stopped as Tab B took over. One tap on its Reload takes the session back here,
       // too; loaded again without that tap, a tab asks.

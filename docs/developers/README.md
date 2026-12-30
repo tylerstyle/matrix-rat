@@ -69,7 +69,7 @@ leaves out `engine/src/` in front of the engine's files.
 | A new chat, Room info, inviting, room addresses | `manage.rs`, `manage/` |
 | Message text | `rich.rs`, `rich/` (received HTML), `format.rs` (typed Markdown), `highlight.rs` (code), `complete.rs` |
 | Pictures, sound, video | `images.rs`, `audio.rs`, `movie.rs`, `transcode.rs`; `matrix/media.rs` and `matrix/media/` for what is fetched; the picture viewer in `app/media/` |
-| The Matrix worker | `matrix/mod.rs` (the session's loop), and beside it `rooms.rs`, `manage.rs`, `verify.rs`, `search.rs`, `notify.rs` and others |
+| The Matrix worker | `matrix/protocol.rs` (what the app and the worker say to each other), `matrix/mod.rs` (the session's loop), and beside it `rooms.rs`, `manage.rs`, `verify.rs`, `search.rs`, `notify.rs` and others |
 | Logging in, and the session and its stores on the disk | `matrix/session.rs`, `matrix/session/` |
 | Agents and scripts | `agent/` (`serve`, `mcp`, `send`, `read`, `listen`) |
 | Settings, themes | `config.rs`, `theme.rs`; `themes/` and `contrib/themes/` at the root |

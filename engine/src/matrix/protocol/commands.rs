@@ -3,6 +3,8 @@
 //!
 //! `matrix/home.rs` says which part of the worker handles each command.
 
+#[cfg(doc)]
+use super::MatrixEvent;
 use super::Secret;
 use crate::format::Outgoing;
 #[cfg(not(target_family = "wasm"))]

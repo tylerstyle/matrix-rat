@@ -859,7 +859,7 @@ pub(super) async fn watch(
         let state = room.state();
         // The room list tells of a room that is gone, but not of a space deeper than
         // the list of spaces goes: the view is told here. A room left here is gone too,
-        // though a late answer can bring it back looking joined (see `super::left`).
+        // though a late answer can bring it back looking joined (see `crate::matrix::left`).
         if matches!(state, RoomState::Left | RoomState::Banned) || left.gone(&room) {
             let _ = events.send(MatrixEvent::Manage(ManageEvent::Gone {
                 room_id: room_id.clone(),
