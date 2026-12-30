@@ -939,7 +939,7 @@ fn every_question_about_a_room_asks_for_a_tap_on_a_phone() {
         (Knock, "Tap again to withdraw, Esc to keep waiting"),
     ] {
         let info = InfoPopup::new("!room:example.org", "Room", kind);
-        let tap = confirm_prompt(&info, &Confirm::Leave, true);
+        let tap = confirm_prompt(&info, &Confirm::Leave, None, true);
         assert_eq!(confirm_keys(&tap), leave);
         for confirm in [
             Confirm::Leave,
@@ -950,9 +950,9 @@ fn every_question_about_a_room_asks_for_a_tap_on_a_phone() {
             Confirm::RemoveFromSpace("!space:example.org".into()),
             Confirm::RemoveChild("!child:example.org".into()),
         ] {
-            let tap = confirm_prompt(&info, &confirm, true);
+            let tap = confirm_prompt(&info, &confirm, None, true);
             assert!(tap.starts_with("Tap again to "), "{tap}");
-            let key = confirm_prompt(&info, &confirm, false);
+            let key = confirm_prompt(&info, &confirm, None, false);
             let (name, rest) = key.split_once(' ').unwrap();
             assert!(matches!(name, "Enter" | "Del" | "Click"), "{key}");
             assert_eq!(tap, format!("Tap {rest}"));
@@ -961,9 +961,45 @@ fn every_question_about_a_room_asks_for_a_tap_on_a_phone() {
     let mut space = InfoPopup::new("!space:example.org", "Team", Room);
     space.space = true;
     assert_eq!(
-        confirm_prompt(&space, &Confirm::Leave, true),
+        confirm_prompt(&space, &Confirm::Leave, None, true),
         "Tap again to leave, Esc to stay · the rooms in it are not left"
     );
+}
+
+/// The keys as without it, then what is lost, and only then what else there is to know: in a
+/// room, a chat and a space. Nothing is lost with an invitation or a request to join.
+#[test]
+fn what_is_lost_with_a_room_comes_right_after_the_keys() {
+    use crate::model::RoomKind::{Invite, Knock, Person, Room};
+    let lost = Some("1 draft is lost");
+    for (kind, is_space, more) in [
+        (Room, false, "this device forgets the room"),
+        (Person, false, "this device forgets the room"),
+        (Room, true, "the rooms in it are not left"),
+    ] {
+        let mut info = InfoPopup::new("!room:example.org", "Room", kind);
+        info.space = is_space;
+        let keys = "Enter again to leave, Esc to stay";
+        for (older_rooms, older) in [(false, ""), (true, " · its older versions are left, too")] {
+            info.details = Some(RoomDetails {
+                older_rooms,
+                ..RoomDetails::default()
+            });
+            assert_eq!(
+                confirm_prompt(&info, &Confirm::Leave, lost, false),
+                format!("{keys} · 1 draft is lost{older} · {more}")
+            );
+            assert_eq!(
+                confirm_prompt(&info, &Confirm::Leave, None, false),
+                format!("{keys}{older} · {more}")
+            );
+        }
+    }
+    for kind in [Invite, Knock] {
+        let info = InfoPopup::new("!room:example.org", "Room", kind);
+        let words = confirm_prompt(&info, &Confirm::Leave, lost, false);
+        assert_eq!(words, confirm_prompt(&info, &Confirm::Leave, None, false));
+    }
 }
 
 #[test]

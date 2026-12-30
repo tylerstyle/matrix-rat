@@ -719,7 +719,7 @@ async fn what_cannot_be_a_draft_is_counted() {
     old.event(ROOM, MESSAGE, place).await;
     old.event(ROOM, "org.example.unknown", json!({})).await;
     // Before a logout: the three pictures, the poll, the sticker and the place are messages.
-    let queued = Queued::of(&old.store).await.unwrap();
+    let queued = Queued::of(&old.store, &Which::All).await.unwrap();
     assert_eq!(queued, Queued::Something(6));
 
     let client = session_in(&[ROOM]).await;
@@ -1072,7 +1072,7 @@ async fn a_logout_hears_of_all_drafts_with_what_waits() {
     let client = session_in(&[ROOM, OTHER]).await;
     let (store, listed) = (client.state_store(), Listed::default());
     assert_eq!(
-        Queued::of_session(&client, &listed).await,
+        Queued::of_session(&client, &listed, &Which::All).await,
         (Queued::Nothing, Vec::new())
     );
     let keeps = async |place: &Place, text: &str| {
@@ -1086,13 +1086,67 @@ async fn a_logout_hears_of_all_drafts_with_what_waits() {
     for place in [&thread, &room, &other] {
         keeps(place, "begun").await;
     }
-    let (queued, drafts) = Queued::of_session(&client, &listed).await;
+    let (queued, drafts) = Queued::of_session(&client, &listed, &Which::All).await;
     assert_eq!(queued, Queued::Nothing);
     assert_eq!(sorted(drafts), sorted(all.to_vec()));
     keeps(&room, "").await;
-    let (_, drafts) = Queued::of_session(&client, &listed).await;
+    let (_, drafts) = Queued::of_session(&client, &listed, &Which::All).await;
     assert_eq!(drafts.len(), 3);
     assert!(!drafts.contains(&room));
+}
+
+/// Before a room is left only what waits there counts, and its drafts: the room's own, though no
+/// list names it, that of a thread, and one that an earlier start brought back.
+#[tokio::test(flavor = "multi_thread")]
+async fn before_a_room_is_left_only_what_is_in_it_is_told() {
+    let (room, other) = (place(ROOM, None), place(OTHER, None));
+    let (thread, noted) = (place(ROOM, Some(ROOT)), place(ROOM, Some("$noted:x")));
+    let there = place(OTHER, Some(ROOT));
+    let client = session_in(&[ROOM, OTHER]).await;
+    let (store, listed) = (client.state_store(), Listed::default());
+    let note = Note {
+        places: vec![noted.clone(), place(OTHER, Some("$noted:x"))],
+        ..Note::default()
+    };
+    write_note(store, &note).await.unwrap();
+    for unlisted in [&room, &other, &noted] {
+        let written = write_in(store, unlisted, "begun".to_owned()).await;
+        written.unwrap();
+    }
+    for place in [&thread, &there] {
+        let kept = write_in(store, place, "begun".to_owned());
+        listed.with(store, place, kept).await.unwrap();
+    }
+    for (n, at) in [ROOM, OTHER, OTHER].into_iter().enumerate() {
+        let id = OwnedTransactionId::from(format!("waits{n}"));
+        let when = MilliSecondsSinceUnixEpoch(UInt::from(n as u32));
+        let (at, text) = (RoomId::parse(at).unwrap(), of(MESSAGE, written("it waits")));
+        let saved = store.save_send_queue_request(&at, id, when, text.into(), 0);
+        saved.await.unwrap();
+    }
+    let at = |rooms: &[&str]| {
+        let rooms = rooms.iter().map(|room| RoomId::parse(room).unwrap());
+        Which::These(rooms.collect())
+    };
+    let sorted = |mut places: Vec<Place>| {
+        places.sort();
+        places
+    };
+    for (rooms, messages, places) in [
+        (
+            &[ROOM][..],
+            1,
+            vec![room.clone(), thread.clone(), noted.clone()],
+        ),
+        (&[OTHER], 2, vec![other.clone(), there.clone()]),
+        (&[ROOM, OTHER], 3, vec![room, thread, noted, other, there]),
+    ] {
+        let (queued, drafts) = Queued::of_session(&client, &listed, &at(rooms)).await;
+        assert_eq!(queued, Queued::Something(messages), "{rooms:?}");
+        assert_eq!(sorted(drafts), sorted(places), "{rooms:?}");
+    }
+    let (queued, drafts) = Queued::of_session(&client, &listed, &at(&["!none:localhost"])).await;
+    assert_eq!((queued, drafts), (Queued::Nothing, Vec::new()));
 }
 
 /// As long as not every room was asked there may be more: that is not the answer that nothing

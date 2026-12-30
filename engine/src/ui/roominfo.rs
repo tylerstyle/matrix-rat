@@ -669,7 +669,12 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     // The row that asks stays where it was. A question is only open while it can be read:
     // where it cannot, the second press must not count.
     let prompt = match app.question() {
-        Some(About::Row(question)) if seen => Some(confirm_prompt(info, question, app.key_bar)),
+        Some(About::Row(question)) if seen => Some(confirm_prompt(
+            info,
+            question,
+            app.question_loses(),
+            app.key_bar,
+        )),
         _ => None,
     };
     let asked = prompt.as_ref().and_then(|prompt| {
@@ -996,14 +1001,19 @@ fn wrap_hint_with_more(text: &str, room: usize, more: &str, max_rows: usize) -> 
 }
 
 /// What `question` says. The keys come first, up to the `·`: a narrow window may cut the
-/// explanation, never them (see `confirm_keys`).
-pub(super) fn confirm_prompt(info: &InfoPopup, question: &Confirm, touch: bool) -> String {
+/// explanation, never them (see `confirm_keys`). `lost`: what a yes loses.
+pub(super) fn confirm_prompt(
+    info: &InfoPopup,
+    question: &Confirm,
+    lost: Option<&str>,
+    touch: bool,
+) -> String {
     let name = |user_id: &String| info.label(user_id);
     let key = if touch { "Tap" } else { "Del" };
     let enter = enter_or_tap(touch);
     let click = if touch { "Tap" } else { "Click" };
     match question {
-        Confirm::Leave => info.leave_confirm(touch),
+        Confirm::Leave => info.leave_confirm(lost, touch),
         Confirm::Remove(user_id) => format!(
             "{key} again to remove, Esc to keep · {} will be out of the room",
             name(user_id)

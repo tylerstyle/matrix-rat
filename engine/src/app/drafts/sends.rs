@@ -69,6 +69,11 @@ impl Drafts {
             .any(|hand| matches!(hand, Hand::Text(_) | Hand::Files(_)))
     }
 
+    /// Whether one of room `room_id` is, the caption of a big upload with them.
+    pub(in crate::app) fn texts_out_in(&self, room_id: &str) -> bool {
+        self.handed.values().any(|handed| handed.scope.0 == room_id)
+    }
+
     /// Whether what `hand` stands for is with the worker.
     pub(in crate::app) fn is_out(&self, hand: Hand) -> bool {
         self.handed.contains_key(&hand)

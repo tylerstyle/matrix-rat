@@ -1,6 +1,9 @@
 //! The same for what has no text: stickers, polls and votes; and for all kinds together.
 
+use matrix_sdk::ruma::RoomId;
+
 use super::*;
+use crate::matrix::waited::Which;
 use crate::picture_metadata::Metadata;
 use crate::upload::tests::bytes;
 
@@ -143,13 +146,19 @@ async fn a_sticker_a_poll_and_a_vote_that_were_not_sent_at_the_end_say_so() {
 async fn what_the_app_does_not_know_of_is_known_to_wait_until_it_is_queued() {
     for alone in [sticker(), poll(), vote()] {
         let mut stage = Stage::open().await;
-        assert!(!stage.timelines.alone_waits());
+        assert!(!stage.timelines.alone_waits(&Which::All));
         stage.timelines.lanes.hold_next(HELD);
         stage.timelines.handle_in_session(says("first")).await;
-        assert!(!stage.timelines.alone_waits(), "the app has its text");
+        assert!(
+            !stage.timelines.alone_waits(&Which::All),
+            "the app has its text"
+        );
         stage.timelines.handle_in_session(alone).await;
-        assert!(stage.timelines.alone_waits());
+        assert!(stage.timelines.alone_waits(&Which::All));
+        let only = |room: &str| Which::These(vec![RoomId::parse(room).unwrap()]);
+        assert!(stage.timelines.alone_waits(&only(ROOM)));
+        assert!(!stage.timelines.alone_waits(&only("!elsewhere:localhost")));
         stage.timelines.lanes.empty().await;
-        assert!(!stage.timelines.alone_waits());
+        assert!(!stage.timelines.alone_waits(&Which::All));
     }
 }

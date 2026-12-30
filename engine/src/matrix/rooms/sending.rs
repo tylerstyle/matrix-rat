@@ -26,6 +26,7 @@ use super::{NOT_IN_THIS_ROOM, Parked, Timelines, content_without_relation, is_jo
 use crate::format::Outgoing;
 use crate::logsafe;
 use crate::matrix::lanes::{Answer, Rest, Turn, Why};
+use crate::matrix::waited::Which;
 use crate::matrix::{MatrixEvent, STOPPED, SdkResult, threads, upload};
 use crate::model::ItemRef;
 
@@ -357,10 +358,10 @@ impl Timelines {
         .alone()
     }
 
-    /// Whether something waits for its turn that the app does not know of: a sticker, a poll, a
-    /// vote.
-    pub(in crate::matrix) fn alone_waits(&self) -> bool {
-        self.lanes.alone_waits()
+    /// Whether something waits for its turn in `which` rooms that the app does not know of: a
+    /// sticker, a poll, a vote.
+    pub(in crate::matrix) fn alone_waits(&self, which: &Which) -> bool {
+        self.lanes.alone_waits(|room| which.has(room))
     }
 }
 

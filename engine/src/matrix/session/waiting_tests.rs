@@ -2,6 +2,7 @@
 //! at a stand-in for a server with the sliding sync.
 
 mod drafts;
+mod leaving;
 mod old_token;
 mod on_a_server;
 
@@ -96,11 +97,14 @@ fn room(name: &str) -> Value {
 
 impl Stage {
     async fn new(name: &str) -> Self {
+        let rooms = json!({ ROOM: room("Waits"), OTHER: room("Other") });
+        Self::with_rooms(name, rooms).await
+    }
+
+    async fn with_rooms(name: &str, rooms: Value) -> Self {
         let turns = Arc::new(Turns::default());
         let now = turns.clone();
-        let sync = fake::syncing(|at| {
-            (at == 0).then(|| json!({ ROOM: room("Waits"), OTHER: room("Other") }))
-        });
+        let sync = fake::syncing(move |at| (at == 0).then(|| rooms.clone()));
         let answer = move |request: &fake::Request| {
             if now.away.load(Ordering::SeqCst) {
                 return Some(Reply::Cut);

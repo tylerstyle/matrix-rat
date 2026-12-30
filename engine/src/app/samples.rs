@@ -326,7 +326,7 @@ samples! {
     }];
     Queued => |asked| {
         let request = asked.last(|command| match command {
-            MatrixCmd::AskQueued { request } => Some(*request),
+            MatrixCmd::AskQueued { request, .. } => Some(*request),
             _ => None,
         });
         vec![MatrixEvent::Queued {

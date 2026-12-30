@@ -397,10 +397,12 @@ pub enum MatrixCmd {
     BigUpload(BigUploadCmd),
     /// The app has told the user what waited in earlier sessions ([`Waited`]).
     WaitedTold,
-    /// Whether something waits to be sent, before a logout; answered with
+    /// Whether something waits to be sent, before a logout, or before the room `room_id` is left:
+    /// then only there and in the older versions that are left with it. Answered with
     /// [`MatrixEvent::Queued`].
     AskQueued {
         request: u64,
+        room_id: Option<String>,
     },
     /// Load joined members (once per room open) for `@` completions.
     FetchMembers {

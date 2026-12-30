@@ -886,8 +886,9 @@ impl InfoPopup {
     }
 
     /// The question before leaving: the keys first, so that a narrow window cuts the
-    /// explanation and not them. `Self::confirm_keys` is the part that must fit.
-    pub fn leave_confirm(&self, touch: bool) -> String {
+    /// explanation and not them. `Self::confirm_keys` is the part that must fit. `lost`: what is
+    /// lost with the room, which comes next.
+    pub fn leave_confirm(&self, lost: Option<&str>, touch: bool) -> String {
         let again = enter_or_tap(touch);
         if self.invited() {
             return format!("{again} again to decline, Esc to keep it");
@@ -895,6 +896,7 @@ impl InfoPopup {
         if self.knocked() {
             return format!("{again} again to withdraw, Esc to keep waiting");
         }
+        let lost = lost.map_or_else(String::new, |lost| format!(" · {lost}"));
         // What else is left stands before what is good to know.
         let older = match &self.details {
             Some(details) if details.older_rooms => " · its older versions are left, too",
@@ -905,7 +907,7 @@ impl InfoPopup {
         } else {
             "this device forgets the room"
         };
-        format!("{again} again to leave, Esc to stay{older} · {more}")
+        format!("{again} again to leave, Esc to stay{lost}{older} · {more}")
     }
 
     /// The user opens or closes "Room settings". What stands below has other numbers then.

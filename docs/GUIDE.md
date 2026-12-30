@@ -278,8 +278,11 @@ tries at once.
 
 In a room you are not in any more nothing is sent, and matrix-rat says so when you try again, react or delete
 something there. If you were removed, or left the room in another app, what still waited goes out once you are in it
-again; what has a `✕` by then stays until you press `Enter` or `Del` on it. When you leave a room in matrix-rat,
-what waited there is gone.
+again; what has a `✕` by then stays until you press `Enter` or `Del` on it.
+
+When you leave a room in matrix-rat, what waited there is gone, and so are your drafts there. The same goes for
+the older versions of the room that you leave with it. The question before it says how many messages and drafts
+you lose.
 
 On a `✕`, press `Enter` to try again or `Del` to throw it away. `Del` puts the text of a message back into
 the message box, but not a file, a sticker, a poll or an edit. **Until you have dealt with it, what you

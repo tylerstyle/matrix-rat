@@ -254,10 +254,11 @@ async fn what_the_app_does_not_know_of_is_here_until_it_is_written() {
         let _ = ended.await;
     });
     begun.await.unwrap();
-    assert!(stage.lanes.alone_waits());
+    let waits_in = |asked: &str| stage.lanes.alone_waits(|room| room == asked);
+    assert!(stage.lanes.alone_waits(|_| true) && waits_in(HERE) && !waits_in(THERE));
     ends.send(()).unwrap();
     stage.lanes.empty().await;
-    assert!(!stage.lanes.alone_waits());
+    assert!(!stage.lanes.alone_waits(|_| true));
 }
 
 #[tokio::test]

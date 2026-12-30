@@ -8,30 +8,26 @@
 //!
 //! Each room is left by a request of its own, and nothing else is left with it.
 
-use std::collections::HashSet;
-
+use matrix_sdk::ruma::OwnedRoomId;
 use matrix_sdk::ruma::api::client::membership::leave_room;
 use matrix_sdk::ruma::api::error::ErrorKind;
-use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use matrix_sdk::{Room, RoomState};
 
 use super::{Failed, STEPS, failed};
 use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::left::LeftRooms;
 use crate::matrix::requests;
+use crate::replaced::back_from;
 use crate::rt;
 use crate::way_out::WayOut;
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
 
-/// The most older rooms that go along with one.
-const OLDER: usize = 100;
-
 /// The rooms that go along when `room` is left, the newest first.
-pub(super) fn older_rooms(room: &Room) -> Vec<Room> {
+pub(in crate::matrix) fn older_rooms(room: &Room) -> Vec<Room> {
     let client = room.client();
-    let older = back_from(room.room_id(), |newer| {
+    let older = back_from(&room.room_id().to_owned(), |newer| {
         replaced_by_it(&client.get_room(newer)?)
     });
     let older = older.iter().filter_map(|older| client.get_room(older));
@@ -47,21 +43,6 @@ fn replaced_by_it(newer: &Room) -> Option<OwnedRoomId> {
         .iter()
         .all(|room| room.state() == RoomState::Joined);
     (in_both && goes_on_in == newer.room_id()).then(|| older.room_id().to_owned())
-}
-
-/// Goes back from the room `newest` to the one `before` it, and so on: to each room once, and
-/// not to more than [`OLDER`].
-fn back_from(newest: &RoomId, before: impl Fn(&RoomId) -> Option<OwnedRoomId>) -> Vec<OwnedRoomId> {
-    let mut seen = HashSet::from([newest.to_owned()]);
-    let mut older: Vec<OwnedRoomId> = Vec::new();
-    while older.len() < OLDER {
-        let at = older.last().map_or(newest, |last| last);
-        match before(at) {
-            Some(next) if seen.insert(next.clone()) => older.push(next),
-            Some(_) | None => break,
-        }
-    }
-    older
 }
 
 /// What leaving a room needs of the session.

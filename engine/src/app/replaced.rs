@@ -138,7 +138,7 @@ impl App {
     /// be dropped, with no way to try it again), or a change of a message there, on its way
     /// or kept as it was not sent. An old room stays listed until it is sent or discarded,
     /// so that nothing is lost.
-    fn outgoing_for(&self, room_id: &str) -> bool {
+    pub(super) fn outgoing_for(&self, room_id: &str) -> bool {
         self.recording_in(room_id)
             || self.attach.outgoing_in(room_id)
             || self.big_uploads.in_room(room_id)
@@ -192,6 +192,22 @@ impl App {
         self.apply_rooms(last);
         self.replaced.shown = None;
         self.rooms.iter().position(|room| room.id == id)
+    }
+
+    /// The older versions that go along when the user leaves room `room_id`, the newest first, by
+    /// the same rule as the worker's (`matrix::manage::leaving`): the user is in both rooms, and
+    /// each names the other. (The last list is kept where there are any.)
+    pub(super) fn older_versions(&self, room_id: &str) -> Vec<String> {
+        let last = &self.replaced.last;
+        let find = |id: &String| {
+            let mut all = last.iter().filter(|summary| joined(summary.category));
+            all.find(|summary| summary.id == *id)
+        };
+        crate::replaced::back_from(&room_id.to_owned(), |newer| {
+            let older = find(newer)?.lineage.predecessor.as_ref()?;
+            let goes_on_in = find(older)?.lineage.successor.as_ref()?;
+            (goes_on_in == newer).then(|| older.clone())
+        })
     }
 
     /// `room_id`, or the room its chain of replaced rooms that we are in ends with: the
@@ -753,6 +769,10 @@ mod tests {
         app.on_matrix(MatrixEvent::Rooms(chain()));
         open(&mut app, THIRD);
         assert_eq!(listed(&app), [THIRD]);
+        // Whoever leaves one of them leaves those before it, too.
+        assert_eq!(app.older_versions(THIRD), [SECOND, FIRST]);
+        assert_eq!(app.older_versions(SECOND), [FIRST]);
+        assert!(app.older_versions(FIRST).is_empty());
         app.perform(Action::GoToOldRoom);
         assert_eq!(app.room().map(|room| room.id.as_str()), Some(SECOND));
         assert_eq!(listed(&app), [SECOND, THIRD]);
@@ -766,6 +786,36 @@ mod tests {
         app.perform(Action::GoToNewRoom);
         assert_eq!(app.room().map(|room| room.id.as_str()), Some(THIRD));
         assert_eq!(listed(&app), [THIRD]);
+    }
+
+    /// Only what both rooms say counts, and only of rooms the user is in, as at the worker.
+    #[test]
+    fn an_older_room_goes_along_only_if_both_name_each_other() {
+        let goes = |old: RoomSummary, new: RoomSummary| {
+            let (mut app, _commands) = connected();
+            // (With another room that was replaced: else no list is kept.)
+            let other = RoomSummary {
+                lineage: Lineage {
+                    tombstoned: true,
+                    successor: Some(NEW.into()),
+                    ..Lineage::default()
+                },
+                ..summary(OTHER, "Other", RoomCategory::Room)
+            };
+            app.on_matrix(MatrixEvent::Rooms(vec![other, old, new]));
+            app.older_versions(NEW)
+        };
+        let new = || new_room(RoomCategory::Room);
+        assert_eq!(goes(old_room(), new()), [OLD]);
+        let none: [&str; 0] = [];
+        let invited = RoomSummary {
+            category: RoomCategory::Invite,
+            ..old_room()
+        };
+        assert_eq!(goes(invited, new()), none);
+        assert_eq!(goes(summary(OLD, "Old", RoomCategory::Room), new()), none);
+        let unrelated = summary(NEW, "New", RoomCategory::Room);
+        assert_eq!(goes(old_room(), unrelated), none);
     }
 
     #[test]

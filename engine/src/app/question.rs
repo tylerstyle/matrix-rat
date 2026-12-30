@@ -461,9 +461,15 @@ impl App {
         let losses = match self.question() {
             Some(About::Logout) => self.logout_losses(),
             Some(About::LogoutAtLogin) => self.losses_at_login(),
+            Some(About::Row(Confirm::Leave)) => self.leaving_loses(),
             _ => return,
         };
         self.asking.loses(losses);
+    }
+
+    /// What the open question says is lost by a yes, where it says it in the middle of its words.
+    pub(crate) fn question_loses(&self) -> Option<&str> {
+        self.asking.open.as_ref()?.losses.as_deref()
     }
 
     /// For what draws the question: see [`Asking::is_shown`].
