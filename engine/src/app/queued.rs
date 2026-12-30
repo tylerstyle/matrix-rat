@@ -225,9 +225,9 @@ impl App {
         }
     }
 
-    /// In how many of these `rooms` and of their threads something is written and not sent: what the app has there
-    /// counts, and elsewhere what the worker said. So a draft that is only being stored is no
-    /// news to anybody who reads the question.
+    /// In how many of these `rooms` and of their threads something is written and not sent: what the
+    /// app has there counts, and elsewhere what the worker said. So a draft that is only being
+    /// stored is no news to anybody who reads the question.
     fn drafts_unsent(&self, rooms: &Rooms) -> usize {
         if self.is_demo() {
             return 0;
