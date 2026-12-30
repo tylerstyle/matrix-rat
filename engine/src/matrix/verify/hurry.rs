@@ -24,8 +24,10 @@ use crate::time::Instant;
 /// A message that cannot be decrypted counts as new if it was sent this recently.
 /// Anything older is history (a room being loaded, a backlog after a pause): its key
 /// request may wait the 30 seconds. The time is the sender's server's, so the window
-/// reaches as far ahead as back ([`within`](super::within)): a message stamped up to two minutes
+/// reaches as far ahead as back ([`within`]): a message stamped up to two minutes
 /// into the future by a clock that runs fast still counts as new.
+///
+/// [`within`]: super::incoming::within
 pub(super) const UTD_FRESH_MS: u64 = 2 * 60 * 1000;
 /// Nothing is hurried until the first sync of the session has been through for this
 /// long: what arrives until then is the backlog.

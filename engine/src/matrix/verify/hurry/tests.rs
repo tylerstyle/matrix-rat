@@ -9,7 +9,7 @@ use super::{
     KeyRequestWakes, UTD_FRESH_MS, WAKE_BURST, WAKE_EVERY, WAKE_SESSIONS, WAKE_SETTLE,
     megolm_session, send_queued,
 };
-use crate::matrix::verify::within;
+use crate::matrix::verify::incoming::within;
 use crate::time::Instant;
 
 #[test]
