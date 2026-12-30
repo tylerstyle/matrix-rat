@@ -8,7 +8,7 @@ use ratatui::style::Modifier;
 use super::field::Field;
 use super::form::{Form, News, Part, draw_form};
 use super::hit::{HitId, InputTarget};
-use super::pills::Pill;
+use super::pills::{Pill, in_one_row};
 use super::text_popup::room_for_text;
 use crate::app::App;
 use crate::modal::{ReasonConfirmKind, ReasonConfirmPopup};
@@ -24,21 +24,28 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reas
         about,
         go,
     } = words(&form.kind);
+    let room = room_for_text(area, WIDTH);
     // One line of it, however long the message is.
-    let about = truncate(&sanitize_line(&about), room_for_text(area, WIDTH).into());
+    let about = truncate(&sanitize_line(&about), room.into());
     let plain = app.theme.style(Role::Text);
     let reason = Field::new("Reason", &mut form.reason, InputTarget::ReasonConfirm)
         .focused(form.focus == ReasonConfirmPopup::REASON)
         .hint("(optional)");
-    let button = |label, slot| {
-        let hit = HitId::ReasonConfirmBtn(slot == ReasonConfirmPopup::CONFIRM);
-        Pill::with_focus(label, hit, form.focus == slot)
-    };
-    let mut confirm = button(go, ReasonConfirmPopup::CONFIRM);
-    if !confirm.focused {
-        confirm.role = Role::Error;
-    }
-    let cancel = button(" [Cancel] ", ReasonConfirmPopup::CANCEL);
+    // In one row also on a narrow screen: a second one takes the place of whom it is about.
+    let wide = format!(" {go} ");
+    let ways = [(&*wide, " [Cancel] "), (go, "[Cancel]"), (go, "[Back]")];
+    let slots = [ReasonConfirmPopup::CONFIRM, ReasonConfirmPopup::CANCEL];
+    let ways = ways.map(|(go, not)| slots.into_iter().zip([go, not]).collect());
+    let buttons = in_one_row(ways, room).into_iter().map(|(slot, label)| {
+        let does_it = slot == ReasonConfirmPopup::CONFIRM;
+        let hit = HitId::ReasonConfirmBtn(does_it);
+        let mut button = Pill::with_focus(label, hit, form.focus == slot);
+        if does_it && !button.focused {
+            button.role = Role::Error;
+        }
+        button
+    });
+    let buttons = buttons.collect();
     let parts = vec![
         // Two groups: whom or what it is about is in sight also where the question is cut.
         Part::Words(vec![(
@@ -53,7 +60,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reas
             role: Role::Error,
             kept: 4,
         }),
-        Part::Buttons(vec![confirm, cancel]),
+        Part::Buttons(buttons),
     ];
     let form = Form {
         width: WIDTH,
@@ -88,7 +95,7 @@ fn words(kind: &ReasonConfirmKind) -> Words {
             } else {
                 format!("{sender_name}: {preview}")
             },
-            go: " [Delete] ",
+            go: "[Delete]",
         },
         ReasonConfirmKind::Ban {
             user_id, user_name, ..
@@ -96,7 +103,7 @@ fn words(kind: &ReasonConfirmKind) -> Words {
             title: " Ban user ",
             question: "Ban this user from the room?",
             about: user(user_id, user_name),
-            go: " [Ban] ",
+            go: "[Ban]",
         },
         ReasonConfirmKind::Kick {
             user_id, user_name, ..
@@ -104,7 +111,7 @@ fn words(kind: &ReasonConfirmKind) -> Words {
             title: " Remove from room ",
             question: "Remove this member from the room?",
             about: user(user_id, user_name),
-            go: " [Remove] ",
+            go: "[Remove]",
         },
         ReasonConfirmKind::Unban {
             user_id, user_name, ..
@@ -112,7 +119,7 @@ fn words(kind: &ReasonConfirmKind) -> Words {
             title: " Unban user ",
             question: "Let this user back into the room?",
             about: user(user_id, user_name),
-            go: " [Unban] ",
+            go: "[Unban]",
         },
     }
 }
