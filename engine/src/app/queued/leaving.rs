@@ -20,10 +20,14 @@ impl App {
         Some(Rooms::These(rooms))
     }
 
-    /// As Room info opens, so that the answer is there before anybody asks to leave.
+    /// As Room info opens, and as the user comes to be in its room, so that the answer is there
+    /// before anybody asks to leave.
     pub(in crate::app) fn ask_what_leaving_loses(&mut self) {
-        if let Some(rooms) = self.rooms_to_leave() {
-            self.ask_queued_anew(rooms.asked());
+        match self.rooms_to_leave() {
+            Some(rooms) => self.ask_queued_anew(rooms.asked()),
+            // (The user may have been in that room a moment ago. What was said of it then does not
+            // hold once they are in it again.)
+            None => self.nothing_was_said(None),
         }
     }
 
@@ -42,13 +46,13 @@ impl App {
             false => format!("{all} not sent yet {is} lost"),
         })
     }
-}
-
-#[cfg(test)]
-mod tests;
 
     /// The same in few words, for a window with little room.
     pub(crate) fn leaving_loses_in_short(&self) -> Option<String> {
         let waits = self.not_sent_in(&self.rooms_to_leave()?);
         waits.in_short().map(|all| format!("lost: {all}"))
     }
+}
+
+#[cfg(test)]
+mod tests;

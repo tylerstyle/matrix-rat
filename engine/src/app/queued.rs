@@ -139,11 +139,17 @@ impl App {
     /// As the settings open, or Room info of `room`. What was said when they were open last may be
     /// long ago, and something may wait since: until the answer is there, nobody knows.
     pub(super) fn ask_queued_anew(&mut self, room: Option<String>) {
+        self.nothing_was_said(room);
+        self.ask_queued();
+    }
+
+    /// Nobody has said anything yet of `room`, or of all of them, and what was asked before is not
+    /// waited for any more.
+    fn nothing_was_said(&mut self, room: Option<String>) {
         self.queued.room = room;
         self.queued.said = Queued::Unknown;
         self.queued.drafts.clear();
         self.queued.request = None;
-        self.ask_queued();
     }
 
     /// While they are open nothing new is written. Until the answer is there, the one before
@@ -611,12 +617,6 @@ mod tests {
         }
     }
 
-    /// At the login screen as well: what was begun or deleted just as the session ended is
-    /// counted so, whatever its store has heard of that.
-    #[test]
-    fn the_logout_of_the_login_form_counts_the_drafts_as_they_were_last() {
-        let (mut app, _commands) = connected();
-        let ids: Vec<String> = app.rooms.iter().map(|room| room.id.clone()).collect();
     /// The store keeps a text that is with the worker as the draft of its conversation until the
     /// send queue has it. It counts as a message, and not as a draft beside that, also where the
     /// app was not told yet what the store had there before.
@@ -641,6 +641,12 @@ mod tests {
         }
     }
 
+    /// At the login screen as well: what was begun or deleted just as the session ended is
+    /// counted so, whatever its store has heard of that.
+    #[test]
+    fn the_logout_of_the_login_form_counts_the_drafts_as_they_were_last() {
+        let (mut app, _commands) = connected();
+        let ids: Vec<String> = app.rooms.iter().map(|room| room.id.clone()).collect();
         let is_told = |app: &mut App, room: usize, text: &str| {
             app.perform(Action::OpenRoom(room));
             app.on_matrix(MatrixEvent::Draft {
