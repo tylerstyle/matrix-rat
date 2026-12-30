@@ -70,6 +70,32 @@ fn logging_out_gives_a_recording_up_and_removes_the_notes_that_wait() {
     assert!(!late.exists());
 }
 
+/// It is given up only after a question that names it: while it is recorded and while it waits,
+/// in the open chat and in another.
+#[test]
+fn the_question_before_a_logout_names_a_voice_message_that_is_not_sent() {
+    let dir = Bin::new("logout-asks", &[]);
+    let mut app = offered();
+    assert_eq!(app.logout_losses(), None);
+    let origin = app.active;
+    app.perform(Action::RecordVoice);
+    let _request = recording(&mut app);
+    let mut said = vec![("recorded here", app.logout_losses())];
+    app.open_room(origin + 1);
+    said.push(("being saved, for another chat", app.logout_losses()));
+    done(&mut app, &dir, 3);
+    said.push(("waits in another chat", app.logout_losses()));
+    app.open_room(origin);
+    said.push(("waits here", app.logout_losses()));
+    let words = "1 voice message is not sent yet: logging out drops it.";
+    let silent = said
+        .iter()
+        .filter(|(_, said)| said.as_deref() != Some(words));
+    assert_eq!(silent.collect::<Vec<_>>(), Vec::<&(&str, _)>::new());
+    let short = app.logout_losses_in_short();
+    assert_eq!(short.as_deref(), Some("Lost: 1 unsent voice message"));
+}
+
 /// Quitting throws away a voice message recorded here and not sent (its file
 /// goes at the next start), and one being recorded: the first Quit says so and
 /// waits, a second one within a few seconds goes ahead. Before, Quit left at once.

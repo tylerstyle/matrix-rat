@@ -500,7 +500,11 @@ impl App {
                 if info.details.is_none() {
                     info.name = name;
                 }
+                let was_pending = info.pending();
                 info.set_kind(kind);
+                if was_pending && !info.pending() {
+                    self.ask_what_leaving_loses();
+                }
             }
             (Some(_), _) => {}
             // Our own leaving closes the view when its answer is there.

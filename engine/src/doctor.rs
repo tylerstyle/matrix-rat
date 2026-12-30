@@ -24,6 +24,7 @@ use crate::keymap::{Context, Keymap};
 use crate::matrix::{SecretStoreMode, Security};
 use crate::notify::NotifyMode;
 use crate::platform::Platform;
+use crate::text::join_and;
 
 #[cfg(not(target_family = "wasm"))]
 pub use here::command_line;
@@ -1106,15 +1107,6 @@ fn desktop(facts: &Facts) -> Section {
 /// `1 item`, `12 items`.
 fn count_word(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
-}
-
-/// `state`, `state and crypto`, `state, crypto and event cache`.
-fn join_and(names: &[&str]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => (*one).to_owned(),
-        [init @ .., last] => format!("{} and {last}", init.join(", ")),
-    }
 }
 
 /// A line of the "Caches" section for a size the store may not report: never a zero that

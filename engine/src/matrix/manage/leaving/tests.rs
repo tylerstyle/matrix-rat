@@ -5,12 +5,12 @@ use matrix_sdk::RoomState;
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use serde_json::{Value, json};
 
-use super::{OLDER, back_from};
 use crate::matrix::direct::Door;
 use crate::matrix::left::LeftRooms;
 use crate::matrix::manage::tests::{commands, next_manage, told, unanswered};
 use crate::matrix::manage::{ManageCmd, ManageEvent, head};
 use crate::matrix::spaces::fake::{self, Reply};
+use crate::replaced::{OLDER, back_from};
 use crate::way_out::WayOut;
 
 mod server;
@@ -361,8 +361,8 @@ fn the_way_back_goes_to_each_room_once_and_not_on_for_ever() {
         (OLDER + 3, None, OLDER),
     ] {
         // (Each is asked about by its name alone.)
-        let before = |room: &RoomId| {
-            let at = (0..rooms).find(|&n| name(n) == room).unwrap();
+        let before = |room: &OwnedRoomId| {
+            let at = (0..rooms).find(|&n| name(n) == *room).unwrap();
             (at + 1 < rooms)
                 .then_some(at + 1)
                 .or(oldest_after)

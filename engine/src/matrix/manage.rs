@@ -33,6 +33,7 @@ pub use details::{
     MemberRole, NotifyLevel, PermissionsEdit, RoomDetails, RoomHistory, RoomImagePackInfo,
     RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, RoomRetention,
 };
+pub(super) use leaving::older_rooms;
 use matrix_sdk::notification_settings::NotificationSettings;
 use matrix_sdk::ruma::api::error::{ErrorBody, ErrorKind};
 use matrix_sdk::ruma::{Int, OwnedUserId, RoomId, UserId};

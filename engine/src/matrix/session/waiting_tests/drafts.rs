@@ -40,7 +40,7 @@ fn all_three() -> Vec<(Place, String)> {
 
 /// Alice has begun a message in each of the two rooms and in a thread, and starts the app again,
 /// which opens the second room.
-async fn has_begun_three(name: &str) -> (Stage, Person) {
+pub(super) async fn has_begun_three(name: &str) -> (Stage, Person) {
     let stage = Stage::new(name).await;
     let mut alice = Person::starts(&stage.root);
     alice.logs_in(&stage.server).await;

@@ -1,6 +1,8 @@
-//! Whether something still waits to be sent, and how many drafts there are, for the question
-//! before a logout, which deletes the send queue and the drafts with the rest. The app sees the
-//! open room; what waits in the others, also since before the start, the worker has to say.
+//! Whether something still waits to be sent, and how many drafts there are, for the questions
+//! before a logout, which deletes the send queue and the drafts with the rest, and before a room is
+//! left, which deletes those of that room ([`leaving`]). The app sees the open room, and has what
+//! waits in the message boxes; what waits in the other rooms, also since before the start, the
+//! worker has to say. How the questions put it: [`words`].
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -8,9 +10,15 @@ use std::time::Duration;
 use super::App;
 use super::attach::Scope;
 use super::question::About;
+use crate::manage::Confirm;
 use crate::matrix::{MatrixCmd, Queued};
 use crate::model::{Message, Room, SendState};
 use crate::time::Instant;
+
+mod leaving;
+mod words;
+
+use words::Waits;
 
 /// While the question stands it is asked again this long after the last time: what waited may be
 /// sent meanwhile.
@@ -18,9 +26,36 @@ const AGAIN: Duration = Duration::from_secs(1);
 /// And so long after one that got no answer: a worker that starts its session anew gives none.
 const UNANSWERED: Duration = Duration::from_secs(5);
 
+/// The rooms whose messages and drafts a question is about.
+enum Rooms {
+    /// All: a logout.
+    All,
+    /// Those that are left together, first the one that the user leaves.
+    These(Vec<String>),
+}
+
+impl Rooms {
+    fn has(&self, room_id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::These(rooms) => rooms.iter().any(|room| room == room_id),
+        }
+    }
+
+    /// The room that the worker is asked about. It finds the others itself.
+    fn asked(&self) -> Option<String> {
+        match self {
+            Self::All => None,
+            Self::These(rooms) => rooms.first().cloned(),
+        }
+    }
+}
+
 /// What the worker said last, and what it was asked since.
 #[derive(Default, PartialEq)]
 pub(crate) struct Seen {
+    /// The room it was asked about, which is to be left; else it is all rooms.
+    room: Option<String>,
     said: Queued,
     /// The rooms and threads that have a draft in the store.
     drafts: HashSet<Scope>,
@@ -31,10 +66,11 @@ pub(crate) struct Seen {
     asked_at: Option<Instant>,
 }
 
-/// Hand-written: neither where there are drafts nor how many.
+/// Hand-written: neither which room it is about, nor where there are drafts or how many.
 impl std::fmt::Debug for Seen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Seen")
+            .field("of_one_room", &self.room.is_some())
             .field("said", &self.said)
             .field("asked", &self.request.is_some())
             .finish_non_exhaustive()
@@ -50,6 +86,11 @@ impl Seen {
 
 #[cfg(test)]
 impl App {
+    /// The number that the worker was asked with last, until it has answered.
+    pub(crate) fn queued_request(&self) -> Option<u64> {
+        self.queued.request
+    }
+
     /// All that the question before a logout is made of, for a test that finds it wrong.
     pub(crate) fn unsent_in_parts(&self) -> String {
         let said = match self.queued.said {
@@ -80,6 +121,11 @@ impl App {
 }
 
 impl Seen {
+    /// Itself, if it is about `rooms`. What was said of others does not count for them.
+    fn of(&self, rooms: &Rooms) -> Option<&Self> {
+        (self.room == rooms.asked()).then_some(self)
+    }
+
     /// The worker has written that draft, or its deletion, since it said where there are any.
     pub(super) fn draft_is_kept(&mut self, scope: Scope, is_one: bool) {
         match is_one {
@@ -90,11 +136,13 @@ impl Seen {
 }
 
 impl App {
-    /// As the settings open. What was said when they were open last may be long ago, and
-    /// something may wait since: until the answer is there, nobody knows.
-    pub(super) fn ask_queued_anew(&mut self) {
+    /// As the settings open, or Room info of `room`. What was said when they were open last may be
+    /// long ago, and something may wait since: until the answer is there, nobody knows.
+    pub(super) fn ask_queued_anew(&mut self, room: Option<String>) {
+        self.queued.room = room;
         self.queued.said = Queued::Unknown;
         self.queued.drafts.clear();
+        self.queued.request = None;
         self.ask_queued();
     }
 
@@ -108,7 +156,8 @@ impl App {
         self.devices.next_request = request;
         self.queued.request = Some(request);
         self.queued.asked_at = Some(Instant::now());
-        self.send_matrix(MatrixCmd::AskQueued { request });
+        let room_id = self.queued.room.clone();
+        self.send_matrix(MatrixCmd::AskQueued { request, room_id });
     }
 
     /// The session of `user_id` has ended, and the login form says what its logout loses.
@@ -124,6 +173,9 @@ impl App {
 
     /// Without a request it is of the session that waits for a login again.
     pub(super) fn on_queued(&mut self, request: Option<u64>, queued: Queued, drafts: Vec<Scope>) {
+        if request.is_none() {
+            self.queued.room = None;
+        }
         if request.is_none() || request == self.queued.request {
             self.queued.said = queued;
             self.queued.drafts = drafts.into_iter().collect();
@@ -131,68 +183,65 @@ impl App {
         }
     }
 
+    /// The rooms that the question which stands is about, if it says what is lost there.
+    fn rooms_in_question(&self) -> Option<Rooms> {
+        match self.question() {
+            Some(About::Logout) => Some(Rooms::All),
+            Some(About::Row(Confirm::Leave)) => self.rooms_to_leave(),
+            _ => None,
+        }
+    }
+
     pub(super) fn queued_tick(&mut self) {
+        let Some(rooms) = self.rooms_in_question() else {
+            return;
+        };
+        if self.queued.of(&rooms).is_none() {
+            // (An invitation was accepted while its Room info was open.)
+            return self.ask_queued_anew(rooms.asked());
+        }
         let pause = match self.queued.request {
             Some(_) => UNANSWERED,
             None => AGAIN,
         };
         let long_ago = |at: Instant| at.elapsed() >= pause;
-        if self.question() == Some(&About::Logout) && self.queued.asked_at.is_none_or(long_ago) {
+        if self.queued.asked_at.is_none_or(long_ago) {
             self.ask_queued();
         }
     }
 
-    /// What waits to be sent and what is only begun, for the beginning of a sentence, and how
-    /// the sentence goes on about it. (Where nobody knows, it does not say that nothing does.)
-    pub(super) fn unsent_words(&self) -> Option<(String, &'static str)> {
-        let drafts = self.drafts_words();
-        let one_draft = self.drafts_unsent() == 1;
-        let (messages, one) = match self.unsent() {
-            Queued::Nothing => {
-                let (is, it) = if one_draft {
-                    ("is", "it")
-                } else {
-                    ("are", "them")
-                };
-                return Some((format!("{} {is} not sent yet", drafts?), it));
-            }
-            Queued::Unknown => {
-                let words = match drafts {
-                    Some(drafts) => format!("{drafts} and maybe some messages are not sent yet"),
-                    None => "Some messages may not be sent yet".to_owned(),
-                };
-                return Some((words, "them"));
-            }
-            Queued::Something(0) => ("Some messages".to_owned(), false),
-            Queued::Something(1) => ("1 message".to_owned(), true),
-            Queued::Something(n) => (format!("{n} messages"), false),
+    /// What is not sent in `rooms`.
+    fn not_sent_in(&self, rooms: &Rooms) -> Waits {
+        let boxes = self.attach.pending.iter();
+        let boxes = boxes.filter(|((room, _), _)| rooms.has(room));
+        let waiting = || boxes.clone().flat_map(|(_, files)| files);
+        let recorded = waiting().filter(|file| self.attach.voice(file).is_some());
+        let recorded = recorded.count();
+        // (Of the files that are only being read nobody knows yet for which room they are.)
+        let (records, read) = match rooms {
+            Rooms::All => (self.recording().is_some(), self.reading_files()),
+            Rooms::These(rooms) => (rooms.iter().any(|room| self.recording_in(room)), 0),
         };
-        Some(match drafts {
-            Some(drafts) => (format!("{messages} and {drafts} are not sent yet"), "them"),
-            None if one => (format!("{messages} is not sent yet"), "it"),
-            None => (format!("{messages} are not sent yet"), "them"),
-        })
-    }
-
-    /// How many drafts there are, if any.
-    fn drafts_words(&self) -> Option<String> {
-        match self.drafts_unsent() {
-            0 => None,
-            1 => Some("1 draft".to_owned()),
-            n => Some(format!("{n} drafts")),
+        Waits {
+            messages: self.unsent_in(rooms),
+            voice: recorded + usize::from(records),
+            files: waiting().count() - recorded + read,
+            drafts: self.drafts_unsent(rooms),
         }
     }
 
-    /// In how many rooms and threads something is written and not sent: what the app has there
-    /// counts, and elsewhere what the worker said. So a draft that is only being stored is no
-    /// news to anybody who reads the question.
-    fn drafts_unsent(&self) -> usize {
+    /// In how many of these `rooms` and of their threads something is written and not sent: what the
+    /// app has there counts, and elsewhere what the worker said. So a draft that is only being
+    /// stored is no news to anybody who reads the question.
+    fn drafts_unsent(&self, rooms: &Rooms) -> usize {
         if self.is_demo() {
             return 0;
         }
         let here = self.drafts_here(self.whose_login_ended());
-        let mut all: HashSet<&Scope> = self.queued.drafts.iter().collect();
-        for (scope, is_one) in &here {
+        let here = here.iter().filter(|((room, _), _)| rooms.has(room));
+        let said = self.queued.of(rooms).into_iter();
+        let mut all: HashSet<&Scope> = said.flat_map(|said| &said.drafts).collect();
+        for (scope, is_one) in here {
             match is_one {
                 true => all.insert(scope),
                 false => all.remove(scope),
@@ -201,57 +250,61 @@ impl App {
         all.len()
     }
 
-    /// The same, in few words. (With drafts in fewer still: where these stand there is room for
-    /// two lines, on a phone with its keyboard open.)
-    pub(super) fn unsent_in_short(&self) -> Option<String> {
-        if let Some(drafts) = self.drafts_words() {
-            return Some(match self.unsent() {
-                Queued::Nothing => drafts,
-                Queued::Unknown => format!("{drafts}, maybe more"),
-                Queued::Something(0) => format!("some unsent, {drafts}"),
-                Queued::Something(n) => format!("{n} unsent, {drafts}"),
-            });
-        }
-        Some(match self.unsent() {
-            Queued::Nothing => return None,
-            Queued::Unknown => "maybe unsent messages".to_owned(),
-            Queued::Something(0) => "unsent messages".to_owned(),
-            Queued::Something(1) => "1 unsent message".to_owned(),
-            Queued::Something(n) => format!("{n} unsent messages"),
-        })
+    /// What waits to be sent, changes to messages and files on their way with it: as the
+    /// worker said, and what the app knows since. (Not what waits in the message box.)
+    #[cfg(test)]
+    pub(super) fn unsent(&self) -> Queued {
+        self.unsent_in(&Rooms::All)
     }
 
-    /// What waits to be sent, changes to messages and files on their way with it: as the
-    /// worker said, and what the app knows since.
-    pub(super) fn unsent(&self) -> Queued {
+    /// The messages that wait to be sent in `rooms`, changes to them and files on their way with
+    /// them: as the worker said, and what the app knows since.
+    fn unsent_in(&self, rooms: &Rooms) -> Queued {
         let waiting = |messages: &[Message]| {
             let mut all = messages.iter();
             all.any(|one| one.state == SendState::Sending || one.failed_any())
         };
         let open = self.open_room_id();
-        let mut rooms = self.rooms.iter();
-        let is_open = |room: &&Room| Some(room.id.as_str()) == open;
+        let mut asked = self.rooms.iter().filter(|room| rooms.has(&room.id));
+        let is_open = |room: &Room| Some(room.id.as_str()) == open;
         // A room whose thread is open keeps its own messages beside the thread's.
         let in_room = self.threads.open.as_ref();
+        let in_room = in_room.filter(|_| open.is_some_and(|open| rooms.has(open)));
         let here = in_room.is_some_and(|view| waiting(view.room_messages()))
-            || rooms
-                .find(is_open)
-                .is_some_and(|room| waiting(&room.messages));
+            || asked
+                .clone()
+                .any(|room| is_open(room) && waiting(&room.messages));
         let said = match self.is_demo() {
             true => Queued::Nothing,
-            false => self.queued.said,
+            false => self
+                .queued
+                .of(rooms)
+                .map(|said| said.said)
+                .unwrap_or_default(),
         };
         match said {
             // Not in the queue yet, and in no number. (Nor a change that comes back into the
             // message box.)
-            _ if self.sends_out() || self.edits.any() => Queued::Something(0),
+            _ if self.has_unsent(rooms) => Queued::Something(0),
             Queued::Something(_) => said,
             _ if here => Queued::Something(0),
             // Of a room that is not open the app has what it saw there last.
-            Queued::Unknown if self.rooms.iter().any(|room| waiting(&room.messages)) => {
-                Queued::Something(0)
-            }
+            Queued::Unknown if asked.any(|room| waiting(&room.messages)) => Queued::Something(0),
             Queued::Unknown | Queued::Nothing => said,
+        }
+    }
+
+    /// Whether the app has something of these rooms itself that nobody has sent, and that no
+    /// longer waits in the message box.
+    fn has_unsent(&self, rooms: &Rooms) -> bool {
+        match rooms {
+            Rooms::All => {
+                let mut rooms = self.rooms.iter();
+                self.sends_out()
+                    || self.edits.any()
+                    || rooms.any(|room| self.on_its_way_from(&room.id))
+            }
+            Rooms::These(rooms) => rooms.iter().any(|room| self.on_its_way_from(room)),
         }
     }
 }
@@ -287,7 +340,7 @@ mod tests {
     fn asked(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<u64> {
         std::iter::from_fn(|| commands.try_recv().ok())
             .filter_map(|command| match command {
-                MatrixCmd::AskQueued { request } => Some(request),
+                MatrixCmd::AskQueued { request, .. } => Some(request),
                 _ => None,
             })
             .collect()
@@ -520,7 +573,7 @@ mod tests {
             let mut drafts = elsewhere(1);
             drafts.extend(stored.iter().map(|scope| (*scope).clone()));
             hears(app, Queued::Nothing, drafts);
-            app.drafts_unsent()
+            app.drafts_unsent(&Rooms::All)
         };
         assert_eq!(says(&mut app, &[]), 1);
         assert_eq!(says(&mut app, &[&open]), 2, "it is on its way");
@@ -553,6 +606,40 @@ mod tests {
         app.perform(Action::OpenRoom(other.unwrap()));
         for stored in [vec![], vec![&open], vec![&open, &thread]] {
             assert_eq!(says(&mut app, &stored), 3);
+        }
+    }
+
+    /// The store keeps a text that is with the worker as the draft of its conversation until the
+    /// send queue has it. It counts as a message, and not as a draft beside that, also where the
+    /// app was not told yet what the store had there before.
+    #[test]
+    fn a_text_that_is_on_its_way_is_not_counted_as_a_draft_too() {
+        use crate::app::drafts::Hand;
+        for hand in [Hand::Text(1), Hand::Files(1), Hand::Big(1)] {
+            let (mut app, _commands) = connected();
+            let open = (app.open_room_id().unwrap().to_owned(), None);
+            let mut stored = elsewhere(1);
+            stored.push(open.clone());
+            app.hand_draft(hand, open.clone(), "on its way".to_owned());
+            hears(&mut app, Queued::Nothing, stored);
+            assert_eq!(app.drafts_unsent(&Rooms::All), 1, "{hand:?}");
+            // The same of that room alone, before it is left.
+            let left = Rooms::These(vec![open.0.clone()]);
+            app.ask_queued_anew(left.asked());
+            app.on_matrix(MatrixEvent::Queued {
+                request: app.queued_request(),
+                queued: Queued::Nothing,
+                drafts: vec![open.clone()],
+            });
+            assert!(
+                app.queued
+                    .of(&left)
+                    .is_some_and(|said| !said.drafts.is_empty())
+            );
+            assert_eq!(app.drafts_unsent(&left), 0, "{hand:?}");
+            // What is written there since is one.
+            app.composer.set_text("and this");
+            assert_eq!(app.drafts_unsent(&left), 1, "{hand:?}");
         }
     }
 

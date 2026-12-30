@@ -32,8 +32,8 @@
 //! Of an old store only the state store is opened, never a client on it, which would send.
 //! One that does not open is left as it is, without a mark, and does not stop the session.
 //!
-//! A logout deletes the stores, and what waits in them with them: whether something does, the
-//! app asks before ([`Queued`]).
+//! A logout deletes the stores, and what waits in them with them, and so does leaving a room with
+//! what waits there: whether something does, the app asks before ([`Queued`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -63,6 +63,9 @@ use crate::model::MsgKind;
 use crate::paths::Paths;
 use crate::rt;
 use crate::time::Instant;
+
+mod which;
+pub(super) use which::Which;
 
 /// Where the [`Note`] is kept in the store of the session that took the texts.
 const NOTE: &[u8] = b"matrix-rat.waited";
@@ -677,8 +680,8 @@ pub(super) async fn tell(client: Client, untold: Untold, events: MatrixEventTx) 
     let _ = events.send(MatrixEvent::Waited(waited));
 }
 
-/// What the user sent and what still waits in the send queue, in all rooms: a logout would
-/// lose it.
+/// What the user sent and what still waits in the send queue, in all rooms or in some ([`Which`]):
+/// a logout, or leaving them, would lose it.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Queued {
     /// Nobody has looked yet, or the store cannot be read.
@@ -724,9 +727,13 @@ impl std::fmt::Debug for Queued {
 }
 
 impl Queued {
-    async fn of(store: &DynStateStore) -> Result<Self> {
+    async fn of(store: &DynStateStore, which: &Which) -> Result<Self> {
         let (mut something, mut messages) = (false, 0);
-        for room in store.load_rooms_with_unsent_requests().await? {
+        let rooms = match which {
+            Which::All => store.load_rooms_with_unsent_requests().await?,
+            Which::These(rooms) => rooms.clone(),
+        };
+        for room in rooms {
             let requests = store.load_send_queue_requests(&room).await?;
             let dependents = store.load_dependent_queued_requests(&room).await?;
             let (is_some, so_many) = Self::found(requests, dependents);
@@ -760,17 +767,24 @@ impl Queued {
         }
     }
 
-    /// What the running session has, and the rooms and threads that have a draft, by what is
-    /// `listed` there. If one of the two cannot be read nobody knows what waits: a draft is
-    /// a message that is not sent, too.
-    pub(super) async fn of_session(client: &Client, listed: &Listed) -> (Self, Vec<Place>) {
+    /// What the running session has in `which` rooms, and those of them and of their threads that
+    /// have a draft, by what is `listed` there. If one of the two cannot be read nobody knows what
+    /// waits: a draft is a message that is not sent, too.
+    pub(super) async fn of_session(
+        client: &Client,
+        listed: &Listed,
+        which: &Which,
+    ) -> (Self, Vec<Place>) {
         let look = async {
             let store = client.state_store();
-            let queued = Self::of(store).await?;
+            let queued = Self::of(store, which).await?;
             // (A build that kept no list brought drafts back for these.)
             let also = read_note(store).await?.places;
             let until = Instant::now() + LOOK_INTO_ROOMS;
-            let drafts = listed.places(client, also, until).await?;
+            let drafts = match which {
+                Which::All => listed.places(client, also, until).await?,
+                Which::These(rooms) => listed.places_in(store, rooms, also).await?,
+            };
             Ok((queued, drafts))
         };
         Self::in_time(look).await
@@ -792,7 +806,7 @@ impl Queued {
                 return Ok((Self::Nothing, There { places, all }));
             };
             let found = async {
-                let queued = Self::of(&store).await?;
+                let queued = Self::of(&store, &Which::All).await?;
                 let also = read_note(&store).await?.places;
                 let until = Instant::now() + LOOK_INTO_ROOMS;
                 let found = list::all_in(&store, also, Ask::Once, until).await?;

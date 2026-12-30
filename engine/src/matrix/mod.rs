@@ -2472,19 +2472,20 @@ impl Worker {
                         searcher.start(generation, query);
                     }
                     Some(MatrixCmd::WaitedTold) => waited::told(client, &self.fenced).await,
-                    Some(MatrixCmd::AskQueued { request }) => {
+                    Some(MatrixCmd::AskQueued { request, room_id }) => {
                         let (client, events) = (client.clone(), self.events.clone());
+                        let which = waited::Which::go_with(&client, room_id.as_deref());
                         let listed = timelines.listed_drafts();
                         // (Asked before the send queue is: what goes over from one to the other
                         // meanwhile is found in both, not in none.)
-                        let before = timelines.alone_waits();
+                        let before = timelines.alone_waits(&which);
                         // (It comes each second while the question stands.)
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(waited::tell_queued(
                             events,
                             request,
                             before,
-                            async move { Queued::of_session(&client, &listed).await },
+                            async move { Queued::of_session(&client, &listed, &which).await },
                         ));
                     }
                     Some(MatrixCmd::CancelSearch) => searcher.cancel(),
