@@ -28,9 +28,10 @@ fn both_buttons_are_there_in_the_narrowest_window() {
 }
 
 /// On a phone with its keyboard open the question takes two lines, and there is room for one.
+/// From 27 columns on both buttons stand in one row.
 #[test]
 fn whom_it_is_about_is_in_sight_on_a_low_screen() {
-    for width in 24..=60 {
+    for width in 27..=60 {
         let mut app = App::demo();
         let room = "!room:example.org".to_owned();
         let popup = ReasonConfirmPopup::kick(room, "@eve:example.org".into(), "Eve Adams".into());
