@@ -23,11 +23,8 @@ impl App {
     /// As Room info opens, and as the user comes to be in its room, so that the answer is there
     /// before anybody asks to leave.
     pub(in crate::app) fn ask_what_leaving_loses(&mut self) {
-        match self.rooms_to_leave() {
-            Some(rooms) => self.ask_queued_anew(rooms.asked()),
-            // (The user may have been in that room a moment ago. What was said of it then does not
-            // hold once they are in it again.)
-            None => self.nothing_was_said(None),
+        if let Some(rooms) = self.rooms_to_leave() {
+            self.ask_queued_anew(rooms.asked());
         }
     }
 

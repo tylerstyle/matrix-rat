@@ -140,17 +140,11 @@ impl App {
     /// As the settings open, or Room info of `room`. What was said when they were open last may be
     /// long ago, and something may wait since: until the answer is there, nobody knows.
     pub(super) fn ask_queued_anew(&mut self, room: Option<String>) {
-        self.nothing_was_said(room);
-        self.ask_queued();
-    }
-
-    /// Nobody has said anything yet of `room`, or of all of them, and what was asked before is not
-    /// waited for any more.
-    fn nothing_was_said(&mut self, room: Option<String>) {
         self.queued.room = room;
         self.queued.said = Queued::Unknown;
         self.queued.drafts.clear();
         self.queued.request = None;
+        self.ask_queued();
     }
 
     /// While they are open nothing new is written. Until the answer is there, the one before
