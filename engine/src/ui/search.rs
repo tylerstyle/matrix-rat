@@ -128,13 +128,17 @@ mod tests {
         ] {
             for columns in [41, 80] {
                 let mut app = App::demo();
+                let mut terminal = Terminal::new(TestBackend::new(columns, 24)).unwrap();
+                // The bar opens only on a screen that has room for it.
+                terminal
+                    .draw(|frame| crate::ui::draw(frame, &mut app))
+                    .unwrap();
                 app.perform(Action::Search);
                 let Some(Modal::Search(bar)) = &mut app.modal else {
                     panic!("no find bar")
                 };
                 bar.query.set("tea");
                 bar.note = Some(note);
-                let mut terminal = Terminal::new(TestBackend::new(columns, 24)).unwrap();
                 terminal
                     .draw(|frame| crate::ui::draw(frame, &mut app))
                     .unwrap();
