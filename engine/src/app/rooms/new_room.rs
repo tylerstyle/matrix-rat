@@ -70,22 +70,23 @@ impl App {
     }
 
     /// After a restart of the worker: the rooms of a server's list, or the people, that the one
-    /// before it was looking for.
+    /// before it was looking for. And people for whom there was none to ask.
     pub(in crate::app) fn search_again(&mut self) {
         let Some(Modal::New(popup)) = &mut self.modal else {
             return;
         };
         // (Only the worker that brought the first page can bring the next one.)
         let rooms = popup.dir_searching || popup.dir_loading_more || popup.dir_has_more;
-        let people = popup.user_searching;
+        let people = popup.user_search_gen.is_some() && popup.user_results.is_empty();
+        if people {
+            popup.user_searching = true;
+            self.user_search_debounce = Some(Instant::now());
+        }
         if rooms && popup.stage == Stage::Browse {
             self.start_dir_search();
         } else if rooms {
             // Behind the preview of one of the rooms: asked for as that closes.
             popup.clear_dir_search();
-        }
-        if people {
-            self.user_search_debounce = Some(Instant::now());
         }
     }
 

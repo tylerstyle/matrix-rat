@@ -447,3 +447,16 @@ fn a_room_looked_at_while_there_is_no_connection_is_previewed_once_there_is() {
     restart(&mut seat);
     assert!(previews(&told(&mut seat)).is_empty());
 }
+
+#[test]
+fn people_typed_while_there_is_no_connection_are_looked_for_once_there_is() {
+    let mut seat = Seat::new();
+    seat.app
+        .perform(Action::Manage(Click::Stage(Stage::Direct)));
+    seat.app.on_worker_crashed(true);
+    type_text(&mut seat.app, "bo");
+    wait(&mut seat);
+    another_worker(&mut seat);
+    wait(&mut seat);
+    assert_eq!(searched(&mut seat), ["bo"]);
+}
