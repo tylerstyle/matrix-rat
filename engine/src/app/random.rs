@@ -999,9 +999,10 @@ impl<'a> Run<'a> {
                 };
                 continue;
             }
-            // What brings the app back to work stays over every window, on the status line: the
+            // What brings the app back to work stays beside every window, on the status line: the
             // last rows of the screen, two where a notice stands under the connection.
             if matches!(target, HitId::WorkerRestart | HitId::UpdateReload)
+                && !rect.intersects(window)
                 && self.height.saturating_sub(rect.y)
                     <= ui::status_height(&self.app, self.width, self.height)
             {

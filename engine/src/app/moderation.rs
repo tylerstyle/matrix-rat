@@ -297,6 +297,7 @@ impl App {
     }
 
     fn apply_demo_pin(&mut self, room_id: &str, event_id: &str, pinned: bool) {
+        let mut changed = false;
         if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
             if pinned {
                 if !room.pinned_ids.iter().any(|id| id == event_id) {
@@ -307,10 +308,12 @@ impl App {
             }
             for msg in &mut room.messages {
                 if msg.id == event_id || msg.event_id() == Some(event_id) {
+                    changed |= msg.pinned != pinned;
                     msg.pinned = pinned;
                 }
             }
         }
+        self.marks_changed(room_id, changed);
         self.sync_open_thread_pinned_flags(room_id);
     }
 
@@ -467,21 +470,40 @@ impl App {
         self.show_toast("Message unpinned");
     }
 
-    fn apply_pinned_set(messages: &mut [Message], pinned_set: &HashSet<&str>, fallback_id: bool) {
+    /// Marks the pinned ones of `messages`. Whether that changed any.
+    fn apply_pinned_set(
+        messages: &mut [Message],
+        pinned_set: &HashSet<&str>,
+        fallback_id: bool,
+    ) -> bool {
+        let mut changed = false;
         for message in messages {
-            message.pinned = message
+            let pinned = message
                 .event_id()
                 .or_else(|| (fallback_id && !message.id.is_empty()).then_some(message.id.as_str()))
                 .is_some_and(|id| pinned_set.contains(id));
+            changed |= message.pinned != pinned;
+            message.pinned = pinned;
+        }
+        changed
+    }
+
+    /// The marks of messages of this room changed (or not, without `changed`). In the open room
+    /// they stand in rows that are laid out already: those are laid out again.
+    fn marks_changed(&mut self, room_id: &str, changed: bool) {
+        if changed && self.room_id().as_deref() == Some(room_id) {
+            self.timeline_rev += 1;
         }
     }
 
     pub(super) fn on_pinned_events(&mut self, room_id: String, pinned_ids: Vec<String>) {
         let pinned_set: HashSet<&str> = pinned_ids.iter().map(String::as_str).collect();
+        let mut changed = false;
         if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
-            Self::apply_pinned_set(&mut room.messages, &pinned_set, false);
+            changed = Self::apply_pinned_set(&mut room.messages, &pinned_set, false);
             room.pinned_ids = pinned_ids;
         }
+        self.marks_changed(&room_id, changed);
         self.sync_open_thread_pinned_flags(&room_id);
         if let Some(Modal::Pinned(popup)) = &self.modal
             && popup.room_id == room_id
@@ -533,9 +555,11 @@ impl App {
         };
         let pinned_set: HashSet<&str> = pinned_ids.iter().map(String::as_str).collect();
         let fallback_id = self.is_demo();
+        let mut changed = false;
         if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
-            Self::apply_pinned_set(&mut room.messages, &pinned_set, fallback_id);
+            changed = Self::apply_pinned_set(&mut room.messages, &pinned_set, fallback_id);
         }
+        self.marks_changed(room_id, changed);
         self.sync_open_thread_pinned_flags(room_id);
     }
 
@@ -1699,6 +1723,35 @@ mod tests {
             [MatrixCmd::OpenEvent { room_id, event_id, thread_root: None, .. }]
                 if room_id == ROOM_A && event_id == "$remote:example.org"
         ));
+    }
+
+    #[test]
+    fn a_pin_that_comes_or_goes_is_drawn_at_once() {
+        let (mut app, mut terminal, _commands) = connected();
+        assert!(!screen(&mut app, &mut terminal).contains("(pinned)"));
+        for (ids, shown) in [(vec!["$e1:example.org".to_owned()], true), (vec![], false)] {
+            app.on_matrix(MatrixEvent::PinnedEvents {
+                room_id: ROOM_A.into(),
+                ids,
+            });
+            let text = screen(&mut app, &mut terminal);
+            assert_eq!(text.contains("(pinned)"), shown);
+            assert_eq!(ui::outdated_row(&app), None);
+        }
+    }
+
+    #[test]
+    fn a_pin_of_the_demo_is_drawn_at_once() {
+        let mut app = App::demo();
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        let room = app.room_id().unwrap();
+        let message = app.messages().last().unwrap().id.clone();
+        for pinned in [true, false, true] {
+            app.apply_demo_pin(&room, &message, pinned);
+            screen(&mut app, &mut terminal);
+            assert_eq!(app.messages().last().unwrap().pinned, pinned);
+            assert_eq!(ui::outdated_row(&app), None);
+        }
     }
 
     #[test]
