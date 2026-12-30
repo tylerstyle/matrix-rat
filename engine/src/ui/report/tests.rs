@@ -39,7 +39,7 @@ fn the_whole_of_what_went_wrong_can_be_read() {
 /// Somebody would be ignored without seeing it.
 #[test]
 fn whether_the_user_is_ignored_is_in_sight_in_the_lowest_window() {
-    for height in 7..=24 {
+    for height in 6..=24 {
         for focus in 0..3 {
             let (screen, app) = drawn((80, height), focus);
             assert!(
