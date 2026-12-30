@@ -2,6 +2,7 @@
 //! or more to it than being asked again: `every_request` goes through all of them.
 
 use super::super::needs::{SELECTED, Seat};
+use super::super::samples::ME;
 use super::every_request::{another_worker, restart};
 use crate::action::{Action, Pane};
 use crate::app::tests::type_text;
@@ -266,4 +267,25 @@ fn the_threads_opened_while_there_is_no_connection_are_asked_for_once_there_is()
     );
     another_worker(&mut seat);
     assert_eq!(threads_asked(&mut seat), [None]);
+}
+
+/// A worker that starts anew refuses everything at once, and what it could not measure is not
+/// measured again.
+#[test]
+fn the_doctor_opened_during_a_restart_measures_once_there_is_a_connection() {
+    let mut seat = Seat::new();
+    seat.app.on_matrix(MatrixEvent::SessionRestarting);
+    seat.app.perform(Action::Doctor);
+    let measures = |seat: &mut Seat| {
+        let mut asked = 0;
+        while let Ok(command) = seat.commands.try_recv() {
+            asked += usize::from(matches!(command, MatrixCmd::MeasureStores { .. }));
+        }
+        asked
+    };
+    assert_eq!(measures(&mut seat), 0);
+    seat.app.on_matrix(MatrixEvent::LoggedIn {
+        user_id: ME.to_owned(),
+    });
+    assert_eq!(measures(&mut seat), 1);
 }

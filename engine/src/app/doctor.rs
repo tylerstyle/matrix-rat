@@ -115,7 +115,8 @@ impl App {
         self.open_modal(Modal::Doctor(Box::new(Popup::with_generation(
             facts, generation,
         ))));
-        if has_session {
+        // (Without a connection it is asked once that is there: `measure_again`.)
+        if has_session && self.worker_live() {
             self.send_matrix(MatrixCmd::MeasureStores { generation });
         }
         if is_browser {
@@ -124,7 +125,8 @@ impl App {
         }
     }
 
-    /// After a restart of the worker: what the one before it was still measuring.
+    /// After a restart of the worker: what the one before it was still measuring, or could not
+    /// be asked for meanwhile.
     pub(super) fn measure_again(&mut self) {
         let Some(Modal::Doctor(popup)) = &self.modal else {
             return;
