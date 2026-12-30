@@ -300,6 +300,10 @@ fn an_invitation_and_a_request_to_join_are_given_up_without_a_word_of_it() {
         ),
     ] {
         let (mut app, mut commands) = connected();
+        app.perform(Action::OpenSettings);
+        let (request, _) = asked(&mut commands).remove(0);
+        answer(&mut app, request, Queued::Something(5), Vec::new());
+        app.modal = None;
         let index = app.active;
         app.rooms[index].kind = kind;
         app.perform(Action::LeaveRoom);
@@ -316,6 +320,9 @@ fn an_invitation_and_a_request_to_join_are_given_up_without_a_word_of_it() {
         }
         app.is_seen();
         app.set_window_asks(Some(About::Row(Confirm::Leave)));
+        // (The five are those of all rooms.)
+        let lost = app.leaving_loses();
+        assert_eq!(lost.as_deref(), Some("messages not sent yet may be lost"));
         app.on_tick();
         let room = Some(open_room(&app));
         assert_eq!(asked(&mut commands).pop().map(|(_, room)| room), Some(room));
