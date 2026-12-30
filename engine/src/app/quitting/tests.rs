@@ -15,8 +15,10 @@ use crate::app::voice::VoiceNote;
 use crate::child::Ran;
 use crate::clipboard::{self, Done, Tool};
 use crate::devices::{KeysPopup, KeysStage};
+use crate::gallery::testing;
 use crate::input::{
-    InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use crate::manage::{NewPopup, Stage};
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RecoveryKey};
@@ -27,6 +29,7 @@ use crate::time::given::GivenClock;
 use crate::ui::hit::HitId;
 use crate::upload::tests::Scratch;
 use crate::verify::GUARD;
+use crate::video::Formats;
 
 const ONE_PICTURE: &str =
     "A pasted picture is not sent yet. Quit again to leave anyway: it would be lost.";
@@ -95,6 +98,15 @@ fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
 
 fn ctrl_q(app: &mut App) {
     press(app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+}
+
+fn clicks(app: &mut App, column: u16, row: u16) {
+    app.on_event(InputEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }));
 }
 
 fn draw(app: &mut App, columns: u16, rows: u16) -> String {
@@ -382,34 +394,52 @@ fn an_answer_that_comes_too_late_is_none() {
     }
 }
 
+/// What it is called, the file with the call of [`App::quit_asked`] that it ends in, and what the
+/// user does.
+type Way = (&'static str, &'static str, fn(&mut App));
+
+/// All that the user can quit with. Most of it performs the action, for which `app.rs` asks. The
+/// picture viewer and the video take their keys by themselves, each with a call of its own. (Only
+/// the browser shows a video, and it has no Quit: should a terminal show one, it asks, too.)
+const WAYS: [Way; 8] = [
+    ("the key", "app.rs", ctrl_q),
+    ("the key, over the help", "app.rs", |app| {
+        app.help_open = true;
+        ctrl_q(app);
+    }),
+    ("the key, over a window", "app.rs", |app| {
+        app.perform(Action::OpenPalette);
+        assert!(app.modal.is_some());
+        ctrl_q(app);
+    }),
+    ("the key, over a picture", "app/media/viewer.rs", |app| {
+        app.images.open_viewer(&testing::picture("cat.png"));
+        assert!(app.images.viewer_open());
+        ctrl_q(app);
+    }),
+    ("the key, over a video", "app/video.rs", |app| {
+        app.rooms[0].messages = vec![testing::with_video("$film", 1, false)];
+        app.set_video_formats(Formats::ALL);
+        assert!(app.open_video(0) && app.video_open());
+        ctrl_q(app);
+    }),
+    ("the action", "app.rs", |app| app.perform(Action::Quit)),
+    ("the palette", "app.rs", |app| {
+        finds_quit(app);
+        press(app, KeyCode::Enter, KeyModifiers::NONE);
+    }),
+    ("a click in the palette", "app.rs", |app| {
+        finds_quit(app);
+        let entry = app.hits.rect_of(HitId::Palette(0)).expect("it is listed");
+        clicks(app, entry.x + 1, entry.y);
+    }),
+];
+
 /// Whatever the user quits with asks; only a signal and a window that closes do not.
 #[test]
 fn every_way_to_quit_asks_about_a_picture() {
-    type Way = fn(&mut App);
-    let ways: [(&str, Way); 5] = [
-        ("the key", ctrl_q),
-        ("the key, over the help", |app| {
-            app.help_open = true;
-            ctrl_q(app);
-        }),
-        ("the action", |app| app.perform(Action::Quit)),
-        ("the palette", |app| {
-            finds_quit(app);
-            press(app, KeyCode::Enter, KeyModifiers::NONE);
-        }),
-        ("a click in the palette", |app| {
-            finds_quit(app);
-            let entry = app.hits.rect_of(HitId::Palette(0)).expect("it is listed");
-            app.on_event(InputEvent::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: entry.x + 1,
-                row: entry.y,
-                modifiers: KeyModifiers::NONE,
-            }));
-        }),
-    ];
     let clock = GivenClock::start();
-    for (n, (way, quits)) in ways.into_iter().enumerate() {
+    for (n, (way, _, quits)) in WAYS.into_iter().enumerate() {
         let dir = Scratch::new(&format!("quit-ways-{n}"));
         let (mut app, _commands) = connected();
         pastes(&mut app, &dir.0);
@@ -425,6 +455,36 @@ fn every_way_to_quit_asks_about_a_picture() {
     pastes(&mut app, &dir.0);
     app.quit();
     assert!(app.should_quit());
+}
+
+/// Whoever takes keys by himself, and quits with one, has a way of his own in [`WAYS`]: a call that
+/// is new is missing there until somebody has written down how one comes to it. And nobody but
+/// the shell ends the app without a question.
+#[test]
+fn whoever_lets_the_user_quit_is_among_the_ways() {
+    let who_has = |call: &str| -> Vec<(String, usize)> {
+        crate::sources::of_the_program()
+            .into_iter()
+            .map(|(name, code)| (name, code.matches(call).count()))
+            .filter(|(_, times)| *times > 0)
+            .collect()
+    };
+    let mut listed: Vec<_> = WAYS
+        .iter()
+        .map(|(_, file, _)| ((*file).to_owned(), 1))
+        .collect();
+    listed.sort();
+    listed.dedup();
+    assert_eq!(who_has("quit_asked()"), listed);
+
+    let ends = ["app/quitting.rs", "app/shell_hooks.rs"].map(|file| (file.to_owned(), 1));
+    assert_eq!(who_has("should_quit = true"), ends);
+    let without_a_question = who_has(".quit()");
+    let by_the_shell = |(name, _): &(String, usize)| name.starts_with("shell/");
+    assert!(
+        !without_a_question.is_empty() && without_a_question.iter().all(by_the_shell),
+        "{without_a_question:?}"
+    );
 }
 
 /// "Quit" is typed into the palette, and is what Enter runs.
@@ -447,6 +507,29 @@ fn ctrl_q_that_is_held_down_does_not_throw_a_picture_away() {
         pastes(&mut app, &dir.0);
         app
     });
+}
+
+/// A click ends the press that asked, and the question is still open: from then on a Ctrl-Q that is
+/// down is no answer only because it says that it is held.
+#[test]
+fn ctrl_q_that_is_still_down_after_a_click_does_not_throw_a_picture_away() {
+    let clock = GivenClock::start();
+    let dir = Scratch::new("quit-click");
+    let (mut app, _commands) = connected();
+    pastes(&mut app, &dir.0);
+    draw(&mut app, 80, 24);
+    ctrl_q(&mut app);
+    clock.pass(GUARD);
+    clicks(&mut app, 60, 10);
+    assert!(app.modal.is_none() && !app.images.viewer_open());
+    app.on_event(InputEvent::Key(KeyEvent {
+        kind: KeyEventKind::Repeat,
+        ..KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)
+    }));
+    assert!(!app.should_quit());
+    assert_eq!(said(&app), ONE_PICTURE);
+    ctrl_q(&mut app);
+    assert!(app.should_quit(), "pressed again");
 }
 
 /// Whatever would be lost is named whole, with what to do about it: in 80x24 and in a window half
