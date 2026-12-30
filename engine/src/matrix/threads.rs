@@ -65,7 +65,7 @@ pub(super) async fn open(door: &Door, room: &Room, root: &str) -> Result<Timelin
             })
             .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
     };
-    let opened = door.open_timeline(room, builder).await;
+    let opened = door.open_timeline(builder).await;
     opened.sdk_context("could not open the thread")
 }
 

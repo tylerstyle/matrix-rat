@@ -22,7 +22,7 @@ use crate::matrix::direct::Door;
 use crate::matrix::{SdkResult, threads};
 use crate::rt::{self, JoinHandle};
 
-const NOT_OPENED: &str = "could not open the room's messages";
+pub(super) const NOT_OPENED: &str = "could not open the room's messages";
 
 impl Timelines {
     pub(super) fn spawn_standalone_build(
@@ -78,8 +78,11 @@ impl Timelines {
         let thread = self.thread.clone();
         // The worker's loop waits here, and is needed while the write fence is up. (On the heap, as
         // the build itself is.)
-        let building = build_timeline(&self.door, &room, thread.as_deref(), &self.late_members);
-        let timeline = self.door.unless_fenced(&room, Box::pin(building)).await;
+        let builds = || {
+            let (door, thread) = (&self.door, thread.as_deref());
+            Box::pin(build_timeline(door, &room, thread, &self.late_members))
+        };
+        let timeline = self.door.unless_fenced(builds).await;
         let timeline = timeline.map_err(|blocked| anyhow!("{NOT_OPENED}: {blocked}"))??;
         self.cache_timeline(&room, room_id, thread.as_deref(), timeline.clone());
         Ok(timeline)
@@ -249,7 +252,7 @@ pub(super) async fn room_timeline(door: &Door, room: &Room) -> Result<Timeline> 
             })
             .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
     };
-    let opened = door.open_timeline(room, builder).await;
+    let opened = door.open_timeline(builder).await;
     opened.sdk_context(NOT_OPENED)
 }
 

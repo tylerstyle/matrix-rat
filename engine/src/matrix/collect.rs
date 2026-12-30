@@ -602,7 +602,7 @@ async fn open(door: &Door, room: &Room) -> Result<Timeline> {
             })
             .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
     };
-    let opening = door.unless_fenced(room, door.open_timeline(room, builder));
+    let opening = door.unless_fenced(|| door.open_timeline(&builder));
     rt::timeout(OPEN_TIMEOUT, opening)
         .await
         .map_err(|_| anyhow!("opening the room's messages timed out"))?

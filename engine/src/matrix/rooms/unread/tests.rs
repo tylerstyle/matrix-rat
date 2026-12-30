@@ -1157,3 +1157,35 @@ async fn a_room_the_server_does_not_answer_for_does_not_keep_the_others_unread()
     assert!(asked.iter().any(receipt), "not marked: {asked:?}");
     assert_eq!(failed.expect("held up"), 1);
 }
+
+/// None can be opened there, and with many of them it would take minutes to say so.
+#[tokio::test]
+async fn whoever_marks_all_rooms_as_read_waits_for_none_of_them_behind_the_write_fence() {
+    use crate::matrix::left::LeftRooms;
+    use crate::matrix::spaces::fake;
+
+    let rooms = serde_json::json!({ "join": {
+        "!one:localhost": fake::joined(false, vec![]),
+        "!two:localhost": fake::joined(false, vec![]),
+    } });
+    let server = fake::Server::start(rooms).await;
+    let client = fake::waiting_client(&server).await;
+    let rooms = client.joined_rooms().into_iter();
+    let rooms: Vec<_> = rooms.map(|room| (room, None)).collect();
+    let (events, _told) = crate::matrix::matrix_event_channel();
+    let (left, read_here) = (LeftRooms::default(), Default::default());
+    let flags = super::UnreadFlags::start(events, left.clone());
+    let fence = tokio::sync::watch::Sender::new(true);
+    let door = crate::matrix::direct::Door::behind(&fence);
+    let marking = super::mark_rooms_read(
+        &door,
+        rooms,
+        super::receipt_type(false),
+        &flags,
+        &left,
+        &read_here,
+        Duration::from_secs(60),
+    );
+    let failed = tokio::time::timeout(Duration::from_secs(20), marking).await;
+    assert_eq!(failed.expect("it waits for the fence"), 2);
+}

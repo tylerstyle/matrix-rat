@@ -425,7 +425,7 @@ async fn no_big_file_goes_to_a_room_that_nobody_can_say_is_not_encrypted() {
         let room = client.get_room(room_id!("!room:localhost")).unwrap();
         let timeline = Arc::new(
             Door::default()
-                .open_timeline(&room, || room.timeline_builder())
+                .open_timeline(|| room.timeline_builder())
                 .await
                 .unwrap(),
         );

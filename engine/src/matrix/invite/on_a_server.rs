@@ -57,7 +57,7 @@ async fn room_with_a_past(owner: &Client) -> Room {
 async fn opened(client: &Client, room_id: &RoomId) -> Timeline {
     let room = client.get_room(room_id).unwrap();
     let door = Door::default();
-    let opened = door.open_timeline(&room, || room.timeline_builder()).await;
+    let opened = door.open_timeline(|| room.timeline_builder()).await;
     opened.unwrap()
 }
 

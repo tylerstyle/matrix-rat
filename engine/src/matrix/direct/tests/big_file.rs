@@ -94,7 +94,7 @@ impl Stage {
         let room = client.get_room(room_id!("!room:localhost")).unwrap();
         let timeline = Arc::new(
             Door::default()
-                .open_timeline(&room, || room.timeline_builder())
+                .open_timeline(|| room.timeline_builder())
                 .await
                 .unwrap(),
         );

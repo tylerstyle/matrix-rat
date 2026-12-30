@@ -484,7 +484,33 @@ impl Door {
         }
     }
 
-    async fn while_fenced(&self) {
+    /// What `begins` a question whose answer the SDK writes down, for somebody who cannot wait for the
+    /// end of the write fence, as the worker's loop, or who can ask again: while the fence is up it is
+    /// given up. If that is down again already, as after a page was frozen, it begins anew.
+    pub(super) async fn unless_fenced<O: Future>(
+        &self,
+        begins: impl Fn() -> O,
+    ) -> Result<O::Output, Blocked> {
+        loop {
+            tokio::select! {
+                // The fence first, as in [`Door::send`].
+                biased;
+                () = self.0.outbox.until_fenced() => {}
+                ended = begins() => return Ok(ended),
+            }
+            if self.0.outbox.is_fenced() {
+                return Err(Blocked::Fenced);
+            }
+        }
+    }
+
+    /// Whether the write fence is up.
+    pub(super) fn is_fenced(&self) -> bool {
+        self.0.outbox.is_fenced()
+    }
+
+    /// Ends when it is down, maybe at once.
+    pub(super) async fn while_fenced(&self) {
         self.0.outbox.while_fenced().await;
     }
 }

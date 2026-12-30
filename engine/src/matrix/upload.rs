@@ -1135,7 +1135,7 @@ mod tests {
             let client = fake::client(&server).await;
             let room = client.get_room(<&RoomId>::try_from(ROOM).unwrap()).unwrap();
             let timeline = crate::matrix::direct::Door::default()
-                .open_timeline(&room, || room.timeline_builder())
+                .open_timeline(|| room.timeline_builder())
                 .await
                 .unwrap();
             let photo = Prepared {

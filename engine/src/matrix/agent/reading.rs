@@ -48,7 +48,7 @@ pub(super) async fn open(door: &Door, room: &Room) -> Result<Timeline> {
                 hide_threaded_events: false,
             })
     };
-    rt::timeout(OPEN_TIMEOUT, door.open_timeline(room, builder))
+    rt::timeout(OPEN_TIMEOUT, door.open_timeline(builder))
         .await
         .map_err(|_| anyhow!("opening the room's messages timed out"))?
         .context("could not open the room's messages")

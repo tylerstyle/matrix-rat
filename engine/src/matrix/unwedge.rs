@@ -1532,7 +1532,7 @@ mod tests {
 
         let wait_body = |room: matrix_sdk::Room, needle: &'static str| async move {
             let tl = Door::default()
-                .open_timeline(&room, || room.timeline_builder())
+                .open_timeline(|| room.timeline_builder())
                 .await
                 .expect("timeline");
             for _ in 0..160 {
@@ -1809,7 +1809,7 @@ mod tests {
 
         // Poll R2's timeline until BOTH m1 and m2 upgrade to UnverifiedIdentity (direct key).
         let tl = Door::default()
-            .open_timeline(&r2_wedge, || r2_wedge.timeline_builder())
+            .open_timeline(|| r2_wedge.timeline_builder())
             .await
             .expect("R2 wedge timeline");
         let want = Some(VerificationState::Unverified(

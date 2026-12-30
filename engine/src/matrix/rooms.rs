@@ -1498,9 +1498,7 @@ async fn open_around(
             })
             .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
     };
-    let opened = door
-        .unless_fenced(&room, door.open_timeline(&room, builder))
-        .await;
+    let opened = door.open_timeline_at(&room, builder).await;
     let timeline = opened
         .map_err(|blocked| friendly_jump_message(&blocked.to_string()))?
         .map_err(|err| friendly_jump_error(&err))?;

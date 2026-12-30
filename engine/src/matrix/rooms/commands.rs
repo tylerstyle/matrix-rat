@@ -967,11 +967,7 @@ impl Timelines {
                 }
                 Err(err) => {
                     tracing::warn!(why = %logsafe::kind_any(&err), "no timeline for a big upload");
-                    self.big_uploads.refuse(
-                        upload,
-                        attempt,
-                        "the room's messages could not be opened",
-                    );
+                    self.big_uploads.refuse(upload, attempt, &err.to_string());
                 }
             },
             MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }) => {
