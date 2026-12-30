@@ -6,7 +6,7 @@
 //!    tab never touches IndexedDB if `mr.page` was stolen while frozen.
 //! 2. [`WaitOutcome`]: bounded `Mode::Wait` timeout transitions (`WAITING` -> `WAITING_LONG`
 //!    -> `WAITING_TIMED_OUT` with Retry / Cancel).
-//! 3. [`PeerMsg`] & [`PeerRole`]: lightweight `BroadcastChannel("mr.tab")` / `storage`
+//! 3. [`PeerMsg`]: lightweight `BroadcastChannel("mr.tab")` / `storage`
 //!    event fallback protocol when `navigator.locks` is unavailable.
 //!
 //! Kept DOM-free so every transition is unit-tested natively (`cargo test -p matrix-rat-web`).

@@ -135,7 +135,7 @@ async fn bounded_get(
 /// longer is dropped as soon as it passes the limit. `Ok(None)`: the server does not
 /// know this address (an older server without authenticated media). Given up after
 /// `idle` without a byte; what it may take in all is the caller's budget. (The app
-/// reaches it through [`get_within`], which says how long a download may stall.)
+/// reaches it through [`get_within`](super::get_within), which says how long a download may stall.)
 #[cfg(not(target_family = "wasm"))]
 pub(super) async fn bounded_get_idle(
     client: &Client,

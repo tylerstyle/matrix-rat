@@ -137,18 +137,7 @@ fn is_native_field_editing_chord(event: KeyEvent) -> bool {
     false
 }
 
-/// Routes a `keydown` that occurred while the native text field has focus
-/// (docs/developers/WEB-PHASE-2.md §3).
-///
-/// - While composing (IME) or when `keyCode == 229` / `"Unidentified"`, leaves the event
-///   native without consuming the key bar's latch so `beforeinput` can intercept soft
-///   keyboard characters when latched.
-/// - When the key bar's Ctrl/Alt latch is active, applies it and routes the resulting
-///   chord to the engine (even for letters like `a` or `c` that would otherwise be
-///   native editing chords).
-/// - Enter (unless composing), Esc, Tab, Shift-Tab, Up, Down, PageUp, PageDown, F-keys,
-///   and non-editing Ctrl/Alt chords route to the engine; plain typing and platform
-///   editing chords stay native.
+/// [`route_field_key_guarded`], without a composition before it and without "Enter on phones".
 #[cfg(test)]
 pub fn route_field_key(
     down: &KeyDown<'_>,
@@ -171,10 +160,7 @@ pub fn route_field_key(
     )
 }
 
-/// [`route_field_key`] with the setting "Enter on phones": on a phone's own keyboard
-/// (coarse pointer, no hardware keyboard) a plain Return in the composer sends
-/// ([`FieldKeyAction::Submit`]) instead of breaking the line. An open completion still
-/// takes Return, and so does a Ctrl or Alt chord (Alt-Enter is the line break).
+/// [`route_field_key_guarded`], without a composition before it.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn route_field_key_for(
@@ -201,7 +187,23 @@ pub fn route_field_key_for(
     )
 }
 
-/// [`route_field_key_for`] with Safari's post-`compositionend` Enter guard.
+/// Routes a `keydown` that occurred while the native text field has focus
+/// (docs/developers/WEB-PHASE-2.md §3).
+///
+/// - While composing (IME) or when `keyCode == 229` / `"Unidentified"`, leaves the event
+///   native without consuming the key bar's latch so `beforeinput` can intercept soft
+///   keyboard characters when latched.
+/// - When the key bar's Ctrl/Alt latch is active, applies it and routes the resulting
+///   chord to the engine (even for letters like `a` or `c` that would otherwise be
+///   native editing chords).
+/// - Enter (unless composing), Esc, Tab, Shift-Tab, Up, Down, PageUp, PageDown, F-keys,
+///   and non-editing Ctrl/Alt chords route to the engine; plain typing and platform
+///   editing chords stay native.
+/// - With `phone_enter_sends` (the setting "Enter on phones") a plain Return in the composer sends
+///   ([`FieldKeyAction::Submit`]) on a phone's own keyboard (coarse pointer, no hardware keyboard)
+///   instead of breaking the line. An open completion still takes Return, and so does a Ctrl or
+///   Alt chord (Alt-Enter is the line break).
+/// - `composition_guard` ignores the Enter that Safari sends right after `compositionend`.
 #[allow(clippy::too_many_arguments)]
 pub fn route_field_key_guarded(
     down: &KeyDown<'_>,
@@ -342,18 +344,7 @@ pub enum BeforeInputAction {
     Submit,
 }
 
-/// Decides how to handle `beforeinput` on the native text field:
-/// 1. A line break (`insertLineBreak`, `insertParagraph`, or `insertText("\n")`) outside
-///    an input-method composition, in the order: in the composer a latched Ctrl/Alt of the
-///    key bar goes with it as Enter ([`BeforeInputAction::Key`]; Alt-Enter is the line
-///    break), then an open completion takes it, then the setting "Enter on phones" sends
-///    ([`BeforeInputAction::Submit`], on a phone's own keyboard only); otherwise the
-///    break is inserted. One-line and secret fields submit.
-/// 2. When step 14's Ctrl/Alt latch is armed and a single character is inserted
-///    (`insertText` or `insertCompositionText`), consumes the latch via
-///    [`ModifierLatch::apply_text`] and returns [`BeforeInputAction::Key`].
-/// 3. Everything else (including `insertFromPaste`, autocorrect, dictation, deletions)
-///    is allowed natively.
+/// [`beforeinput_action_for`], with a keyboard that is no phone's.
 #[cfg(test)]
 pub fn beforeinput_action(
     input_type: &str,
@@ -393,7 +384,18 @@ impl PhoneKeyboard {
     }
 }
 
-/// [`beforeinput_action`] with the phone's keyboard and the setting "Enter on phones".
+/// Decides how to handle `beforeinput` on the native text field:
+/// 1. A line break (`insertLineBreak`, `insertParagraph`, or `insertText("\n")`) outside
+///    an input-method composition, in the order: in the composer a latched Ctrl/Alt of the
+///    key bar goes with it as Enter ([`BeforeInputAction::Key`]; Alt-Enter is the line
+///    break), then an open completion takes it, then the setting "Enter on phones" sends
+///    ([`BeforeInputAction::Submit`], on a phone's own keyboard only); otherwise the
+///    break is inserted. One-line and secret fields submit.
+/// 2. When step 14's Ctrl/Alt latch is armed and a single character is inserted
+///    (`insertText` or `insertCompositionText`), consumes the latch via
+///    [`ModifierLatch::apply_text`] and returns [`BeforeInputAction::Key`].
+/// 3. Everything else (including `insertFromPaste`, autocorrect, dictation, deletions)
+///    is allowed natively.
 pub fn beforeinput_action_for(
     input_type: &str,
     data: Option<&str>,

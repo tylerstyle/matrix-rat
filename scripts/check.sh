@@ -36,7 +36,8 @@ CLIPPY_CONF_DIR="$PWD/scripts/wasm32" \
 # The links in the comments lead somewhere. When a thing moves to another file nothing else tells
 # that a comment still names its old place. A thing that is built for the tests only, or for the
 # browser only, cannot be linked here: it is named in plain backticks.
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
+RUSTDOCFLAGS="-D warnings" cargo doc -p matrix-rat -p matrix-rat-engine -p matrix-rat-web --no-deps \
+  --document-private-items
 cargo test --workspace  # server-backed tests are extra — run against BOTH Continuwuity (`scripts/dev-homeserver.sh`) and Tuwunel (`scripts/dev-homeserver.sh tuwunel`) before each release: cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
 # Patched crates live outside `[workspace.members]`, so `--workspace` skips their own tests.
 cargo test -p ruma-html

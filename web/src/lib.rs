@@ -15,8 +15,8 @@
 //! rules ([`audio`]), the native text field rules ([`field`]), the file rules
 //! ([`files`]), the key bar and its Ctrl/Alt latch ([`keybar`]), the keys ([`keys`]),
 //! browser notifications ([`notify`]), the page's words ([`page`]), the cell under the
-//! pointer ([`pointer`]), pushes while the app is closed ([`push`]), the storage over a
-//! map ([`storage`]), typing on a computer ([`typing`]), the update prompt's state
+//! pointer ([`pointer`](mod@pointer)), pushes while the app is closed ([`push`]), the storage over
+//! a map ([`storage`]), typing on a computer ([`typing`]), the update prompt's state
 //! ([`update`]) and the visual viewport geometry ([`viewport`]), among others. What
 //! touches the page is wasm32's only.
 //!
@@ -37,6 +37,8 @@
 // As in the engine: a test may poll with a waker of no task's or wait for what it tests;
 // everywhere else `clippy.toml` refuses those calls unless the place says why it may.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
+// As in the engine: the documentation is read with `cargo doc --document-private-items`.
+#![allow(rustdoc::private_intra_doc_links)]
 
 pub mod audio;
 pub mod avatars;
