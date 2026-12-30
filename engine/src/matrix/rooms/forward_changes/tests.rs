@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::ForwardHooks;
+use crate::matrix::rooms::tests::asks_for_older;
 use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
 use crate::paths::Paths;
 
@@ -1643,13 +1644,18 @@ async fn detached_timeline_reports_new_live_messages() {
     });
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            match events.recv().await.expect("worker event") {
+            let event = events.recv().await.expect("worker event");
+            if let Some(ask) = asks_for_older(&event) {
+                handle.send(ask);
+            }
+            match event {
                 MatrixEvent::Timeline {
                     room_id: r,
                     generation: 1,
                     messages,
                     ..
                 } if r == room_id && messages.iter().any(|m| m.body == "old-064") => return,
+                MatrixEvent::ActionFailed(reason) => panic!("{reason}"),
                 _ => {}
             }
         }
