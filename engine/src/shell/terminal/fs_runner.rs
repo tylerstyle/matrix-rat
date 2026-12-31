@@ -1,52 +1,43 @@
-//! Dedicated detached-thread runner for background filesystem queries.
+//! The terminal's answers to what the app asks about the user's disk ([`FsQuery`]): each question
+//! runs on a thread of its own, so that a network share that is gone holds up that thread and
+//! nothing else. (Why not on Tokio's threads, and in which order to read this, `app/fs_query.rs`
+//! and `user_fs.rs`, is said in the last of them.)
 //!
-//! Filesystem calls against user paths (`/upload`, avatar fields, key export/import,
-//! pasted paths, download folder stat) MUST NOT run on Tokio's blocking pool: a stale
-//! hard-mounted NFS/SSHFS share parks OS threads in uninterruptible sleep, which would
-//! starve SQLite store calls, `$EDITOR`, image decoding, and runtime shutdown.
+//! Such a thread cannot be ended, only left alone, so there are never more than [`MAX_IN_FLIGHT`].
+//! What [`FsRunner::submit`] does with a question:
 //!
-//! Instead, queries run on detached `std::thread`s capped globally at [`MAX_IN_FLIGHT`]:
-//! - Hung state is keyed by **mount point / folder** (resolved from Linux
-//!   `/proc/self/mountinfo` read on detached OS threads — never on async threads and
-//!   never touching target paths — refined to individual shares under `gvfs`/`kio-fuse`,
-//!   with symlinks resolved component-by-component on the detached thread, falling back to
-//!   the first two path components), NOT by [`FsKindKey`].
-//! - For multi-path queries, the thread updates `current_key` right before touching each
-//!   path, and again after each symlink hop, so a timeout marks ONLY the folder/mount that
-//!   actually failed to answer — never healthy sibling folders named by the same query,
-//!   nor the folder holding a link whose target hung.
-//! - Links walked are remembered ([`LinkAliases`]), so a later query through the same link
-//!   is checked against its target's key before any thread is started.
-//! - Once a lane outlives its timeout (presumed hung on a dead folder/mount), its hung
-//!   key moves into `hung_threads` until that thread eventually exits, its lane is
-//!   freed, and any healthy job queued behind it is relaunched on a fresh lane within
-//!   [`MAX_IN_FLIGHT`].
-//! - Any query of ANY kind whose target path(s) fall under a currently hung mount/folder
-//!   key immediately receives [`FsReply::hung`] with zero threads spawned and zero global
-//!   slots consumed (one slot per dead folder after its first timeout).
-//! - A newer query of a kind waits behind a live lane of that kind only when it names the
-//!   same folders, and the lane is not stuck in another folder than the query's paths
-//!   lead to, by their own text or through a link walked before (it replaces that lane's
-//!   single queued job and runs on the same thread); otherwise it gets a lane of its own,
-//!   so a healthy folder never waits behind one that does not answer. The app waits for
-//!   one answer a kind, so a newer query drops any older one of its kind still queued.
-//! - Once `in_flight` reaches [`MAX_IN_FLIGHT`] across all lanes, new queries on
-//!   healthy paths receive [`FsReply::busy`] immediately.
+//! - It touches a folder or mount where another thread hangs already, by its path or through a link
+//!   that was walked before: [`FsReply::hung`] at once, of whatever kind it is, and no thread. So a
+//!   share that is gone costs one thread and not all of them.
+//! - It names a file whose read is still going on: [`FsReply::still_reading`] at once.
+//! - A thread already works for this kind, on the same folders, and is not stuck anywhere else: the
+//!   question waits there and runs next. The app waits for one answer of a kind, so it takes the
+//!   place of one that already waits.
+//! - All threads are taken: [`FsReply::busy`] at once.
+//! - Else it gets a thread of its own. A healthy folder never waits behind one that does not
+//!   answer.
+//!
+//! Before a thread touches a path, and after each link on the way, it says which mount or folder it
+//! is about to go into. If it does not come back in time, that one is marked, and no other folder
+//! of the same question, and not the one that holds the link either. How this is kept:
+//! `fs_runner/lanes.rs`, which is best read next.
 
-use std::collections::HashMap;
+mod lanes;
+
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use lanes::{ActiveLane, JobFn, QueuedJob, RunnerState};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app::{FsKindKey, FsQuery, FsReply};
 use crate::locks::lock_or_recover;
 use crate::time::Instant;
 use crate::user_fs::{
-    LinkAliases, MountEntry, normalize_lexical, read_mount_points, resolve_mount_key,
-    resolve_mount_keys, resolve_symlinks_keyed,
+    MountEntry, normalize_lexical, read_mount_points, resolve_mount_key, resolve_mount_keys,
+    resolve_symlinks_keyed,
 };
 
 /// Why a job stopped where it stood: a link it walked leads where a thread already hangs.
@@ -64,166 +55,6 @@ fn refuse_hung_target() -> ! {
 /// Maximum number of detached OS threads allowed to run user-path filesystem queries
 /// concurrently across all query kinds and hung mounts.
 pub(crate) const MAX_IN_FLIGHT: usize = 4;
-
-/// A query's work, given the hooks of [`FsQuery::run_with_hooks`]: the file that opened,
-/// the path about to be touched, whether a link may be followed. The touch hook may
-/// unwind ([`refuse_hung_target`]), so the work calls it with no lock held, outside any
-/// `catch_unwind`, on its own thread, never a scoped one.
-type JobFn = Box<
-    dyn FnOnce(&dyn Fn(&Path), &dyn Fn(&Path), &dyn Fn(&Path) -> bool) -> FsReply + Send + 'static,
->;
-
-struct ActiveLane {
-    kind: FsKindKey,
-    started_at: Instant,
-    timeout: Duration,
-    /// The lexical keys of the paths the current job names (compared with a newer
-    /// query's to decide whether it may wait on this lane).
-    mount_keys: Vec<PathBuf>,
-    /// The single mount/folder key currently being touched on disk (updated right before
-    /// each open/stat/read_dir and after each symlink hop), so a timeout marks only the
-    /// folder that did not answer.
-    current_key: Option<PathBuf>,
-    /// The newest query of this kind for the same folders, run next on this lane's thread.
-    queued: Option<QueuedJob>,
-    /// Once the current job's file opened (an avatar's, whose start is now read): that
-    /// file, lexically. Its folder answers, so a read that outlives the lane is slow and
-    /// marks nothing as hung, and no query waits behind it; the same file is not read a
-    /// second time beside it.
-    reading: Option<PathBuf>,
-}
-
-struct QueuedJob {
-    id: u64,
-    target_paths: Vec<PathBuf>,
-    job: JobFn,
-}
-
-#[derive(Default)]
-struct RunnerState {
-    in_flight: usize,
-    next_token: u64,
-    mounts: Vec<MountEntry>,
-    aliases: LinkAliases,
-    /// Live lanes by the token of their thread.
-    lanes: HashMap<u64, ActiveLane>,
-    /// Detached threads that outlived their timeout, keyed by `token -> mount_keys`.
-    /// Entries stay until the parked OS thread exits and drops its slot.
-    hung_threads: HashMap<u64, Vec<PathBuf>>,
-    /// Of those, the ones that outlived it reading a file that opened: their kind and
-    /// that file, until the thread exits.
-    reading_threads: HashMap<u64, (FsKindKey, PathBuf)>,
-    #[cfg(test)]
-    spawned_threads: usize,
-    /// Optional test hook pausing a worker thread in the exact window between releasing
-    /// its lane/slot (`break`) and running `SlotGuard::drop`.
-    #[cfg(test)]
-    pause_before_slot_drop: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
-    /// Mount table the threads use instead of `/proc/self/mountinfo`.
-    #[cfg(test)]
-    mounts_override: Option<Vec<MountEntry>>,
-    /// Holds a thread right after its first symlink hop (as a walk that hangs inside a
-    /// dead target would), until the test lets it go.
-    #[cfg(test)]
-    pause_after_hop: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
-}
-
-impl RunnerState {
-    fn is_key_hung(&self, keys: &[PathBuf]) -> bool {
-        !keys.is_empty()
-            && self
-                .hung_threads
-                .values()
-                .any(|hung_keys| keys.iter().any(|k| hung_keys.contains(k)))
-    }
-
-    /// Whether any of `paths` lies under a hung mount/folder: by its own key, or by the
-    /// key of where a link it lies under leads.
-    fn paths_hung(&self, paths: &[PathBuf], lexical: &[PathBuf]) -> bool {
-        if self.is_key_hung(lexical) {
-            return true;
-        }
-        let through_links: Vec<PathBuf> = paths
-            .iter()
-            .filter_map(|path| self.aliases.target_key(path, &self.mounts))
-            .collect();
-        self.is_key_hung(&through_links)
-    }
-
-    /// Whether a query of `kind` for `paths` would read a file that a lane or a thread
-    /// of that kind still reads after it opened: whether any of its paths is that file.
-    /// Not whether the two share a path: an unquoted path with spaces brings each of its
-    /// words as a candidate too, which two pictures of one folder share
-    /// (`/home/u/My Pictures/a.jpg` and `.../b.jpg` both bring `/home/u/My`), while the
-    /// file that opened is the one the text names. The same file written another way
-    /// (quoted, or not) is the same file.
-    fn still_reads(&self, kind: FsKindKey, paths: &[PathBuf]) -> bool {
-        let wanted: Vec<PathBuf> = paths.iter().map(|path| normalize_lexical(path)).collect();
-        let named = |read: &PathBuf| wanted.contains(read);
-        self.lanes
-            .values()
-            .any(|lane| lane.kind == kind && lane.reading.as_ref().is_some_and(named))
-            || self
-                .reading_threads
-                .values()
-                .any(|(of, read)| *of == kind && named(read))
-    }
-
-    /// Releases lane `token` and its slot (its queued job, if any, is dropped with it).
-    fn release_lane(&mut self, token: u64) -> Option<ActiveLane> {
-        self.hung_threads.remove(&token);
-        self.reading_threads.remove(&token);
-        self.in_flight = self.in_flight.saturating_sub(1);
-        self.lanes.remove(&token)
-    }
-
-    /// Promotes any active lane that has outlived its phase timeout into `hung_threads`
-    /// (recording only the currently touched folder/mount if known), freeing its lane.
-    /// A job queued behind it that targets a hung mount gets an immediate `Hung` reply,
-    /// one for the file the lane still reads a `StillReading` one; one targeting healthy
-    /// paths is returned to relaunch on a fresh lane instead of failing.
-    fn promote_timed_out_lanes(
-        &mut self,
-        now: Instant,
-    ) -> (Vec<FsReply>, Vec<(FsKindKey, QueuedJob)>) {
-        let timed_out: Vec<u64> = self
-            .lanes
-            .iter()
-            .filter(|(_, lane)| now.saturating_duration_since(lane.started_at) >= lane.timeout)
-            .map(|(&token, _)| token)
-            .collect();
-        let mut hung_replies = Vec::new();
-        let mut relaunch = Vec::new();
-        for token in timed_out {
-            let Some(lane) = self.lanes.remove(&token) else {
-                continue;
-            };
-            // The thread keeps its slot until it ends either way; only a folder that did
-            // not answer is refused meanwhile.
-            let hung_keys = if let Some(read) = lane.reading {
-                self.reading_threads.insert(token, (lane.kind, read));
-                Vec::new()
-            } else {
-                match lane.current_key {
-                    Some(key) => vec![key],
-                    None => lane.mount_keys,
-                }
-            };
-            self.hung_threads.insert(token, hung_keys);
-            if let Some(queued) = lane.queued {
-                let lexical = resolve_mount_keys(&queued.target_paths, &self.mounts);
-                if self.paths_hung(&queued.target_paths, &lexical) {
-                    hung_replies.push(FsReply::hung(queued.id));
-                } else if self.still_reads(lane.kind, &queued.target_paths) {
-                    hung_replies.push(FsReply::still_reading(queued.id));
-                } else {
-                    relaunch.push((lane.kind, queued));
-                }
-            }
-        }
-        (hung_replies, relaunch)
-    }
-}
 
 /// The mount table a query thread keys paths with.
 fn runner_mounts(state: &Mutex<RunnerState>) -> Vec<MountEntry> {
