@@ -2,11 +2,11 @@
 """trunk's post_build hook (Trunk.toml): finishes the page in trunk's staging directory.
 
 1. Moves trunk's inline module loader into a file of its own (loader-<hash>.js, with its
-   subresource integrity) wrapped with web/db_gate.js and web/crash_overlay.js, so the
-   content security policy needs no 'unsafe-inline' (or a hash) for scripts: trunk 0.21 can
-   only inline it. Puts web/early.js, the one script that runs before the first paint, into
-   the page's head (early-<hash>.js, the same way). Checks that no inline script or style
-   element is left.
+   subresource integrity) wrapped with web/time_zone.js, web/db_gate.js and
+   web/crash_overlay.js, so the content security policy needs no 'unsafe-inline' (or a hash)
+   for scripts: trunk 0.21 can only inline it. Puts web/early.js, the one script that runs
+   before the first paint, into the page's head (early-<hash>.js, the same way). Checks that
+   no inline script or style element is left.
 2. Writes the workspace version and commit into <meta name="build">, UTC build time into
    <meta name="build-time">, and for preview builds (MATRIX_RAT_PREVIEW) the short commit
    into <meta name="preview"> so the top bar shows "matrix-rat <version> · preview <sha>".
@@ -39,6 +39,7 @@ WORKER = "sw.js"
 EARLY = "early.js"
 ENCODE_WORKER = "encode_worker.js"
 DB_GATE = "db_gate.js"
+TIME_ZONE = "time_zone.js"
 CRASH_OVERLAY = "crash_overlay.js"
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SYNTAXES_RE = re.compile(r"^syntaxes-[0-9a-f]{16}\.packdump$")
@@ -404,8 +405,8 @@ CRASH_OVERLAY_PLACEHOLDERS: tuple[tuple[str, str], ...] = (
 
 def strip_leading_comments(code: str) -> str:
     """Drops the file-top `//` comment block (and any blank lines right after it) so
-    source-level documentation in web/db_gate.js and web/crash_overlay.js is not shipped to
-    every visitor in loader-<hash>.js."""
+    source-level documentation in web/time_zone.js, web/db_gate.js and web/crash_overlay.js is
+    not shipped to every visitor in loader-<hash>.js."""
     lines = code.splitlines(keepends=True)
     i = 0
     while i < len(lines) and (lines[i].startswith("//") or not lines[i].strip()):
@@ -413,16 +414,21 @@ def strip_leading_comments(code: str) -> str:
     return "".join(lines[i:])
 
 
-def load_db_gate(repo_root: Path = REPO_ROOT) -> str:
-    """Reads web/db_gate.js, the IndexedDB write gate placed ahead of the crash overlay."""
+def load_page_script(name: str, repo_root: Path = REPO_ROOT) -> str:
+    """Reads a script of the page's own (web/<name>) that goes into the loader as it is."""
     try:
-        code = (repo_root / "web" / DB_GATE).read_text(encoding="utf-8")
+        code = (repo_root / "web" / name).read_text(encoding="utf-8")
     except OSError as exc:
-        raise PostBuildError("db_gate.js could not be read") from exc
+        raise PostBuildError(f"{name} could not be read") from exc
     code = strip_leading_comments(code)
     if not code.strip():
-        raise PostBuildError("db_gate.js is empty")
+        raise PostBuildError(f"{name} is empty")
     return code if code.endswith("\n") else code + "\n"
+
+
+def load_db_gate(repo_root: Path = REPO_ROOT) -> str:
+    """Reads web/db_gate.js, the IndexedDB write gate placed ahead of the crash overlay."""
+    return load_page_script(DB_GATE, repo_root)
 
 
 def fill_crash_overlay(template: str) -> str:
@@ -473,6 +479,7 @@ def wrap_loader(raw_code: str, repo_root: Path = REPO_ROOT) -> str:
     parts: list[str] = []
     if imports:
         parts.append("\n".join(imports))
+    parts.append(load_page_script(TIME_ZONE, repo_root))
     parts.append(load_crash_overlay(repo_root))
     parts.append(
         "(async () => {\n"
