@@ -42,7 +42,8 @@ fn every_window_that_lists_something_is_in_the_tables_of_the_tests() {
             wrong.push(format!(
                 "the window `{name}` lists something, as `list_keys` in engine/src/app/lists.rs \
                  says. Add a line to TABLE in engine/src/app/lists/tests.rs, by the name of a \
-                 window in engine/src/app/inventory.rs that has some rows in it"
+                 window in engine/src/app/inventory/windows.rs or filled_windows.rs that has some \
+                 rows in it"
             ));
         }
         let steady = seat.app.open_place().is_some();

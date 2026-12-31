@@ -7,7 +7,8 @@ use super::os_request::OsRequest;
 use crate::app::question::{About, Pressed};
 use crate::lineedit::LineEdit;
 use crate::matrix::MatrixCmd;
-use crate::modal::{Modal, Setting, SettingKind};
+use crate::modal::{Modal, Setting, SettingKind, TextSetting};
+use crate::notes;
 use crate::theme::ColorScheme;
 use crate::ui::{SIDEBAR_MIN, max_sidebar};
 
@@ -147,6 +148,34 @@ impl App {
             }
             Setting::PushWhenClosed => self.push_shown().value.to_owned(),
             Setting::Logout => self.user_id.clone().unwrap_or_default(),
+        }
+    }
+
+    /// A typed setting as it is edited.
+    pub(super) fn setting_text(&self, setting: TextSetting) -> String {
+        match setting {
+            TextSetting::DownloadDir => self.download_dir.clone(),
+            TextSetting::AudioPlayer => self.audio.setting.clone(),
+            TextSetting::AudioRecorder => self.audio.recorder_setting.clone(),
+            TextSetting::TranscribeCommand => self.notes.transcribe_command.clone(),
+            TextSetting::TranscribeModel => self.notes.transcribe_model.clone(),
+            TextSetting::TranslateCommand => self.notes.translate_command.clone(),
+            TextSetting::TranslateLanguage => notes::language(&self.notes.translate_language),
+            TextSetting::SummaryCommand => self.collect.summary_setting().to_owned(),
+        }
+    }
+
+    /// Enter in the field of a typed setting.
+    pub(super) fn set_setting_text(&mut self, setting: TextSetting, text: &str) {
+        match setting {
+            TextSetting::DownloadDir => self.set_download_dir(text),
+            TextSetting::AudioPlayer => self.set_audio_player(text),
+            TextSetting::AudioRecorder => self.set_audio_recorder(text),
+            TextSetting::TranscribeCommand => self.set_transcribe_command(text),
+            TextSetting::TranscribeModel => self.set_transcribe_model(text),
+            TextSetting::TranslateCommand => self.set_translate_command(text),
+            TextSetting::TranslateLanguage => self.set_translate_language(text),
+            TextSetting::SummaryCommand => self.set_summary_command(text),
         }
     }
 

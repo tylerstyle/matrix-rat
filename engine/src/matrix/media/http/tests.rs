@@ -377,3 +377,62 @@ async fn media_addresses() {
     let bad = <&MxcUri>::from("https://evil.example/x");
     assert_eq!(media_url(&client, bad, None, true), Err(Refused::Failed));
 }
+
+/// What the head of `http` says of answers that break off: `reqwest` tells it where the answer
+/// says how long it is, also of a compressed one, whose length is that of the bytes as they were
+/// sent. One that says nothing of it is not told from a whole one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_that_breaks_off_is_an_error_where_the_answer_says_its_length() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // "hello", packed without making it smaller: 28 bytes for 5.
+    let packed: &[u8] = &[
+        0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, // The head of a gzip file.
+        1, 5, 0, 0xfa, 0xff, b'h', b'e', b'l', b'l', b'o', // One block, as it is.
+        0x86, 0xa6, 0x10, 0x36, 5, 0, 0, 0, // The check sum and the length.
+    ];
+    let of_28 = "Content-Encoding: gzip\r\nContent-Length: 28\r\n";
+    // The answer, and what was read of it: `None` for a failed download.
+    let whole = Some("hello");
+    let cases: [(&str, &[u8], Option<&str>); 8] = [
+        ("Content-Length: 5\r\n", b"hello", whole),
+        ("Content-Length: 9\r\n", b"hello", None),
+        (
+            "Transfer-Encoding: chunked\r\n",
+            b"5\r\nhello\r\n0\r\n\r\n",
+            whole,
+        ),
+        ("Transfer-Encoding: chunked\r\n", b"5\r\nhello\r\n", None),
+        // Whole, though what is read has fewer bytes than the answer says.
+        (of_28, packed, whole),
+        (of_28, &packed[..20], None),
+        ("Content-Encoding: gzip\r\n", &packed[..14], None),
+        // The one that nobody can tell.
+        ("", b"hel", Some("hel")),
+    ];
+    for (extra, body, expected) in cases {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let head = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{extra}\r\n");
+        let answer = [head.as_bytes(), body].concat();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            socket.write_all(&answer).await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+        let url = Url::parse(&format!("http://{address}/file")).unwrap();
+        let client = Client::builder()
+            .homeserver_url(&url)
+            .build()
+            .await
+            .unwrap();
+        let got = bounded_get(&client, url, false, 1024, None).await;
+        let expected = match expected {
+            Some(read) => Ok(Some(read.as_bytes().to_vec())),
+            None => Err(Refused::Failed),
+        };
+        assert_eq!(got, expected, "{extra:?}, {} bytes", body.len());
+    }
+}

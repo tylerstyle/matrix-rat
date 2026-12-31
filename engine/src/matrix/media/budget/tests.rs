@@ -15,7 +15,7 @@ use crate::images::MAX_DOWNLOAD;
 use crate::matrix::MatrixEvent;
 use crate::matrix::media::picture::{TIMEOUT, download_for_budgeted, load};
 use crate::matrix::media::tests::{serve_with, tiny_png_bytes};
-use crate::matrix::media::{IDLE, Media, PARALLEL, Refused, download_for_forward};
+use crate::matrix::media::{IDLE, Media, PARALLEL, Refused, Wanted, download_for_forward};
 use crate::model::{Attachment, MediaRef};
 
 #[test]
@@ -156,7 +156,7 @@ async fn media_fetch_save_audio_video_and_forward_share_single_byte_budget() {
         download_for_forward(
             &fwd_client,
             &fwd_src,
-            Some(png_len),
+            Wanted::File(Some(png_len)),
             Some(files::BIG_FILE),
             Duration::from_secs(5),
             IDLE,
@@ -288,7 +288,7 @@ async fn all_download_paths_reserve_declared_size_not_full_cap() {
         download_for_forward(
             &client,
             &src,
-            Some(15_000),
+            Wanted::File(Some(15_000)),
             Some(files::BIG_FILE),
             Duration::from_secs(5),
             IDLE,
@@ -319,14 +319,15 @@ async fn all_download_paths_reserve_declared_size_not_full_cap() {
 
     // 6. browser picture full fetch with explicit budget (N5: server thumb reserves 3 MiB <= 4 MiB).
     let mut deadline = TimeoutBudget::new(TIMEOUT);
+    let media = MediaRef {
+        full: src,
+        thumbnail: None,
+    };
     let got = tokio::time::timeout(
         Duration::from_secs(2),
         download_for_budgeted(
             &client,
-            &MediaRef {
-                full: src,
-                thumbnail: None,
-            },
+            &media,
             Some(15_000),
             true,
             true,
@@ -339,7 +340,7 @@ async fn all_download_paths_reserve_declared_size_not_full_cap() {
     .expect("browser picture full fetch blocked")
     .unwrap();
     assert_eq!(got.bytes, png);
-    assert!(!got.from_full);
+    assert!(!got.is_from_full());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -379,7 +380,7 @@ async fn declared_oversize_and_under_declared_transfers_are_enforced_against_bud
         download_for_forward(
             &client,
             &src,
-            Some(files::BIG_FILE + 1),
+            Wanted::File(Some(files::BIG_FILE + 1)),
             Some(files::BIG_FILE),
             Duration::from_secs(5),
             IDLE,
@@ -413,7 +414,7 @@ async fn declared_oversize_and_under_declared_transfers_are_enforced_against_bud
     let exact_mib_plus_slack = download_for_forward(
         &client,
         &src,
-        Some(ByteBudget::MIB),
+        Wanted::File(Some(ByteBudget::MIB)),
         Some(files::BIG_FILE),
         Duration::from_secs(5),
         IDLE,
@@ -448,7 +449,7 @@ async fn declared_oversize_and_under_declared_transfers_are_enforced_against_bud
     let fwd_err = download_for_forward(
         &client,
         &src,
-        Some(15_000),
+        Wanted::File(Some(15_000)),
         Some(files::BIG_FILE),
         Duration::from_secs(5),
         IDLE,

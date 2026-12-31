@@ -12,8 +12,8 @@ use tokio::sync::Semaphore;
 
 use super::{
     SMALL_FILE, THUMBNAIL_BUDGET, TIMEOUT, ThumbnailPlan, before_the_file, download_for,
-    download_for_budgeted, fetch_small_file_directly, pixel_limit, sender_thumb_limits,
-    server_thumb_limits, spawn_blocking_holding_slot, thumbnail_plan,
+    download_for_budgeted, fetch_small_file_directly, load, load_browser, pixel_limit,
+    sender_thumb_limits, server_thumb_limits, spawn_blocking_holding_slot, thumbnail_plan,
 };
 use crate::files::{SaveTo, Saved};
 use crate::images::{
@@ -24,10 +24,11 @@ use crate::matrix::media::Media;
 use crate::matrix::media::budget::{
     BROWSER_INFLIGHT_BUDGET_MIB, ByteBudget, TimeoutBudget, cache_copy_allowance,
 };
-use crate::matrix::media::tests::serve_with;
+use crate::matrix::media::tests::{Files, serve_with};
 use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
 use crate::model::{ImageSource, MediaRef};
 use crate::paths::Paths;
+use crate::upload::tests::png;
 
 /// Discriminates `downloads N5` and `R3-8`: every cached thumbnail step reserves at
 /// least `limit + cache_copy_allowance` (reverting server thumbnails to 1 MiB fails).
@@ -141,7 +142,7 @@ async fn browser_sender_thumbnail_uses_declared_size_up_to_max_download() {
     )
     .await
     .expect("3 MiB declared sender thumbnail must succeed in browser mode");
-    assert!(!got.from_full);
+    assert!(!got.is_from_full());
     assert_eq!(got.bytes.len(), thumb_bytes.len());
     assert!(
         !full_hit.load(Ordering::Relaxed),
@@ -683,4 +684,103 @@ async fn uploaded_picture_is_fetched_and_decoded() {
     handle.send(MatrixCmd::Shutdown);
     while events.recv().await.is_some() {}
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// How the terminal and the browser get a picture for the chat; what they say if they do not.
+async fn shown(client: &Client, media: &MediaRef, browser: bool) -> Result<(u32, u32), String> {
+    // Too large for the terminal to fetch the file at once.
+    let size = Some(SMALL_FILE + 1);
+    if browser {
+        let loaded = load_browser(client, media, size, false, None, None).await;
+        return loaded.map(|picture| picture.original);
+    }
+    let slot = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+    let loaded = load(client, media, size, false, None, slot).await;
+    loaded.map(|picture| picture.original)
+}
+
+/// A server that has no preview, and one that answers for it with success and without a byte
+/// (while it makes it for someone else): the next way to the picture is taken, each once. When
+/// all of them come to nothing, it could not be loaded; nobody says that it is damaged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_that_comes_empty_or_not_at_all_leads_to_the_next_way() {
+    let media = MediaRef {
+        full: MediaSource::Plain("mxc://example.org/pic".into()),
+        thumbnail: Some((MediaSource::Plain("mxc://example.org/small".into()), None)),
+    };
+    let (by_server, by_sender, file) = ("thumbnail/pic", "download/small", "download/pic");
+    for (browser, ways) in [
+        (true, [by_server, by_sender, file]),
+        (false, [by_sender, by_server, file]),
+    ] {
+        for nothing in [Some(b"".as_slice()), None] {
+            for good in 0..=ways.len() {
+                let files = Files::default();
+                for (n, way) in ways.iter().enumerate() {
+                    if n >= good {
+                        files.put(way, &png(8, 6));
+                    } else if let Some(nothing) = nothing {
+                        files.put(way, nothing);
+                    }
+                }
+                let client = files.serve().await;
+                let got = shown(&client, &media, browser).await;
+                let which = format!("browser {browser}, {nothing:?}, good from {good}");
+                if good < ways.len() {
+                    assert_eq!(got, Ok((8, 6)), "{which}");
+                } else {
+                    assert_eq!(got, Err("could not be loaded".to_owned()), "{which}");
+                }
+                // What the server does not know is asked for at its older address, too.
+                let mut asked = Vec::new();
+                for (n, way) in ways.iter().enumerate().take(good + 1) {
+                    asked.push((*way).to_owned());
+                    if n < good && nothing.is_none() {
+                        asked.push(format!("old/{way}"));
+                    }
+                }
+                assert_eq!(files.asked(), asked, "{which}");
+            }
+        }
+    }
+}
+
+/// A picture that came and is damaged says so, as before. The next time it is asked for on the
+/// server again, where it may be whole; that one is kept. What is no picture is kept as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_picture_is_asked_for_again_and_one_that_is_none_is_not() {
+    let preview = "thumbnail/pic";
+    let media = MediaRef {
+        full: MediaSource::Plain("mxc://example.org/pic".into()),
+        thumbnail: None,
+    };
+    let whole = png(8, 6);
+    for browser in [true, false] {
+        let files = Files::default();
+        let client = files.serve().await;
+        files.put(preview, &whole[..20]);
+        for _ in 0..2 {
+            let got = shown(&client, &media, browser).await;
+            assert_eq!(got, Err(images::DAMAGED.to_owned()), "browser {browser}");
+            assert_eq!(files.asked(), [preview]);
+        }
+        files.put(preview, &whole);
+        for asked in [vec![preview], vec![]] {
+            assert_eq!(shown(&client, &media, browser).await, Ok((8, 6)));
+            assert_eq!(files.asked(), asked, "browser {browser}");
+        }
+
+        let files = Files::default();
+        let client = files.serve().await;
+        files.put(
+            preview,
+            b"<html>no picture, and as long as the head of one</html>",
+        );
+        for asked in [vec![preview], vec![]] {
+            let got = shown(&client, &media, browser).await;
+            let why = "not a picture this app can read".to_owned();
+            assert_eq!(got, Err(why), "browser {browser}");
+            assert_eq!(files.asked(), asked, "browser {browser}");
+        }
+    }
 }

@@ -42,7 +42,7 @@ The example is `Action::Doctor`, which opens "What the app found here".
 - `app/needs.rs`: whether what it does agrees with what its row says it is about. The test carries it out
   with no chat open, with one, and with a message selected. If it does something only in a special
   situation, add that to `SITUATIONS`.
-- `app/inventory.rs`: a way to it on a phone (`every_action_has_a_way_without_esc_ctrl_or_alt`).
+- `app/inventory/phone_ways.rs`: a way to it on a phone (`every_action_has_a_way_without_esc_ctrl_or_alt`).
 - `palette/tests.rs`: whether the palette lists it as its row says. With `Listed` it is there by itself;
   with `Own`, like this one, it needs a line in `collect_actions` (`palette/actions.rs`). Another test
   there finds it by each of its words.
@@ -116,7 +116,7 @@ typed on a phone.
 pointer in the browser), `HitId::message_mut` (`ui/hit.rs`: is it a part of a message in the list) and
 `Names::of` (`app/rows_seen/names.rs`: which entry of a list it is, by its id and not by its number, so that
 a click on a list that has just changed does nothing to another entry). If it lies on another one, a test
-asks for the pair in `is_allowed_parent_child_hit` (`app/inventory.rs`).
+asks for the pair in `is_allowed_parent_child_hit` (`app/inventory/hits.rs`).
 
 **With rows** the tests in `app/rows_seen/tests.rs` ask how news can change the list (`change`), or why it
 cannot change (`HELD_OTHERWISE`).
@@ -128,9 +128,9 @@ cannot change (`HELD_OTHERWISE`).
   the one that draws each in tiny sizes.
 - `app/stored_screens.rs`: that stored screen, at 80x24 ([TESTING.md](TESTING.md#stored-screens)), so
   that nobody breaks its look without having seen it.
-- `app/inventory.rs`: a name in `modal_variant`, its state in `popup_state`, and an entry in `fixtures`.
-  If the window has pages, `app/inventory/every_page.rs` asks for a name for each in `pages!`, and for an
-  entry for each.
+- `app/inventory.rs`: a name in `modal_variant` and its state in `popup_state`; and an entry in `fixtures`
+  (`app/inventory/windows.rs`). If the window has pages, `app/inventory/every_page.rs` asks for a name for
+  each in `pages!`, and for an entry for each.
 - `app/random/windows.rs`: a number for each entry of `fixtures`, at the end of `WINDOWS`, by which the
   random runs open it. In `focused_button` in `app/random.rs` the compiler asks which of its buttons has
   the focus.

@@ -29,10 +29,10 @@ const LET_GO: [(&str, &str); 4] = [
 /// What stays, whoever is logged in.
 const STAYS: &[&str] = &[
     // What the browser can do.
-    "bitmaps.rs RESIZE_SUPPORTED",
+    "decode_dom.rs RESIZE_SUPPORTED",
     "dom.rs KNOWN",
     // How many pictures are decoded at once: a number, and who waits for it.
-    "bitmaps.rs FALLBACK_GATE",
+    "decode_dom.rs FALLBACK_GATE",
     // What the page itself shows over the app, and what its buttons do.
     "dom.rs OVERLAY_BUTTON_HANDLER",
     "dom.rs OVERLAY_SECONDARY_HANDLER",

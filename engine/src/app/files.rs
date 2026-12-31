@@ -247,6 +247,14 @@ impl App {
                 }
                 self.saved.insert(key, path);
             }
+            // Not remembered as saved: opened again, it is downloaded again, and may have come
+            // empty only this time. Nor is it opened: no program shows anything of it.
+            Ok(Saved::Empty(path)) => {
+                self.show_toast(format!(
+                    "Saved to {}. The file is empty",
+                    files::display(&path)
+                ));
+            }
             Ok(Saved::Bytes { name, mime, data }) => {
                 let name = files::safe_name(&name);
                 let limit = files::browser_download_limit(self.coarse_pointer);
@@ -257,7 +265,11 @@ impl App {
                 }
                 // `open: true` downloads too: opening needs a gesture, and the finished
                 // download has none (docs/developers/WEB-PHASE-2.md §4).
-                self.show_toast(format!("Downloading {name}"));
+                self.show_toast(if data.size() == 0 {
+                    format!("Downloading {name}. The file is empty")
+                } else {
+                    format!("Downloading {name}")
+                });
                 self.os_requests.push(OsRequest::Download {
                     name,
                     mime,
@@ -629,6 +641,52 @@ pub(super) mod tests {
         app.timeline.selected = Some(2);
         app.on_event(key(KeyCode::Char('o')));
         assert_eq!(app.take_opened(), ["geo:51.5074,-0.1278"]);
+    }
+
+    /// A saved file without content is said to be empty: it may be a download that brought
+    /// nothing. It is not opened, and not remembered, so that `o` downloads it again.
+    #[test]
+    fn a_file_saved_without_content_is_said_to_be_empty_and_downloaded_again_when_opened() {
+        let (mut app, mut commands) = app_with(vec![file_message("notes.txt", 0)]);
+        // (A file that is remembered is opened only if it is still there.)
+        let dir = crate::upload::tests::Scratch::new("saved-and-empty");
+        let path = dir.0.join("notes.txt");
+        std::fs::write(&path, b"").unwrap();
+        app.timeline.selected = Some(0);
+        for _ in 0..2 {
+            app.on_event(key(KeyCode::Char('o')));
+            assert_eq!(saves(&mut commands).len(), 1);
+            app.on_matrix(MatrixEvent::FileSaved {
+                key: "mxc://example.org/notes.txt".to_owned(),
+                open: true,
+                result: Ok(Saved::Empty(path.clone())),
+            });
+            assert_eq!(
+                toast(&app),
+                format!("Saved to {}. The file is empty", files::display(&path))
+            );
+            assert!(app.take_opened().is_empty());
+        }
+
+        app.set_platform(crate::platform::Platform::Browser);
+        for (content, said) in [
+            (b"".to_vec(), "Downloading notes.txt. The file is empty"),
+            (b"a note".to_vec(), "Downloading notes.txt"),
+        ] {
+            app.perform(Action::Save);
+            app.take_os_requests();
+            app.on_matrix(MatrixEvent::FileSaved {
+                key: "mxc://example.org/notes.txt".to_owned(),
+                open: false,
+                result: Ok(Saved::Bytes {
+                    name: "notes.txt".to_owned(),
+                    mime: "text/plain".to_owned(),
+                    data: content.into(),
+                }),
+            });
+            assert_eq!(toast(&app), said);
+            assert_eq!(app.take_os_requests().len(), 1);
+        }
     }
 
     /// A file that lies outside the app's memory is let go of with the last that names it:
