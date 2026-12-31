@@ -233,6 +233,9 @@ fn the_beginning_of_an_error_is_its_first_letters_or_a_word_that_goes_on() {
         assert!(!begins_in(text, ERROR), "{text:?}");
     }
     assert!(!begins_in("Too", "Too long."));
+    let address = "https://example.org/a?b=c";
+    assert!(begins_in("https://…", address));
+    assert!(!begins_in("https:…", address));
 }
 
 /// While something is done or asked, that stands in the place of what went wrong before.

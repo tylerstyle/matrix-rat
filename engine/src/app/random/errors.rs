@@ -154,7 +154,11 @@ pub(super) fn begins_in(text: &str, error: &str) -> bool {
     if text.contains(&beginning) {
         return true;
     }
-    let word = error.split_whitespace().next().unwrap_or_default();
+    // An address that has no room is wrapped after its "https://".
+    let mut words = error
+        .split_whitespace()
+        .flat_map(|word| word.split_inclusive("//"));
+    let word = words.next().unwrap_or_default();
     let least = word.chars().count().min(BEGINNING);
     let cuts = whole.char_indices().map(|(at, _)| at).skip(least);
     cuts.take(BEGINNING)
