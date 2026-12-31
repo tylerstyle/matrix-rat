@@ -44,7 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
 pub(super) use watching::{MemberStatus, build_member, emit_room_power, numeric_level, role};
-use watching::{others_in, watch};
+use watching::{NoRetention, others_in, watch};
 
 #[cfg(any(test, feature = "fuzzing"))]
 pub use details::RoomSettingsPower;
@@ -148,6 +148,8 @@ pub struct Manager {
     bridges: super::bridge::BridgeStates,
     /// For the sake of the write fence, where something is asked that the SDK writes down.
     door: Door,
+    /// Whether the server has rules for how long messages are kept.
+    no_retention: NoRetention,
     /// The commands still running (see `handle`). They hold the session's client: given
     /// up with the session (see `stop`).
     tasks: rt::JoinSet<()>,
@@ -255,6 +257,7 @@ impl Manager {
             space_service,
             bridges: super::bridge::BridgeStates::default(),
             door: Door::default(),
+            no_retention: NoRetention::default(),
             tasks: rt::JoinSet::new(),
             task_budget: TASK_BUDGET,
         }
@@ -608,6 +611,7 @@ impl Manager {
                 let left = self.left.clone();
                 let space_service = self.space_service.clone();
                 let door = self.door.clone();
+                let no_retention = self.no_retention.clone();
                 self.watcher = Some(rt::spawn(answer::watch(
                     "manage::watch",
                     self.events.clone(),
@@ -622,6 +626,7 @@ impl Manager {
                         left,
                         space_service,
                         door,
+                        no_retention,
                     ),
                 )));
             }

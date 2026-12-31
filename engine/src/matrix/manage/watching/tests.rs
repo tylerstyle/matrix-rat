@@ -210,6 +210,7 @@ async fn the_info_of_a_room_we_are_no_longer_in_is_told_so() {
             LeftRooms::default(),
             space_service,
             Door::default(),
+            Default::default(),
         ),
     )
     .await
@@ -300,6 +301,7 @@ async fn the_info_of_a_room_just_joined_asks_the_server_for_its_members() {
             LeftRooms::default(),
             space_service.clone(),
             Door::default(),
+            Default::default(),
         ));
         let details = tokio::time::timeout(
             Duration::from_secs(10),
@@ -321,6 +323,113 @@ async fn the_info_of_a_room_just_joined_asks_the_server_for_its_members() {
                 .any(|request| request.path.ends_with(&asked))
         );
     }
+}
+
+/// The rules of a server that keeps messages for a day, wherever nothing else is said.
+fn a_day() -> String {
+    let day = serde_json::json!({ "max_lifetime": 86_400_000 });
+    serde_json::json!({ "policies": { "*": day }, "limits": {} }).to_string()
+}
+
+/// The members, the addresses and the rules for how long messages are kept are asked for at
+/// once, and each is shown when it is there, though the server never answers the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_part_of_a_room_s_info_is_shown_without_the_parts_the_server_does_not_answer() {
+    use crate::matrix::spaces::fake;
+    const ROOM: &str = "!room:localhost";
+    const PARTS: [&str; 3] = ["/members", "/aliases", "/retention/configuration"];
+
+    for answered in PARTS {
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+            Box::new(move |request| {
+                let part = PARTS
+                    .into_iter()
+                    .find(|part| request.path.ends_with(part))?;
+                if part != answered {
+                    return Some(fake::Reply::Never);
+                }
+                Some(fake::Reply::Json(match part {
+                    "/members" => {
+                        let member = |user: &str| {
+                            let mut event = fake::state(
+                                "m.room.member",
+                                user,
+                                serde_json::json!({ "membership": "join" }),
+                            );
+                            event["sender"] = user.into();
+                            event["room_id"] = ROOM.into();
+                            event
+                        };
+                        let members = [member(fake::ME), member("@bob:localhost")];
+                        serde_json::json!({ "chunk": members }).to_string()
+                    }
+                    "/aliases" => serde_json::json!({ "aliases": ["#rats:localhost"] }).to_string(),
+                    _ => a_day(),
+                }))
+            }),
+        )
+        .await;
+        let client = fake::waiting_client(&server).await;
+        let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+        manager.handle(ManageCmd::Info {
+            room_id: ROOM.into(),
+        });
+        let there = |d: &RoomDetails| match answered {
+            "/members" => d.members.iter().any(|m| m.user_id == "@bob:localhost"),
+            "/aliases" => !d.local_aliases.is_empty(),
+            _ => d.retention.is_some(),
+        };
+        let details =
+            tokio::time::timeout(Duration::from_secs(30), info(&mut received, ROOM, there))
+                .await
+                .unwrap_or_else(|_| panic!("{answered} was answered and never shown"));
+        // The others are still being asked for: none of them was given up first.
+        let list_is_whole = answered == "/members";
+        assert_eq!(!details.members_loading, list_is_whole, "{answered}");
+        assert_eq!(details.local_aliases_error, None, "{answered}");
+        manager.handle(ManageCmd::StopInfo);
+    }
+}
+
+/// A server that does not know the rules for how long messages are kept is asked for them once
+/// in a session, not with every look at a room.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_rules_for_keeping_messages_is_asked_for_them_once() {
+    use crate::matrix::spaces::fake;
+    const ROOMS: [&str; 2] = ["!one:localhost", "!two:localhost"];
+    const RULES: &str = "/retention/configuration";
+
+    let server = fake::Server::answering(
+        serde_json::json!({ "join": {
+            ROOMS[0]: fake::joined(false, vec![]),
+            ROOMS[1]: fake::joined(false, vec![]),
+        } }),
+        Box::new(|request| {
+            // The last to be answered, so that what came of the rules is known by then.
+            if request.path.ends_with("/aliases") {
+                let aliases = serde_json::json!({ "aliases": ["#rats:localhost"] });
+                return Some(fake::Reply::Late(aliases.to_string()));
+            }
+            request.path.ends_with(RULES).then(|| {
+                let unknown = serde_json::json!({ "errcode": "M_UNRECOGNIZED", "error": "No." });
+                fake::Reply::Status(404, unknown.to_string())
+            })
+        }),
+    )
+    .await;
+    let client = fake::client(&server).await;
+    let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+    for room in [ROOMS[0], ROOMS[1], ROOMS[0]] {
+        manager.handle(ManageCmd::Info {
+            room_id: room.into(),
+        });
+        let details = info(&mut received, room, |d| !d.local_aliases.is_empty()).await;
+        assert_eq!(details.retention, None);
+    }
+    let asked = server.requests();
+    let asked = asked.iter().filter(|request| request.path.ends_with(RULES));
+    assert_eq!(asked.count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -349,6 +458,7 @@ async fn the_info_of_a_room_left_here_that_looks_joined_is_told_it_is_gone() {
             left,
             space_service,
             Door::default(),
+            Default::default(),
         ),
     )
     .await

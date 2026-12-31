@@ -753,7 +753,9 @@ export async function emojiWeb() {
     // The login ends elsewhere while the window is open on a written message (at the end, below).
     const endWithWindow = async () => {
       const ENDED = "emoji-web: a login that ends with the window open leaves nothing of the message in it";
-      // Only until this check has been said: the page is closed before that.
+      // Only until this check has been said: the page is closed before that, and closed it says
+      // nothing more. (More than one request finds the login ended, and each asks for new tokens:
+      // the last answer can come when the login form is there already.)
       const allowed = (path) => expectedFailures.push({ ...path,
         after: "emoji-web: equal-index search switch loads new custom emoji pictures without scrolling" });
       const line = () => emotePage.eval(`({ open: !document.getElementById('emoji-overlay').hidden,

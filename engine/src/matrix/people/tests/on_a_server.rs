@@ -384,28 +384,24 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
         let parsed_room = matrix_sdk::ruma::RoomId::parse(&room_id).unwrap();
         bob.join_room_by_id(&parsed_room).await.unwrap();
 
-        // Wait until room details include Bob as joined.
-        loop {
-            handle.send(MatrixCmd::Manage(ManageCmd::Info {
-                room_id: room_id.clone(),
-            }));
-            let details = recv_until(&mut events, "room info poll bob", |e| match e {
-                MatrixEvent::Manage(ManageEvent::Info {
-                    room_id: r,
-                    result: Ok(d),
-                }) if r == room_id => Some(*d),
-                _ => None,
-            })
-            .await;
-            if details
-                .members
-                .iter()
-                .any(|m| m.user_id == bob_id && !m.invited)
-            {
-                break;
+        // Until the room's details have Bob as joined. Asked for once: they are sent again when
+        // something changes, and whoever asks anew ends what was asked of the server before.
+        handle.send(MatrixCmd::Manage(ManageCmd::Info {
+            room_id: room_id.clone(),
+        }));
+        recv_until(&mut events, "bob in the room info", |e| match e {
+            MatrixEvent::Manage(ManageEvent::Info {
+                room_id: r,
+                result: Ok(d),
+            }) if r == room_id && !d.members_loading => {
+                let mut members = d.members.iter();
+                members
+                    .any(|m| m.user_id == bob_id && !m.invited)
+                    .then_some(())
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        }
+            _ => None,
+        })
+        .await;
 
         // Set per-room name, send message, open room timeline -> message shows per-room name.
         let room_nick = format!("Alice Room {tag}");
