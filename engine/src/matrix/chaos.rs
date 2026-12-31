@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 /// What happens to a request a rule picked.
 #[derive(Clone, Copy, Debug)]
@@ -39,6 +39,8 @@ pub(super) enum Fault {
     Truncate { at: usize },
     /// Passed on; the answer's body comes at `bytes_per_s`.
     Drip { bytes_per_s: usize },
+    /// Passed on; the answer comes once the test lets it ([`Proxy::lets_go`]).
+    Held,
     /// Not passed on: 200 with a body that is no JSON.
     Corrupt,
     /// Not passed on: 200 with this body.
@@ -194,6 +196,8 @@ struct State {
     refused: Vec<(tokio::time::Instant, String)>,
     /// The longest a sync request may wait for news (`short_polls`).
     poll_cap: Option<Duration>,
+    /// Told for each answer that is let go ([`Fault::Held`]).
+    let_go: Arc<Notify>,
 }
 
 pub(super) struct Proxy {
@@ -280,6 +284,11 @@ impl Proxy {
 
     pub(super) fn clear(&self) {
         self.state.lock().unwrap().rules.clear();
+    }
+
+    /// An answer that is held ([`Fault::Held`]) goes to the client, or the next one if there is none yet.
+    pub(super) fn lets_go(&self) {
+        self.state.lock().unwrap().let_go.notify_one();
     }
 
     /// What login answers from now on hand out of refresh tokens.
@@ -765,6 +774,13 @@ async fn answer(
             let Some((head, body)) = fetch(upstream, request).await else {
                 return;
             };
+            if let Some(Fault::Held) = other {
+                let let_go = state.lock().unwrap().let_go.clone();
+                tokio::select! {
+                    () = let_go.notified() => {}
+                    () = until_closed(client) => return,
+                }
+            }
             match other {
                 Some(Fault::Stall { .. }) => {
                     let _ = client.write_all(&head).await;
@@ -882,6 +898,36 @@ mod tests {
         soon("the connection served", || held() == idle + 1).await;
         drop(proxy);
         soon("nothing held after the proxy", || held() == 0).await;
+    }
+
+    /// The server has answered by then. So a test can do something in between, however long that takes.
+    #[tokio::test]
+    async fn a_held_answer_comes_once_it_is_let_go() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let answers = tokio::spawn(async move {
+            let (mut asks, _) = server.accept().await.unwrap();
+            super::read_request(&mut asks).await.expect("a request");
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            asks.write_all(answer).await.unwrap();
+        });
+        let proxy = Proxy::start(&format!("http://{address}")).await;
+        proxy.add(Rule::on("/held", Fault::Held));
+        let there = proxy.url.trim_start_matches("http://").to_owned();
+        let mut client = tokio::net::TcpStream::connect(&there).await.unwrap();
+        let asks = b"GET /held HTTP/1.1\r\nHost: x\r\n\r\n";
+        client.write_all(asks).await.unwrap();
+        answers.await.unwrap();
+        let mut answer = Vec::new();
+        let soon = Duration::from_millis(200);
+        let early = tokio::time::timeout(soon, client.read_buf(&mut answer));
+        assert!(early.await.is_err(), "it came too early");
+        proxy.lets_go();
+        let whole = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut answer));
+        whole.await.expect("it is let go").unwrap();
+        assert!(answer.ends_with(b"\r\n\r\n{}"));
     }
 
     /// A piece of a chunked body that says it is larger than any memory ends the

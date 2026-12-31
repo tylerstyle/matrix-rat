@@ -474,11 +474,11 @@ async fn failed_changes_can_be_retried_or_discarded() {
     bob.end().await;
 }
 
-/// Alice changes a message that the server has, but has not answered yet: that takes some seconds, as a
-/// proxy sees to it, and no sync brings her the message before. Meanwhile her right to write is taken away.
+/// Alice changes a message that the server has, but whose answer she has not got yet: a proxy holds it, and
+/// no sync brings her the message before. Meanwhile her right to write is taken away.
 /// So the message is out, and the change of it, which waited beside the send queue, is refused. The chat
-/// was open all the time. `Retry` sends the change, `Discard` throws it away, and what she has written
-/// since goes out.
+/// was open all the time, and shows the change that was refused. `Retry` sends it, `Discard` throws it away,
+/// and what she has written since goes out.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
 async fn a_change_that_is_refused_once_its_message_went_out_can_be_retried_or_discarded() {
@@ -495,8 +495,8 @@ async fn a_change_that_is_refused_once_its_message_went_out_can_be_retried_or_di
         let original = format!("original {retried} {pid}");
         let edited = format!("edited {retried} {pid}");
         let after = format!("after {retried} {pid}");
-        let slowly = Rule::on("/send/m.room.message/", Fault::Drip { bytes_per_s: 10 });
-        proxy.add(slowly.method("PUT").times(1));
+        let held = Rule::on("/send/m.room.message/", Fault::Held);
+        proxy.add(held.method("PUT").times(1));
         alice.sends(&original);
         let waiting = |messages: &[Message]| {
             let is_it = |m: &&Message| {
@@ -513,6 +513,7 @@ async fn a_change_that_is_refused_once_its_message_went_out_can_be_retried_or_di
         alice.edits(item, &edited);
         alice.hears_that_it_is_noted().await;
         bob.sets_level(50).await;
+        proxy.lets_go();
 
         let refused = |messages: &[Message]| {
             let is_it = |m: &&Message| m.edit_error.is_some();
@@ -526,7 +527,7 @@ async fn a_change_that_is_refused_once_its_message_went_out_can_be_retried_or_di
             message.edit_error.as_deref(),
             Some("not allowed in this room")
         );
-        assert!(message.body == original || message.body == edited);
+        assert_eq!(message.body, edited, "what would be sent, or thrown away");
         let item = message.item.unwrap();
         assert!(matches!(item, ItemRef::Event(_)));
         alice.sends(&after);
@@ -542,11 +543,15 @@ async fn a_change_that_is_refused_once_its_message_went_out_can_be_retried_or_di
             true => MatrixCmd::Retry { room_id, item },
             false => MatrixCmd::Discard { room_id, item },
         });
-        alice
-            .until("no mark is left, and the next one is out", |messages| {
-                refused(messages).is_none() && on_server(messages, &after).is_some()
-            })
-            .await;
+        let messages = alice.until("no mark is left, and the next one is out", |messages| {
+            refused(messages).is_none() && on_server(messages, &after).is_some()
+        });
+        let messages = messages.await;
+        // (That the change is out she hears by a sync, and none comes here.)
+        if !retried {
+            assert!(messages.iter().any(|message| message.body == original));
+            assert!(messages.iter().all(|message| message.body != edited));
+        }
         let seen = bob
             .sees_soon("the next message", |seen| says(seen, &after))
             .await;
