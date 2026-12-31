@@ -295,8 +295,9 @@ fn a_tap_of_which_nothing_is_known_opens_what_is_there() {
     assert_eq!(seat.open(), Some("Alpha"));
 }
 
-/// Something else has come over the room: nothing is opened behind it, nothing is pressed in it,
-/// it is not closed, and nobody is told that a list has changed.
+/// Something else has come over the room, with a row of its own at that very place: nothing is
+/// opened behind it, nothing is pressed in it, it is not closed, and nobody is told that a list has
+/// changed.
 #[test]
 fn a_touch_on_a_room_does_nothing_to_what_has_come_over_it() {
     type Cover = fn(&mut Seat);
@@ -306,40 +307,44 @@ fn a_touch_on_a_room_does_nothing_to_what_has_come_over_it() {
         above.touched = None;
         seat.click(&above, MouseButton::Right);
     };
+    // The rows of the window change, and are not drawn yet.
+    let change = |seat: &mut Seat| {
+        if let Some(Modal::Palette(palette)) = &mut seat.app.modal {
+            palette.filtered.reverse();
+        }
+    };
+    let rooms: Vec<String> = (0..12).map(|n| format!("Room {n}")).collect();
+    let mut rooms: Vec<&str> = rooms.iter().map(String::as_str).collect();
+    rooms.insert(0, "Alpha");
     for (what, cover) in [("window", window), ("menu", menu)] {
         for button in [MouseButton::Left, MouseButton::Right] {
-            let mut seat = Seat::new(&ROOMS);
-            let finger = seat.down_on_room("Beta");
+            let mut seat = Seat::new(&rooms);
+            let fingers = rooms.iter().map(|name| seat.down_on_room(name));
+            let fingers: Vec<Finger> = fingers.collect();
             cover(&mut seat);
             seat.draw();
-            assert_eq!(seat.under(&finger), None, "{what}");
+            let is_row = |finger: &&Finger| {
+                let hit = seat.app.hits.at(finger.at.0, finger.at.1);
+                matches!(hit, Some(HitId::Palette(_) | HitId::Menu(_)))
+            };
+            let finger = fingers.iter().find(is_row).expect("a row of it");
             let before = seat.terminal.backend().to_string();
-            // The rows of the window change, and are not drawn yet.
-            if let Some(Modal::Palette(palette)) = &mut seat.app.modal {
-                palette.filtered.reverse();
-            }
-            seat.click(&finger, button);
+            change(&mut seat);
+            seat.click(finger, button);
             assert_eq!((seat.open(), seat.toast()), (None, None), "{what}");
-            if let Some(Modal::Palette(palette)) = &mut seat.app.modal {
-                palette.filtered.reverse();
-            }
+            change(&mut seat);
             seat.draw();
             assert_eq!(seat.terminal.backend().to_string(), before, "{what}");
+
+            // (A click that is no touch is told, at the same place.)
+            if what == "window" && button == MouseButton::Left {
+                change(&mut seat);
+                let (at, touched) = (finger.at, None);
+                seat.tap(&Finger { at, touched });
+                assert_eq!(seat.toast(), Some(JUST_CHANGED));
+            }
         }
     }
-
-    // (A click that is no touch is told.)
-    let mut seat = Seat::new(&ROOMS);
-    seat.app.perform(Action::OpenPalette);
-    seat.draw();
-    let entry = seat.app.hits.rect_of(HitId::Palette(0)).unwrap();
-    if let Some(Modal::Palette(palette)) = &mut seat.app.modal {
-        palette.filtered.reverse();
-    }
-    let mut finger = seat.down_at((entry.x, entry.y));
-    finger.touched = None;
-    seat.tap(&finger);
-    assert_eq!(seat.toast(), Some(JUST_CHANGED));
 }
 
 /// On a phone a chat takes the place of the room list, and the rooms bar goes with the chat: what

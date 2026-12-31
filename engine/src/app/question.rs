@@ -502,8 +502,13 @@ impl App {
 
     /// A frame was drawn, with everything in it.
     pub(crate) fn question_frame_done(&mut self) {
+        let asked = self.question().is_some();
         if self.asking.frame_done() {
             self.show_toast(NO_ROOM);
+        }
+        // While something is asked, a window tells nothing else: the frame that has no room for the
+        // question lacks both.
+        if asked && self.question().is_none() {
             self.dirty = true;
         }
     }
@@ -1354,6 +1359,23 @@ mod tests {
                 assert!(!done(&mut commands), "{words}");
                 assert!(on_screen(&mut app, SIZE).contains(words), "{words}");
             }
+        }
+    }
+
+    /// Whoever has read the question needs no word about it, but the window may tell something else
+    /// now.
+    #[test]
+    fn a_frame_that_has_no_room_for_a_question_any_more_is_followed_by_another() {
+        for (words, mut app, _commands) in asking_windows() {
+            enter(&mut app);
+            assert!(on_screen(&mut app, SIZE).contains(words), "{words}");
+            app.toast = None;
+            app.take_dirty();
+            assert!(!on_screen(&mut app, (18, 30)).contains("gain"), "{words}");
+            assert!(app.take_dirty(), "{words}");
+            assert!(app.toast.is_none(), "{words}");
+            on_screen(&mut app, (18, 30));
+            assert!(!app.take_dirty(), "one is enough: {words}");
         }
     }
 

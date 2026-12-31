@@ -8,7 +8,7 @@ use super::dialog::{DIALOG_WIDTH, Dialog, draw_dialog};
 use super::field::{Field, form_field};
 use super::form::fit_lines;
 use super::hit::{HitId, InputTarget};
-use super::modal::{button, centered, popup, row};
+use super::modal::{button, centered, popup, popup_told, row};
 use super::pills::{Pill, button_rows};
 use crate::action::Action;
 use crate::app::App;
@@ -20,7 +20,7 @@ use crate::devices::{
 };
 use crate::matrix::{Identity, Session};
 use crate::recovery::{KEY_BUTTONS, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey, key_rows};
-use crate::text::{sanitize_line, split_at_width, truncate, width, wrap};
+use crate::text::{is_blank, sanitize_line, split_at_width, truncate, width, wrap};
 use crate::theme::Role;
 
 const LIST_WIDTH: u16 = 90;
@@ -722,10 +722,7 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
                 Role::Text,
             );
             if *rejected {
-                note = Some((
-                    "That password was not accepted. Nothing was changed.".to_owned(),
-                    Role::Error,
-                ));
+                note = Some((crate::recovery::NOT_ACCEPTED.to_owned(), Role::Error));
             }
         }
         SetUpStep::Web { url: Some(url) } => {
@@ -843,10 +840,7 @@ fn draw_catch(frame: &mut Frame, app: &mut App, area: Rect, form: &mut CatchForm
             text("", Role::Text);
             text("The key is used once, and not kept.", Role::Muted);
             if *rejected {
-                note = Some((
-                    "That is not your recovery key. Nothing was changed.".to_owned(),
-                    Role::Error,
-                ));
+                note = Some((crate::catching::NOT_THE_KEY.to_owned(), Role::Error));
             }
         }
         CatchStep::Offer { .. } => {
@@ -971,6 +965,8 @@ fn fewer_buttons(
 /// it ", the only way out, stay. While the key is being saved, what has the focus stays with
 /// it, the file's name or the buttons, before the other of the two: Enter and Esc work from
 /// either. Only where the key has no room even so, it is cut, and says so.
+///
+/// So it is no window for [`super::form`], where the words one reads are the first to give way.
 fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) {
     let inner_width = DIALOG_WIDTH
         .min(area.width.saturating_sub(2))
@@ -1007,28 +1003,22 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
     let placed = button_rows(&labels, inner_width);
     let button_count = placed.last().map_or(0, |(row, _)| *row as usize + 1);
     let mut notes: Vec<(String, Role)> = Vec::new();
+    // What became of saving the file, if anything did yet.
+    let mut news = false;
     if let Some(save) = &shown.save {
         if save.request.is_some() {
             notes.push(("Saving…".to_owned(), Role::Muted));
-        } else if let Some(error) = &save.error {
+        } else if let Some(error) = save.error.as_ref().filter(|error| !is_blank(error)) {
             notes.push((error.clone(), Role::Error));
         }
+        news = !notes.is_empty();
     } else if let Some(note) = &shown.note {
         notes.push((note.clone(), Role::Muted));
     }
     if shown.old_key_left {
-        notes.push((
-            "The copies of your keys locked with the old recovery key could not all be \
-             removed: the old key may still open them. Make a new key again later."
-                .to_owned(),
-            Role::Error,
-        ));
+        notes.push((crate::recovery::OLD_KEY_LEFT.to_owned(), Role::Error));
     }
-    // What became of saving the file, if anything did yet.
-    let news = shown
-        .save
-        .as_ref()
-        .is_some_and(|save| save.request.is_some() || save.error.is_some());
+    let told = !notes.is_empty();
     if saving && !news {
         notes.push((
             "Only you can read the file. Nothing is overwritten: a file of that name \
@@ -1037,12 +1027,11 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
             Role::Muted,
         ));
     }
-    let note_lines: Vec<Line> = notes
+    let note_lines: Vec<(String, Role)> = notes
         .iter()
         .flat_map(|(text, role)| {
-            wrap(&sanitize_line(text), inner_width.max(1))
-                .into_iter()
-                .map(|part| Line::from(Span::styled(part, theme.style(*role))))
+            let lines = wrap(&sanitize_line(text), inner_width.max(1));
+            lines.into_iter().map(move |line| (line, *role))
         })
         .collect();
     // The rows below the words: the key, a gap, the field, the buttons, the notes.
@@ -1061,18 +1050,8 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
     let Some(rect) = centered(area, DIALOG_WIDTH, height.max(6)) else {
         return;
     };
-    let title = if shown.reset {
-        "Your new recovery key"
-    } else {
-        "Your recovery key"
-    };
-    let footer = if saving {
-        "Tab next · Enter save · Esc back"
-    } else {
-        "c copy · s save · Tab choose · Enter"
-    };
-    let inner = popup(frame, app, area, rect, title, footer);
-    let inner_height = inner.height as usize;
+    // (Without the border.)
+    let inner_height = usize::from(rect.height).saturating_sub(2);
     // The buttons that show, in their order.
     let first_note = usize::from(news);
     let fits = |others: usize| inner_height >= rows.len() + others + first_note;
@@ -1106,6 +1085,25 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
     left -= note_gap as usize;
     // What is left is for the words, after the blank first row and the gap below them.
     intro.truncate(left.saturating_sub(2));
+
+    // The key is never cut for something that can be asked for again, nor is the way out. Where
+    // those two leave no row, what came of the last button stands in place of the title: what this
+    // window is about can be seen by the key.
+    let in_title = notes.first().filter(|_| told && note_rows == 0);
+    let title = if shown.reset {
+        "Your new recovery key"
+    } else {
+        "Your recovery key"
+    };
+    let footer = if saving {
+        "Tab next · Enter save · Esc back"
+    } else {
+        "c copy · s save · Tab choose · Enter"
+    };
+    let inner = match in_title {
+        Some((text, role)) => popup_told(frame, app, area, rect, (text, *role), footer),
+        None => popup(frame, app, area, rect, title, footer),
+    };
     let mut y = u16::from(left > 1);
     let words = !intro.is_empty();
     for line in intro {
@@ -1157,7 +1155,8 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
         }
     }
     y += button_count as u16 + note_gap;
-    for line in note_lines.into_iter().take(note_rows) {
+    for (line, role) in fit_lines(note_lines, note_rows, inner_width) {
+        let line = Line::from(Span::styled(line, theme.style(role)));
         crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &line);
         y += 1;
     }

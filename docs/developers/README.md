@@ -66,8 +66,8 @@ leaves out `engine/src/` in front of the engine's files.
 | What a user can do, and its keys, menus and palette entries | `action.rs`, with a row for each action in `action/table.rs`; `keymap.rs`, `menu.rs`, `palette.rs` |
 | What the app shows of Matrix (a message, a room, who may do what), in types of our own | `model.rs`, `model/` (a file per subject) |
 | Drawing, and what a click hits | `ui/`, `ui/timeline.rs` and `ui/timeline/` for the messages, `ui/hit.rs` |
-| Windows and text fields | `modal.rs`, `modal/` (a file per window), `lineedit.rs`; drawn in `ui/`, with `ui/form.rs`, `ui/field.rs`, `ui/pills.rs` and `ui/text_popup.rs` for what they share |
-| A new chat, Room info, inviting, room addresses | `manage.rs`, `manage/` |
+| Windows and text fields | `modal.rs`, `modal/` (a file per window), `lineedit.rs`; drawn in `ui/`, with `ui/form.rs`, `ui/field.rs`, `ui/pills.rs`, `ui/row_words.rs` and `ui/text_popup.rs` for what they share |
+| A new chat, Room info, inviting, room addresses | `manage.rs`, `manage/`; drawn in `ui/roominfo.rs`, `ui/roominfo/` |
 | Message text | `rich.rs`, `rich/` (received HTML), `format.rs` (typed Markdown), `highlight.rs` (code), `complete.rs` |
 | Pictures, sound, video | `images.rs`, `images/`, `audio.rs`, `movie.rs`, `transcode.rs`; `matrix/media.rs` and `matrix/media/` for what is fetched; the picture viewer in `app/media/` |
 | Files on the user's disk, which may be on a network drive that is gone | `user_fs.rs` (its top says how the three belong together), `app/fs_query.rs`, `shell/terminal/fs_runner.rs`, each with its folder |

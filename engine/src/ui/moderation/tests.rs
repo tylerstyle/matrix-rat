@@ -1,3 +1,7 @@
+//! What is asked before a role is given: it is there with the whole of the chosen role, or not at
+//! all. Also the window's title with the name of a person, in any number of columns. How a ban is
+//! asked for is looked at in `ui/tests/moderation.rs`.
+
 use super::{
     RoleQuestion, RoleRows, draw_role_chooser, last_admin, raise_words, role_lines, title_naming,
 };
@@ -9,7 +13,7 @@ use crate::modal::Modal;
 use crate::person::{Own, Person};
 use crate::text::width;
 use crate::ui::hit::HitId;
-use crate::ui::roominfo::wrap_words;
+use crate::ui::row_words::wrap_words;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 

@@ -1,12 +1,14 @@
 //! The pages behind the lines of a room's settings: who may join, encryption, a new version of
 //! the room, spaces, its picture, its addresses and who may do what.
 
-use super::{draw_pill_buttons, draw_slot_buttons, draw_subview_status, fit, hit, info_rect};
+use super::bottom_line::draw_subview_status;
+use super::buttons::{draw_pill_buttons, draw_slot_buttons, tight_pills_width};
+use super::{hit, info_rect};
 use crate::app::App;
 use crate::app::question::About;
 use crate::manage::{
     Click, InfoPopup, OnTop, PermAction, RoomSetting, SettingSubview, SpaceChoice, UNKNOWN_SPACE,
-    address_entries, validate_permissions_draft,
+    address_entries,
 };
 use crate::matrix::{RoomAllow, RoomGuestAccess, RoomHistory, RoomJoinRule};
 use crate::rowguard::{CHOOSE_ANOTHER, RowGuard};
@@ -14,7 +16,7 @@ use crate::text::{sanitize_line, truncate, width, wrap, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 use crate::ui::field::{Field, form_field};
 use crate::ui::hit::InputTarget;
-use crate::ui::modal::{centered, popup, row};
+use crate::ui::modal::{centered, draw_last_row, fit, popup, row};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
@@ -326,8 +328,8 @@ fn draw_setting_picker<T>(
     }
     draw_subview_status(
         frame,
-        theme,
-        row(inner, status_row),
+        app,
+        inner,
         info.busy,
         info.error.as_deref(),
         info.notice.as_deref(),
@@ -388,15 +390,12 @@ fn draw_spaces_subview(
         return;
     }
     let busy = info.busy.is_some();
-    let (buttons_at, list_end, status_row) = match inner.height {
-        3 => (1, 1, 2),
-        4 => (2, 2, 3),
-        5 => (3, 2, 4),
-        h => {
-            let status_row = h - 1;
-            let buttons_at = h - 3;
-            (buttons_at, buttons_at - 1, status_row)
-        }
+    // (What became of it has the last row.)
+    let (buttons_at, list_end) = match inner.height {
+        3 => (1, 1),
+        4 => (2, 2),
+        5 => (3, 2),
+        h => (h - 3, h - 4),
     };
     let mut y = 0;
     let need = 3.min(spaces.len().max(1) as u16) + u16::from(kept.is_some());
@@ -491,8 +490,8 @@ fn draw_spaces_subview(
     );
     draw_subview_status(
         frame,
-        theme,
-        row(inner, status_row),
+        app,
+        inner,
         info.busy,
         error.or(info.error.as_deref()),
         None,
@@ -551,14 +550,6 @@ fn address_pills(
     pills
 }
 
-pub(super) fn tight_pills_width(pills: &[(&str, Click)]) -> usize {
-    if pills.is_empty() {
-        0
-    } else {
-        pills.iter().map(|(l, _)| width(l)).sum::<usize>() + pills.len() - 1
-    }
-}
-
 /// The end of the question before an address goes, by itself where the whole has no room.
 pub(in crate::ui) const SHORT_CONFIRM: &str = "Del or click again to confirm.";
 
@@ -608,9 +599,6 @@ fn draw_addresses_subview(
         "↑↓ list · Read-only · Esc back"
     };
     let inner = popup(frame, app, area, rect, "Room addresses", footer);
-    if inner.width < 18 || inner.height < 3 {
-        return;
-    }
     let asked = match app.question() {
         Some(About::Address(address)) => Some(address.clone()),
         _ => None,
@@ -1038,15 +1026,12 @@ fn draw_addresses_subview(
         && notice.or(info.notice.as_deref()).is_none()
         && let Some(err) = details.local_aliases_error.as_deref()
     {
-        frame.render_widget(
-            Line::from(Span::styled(truncate(err, room), theme.style(Role::Error))),
-            row(inner, status_row),
-        );
+        draw_last_row(frame, app, inner, (err, Role::Error));
     } else {
         draw_subview_status(
             frame,
-            theme,
-            row(inner, status_row),
+            app,
+            inner,
             info.busy,
             error.or(info.error.as_deref()),
             notice.or(info.notice.as_deref()),
@@ -1082,9 +1067,6 @@ fn draw_permissions_subview(
         "Read-only · Esc back"
     };
     let inner = popup(frame, app, area, rect, "Room permissions", footer);
-    if inner.width < 20 || inner.height < 3 {
-        return;
-    }
     let room = inner.width as usize;
     let busy = info.busy.is_some();
     let Some(details) = &info.details else {
@@ -1094,11 +1076,7 @@ fn draw_permissions_subview(
         );
         return;
     };
-    let live_err = if editable {
-        validate_permissions_draft(details, draft).err()
-    } else {
-        None
-    };
+    let live_err = info.levels_refused(draft);
     let status_row = inner.height - 1;
     let full_needed = 2 + PermAction::ALL.len() as u16 + 3;
     let (show_banner, list_y, avail, skip, btn_y) = if inner.height >= full_needed {
@@ -1225,8 +1203,8 @@ fn draw_permissions_subview(
 
     draw_subview_status(
         frame,
-        theme,
-        row(inner, status_row),
+        app,
+        inner,
         info.busy,
         error.or(live_err.as_deref()).or(info.error.as_deref()),
         info.notice.as_deref(),

@@ -64,9 +64,7 @@ every_stage! {
     },
     CatchUpStage::Nothing => CatchUpStage::Nothing,
     CatchUpStage::NothingInNewest => CatchUpStage::NothingInNewest,
-    CatchUpStage::Failed(_) => {
-        CatchUpStage::Failed("the command ended with an error".to_owned())
-    },
+    CatchUpStage::Failed { .. } => CatchUpStage::failed("the command ended with an error"),
 }
 
 /// Opens the window `action` opens and sets it to a stage with `set`: its hint line has an

@@ -7,7 +7,8 @@
 //! (`crate::time::given`), keeps its things in memory and finds no programs; what it asks
 //! of the machine around it (a link to open, the clipboard, whether a file is there) is
 //! dropped unanswered. With a worker it hears everything a worker can say (`app::samples`),
-//! as an answer to what it asked last or out of the blue. A run ends where the app would end.
+//! as an answer to what it asked last or out of the blue. Now and then what the open window was
+//! asked for goes wrong (`errors::put`). A run ends where the app would end.
 //!
 //! The rules ([`check`] panics where one does not hold, after a line `finding: ...` by
 //! which `fuzz/run.sh` tells its cases apart; [`KNOWN`] is what does not hold yet):
@@ -33,11 +34,13 @@
 //!     paste and a click change ([`App::lost_line`]).
 //! 13. The rows of the messages that were kept from the frame before are what they would be laid
 //!     out as now ([`ui::outdated_row`]).
+//! 14. A window that tells what went wrong shows the beginning of it.
 //!
 //! `STEPS=1` in the environment prints each step of a run as it is taken, and the frame in
 //! which a rule was broken or the last one, for a case the fuzzer found. All of it is the demo's and this
 //! file's, nothing private.
 
+mod errors;
 mod windows;
 
 use std::time::Duration;
@@ -191,6 +194,7 @@ pub(crate) enum Rule {
     KeyShown,
     OneField,
     RowsAsNow,
+    ErrorShown,
 }
 
 /// A rule that did not hold.
@@ -259,8 +263,6 @@ const KNOWN: &[Known] = &{
         Known::new(FocusShown, "Settings", "the field ", (32, 0), "0e009a000a5d2b"),
         Known::new(FocusShown, "PollForm", "the field Answer", (25, 0), "6d00ee00"),
         Known::new(FocusShown, "RoomInfo", "the field ", (27, 0), "57005e000a3239"),
-        Known::new(FocusShown, "RoomInfo Addresses", "the field Address", (25, 0), "6100be00"),
-        Known::new(FocusShown, "RoomInfo Permissions", "Do(Manage(SettingSlot(", (28, 0), "5900b200000000"),
         // The label in front of a field reaches past the window it is in.
         Known::new(OnTheScreen, "Settings", "InputLabel(", (30, 0), "0e0022000ac803"),
         Known::new(InsideTheWindow, "Settings", "InputLabel(", (30, 0), "0e0016000a7200"),
@@ -301,6 +303,7 @@ pub(crate) fn check(data: &[u8]) {
         Rule::KeyShown => panic!("a recovery key is cut: {at}"),
         Rule::OneField => panic!("the field with the keys is not the one that changes: {at}"),
         Rule::RowsAsNow => panic!("the messages are drawn as they were before: {at}"),
+        Rule::ErrorShown => panic!("nothing is seen of what went wrong: {at}"),
     }
 }
 
@@ -345,6 +348,9 @@ struct Run<'a> {
     /// The last thing done was to scroll: what has the focus may be out of sight now, as
     /// the user wished.
     scrolled: bool,
+    /// An error among words that the user has moved with a key since it came: its beginning may be
+    /// out of sight now, until something else is said or it comes anew.
+    read_on: Option<String>,
     steps: usize,
     /// The app would have ended.
     over: bool,
@@ -389,6 +395,7 @@ impl<'a> Run<'a> {
             height,
             asked: None,
             scrolled: false,
+            read_on: None,
             steps: 0,
             over: false,
             aloud: std::env::var_os("STEPS").is_some_and(|value| value == "1"),
@@ -456,7 +463,17 @@ impl<'a> Run<'a> {
             .set_key_bar(self.app.platform.is_browser() && phone);
     }
 
+    /// What the user has in front of them now. Where a frame has found out something that only the
+    /// next one tells (a question had no room), the app draws that at once.
     fn draw(&mut self) {
+        self.app.take_dirty();
+        self.draw_frame();
+        if self.app.take_dirty() {
+            self.draw_frame();
+        }
+    }
+
+    fn draw_frame(&mut self) {
         let app = &mut self.app;
         #[cfg_attr(
             not(test),
@@ -597,6 +614,19 @@ impl<'a> Run<'a> {
             // (Told apart by a bit that no older case has: those say what they always did.)
             28 | 29 if kind >= 128 && self.commands.is_some() => self.sample(a, b),
             28 | 29 => self.news(a, b),
+            // (Of a window, what has gone wrong; without one, an action.)
+            30 if self.app.modal.is_some() => {
+                self.say(format_args!("something goes wrong"));
+                let app = &mut self.app;
+                let told = match a % 3 {
+                    0 => errors::put_on_page(app),
+                    1 => errors::pick_too_high(app),
+                    _ => false,
+                };
+                if !told {
+                    errors::put(app);
+                }
+            }
             30 => {
                 // What the palette and the menus of the main view run.
                 if let Some(spec) = ACTIONS.get(pair % ACTIONS.len())
@@ -624,6 +654,9 @@ impl<'a> Run<'a> {
             return Ok(());
         }
         self.draw();
+        if errors::of(&self.app) != self.read_on {
+            self.read_on = None;
+        }
         if let Some(target) = self.app.lost_line() {
             let otherwise = "another field is changed, or none".to_owned();
             self.broken(Rule::OneField, format!("{target:?}"), otherwise)?;
@@ -633,7 +666,13 @@ impl<'a> Run<'a> {
 
     fn input(&mut self, event: InputEvent) {
         self.say(format_args!("{event:?}"));
+        let said = |app: &App| (errors::of(app), errors::words_at(app));
+        let (error, at) = said(&self.app);
         self.app.on_event(event);
+        let (error_now, at_now) = said(&self.app);
+        if error_now == error && at.is_some() && at_now.is_some() && at_now != at {
+            self.read_on = error_now;
+        }
     }
 
     fn key(&mut self, key: KeyEvent) -> Result<(), Broken> {
@@ -1033,7 +1072,8 @@ impl<'a> Run<'a> {
             let at = format!("the window at {frame:?}");
             self.broken(Rule::QuestionShown, words, at)?;
         }
-        self.key_rule(frame)
+        self.key_rule(frame)?;
+        self.error_rule(frame)
     }
 
     /// What stands in the window `frame`, line after line, without its lines and signs.
@@ -1082,6 +1122,32 @@ impl<'a> Run<'a> {
         }
         let at = format!("the window at {frame:?}");
         self.broken(Rule::KeyShown, "the key".to_owned(), at)
+    }
+
+    /// The rule for what went wrong, in the window `frame`. An error among words that scroll may be
+    /// out of sight where the user has just scrolled, or has moved these words with a key.
+    fn error_rule(&self, frame: Rect) -> Result<(), Broken> {
+        let error = errors::of(&self.app).filter(|_| !self.scrolled);
+        let read_on = self.read_on.as_ref().filter(|_| errors::moved(&self.app));
+        let Some(error) = error.filter(|error| read_on != Some(error)) else {
+            return Ok(());
+        };
+        let buffer = self.terminal.backend().buffer();
+        let mut text = String::new();
+        for y in frame.top()..frame.bottom() {
+            let mut x = frame.left();
+            while let Some(cell) = buffer.cell((x, y)).filter(|_| x < frame.right()) {
+                let letter = cell.symbol();
+                text.push_str(letter);
+                // The cell behind a wide letter still has what stood there before.
+                x += crate::text::width(letter).max(1) as u16;
+            }
+        }
+        if errors::begins_in(&text, &error) {
+            return Ok(());
+        }
+        let at = format!("the window at {frame:?}");
+        self.broken(Rule::ErrorShown, "the error".to_owned(), at)
     }
 
     fn focus_rule(&self, targets: &[(Rect, HitId)]) -> Result<(), Broken> {
@@ -1557,23 +1623,27 @@ mod tests {
     /// that fails is written out in hex; `STEPS=1` and the test below it show its steps.
     #[test]
     fn random_keys_clicks_and_sizes_break_no_window() {
-        let seen: Vec<(BTreeSet<String>, usize)> = std::thread::scope(|scope| {
+        let seen: Vec<(BTreeSet<String>, BTreeSet<String>, usize)> = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..THREADS)
                 .map(|thread| {
                     scope.spawn(move || {
                         let mut windows = BTreeSet::new();
+                        let mut told = BTreeSet::new();
                         let mut steps = 0;
                         for number in (thread..RUNS).step_by(THREADS as usize) {
                             let data = bytes(number);
                             let run = follow(&data, |run| {
                                 windows.insert(window_name(&run.app));
+                                if errors::of(&run.app).is_some() && !run.scrolled {
+                                    told.insert(window_name(&run.app));
+                                }
                                 steps += 1;
                             });
                             if let Err(broken) = run {
                                 panic!("run {number} ({}): {broken:?}", hex(&data));
                             }
                         }
-                        (windows, steps)
+                        (windows, told, steps)
                     })
                 })
                 .collect();
@@ -1587,14 +1657,24 @@ mod tests {
                 .collect()
         });
         // The runs are only worth something if they get around.
-        let windows: BTreeSet<&String> = seen.iter().flat_map(|(windows, _)| windows).collect();
-        let steps: usize = seen.iter().map(|(_, steps)| steps).sum();
+        let windows: BTreeSet<&String> = seen.iter().flat_map(|(windows, ..)| windows).collect();
+        let steps: usize = seen.iter().map(|(.., steps)| steps).sum();
         assert!(
             windows.len() >= 55,
             "{} windows: {windows:?}",
             windows.len()
         );
         assert!(steps >= 15_000, "{steps} steps");
+        // Nor is the rule for errors, if hardly a window ever has one.
+        let told: BTreeSet<&String> = seen.iter().flat_map(|(_, told, _)| told).collect();
+        let all = errors::tests::windows();
+        let never: Vec<&String> = all.iter().filter(|window| !told.contains(window)).collect();
+        assert!(
+            never.is_empty(),
+            "no run has an error in these windows, of {}: {never:?}. `errors::put` brings it there; \
+             if it does, the runs are too few",
+            all.len()
+        );
     }
 
     /// One run by its hex, for a case of the fuzzer's (`od -An -v -tx1 <file>` prints it):
@@ -1671,6 +1751,19 @@ mod tests {
             "6b0d19a00a0100050003050f030a158a",
             "000e6100190300126105177472001696121309002502050f03130000124405",
         ]),
+        ("whether to leave a room whose details did not come", &[
+            "181818684b0b519ef1b005b6962c84ee",
+        ]),
+        ("why the details of a room did not come, once there was no room to ask", &[
+            "1b8b0a0697bfe284eecf5e83acc0e800",
+        ]),
+        ("why a verification ended, below words that were scrolled", &["0d59f3fd62ade93ed2d9"]),
+        ("the pinned messages, while a new connection looks them up", &[
+            "65dc7794c93630cd371a8bd93b4bbba336fc9c0e6db78c48568b5163fcd7d09d0990",
+        ]),
+        ("what is said beside a list of pinned messages", &[
+            "65dc7794c93630cd371a8bd93b4bbba336fc9c0e6db78c48568b5163fcd7d01e0000",
+        ]),
         ("the way out of the new recovery key, its buttons, its file", &[
             "42010200", "42010300", "45010300",
         ]),
@@ -1687,6 +1780,11 @@ mod tests {
         ("a question or a recovery key that could not be read", &[
             "45010200", "42000000170200", "001e2c62003f490ad490", "4b000000",
             "621e17000a0103", "6218ac000a0203", "000f0202050f030001000a0100",
+        ]),
+        ("what went wrong in the login, and in the window that sets up encryption", &[
+            "338de4e19f2ec25970b33d7d2a", "2a5b34c78d1ce7f590a91d375a107df5",
+            "6ac193e3eb10a8edafb878049dfccbdb7102a826ef0c5bfd26",
+            "0d6b9345cb5181cdf0a5400523a98bc7f1c884467d95",
         ]),
         ("a new room, a room's preview", &[
             "65010200000100", "65010300120303000306", "120102000a14000a1c00",
@@ -1819,6 +1917,16 @@ mod tests {
             .filter(|(_, id)| !matches!(id, HitId::Palette(_)))
             .collect();
         assert_eq!(rule(run.window_rules(&without_rows)), Some(Rule::ListShown));
+        // The window has more to tell than was drawn.
+        let mut form = crate::manage::NewPopup::new(crate::manage::Stage::Create);
+        let before = run.app.modal.replace(Modal::New(Box::new(form.clone())));
+        run.draw();
+        assert_eq!(rule(run.rules()), None);
+        form.error = Some("No connection to the server.".to_owned());
+        run.app.modal = Some(Modal::New(Box::new(form)));
+        assert_eq!(rule(run.rules()), Some(Rule::ErrorShown));
+        run.app.modal = before;
+        run.draw();
         // A message goes and nobody says so: its rows are still there.
         assert_eq!(rule(run.rules()), None);
         let open = run.app.open_index().unwrap();

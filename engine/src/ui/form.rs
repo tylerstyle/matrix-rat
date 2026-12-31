@@ -15,7 +15,8 @@
 //! 4. a line of words that scroll: in one line all of them can still be read,
 //! 5. beside news, the button that pastes: whoever pasted something wrong pastes again,
 //! 6. the rest of the news: what the window is for its title says, too, but not what went wrong,
-//! 7. the first line of each group of words: what is asked, and whom or what it is about,
+//! 7. the first line of each group of words: what is asked, and whom or what it is about. A line
+//!    in more than one look is a group of its own,
 //! 8. without news, the button that pastes: there are other ways to paste,
 //! 9. the rest of the words, and then that of a hint,
 //! 10. the rows that buttons take to stand two columns apart,
@@ -26,14 +27,15 @@
 //!
 //! [`super::dialog`] is the short form for a window with the usual parts in the usual order.
 //! A window with a list in it, or with more to weigh up than this (the login, the recovery key
-//! while it is shown), draws itself; its fields are drawn by [`super::field`] all the same.
+//! while it is shown), draws itself; its fields are drawn by [`super::field`] all the same. One
+//! that has only a row of its own leaves its place free ([`Part::Own`]).
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::field::{Field, form_field};
+use super::field::{FIELD_LABEL, Field, form_field};
 use super::hit::{HitId, HitMap};
 use super::modal::{centered, draw_paste_text, popup};
 use super::pills::{Pill, close_rows_of, pill_row, rows_of};
@@ -61,10 +63,17 @@ pub(super) enum Part<'a> {
     /// Words that scroll where they have not the room, and how far they are: for a window whose
     /// keys and wheel do that.
     Scrolled(Vec<(String, Style)>, &'a mut usize),
+    /// A line of words in more than one look. It is not broken: whoever writes it makes it fit.
+    Line(Line<'a>),
     Field(Field<'a>),
+    Choice(Choice<'a>),
     Switch(Switch<'a>),
     /// In one row, or in as many as they need.
     Buttons(Vec<Pill<'a>>),
+    /// A row of buttons that the window draws itself, in the place that [`draw_form`] gives back.
+    Own {
+        focused: bool,
+    },
     News(News),
     /// The button that pastes into the field with the focus.
     Paste,
@@ -78,6 +87,15 @@ pub(super) struct Switch<'a> {
     pub(super) hit: HitId,
 }
 
+/// What is chosen, beside its label. The labels stand in one column with those of the fields.
+pub(super) struct Choice<'a> {
+    pub(super) label: &'a str,
+    pub(super) value: Vec<Span<'a>>,
+    pub(super) focused: bool,
+    /// What a click on it does; `None` while it does nothing.
+    pub(super) hit: Option<HitId>,
+}
+
 /// What is being done, or what became of it.
 pub(super) struct News {
     /// Often what a server said. Empty while there is nothing to tell.
@@ -87,6 +105,21 @@ pub(super) struct News {
     /// The rows that are free for it from the start, so that the window does not move when it
     /// comes.
     pub(super) kept: usize,
+}
+
+impl News {
+    /// How many lines it is on `room` columns: none where nothing of it could be seen.
+    pub(super) fn lines(&self, room: usize) -> usize {
+        self.broken(room).len()
+    }
+
+    fn broken(&self, room: usize) -> Vec<String> {
+        // Of news of which nothing can be seen a blank line would have the first claim.
+        match is_blank(&self.text) {
+            true => Vec::new(),
+            false => wrap_at_spaces(&sanitize_line(&self.text), room.max(1)),
+        }
+    }
 }
 
 /// What a part asks for.
@@ -107,7 +140,7 @@ enum Kind {
     Words,
     /// Words that scroll.
     Scrolled,
-    /// A field, a switch, or buttons.
+    /// A field, a choice, a switch, or buttons.
     Control,
     /// What went wrong, or what became of it.
     News,
@@ -172,10 +205,14 @@ enum Written<'a> {
     Words(Vec<(String, Style)>),
     /// The lines, the paragraphs they are of, and how far they are scrolled.
     Scrolled(Vec<(String, Style)>, Vec<(String, Style)>, &'a mut usize),
+    Line(Line<'a>),
     Field(Field<'a>),
+    Choice(Choice<'a>),
     Switch(Switch<'a>),
     /// And the rows they need, one column apart and two.
     Buttons(Vec<Pill<'a>>, usize, usize),
+    /// Whether it has the focus.
+    Own(bool),
     /// And the rows kept for it.
     News(Vec<String>, Role, usize),
     Paste,
@@ -187,22 +224,18 @@ impl<'a> Written<'a> {
             Part::Gap => Self::Gap,
             Part::Words(text) => Self::Words(lines_of(&text, room)),
             Part::Scrolled(text, scroll) => Self::Scrolled(lines_of(&text, room), text, scroll),
+            Part::Line(line) => Self::Line(line),
             Part::Field(field) => Self::Field(field),
+            Part::Choice(choice) => Self::Choice(choice),
             Part::Switch(switch) => Self::Switch(switch),
+            Part::Own { focused } => Self::Own(focused),
             Part::Buttons(pills) => {
                 let labels: Vec<&str> = pills.iter().map(|pill| pill.label).collect();
                 let close = close_rows_of(&labels, room as u16).into();
                 let rows = rows_of(&labels, room as u16).into();
                 Self::Buttons(pills, close, rows)
             }
-            Part::News(News { text, role, kept }) => {
-                // Of news of which nothing can be seen a blank line would have the first claim.
-                let lines = match is_blank(&text) {
-                    true => Vec::new(),
-                    false => wrap_at_spaces(&sanitize_line(&text), room),
-                };
-                Self::News(lines, role, kept)
-            }
+            Part::News(news) => Self::News(news.broken(room), news.role, news.kept),
             Part::Paste => Self::Paste,
         }
     }
@@ -222,8 +255,11 @@ impl<'a> Written<'a> {
             Self::Gap => need(Kind::Gap, 0, 1),
             Self::Words(lines) => need(Kind::Words, written(lines), lines.len()),
             Self::Scrolled(lines, ..) => need(Kind::Scrolled, written(lines), lines.len()),
+            Self::Line(_) => need(Kind::Words, 1, 1),
             Self::Field(field) => control(1, 1, field.has_focus()),
+            Self::Choice(choice) => control(1, 1, choice.focused),
             Self::Switch(switch) => control(1, 1, switch.focused),
+            Self::Own(focused) => control(1, 1, *focused),
             Self::Buttons(pills, close, rows) => {
                 control(*close, *rows, pills.iter().any(|pill| pill.focused))
             }
@@ -242,12 +278,14 @@ impl<'a> Written<'a> {
     /// Draws it on the rows of `at`, which may be fewer than it needs.
     fn draw(self, frame: &mut Frame, app: &mut App, theme: &Theme, at: Rect) {
         match self {
-            Self::Gap => {}
+            Self::Gap | Self::Own(_) => {}
             Self::Words(lines) => draw_lines(frame, at, lines),
+            Self::Line(line) => crate::ui::draw_line(frame.buffer_mut(), at, &line),
             Self::Scrolled(lines, text, scroll) => {
                 draw_scrolled(frame, theme, at, lines, &text, scroll);
             }
             Self::Field(field) => form_field(frame, &mut app.hits, theme, at, field),
+            Self::Choice(choice) => draw_choice(frame, &mut app.hits, theme, at, choice),
             Self::Switch(switch) => draw_switch(frame, &mut app.hits, theme, at, &switch),
             Self::Buttons(pills, ..) => {
                 pill_row(frame, &mut app.hits, theme, at, &pills);
@@ -414,6 +452,20 @@ fn draw_scrolled(
             let mark = Line::styled(mark, theme.style(Role::Muted));
             frame.render_widget(mark, Rect::new(beside.right(), y, 1, 1));
         }
+    }
+}
+
+/// `Access       ◂ Private ▸`
+fn draw_choice(frame: &mut Frame, hits: &mut HitMap, theme: &Theme, at: Rect, choice: Choice) {
+    let role = match choice.focused {
+        true => Role::TitleFocused,
+        false => Role::Muted,
+    };
+    let label = Span::styled(format!("{:<FIELD_LABEL$}", choice.label), theme.style(role));
+    let line: Vec<Span> = std::iter::once(label).chain(choice.value).collect();
+    crate::ui::draw_line(frame.buffer_mut(), at, &Line::from(line));
+    if let Some(hit) = choice.hit {
+        hits.add(at, hit);
     }
 }
 

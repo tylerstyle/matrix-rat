@@ -1,9 +1,12 @@
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
 
-use super::{Form, Kind, Need, News, Part, Switch, broken, draw_form, fit_lines, most_rows, share};
+use super::{
+    Choice, Form, Kind, Need, News, Part, Switch, broken, draw_form, fit_lines, most_rows, share,
+};
 use crate::app::App;
 use crate::lineedit::LineEdit;
 use crate::theme::Role;
@@ -323,6 +326,76 @@ fn what_is_cut_says_that_it_goes_on() {
         ]
     );
     assert!(places[1].is_empty() && places[4].is_empty());
+}
+
+/// A line in two looks, a choice, and a row of the window's own.
+fn others(_: &mut LineEdit) -> Form<'_> {
+    let (plain, bold) = (Style::new(), Style::new().add_modifier(Modifier::BOLD));
+    Form {
+        width: 40,
+        title: "Drinks",
+        footer: "Esc close",
+        parts: vec![
+            Part::Line(Line::from(vec![
+                Span::styled("Tea", bold),
+                Span::styled(" and coffee", plain),
+            ])),
+            Part::Choice(Choice {
+                label: "Cup",
+                value: vec![Span::raw("a big one")],
+                focused: false,
+                hit: Some(HitId::ReportIgnoreToggle),
+            }),
+            Part::Own { focused: true },
+            Part::News(News {
+                text: "Closed.".into(),
+                role: Role::Error,
+                kept: 0,
+            }),
+        ],
+    }
+}
+
+#[test]
+fn a_line_a_choice_and_a_row_of_the_window_s_own_have_their_places() {
+    let (rows, hits, places) = drawn((60, 20), others);
+    assert_eq!(
+        inside(&rows),
+        [" Tea and coffee", " Cup          a big one", "", " Closed."]
+    );
+    assert!(places.iter().all(|at| at.height == 1), "{places:?}");
+    assert!(hits.contains(&(places[1], HitId::ReportIgnoreToggle)));
+    // The line is words: they go first. The own row has the focus, and stays with the news.
+    let (_, _, places) = drawn((60, 6), others);
+    let shown: Vec<bool> = places.iter().map(|at| !at.is_empty()).collect();
+    assert_eq!(shown, [false, true, true, true]);
+    // Where not all controls have a row, it has one before those above it.
+    let (_, _, places) = drawn((60, 6), |typed| {
+        let mut form = others(typed);
+        let pot = Choice {
+            label: "Pot",
+            value: Vec::new(),
+            focused: false,
+            hit: None,
+        };
+        form.parts.insert(1, Part::Choice(pot));
+        form
+    });
+    let shown = places.iter().filter(|at| !at.is_empty()).count();
+    assert!(shown == 3 && !places[3].is_empty(), "{places:?}");
+}
+
+/// Whoever fills up a window with blank rows needs the lines that the news will have in it.
+#[test]
+fn news_tell_how_many_lines_they_are() {
+    let news = |text: &str| News {
+        text: text.into(),
+        role: Role::Error,
+        kept: 2,
+    };
+    assert_eq!(news("The kitchen is closed.").lines(36), 1);
+    assert_eq!(news("The kitchen is closed.").lines(12), 2);
+    assert_eq!(news(" \u{7} ").lines(12), 0);
 }
 
 #[test]

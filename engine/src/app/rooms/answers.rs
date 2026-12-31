@@ -242,8 +242,7 @@ impl App {
                 {
                     match result {
                         Ok(details) => info.set_details(*details),
-                        // What is shown stays, with the reason it may be out of date.
-                        Err(error) => info.error = Some(error),
+                        Err(error) => info.details_failed(error),
                     }
                 }
             }

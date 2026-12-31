@@ -72,6 +72,15 @@ fn a_field_for_a_file_of_the_browser_is_clicked_as_a_whole() {
 }
 
 #[test]
+fn a_mark_stands_before_what_is_typed_and_is_no_part_of_it() {
+    let (row, hits, cursor) = drawn(24, "tea", |field| field.mark("#").focused(true));
+    assert_eq!(row, "Drink        #tea______");
+    assert_eq!(cursor, Some(Position::new(17, 0)));
+    let text = (Rect::new(14, 0, 10, 1), HitId::Input(TARGET));
+    assert_eq!(hits, [label(24), text]);
+}
+
+#[test]
 fn the_hint_of_an_empty_field_goes_when_it_has_the_focus() {
     let hint =
         |typed, focused| drawn(24, typed, move |field| field.hint("(any)").focused(focused)).0;

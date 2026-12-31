@@ -206,7 +206,7 @@ fn no_last_messages_say_whether_the_room_has_none_or_loading_ended_first() {
     );
 
     let (stage, shown) = nothing(Some(Cut::LoadFailed));
-    assert!(stage == CatchUpStage::Failed("Could not load the messages.".to_owned()));
+    assert!(stage == CatchUpStage::failed("Could not load the messages."));
     assert!(shown.contains("Could not load the messages."), "{shown}");
     assert!(!shown.contains("No messages were found"), "{shown}");
 

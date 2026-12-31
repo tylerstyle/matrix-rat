@@ -138,10 +138,7 @@ fn status_line(frame: &mut Frame, app: &mut App, theme: &Theme, rect: Rect, list
 
 fn status_text(list: &ThreadsPopup) -> (String, Role) {
     if list.load == ThreadsLoad::Failed {
-        return (
-            "Could not load the server's thread list".to_owned(),
-            Role::Error,
-        );
+        return (crate::modal::THREADS_NOT_LOADED.to_owned(), Role::Error);
     }
     if list.load == ThreadsLoad::Loading && list.listed.is_empty() {
         return ("Loading threads…".to_owned(), Role::Muted);
