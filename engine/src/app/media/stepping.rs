@@ -529,7 +529,7 @@ impl App {
             match dir {
                 DigDir::Older => {
                     let msg = if offline {
-                        self.offline_or_demo_reason()
+                        self.offline_or_demo_notice()
                     } else {
                         VIEWER_NO_OLDER
                     };
@@ -537,7 +537,7 @@ impl App {
                 }
                 DigDir::NewerFromRoot if !has_newer => {
                     let msg = if offline {
-                        self.offline_or_demo_reason()
+                        self.offline_or_demo_notice()
                     } else if self.timeline.detached && !self.timeline.reached_end {
                         VIEWER_NO_NEWER_LOADED
                     } else {

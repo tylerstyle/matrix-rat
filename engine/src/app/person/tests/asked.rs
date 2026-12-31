@@ -4,6 +4,7 @@
 //! question ends by itself.
 
 use super::*;
+use crate::app::NOT_CONNECTED;
 
 /// Where the open window is.
 fn window(seat: &Seat) -> Rect {
@@ -539,7 +540,7 @@ fn the_last_admin_is_not_asked_for_nothing() {
         seat.app.on_matrix(MatrixEvent::SessionRestarting);
         seat.key(KeyCode::Enter);
         assert_eq!(ui::question_words(&seat.app), None, "{place:?}");
-        let why = "Not connected; try again once reconnected.";
+        let why = NOT_CONNECTED;
         assert_eq!(seat.error(), Some(why), "{place:?}");
         assert!(seat.roles().is_some(), "{place:?}");
     }

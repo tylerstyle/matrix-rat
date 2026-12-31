@@ -275,7 +275,12 @@ pub(super) const ERROR: &str =
 /// Such a window has a line in [`of`] and one here: from here the random events and the tests of
 /// this module know that there is something to ask for.
 pub(super) fn put(app: &mut App) {
-    let error = || Some(ERROR.to_owned());
+    say(app, ERROR);
+}
+
+/// As [`put`], with these words.
+fn say(app: &mut App, why: &'static str) {
+    let error = || Some(why.to_owned());
     let Some(modal) = &mut app.modal else {
         return;
     };
@@ -283,16 +288,16 @@ pub(super) fn put(app: &mut App) {
         Modal::Login(form) => match &mut form.code {
             Some(code) => {
                 if let CodeStep::Digits(digits) = &mut code.step {
-                    digits.error = Some(ERROR);
+                    digits.error = Some(why);
                 }
             }
             None => form.error = error(),
         },
         Modal::Recovery(form) => form.error = error(),
-        Modal::Verify(popup) if popup.has_field(&app.verify) => popup.say_why_not(ERROR),
+        Modal::Verify(popup) if popup.has_field(&app.verify) => popup.say_why_not(why),
         Modal::Verify(popup) if popup.kind == PopupKind::Flow => {
             if let Some(flow) = &mut app.verify.flow {
-                let reason = ERROR.to_owned();
+                let reason = why.to_owned();
                 flow.stage = VerifyStage::Cancelled { reason };
                 popup.rearm();
             }
@@ -307,8 +312,9 @@ pub(super) fn put(app: &mut App) {
             | Stage::Invite
             | Stage::Preview => form.error = error(),
         },
-        Modal::RoomInfo(info) if info.details.is_none() => info.details_failed(ERROR.to_owned()),
+        Modal::RoomInfo(info) if info.details.is_none() => info.details_failed(why.to_owned()),
         Modal::RoomInfo(info) => info.error = error(),
+        Modal::UserInfo(info) if info.profile.is_none() => info.not_looked_up(why.to_owned()),
         Modal::UserInfo(info) => info.error = error(),
         Modal::OwnProfile(form) => form.error = error(),
         Modal::Report(form) => form.error = error(),
@@ -320,15 +326,15 @@ pub(super) fn put(app: &mut App) {
         Modal::PollForm(form) => form.error = error(),
         Modal::PollVote(vote) => vote.error = error(),
         Modal::Keywords(popup) => popup.error = error(),
-        Modal::Keybinds(editor) => editor.feedback = Some((ERROR.to_owned(), true)),
+        Modal::Keybinds(editor) => editor.feedback = Some((why.to_owned(), true)),
         Modal::Threads(list) => list.load = ThreadsLoad::Failed,
         Modal::Sessions(popup) => match &mut popup.stage {
             SessionStage::Rename(form) => form.error = error(),
             SessionStage::SignOut(form) => form.error = error(),
-            SessionStage::List => app.devices.list = Some(Err(ERROR.to_owned())),
+            SessionStage::List => app.devices.list = Some(Err(why.to_owned())),
             SessionStage::Grant(grant) => {
                 if let GrantStep::Digits(digits) = &mut grant.step {
-                    digits.error = Some(ERROR);
+                    digits.error = Some(why);
                 }
             }
         },
@@ -343,14 +349,14 @@ pub(super) fn put(app: &mut App) {
                 if let SetUpStep::Password { rejected, .. } = &mut form.step {
                     *rejected = true;
                 } else {
-                    form.show(SetUpStep::Failed(ERROR.to_owned()));
+                    form.show(SetUpStep::Failed(why.to_owned()));
                 }
             }
             KeysStage::Catch(form) => {
                 if let CatchStep::Key { rejected, .. } = &mut form.step {
                     *rejected = true;
                 } else {
-                    form.show(CatchStep::Failed(ERROR.to_owned()));
+                    form.show(CatchStep::Failed(why.to_owned()));
                 }
             }
             KeysStage::Status => {}
@@ -360,9 +366,9 @@ pub(super) fn put(app: &mut App) {
             crate::saved::Stage::List => {}
         },
         Modal::Collect(Collect::Archive(popup)) => {
-            popup.stage = ArchiveStage::Failed(ERROR.to_owned());
+            popup.stage = ArchiveStage::Failed(why.to_owned());
         }
-        Modal::Collect(Collect::CatchUp(popup)) => popup.stage = CatchUpStage::failed(ERROR),
+        Modal::Collect(Collect::CatchUp(popup)) => popup.stage = CatchUpStage::failed(why),
         Modal::Emoji(_)
         | Modal::QuickReact(_)
         | Modal::Settings(_)
@@ -384,6 +390,11 @@ pub(super) fn put(app: &mut App) {
 /// As [`put`], where a page of room info has a place of its own for what went wrong on it. Whether
 /// it has one.
 pub(super) fn put_on_page(app: &mut App) -> bool {
+    say_on_page(app, ERROR)
+}
+
+/// As [`put_on_page`], with these words.
+fn say_on_page(app: &mut App, why: &str) -> bool {
     let Some(Modal::RoomInfo(info)) = &mut app.modal else {
         return false;
     };
@@ -404,7 +415,7 @@ pub(super) fn put_on_page(app: &mut App) -> bool {
         )
         | None => return false,
     };
-    *error = Some(ERROR.to_owned());
+    *error = Some(why.to_owned());
     true
 }
 

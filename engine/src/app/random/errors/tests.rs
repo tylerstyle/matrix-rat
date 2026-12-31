@@ -5,9 +5,12 @@ use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 
 use super::*;
-use crate::app::inventory::{extra_sweep_fixtures, fixtures};
+use crate::app::NOT_CONNECTED;
+use crate::app::inventory::{extra_sweep_fixtures, fixtures, popup_hits_slice};
 use crate::app::random::{Broken, Rule, Run, window_name};
+use crate::details::{EditHistoryState, SourceState};
 use crate::input::{KeyCode, KeyEvent, KeyModifiers};
+use crate::manage::{InfoRow, RoomSetting};
 use crate::ui::hit::HitId;
 
 /// A window that tells what went wrong: its name, how it is opened, and how that comes into it.
@@ -583,6 +586,188 @@ fn nothing_older_is_told_while_something_is_asked() {
             let (before, places_before) = draw(name, height, None);
             assert_eq!(text, before, "{name}");
             assert_eq!(places, places_before, "{name}: {text}");
+        }
+    }
+}
+
+/// All windows in which it can stand that there is no connection. (The find bar has a test of its
+/// own: on the narrowest screen it says less.)
+fn not_connected() -> Vec<Telling> {
+    let all = || fixtures().into_iter().chain(extra_sweep_fixtures());
+    let opens = |name: &str| all().find(|it| it.name == name).unwrap().setup;
+    let anywhere: fn(&mut App) = |app| say(app, NOT_CONNECTED);
+    let on_page: fn(&mut App) = |app| {
+        say_on_page(app, NOT_CONNECTED);
+    };
+    let both = all().flat_map(|it| [(it.name, it.setup, anywhere), (it.name, it.setup, on_page)]);
+    let says = both.filter(|(_, open, tell)| {
+        let mut app = App::demo();
+        open(&mut app);
+        tell(&mut app);
+        of(&app).as_deref() == Some(NOT_CONNECTED)
+    });
+    // Those that say it in place of what they were to show.
+    let more: [Telling; 5] = [
+        ("details source", opens("details source"), |app| {
+            let Some(Modal::Details(popup)) = &mut app.modal else {
+                unreachable!()
+            };
+            popup.source = SourceState::Missing(NOT_CONNECTED.to_owned());
+        }),
+        ("details facts", opens("details facts"), |app| {
+            let Some(Modal::Details(popup)) = &mut app.modal else {
+                unreachable!()
+            };
+            popup.history = EditHistoryState::Failed(NOT_CONNECTED.to_owned());
+        }),
+        ("global search", opens("global search"), |app| {
+            let Some(Modal::GlobalSearch(search)) = &mut app.modal else {
+                unreachable!()
+            };
+            search.query.insert("cheese");
+            search.note = Some(NOT_CONNECTED.to_owned());
+        }),
+        (
+            "room info listed",
+            opens("extra: room info populated"),
+            |app| no_answer(app, RoomSetting::Directory),
+        ),
+        (
+            "room info guests",
+            opens("extra: room info populated"),
+            |app| no_answer(app, RoomSetting::GuestAccess),
+        ),
+    ];
+    says.chain(more).collect()
+}
+
+/// The server could not be asked what the settings of a room show, and this one is highlighted.
+fn no_answer(app: &mut App, setting: RoomSetting) {
+    let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+        unreachable!()
+    };
+    info.show_settings(true);
+    info.listed.set(Err(NOT_CONNECTED.to_owned()));
+    info.guests.set(Err(NOT_CONNECTED.to_owned()));
+    info.select(InfoRow::Setting(setting));
+}
+
+/// From the lowest screen on, but for a few windows, in which it is cut below these heights. With
+/// the key bar and without it.
+#[test]
+fn that_there_is_no_connection_is_whole_in_every_window_of_a_phone() {
+    let letters = |text: &str| text.split_whitespace().collect::<String>();
+    let mut wrong = Vec::new();
+    let windows = not_connected();
+    assert!(windows.len() > 40, "only {} windows", windows.len());
+    let mut above_the_bar = 0;
+    for (name, open, tell) in windows {
+        for (width, bar) in [(36, false), (36, true), (41, false), (41, true)] {
+            let mut app = App::demo();
+            open(&mut app);
+            tell(&mut app);
+            app.set_key_bar(bar);
+            let mut cut = Vec::new();
+            let lowest = match name {
+                // It comes after other facts, and is scrolled to.
+                "details facts" => 12,
+                // What a row is for: that says why nothing is known, and what Enter does.
+                "room info listed" | "room info guests" => 8,
+                // What is typed or chosen has the rows, and beside it the sign that the list
+                // behind it goes on.
+                "room info ban prompt" | "user info ban prompt" if width == 36 => 11,
+                "room info role chooser" | "user info role chooser" if width == 36 => 13,
+                _ => 6,
+            };
+            for height in lowest..=40 {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                // A window finds its place in the first frame, and has it in the second.
+                for _ in 0..2 {
+                    terminal
+                        .draw(|frame| crate::ui::draw(frame, &mut app))
+                        .unwrap();
+                }
+                // Of what is there for windows: the key bar has its rows below them.
+                let rows = height.saturating_sub(app.video_bottom_rows());
+                if rows < lowest {
+                    continue;
+                }
+                let hits = popup_hits_slice(app.hits.entries(), width, height);
+                let window = hits.iter().rfind(|(_, hit)| *hit == HitId::Overlay);
+                let Some((frame, _)) = window else {
+                    continue;
+                };
+                above_the_bar += usize::from(rows < height);
+                let buffer = terminal.backend().buffer();
+                let text = frame.positions().map(|at| buffer[at].symbol());
+                let text: String = text.filter(|it| !"│▲▼↕".contains(it)).collect();
+                if !letters(&text).contains(&letters(NOT_CONNECTED)) {
+                    cut.push(height);
+                }
+            }
+            if !cut.is_empty() {
+                wrong.push(format!("{name}, {width} columns, key bar {bar}: {cut:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(
+        above_the_bar > 1000,
+        "only {above_the_bar} with the key bar"
+    );
+}
+
+/// Room info and user info, of which a low screen shows a part: what went wrong takes rows from the
+/// list, and the highlighted row stays in sight.
+#[test]
+fn an_error_has_its_rows_beside_the_sign_that_the_list_goes_on() {
+    let letters = |text: &str| text.split_whitespace().collect::<String>();
+    let all = || fixtures().into_iter().chain(extra_sweep_fixtures());
+    for name in ["extra: room info populated", "user info idle"] {
+        for (width, height) in [(36, 12), (41, 12), (41, 14), (80, 12), (36, 14)] {
+            let mut app = App::demo();
+            (all().find(|it| it.name == name).unwrap().setup)(&mut app);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut draw = |app: &mut App| {
+                terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+                let frame = app.hits.last_rect_of(HitId::Overlay).unwrap();
+                let buffer = terminal.backend().buffer();
+                let row =
+                    |y| (frame.x + 1..frame.right() - 1).map(move |x| buffer[(x, y)].symbol());
+                let rows = (frame.y + 1..frame.bottom() - 1).map(|y| row(y).collect::<String>());
+                (rows.collect::<Vec<String>>(), frame.y + 1)
+            };
+            let (before, _) = draw(&mut app);
+            assert!(
+                before.concat().contains("↓ more"),
+                "{name}, {width}x{height}: {before:#?}"
+            );
+            put(&mut app);
+            for _ in 0..2 {
+                let (rows, top) = draw(&mut app);
+                let text = rows.concat().replace("↓ more", "");
+                let what = format!("{name}, {width}x{height}: {rows:#?}");
+                assert!(
+                    rows.last().unwrap().trim_end().ends_with("↓ more"),
+                    "{what}"
+                );
+                assert!(letters(&text).contains(&letters(ERROR)), "{what}");
+                assert!(text.contains("› "), "{what}");
+                // What is clicked lies where it is seen, and nothing of it under the error.
+                let Some(Modal::UserInfo(info)) = &app.modal else {
+                    continue;
+                };
+                let seen_at = |text: &str| {
+                    let row = rows.iter().position(|row| row.contains(text));
+                    top + u16::try_from(row.expect(&what)).unwrap()
+                };
+                let marked = app.hits.last_rect_of(HitId::UserInfoRow(info.selected));
+                assert_eq!(marked.expect(&what).y, seen_at("› "), "{what}");
+                for (rect, hit) in app.hits.entries() {
+                    let is_row = matches!(hit, HitId::UserInfoRow(_));
+                    assert!(!is_row || rect.bottom() <= seen_at("The server"), "{what}");
+                }
+            }
         }
     }
 }

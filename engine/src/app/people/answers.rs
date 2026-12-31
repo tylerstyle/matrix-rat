@@ -54,10 +54,7 @@ impl App {
                 }
                 popup.follow_them();
             }
-            Err(err) => {
-                popup.not_loaded = Some(err.clone());
-                popup.error = Some(err);
-            }
+            Err(err) => popup.not_looked_up(err),
         }
         // The permissions may have come while the answer was on its way: it does not know of
         // them, and they do not come again. Once, whatever the next answer says.

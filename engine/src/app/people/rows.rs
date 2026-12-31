@@ -162,8 +162,7 @@ impl App {
                         let Some(Modal::UserInfo(popup)) = &mut self.modal else {
                             return;
                         };
-                        popup.error = None;
-                        popup.notice = None;
+                        popup.forget_what_was_said();
                         let user_id = popup.user_id.clone();
                         if let Some(reason) = offline {
                             return self.refuse(reason);
@@ -209,8 +208,7 @@ impl App {
                                 Warning::VerifiedChanged
                             };
                             popup.clear_subprompts();
-                            popup.error = None;
-                            popup.notice = None;
+                            popup.forget_what_was_said();
                             let person = ChangedPerson {
                                 user_id: popup.user_id.clone(),
                                 name: crate::text::truncate(

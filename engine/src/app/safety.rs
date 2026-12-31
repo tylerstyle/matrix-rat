@@ -3,7 +3,7 @@
 use crate::input::{KeyCode, KeyModifiers};
 use crate::time::Instant;
 
-use super::{bump_search_gen, search_debounce_deadline, take_due_search_debounce};
+use super::{NOT_CONNECTED, bump_search_gen, search_debounce_deadline, take_due_search_debounce};
 use crate::lineedit::EditKeys;
 use crate::manage::Stage;
 use crate::matrix::{MatrixCmd, UserMatch};
@@ -164,7 +164,7 @@ impl super::App {
             return;
         }
         if !worker_live {
-            form.error = Some("Not connected; try again once reconnected.".to_owned());
+            form.error = Some(NOT_CONNECTED.to_owned());
             return;
         }
         let reason_text = form.reason.as_str().trim().to_owned();

@@ -15,6 +15,7 @@ use super::super::inventory::modal_variant;
 use super::super::needs::Seat;
 use super::super::samples;
 use super::super::tests::type_text;
+use super::NOT_CONNECTED;
 use super::ways::{
     Way, actions, asked, clicks, meanwhile, pause, refused, restart, rows, told, windows,
 };
@@ -56,21 +57,13 @@ const SAYS: &[Left] = &[
         "FetchSource",
         "The connection stopped before the source came",
     ),
-    (
-        "Details",
-        "FetchSource",
-        "Not connected; open this again once reconnected",
-    ),
+    ("Details", "FetchSource", NOT_CONNECTED),
     (
         "Details",
         "FetchEditHistory",
         "The connection stopped before the edit history came",
     ),
-    (
-        "Details",
-        "FetchEditHistory",
-        "Not connected; open this again once reconnected",
-    ),
+    ("Details", "FetchEditHistory", NOT_CONNECTED),
 ];
 
 type Left = (&'static str, &'static str, &'static str);

@@ -138,7 +138,7 @@ impl App {
                     return;
                 }
                 if !self.is_demo() && !self.worker_live() {
-                    self.show_toast(self.offline_or_demo_reason());
+                    self.show_toast(self.offline_or_demo_notice());
                     return;
                 }
                 let one = self

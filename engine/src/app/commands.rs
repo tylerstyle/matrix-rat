@@ -2,10 +2,10 @@
 //! rest. Each is another way into something the app already does elsewhere, with the
 //! same checks and the same questions; nothing here talks to the server by itself.
 
-use super::App;
 use super::moderation::LEAVE;
 use super::people::checked_display_name;
 use super::rooms::{NO_ACCOUNT, room_text_change};
+use super::{App, NOT_CONNECTED_NOTICE};
 use crate::action::Action;
 use crate::collect::SUMMARY_MESSAGES;
 use crate::complete::{Member, MentionKind, MentionMark};
@@ -468,7 +468,7 @@ impl App {
                     return Err(NO_ACCOUNT.into());
                 }
                 if !self.worker_live() {
-                    return Err("Not connected; try again once reconnected".into());
+                    return Err(NOT_CONNECTED_NOTICE.into());
                 }
                 let request = self.next_request();
                 self.pending_date_jump = Some((request, room_id.clone()));
@@ -484,7 +484,7 @@ impl App {
                     return Err(NO_ACCOUNT.into());
                 }
                 if !self.worker_live() {
-                    return Err("Not connected; try again once reconnected".into());
+                    return Err(NOT_CONNECTED_NOTICE.into());
                 }
                 let name = checked_display_name(typed.arg)?
                     .ok_or_else(|| typed.command.usage(typed.name))?;
@@ -585,7 +585,7 @@ impl App {
             return Err(NO_ACCOUNT.into());
         }
         if !self.worker_live() {
-            return Err("Not connected; try again once reconnected".into());
+            return Err(NOT_CONNECTED_NOTICE.into());
         }
         let (named, reason) = self.named(typed)?;
         let room = self.room().ok_or("No room is open")?;
@@ -608,7 +608,7 @@ impl App {
             return Err(NO_ACCOUNT.into());
         }
         if !self.worker_live() {
-            return Err("Not connected; try again once reconnected".into());
+            return Err(NOT_CONNECTED_NOTICE.into());
         }
         let room = self.room().ok_or("No room is open")?;
         let row = match typed.command {

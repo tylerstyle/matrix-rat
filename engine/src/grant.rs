@@ -272,8 +272,8 @@ impl Digits {
     }
 
     /// "Send": the number, on its way to the worker from here on. If it cannot be sent
-    /// (now), why stands beside the field.
-    pub fn send(&mut self, connected: bool) -> Option<u8> {
+    /// (`offline` says why not now), why stands beside the field.
+    pub fn send(&mut self, offline: Option<&'static str>) -> Option<u8> {
         if self.sent {
             return None;
         }
@@ -281,8 +281,8 @@ impl Digits {
             self.error = Some("Type both digits the other device shows.");
             return None;
         };
-        if !connected {
-            self.error = Some("Not connected; try again once reconnected.");
+        if offline.is_some() {
+            self.error = offline;
             return None;
         }
         self.sent = true;

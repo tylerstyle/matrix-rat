@@ -191,6 +191,20 @@ impl UserInfoPopup {
         self.pending = Some(pending);
     }
 
+    /// Something is pressed: what was said of the last thing is no news any more. Why they could
+    /// not be looked up is still true while nothing is known of them, and is said again.
+    pub fn forget_what_was_said(&mut self) {
+        let why = self.not_loaded.as_ref().filter(|_| self.profile.is_none());
+        self.error = why.cloned();
+        self.notice = None;
+    }
+
+    /// They could not be looked up. What is shown stays, with the reason it may be out of date.
+    pub fn not_looked_up(&mut self, why: String) {
+        self.not_loaded = Some(why.clone());
+        self.error = Some(why);
+    }
+
     pub fn answered(&mut self, answer: UserPending) -> bool {
         if self.pending != Some(answer) {
             return false;

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use super::{App, OsRequest};
+use super::{App, NOT_CONNECTED_NOTICE, OsRequest};
 use crate::files::{self, SaveTo, Saved};
 use crate::images::human_size;
 use crate::matrix::MatrixCmd;
@@ -96,7 +96,7 @@ impl App {
             return;
         }
         if !self.worker_live() {
-            self.show_toast("Not connected; try again once reconnected");
+            self.show_toast(NOT_CONNECTED_NOTICE);
             return;
         }
         if !self.platform.is_browser()
@@ -152,7 +152,7 @@ impl App {
             return;
         }
         if !self.worker_live() {
-            self.show_toast("Not connected; try again once reconnected");
+            self.show_toast(NOT_CONNECTED_NOTICE);
             return;
         }
         if self.saving.contains(&file.key) {

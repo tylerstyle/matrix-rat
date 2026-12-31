@@ -1,7 +1,7 @@
 //! A message that could not be decrypted: "Try decrypting again", and what the user is told of the
 //! outcome.
 
-use crate::app::App;
+use crate::app::{App, NOT_CONNECTED_NOTICE};
 use crate::matrix::{MatrixCmd, Retried};
 use crate::model::{ItemRef, MsgKind};
 
@@ -29,7 +29,7 @@ impl App {
             return self.show_toast("Not connected to an account");
         }
         if !self.worker_live() {
-            return self.show_toast("Not connected; try again once reconnected");
+            return self.show_toast(NOT_CONNECTED_NOTICE);
         }
         // Answers name their message; a few may be under way at once.
         if self.devices.retried.len() >= crate::devices::DevicesState::RETRIES {

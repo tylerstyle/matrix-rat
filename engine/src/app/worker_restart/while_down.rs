@@ -653,3 +653,40 @@ fn viewer_and_search_dig_show_offline_reason_when_worker_down() {
         app.toast
     );
 }
+
+/// A window has a sentence for it, and a notice the same words without the full stop.
+#[test]
+fn every_notice_says_that_there_is_no_connection_in_the_same_words() {
+    use crate::action::Action;
+    use crate::app::tests::connected;
+    use crate::app::{NOT_CONNECTED, NOT_CONNECTED_NOTICE};
+    use crate::matrix::MatrixEvent;
+
+    assert_eq!(NOT_CONNECTED.strip_suffix('.'), Some(NOT_CONNECTED_NOTICE));
+    type Wants = (&'static str, fn(&mut App));
+    let wants: [Wants; 6] = [
+        ("sessions", App::open_sessions),
+        ("verify", |app| app.perform(Action::StartVerification)),
+        ("archive", |app| app.perform(Action::ArchiveRoom)),
+        ("add a device", App::add_device),
+        ("a new name", |app| {
+            app.composer.set_text("/nick Rat");
+            app.perform(Action::Send);
+        }),
+        ("a day", |app| {
+            app.composer.set_text("/goto 2026-12-01");
+            app.perform(Action::Send);
+        }),
+    ];
+    for (what, wants) in wants {
+        let (mut app, _terminal, _commands) = connected();
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::SessionRestarting);
+        app.toast = None;
+        wants(&mut app);
+        let told = app.toast.as_ref().map(|(words, _)| words.as_str());
+        assert_eq!(told, Some(NOT_CONNECTED_NOTICE), "{what}");
+    }
+}

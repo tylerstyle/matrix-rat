@@ -20,7 +20,7 @@ pub use catch_up::{CatchUpPopup, CatchUpStage, Of};
 
 use tokio::sync::oneshot;
 
-use super::App;
+use super::{App, NOT_CONNECTED_NOTICE};
 use crate::catchup::{self, NoCommand};
 use crate::collect::Cut;
 use crate::files;
@@ -216,7 +216,7 @@ impl App {
             return Err("Not connected to an account".to_owned());
         }
         if !self.worker_live() {
-            return Err("Not connected; try again once reconnected".to_owned());
+            return Err(NOT_CONNECTED_NOTICE.to_owned());
         }
         // The worker does one collection at a time, and an archive that runs (its
         // popup may have made way) must not be ended by the next one.

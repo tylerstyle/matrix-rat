@@ -13,6 +13,14 @@ pub(crate) struct RestartRescue {
     pub(crate) restored_text: bool,
 }
 
+/// What a window says where something needs the worker and none runs: it is started anew, or has
+/// stopped for good. ("Offline" is another thing: the network is gone, and what is sent waits.) It
+/// has room in one row of every window on a phone of 36 columns, where a form has 30 for it.
+pub(crate) const NOT_CONNECTED: &str = "Not connected; try later.";
+
+/// The same as a notice, which has no full stop.
+pub(crate) const NOT_CONNECTED_NOTICE: &str = NOT_CONNECTED.split_at(NOT_CONNECTED.len() - 1).0;
+
 /// Why something was not fetched.
 pub(super) const STOPPED: &str = "the connection stopped";
 
@@ -49,12 +57,21 @@ impl App {
     }
 
     /// Truthful message for modal/action refusals when no live worker can take a request:
-    /// demo text in `--demo`, reconnection text in live mode.
+    /// demo text in `--demo`, [`NOT_CONNECTED`] in live mode.
     pub(crate) fn offline_or_demo_reason(&self) -> &'static str {
         if self.is_demo() {
             rooms::NO_ACCOUNT
         } else {
-            "Not connected; try again once reconnected."
+            NOT_CONNECTED
+        }
+    }
+
+    /// The same for a notice.
+    pub(crate) fn offline_or_demo_notice(&self) -> &'static str {
+        if self.is_demo() {
+            rooms::NO_ACCOUNT
+        } else {
+            NOT_CONNECTED_NOTICE
         }
     }
 

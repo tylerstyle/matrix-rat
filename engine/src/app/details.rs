@@ -1,14 +1,12 @@
 //! The message details popup on `App`: opening it for the selected message, asking the
 //! worker for the message's source, and the keys and clicks inside it.
 
-use super::App;
+use super::{App, NOT_CONNECTED};
 use crate::details::{DetailsPopup, DetailsView, EditHistoryState, SourceState};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::matrix::{EditHistory, EventSource, MatrixCmd};
 use crate::modal::Modal;
 use crate::model::ItemRef;
-
-const NOT_CONNECTED: &str = "Not connected; open this again once reconnected";
 
 impl App {
     /// Opens the details of the selected message. What the timeline knows is shown at

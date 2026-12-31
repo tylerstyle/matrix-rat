@@ -14,7 +14,9 @@ use super::moderation::{
     BAN_PROMPT_ROWS, RoleQuestion, RoleRows, at_stake, draw_ban_prompt, draw_role_chooser,
     title_naming, title_room,
 };
-use super::row_words::{Words, ask, draw_words, more_after};
+use super::row_words::{
+    MORE, MOST_HINT_ROWS, Words, ask, draw_words, more_after, wrap_hint_with_more,
+};
 use super::text_popup::room_for_text;
 use crate::app::App;
 use crate::app::question::About;
@@ -62,6 +64,10 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
     let told = user_status_text(info, None, current, &ctx);
     let told = Some(told).filter(|(_, role)| info.busy.is_some() || *role != Role::Muted);
     let told = told.filter(|_| app.question().is_none());
+    let news = told
+        .clone()
+        .filter(|(_, role)| *role != Role::Muted)
+        .map(|(text, _)| text);
     let has_room = rect.height >= 6;
     let stake = at_stake(app, info.on_top.reason());
     let status = has_room || (told.is_some() && stake.is_some());
@@ -217,9 +223,21 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
     } else {
         0
     };
-    let page = height
-        .saturating_sub(usize::from(status) + prompt_rows)
-        .max(1);
+    // What became of it has the rows it needs, also beside the sign that the list goes on, and the
+    // list gives way to it. A hint keeps to one row.
+    let status_rows = match &news {
+        Some(news) if status => {
+            let most = height
+                .saturating_sub(prompt_rows + 2)
+                .clamp(1, MOST_HINT_ROWS);
+            let rows = |sign| wrap_hint_with_more(news, room, sign, most).len();
+            let alone = rows("");
+            let goes_on = entries.len() + prompt_rows + alone > height;
+            if goes_on { rows(MORE) } else { alone }
+        }
+        _ => usize::from(status),
+    };
+    let page = height.saturating_sub(status_rows + prompt_rows).max(1);
 
     let selected_line = entries
         .iter()
@@ -267,11 +285,11 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         } else {
             ""
         };
-        let line = truncate(&status_text, room.saturating_sub(width(more)));
+        let lines = wrap_hint_with_more(&status_text, room, more, status_rows);
         Words {
-            lines: if status { vec![line] } else { Vec::new() },
-            top: inner.height - u16::from(status),
-            listed: page.min(height.saturating_sub(usize::from(status) + prompt_rows)),
+            top: inner.height - lines.len() as u16,
+            lines,
+            listed: page.min(height.saturating_sub(status_rows + prompt_rows)),
             more,
         }
     };
@@ -406,7 +424,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
     }
 
     let prompt_area = Rect {
-        height: inner.height - u16::from(status),
+        height: inner.height - status_rows as u16,
         ..inner
     };
     if let Some(prompt) = info.on_top.reason_mut() {

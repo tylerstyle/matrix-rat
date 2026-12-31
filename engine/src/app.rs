@@ -217,7 +217,7 @@ pub(super) use typed_paths::{
     format_completion_options, validate_avatar_path_with_hooks, validate_avatar_source,
 };
 pub use voice::{RecordingView, TakePhase};
-pub(crate) use worker_restart::WorkerState;
+pub(crate) use worker_restart::{NOT_CONNECTED, NOT_CONNECTED_NOTICE, WorkerState};
 
 use std::path::PathBuf;
 use std::time::Duration;

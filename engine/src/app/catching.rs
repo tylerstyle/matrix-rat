@@ -152,7 +152,7 @@ impl App {
             return false;
         }
         if !self.worker_live() {
-            self.show_toast(self.offline_or_demo_reason());
+            self.show_toast(self.offline_or_demo_notice());
             return false;
         }
         true

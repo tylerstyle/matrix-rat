@@ -243,7 +243,7 @@ impl App {
     fn forget_what_was_said(&mut self) {
         match &mut self.modal {
             Some(Modal::RoomInfo(info)) => info.forget_what_was_said(),
-            Some(Modal::UserInfo(popup)) => (popup.error, popup.notice) = (None, None),
+            Some(Modal::UserInfo(popup)) => popup.forget_what_was_said(),
             _ => {}
         }
     }

@@ -769,6 +769,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::action::Action;
+    use crate::app::NOT_CONNECTED;
     use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
@@ -1179,10 +1180,7 @@ mod tests {
                     ),
                 };
                 for (event, why) in [
-                    (
-                        MatrixEvent::SessionRestarting,
-                        "Not connected; try again once reconnected.",
-                    ),
+                    (MatrixEvent::SessionRestarting, NOT_CONNECTED),
                     (room_a(not_yet.clone()), crate::manage::PERMISSIONS_NOT_YET),
                     (room_a(nothing.clone()), may_not),
                 ] {
@@ -1333,10 +1331,7 @@ mod tests {
         app.on_matrix(MatrixEvent::SessionRestarting);
         drain_cmds(&mut commands);
         app.on_event(key(KeyCode::Enter));
-        find(
-            &screen(&mut app, &mut terminal),
-            "Not connected; try again once reconnected.",
-        );
+        find(&screen(&mut app, &mut terminal), NOT_CONNECTED);
         type_text(&mut app, "m");
         assert!(!screen(&mut app, &mut terminal).contains("Not connected; try"));
         app.on_matrix(MatrixEvent::LoggedIn {

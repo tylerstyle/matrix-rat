@@ -6,8 +6,8 @@ mod invite;
 mod new_room;
 mod subviews;
 
-use super::App;
 use super::question::By;
+use super::{App, NOT_CONNECTED_NOTICE};
 use crate::action::{Action, Pane};
 use crate::input::{InputEvent, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use crate::lineedit::{EditKeys, LineEdit};
@@ -177,7 +177,7 @@ impl App {
             return;
         }
         if !self.is_demo() && !self.worker_live() {
-            self.show_toast("Not connected; try again once reconnected");
+            self.show_toast(NOT_CONNECTED_NOTICE);
             return;
         }
         self.ask_to_leave(self.open_index());
@@ -676,9 +676,9 @@ impl App {
                 on: room.kind != RoomKind::Favourite,
             }
         };
-        let offline_reason = self.offline_or_demo_reason();
+        let offline = self.offline_or_demo_notice();
         if !self.manage(command) {
-            self.show_toast(offline_reason);
+            self.show_toast(offline);
         }
     }
 
