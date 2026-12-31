@@ -7,8 +7,10 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Clear;
 
-use super::devices::{Dialog, FieldSpec, draw_dialog};
-use super::hit::HitId;
+use super::devices::pills;
+use super::dialog::{Dialog, draw_dialog};
+use super::field::Field;
+use super::hit::{HitId, InputTarget};
 use super::modal::{button, popup, row};
 use crate::action::Action;
 use crate::app::App;
@@ -273,11 +275,8 @@ fn too_small(frame: &mut Frame, app: &mut App, area: Rect, title: &str, side: u1
         title,
         footer: "Esc cancel",
         body,
-        fields: Vec::new(),
-        buttons: vec![(" Cancel ", Click::Cancel, false)],
-        disabled: &[],
-        note: None,
-        paste_text: false,
+        buttons: pills([(" Cancel ", Click::Cancel, false)]),
+        ..Dialog::default()
     };
     draw_dialog(frame, app, area, dialog);
 }
@@ -288,18 +287,13 @@ pub(super) fn digits_dialog<'a>(title: &'a str, digits: &'a mut Digits) -> Dialo
     let mut dialog = Dialog {
         title,
         footer: "Esc cancel",
-        body: Vec::new(),
-        fields: Vec::new(),
-        buttons: Vec::new(),
-        disabled: &[],
-        note: None,
-        paste_text: false,
+        ..Dialog::default()
     };
     if digits.sent {
         dialog
             .body
             .push(("Waiting for the other device…".to_owned(), Role::Muted));
-        dialog.buttons.push((" Cancel ", Click::Cancel, false));
+        dialog.buttons = pills([(" Cancel ", Click::Cancel, false)]);
         return dialog;
     }
     dialog.body.extend([
@@ -317,15 +311,13 @@ pub(super) fn digits_dialog<'a>(title: &'a str, digits: &'a mut Digits) -> Dialo
     ]);
     dialog.footer = "Enter send · Esc cancel";
     dialog.note = digits.error.map(|error| (error.to_owned(), Role::Error));
-    dialog.fields.push(FieldSpec {
-        label: "Digits",
-        value: &mut digits.field,
-        masked: false,
-        focused: true,
-        slot: 0,
-    });
-    dialog.buttons.push((" Send ", Click::Confirm, true));
-    dialog.buttons.push((" Cancel ", Click::Cancel, false));
+    dialog
+        .fields
+        .push(Field::new("Digits", &mut digits.field, InputTarget::Devices(0)).focused(true));
+    dialog.buttons = pills([
+        (" Send ", Click::Confirm, true),
+        (" Cancel ", Click::Cancel, false),
+    ]);
     dialog
 }
 
@@ -448,11 +440,9 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, grant: &mut Gra
         title: TITLE,
         footer,
         body,
-        fields: Vec::new(),
-        buttons,
-        disabled: &[],
+        buttons: pills(buttons),
         note,
-        paste_text: false,
+        ..Dialog::default()
     };
     draw_dialog(frame, app, area, dialog);
 }

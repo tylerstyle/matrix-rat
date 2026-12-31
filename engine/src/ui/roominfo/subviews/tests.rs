@@ -531,9 +531,9 @@ fn every_room_setting_subview_stays_usable_in_short_windows() {
                     );
                 }
                 if inner.height == 6 {
+                    let below = usize::from(btn_rect.bottom() - inner.y);
                     assert!(
-                        lines[4].contains("[Turn encryption on]")
-                            && lines[5].contains("Type ENCRYPT in capitals"),
+                        lines[below].contains("Type ENCRYPT in capitals"),
                         "EncryptConfirm inner.height=6 mismatch {ctx}:\n{text}"
                     );
                 }
@@ -565,8 +565,13 @@ fn every_room_setting_subview_stays_usable_in_short_windows() {
                     text.contains(label),
                     "Picture({platform:?}) label {ctx}:\n{text}"
                 );
+                // Beside "[Remove]" there is no room for more on a narrow phone.
+                let set = match has_pic && inner.width < 31 {
+                    true => "[Set]",
+                    false => "[Set picture]",
+                };
                 assert!(
-                    text.contains("[Set picture]"),
+                    text.contains(set),
                     "Picture({platform:?}) button {ctx}:\n{text}"
                 );
                 assert!(
@@ -1423,5 +1428,51 @@ fn addresses_and_permissions_subviews_show_loading_without_details() {
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
         assert!(format!("{}", terminal.backend()).contains("Loading…"));
+    }
+}
+
+/// A long refusal gives way to it.
+#[test]
+fn that_encryption_stays_on_is_said_beside_a_long_error() {
+    use crate::lineedit::LineEdit;
+    use crate::platform::Platform;
+
+    let error = ["The homeserver could not turn it on just now"; 4].join(": ");
+    for (w, h) in (36..=80).flat_map(|w| (6..=24).map(move |h| (w, h))) {
+        let page = SettingSubview::EncryptConfirm {
+            confirm: LineEdit::default(),
+            focus: 0,
+            error: Some(error.clone()),
+        };
+        let details = full_settings_details();
+        let (_, inner, lines) = render_setting_subview(details, page, Platform::Terminal, w, h);
+        let text = lines.join(" ");
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("The homeserver"), "{w}x{h}: {words}");
+        // With three rows there is none beside the field, the buttons and the error.
+        let said = words.contains("cannot be undone.");
+        assert!(said || inner.height == 3, "{w}x{h}: {words}");
+    }
+}
+
+/// In these windows there is room for it, or for the second line of the hint.
+#[test]
+fn that_encryption_stays_on_is_said_before_the_rest_of_the_hint() {
+    use crate::lineedit::LineEdit;
+    use crate::platform::Platform;
+
+    for (w, h) in [(48, 9), (35, 10)] {
+        let page = SettingSubview::EncryptConfirm {
+            confirm: LineEdit::default(),
+            focus: 0,
+            error: None,
+        };
+        let details = full_settings_details();
+        let (_, _, lines) = render_setting_subview(details, page, Platform::Terminal, w, h);
+        let text = lines.join(" ");
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let after = "You will not be able to turn encryption off later.";
+        assert!(words.contains(after), "{w}x{h}: {words}");
+        assert!(words.contains("Type ENCRYPT in"), "{w}x{h}: {words}");
     }
 }

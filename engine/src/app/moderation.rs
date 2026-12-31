@@ -1264,13 +1264,14 @@ mod tests {
         let long = ["Bob Baumeister"; 24].join(" ");
         let accents = ["Bo\u{301}b\u{301} Ba\u{301}u\u{301}me\u{301}i\u{301}ster"; 24].join(" ");
         for name in ["bob", &long, &accents] {
-            // How many lines there are for it where it is cut.
+            // How many lines a long one gets: all but those of the field and the buttons. In the
+            // first window it is whole.
             for (size, room) in [
-                ((80, 24), 4),
-                ((41, 12), 3),
-                ((41, 11), 3),
-                ((41, 10), 2),
-                ((36, 9), 2),
+                ((80, 24), 8),
+                ((41, 12), 7),
+                ((41, 11), 6),
+                ((41, 10), 5),
+                ((36, 9), 4),
                 ((30, 7), 2),
             ] {
                 let (mut app, _, _commands) = connected();
@@ -1290,26 +1291,30 @@ mod tests {
                 let why = popup.error.clone().expect("it is refused");
 
                 // Inside the window, from its first line down to the buttons.
-                let field = HitId::Field(ReasonConfirmPopup::REASON);
+                let field = HitId::InputLabel(InputTarget::ReasonConfirm);
                 let field = app.hits.rect_of(field).expect("the field is drawn");
                 let lines = field.y.saturating_sub(3)..find(&text, "[Cancel]").1;
                 let error = app.theme.style(crate::theme::Role::Error).fg;
                 let buffer = terminal.backend().buffer();
-                let rows: Vec<Vec<&str>> = lines
-                    .map(|y| (field.x..field.right()).map(move |x| &buffer[(x, y)]))
-                    .map(|row| row.filter(|cell| Some(cell.fg) == error))
-                    .map(|row| row.map(|cell| cell.symbol()).collect())
-                    .filter(|row: &Vec<&str>| !row.is_empty())
-                    .collect();
                 let what = format!("{size:?} {}\n{text}", name.len());
-                let whole = |row: &Vec<&str>| row.len() == field.width as usize;
-                assert!(rows.iter().all(whole), "{what}");
-                let shown = rows.concat().concat().replace(' ', "");
+                let (mut rows, mut shown) = (0, String::new());
+                for y in lines {
+                    let row = (field.x..field.right()).map(|x| &buffer[(x, y)]);
+                    let (red, beside): (Vec<_>, Vec<_>) =
+                        row.partition(|cell| Some(cell.fg) == error);
+                    if !red.is_empty() {
+                        assert!(beside.iter().all(|cell| cell.symbol() == " "), "{what}");
+                        rows += 1;
+                        shown.extend(red.iter().map(|cell| cell.symbol()));
+                    }
+                }
+                assert!(name == "bob" || rows == room, "{rows} rows: {what}");
+                let shown = shown.replace(' ', "");
                 let why = why.replace(' ', "");
                 match shown.strip_suffix('…') {
                     Some(start) => {
                         assert!(why.starts_with(start) && start != why, "{what}");
-                        assert_eq!(rows.len(), room, "{what}");
+                        assert_ne!(size, (80, 24), "{what}");
                         assert_ne!(name, "bob", "{what}");
                     }
                     None => assert_eq!(shown, why, "{what}"),

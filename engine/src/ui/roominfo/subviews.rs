@@ -12,9 +12,9 @@ use crate::matrix::{RoomAllow, RoomGuestAccess, RoomHistory, RoomJoinRule};
 use crate::rowguard::{CHOOSE_ANOTHER, RowGuard};
 use crate::text::{sanitize_line, truncate, width, wrap, wrap_at_spaces};
 use crate::theme::{Role, Theme};
-use crate::ui::hit::{HitId, InputTarget};
-use crate::ui::image::{Avatar, avatar_tile, draw_avatar};
-use crate::ui::modal::{centered, field, popup, row};
+use crate::ui::field::{Field, form_field};
+use crate::ui::hit::InputTarget;
+use crate::ui::modal::{centered, popup, row};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
@@ -129,7 +129,7 @@ pub(super) fn draw_setting_subview(
             );
         }
         SettingSubview::ListConfirm { focus, scroll } => {
-            draw_list_subview(frame, app, &theme, area, info, *focus, scroll);
+            super::confirm::draw_list(frame, app, area, info, *focus, scroll);
         }
         SettingSubview::History { selected } => {
             let current = info.details.as_ref().and_then(|d| d.history_visibility);
@@ -155,32 +155,14 @@ pub(super) fn draw_setting_subview(
             error,
             scroll,
         } => {
-            draw_upgrade_subview(
-                frame,
-                app,
-                &theme,
-                area,
-                info,
-                *focus,
-                error.as_deref(),
-                scroll,
-            );
+            super::confirm::draw_upgrade(frame, app, area, info, *focus, error.as_deref(), scroll);
         }
         SettingSubview::EncryptConfirm {
             confirm,
             focus,
             error,
         } => {
-            draw_encrypt_subview(
-                frame,
-                app,
-                &theme,
-                area,
-                info,
-                confirm,
-                *focus,
-                error.as_deref(),
-            );
+            super::confirm::draw_encrypt(frame, app, area, info, confirm, *focus, error.as_deref());
         }
         SettingSubview::Picture {
             path,
@@ -189,10 +171,9 @@ pub(super) fn draw_setting_subview(
             notice,
             ..
         } => {
-            draw_picture_subview(
+            super::picture::draw(
                 frame,
                 app,
-                &theme,
                 area,
                 info,
                 path,
@@ -351,376 +332,6 @@ fn draw_setting_picker<T>(
         info.error.as_deref(),
         info.notice.as_deref(),
         "",
-    );
-}
-
-#[expect(clippy::too_many_arguments)]
-fn draw_encrypt_subview(
-    frame: &mut Frame,
-    app: &mut App,
-    theme: &Theme,
-    area: Rect,
-    info: &InfoPopup,
-    confirm: &mut crate::lineedit::LineEdit,
-    focus: usize,
-    error: Option<&str>,
-) {
-    const WARN1: &str = "Turning on encryption cannot be undone.";
-    const WARN1_SHORT: &str = "This cannot be undone.";
-    const WARN2: &str = "You will not be able to turn encryption off later.";
-    const HINT: &str = "Type ENCRYPT in capitals, then press Enter.";
-
-    let width = 66u16.min(area.width.saturating_sub(2));
-    let pre_room = usize::from(width.saturating_sub(4)).max(1);
-    let pre_warn = wrap(WARN1, pre_room).len() + wrap(WARN2, pre_room).len();
-    let wanted = u16::try_from(pre_warn + 7).unwrap_or(u16::MAX).max(12);
-    let Some(rect) = centered(area, width, wanted) else {
-        return;
-    };
-    let inner = popup(
-        frame,
-        app,
-        area,
-        rect,
-        "Turn encryption ON",
-        "Tab switch · Enter confirm · Esc cancel",
-    );
-    if inner.width < 12 || inner.height < 3 {
-        return;
-    }
-    let room = inner.width as usize;
-    let busy = info.busy.is_some();
-    let w1 = wrap(WARN1, room);
-    let w2 = wrap(WARN2, room);
-    let both = w1.len() + w2.len();
-    let h = inner.height as usize;
-    let status_y = inner.height - 1;
-    let (shown_w1, shown_w2, field_y, buttons_y, default_hint): (
-        Vec<String>,
-        Vec<String>,
-        u16,
-        u16,
-        &str,
-    ) = if h >= both + 5 {
-        // Full wrapped warnings with both breathing gaps (matches tall desktop layout).
-        (w1, w2, (both + 1) as u16, (both + 3) as u16, HINT)
-    } else if h == both + 4 {
-        // Full wrapped warnings + gap between field and buttons.
-        (w1, w2, both as u16, (both + 2) as u16, HINT)
-    } else if h >= both + 3 {
-        // Full wrapped warnings tightly above field + buttons.
-        (w1, w2, both as u16, (both + 1) as u16, HINT)
-    } else if h >= w1.len() + 3 {
-        // Full first warning; drop the second warning rather than cutting it mid-sentence.
-        let spare = h - (w1.len() + 3);
-        let field_y = (w1.len() + usize::from(spare >= 1)) as u16;
-        let buttons_y = field_y + 1;
-        (w1, Vec::new(), field_y, buttons_y, HINT)
-    } else if h >= 4 {
-        // Narrow 4+ row window where WARN1 wraps taller than `h - 3`: use the short form so
-        // "cannot be undone." stays whole instead of being cut off mid-word.
-        let keep = h - 3;
-        let short = wrap(WARN1_SHORT, room);
-        let lines = if short.len() <= keep {
-            short
-        } else {
-            vec![fit(WARN1_SHORT, room)]
-        };
-        let used = lines.len() as u16;
-        (lines, Vec::new(), used, used + 1, HINT)
-    } else {
-        // 3 inner rows: field, buttons, and the irreversible warning on the status row.
-        let hint = if crate::text::width(WARN1) <= room {
-            WARN1
-        } else {
-            WARN1_SHORT
-        };
-        (Vec::new(), Vec::new(), 0, 1, hint)
-    };
-    let mut y = 0u16;
-    for line in shown_w1 {
-        frame.render_widget(
-            Line::from(Span::styled(
-                line,
-                theme.style(Role::Error).add_modifier(Modifier::BOLD),
-            )),
-            row(inner, y),
-        );
-        y += 1;
-    }
-    for line in shown_w2 {
-        frame.render_widget(
-            Line::from(Span::styled(line, theme.style(Role::Text))),
-            row(inner, y),
-        );
-        y += 1;
-    }
-    let field_row = row(inner, field_y);
-    let (cursor, input_rect) = field(
-        frame,
-        theme,
-        field_row,
-        "Type ENCRYPT",
-        confirm,
-        false,
-        !busy && focus == 0,
-    );
-    if !busy {
-        app.hits.add(
-            field_row,
-            HitId::InputLabel(InputTarget::RoomSettingEncrypt),
-        );
-        app.hits
-            .add(input_rect, HitId::Input(InputTarget::RoomSettingEncrypt));
-    }
-    draw_slot_buttons(
-        frame,
-        app,
-        theme,
-        row(inner, buttons_y),
-        focus,
-        busy,
-        &[(1, "[Turn encryption on]"), (2, "[Cancel]")],
-    );
-    draw_subview_status(
-        frame,
-        theme,
-        row(inner, status_y),
-        info.busy,
-        error.or(info.error.as_deref()),
-        None,
-        default_hint,
-    );
-    if let Some(at) = cursor {
-        frame.set_cursor_position(at);
-    }
-}
-
-/// What upgrading the room does, said before it is done: a new room, the old one closed,
-/// the members following by themselves.
-#[expect(clippy::too_many_arguments)]
-fn draw_upgrade_subview(
-    frame: &mut Frame,
-    app: &mut App,
-    theme: &Theme,
-    area: Rect,
-    info: &InfoPopup,
-    focus: usize,
-    error: Option<&str>,
-    scroll: &mut usize,
-) {
-    let version = info
-        .details
-        .as_ref()
-        .and_then(|details| details.version.as_deref())
-        .map_or_else(String::new, |version| {
-            format!(" (this one is version {version})")
-        });
-    let paragraphs = [
-        (
-            "This makes a new room and closes this one for good.".to_owned(),
-            theme.style(Role::Error).add_modifier(Modifier::BOLD),
-        ),
-        (
-            format!(
-                "The new room gets the server's current room version{version} and this \
-                 room's name, topic, settings and permissions. The messages stay here."
-            ),
-            theme.style(Role::Text),
-        ),
-        (
-            "Members have to follow by themselves: this room shows them the way. Bots and \
-             integrations have to be added to the new room again."
-                .to_owned(),
-            theme.style(Role::Text),
-        ),
-    ];
-    let text = ConfirmText {
-        title: "Upgrade room",
-        paragraphs: &paragraphs,
-        go: "[Upgrade room]",
-        hint: "The new room opens when ready.",
-    };
-    draw_confirm_text(frame, app, theme, area, info, &text, focus, error, scroll);
-}
-
-/// What the public directory shows of a room, said before the room is listed there.
-fn draw_list_subview(
-    frame: &mut Frame,
-    app: &mut App,
-    theme: &Theme,
-    area: Rect,
-    info: &InfoPopup,
-    focus: usize,
-    scroll: &mut usize,
-) {
-    let details = info.details.as_ref();
-    let server = details
-        .and_then(|details| details.own_homeserver.as_deref())
-        .map_or_else(
-            || "your homeserver".to_owned(),
-            |server| truncate(&sanitize_line(server), 60),
-        );
-    let what = if info.space { "space" } else { "room" };
-    let plain = theme.style(Role::Text);
-    let mut paragraphs = vec![
-        (
-            format!("This makes the {what} public in the directory of {server}."),
-            plain.add_modifier(Modifier::BOLD),
-        ),
-        (
-            format!(
-                "Anyone on the server can then find the {what}'s name, topic and picture \
-                 there, and how many people are in it. Some servers show their directory \
-                 to everyone."
-            ),
-            plain,
-        ),
-        ("Who can join stays as it is.".to_owned(), plain),
-    ];
-    if details.and_then(|details| details.encrypted) == Some(true) {
-        paragraphs.push((
-            "The messages stay encrypted; the name, the topic and the picture are not.".to_owned(),
-            plain,
-        ));
-    }
-    let text = ConfirmText {
-        title: "Public directory",
-        paragraphs: &paragraphs,
-        go: if info.space {
-            "[List space]"
-        } else {
-            "[List room]"
-        },
-        hint: "It can be taken off again later.",
-    };
-    draw_confirm_text(frame, app, theme, area, info, &text, focus, None, scroll);
-}
-
-/// A question that takes some explaining: what is drawn by [`draw_confirm_text`].
-struct ConfirmText<'a> {
-    title: &'a str,
-    paragraphs: &'a [(String, ratatui::style::Style)],
-    /// The button that does it; the other one cancels.
-    go: &'a str,
-    /// The status line while there is nothing else to say.
-    hint: &'a str,
-}
-
-/// What something does, said before it is done, then its buttons and a status line.
-/// The popup is as high as its text needs, up to the window's height; lower than that
-/// (a short terminal) the text scrolls (↑↓, Page Up/Down, the wheel) and the buttons,
-/// the status line and the hint stay where they are.
-#[expect(clippy::too_many_arguments)]
-fn draw_confirm_text(
-    frame: &mut Frame,
-    app: &mut App,
-    theme: &Theme,
-    area: Rect,
-    info: &InfoPopup,
-    text: &ConfirmText<'_>,
-    focus: usize,
-    error: Option<&str>,
-    scroll: &mut usize,
-) {
-    let ConfirmText {
-        title,
-        paragraphs,
-        go,
-        hint,
-    } = *text;
-    let lines = |room: usize| {
-        let mut out = Vec::new();
-        for (n, (text, style)) in paragraphs.iter().enumerate() {
-            if n > 0 {
-                out.push((String::new(), *style));
-            }
-            out.extend(wrap(text, room).into_iter().map(|line| (line, *style)));
-        }
-        out
-    };
-    // The border and the padding take four columns, and two rows; under the text an
-    // empty row, the buttons, an empty row and the status line take four more.
-    let width = CONFIRM_WIDTH.min(area.width.saturating_sub(2));
-    let room = usize::from(width.saturating_sub(4)).max(1);
-    let mut text = lines(room);
-    let wanted = u16::try_from(text.len())
-        .unwrap_or(u16::MAX)
-        .saturating_add(6);
-    let Some(rect) = centered(area, width, wanted) else {
-        return;
-    };
-    let confirm_layout = |inner_h: u16| -> (u16, usize) {
-        match inner_h {
-            0..=3 => (1, 1),
-            4 => (2, 2),
-            5 => (3, 2),
-            h => {
-                let buttons_at = h - 3;
-                (buttons_at, usize::from(buttons_at - 1))
-            }
-        }
-    };
-    let (_, pre_shown) = confirm_layout(rect.height.saturating_sub(2));
-    let scrolls = text.len() > pre_shown;
-    if scrolls {
-        // A column kept free for the marks that say there is more.
-        text = lines(room.saturating_sub(1).max(1));
-    }
-    let inner = popup(
-        frame,
-        app,
-        area,
-        rect,
-        title,
-        if scrolls {
-            "↑↓ scroll · Tab switch · Enter confirm · Esc cancel"
-        } else {
-            "Tab switch · Enter confirm · Esc cancel"
-        },
-    );
-    if inner.width < 12 || inner.height < 3 {
-        return;
-    }
-    let busy = info.busy.is_some();
-    let (buttons_at, shown) = confirm_layout(inner.height);
-    *scroll = (*scroll).min(text.len().saturating_sub(shown));
-    for (at, (line, style)) in text.iter().skip(*scroll).take(shown).enumerate() {
-        frame.render_widget(
-            Line::from(Span::styled(fit(line, inner.width as usize), *style)),
-            row(inner, at as u16),
-        );
-    }
-    let marks = [
-        (*scroll > 0, 0, "▲"),
-        (*scroll + shown < text.len(), shown.saturating_sub(1), "▼"),
-    ];
-    for (more, at, mark) in marks {
-        if more {
-            let line = row(inner, at as u16);
-            frame.render_widget(
-                Line::from(Span::styled(mark, theme.style(Role::Muted))),
-                Rect::new(line.right().saturating_sub(1), line.y, 1, 1),
-            );
-        }
-    }
-    draw_slot_buttons(
-        frame,
-        app,
-        theme,
-        row(inner, buttons_at),
-        focus,
-        busy,
-        &[(1, go), (2, "[Cancel]")],
-    );
-    draw_subview_status(
-        frame,
-        theme,
-        row(inner, inner.height - 1),
-        info.busy,
-        error.or(info.error.as_deref()),
-        None,
-        hint,
     );
 }
 
@@ -889,155 +500,6 @@ fn draw_spaces_subview(
     );
 }
 
-#[expect(clippy::too_many_arguments)]
-fn draw_picture_subview(
-    frame: &mut Frame,
-    app: &mut App,
-    theme: &Theme,
-    area: Rect,
-    info: &InfoPopup,
-    path: &mut crate::lineedit::LineEdit,
-    focus: usize,
-    error: Option<&str>,
-    notice: Option<&str>,
-) {
-    let Some(rect) = centered(area, 68, 13) else {
-        return;
-    };
-    // In the browser the field is the file picker's: a tap or Enter opens it.
-    let browser = app.platform.is_browser();
-    let inner = popup(
-        frame,
-        app,
-        area,
-        rect,
-        "Room picture",
-        if browser {
-            "Tab focus · Enter apply · Esc back"
-        } else {
-            "Tab path/focus · Enter apply · Esc back"
-        },
-    );
-    if inner.width < 14 || inner.height < 3 {
-        return;
-    }
-    let room = inner.width as usize;
-    let busy = info.busy.is_some();
-    let avatar_url = info.details.as_ref().and_then(|d| d.avatar_url.clone());
-    let has_avatar = avatar_url.is_some();
-    let (header_y, field_y, hint_y, buttons_y) = match inner.height {
-        3 => (None, 0, None, 1),
-        4 => (Some(0), 1, None, 2),
-        5 => (Some(0), 1, Some(2), 3),
-        6 => (Some(0), 1, Some(2), 4),
-        _ => (Some(0), 2, Some(3), 5),
-    };
-
-    if let Some(hy) = header_y {
-        let header_rect = row(inner, hy);
-        let tile_rect = Rect::new(header_rect.x, header_rect.y, 2.min(header_rect.width), 1);
-        let label = if has_avatar {
-            format!("{} · Picture set", sanitize_line(&info.name))
-        } else {
-            format!("{} · No picture set", sanitize_line(&info.name))
-        };
-        crate::ui::draw_line(
-            frame.buffer_mut(),
-            header_rect,
-            &Line::from(vec![
-                avatar_tile(theme, &info.room_id, &info.name),
-                Span::raw(" "),
-                Span::styled(
-                    truncate(&label, room.saturating_sub(3)),
-                    theme.style(Role::Text),
-                ),
-            ]),
-        );
-        if let Some(url) = avatar_url.as_deref()
-            && tile_rect.width >= 2
-        {
-            let direct = info.details.as_ref().is_some_and(|d| d.direct)
-                || info.kind == crate::model::RoomKind::Person;
-            let avatar = Avatar::whole(tile_rect, crate::images::AvatarKind::from_direct(direct));
-            draw_avatar(frame, &mut app.images, theme, url, avatar, false);
-        }
-    }
-
-    let field_row = row(inner, field_y);
-    let (cursor, input_rect) = field(
-        frame,
-        theme,
-        field_row,
-        if browser { "Picture" } else { "Image path" },
-        path,
-        false,
-        !busy && focus == 0,
-    );
-    // Nothing is typed into the picker's field.
-    let cursor = cursor.filter(|_| !browser);
-    if !busy {
-        // In the browser the whole row, its label too, as the hint below says; the
-        // terminal's field is its value, where a click places the cursor.
-        let target = if browser { field_row } else { input_rect };
-        if !browser {
-            app.hits
-                .add(field_row, HitId::InputLabel(InputTarget::RoomSettingAvatar));
-        }
-        app.hits
-            .add(target, HitId::Input(InputTarget::RoomSettingAvatar));
-    }
-    if let Some(hy) = hint_y {
-        frame.render_widget(
-            Line::from(Span::styled(
-                fit(
-                    if browser {
-                        "Tap Picture to choose an image, or drop one here."
-                    } else {
-                        "Drop an image file or press Tab inside Image path to complete."
-                    },
-                    room,
-                ),
-                theme.style(Role::Muted),
-            )),
-            row(inner, hy),
-        );
-    }
-    // Tab goes to each of them: in shorter words where there is no room for all, as on a phone.
-    let mut buttons = Vec::new();
-    for (set, remove) in [
-        ("[Set picture]", "[Remove picture]"),
-        ("[Set picture]", "[Remove]"),
-        ("[Set]", "[Remove]"),
-    ] {
-        buttons = vec![(1, set), (2, remove), (3, "[Back]")];
-        buttons.retain(|(slot, _)| has_avatar || *slot != 2);
-        if buttons.iter().map(|(_, l)| width(l) + 1).sum::<usize>() <= room + 1 {
-            break;
-        }
-    }
-    draw_slot_buttons(
-        frame,
-        app,
-        theme,
-        row(inner, buttons_y),
-        focus,
-        busy,
-        &buttons,
-    );
-    draw_subview_status(
-        frame,
-        theme,
-        row(inner, inner.height - 1),
-        info.busy,
-        error.or(info.error.as_deref()),
-        notice.or(info.notice.as_deref()),
-        "Enter submits · Esc goes back",
-    );
-    if let Some(at) = cursor {
-        frame.set_cursor_position(at);
-    }
-}
-
 fn address_tag_text(entry: &crate::manage::AddressEntry) -> String {
     let mut tags = Vec::new();
     if entry.is_canonical {
@@ -1200,23 +662,10 @@ fn draw_addresses_subview(
     }
     let draw_addr_field =
         |frame: &mut Frame, app: &mut App, input: &mut crate::lineedit::LineEdit, y: u16| {
-            let field_row = row(inner, y);
-            let (at, input_rect) = field(
-                frame,
-                theme,
-                field_row,
-                "Address",
-                input,
-                false,
-                !busy && focus == 0,
-            );
-            if !busy {
-                app.hits
-                    .add(field_row, HitId::InputLabel(InputTarget::RoomSettingAlias));
-                app.hits
-                    .add(input_rect, HitId::Input(InputTarget::RoomSettingAlias));
-            }
-            at
+            let address = Field::new("Address", input, InputTarget::RoomSettingAlias)
+                .focused(focus == 0)
+                .waiting(busy);
+            form_field(frame, &mut app.hits, theme, row(inner, y), address);
         };
     let short = short_confirm(app.key_bar);
     let confirm_full = asked.as_deref().map(|target| {
@@ -1233,7 +682,6 @@ fn draw_addresses_subview(
             truncate(&format!("Delete local {target}?"), room)
         }
     };
-    let mut cursor = None;
     let mut confirm_status_text: Option<String> = None;
     let mut local_err_on_status = false;
     // Compute header row positions independent of what is asked so the list and its
@@ -1252,12 +700,12 @@ fn draw_addresses_subview(
                 if entries.is_empty() {
                     field_y = Some(0);
                     buttons_y = Some(1);
-                    cursor = draw_addr_field(frame, app, input, 0);
+                    draw_addr_field(frame, app, input, 0);
                     draw_slot_buttons(frame, app, theme, row(inner, 1), focus, busy, &buttons);
                     y = 2;
                 } else if focus == 0 {
                     field_y = Some(0);
-                    cursor = draw_addr_field(frame, app, input, 0);
+                    draw_addr_field(frame, app, input, 0);
                     y = 1;
                 } else {
                     buttons_y = Some(0);
@@ -1268,7 +716,7 @@ fn draw_addresses_subview(
             4 | 5 => {
                 field_y = Some(0);
                 buttons_y = Some(1);
-                cursor = draw_addr_field(frame, app, input, 0);
+                draw_addr_field(frame, app, input, 0);
                 draw_slot_buttons(frame, app, theme, row(inner, 1), focus, busy, &buttons);
                 y = 2;
             }
@@ -1276,7 +724,7 @@ fn draw_addresses_subview(
                 draw_main(frame, 0);
                 field_y = Some(1);
                 buttons_y = Some(2);
-                cursor = draw_addr_field(frame, app, input, 1);
+                draw_addr_field(frame, app, input, 1);
                 draw_slot_buttons(frame, app, theme, row(inner, 2), focus, busy, &buttons);
                 y = 3;
             }
@@ -1301,7 +749,7 @@ fn draw_addresses_subview(
         }
         if can_edit {
             field_y = Some(y);
-            cursor = draw_addr_field(frame, app, input, y);
+            draw_addr_field(frame, app, input, y);
             y += 1;
             buttons_y = Some(y);
             draw_slot_buttons(frame, app, theme, row(inner, y), focus, busy, &buttons);
@@ -1610,9 +1058,6 @@ fn draw_addresses_subview(
                 "Read-only: you do not have permission to edit room addresses."
             },
         );
-    }
-    if let Some(at) = cursor {
-        frame.set_cursor_position(at);
     }
 }
 

@@ -14,7 +14,7 @@ use crate::matrix::MatrixEvent;
 use crate::modal::Modal;
 use crate::time::given::GivenClock;
 use crate::ui::Mic;
-use crate::ui::hit::HitId;
+use crate::ui::hit::{HitId, InputTarget};
 use crate::verify::GUARD;
 
 #[test]
@@ -217,7 +217,10 @@ fn a_double_click_as_the_session_ends_does_nothing_at_the_login() {
     let mut login = offered();
     login.on_matrix(MatrixEvent::NeedLogin { reason: None });
     screen(&mut login, 80);
-    let field = login.hits.rect_of(HitId::Field(2)).unwrap();
+    let field = login
+        .hits
+        .rect_of(HitId::InputLabel(InputTarget::Login(2)))
+        .unwrap();
     assert_ne!(focus(&login), 2);
 
     let mut app = offered();
@@ -231,7 +234,10 @@ fn a_double_click_as_the_session_ends_does_nothing_at_the_login() {
     assert!(toast(&app).starts_with("A voice message is being recorded. Quit again"));
     app.on_matrix(MatrixEvent::NeedLogin { reason: None });
     screen(&mut app, 80);
-    assert_eq!(app.hits.rect_of(HitId::Field(2)), Some(field));
+    assert_eq!(
+        app.hits.rect_of(HitId::InputLabel(InputTarget::Login(2))),
+        Some(field)
+    );
     let before = focus(&app);
     clock.pass(GUARD / 2);
     app.on_event(click.clone());

@@ -6,8 +6,9 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::field::{Field, form_field};
 use super::hit::{HitId, InputTarget};
-use super::modal::{centered, field, popup, row};
+use super::modal::{centered, popup, row};
 use crate::app::App;
 use crate::modal::{ThreadsLoad, ThreadsPopup};
 use crate::model::{ThreadInfo, fit_name};
@@ -40,19 +41,14 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, list: &mut Thre
         return;
     }
     let filter_row = row(inner, 0);
-    let (cursor, filter_rect) = field(
+    let filter = Field::new("Filter", &mut list.filter, InputTarget::ThreadsFilter);
+    form_field(
         frame,
+        &mut app.hits,
         &theme,
         filter_row,
-        "Filter",
-        &mut list.filter,
-        false,
-        true,
+        filter.focused(true),
     );
-    app.hits
-        .add(filter_row, HitId::InputLabel(InputTarget::ThreadsFilter));
-    app.hits
-        .add(filter_rect, HitId::Input(InputTarget::ThreadsFilter));
     status_line(frame, app, &theme, row(inner, 1), list);
 
     // Two lines a thread where there is room for it.
@@ -104,9 +100,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, list: &mut Thre
             }
             app.hits.add(rect, hit);
         }
-    }
-    if let Some(cursor) = cursor {
-        frame.set_cursor_position(cursor);
     }
 }
 

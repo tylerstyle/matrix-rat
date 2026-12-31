@@ -516,7 +516,7 @@ fn moderation_modals_redact_debug_and_navigate_cleanly() {
     redact.reason.set("top secret reason");
     assert!(redact.on_reason());
     redact.step(1);
-    assert!(redact.on_submit());
+    assert_eq!(redact.focus, ReasonConfirmPopup::CONFIRM);
     redact.flip_button();
     assert!(redact.on_cancel());
     redact.focus_reason();

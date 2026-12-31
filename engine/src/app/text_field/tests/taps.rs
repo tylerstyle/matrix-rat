@@ -110,10 +110,7 @@ fn label_cell_of(app: &App, target: InputTarget, what: &str) -> (u16, u16) {
         "{what}: the label is a text hit"
     );
     assert!(
-        matches!(
-            app.hits.at(cell.0, cell.1),
-            Some(HitId::InputLabel(_) | HitId::Field(_))
-        ),
+        matches!(app.hits.at(cell.0, cell.1), Some(HitId::InputLabel(_))),
         "{what}: the label is not the value: {:?}",
         app.hits.at(cell.0, cell.1)
     );

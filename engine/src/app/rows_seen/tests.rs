@@ -20,6 +20,7 @@ use crate::matrix::{
 use crate::modal::{Modal, PollVotePopup, StickerPicker};
 use crate::model::{PollAnswer, PollInfo, Reaction, SendState};
 use crate::time::given::GivenClock;
+use crate::ui::hit::InputTarget;
 use crate::ui::rows_in_view::{LISTS, Seat, none};
 use crate::upload::Chosen;
 
@@ -32,11 +33,11 @@ const HELD_OTHERWISE: &[(&str, &str)] = &[
     ("ReminderChoice(#)", "always the same times"),
     ("Collect(#)", "always the same times"),
     ("OwnProfileSlot(#)", "the slots of a form"),
-    ("Field(#)", "the slots of a form"),
     ("PollFormSlot(#)", "the slots of a form"),
     ("PollFormRemove(#)", "the user writes the answers"),
     ("PollFormMaxStep(#)", "one more, or one less"),
     ("Input(Login(#))", "the slots of a form"),
+    ("InputLabel(Login(#))", "the slots of a form"),
     ("Input(NewField(#))", "the slots of a form"),
     ("InputLabel(NewField(#))", "the slots of a form"),
     ("Input(PollAnswer(#))", "the user writes the answers"),
@@ -842,18 +843,26 @@ fn a_button_is_not_clicked_where_a_row_of_the_window_stood() {
     }
 }
 
-/// The other way round: a list gets longer, and a row comes to where a button was.
+/// The other way round: a list gets longer, and a row comes to where a button was, or a field, or
+/// the label of one.
 #[test]
-fn a_row_is_not_clicked_where_a_button_of_the_window_stood() {
+fn a_row_is_not_clicked_where_a_button_or_a_field_of_the_window_stood() {
     let clock = GivenClock::start();
-    let mut seen = RowsSeen::default();
-    seen.drawn(in_a_window([other(HitId::GalleryMore, 5)]));
-    seen.drawn(in_a_window(three(4, 0)));
-    assert!(!meant(&seen, 5));
-    // Nobody aims at the ground of a window: the first entries that come can be clicked at once.
-    assert!(meant(&seen, 4) && meant(&seen, 6));
-    clock.pass(GUARD);
-    assert!(meant(&seen, 5));
+    for stood in [
+        HitId::GalleryMore,
+        HitId::Input(InputTarget::NewField(0)),
+        HitId::InputLabel(InputTarget::NewField(0)),
+    ] {
+        let mut seen = RowsSeen::default();
+        seen.drawn(in_a_window([other(stood, 5)]));
+        seen.drawn(in_a_window(three(4, 0)));
+        assert!(!meant(&seen, 5), "{stood:?}");
+        // Nobody aims at the ground of a window: the first entries that come can be clicked at
+        // once.
+        assert!(meant(&seen, 4) && meant(&seen, 6), "{stood:?}");
+        clock.pass(GUARD);
+        assert!(meant(&seen, 5), "{stood:?}");
+    }
 
     // What stood there before the window was open is not in its list: a message, or a key of the
     // bar on a phone.

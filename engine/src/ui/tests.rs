@@ -4586,11 +4586,8 @@ fn phone_round5_paste_request_ids_short_login_and_popup_nits() {
         );
     }
 
-    // Item 3 + Round 6 Item 1: Report short branch at 100x6 (inner height 3) with
-    // "Also ignore" toggle (`already_ignored = false`, so `can_ignore = true`) + error
-    // drops the toggle row when unfocused and off, but shows the toggle (letting the
-    // error give way) when the toggle has focus or `also_ignore` is on so the user can
-    // never focus/flip/submit an unseen toggle.
+    // A report that went wrong, in a window of three rows: whether the user is ignored, too, and
+    // why it did not work are in sight all the time, and with them what has the focus.
     let mut rep = App::demo();
     let mut rform = ReportForm::new(
         "!r:example.org".into(),
@@ -4602,51 +4599,27 @@ fn phone_round5_paste_request_ids_short_login_and_popup_nits() {
     assert!(rform.can_ignore);
     rform.error = Some("Server refused report".into());
     rep.modal = Some(Modal::Report(rform));
-    let rep_v = render(&mut rep, 100, 6);
-    assert!(rep_v.contains("Reason"), "{rep_v}");
-    assert!(rep_v.contains("Send report"), "{rep_v}");
-    assert!(
-        rep_v.contains("Server refused report"),
-        "error must not be cut at inner height 3 when toggle is unfocused/off:\n{rep_v}"
-    );
-    assert!(
-        !rep_v.contains("Also ignore"),
-        "unfocused off toggle must give way before the error at inner height 3:\n{rep_v}"
-    );
-
-    // Tab to the toggle: toggle must appear (error gives way).
-    rep.on_event(key(KeyCode::Tab));
-    let rep_focused_v = render(&mut rep, 100, 6);
-    assert!(rep_focused_v.contains("Reason"), "{rep_focused_v}");
-    assert!(
-        rep_focused_v.contains("[ ] Also ignore this user"),
-        "focused toggle must be shown at inner height 3:\n{rep_focused_v}"
-    );
-    assert!(rep_focused_v.contains("Send report"), "{rep_focused_v}");
-    assert!(
-        rep.hits.rect_of(HitId::ReportIgnoreToggle).is_some(),
-        "{rep_focused_v}"
-    );
-    assert!(
-        !rep_focused_v.contains("Server refused report"),
-        "error gives way when toggle is shown at inner height 3:\n{rep_focused_v}"
-    );
-
-    // Space turns `also_ignore` on, Tab moves focus to Send report: toggle must STAY
-    // shown while `also_ignore` is on (error gives way).
-    rep.on_event(key(KeyCode::Char(' ')));
-    rep.on_event(key(KeyCode::Tab));
-    let rep_checked_v = render(&mut rep, 100, 6);
-    assert!(rep_checked_v.contains("Reason"), "{rep_checked_v}");
-    assert!(
-        rep_checked_v.contains("[x] Also ignore this user"),
-        "checked toggle must stay visible even after focus leaves it:\n{rep_checked_v}"
-    );
-    assert!(rep_checked_v.contains("Send report"), "{rep_checked_v}");
-    assert!(
-        !rep_checked_v.contains("Server refused report"),
-        "error gives way while checked toggle is shown at inner height 3:\n{rep_checked_v}"
-    );
+    let rows = ["Reason", "Also ignore this user", "Send report"];
+    for (press, shown, mark) in [
+        (None, [0, 1], "[ ]"),
+        (Some(KeyCode::Tab), [0, 1], "[ ]"),
+        (Some(KeyCode::Char(' ')), [0, 1], "[x]"),
+        (Some(KeyCode::Tab), [1, 2], "[x]"),
+    ] {
+        if let Some(press) = press {
+            rep.on_event(key(press));
+        }
+        let rep_v = render(&mut rep, 100, 6);
+        for (n, row) in rows.iter().enumerate() {
+            assert_eq!(rep_v.contains(row), shown.contains(&n), "{row}:\n{rep_v}");
+        }
+        assert!(rep_v.contains(&format!("{mark} Also ignore")), "{rep_v}");
+        assert!(rep_v.contains("Server refused report"), "{rep_v}");
+        assert!(
+            rep.hits.rect_of(HitId::ReportIgnoreToggle).is_some(),
+            "{rep_v}"
+        );
+    }
 
     // Item 4 + Round 6 Item 3: roominfo one_field short branch at inner height 4 with
     // >= 2 search results caps result rows so Start chat / Invite button and any error
@@ -7656,7 +7629,7 @@ fn emoji_popup_size_and_category_bar_table_tests() {
     ];
     for ((w, h), touch, expected) in cases {
         assert_eq!(
-            super::modal::emoji_popup_size(Rect::new(0, 0, w, h), touch),
+            super::emoji::emoji_popup_size(Rect::new(0, 0, w, h), touch),
             expected,
             "size {w}x{h} touch={touch}"
         );
@@ -7677,7 +7650,7 @@ fn emoji_popup_size_and_category_bar_table_tests() {
     ] {
         for &active in cats {
             let (left, right, pills) =
-                super::modal::category_bar_layout(cats, active, width, touch);
+                super::emoji::category_bar_layout(cats, active, width, touch);
             assert!(
                 pills.iter().any(|(c, _, _)| *c == active),
                 "active {active:?} missing at width={width} touch={touch}"
@@ -7841,12 +7814,12 @@ fn emoji_picker_big_screen_cap_and_category_labels() {
             // All 11 category tabs (Recent, Custom, 9 Unicode groups) plus every active
             // category label (including the longest "Smileys & Emotion") must fit.
             let (outer_w, _) =
-                super::modal::emoji_popup_size(Rect::new(0, 0, w, h), false).unwrap();
+                super::emoji::emoji_popup_size(Rect::new(0, 0, w, h), false).unwrap();
             let inner_w = outer_w - 4;
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             for &cat in &EmojiCategory::ALL {
                 let (left, right, pills) =
-                    super::modal::category_bar_layout(&EmojiCategory::ALL, cat, inner_w, false);
+                    super::emoji::category_bar_layout(&EmojiCategory::ALL, cat, inner_w, false);
                 assert!(
                     !left && !right && pills.len() == EmojiCategory::ALL.len(),
                     "category bar overflowed at inner_w={inner_w} for {cat:?}: left={left} right={right} pills={}",
@@ -7883,11 +7856,11 @@ fn emoji_picker_big_screen_cap_and_category_labels() {
 
     // 80x24 desktop and 41x23 phone touch keep their compact sizes unchanged.
     assert_eq!(
-        super::modal::emoji_popup_size(Rect::new(0, 0, 80, 24), false),
+        super::emoji::emoji_popup_size(Rect::new(0, 0, 80, 24), false),
         Some((48, 15))
     );
     assert_eq!(
-        super::modal::emoji_popup_size(Rect::new(0, 0, 41, 23), true),
+        super::emoji::emoji_popup_size(Rect::new(0, 0, 41, 23), true),
         Some((39, 22))
     );
 }
@@ -9116,16 +9089,21 @@ fn cursor_kind_at_reports_default_pointer_text_and_col_resize() {
     );
     assert_eq!(app.cursor_kind_at(7, 7), CursorHint::Pointer);
 
-    // Login field labels stay Pointer when idle and switch to Default while submitting.
-    app.hits.add(Rect::new(8, 8, 5, 1), HitId::Field(2));
+    // The label of a login field can be clicked, but not while the login runs.
     app.modal = Some(crate::modal::Modal::Login(crate::modal::LoginForm::new(
         None,
     )));
-    assert_eq!(app.cursor_kind_at(8, 8), CursorHint::Pointer);
+    render(&mut app, 80, 24);
+    let label = HitId::InputLabel(hit::InputTarget::Login(2));
+    let label = app.hits.rect_of(label).expect("the password's label");
+    assert_eq!(app.cursor_kind_at(label.x, label.y), CursorHint::Pointer);
+    assert!(app.is_text_hit(label.x, label.y));
     if let Some(crate::modal::Modal::Login(form)) = &mut app.modal {
         form.busy = Some("Logging in…".to_owned());
     }
-    assert_eq!(app.cursor_kind_at(8, 8), CursorHint::Default);
+    render(&mut app, 80, 24);
+    assert_eq!(app.cursor_kind_at(label.x, label.y), CursorHint::Default);
+    assert!(!app.is_text_hit(label.x, label.y), "it takes nothing now");
 }
 
 #[test]

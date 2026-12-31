@@ -12,6 +12,8 @@ use crate::theme::{Role, Theme};
 pub(super) struct Pill<'a> {
     pub(super) label: &'a str,
     pub(super) role: Role,
+    /// Whether Enter presses it.
+    pub(super) focused: bool,
     /// What a click does; `None` while it does nothing.
     pub(super) hit: Option<HitId>,
 }
@@ -21,8 +23,26 @@ impl<'a> Pill<'a> {
         Self {
             label,
             role: Role::Pill,
+            focused: false,
             hit: Some(hit),
         }
+    }
+
+    /// One of several that the keys go through: the one that Enter presses stands out.
+    pub(super) fn with_focus(label: &'a str, hit: HitId, focused: bool) -> Self {
+        let role = if focused { Role::Pill } else { Role::StatusKey };
+        let pill = Self::new(label, hit);
+        Self {
+            role,
+            focused,
+            ..pill
+        }
+    }
+
+    /// Whether what it does is not possible now: a click on it tells why.
+    pub(super) fn greyed(self, greyed: bool) -> Self {
+        let role = if greyed { Role::Muted } else { self.role };
+        Self { role, ..self }
     }
 }
 
@@ -30,6 +50,32 @@ impl<'a> Pill<'a> {
 pub(super) fn rows_of(labels: &[&str], room: u16) -> u16 {
     let places = button_rows(labels, room.into());
     places.last().map_or(0, |(row, _)| row + 1)
+}
+
+/// How many rows they take where they stand close, one column apart.
+pub(super) fn close_rows_of(labels: &[&str], room: u16) -> u16 {
+    let widths = labels.iter().map(|label| (width(label) as u16).min(room));
+    let widths: Vec<u16> = widths.collect();
+    let places = flow(&widths, 1, Rect::new(0, 0, room, u16::MAX));
+    places.last().map_or(0, |last| last.y + 1)
+}
+
+/// Of these ways to write the same buttons, the longest words first, the first one that has them
+/// beside each other in `room` columns, as far apart as [`pill_row`] has them where it can; else
+/// the last one. Each button comes with its place in the order of Tab.
+pub(super) fn in_one_row<'a>(
+    ways: impl IntoIterator<Item = Vec<(usize, &'a str)>>,
+    room: u16,
+) -> Vec<(usize, &'a str)> {
+    let mut buttons = Vec::new();
+    for way in ways {
+        buttons = way;
+        let labels: Vec<&str> = buttons.iter().map(|(_, label)| *label).collect();
+        if rows_of(&labels, room) <= 1 {
+            break;
+        }
+    }
+    buttons
 }
 
 /// Draws `pills` from the left on the rows of `area`, and returns the columns that are left
@@ -49,7 +95,7 @@ pub(super) fn pill_row(
     for (pill, at) in pills.iter().zip(places(&widths, area)) {
         frame.render_widget(
             Line::from(Span::styled(
-                truncate(pill.label, at.width.into()),
+                cut(pill.label, at.width.into()),
                 theme.style(pill.role),
             )),
             at,
@@ -61,6 +107,13 @@ pub(super) fn pill_row(
         rest = Rect::new(x, at.y, area.right() - x, 1);
     }
     rest
+}
+
+/// The words of a button in `room` columns. The blanks around them go before a letter does.
+fn cut(label: &str, room: usize) -> String {
+    let ways = [label, label.trim_end(), label.trim()];
+    let whole = ways.into_iter().find(|way| width(way) <= room);
+    whole.map_or_else(|| truncate(label.trim(), room), str::to_owned)
 }
 
 /// The columns between two buttons, where there is room.
@@ -135,4 +188,4 @@ pub(super) fn button_rows(labels: &[&str], width: usize) -> Vec<(u16, u16)> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -1,5 +1,8 @@
 //! The windows for finding and making: a new chat, a new room or space, the rooms of a server,
 //! and what a room looks like before joining it.
+//!
+//! With their lists, switches and facts they are more than the words, fields and buttons that
+//! [`crate::ui::form`] lays out, so each does it for itself.
 
 use super::{MORE_PEOPLE, SHARE_INDENT, USER_SEARCH_MAX_ROWS, fit, hit};
 use crate::app::App;
@@ -9,9 +12,10 @@ use crate::matrix::PreviewMembership;
 use crate::scroll;
 use crate::text::{sanitize_line, truncate, width, wrap};
 use crate::theme::{Role, Theme};
+use crate::ui::field::{Field, form_field};
 use crate::ui::hit::{HitId, InputTarget};
 use crate::ui::image::{Avatar, avatar_tile, draw_avatar};
-use crate::ui::modal::{button, centered, field, popup, register_popup_escape, row};
+use crate::ui::modal::{button, centered, popup, register_popup_escape, row};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Modifier;
@@ -378,7 +382,9 @@ fn starting_chat(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPop
     }
     if below >= 3 {
         let at = row(inner, person);
-        field(frame, &theme, at, "User ID", &mut form.user, false, false);
+        // It says whom the message goes to, and takes nothing itself.
+        let person = Field::new("User ID", &mut form.user, InputTarget::NewField(0));
+        form_field(frame, &mut app.hits, &theme, at, person.waiting(true));
     }
     if below >= 2
         && let Some((text, role)) = message_text(form)
@@ -387,13 +393,8 @@ fn starting_chat(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPop
         crate::ui::draw_line(frame.buffer_mut(), row(inner, message - 1), &line);
     }
     let target = InputTarget::NewField(NewPopup::MESSAGE);
-    let at = row(inner, message);
-    let (cursor, value_rect) = field(frame, &theme, at, "Message", &mut form.message, false, true);
-    app.hits.add(at, HitId::InputLabel(target));
-    app.hits.add(value_rect, HitId::Input(target));
-    if let Some(cursor) = cursor {
-        frame.set_cursor_position(cursor);
-    }
+    let words = Field::new("Message", &mut form.message, target).focused(true);
+    form_field(frame, &mut app.hits, &theme, row(inner, message), words);
 }
 
 fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
@@ -583,14 +584,10 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         | Stage::Browse
         | Stage::Preview => &mut form.user,
     };
-    let typing = !busy && form.focus == 0;
-    let (cursor, value_rect) = field(frame, &theme, input, label, value, false, typing);
-    if !busy {
-        app.hits
-            .add(input, HitId::InputLabel(InputTarget::NewField(0)));
-        app.hits
-            .add(value_rect, HitId::Input(InputTarget::NewField(0)));
-    }
+    let person = Field::new(label, value, InputTarget::NewField(0))
+        .focused(form.focus == 0)
+        .waiting(busy);
+    form_field(frame, &mut app.hits, &theme, input, person);
     // On no rows too: they are back where they were with the next one.
     if show_search {
         let rows = Rect::new(inner.x, inner.y + input_y + 1, inner.width, shown_list_rows)
@@ -599,15 +596,9 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
     }
     if kept {
         let at = row(inner, past_y);
-        field(
-            frame,
-            &theme,
-            at,
-            "Message",
-            &mut form.message,
-            false,
-            false,
-        );
+        let target = InputTarget::NewField(NewPopup::MESSAGE);
+        let message = Field::new("Message", &mut form.message, target).waiting(true);
+        form_field(frame, &mut app.hits, &theme, at, message);
     }
     if offered {
         let rect = row(inner, past_y);
@@ -638,9 +629,6 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
     let said = message_text(form).map_or_else(Vec::new, |(text, _)| wrap(&text, inner_w));
     let rows = usize::from(inner.height.saturating_sub(msg_row)).min(said.len());
     form.message_drawn(&said[..rows]);
-    if let Some(cursor) = cursor {
-        frame.set_cursor_position(cursor);
-    }
 }
 
 /// `[x] Share past messages`: whether the person invited is sent the keys to them.
@@ -679,62 +667,25 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     let search_rect = row(inner, NewPopup::DIR_SEARCH as u16);
     app.hits
         .add(search_rect, hit(Click::Slot(NewPopup::DIR_SEARCH)));
-    let (search_cursor, search_val) = field(
-        frame,
-        &theme,
-        search_rect,
-        "Search",
-        &mut form.dir_query,
-        false,
-        !busy && form.focus == NewPopup::DIR_SEARCH,
-    );
-    if !busy {
-        app.hits.add(
-            search_rect,
-            HitId::InputLabel(InputTarget::NewField(NewPopup::DIR_SEARCH)),
-        );
-        app.hits.add(
-            search_val,
-            HitId::Input(InputTarget::NewField(NewPopup::DIR_SEARCH)),
-        );
-    }
+    let target = InputTarget::NewField(NewPopup::DIR_SEARCH);
+    let search = Field::new("Search", &mut form.dir_query, target)
+        .focused(form.focus == NewPopup::DIR_SEARCH)
+        .waiting(busy);
+    form_field(frame, &mut app.hits, &theme, search_rect, search);
 
     let server_rect = row(inner, NewPopup::DIR_SERVER as u16);
     app.hits
         .add(server_rect, hit(Click::Slot(NewPopup::DIR_SERVER)));
-    let (server_cursor, server_val) = field(
-        frame,
-        &theme,
-        server_rect,
-        "Server",
-        &mut form.dir_server,
-        false,
-        !busy && form.focus == NewPopup::DIR_SERVER,
-    );
-    if !busy {
-        app.hits.add(
-            server_rect,
-            HitId::InputLabel(InputTarget::NewField(NewPopup::DIR_SERVER)),
-        );
-        app.hits.add(
-            server_val,
-            HitId::Input(InputTarget::NewField(NewPopup::DIR_SERVER)),
-        );
-    }
-    if form.dir_server.as_str().is_empty()
-        && (busy || form.focus != NewPopup::DIR_SERVER)
-        && let Some(hs) = &form.dir_default_server
-        && server_val.width > 0
-    {
-        let hint = truncate(
-            &format!("this server ({})", sanitize_line(hs)),
-            server_val.width as usize,
-        );
-        frame.render_widget(
-            Line::from(Span::styled(hint, theme.style(Role::Muted))),
-            server_val,
-        );
-    }
+    let own = form.dir_default_server.as_deref();
+    let own = own.map_or_else(String::new, |own| {
+        format!("this server ({})", sanitize_line(own))
+    });
+    let target = InputTarget::NewField(NewPopup::DIR_SERVER);
+    let server = Field::new("Server", &mut form.dir_server, target)
+        .focused(form.focus == NewPopup::DIR_SERVER)
+        .waiting(busy)
+        .hint(&own);
+    form_field(frame, &mut app.hits, &theme, server_rect, server);
 
     let status_rect = row(inner, 2);
     let address = form.dir_address();
@@ -812,9 +763,6 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
             BrowseTarget::Person(user_id) => (user_id, "Enter or a click shows their profile"),
         };
         address_row(frame, app, inner, list_top, target, hint, busy);
-        if let Some(cursor) = search_cursor.or(server_cursor) {
-            frame.set_cursor_position(cursor);
-        }
         return;
     }
     if form.dir_results.is_empty()
@@ -957,10 +905,6 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
                 app.hits.add(r2, hit(Click::BrowseRow(idx)));
             }
         }
-    }
-
-    if let Some(cursor) = search_cursor.or(server_cursor) {
-        frame.set_cursor_position(cursor);
     }
 }
 
@@ -1197,28 +1141,14 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
         y += 2;
     }
 
-    let mut cursor = None;
     let gap = u16::from(has_reason && y + 2 + button_rows <= inner.height);
     y = y.min(content - gap.min(content));
     if form.preview_has_reason() && y < inner.height {
         let reason_rect = row(inner, y);
         app.hits.add(reason_rect, hit(Click::Slot(0)));
-        let (c, val_rect) = field(
-            frame,
-            &theme,
-            reason_rect,
-            "Reason",
-            &mut form.preview_reason,
-            false,
-            !busy && form.focus == 0,
-        );
-        if !busy {
-            app.hits
-                .add(reason_rect, HitId::InputLabel(InputTarget::NewField(0)));
-            app.hits
-                .add(val_rect, HitId::Input(InputTarget::NewField(0)));
-        }
-        cursor = c;
+        let reason = Field::new("Reason", &mut form.preview_reason, InputTarget::NewField(0));
+        let reason = reason.focused(form.focus == 0).waiting(busy);
+        form_field(frame, &mut app.hits, &theme, reason_rect, reason);
         y += 1 + gap;
     }
 
@@ -1244,9 +1174,6 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
         }
     }
     message(frame, &theme, form, inner, y + button_rows + 1);
-    if let Some(c) = cursor {
-        frame.set_cursor_position(c);
-    }
 }
 
 /// The people found, below the field: as many as there is room for, with the highlighted one
@@ -1438,7 +1365,6 @@ fn create(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
             row(inner, (pitch - 1) + line as u16 * pitch)
         })
     };
-    let mut cursor = None;
 
     for (slot, label, value) in [
         (NewPopup::NAME, "Name", &mut form.name),
@@ -1446,14 +1372,9 @@ fn create(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     ] {
         let rect = at(slot);
         app.hits.add(rect, hit(Click::Slot(slot)));
-        let (pos, value_rect) = field(frame, &theme, rect, label, value, false, focused(slot));
-        cursor = cursor.or(pos);
-        if !busy {
-            app.hits
-                .add(rect, HitId::InputLabel(InputTarget::NewField(slot)));
-            app.hits
-                .add(value_rect, HitId::Input(InputTarget::NewField(slot)));
-        }
+        let value = Field::new(label, value, InputTarget::NewField(slot));
+        let value = value.focused(focus == slot).waiting(busy);
+        form_field(frame, &mut app.hits, &theme, rect, value);
     }
 
     let arrow = theme.style(Role::StatusKey);
@@ -1484,26 +1405,11 @@ fn create(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     if form.public {
         app.hits.add(extra, hit(Click::Slot(NewPopup::EXTRA)));
         if form.alias.starts_with('#') {
-            let (pos, value_rect) = field(
-                frame,
-                &theme,
-                extra,
-                "Address",
-                &mut form.alias,
-                false,
-                focused(NewPopup::EXTRA),
-            );
-            cursor = cursor.or(pos);
-            if !busy {
-                app.hits.add(
-                    extra,
-                    HitId::InputLabel(InputTarget::NewField(NewPopup::EXTRA)),
-                );
-                app.hits.add(
-                    value_rect,
-                    HitId::Input(InputTarget::NewField(NewPopup::EXTRA)),
-                );
-            }
+            let target = InputTarget::NewField(NewPopup::EXTRA);
+            let address = Field::new("Address", &mut form.alias, target)
+                .focused(focus == NewPopup::EXTRA)
+                .waiting(busy);
+            form_field(frame, &mut app.hits, &theme, extra, address);
         } else if extra.width > 0 {
             const LABEL: usize = 13;
             let room = (extra.width as usize).saturating_sub(LABEL + 2);
@@ -1528,7 +1434,7 @@ fn create(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
             if is_focused {
                 let x =
                     extra.x + (LABEL + 1 + view.cursor_col).min(extra.width as usize - 1) as u16;
-                cursor = cursor.or(Some(Position::new(x, extra.y)));
+                frame.set_cursor_position(Position::new(x, extra.y));
             }
             if !busy {
                 app.hits.add(
@@ -1588,9 +1494,6 @@ fn create(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
         inner,
         (pitch - 1) + (NewPopup::BUTTON as u16 + 1) * pitch,
     );
-    if let Some(cursor) = cursor {
-        frame.set_cursor_position(cursor);
-    }
 }
 
 #[cfg(test)]

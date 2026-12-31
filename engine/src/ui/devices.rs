@@ -4,9 +4,12 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
+use super::dialog::{DIALOG_WIDTH, Dialog, draw_dialog};
+use super::field::{Field, form_field};
+use super::form::fit_lines;
 use super::hit::{HitId, InputTarget};
-use super::modal::{button, centered, draw_paste_text, field, popup, row};
-use super::pills::button_rows;
+use super::modal::{button, centered, popup, row};
+use super::pills::{Pill, button_rows};
 use crate::action::Action;
 use crate::app::App;
 use crate::catching::{CatchForm, CatchStep, catch_label, catch_lines};
@@ -15,15 +18,12 @@ use crate::devices::{
     SessionsPopup, Tone, backup_lines, label, last_seen, no_recovery_key_reason, session_lines,
     status_buttons, trust_here, trust_text, trust_tone, wants_recovery_key,
 };
-use crate::lineedit::LineEdit;
 use crate::matrix::{Identity, Session};
 use crate::recovery::{KEY_BUTTONS, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey, key_rows};
-use crate::scroll;
 use crate::text::{sanitize_line, split_at_width, truncate, width, wrap};
 use crate::theme::Role;
 
 const LIST_WIDTH: u16 = 90;
-const DIALOG_WIDTH: u16 = 70;
 /// Columns for "no encryption keys", the longest of the trust words.
 const TRUST_COLUMN: usize = 18;
 const DATE_COLUMN: usize = 10;
@@ -40,201 +40,6 @@ fn tone_role(tone: Tone) -> Role {
         Tone::Warn => Role::Error,
         Tone::Plain => Role::Text,
     }
-}
-
-/// One text field of a dialog.
-pub(super) struct FieldSpec<'a> {
-    pub label: &'static str,
-    pub value: &'a mut LineEdit,
-    pub masked: bool,
-    pub focused: bool,
-    pub slot: usize,
-}
-
-/// A popup made of some text, fields, a row of buttons and a note below them.
-pub(super) struct Dialog<'a> {
-    pub title: &'a str,
-    pub footer: &'a str,
-    pub body: Vec<(String, Role)>,
-    pub fields: Vec<FieldSpec<'a>>,
-    /// Label, what it does, and whether it has the keyboard focus.
-    pub buttons: Vec<(&'static str, Click, bool)>,
-    /// Buttons kept visible but drawn greyed out.
-    pub disabled: &'a [Click],
-    pub note: Option<(String, Role)>,
-    pub paste_text: bool,
-}
-
-/// Where the screen is short (a phone), the words give way: its fields, buttons and
-/// note always show, and the buttons take as many rows as they need.
-pub(super) fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
-    let inner_width = DIALOG_WIDTH
-        .min(area.width.saturating_sub(2))
-        .saturating_sub(4) as usize;
-    let theme = app.theme.clone();
-    let mut body: Vec<(String, Role)> = Vec::new();
-    for (text, role) in &dialog.body {
-        if text.is_empty() {
-            body.push((String::new(), *role));
-            continue;
-        }
-        for part in wrap(text, inner_width.max(1)) {
-            body.push((part, *role));
-        }
-    }
-    // A note often quotes what the server said.
-    let note: Vec<Line> = dialog
-        .note
-        .iter()
-        .flat_map(|(text, role)| {
-            wrap(&sanitize_line(text), inner_width.max(1))
-                .into_iter()
-                .map(|part| Line::from(Span::styled(part, theme.style(*role))))
-        })
-        .collect();
-    let labels: Vec<&str> = dialog.buttons.iter().map(|(text, ..)| *text).collect();
-    let placed = button_rows(&labels, inner_width);
-    let button_count = placed.last().map_or(0, |(row, _)| *row as usize + 1);
-    let fields = dialog.fields.len();
-    let paste_rows = usize::from(dialog.paste_text);
-    // The rows that always show, below the words: the fields, the buttons and the note,
-    // each after a gap, and the paste button on the last row.
-    let fixed = if fields > 0 { fields + 1 } else { 0 }
-        + if button_count > 0 {
-            button_count + 1
-        } else {
-            0
-        }
-        + if note.is_empty() { 0 } else { note.len() + 1 }
-        + paste_rows;
-    // Borders, the blank first row, the words.
-    let height = (3 + body.len() + fixed) as u16;
-    // Never so flat that it would not be drawn at all (a lone "Asking the server…").
-    let Some(rect) = centered(area, DIALOG_WIDTH, height.max(6)) else {
-        return;
-    };
-    let inner = popup(frame, app, area, rect, dialog.title, dialog.footer);
-    let inner_height = inner.height as usize;
-    // The paste button only where the buttons and a line of the words have their rows too:
-    // the key bar has one as well.
-    let first_words = usize::from(!body.is_empty());
-    let room_to_paste = inner_height > first_words + fields + button_count;
-    let (paste_rows, fixed) = if room_to_paste {
-        (paste_rows, fixed)
-    } else {
-        (0, fixed - paste_rows)
-    };
-    // Shorter than those and a first line of the words (a phone held sideways): the gaps go
-    // before that line, and before a button does.
-    let gap = u16::from(inner_height >= fixed + first_words);
-    let gaps =
-        usize::from(fields > 0) + usize::from(button_count > 0) + usize::from(!note.is_empty());
-    let fixed = if gap == 1 { fixed } else { fixed - gaps };
-    // Too low even for the fields and buttons: they scroll to the one with the focus.
-    let focus = dialog
-        .fields
-        .iter()
-        .position(|spec| spec.focused)
-        .or_else(|| {
-            let at = dialog.buttons.iter().position(|(.., focused)| *focused)?;
-            Some(fields + placed[at].0 as usize)
-        })
-        .unwrap_or(0);
-    let controls = fields + button_count;
-    let first = if inner_height < controls {
-        scroll::to_show(0, focus..focus + 1, inner_height, controls) as u16
-    } else {
-        0
-    };
-    let control_row = |line: u16| {
-        line.checked_sub(first)
-            .map_or(Rect::default(), |line| row(inner, line))
-    };
-    // The blank first row only while everything fits; then the words that fit.
-    let top = usize::from(inner_height > fixed + body.len());
-    let body = fit_lines(body, inner_height.saturating_sub(fixed + top), inner_width);
-    let mut y = top as u16;
-    for (text, role) in body {
-        frame.render_widget(
-            Line::from(Span::styled(text, theme.style(role))),
-            row(inner, y),
-        );
-        y += 1;
-    }
-    let mut cursor = None;
-    if fields > 0 {
-        y += gap;
-        for spec in dialog.fields {
-            let field_row = control_row(y);
-            let (at, value_rect) = field(
-                frame,
-                &theme,
-                field_row,
-                spec.label,
-                spec.value,
-                spec.masked,
-                spec.focused,
-            );
-            app.hits.add(
-                field_row,
-                HitId::InputLabel(InputTarget::Devices(spec.slot)),
-            );
-            app.hits
-                .add(value_rect, HitId::Input(InputTarget::Devices(spec.slot)));
-            cursor = cursor.or(at);
-            y += 1;
-        }
-    }
-    if button_count > 0 {
-        y += gap;
-        for ((text, click, focused), (button_row, x)) in dialog.buttons.into_iter().zip(placed) {
-            let line = control_row(y + button_row);
-            let start = line.x + x;
-            let w = (width(text) as u16).min(line.right().saturating_sub(start));
-            let rect = Rect::new(start, line.y, w, line.height);
-            if dialog.disabled.contains(&click) {
-                frame.render_widget(
-                    Line::from(Span::styled(text.to_owned(), theme.style(Role::Muted))),
-                    rect,
-                );
-            } else {
-                button(frame, &theme, rect, text, focused);
-            }
-            app.hits.add(rect, HitId::Do(Action::Devices(click)));
-        }
-        y += button_count as u16;
-    }
-    y += gap;
-    let note_limit = inner.height.saturating_sub(paste_rows as u16);
-    for line in note {
-        if y >= note_limit {
-            break;
-        }
-        crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &line);
-        y += 1;
-    }
-    if paste_rows == 1 {
-        draw_paste_text(frame, app, row(inner, inner.height - 1));
-    }
-    if let Some(cursor) = cursor {
-        frame.set_cursor_position(cursor);
-    }
-}
-
-/// The lines of words that fit in `room` rows of `width` columns: first the blank lines
-/// between paragraphs go, then the end, and the last line shown ends with "…".
-fn fit_lines(mut lines: Vec<(String, Role)>, room: usize, width: usize) -> Vec<(String, Role)> {
-    if lines.len() <= room {
-        return lines;
-    }
-    lines.retain(|(text, _)| !text.is_empty());
-    if lines.len() > room {
-        lines.truncate(room);
-        if let Some((last, _)) = lines.last_mut() {
-            *last = truncate(&format!("{}…", last.trim_end()), width.max(1));
-        }
-    }
-    lines
 }
 
 pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SessionsPopup) {
@@ -261,25 +66,20 @@ pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut S
                 fields: if busy {
                     Vec::new()
                 } else {
-                    vec![FieldSpec {
-                        label: "Name",
-                        value: &mut rename.name,
-                        masked: false,
-                        focused: true,
-                        slot: 0,
-                    }]
+                    vec![
+                        Field::new("Name", &mut rename.name, InputTarget::Devices(0)).focused(true),
+                    ]
                 },
                 buttons: if busy {
                     Vec::new()
                 } else {
-                    vec![
+                    pills([
                         (" Rename ", Click::Confirm, true),
                         (" Cancel ", Click::Cancel, false),
-                    ]
+                    ])
                 },
-                disabled: &[],
                 note,
-                paste_text: false,
+                ..Dialog::default()
             };
             draw_dialog(frame, app, area, dialog);
         }
@@ -347,13 +147,11 @@ pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut S
             let paste_text = app.platform.is_browser() && typing && sign_out.password.is_some();
             let note = sign_out.error.clone().map(|error| (error, Role::Error));
             let fields = match &mut sign_out.password {
-                Some(password) if typing => vec![FieldSpec {
-                    label: "Password",
-                    value: password,
-                    masked: true,
-                    focused: true,
-                    slot: 0,
-                }],
+                Some(password) if typing => vec![
+                    Field::new("Password", password, InputTarget::Devices(0))
+                        .masked(true)
+                        .focused(true),
+                ],
                 _ => Vec::new(),
             };
             let dialog = Dialog {
@@ -361,8 +159,7 @@ pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut S
                 footer,
                 body,
                 fields,
-                buttons,
-                disabled: &[],
+                buttons: pills(buttons),
                 note,
                 paste_text,
             };
@@ -671,11 +468,6 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 " Import keys… ",
                 " Close ",
             ];
-            let buttons = order
-                .iter()
-                .zip(labels)
-                .map(|(click, text)| (text, *click, *click == focused))
-                .collect();
             let checking_export = app.keys_fs_checking_default_export();
             let note = if checking_export {
                 Some(("Looking for download folder…".to_owned(), Role::Muted))
@@ -696,6 +488,10 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
             } else if checking_export {
                 disabled.push(Click::Export);
             }
+            let buttons = order.iter().zip(labels).map(|(click, text)| {
+                let pill = pill(text, *click, *click == focused);
+                pill.greyed(disabled.contains(click))
+            });
             let footer = if key_files {
                 format!("{first_key} · c catch · e export · i import · Esc close")
             } else {
@@ -705,11 +501,9 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 title: "Key backup and recovery",
                 footer: &footer,
                 body,
-                fields: Vec::new(),
-                buttons,
-                disabled: &disabled,
+                buttons: buttons.collect(),
                 note,
-                paste_text: false,
+                ..Dialog::default()
             };
             draw_dialog(frame, app, area, dialog);
         }
@@ -740,27 +534,13 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 Vec::new()
             } else {
                 vec![
-                    FieldSpec {
-                        label: "File",
-                        value: path,
-                        masked: false,
-                        focused: focus == 0,
-                        slot: 0,
-                    },
-                    FieldSpec {
-                        label: "Passphrase",
-                        value: passphrase,
-                        masked: true,
-                        focused: focus == 1,
-                        slot: 1,
-                    },
-                    FieldSpec {
-                        label: "Once more",
-                        value: again,
-                        masked: true,
-                        focused: focus == 2,
-                        slot: 2,
-                    },
+                    Field::new("File", path, InputTarget::Devices(0)).focused(focus == 0),
+                    Field::new("Passphrase", passphrase, InputTarget::Devices(1))
+                        .masked(true)
+                        .focused(focus == 1),
+                    Field::new("Once more", again, InputTarget::Devices(2))
+                        .masked(true)
+                        .focused(focus == 2),
                 ]
             };
             let dialog = Dialog {
@@ -778,14 +558,13 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 buttons: if busy {
                     Vec::new()
                 } else {
-                    vec![
+                    pills([
                         (" Export ", Click::Confirm, focus == ExportForm::CONFIRM),
                         (" Cancel ", Click::Cancel, focus == ExportForm::CANCEL),
-                    ]
+                    ])
                 },
-                disabled: &[],
                 note,
-                paste_text: false,
+                ..Dialog::default()
             };
             draw_dialog(frame, app, area, dialog);
         }
@@ -810,20 +589,10 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 Vec::new()
             } else {
                 vec![
-                    FieldSpec {
-                        label: "File",
-                        value: path,
-                        masked: false,
-                        focused: focus == 0,
-                        slot: 0,
-                    },
-                    FieldSpec {
-                        label: "Passphrase",
-                        value: passphrase,
-                        masked: true,
-                        focused: focus == 1,
-                        slot: 1,
-                    },
+                    Field::new("File", path, InputTarget::Devices(0)).focused(focus == 0),
+                    Field::new("Passphrase", passphrase, InputTarget::Devices(1))
+                        .masked(true)
+                        .focused(focus == 1),
                 ]
             };
             let dialog = Dialog {
@@ -840,18 +609,32 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 buttons: if busy {
                     Vec::new()
                 } else {
-                    vec![
+                    pills([
                         (" Import ", Click::Confirm, focus == ImportForm::CONFIRM),
                         (" Cancel ", Click::Cancel, focus == ImportForm::CANCEL),
-                    ]
+                    ])
                 },
-                disabled: &[],
                 note,
-                paste_text: false,
+                ..Dialog::default()
             };
             draw_dialog(frame, app, area, dialog);
         }
     }
+}
+
+/// A button of one of these windows: what it says, what it does, and whether it has the focus.
+fn pill(label: &'static str, click: Click, focused: bool) -> Pill<'static> {
+    Pill::with_focus(label, HitId::Do(Action::Devices(click)), focused)
+}
+
+/// The buttons of a window, and of the logins by QR code, which have the same clicks.
+pub(super) fn pills(
+    buttons: impl IntoIterator<Item = (&'static str, Click, bool)>,
+) -> Vec<Pill<'static>> {
+    let buttons = buttons.into_iter();
+    buttons
+        .map(|(label, click, focused)| pill(label, click, focused))
+        .collect()
 }
 
 /// The steps of setting up recovery, or of making a new key, before the key is shown.
@@ -988,8 +771,7 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
         .buttons()
         .into_iter()
         .enumerate()
-        .map(|(at, (label, click))| (label, click, at == focus))
-        .collect();
+        .map(|(at, (label, click))| (label, click, at == focus));
     let footer = match () {
         _ if busy => "Esc back",
         _ if typing => "Enter continue · Esc cancel",
@@ -1004,13 +786,11 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
         "Set up recovery"
     };
     let fields = match form.password_mut() {
-        Some(password) => vec![FieldSpec {
-            label: "Password",
-            value: password,
-            masked: true,
-            focused: true,
-            slot: 0,
-        }],
+        Some(password) => vec![
+            Field::new("Password", password, InputTarget::Devices(0))
+                .masked(true)
+                .focused(true),
+        ],
         None => Vec::new(),
     };
     let dialog = Dialog {
@@ -1018,8 +798,7 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
         footer,
         body,
         fields,
-        buttons,
-        disabled: &[],
+        buttons: pills(buttons),
         note,
         paste_text,
     };
@@ -1124,8 +903,7 @@ fn draw_catch(frame: &mut Frame, app: &mut App, area: Rect, form: &mut CatchForm
         .buttons()
         .into_iter()
         .enumerate()
-        .map(|(at, (label, click))| (label, click, at == focus))
-        .collect();
+        .map(|(at, (label, click))| (label, click, at == focus));
     let footer = match &form.step {
         _ if busy => "Esc back",
         _ if typing => "Enter go on · Esc cancel",
@@ -1139,13 +917,9 @@ fn draw_catch(frame: &mut Frame, app: &mut App, area: Rect, form: &mut CatchForm
     };
     let paste_text = app.platform.is_browser() && typing;
     let fields = match form.field_mut() {
-        Some(field) => vec![FieldSpec {
-            label: "Recovery key",
-            value: field,
-            masked: false,
-            focused: true,
-            slot: 0,
-        }],
+        Some(field) => {
+            vec![Field::new("Recovery key", field, InputTarget::Devices(0)).focused(true)]
+        }
         None => Vec::new(),
     };
     let dialog = Dialog {
@@ -1153,8 +927,7 @@ fn draw_catch(frame: &mut Frame, app: &mut App, area: Rect, form: &mut CatchForm
         footer,
         body,
         fields,
-        buttons,
-        disabled: &[],
+        buttons: pills(buttons),
         note,
         paste_text,
     };
@@ -1360,25 +1133,13 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
         y += 1;
     }
     y += gap;
-    let mut cursor = None;
     if let Some(save) = &mut shown.save
         && field_rows > 0
     {
-        let field_row = row(inner, y);
-        let (at, value_rect) = field(
-            frame,
-            &theme,
-            field_row,
-            "File",
-            &mut save.path,
-            false,
-            save.focus == 0 && save.request.is_none(),
-        );
-        app.hits
-            .add(field_row, HitId::InputLabel(InputTarget::Devices(0)));
-        app.hits
-            .add(value_rect, HitId::Input(InputTarget::Devices(0)));
-        cursor = at;
+        let file = Field::new("File", &mut save.path, InputTarget::Devices(0))
+            .focused(save.focus == 0)
+            .waiting(save.request.is_some());
+        form_field(frame, &mut app.hits, &theme, row(inner, y), file);
         y += 1;
     }
     let busy = shown
@@ -1399,8 +1160,5 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
     for line in note_lines.into_iter().take(note_rows) {
         crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &line);
         y += 1;
-    }
-    if let Some(cursor) = cursor {
-        frame.set_cursor_position(cursor);
     }
 }

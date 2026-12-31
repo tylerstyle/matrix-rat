@@ -5,6 +5,7 @@ use crate::matrix::{RoomDetails, RoomHistory};
 use crate::modal::Modal;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
 use std::time::Duration;
 
 /// A newline or a tab in a hint ends a word as a space does, and no blank line and no
@@ -554,6 +555,72 @@ fn draw_info_notifications_row_keeps_both_arrows_and_hits_at_phone_widths() {
             );
         }
     }
+}
+
+/// The app with a page of the room's settings, on a phone with its key bar or in a terminal.
+/// `busy` is what is being done.
+pub(super) fn setting_page(page: SettingSubview, phone: bool, busy: Option<&'static str>) -> App {
+    let mut app = App::demo();
+    if phone {
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+    }
+    let room = app.rooms[app.active].clone();
+    let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+    info.details = Some(full_settings_details());
+    info.busy = busy;
+    info.on_top = OnTop::Page(page);
+    app.modal = Some(Modal::RoomInfo(Box::new(info)));
+    app
+}
+
+pub(super) fn info_of(app: &mut App) -> &mut InfoPopup {
+    match &mut app.modal {
+        Some(Modal::RoomInfo(info)) => info,
+        other => panic!("room info is not open: {other:?}"),
+    }
+}
+
+/// A page of the room's settings on a screen.
+pub(super) struct Shown {
+    /// What it says, as one line.
+    pub(super) words: String,
+    /// The place inside its frame.
+    pub(super) inside: Rect,
+    pub(super) screen: Buffer,
+}
+
+/// The page on a screen of this size. `None` where the screen has no room for a window.
+pub(super) fn shown(app: &mut App, (width, height): (u16, u16)) -> Option<Shown> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+    // The page lies on the window of the room's info. (The key bar of a phone has ground of its
+    // own, but never the five rows of the lowest window.)
+    let window = |pair: &[(Rect, HitId)]| match pair {
+        [(_, HitId::Backdrop), (window, HitId::Overlay)] => (window.height >= 5).then_some(*window),
+        _ => None,
+    };
+    let window = app.hits.entries().windows(2).rev().find_map(window)?;
+    let inside = Rect::new(
+        window.x + 2,
+        window.y + 1,
+        window.width - 4,
+        window.height - 2,
+    );
+    let screen = terminal.backend().buffer().clone();
+    let text: String = inside
+        .rows()
+        .map(|row| {
+            let row: String = row.positions().map(|at| screen[at].symbol()).collect();
+            row + " "
+        })
+        .collect();
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(Shown {
+        words,
+        inside,
+        screen,
+    })
 }
 
 pub(super) fn full_settings_details() -> RoomDetails {

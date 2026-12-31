@@ -258,7 +258,6 @@ const KNOWN: &[Known] = &{
         // What has the focus has no room in narrow windows.
         Known::new(FocusShown, "Settings", "the field ", (32, 0), "0e009a000a5d2b"),
         Known::new(FocusShown, "PollForm", "the field Answer", (25, 0), "6d00ee00"),
-        Known::new(FocusShown, "ReasonConfirm", "ReasonConfirmBtn(", (24, 0), "30001600000000"),
         Known::new(FocusShown, "RoomInfo", "the field ", (27, 0), "57005e000a3239"),
         Known::new(FocusShown, "RoomInfo Addresses", "the field Address", (25, 0), "6100be00"),
         Known::new(FocusShown, "RoomInfo Permissions", "Do(Manage(SettingSlot(", (28, 0), "5900b200000000"),
@@ -1418,7 +1417,7 @@ fn focused_button(app: &App) -> Option<HitId> {
             })
         }
         Modal::Report(form) => Some(match form.focus {
-            ReportForm::REASON => HitId::Field(ReportForm::REASON),
+            ReportForm::REASON => HitId::Input(InputTarget::ReportReason),
             slot if form.toggle_slot() == Some(slot) => HitId::ReportIgnoreToggle,
             _ => HitId::ReportSubmit,
         }),
@@ -1698,7 +1697,9 @@ mod tests {
         ("the keys of messages, their backup", &[
             "40010000170202", "3c01030005000100b709", "3d00000017020000b303",
         ]),
-        ("a button that was left out of a narrow row", &["1a005e00", "5b005200", "18004600000000"]),
+        ("a button that was left out of a narrow row", &[
+            "1a005e00", "5b005200", "18004600000000", "30001600000000",
+        ]),
         ("the own profile", &[
             "230102000a64bf", "230100000a0300160200", "230002000a0001160300",
         ]),
