@@ -12,7 +12,7 @@ const PRIVATE: &[&str] = &[
 
 /// One popup of every kind, each holding what it would hold in use (names, ids,
 /// typed text, paths: see [`PRIVATE`]); for the privacy test and the test that
-/// draws every popup at every small size (`ui::tests`).
+/// draws every popup at every small size (`ui::tests::small_sizes`).
 pub(crate) fn every_popup() -> Vec<Modal> {
     use std::path::Path;
 

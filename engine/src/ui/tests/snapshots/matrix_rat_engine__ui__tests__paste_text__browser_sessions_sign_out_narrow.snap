@@ -1,0 +1,27 @@
+---
+source: engine/src/ui/tests/paste_text.rs
+expression: narrow_screen
+---
+" ‹ Rooms B ² D ⁵ O ¹²                    "
+"╭ 2 #rust ──────────────────────────────╮"
+"│╭ Sign out a session ─────────────────╮│"
+"││                                     ││"
+"││ Sign out Phone: the server asks for ││"
+"││ your account password.              ││"
+"││                                     ││"
+"││ Password     _____________________  ││"
+"││                                     ││"
+"││  Sign out    Cancel                 ││"
+"││  Paste text                         ││"
+"│╰────────── Enter sign out · Esc back ╯│"
+"│  this week 🐀                        ┃│" Hidden by multi-width symbols: [(14, " ")]
+"╰ carol is typing… ─────────────────────╯"
+"                                         "
+"                                         "
+"≡ Esc Tab Ctl Alt  ↵   ←   ↑   ↓   →  Pst"
+"                                         "
+"                                         "
+"╭ 3 Message ─────────────────────╮       "
+"│ Type a message…          📎 🙂 │   ➤   " Hidden by multi-width symbols: [(28, " "), (31, " ")]
+"╰────────────────────────────────╯       "
+"                   @1                    "

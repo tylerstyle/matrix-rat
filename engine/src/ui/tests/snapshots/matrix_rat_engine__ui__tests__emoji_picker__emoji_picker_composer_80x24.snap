@@ -1,0 +1,28 @@
+---
+source: engine/src/ui/tests/emoji_picker.rs
+expression: comp80
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #rust ─────────────────────────────────────────────╮"
+"│ Filter rooms…        ││   👍 2   🎉 1                                       ││" Hidden by multi-width symbols: [(29, " "), (36, " ")]
+"│ ○ Unread  ○ People   ││· Back-pagination also survives restarts, which is a ││"
+"│ Favourites           ││  big deal for large rooms like this one where       ││"
+"│▌ R   rust            ││  scrolling up used to refetch everything from the   ││"
+"│▌     dave: Shipping… ││  se╭ Emoji ───────────────────────────────────────╮ ││"
+"│  M   matrix-rat      ││────│ ⌕ Search…                                    │─┃│"
+"│      alice: Welcome… ││● ca│ 🕒 😀 👋 🐾 🍎 🚗 ⚽ 💡 🔣 🏁         Recent │ ┃│" Hidden by multi-width symbols: [(32, " "), (35, " "), (38, " "), (41, " "), (44, " "), (47, " "), (50, " "), (53, " "), (56, " "), (59, " ")]
+"│ People               ││  Mo│ ──────────────────────────────────────────── │ ┃│"
+"│  B   bob          2  ││    │ RECENT                                      ┃│ ┃│"
+"│      I'll bring the… ││● al│ 🚀 🥳 🐙                                     │ ┃│" Hidden by multi-width symbols: [(32, " "), (35, " "), (38, " ")]
+"│  C   carol           ││  ┃ │ SMILEYS & EMOTION                            │…┃│"
+"│      See you tomorr… ││  No│ 😀 😃 😄 😁 😆 😅 🤣 😂 🙂 🙃 🫠 🫫 😉 😊    │ ┃│" Hidden by multi-width symbols: [(32, " "), (35, " "), (38, " "), (41, " "), (44, " "), (47, " "), (50, " "), (53, " "), (56, " "), (59, " "), (62, " "), (65, " "), (68, " "), (71, " ")]
+"│ Rooms                ││    │ 😇 🥰 😍 🤩 😘 😗 ☺️ 😚 😙 🥲 😋 😛 😜 🤪    │ ┃│" Hidden by multi-width symbols: [(32, " "), (35, " "), (38, " "), (41, " "), (44, " "), (47, " "), (50, " "), (53, " "), (56, " "), (59, " "), (62, " "), (65, " "), (68, " "), (71, " ")]
+"│  D   design       5  ││● yo│ 😝 🤑 🤗 🤭 🫢 🫣 🤫 🤔 🫡 🤐 🤨 😐 😑 😶    │ ┃│" Hidden by multi-width symbols: [(32, " "), (35, " "), (38, " "), (41, " "), (44, " "), (47, " "), (50, " "), (53, " "), (56, " "), (59, " "), (62, " "), (65, " "), (68, " "), (71, " ")]
+"│      erin: @you can… ││  Go│ 🫥 😶‍🌫️ 😏 😒 🙄 😬 😮‍💨 🤥 🫨 🙂‍↔️ 🙂‍↕️ 😌 😔 😪    │ ┃│" Hidden by multi-width symbols: [(32, " "), (35, " "), (38, " "), (41, " "), (44, " "), (47, " "), (50, " "), (53, " "), (56, " "), (59, " "), (62, " "), (65, " "), (68, " "), (71, " ")]
+"│  N   nixos           ││    │ 🤤 😴 🫩 😷 🤒 🤕 🤢 🤮 🤧 🥵 🥶 🥴 😵 😵‍💫    │ ┃│" Hidden by multi-width symbols: [(32, " "), (35, " "), (38, " "), (41, " "), (44, " "), (47, " "), (50, " "), (53, " "), (56, " "), (59, " "), (62, " "), (65, " "), (68, " "), (71, " ")]
+"│      frank: Unstabl… ││● da│ 🤯 🤠 🥳 🥸 😎 🤓 🧐 😕 🫤 😟 🙁 ☹️ 😮 😯    │ ┃│" Hidden by multi-width symbols: [(32, " "), (35, " "), (38, " "), (41, " "), (44, " "), (47, " "), (50, " "), (53, " "), (56, " "), (59, " "), (62, " "), (65, " "), (68, " "), (71, " ")]
+"│  O   off-topic   12  ││  Sh│ 🚀 rocket  :rocket: · recent                 │ ┃│" Hidden by multi-width symbols: [(32, " ")]
+"│      grace: Anyone … │╰ car╰─ Enter insert · Shift+Enter more · Esc close ╯──╯"
+"│                      │╭ 3 Message ──────────────────────────────── A  alice ─╮"
+"│                      ││ Type a message…                                📎 🙂 │" Hidden by multi-width symbols: [(74, " "), (77, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────╯"
+" ● demo data  Enter send      Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

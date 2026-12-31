@@ -1,0 +1,18 @@
+---
+source: engine/src/app/rooms/tests/on_screen.rs
+expression: "screen(&mut app, &mut small)"
+---
+" ☰ Rooms                                     " Hidden by multi-width symbols: [(2, " ")]
+"╭╭ Room info · bob (@bob:example.org) ──────╮╮"
+"││   Invite someone…                        ││"
+"││   Name in room…     default              ││"
+"││   Leave room                             ││"
+"││                                          ││"
+"││   ▸ Room settings                        ││"
+"││                                          ││"
+"││ Members  ⌕ bo                            ││"
+"╰│ › bob           chat   ignore   remove   │╯"
+"╭│ Del again to remove, Esc to keep · bob   │╮"
+"││ will be out of the room                  ││"
+"╰╰─ Enter info · type to filter · Esc close ╯╯"
+" ◌ connecting…       F2 settings  F3 rat-dark "

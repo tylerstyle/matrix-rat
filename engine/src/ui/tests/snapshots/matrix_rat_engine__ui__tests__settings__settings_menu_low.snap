@@ -1,0 +1,22 @@
+---
+source: engine/src/ui/tests/settings.rs
+expression: "render(&mut app, 70, 18)"
+---
+"╭ 1 ╭ Settings ──────────────────────────────────────────────────╮───╮"
+"│ Fi│ Appearance                                                 │  ││"
+"│ ○ │ › Theme                 ◂ rat-dark ▸                       │  ││"
+"│ Fa│   Follow dark/light     ○ off                              │  ││"
+"│▌R │   Room list width       ◂ 24 ▸                             │r…││"
+"│ M │   Room previews         ○ off                              │  ││"
+"│ Pe│   Rooms bar             ● on                               │  ││"
+"│ B │   Link previews         ◂ off ▸                            │  ││"
+"│ C │   Date style            ◂ 16 Dec ▸                         │  ┃│"
+"│ Ro│   Skin tone             ◂ 👋 Default ▸                     │  ┃│" Hidden by multi-width symbols: [(33, " ")]
+"│ D │   Big emoji             ● on                               │  ┃│"
+"│ N │   Animated pictures     ◂ auto ▸                           │  ┃│"
+"│ O │ Behaviour                                                  │  ┃│"
+"│   │   Mouse                 ● on                             ▼ │───╯"
+"│   │ F3 cycles this, or the active dark/light slot when paired; │───╮"
+"│   │ themes/ files reload live.                                 │🙂 │" Hidden by multi-width symbols: [(67, " ")]
+"╰───╰───────────────── ↑↓ select · ←→ change · Enter · Esc close ╯───╯"
+" ● demo data  Enter send            F1 help  F2 settings  F3 rat-dark "
