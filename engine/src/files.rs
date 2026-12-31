@@ -545,6 +545,8 @@ impl std::fmt::Debug for SaveTo {
 pub enum Saved {
     /// Written to this path on disk.
     Path(PathBuf),
+    /// Written to this path on disk, and it has no content.
+    Empty(PathBuf),
     /// For the browser to download with [`crate::engine::OsRequest::Download`].
     Bytes {
         /// Cleaned file name (no path, no control characters; see [`safe_name`]).
@@ -562,6 +564,7 @@ impl std::fmt::Debug for Saved {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Path(_) => f.write_str("Path"),
+            Self::Empty(_) => f.write_str("Empty"),
             Self::Bytes { data, .. } => write!(f, "Bytes({} bytes)", data.size()),
         }
     }
@@ -662,6 +665,8 @@ mod tests {
 
         let path = Saved::Path(PathBuf::from("/home/alice/secret-downloads/plan.pdf"));
         assert_eq!(format!("{path:?}"), "Path");
+        let empty = Saved::Empty(PathBuf::from("/home/alice/secret-downloads/plan.pdf"));
+        assert_eq!(format!("{empty:?}"), "Empty");
 
         let bytes = Saved::Bytes {
             name: "secret-plan.pdf".to_owned(),

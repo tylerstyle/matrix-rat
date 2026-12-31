@@ -243,6 +243,8 @@ pub enum FetchError {
     LargerThanDeclared,
     /// Network failure, decryption error, or missing local send-queue entry.
     Failed,
+    /// It came without content, and its sender does not say that it has any.
+    Empty,
     /// Download hit the worker timeout.
     TimedOut,
     /// Shared browser download budget stayed busy past the wait bound (`R3-1`).
