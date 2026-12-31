@@ -1,7 +1,70 @@
 use crate::images::{Graphics, ImageStore};
 use crate::model::demo_rooms;
 use crate::theme::{DEFAULT_THEME, Theme};
+use crate::ui::hit::HitId;
 use crate::ui::timeline::lay::build_rows;
+
+/// The name filled the line, and why there is no picture fell off its end: it looked like a file
+/// that somebody had sent.
+#[test]
+fn a_picture_that_could_not_be_loaded_says_so_however_long_its_name_is() {
+    const LONG: &str = "Screenshot_20261231-104512_LineageOS_Home_of_the_phone.png";
+    const REASONS: [&str; 3] = [
+        "could not be loaded",
+        "not a picture this app can read",
+        "too large to show here",
+    ];
+    let theme = Theme::builtin(DEFAULT_THEME).unwrap();
+    for sticker in [false, true] {
+        for (reason, name) in REASONS
+            .into_iter()
+            .flat_map(|reason| [(reason, LONG), (reason, "a.png")])
+        {
+            let mut room = demo_rooms().remove(0);
+            let mut message = room.messages[0].clone();
+            message.html = None;
+            message.file = None;
+            message.body = name.to_owned();
+            let mut image = crate::images::testing::remote_image("mxc://example.org/pic", None);
+            image.name = name.to_owned();
+            image.sticker = sticker;
+            message.image = Some(image.clone());
+            room.messages = vec![message];
+            let mut images = ImageStore::new(Graphics::halfblocks());
+            images.begin_frame();
+            images.request(&image);
+            images.on_loaded(&image.key, false, Err(reason.to_owned()));
+            for columns in [20_usize, 36, 41, 80, 120] {
+                let rows = build_rows(&room, columns, &theme, None, &images);
+                let of_it: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row.hits.iter().any(|hit| hit.2 == HitId::Image(0)))
+                    .collect();
+                let lines: Vec<String> = of_it.iter().map(|row| row.line.to_string()).collect();
+                let shown = lines.iter().map(|line| line.trim()).collect::<Vec<_>>();
+                assert!(
+                    shown.join(" ").ends_with(reason),
+                    "{columns} columns: {lines:?}"
+                );
+                // The beginning of the name says which one it is.
+                assert!(
+                    shown[0].starts_with(&format!("🖼  {}", &name[..5])),
+                    "{lines:?}"
+                );
+                for (row, line) in of_it.iter().zip(&lines) {
+                    let end = crate::text::width(line);
+                    assert!(end <= columns, "{columns} columns: {lines:?}");
+                    // All of it can be clicked to try again.
+                    assert_eq!(usize::from(row.hits[0].1), end, "{lines:?}");
+                }
+                // A line of its own only where the two have no room together.
+                if columns >= 41 && reason == REASONS[0] {
+                    assert_eq!(lines.len(), 1, "{lines:?}");
+                }
+            }
+        }
+    }
+}
 
 /// What a received sticker takes in the timeline: the rows of a small picture and
 /// no text; one line naming it when its picture cannot be read; and the line that
