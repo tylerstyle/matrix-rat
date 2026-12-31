@@ -115,7 +115,7 @@ impl Timelines {
                     delete(&timeline, &went, &target, clean_reason.as_deref())
                         .await
                         .sdk()?;
-                    noted.is_over(&item);
+                    noted.is_deleted(&item);
                     match item {
                         // If it failed with an error taken as passing, the room's queue is
                         // stopped: taking it out only wakes the queue, and what was held up behind

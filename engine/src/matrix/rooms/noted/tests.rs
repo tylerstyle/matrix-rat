@@ -292,3 +292,20 @@ async fn a_change_in_a_room_that_was_left_was_not_dropped() {
         assert_eq!(seat.says().await, None);
     }
 }
+
+/// The user deletes a message while the change of it is just being written.
+#[tokio::test(start_paused = true)]
+async fn a_change_of_a_message_that_is_deleted_already_is_not_waited_for() {
+    for message in [
+        ItemRef::Transaction(MESSAGE.to_owned()),
+        ItemRef::Event(SENT.to_owned()),
+    ] {
+        let mut seat = Seat::new().await;
+        seat.is_noted().await;
+        seat.went(MESSAGE, SENT);
+        seat.noted.is_deleted(&message);
+        seat.watches(false);
+        seat.is_gone().await;
+        assert_eq!(seat.says().await, None);
+    }
+}

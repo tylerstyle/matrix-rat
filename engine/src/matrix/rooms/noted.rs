@@ -13,6 +13,7 @@
 //! the app asks the next session what became of it (`MatrixCmd::WatchEdits`). If it is in the store no
 //! more by then, nobody may know whether it was sent or dropped.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId, TransactionId};
@@ -29,6 +30,9 @@ use crate::{logsafe, rt};
 /// How long it is until the next look, at first and at most. A message may be on its way for minutes.
 const SOON: Duration = Duration::from_millis(50);
 const LATER: Duration = Duration::from_secs(2);
+
+/// So many deleted messages are remembered. A change of one of them is a moment behind the deletion.
+const DELETED: usize = 20;
 
 /// What is said of a change that was dropped.
 const DROPPED: &str = "the message you changed could not be loaded";
@@ -136,9 +140,11 @@ enum Became {
 
 enum Told {
     Watch(Box<Watched>),
-    /// The user changed the message again, deleted it, or threw the change away as it was refused.
-    /// Nobody waits for an earlier change.
+    /// The user changed the message again, or threw the change away as it was refused. Nobody waits for
+    /// an earlier change.
     Over(ItemRef),
+    /// The user deleted the message. Nobody waits for any change of it.
+    Deleted(ItemRef),
 }
 
 /// Watches the changes that are noted beside the send queues.
@@ -204,9 +210,15 @@ impl Noted {
         })));
     }
 
-    /// The user has changed `message` again, deleted it, or thrown the change of it away.
+    /// The user has changed `message` again, or thrown the change of it away.
     pub(super) fn is_over(&self, message: &ItemRef) {
         let _ = self.tells.send(Told::Over(message.clone()));
+    }
+
+    /// The user has deleted `message`. That does not wait for a change that is just being written, which
+    /// is over too ([`Self::add`] may come after this).
+    pub(super) fn is_deleted(&self, message: &ItemRef) {
+        let _ = self.tells.send(Told::Deleted(message.clone()));
     }
 }
 
@@ -217,6 +229,7 @@ async fn watch(
     is_left: impl Fn(&RoomId) -> bool,
 ) {
     let mut watched: Vec<Watched> = Vec::new();
+    let mut deleted = VecDeque::new();
     let mut pause = SOON;
     loop {
         let news = tokio::select! {
@@ -229,7 +242,7 @@ async fn watch(
                 if matches!(news, Told::Watch(_)) {
                     pause = SOON;
                 }
-                hears(&mut watched, news, &went);
+                hears(&mut watched, &mut deleted, news, &went);
             }
             // The timelines are gone.
             Some(None) => return,
@@ -244,7 +257,7 @@ async fn watch(
                 }
                 // The store may have taken a while, and the user has gone on.
                 while let Ok(news) = told.try_recv() {
-                    hears(&mut watched, news, &went);
+                    hears(&mut watched, &mut deleted, news, &went);
                 }
                 watched = watched.into_iter().filter_map(tell).collect();
                 pause = match watched.iter().any(|one| one.looks > 0) {
@@ -256,16 +269,25 @@ async fn watch(
     }
 }
 
-fn hears(watched: &mut Vec<Watched>, news: Told, went: &Went) {
+/// `deleted`: the messages that the user deleted last.
+fn hears(watched: &mut Vec<Watched>, deleted: &mut VecDeque<ItemRef>, news: Told, went: &Went) {
     match news {
         Told::Watch(one) => {
             // The app may ask twice for the same one. What was seen of it so far still holds.
             let is_known = one.send.is_some() && watched.iter().any(|it| it.send == one.send);
-            if !is_known {
+            let is_deleted = deleted.iter().any(|message| one.is_of(message, went));
+            if !is_known && !is_deleted {
                 watched.push(*one);
             }
         }
         Told::Over(message) => watched.retain(|one| !one.is_of(&message, went)),
+        Told::Deleted(message) => {
+            watched.retain(|one| !one.is_of(&message, went));
+            deleted.push_back(message);
+            if deleted.len() > DELETED {
+                deleted.pop_front();
+            }
+        }
     }
 }
 
