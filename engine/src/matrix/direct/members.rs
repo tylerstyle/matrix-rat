@@ -65,12 +65,12 @@ impl Door {
     }
 
     /// Does `work`, in the course of which the SDK may load the members of `room` by itself.
-    pub(in crate::matrix) async fn while_a_list_comes<T>(
+    pub(in crate::matrix) fn while_a_list_comes<T>(
         &self,
         room: &Room,
         work: impl Future<Output = T>,
-    ) -> T {
-        self.0.late_members.while_a_list_comes(room, work).await
+    ) -> impl Future<Output = T> {
+        self.0.late_members.while_a_list_comes(room, work)
     }
 
     /// Has the store know who is in `room`: `members_no_sync` and `get_member_no_sync` tell it then.

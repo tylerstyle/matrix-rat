@@ -321,6 +321,9 @@ impl Manager {
         T: SendOutsideWasm + 'static,
         E: Into<Failed>,
     {
+        // On the heap as soon as it is here: each function it is handed through would have it on the
+        // worker's stack once more, or several times.
+        let work = Box::pin(work);
         let work = async move { work.await.map(|done| (done, std::future::ready(()))) };
         self.answer_then(label, label, limit, event, failed, work);
     }
@@ -342,6 +345,8 @@ impl Manager {
         E: Into<Failed>,
         Rest: Future<Output = ()> + SendOutsideWasm + 'static,
     {
+        // As in `answer`.
+        let work = Box::pin(work);
         let time = limit.time.min(self.task_budget);
         let missed = move |missed| match missed {
             Missed::Panicked => Err(failed.to_owned()),
@@ -392,6 +397,8 @@ impl Manager {
         unknown: R,
         work: impl Future<Output = R> + SendOutsideWasm + 'static,
     ) {
+        // As in `answer`.
+        let work = Box::pin(work);
         self.start(answer_within(
             label,
             self.task_budget,

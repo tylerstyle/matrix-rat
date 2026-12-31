@@ -131,8 +131,9 @@ impl LateMembers {
     /// Gives up the list of `room` if it is encrypted and not done yet.
     pub(in crate::matrix) async fn see_to_if_encrypted(&self, room: &Room) {
         let mut since = self.since_encrypted.lock().await;
-        self.see_to_new_ones(&mut since, &room.client(), vec![room.clone()], false)
-            .await;
+        let client = room.client();
+        // On the heap: whatever sends something waits for this, and for more than a look only once.
+        Box::pin(self.see_to_new_ones(&mut since, &client, vec![room.clone()], false)).await;
     }
 
     /// Gives up the list of `room`, which is encrypted by now, whether the store knows that or not.

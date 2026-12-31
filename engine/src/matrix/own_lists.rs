@@ -254,19 +254,24 @@ impl DirectChats {
     ///
     /// (An invitation of which the sync tells only while an address is being joined is marked in
     /// the list that the store has: asking for the list at every room would cost more.)
-    pub async fn joining<T>(
+    pub fn joining<T>(
         &self,
         client: &Client,
         room: &RoomId,
         join: impl Future<Output = T>,
-    ) -> Result<T, NotChanged> {
-        let Some(room) = client.get_room(room) else {
-            return Ok(join.await);
-        };
-        // The question that the SDK asks.
-        let marks = room.state() == RoomState::Invited && room.is_direct().await.unwrap_or(false);
-        let join = self.late_members.while_a_list_comes(&room, join);
-        self.with_the_list(client, marks, join).await
+    ) -> impl Future<Output = Result<T, NotChanged>> {
+        // On the heap (see `while_a_list_comes`).
+        let join = Box::pin(join);
+        async move {
+            let Some(room) = client.get_room(room) else {
+                return Ok(join.await);
+            };
+            // The question that the SDK asks.
+            let marks =
+                room.state() == RoomState::Invited && room.is_direct().await.unwrap_or(false);
+            let join = self.late_members.while_a_list_comes(&room, join);
+            self.with_the_list(client, marks, join).await
+        }
     }
 
     /// Does `work`, in which the SDK changes the list if `changes`.

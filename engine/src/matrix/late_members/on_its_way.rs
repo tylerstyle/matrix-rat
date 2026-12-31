@@ -30,19 +30,26 @@ pub(super) struct OnItsWay {
 
 impl LateMembers {
     /// Does `work`, in the course of which the SDK may load the list of `room`.
-    pub(in crate::matrix) async fn while_a_list_comes<T>(
+    ///
+    /// The work is on the heap: an `async fn` that takes a future and waits for it holds it twice, so a
+    /// few of them one in the other hold many times the work, and all of that lies on the worker's
+    /// stack as a command begins.
+    pub(in crate::matrix) fn while_a_list_comes<T>(
         &self,
         room: &Room,
         work: impl Future<Output = T>,
-    ) -> T {
-        let waits = Waits::begin(self, room);
-        let done = work.await;
-        let unheard = self.comes_unheard(room.room_id());
-        drop(waits);
-        if unheard && may_be_encrypted(room) {
-            self.give_up_since_encrypted(room).await;
+    ) -> impl Future<Output = T> {
+        let work = Box::pin(work);
+        async move {
+            let waits = Waits::begin(self, room);
+            let done = work.await;
+            let unheard = self.comes_unheard(room.room_id());
+            drop(waits);
+            if unheard && may_be_encrypted(room) {
+                self.give_up_since_encrypted(room).await;
+            }
+            done
         }
-        done
     }
 
     /// Whether a list of `room` is on its way that may lack somebody nobody heard of.

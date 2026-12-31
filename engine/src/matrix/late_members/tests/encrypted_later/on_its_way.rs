@@ -288,3 +288,44 @@ async fn a_room_is_done_with_the_next_look_if_nobody_waits_for_its_old_list_any_
     about_to_send(&room).await;
     bob_came_and_eve_went(&room).await;
 }
+
+/// What waits for a list is part of many commands, and these lie on the worker's stack as they begin
+/// (see `while_a_list_comes`). So the work is on the heap.
+#[tokio::test]
+async fn what_waits_for_a_list_is_small_however_large_the_work_is() {
+    const BUDGET: usize = 4096;
+    let (_server, room, late) = a_clear_room_in_a_session().await;
+    let (client, door) = (room.client(), door_with(&late));
+    let direct = DirectChats::default().with_late_members(late.clone());
+    let large = async || {
+        let held = [0u8; 64 * 1024];
+        tokio::task::yield_now().await;
+        std::hint::black_box(&held).len()
+    };
+    let by_itself = std::mem::size_of_val(&large());
+    assert!(by_itself >= 64 * 1024, "{by_itself}");
+    // Only measured: nothing is polled.
+    for (what, size) in [
+        (
+            "while_a_list_comes",
+            std::mem::size_of_val(&late.while_a_list_comes(&room, large())),
+        ),
+        (
+            "joining",
+            std::mem::size_of_val(&direct.joining(&client, room.room_id(), large())),
+        ),
+        (
+            "load_members",
+            std::mem::size_of_val(&door.load_members(&room, Duration::from_secs(1))),
+        ),
+        (
+            "see_to_if_encrypted",
+            std::mem::size_of_val(&late.see_to_if_encrypted(&room)),
+        ),
+    ] {
+        assert!(
+            size <= BUDGET,
+            "{what} is {size} bytes: is the work on the heap?"
+        );
+    }
+}
