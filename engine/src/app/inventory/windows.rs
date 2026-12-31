@@ -510,7 +510,7 @@ pub(in crate::app) fn fixtures() -> Vec<Fixture> {
             backdrop_ignored: true,
         },
         // OwnProfile: idle (closes) and busy (Esc, footer tap, and backdrop all wait —
-        // leaving the state unchanged, asserted explicitly below).
+        // leaving the state unchanged, asserted explicitly in `closing.rs`).
         Fixture {
             name: "own profile idle",
             setup: |app| {

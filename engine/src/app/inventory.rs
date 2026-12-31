@@ -71,7 +71,7 @@ pub(super) struct Fixture {
 }
 
 /// Exhaustive modal variant name so any new `Modal` variant fails to compile here until
-/// the fixture table below covers it.
+/// the table of the windows ([`fixtures`]) covers it.
 pub(super) fn modal_variant(modal: &Modal) -> &'static str {
     match modal {
         Modal::Login(_) => "Login",
