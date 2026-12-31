@@ -35,6 +35,7 @@ mod keywords;
 mod login;
 mod menu;
 mod modal;
+mod moderation;
 mod nochat;
 mod palette;
 mod people;
@@ -47,6 +48,7 @@ mod recovery;
 mod report;
 mod roominfo;
 mod rooms_bar;
+mod row_words;
 #[cfg(test)]
 pub(crate) mod rows_in_view;
 mod saved;

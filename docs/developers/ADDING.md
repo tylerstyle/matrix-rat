@@ -84,7 +84,8 @@ Read `doctor.rs`, `app/doctor.rs` and `ui/doctor.rs` for a small one, and the th
      takes its clicks and sets the cursor, and a row of buttons by `pill_row` (`ui/pills.rs`): it leaves
      none out where it is narrow. If they have shorter words for that, `in_one_row` picks them. What
      became of something is drawn by `draw_last_row`, and where a low window has no row for it by
-     `popup_told`, in the title.
+     `popup_told`, in the title. A question about the selected row must not cover it: `ask`
+     (`ui/row_words.rs`) says where it stands.
 
 A window scrolls when it does not fit, keeps its hint line, and works at 80x24 and in the 40 columns of
 a phone.

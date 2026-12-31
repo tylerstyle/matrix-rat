@@ -1,7 +1,8 @@
 //! What is asked about a person in a room: the reason for a ban, and which role they get, with what
 //! is asked again before some of the roles are given. Also what a role is called.
 //!
-//! What may be done to somebody at all is decided in `person.rs`.
+//! What may be done to somebody at all is decided in `person.rs`; how these questions look is in
+//! `ui/moderation.rs`.
 
 use crate::lineedit::LineEdit;
 use crate::matrix::MemberRole;

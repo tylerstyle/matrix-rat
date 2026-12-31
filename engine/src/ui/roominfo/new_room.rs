@@ -4,7 +4,7 @@
 //! A new room and the look at one are laid out by [`crate::ui::form`]. The others have lists in
 //! them, and more to weigh up on a low screen than that does, so each lays itself out.
 
-use super::{MORE_PEOPLE, SHARE_INDENT, USER_SEARCH_MAX_ROWS, fit, hit};
+use super::hit;
 use crate::app::App;
 use crate::app::question::About;
 use crate::manage::{BrowseTarget, Click, NewPopup, Stage};
@@ -16,7 +16,7 @@ use crate::ui::field::{Field, form_field};
 use crate::ui::form::{Choice, Form, News, Part, draw_form, fit_lines, most_rows};
 use crate::ui::hit::{HitId, InputTarget};
 use crate::ui::image::{Avatar, avatar_tile, draw_avatar};
-use crate::ui::modal::{button, centered, popup, register_popup_escape, row};
+use crate::ui::modal::{button, centered, fit, popup, register_popup_escape, row};
 use crate::ui::pills::{Pill, rows_of};
 use crate::ui::text_popup::room_for_text;
 use ratatui::Frame;
@@ -24,6 +24,13 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
+
+const USER_SEARCH_MAX_ROWS: usize = 5;
+/// Under the people found, where the server has more of them. With its indent it fits
+/// the window on a phone of 36 columns.
+const MORE_PEOPLE: &str = "More people match: type more";
+/// The width of `[x] `, under whose label the line about the switch starts.
+const SHARE_INDENT: usize = 4;
 
 /// How wide a window for making something is, and that of a room before joining it.
 const WIDTH: u16 = 66;
