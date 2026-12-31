@@ -19,7 +19,8 @@ fn a_picture_that_could_not_be_loaded_says_so_however_long_its_name_is() {
     for sticker in [false, true] {
         for (reason, name) in REASONS
             .into_iter()
-            .flat_map(|reason| [(reason, LONG), (reason, "a.png")])
+            // (The last two take no room at all.)
+            .flat_map(|reason| [LONG, "a.png", "", "\u{200b}"].map(|name| (reason, name)))
         {
             let mut room = demo_rooms().remove(0);
             let mut message = room.messages[0].clone();
@@ -44,13 +45,14 @@ fn a_picture_that_could_not_be_loaded_says_so_however_long_its_name_is() {
                 let lines: Vec<String> = of_it.iter().map(|row| row.line.to_string()).collect();
                 let shown = lines.iter().map(|line| line.trim()).collect::<Vec<_>>();
                 // The beginning of the name says which one it is.
-                let named = shown[0].starts_with(&format!("🖼  {}", &name[..5]));
-                if !named || !shown.join(" ").ends_with(reason) {
+                let beginning = format!("🖼  {}", name.get(..5).unwrap_or(name));
+                let named = shown[0].starts_with(beginning.trim_end());
+                let too_wide = lines.iter().any(|line| crate::text::width(line) > columns);
+                if !named || too_wide || !shown.join(" ").ends_with(reason) {
                     cut.push(format!("{columns} columns: {lines:?}"));
                 }
                 for (row, line) in of_it.iter().zip(&lines) {
                     let end = crate::text::width(line);
-                    assert!(end <= columns, "{columns} columns: {lines:?}");
                     // All of it can be clicked to try again.
                     assert_eq!(usize::from(row.hits[0].1), end, "{lines:?}");
                 }

@@ -83,8 +83,9 @@ pub(super) fn picture_rows<'m>(
 fn missing(name: &str, reason: &str, max: usize) -> Vec<String> {
     const SIGN: &str = "🖼  ";
     let rest = format!(" — {reason}");
-    let left = max.saturating_sub(width(SIGN) + width(&rest));
-    if left >= NAME_AT_LEAST.min(width(name)) {
+    if let Some(left) = max.checked_sub(width(SIGN) + width(&rest))
+        && left >= NAME_AT_LEAST.min(width(name))
+    {
         return vec![format!("{SIGN}{}{rest}", truncate(name, left))];
     }
     let mut lines = vec![truncate(&format!("{SIGN}{name}"), max)];
