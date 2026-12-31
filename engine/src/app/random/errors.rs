@@ -308,7 +308,10 @@ pub(super) fn put(app: &mut App) {
         Modal::OwnProfile(form) => form.error = error(),
         Modal::Report(form) => form.error = error(),
         Modal::ReasonConfirm(form) => form.error = error(),
-        Modal::Pinned(popup) => popup.error = error(),
+        Modal::Pinned(popup) => {
+            popup.loading = false;
+            popup.error = error();
+        }
         Modal::PollForm(form) => form.error = error(),
         Modal::PollVote(vote) => vote.error = error(),
         Modal::Keywords(popup) => popup.error = error(),
@@ -391,6 +394,27 @@ pub(super) fn put_on_page(app: &mut App) -> bool {
         | None => return false,
     };
     *error = Some(ERROR.to_owned());
+    true
+}
+
+/// Picks a level that the user may not give, where room info shows who may do what: that cannot be
+/// saved, and the page says so. Whether it is that page.
+///
+/// The keys lead there only in a room whose permissions the user may change without being its
+/// creator, and there is none in the inventory.
+pub(super) fn pick_too_high(app: &mut App) -> bool {
+    let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+        return false;
+    };
+    let page = info.on_top.page_mut();
+    let (Some(SettingSubview::Permissions { draft, .. }), Some(details)) =
+        (page, &mut info.details)
+    else {
+        return false;
+    };
+    details.settings_power.can_permissions = true;
+    details.own_is_creator = false;
+    draft.next.kick = details.own_power_level + 50;
     true
 }
 

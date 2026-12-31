@@ -607,8 +607,14 @@ impl<'a> Run<'a> {
             // (Of a window, what has gone wrong; without one, an action.)
             30 if self.app.modal.is_some() => {
                 self.say(format_args!("something goes wrong"));
-                if a.is_multiple_of(2) || !errors::put_on_page(&mut self.app) {
-                    errors::put(&mut self.app);
+                let app = &mut self.app;
+                let told = match a % 3 {
+                    0 => errors::put_on_page(app),
+                    1 => errors::pick_too_high(app),
+                    _ => false,
+                };
+                if !told {
+                    errors::put(app);
                 }
             }
             30 => {
@@ -1734,6 +1740,9 @@ mod tests {
             "1f0c14421401001203b4", "00002b00111800050903160200121409",
             "6b0d19a00a0100050003050f030a158a",
             "000e6100190300126105177472001696121309002502050f03130000124405",
+        ]),
+        ("whether to leave a room whose details did not come", &[
+            "181818684b0b519ef1b005b6962c84ee",
         ]),
         ("the way out of the new recovery key, its buttons, its file", &[
             "42010200", "42010300", "45010300",

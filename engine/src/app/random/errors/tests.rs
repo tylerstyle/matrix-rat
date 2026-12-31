@@ -22,20 +22,9 @@ fn telling() -> Vec<Telling> {
             "the picked levels cannot be saved",
             opens("extra: room info permissions"),
             |app| {
-                let Some(Modal::RoomInfo(info)) = &mut app.modal else {
-                    unreachable!()
-                };
-                let details = info.details.as_mut().unwrap();
-                details.settings_power.can_permissions = true;
-                details.own_is_creator = false;
-                let own = details.own_power_level;
-                let page = info.on_top.page_mut();
-                let Some(SettingSubview::Permissions { draft, .. }) = page else {
-                    unreachable!()
-                };
-                draft.next.kick = own + 50;
+                assert!(pick_too_high(app));
                 // What is wrong with the levels comes before what became of another setting.
-                info.error = Some("Another setting was not saved.".into());
+                put(app);
             },
         ),
         (
