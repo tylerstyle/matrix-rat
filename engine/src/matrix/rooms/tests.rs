@@ -131,12 +131,16 @@ pub(super) async fn wait_for_timeline(
 /// What the app sends on `event` when it shows an open room without messages: it asks for the
 /// older ones (`draw_no_messages`).
 ///
-/// A test that waits for what was said in a room before it was opened has to do the same. After
-/// the first answer to a new login of an account with an ignore list, the SDK clears what it
-/// holds of every room, in a task beside the one that fills the rooms from that answer. A room
-/// filled before the clear and opened after it is empty, and the server does not send its
-/// messages again.
-pub(super) fn asks_for_older(
+/// A test that waits for what was said in a room before its login has to do the same. After the
+/// first answer to a new login of an account that has an ignore list, the SDK clears what it
+/// holds of every room, in a task beside the one that fills the rooms from that answer. An empty
+/// list does it too, and an account keeps one for good once it has ignored somebody and taken it
+/// back. A room filled before the clear and opened after it is empty, and the server does not
+/// send its messages again.
+///
+/// A test of the whole worker can leave the asking to
+/// [`spawn_that_asks_for_older`](crate::matrix::testing::spawn_that_asks_for_older).
+pub(in crate::matrix) fn asks_for_older(
     event: &crate::matrix::MatrixEvent,
 ) -> Option<crate::matrix::MatrixCmd> {
     use crate::matrix::{MatrixCmd, MatrixEvent};

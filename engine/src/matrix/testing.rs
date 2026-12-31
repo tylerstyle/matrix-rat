@@ -13,8 +13,11 @@ use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::api::client::account::register::v3::Request as RegisterRequest;
 use matrix_sdk::ruma::api::client::uiaa::{AuthData, RegistrationToken};
 
+use crate::matrix::rooms::tests::asks_for_older;
 use crate::matrix::verify::{DeviceTrust, Identity, SetUpOutcome, VerifyCmd, set_up_cross_signing};
-use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, spawn};
+use crate::matrix::{
+    MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, matrix_event_channel, spawn,
+};
 use crate::paths::Paths;
 use crate::rt::JoinHandle;
 
@@ -47,6 +50,29 @@ pub(in crate::matrix) async fn register(homeserver: &str, name: &str, password: 
         .register(request)
         .await
         .expect("registration with token");
+}
+
+/// [`spawn`], and what the app does beside its worker: an open room that shows nothing is asked
+/// for its older messages ([`asks_for_older`] says when a test needs that).
+///
+/// For a test that opens a room and waits for something sent before its login. One that counts
+/// the pages, or looks at what is loaded, asks by itself, so that it knows when.
+pub(in crate::matrix) fn spawn_that_asks_for_older(paths: Paths) -> (MatrixHandle, MatrixEventRx) {
+    let (handle, mut from_worker) = spawn(paths);
+    let (to_test, events) = matrix_event_channel();
+    let asks = handle.clone();
+    // Ends with the worker, whose end the test then hears as it would without this.
+    crate::rt::spawn(async move {
+        while let Some(event) = from_worker.recv().await {
+            if let Some(ask) = asks_for_older(&event) {
+                asks.send(ask);
+            }
+            if to_test.send(event).is_err() {
+                return;
+            }
+        }
+    });
+    (handle, events)
 }
 
 /// Waits for an event the check accepts, failing on errors.
