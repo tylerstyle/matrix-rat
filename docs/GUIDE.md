@@ -293,8 +293,9 @@ way as the one before you log out. If the window is too small to show that, matr
 and does not leave.
 
 On a `✕`, press `Enter` to try again or `Del` to throw it away. `Del` puts the text of a message back into
-the message box, but not a file, a sticker, a poll or an edit. **Until you have dealt with it, what you
-send after it in that room waits.**
+the message box, but not a file, a sticker, a poll or an edit. A message whose edit was not sent shows you the
+new text, or the new poll, until then: `Enter` sends it, `Del` brings the old one back. **Until you have dealt
+with it, what you send after it in that room waits.**
 
 `Del` on a file that is still on its way cancels it, also while matrix-rat reads it or prepares a picture. In the
 moment in which it is handed over for sending you are told to press it again.

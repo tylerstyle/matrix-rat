@@ -4,7 +4,8 @@
 
 use super::*;
 
-/// Of a poll that is changed: the new question.
+/// What a text is changed into, and the question of a poll.
+const BETTER: &str = "changed";
 const WHERE: &str = "Where?";
 
 /// What is changed while it is being sent.
@@ -27,13 +28,21 @@ impl Changed {
         }
     }
 
+    /// What it says once it is changed.
+    fn says_then(self) -> &'static str {
+        match self {
+            Self::Text => BETTER,
+            Self::Poll => WHERE,
+        }
+    }
+
     fn is_changed(self, item: ItemRef) -> MatrixCmd {
         match self {
             Self::Text => MatrixCmd::Edit {
                 send: 7,
                 room_id: ROOM.to_owned(),
                 item,
-                message: text_of("changed"),
+                message: text_of(BETTER),
             },
             Self::Poll => MatrixCmd::EditPoll {
                 room_id: ROOM.to_owned(),
@@ -59,6 +68,13 @@ fn poll(question: &str) -> MatrixCmd {
         disclosed: true,
         max_selections: 1,
     }
+}
+
+/// What the message, or the poll, says now.
+fn says_now(messages: &[Message], event: &str) -> String {
+    let message = message_of(messages, event).unwrap();
+    let question = message.poll.as_ref().map(|poll| poll.question.clone());
+    question.unwrap_or_else(|| message.body.clone())
 }
 
 fn why_not_changed<'a>(messages: &'a [Message], event: &str) -> Option<&'a str> {
@@ -142,23 +158,54 @@ impl Stage {
         stage
     }
 
-    /// The chat says so, and what is written after it waits.
-    async fn says_so(&mut self) {
+    /// The chat says so, and shows what would be sent. What is written after it waits.
+    async fn says_so(&mut self, of: Changed) {
         let is_marked = |messages: &[Message]| why_not_changed(messages, HELD).is_some();
         let messages = self.until(is_marked).await;
         let why = why_not_changed(&messages, HELD);
         assert_eq!(why, Some("not allowed in this room"));
+        assert_eq!(says_now(&messages, HELD), of.says_then());
         self.send("after").await;
         self.until(|messages| held(messages, "after")).await;
     }
 
-    async fn goes_on(&mut self) {
-        self.until(goes_on).await;
+    async fn goes_on(&mut self) -> Vec<Message> {
+        self.until(goes_on).await
+    }
+
+    /// The numbers in the send queue of what was refused, as the store has them.
+    async fn all_refused(&self) -> Vec<String> {
+        let store = self.client.state_store();
+        let queue = store.load_send_queue_requests(ROOM.try_into().unwrap());
+        let queue = queue.await.unwrap().into_iter();
+        let refused = queue.filter(|one| one.is_wedged());
+        refused.map(|one| one.transaction_id.to_string()).collect()
+    }
+
+    /// A reaction of ours to `event` was refused, and only the store knows of it: its number.
+    async fn has_refused_reaction(&self, event: &str) -> String {
+        use matrix_sdk::ruma::events::reaction::ReactionEventContent;
+        use matrix_sdk::ruma::events::relation::Annotation;
+        use matrix_sdk_base::store::{QueueWedgeError, SerializableEventContent};
+        let room = ROOM.try_into().unwrap();
+        let reaction = Annotation::new(event.try_into().unwrap(), "👍".to_owned());
+        let reaction = ReactionEventContent::new(reaction);
+        let reaction = SerializableEventContent::new(&reaction.into()).unwrap();
+        let store = self.client.state_store();
+        let now = matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now();
+        let number = "by-hand";
+        let writes = store.save_send_queue_request(room, number.into(), now, reaction.into(), 0);
+        writes.await.unwrap();
+        let msg = "the server returned an error: [403 / M_FORBIDDEN] no".to_owned();
+        let wrong = QueueWedgeError::GenericApiError { msg };
+        let marks = store.update_send_queue_request_status(room, number.into(), Some(wrong));
+        marks.await.unwrap();
+        number.to_owned()
     }
 
     async fn is_sent_by_retry(of: Changed) {
         let mut stage = Self::refuses_a_change(of).await;
-        stage.says_so().await;
+        stage.says_so(of).await;
         stage.accept();
         stage.retry(ItemRef::Event(HELD.to_owned())).await;
         stage.goes_on().await;
@@ -167,10 +214,11 @@ impl Stage {
 
     async fn is_discarded(of: Changed) {
         let mut stage = Self::refuses_a_change(of).await;
-        stage.says_so().await;
+        stage.says_so(of).await;
         stage.accept();
         stage.discard(ItemRef::Event(HELD.to_owned())).await;
-        stage.goes_on().await;
+        let messages = stage.goes_on().await;
+        assert_eq!(says_now(&messages, HELD), HELD_BACK, "as it was sent");
         assert_eq!(stage.sent(Refused::Edit), 1, "never sent again");
     }
 }
@@ -234,6 +282,42 @@ async fn nothing_is_taken_from_the_queue_while_another_tab_is_in_use() {
     stage.discard(item).await;
     stage.send("after").await;
     stage.goes_on().await;
+}
+
+/// Two changes of a message were refused, and the timeline knows of one of them. While another tab is in
+/// use, neither is touched.
+#[tokio::test(flavor = "multi_thread")]
+async fn while_another_tab_is_in_use_not_even_a_part_is_tried_or_discarded() {
+    let mut stage = Stage::new(Refused::Edit, 403).await;
+    stage.edit_mine(BETTER).await;
+    let is_marked = |messages: &[Message]| why_not_changed(messages, MINE).is_some();
+    stage.until(is_marked).await;
+    let edit = stage.all_refused().await;
+    let mut both = edit.clone();
+    both.push(stage.has_refused_reaction(MINE).await);
+    stage.accept();
+
+    let fence = tokio::sync::watch::Sender::new(true);
+    let session = ByHand::new(&fence, Duration::ZERO);
+    let door = std::mem::take(&mut stage.timelines.door);
+    stage.timelines.door = Door::of(&session);
+    let item = ItemRef::Event(MINE.to_owned());
+    stage.retry(item.clone()).await;
+    let why = "another tab is in use";
+    assert_eq!(stage.refusal().await, format!("Could not retry: {why}"));
+    assert_eq!(stage.all_refused().await, both);
+    stage.discard(item.clone()).await;
+    assert_eq!(stage.refusal().await, format!("Could not discard: {why}"));
+    assert_eq!(stage.all_refused().await, both);
+
+    // Then both go at once.
+    stage.timelines.door = door;
+    stage.retry(item).await;
+    stage.send("after").await;
+    stage.until(|messages| gone_out(messages, "after")).await;
+    assert_eq!(stage.sent(Refused::Edit), 2, "refused once, then taken");
+    assert_eq!(stage.sent(Refused::Reaction), 1);
+    assert!(stage.all_refused().await.is_empty());
 }
 
 impl Stage {
@@ -308,6 +392,60 @@ async fn a_refused_reaction_to_a_message_that_was_being_sent_is_taken_back() {
         stage.goes_on().await;
         assert_eq!(stage.sent(Refused::Reaction), 1, "never sent again");
     }
+}
+
+/// The user clicks on a reaction that was refused, to have it gone. But it is out of the queue already, and
+/// the chat does not know that yet: none is added instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_click_on_a_refused_reaction_that_is_just_gone_adds_none() {
+    let mut stage = Stage::refuses_a_reaction(true).await;
+    stage.accept();
+    let store = stage.client.state_store();
+    for number in stage.all_refused().await {
+        let room = ROOM.try_into().unwrap();
+        let removes = store.remove_send_queue_request(room, number.as_str().into());
+        assert!(removes.await.unwrap());
+    }
+    stage
+        .handle(Stage::reacts(ItemRef::Event(HELD.to_owned())))
+        .await;
+    stage.all_is_stored().await;
+    stage.send("after").await;
+    stage.goes_on().await;
+    assert_eq!(stage.sent(Refused::Reaction), 1, "only the refused one");
+}
+
+/// The user is told what did not work: taking it back, not reacting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_reaction_that_cannot_be_taken_back_says_so() {
+    let mut stage = Stage::refuses_a_reaction(true).await;
+    let fence = tokio::sync::watch::Sender::new(true);
+    let session = ByHand::new(&fence, Duration::ZERO);
+    stage.timelines.door = Door::of(&session);
+    stage
+        .handle(Stage::reacts(ItemRef::Event(HELD.to_owned())))
+        .await;
+    let said = "Could not remove the reaction: another tab is in use";
+    assert_eq!(stage.refusal().await, said);
+    stage.is_refused().await;
+}
+
+/// A click does what the chat shows. Where it shows no reaction of ours, one is added, and nobody reads the
+/// whole send queue before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reaction_is_added_without_a_look_into_the_queue() {
+    let mut stage = Stage::new(Refused::Edit, 0).await;
+    let number = stage.has_refused_reaction(BOBS).await;
+    stage.react_to_bobs().await;
+    stage.all_is_stored().await;
+    assert_eq!(stage.all_refused().await, [number]);
+    let queue = stage.client.state_store();
+    let queue = queue.load_send_queue_requests(ROOM.try_into().unwrap());
+    assert_eq!(
+        queue.await.unwrap().len(),
+        2,
+        "the refused one, and the new one"
+    );
 }
 
 /// A deletion never gets into the queue in this case, and holds up nothing.

@@ -41,7 +41,7 @@ pub(super) async fn prepare_messages(
     let mut messages = reuse.convert(items, own, &ignored);
     crate::matrix::bridge::clear_known_bridge_shields(room, &mut messages, items, bridge, bridges)
         .await;
-    refused::mark(&mut messages, refused_changes);
+    refused::mark(&mut messages, refused_changes, own, &ignored);
     mark_held(&mut messages, queue_waits);
     let own_name = crate::matrix::people::room_own_display_name(room, own_room_names).await;
     crate::matrix::convert::apply_own_display_name(&mut messages, own_name.as_deref());

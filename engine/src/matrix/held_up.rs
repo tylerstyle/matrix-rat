@@ -14,6 +14,8 @@ use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{EventId, OwnedRoomId, RoomId};
 
 use self::refused::Refused;
+#[cfg(test)]
+pub(super) use self::refused::UnsentEdit;
 pub(super) use self::refused::{Kind, RefusedChange, RefusedChanges, RefusedHere, change_in};
 use super::outbox::{Outbox, Why, WhyNow};
 use super::{MatrixEvent, MatrixEventTx};
@@ -108,23 +110,25 @@ pub(super) async fn tells(
                 continue;
             }
             // (Behind something refused it is always `Earlier`, also without a connection.)
-            let mut refused = Vec::new();
+            let mut refused = Some(Vec::new());
             let held_up = match reason.why {
                 Why::NoConnection => HeldUp::NoConnection,
                 Why::Again { .. } => HeldUp::TriesAgain,
                 Why::Checking => HeldUp::Checking,
                 Why::Earlier => {
-                    refused = refused::refused_in(&client, &room)
-                        .await
-                        .unwrap_or_default();
-                    HeldUp::NotSent(place_of(&client, &room, &refused).await)
+                    refused = refused::refused_in(&client, &room).await;
+                    let known = refused.as_deref().unwrap_or_default();
+                    HeldUp::NotSent(place_of(&client, &room, known).await)
                 }
             };
-            let changes = refused.into_iter().filter_map(|one| match one {
-                Refused::Change(change) => Some(change),
-                Refused::Message { .. } => None,
-            });
-            chats.tell(&room, changes.collect());
+            // (If the store could not be read, what the chats know stays until it can.)
+            if let Some(refused) = refused {
+                let changes = refused.into_iter().filter_map(|one| match one {
+                    Refused::Change(change) => Some(change),
+                    Refused::Message { .. } => None,
+                });
+                chats.tell(&room, changes.collect());
+            }
             if before.is_none_or(|(_, was)| *was != held_up) {
                 tell(&room, Some(held_up.clone()));
             }
@@ -162,7 +166,7 @@ async fn thread_of(client: &Client, room: &RoomId, event: &EventId) -> Option<St
 
 #[cfg(test)]
 mod tests {
-    use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+    use matrix_sdk::ruma::events::room::message::{ReplacementMetadata, RoomMessageEventContent};
     use matrix_sdk_base::store::{QueueWedgeError, SerializableEventContent};
 
     use super::*;
@@ -206,5 +210,50 @@ mod tests {
         let found = rt::timeout(Duration::from_secs(60), next()).await;
         assert_eq!(found.unwrap(), Some(HeldUp::NotSent(Some(there))));
         telling.abort();
+    }
+
+    /// Something has happened in the room, and just then the store cannot be read: what the chats show of
+    /// the changes that were refused stays.
+    #[tokio::test]
+    async fn no_mark_goes_as_the_store_cannot_be_read() {
+        let folder = crate::matrix::test_folder("no-store");
+        let nowhere = Client::builder().homeserver_url("http://127.0.0.1:1");
+        let client = nowhere.sqlite_store(&folder, None).build().await.unwrap();
+        let room: OwnedRoomId = ROOM.try_into().unwrap();
+        let content = RoomMessageEventContent::text_plain("better");
+        let of = matrix_sdk::ruma::owned_event_id!("$e:localhost");
+        let edit = ReplacementMetadata::new(of, None);
+        let content = SerializableEventContent::new(&content.make_replacement(edit).into());
+        let store = client.state_store();
+        let now = matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now();
+        let content = content.unwrap().into();
+        let writes = store.save_send_queue_request(&room, "1".into(), now, content, 0);
+        writes.await.unwrap();
+        let wrong = QueueWedgeError::GenericApiError { msg: String::new() };
+        let marks = store.update_send_queue_request_status(&room, "1".into(), Some(wrong));
+        marks.await.unwrap();
+
+        let session = ByHand::quick();
+        session.comes_back();
+        session.hears(Input::Refused(room.clone()));
+        let (tells, mut told) = matrix_event_channel();
+        let chats = RefusedChanges::default();
+        let telling = super::tells(client.clone(), session.outbox(), tells, chats.clone());
+        let telling = rt::spawn(telling);
+        let mut next = async || match rt::timeout(Duration::from_secs(15), told.recv()).await {
+            Ok(Some(MatrixEvent::QueueWaits { held_up, .. })) => held_up,
+            _ => panic!("nothing is said"),
+        };
+        assert!(matches!(next().await, Some(HeldUp::NotSent(Some(_)))));
+        let mut here = chats.in_room(&room);
+        assert_eq!(here.now().len(), 1);
+
+        store.close().await.unwrap();
+        session.hears(Input::Changed(room.clone()));
+        assert_eq!(next().await, Some(HeldUp::NotSent(None)));
+        assert_eq!(here.now().len(), 1);
+        telling.abort();
+        drop(client);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

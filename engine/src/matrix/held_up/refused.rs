@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId};
 use matrix_sdk::{Client, StoreError};
 use matrix_sdk_base::store::{
     DependentQueuedRequest, DependentQueuedRequestKind, QueueWedgeError, QueuedRequest,
@@ -43,6 +43,8 @@ pub(in crate::matrix) struct RefusedChange {
     /// The message that it was for.
     pub(in crate::matrix) event: OwnedEventId,
     pub(in crate::matrix) kind: Kind,
+    /// For an edit what it says: the user sees it before it is tried again or thrown away.
+    pub(in crate::matrix) edit: Option<UnsentEdit>,
     /// For the user, in a few words.
     pub(in crate::matrix) why: String,
 }
@@ -53,9 +55,33 @@ pub(in crate::matrix) enum Kind {
     Vote,
     /// With this key.
     Reaction(String),
-    /// Or something else that the timeline knows by itself.
+    /// The timeline knows of it by itself.
     Deletion,
 }
+
+/// What an edit says that was refused, as it is in the send queue.
+#[derive(Clone)]
+pub(in crate::matrix) struct UnsentEdit(Arc<SerializableEventContent>);
+
+impl UnsentEdit {
+    pub(in crate::matrix) fn new(content: SerializableEventContent) -> Self {
+        Self(Arc::new(content))
+    }
+
+    /// `None` if it makes no sense here.
+    pub(in crate::matrix) fn content(&self) -> Option<AnyMessageLikeEventContent> {
+        self.0.deserialize().ok()
+    }
+}
+
+impl PartialEq for UnsentEdit {
+    fn eq(&self, other: &Self) -> bool {
+        let ((ours, our_type), (theirs, their_type)) = (self.0.raw(), other.0.raw());
+        our_type == their_type && ours.json().get() == theirs.json().get()
+    }
+}
+
+impl Eq for UnsentEdit {}
 
 /// All that was refused in `room`, in the order it is in the queue. `None`: the store could not be read.
 pub(super) async fn refused_in(client: &Client, room: &RoomId) -> Option<Vec<Refused>> {
@@ -79,7 +105,7 @@ pub(super) async fn refused_in(client: &Client, room: &RoomId) -> Option<Vec<Ref
 
 fn what(refused: QueuedRequest, noted: &[DependentQueuedRequest]) -> Refused {
     let why = refused.error.map(why).unwrap_or_default();
-    let (relation, number, event_type) = match refused.kind {
+    let (relation, number, content) = match refused.kind {
         QueuedRequestKind::Event {
             content,
             extra_content,
@@ -88,18 +114,18 @@ fn what(refused: QueuedRequest, noted: &[DependentQueuedRequest]) -> Refused {
                 let relation = beside.get("m.relates_to")?;
                 serde_json::from_value(relation.clone()).ok()
             });
-            let (raw, event_type) = content.raw();
-            let relation = beside.or_else(|| relation_of(raw));
-            (relation, refused.transaction_id, event_type.to_owned())
+            let relation = beside.or_else(|| relation_of(content.raw().0));
+            (relation, refused.transaction_id, Some(content))
         }
         QueuedRequestKind::MediaUpload { related_to, .. } => {
             let relation = relation_of_file(noted, &related_to);
-            (relation, related_to, String::new())
+            (relation, related_to, None)
         }
         QueuedRequestKind::Redaction { redacts, .. } => {
             return Refused::Change(RefusedChange {
                 event: redacts,
                 kind: Kind::Deletion,
+                edit: None,
                 why,
             });
         }
@@ -110,8 +136,17 @@ fn what(refused: QueuedRequest, noted: &[DependentQueuedRequest]) -> Refused {
             thread: None,
         };
     };
-    match relation.change(&event_type) {
-        Ok((kind, event)) => Refused::Change(RefusedChange { event, kind, why }),
+    let event_type = content.as_ref().map_or("", |content| content.raw().1);
+    match relation.change(event_type) {
+        Ok((kind, event)) => {
+            let edit = content.filter(|_| kind == Kind::Edit).map(UnsentEdit::new);
+            Refused::Change(RefusedChange {
+                event,
+                kind,
+                edit,
+                why,
+            })
+        }
         Err(relation) => Refused::Message {
             number,
             thread: relation.thread(),
@@ -150,23 +185,18 @@ impl Relation {
     }
 
     /// Which change of which message it is, for what is sent as an `event_type`. Gives back that of a
-    /// message, which may be in a thread, or answer another.
+    /// message, which may be in a thread, or answer another. What belongs to a message in a way that is
+    /// not known here is one, too: it must not be tried again or thrown away as a change of that other one.
     fn change(self, event_type: &str) -> Result<(Kind, OwnedEventId), Self> {
-        match self {
-            Self {
-                rel_type: Some(rel_type),
-                event_id: Some(event),
-                key,
-            } if rel_type != THREAD => {
-                let kind = match (rel_type.as_str(), key) {
-                    ("m.replace", _) => Kind::Edit,
-                    ("m.annotation", Some(key)) => Kind::Reaction(key),
-                    ("m.reference", _) if VOTES.contains(&event_type) => Kind::Vote,
-                    _ => Kind::Deletion,
-                };
-                Ok((kind, event))
-            }
-            message => Err(message),
+        let kind = match (self.rel_type.as_deref(), &self.key) {
+            (Some("m.replace"), _) => Kind::Edit,
+            (Some("m.annotation"), Some(key)) => Kind::Reaction(key.clone()),
+            (Some("m.reference"), _) if VOTES.contains(&event_type) => Kind::Vote,
+            _ => return Err(self),
+        };
+        match self.event_id {
+            Some(event) => Ok((kind, event)),
+            None => Err(self),
         }
     }
 }
@@ -223,6 +253,13 @@ impl RefusedChanges {
         });
     }
 
+    /// Whether such a change of `event` in `room` was refused, as far as is known.
+    pub(in crate::matrix) fn has(&self, room: &RoomId, event: &EventId, kind: &Kind) -> bool {
+        let all = self.0.borrow();
+        let mut here = all.get(room).into_iter().flat_map(|here| here.iter());
+        here.any(|change| change.event == event && change.kind == *kind)
+    }
+
     /// Those in `room`, now and from now on.
     pub(in crate::matrix) fn in_room(&self, room: &RoomId) -> RefusedHere {
         RefusedHere {
@@ -262,6 +299,66 @@ impl RefusedHere {
                 // Nobody is left who could say something.
                 std::future::pending::<()>().await;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use matrix_sdk::ruma::MilliSecondsSinceUnixEpoch;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// What the queue says of a request with this `relation` that was refused.
+    fn refused(event_type: &str, relation: Value) -> Refused {
+        let content = json!({ "body": "hello", "m.relates_to": relation });
+        let raw = Raw::new(&content).unwrap().cast_unchecked();
+        let content = SerializableEventContent::from_raw(raw, event_type.to_owned());
+        let request = QueuedRequest {
+            kind: content.into(),
+            transaction_id: "1".into(),
+            error: Some(QueueWedgeError::GenericApiError { msg: String::new() }),
+            priority: 0,
+            created_at: MilliSecondsSinceUnixEpoch::now(),
+        };
+        what(request, &[])
+    }
+
+    /// Something else may belong to a message in its own way, of which this version knows nothing. If the
+    /// user decides about that message, it stays where it is.
+    #[test]
+    fn only_what_is_known_to_change_a_message_is_a_change_of_it() {
+        const TEXT: &str = "m.room.message";
+        let to = |rel_type: &str| json!({ "rel_type": rel_type, "event_id": "$e:localhost" });
+        let mut reaction = to("m.annotation");
+        reaction["key"] = "yes".into();
+        for (event_type, relation, kind) in [
+            (TEXT, to("m.replace"), Kind::Edit),
+            ("m.reaction", reaction, Kind::Reaction("yes".to_owned())),
+            (VOTES[0], to("m.reference"), Kind::Vote),
+        ] {
+            let Refused::Change(change) = refused(event_type, relation) else {
+                panic!("{event_type} is a change");
+            };
+            assert!(change.kind == kind && change.event == "$e:localhost");
+            assert_eq!(change.edit.is_some(), kind == Kind::Edit);
+        }
+        for (event_type, relation) in [
+            (TEXT, to("m.thread")),
+            (TEXT, to("m.reference")),
+            (TEXT, to("org.example.something")),
+            ("m.reaction", to("m.annotation")),
+            (TEXT, json!({ "rel_type": "m.replace" })),
+            (
+                TEXT,
+                json!({ "m.in_reply_to": { "event_id": "$e:localhost" } }),
+            ),
+        ] {
+            let Refused::Message { thread, .. } = refused(event_type, relation.clone()) else {
+                panic!("{relation} is taken for a change");
+            };
+            assert_eq!(thread.is_some(), relation["rel_type"] == THREAD);
         }
     }
 }

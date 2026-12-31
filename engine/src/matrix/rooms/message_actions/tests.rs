@@ -1,7 +1,46 @@
 use std::time::Duration;
 
+use anyhow::anyhow;
+
+use super::{Each, NOTHING_WAITS};
 use crate::matrix::rooms::tests::live_timelines_of;
 use crate::matrix::{MatrixCmd, MatrixEvent};
+
+/// One part of a message is tried again or thrown away, and another one cannot be, in either order. What
+/// waits behind the first goes on, and the user is told of the other.
+#[test]
+fn what_waits_goes_on_also_if_only_a_part_could_be_changed() {
+    let not_changed = |parts: Vec<anyhow::Result<bool>>| {
+        let mut each = Each::default();
+        for part in parts {
+            each.add(part);
+        }
+        let mut goes_on = false;
+        let end = each.end(|| goes_on = true);
+        (goes_on, end.err().map(|err| err.to_string()))
+    };
+    let fails = |why: &'static str| Err(anyhow!(why));
+    let is_full = Some("the disk is full".to_owned());
+    for (parts, expected) in [
+        (vec![Ok(true), Ok(false)], (true, None)),
+        (
+            vec![Ok(true), fails("the disk is full")],
+            (true, is_full.clone()),
+        ),
+        (
+            vec![fails("the disk is full"), Ok(true)],
+            (true, is_full.clone()),
+        ),
+        (
+            vec![fails("the disk is full"), fails("another")],
+            (false, is_full),
+        ),
+        (vec![Ok(false)], (false, Some(NOTHING_WAITS.to_owned()))),
+        (vec![], (false, Some(NOTHING_WAITS.to_owned()))),
+    ] {
+        assert_eq!(not_changed(parts), expected);
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a local homeserver"]

@@ -61,9 +61,19 @@ impl Timelines {
                     Ok(target) => our_reaction(&timeline, target, &key).await,
                     Err(_) => None,
                 };
-                let what = match ours {
-                    Some(_) => "Could not remove the reaction",
-                    None => "Could not react",
+                // One that was refused, which the chat shows while the timeline does not know of it.
+                let is_refused = match &target {
+                    Ok(TimelineEventItemId::EventId(event)) if ours.is_none() => {
+                        let kind = Kind::Reaction(key.clone());
+                        let room = timeline.room().room_id();
+                        self.refused.has(room, event, &kind)
+                    }
+                    _ => false,
+                };
+                let what = if ours.is_some() || is_refused {
+                    "Could not remove the reaction"
+                } else {
+                    "Could not react"
                 };
                 let (outbox, left) = (self.outbox.clone(), self.left.clone());
                 let door = self.door.clone();
@@ -74,11 +84,11 @@ impl Timelines {
                     if ours == Some(false) {
                         door.check_live(timeline.room())
                             .map_err(|blocked| anyhow!(blocked))?;
+                    } else if is_refused {
+                        take_back_unknown(&timeline, &target, &key, &door).await?;
+                        tried(&outbox, timeline.room());
+                        return Ok(());
                     } else if ours.is_none() {
-                        if takes_back_unknown(&timeline, &target, &key, &door).await? {
-                            tried(&outbox, timeline.room());
-                            return Ok(());
-                        }
                         would_go(timeline.room(), &left, &outbox)?;
                     }
                     timeline
@@ -153,26 +163,21 @@ impl Timelines {
                     "Could not retry",
                     move |timeline| async move {
                         let wanted = item_id(&item)?;
+                        check_fence(&door)?;
                         would_go(timeline.room(), &left, &outbox)?;
-                        let mut waits = false;
                         let parts = failed_parts(&timeline, &wanted, true).await;
                         let unknown = unknown_parts(&timeline, &wanted, &parts).await?;
+                        let mut each = Each::default();
                         for target in parts {
-                            waits |= timeline.retry_send(&wanted, target).await.sdk()?;
+                            each.add(timeline.retry_send(&wanted, target).await.sdk());
                         }
                         for (_, request) in unknown {
-                            check_fence(&door)?;
-                            request.unwedge().await.sdk()?;
-                            waits = true;
-                        }
-                        if !waits {
-                            bail!(NOTHING_WAITS);
+                            each.add(request.unwedge().await.sdk().map(|()| true));
                         }
                         // The SDK stops a room's queue after a failure it takes as
                         // passing, such as a network error (matrix-sdk 0.21.0; not after
                         // the others): nothing would be tried before its pause is over.
-                        tried(&outbox, timeline.room());
-                        Ok(())
+                        each.end(|| tried(&outbox, timeline.room()))
                     },
                 )
                 .await;
@@ -185,32 +190,26 @@ impl Timelines {
                     "Could not discard",
                     move |timeline| async move {
                         let wanted = item_id(&item)?;
-                        let mut dropped = false;
+                        check_fence(&door)?;
                         let parts = failed_parts(&timeline, &wanted, false).await;
                         let unknown = unknown_parts(&timeline, &wanted, &parts).await?;
+                        let mut each = Each::default();
                         for target in parts {
                             let is_change = matches!(target, SendTarget::Edit);
-                            let is_out = timeline.abort_send(&wanted, target).await.sdk()?;
+                            let is_out = each.add(timeline.abort_send(&wanted, target).await.sdk());
                             if is_change && is_out {
                                 noted.is_over(&item);
                             }
-                            dropped |= is_out;
                         }
                         for (kind, request) in unknown {
-                            check_fence(&door)?;
-                            let is_out = request.abort().await.sdk()?;
+                            let is_out = each.add(request.abort().await.sdk());
                             if kind == Kind::Edit && is_out {
                                 noted.is_over(&item);
                             }
-                            dropped |= is_out;
-                        }
-                        if !dropped {
-                            bail!(NOTHING_WAITS);
                         }
                         // Aborting only wakes the room's queue: after a failure taken as
                         // passing it is stopped, and what waits behind would wait for its pause.
-                        tried(&outbox, timeline.room());
-                        Ok(())
+                        each.end(|| tried(&outbox, timeline.room()))
                     },
                 )
                 .await;
@@ -230,6 +229,42 @@ fn tried(outbox: &Outbox, room: &Room) {
 
 /// What `Retry` and `Discard` say when what failed has gone out or gone since.
 const NOTHING_WAITS: &str = "nothing waits to be sent here any more";
+
+/// What becomes of the parts of a message that are tried again or thrown away. If that fails for one, the
+/// others are dealt with all the same, and what waits behind them goes on.
+#[derive(Default)]
+struct Each {
+    any: bool,
+    /// The first one.
+    error: Option<anyhow::Error>,
+}
+
+impl Each {
+    /// One more: whether it was there to be changed, or why that failed. Says whether it is changed.
+    fn add(&mut self, done: Result<bool>) -> bool {
+        let is_done = match done {
+            Ok(is_done) => is_done,
+            Err(err) => {
+                self.error.get_or_insert(err);
+                false
+            }
+        };
+        self.any |= is_done;
+        is_done
+    }
+
+    /// That was all. If any was changed, the room `goes_on`.
+    fn end(self, goes_on: impl FnOnce()) -> Result<()> {
+        if self.any {
+            goes_on();
+        }
+        match self.error {
+            Some(err) => Err(err),
+            None if self.any => Ok(()),
+            None => bail!(NOTHING_WAITS),
+        }
+    }
+}
 
 /// What of the item `wanted` could not be sent: the item itself (only with `message`),
 /// our edit of it, our deletion of it, our reactions to it. Empty when the item is not
@@ -280,7 +315,7 @@ async fn unknown_parts(
     let mut refused = refused::in_the_queue(timeline.room(), event).await?;
     refused.retain(|(kind, _)| {
         let is_it = |part: &SendTarget| match (part, kind) {
-            (SendTarget::Edit, Kind::Edit) | (SendTarget::Redaction, Kind::Deletion) => true,
+            (SendTarget::Edit, Kind::Edit) => true,
             (SendTarget::Reaction { key }, Kind::Reaction(wanted)) => key == wanted,
             _ => false,
         };
@@ -289,21 +324,22 @@ async fn unknown_parts(
     Ok(refused)
 }
 
-/// Takes back our reaction with `key` to `target`, if it was refused and the timeline does not know that.
-/// Says whether it did.
-async fn takes_back_unknown(
+/// Takes back our reaction with `key` to `target`, which was refused without the timeline knowing it. If it
+/// is not in the send queue any more, somebody else was faster, and nothing is left to do: the user wants it
+/// gone, so none must be added.
+async fn take_back_unknown(
     timeline: &Timeline,
     target: &TimelineEventItemId,
     key: &str,
     door: &Door,
-) -> Result<bool> {
+) -> Result<()> {
+    check_fence(door)?;
     let refused = unknown_parts(timeline, target, &[]).await?;
     let is_it = |(kind, _): &(Kind, SendHandle)| *kind == Kind::Reaction(key.to_owned());
-    let Some((_, request)) = refused.into_iter().find(is_it) else {
-        return Ok(false);
-    };
-    check_fence(door)?;
-    request.abort().await.sdk()
+    if let Some((_, request)) = refused.into_iter().find(is_it) {
+        request.abort().await.sdk()?;
+    }
+    Ok(())
 }
 
 /// Before something is changed in the send queue past the timeline.
