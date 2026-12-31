@@ -9,7 +9,7 @@ mod subviews;
 
 use super::form::News;
 use super::hit::{HitId, InputTarget};
-use super::modal::{centered, popup, row};
+use super::modal::{centered, draw_last_row, popup, popup_told, row};
 use super::pills::{Pill, pill_row};
 use crate::action::Action;
 use crate::app::App;
@@ -409,11 +409,25 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     } else {
         "Room info"
     };
-    let title = match at_stake(app, info.on_top.reason()) {
-        Some(user_id) => title_naming(title, info.name_of(&user_id), &user_id, title_room(rect)),
-        None => title.to_owned(),
+    // What became of it has the last rows. In the lowest window it stands in the title, so that no
+    // row moves below a finger. Only a title that names somebody stays, for they are at stake, and
+    // while something is asked nothing older is told.
+    let told = status_text(info, None, current, None, app.key_bar);
+    let told = Some(told).filter(|(_, role)| info.busy.is_some() || *role != Role::Muted);
+    let told = told.filter(|_| app.question().is_none());
+    let has_room = rect.height >= 6;
+    let stake = at_stake(app, info.on_top.reason());
+    let has_status = has_room || (told.is_some() && stake.is_some());
+    let inner = match (stake, told) {
+        (Some(user_id), _) => {
+            let title = title_naming(title, info.name_of(&user_id), &user_id, title_room(rect));
+            popup(frame, app, area, rect, &title, footer)
+        }
+        (None, Some((text, role))) if !has_room => {
+            popup_told(frame, app, area, rect, (&text, role), footer)
+        }
+        (None, _) => popup(frame, app, area, rect, title, footer),
     };
-    let inner = popup(frame, app, area, rect, &title, footer);
     let theme = app.theme.clone();
     if inner.width < 8 || inner.height == 0 {
         return;
@@ -498,7 +512,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             entries.push(Entry::Text(Line::default()));
             let id_label = if info.space { "Space ID" } else { "Room ID" };
             entries.push(fact(&theme, id_label, room_id.clone(), Role::Text, room));
-            if info.error.is_none() {
+            if info.not_loaded.is_none() {
                 entries.push(Entry::Text(Line::from(Span::styled(
                     "Loading…",
                     theme.style(Role::Muted),
@@ -636,7 +650,6 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     // Bottom rows are kept for the selected row's hint (wrapped when narrow) and "↓ more";
     // inline moderation prompts sit just above them. They have what the keys act on, so
     // in a low window the list gives way to them, down to one row.
-    let has_status = inner.height >= 4;
     let height = inner.height as usize;
     let most = height.saturating_sub(usize::from(has_status) + 1);
     let prompt_rows: usize = if let Some(chooser) = info.on_top.roles() {
@@ -2185,21 +2198,15 @@ fn slot_pills<'a>(focus: usize, busy: bool, buttons: &[(usize, &'a str)]) -> Vec
 
 fn draw_subview_status(
     frame: &mut Frame,
-    theme: &Theme,
-    rect: Rect,
+    app: &App,
+    inner: Rect,
     busy: Option<&str>,
     error: Option<&str>,
     notice: Option<&str>,
     default_hint: &str,
 ) {
     let (text, role) = subview_status(busy, error, notice, default_hint);
-    frame.render_widget(
-        Line::from(Span::styled(
-            fit(&text, rect.width as usize),
-            theme.style(role),
-        )),
-        rect,
-    );
+    draw_last_row(frame, app, inner, (&text, role));
 }
 
 /// What the last line of a setting's page says: what is being done, what became of it, or how the

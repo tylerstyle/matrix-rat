@@ -5,15 +5,32 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
 use super::hit::HitId;
-use super::modal::{button, centered, popup, row};
+use super::modal::{button, centered, popup, popup_told, row};
 use crate::app::App;
 use crate::keymap::{Context, Editor, EditorButton, EditorStage, action_spec, format_label};
-use crate::text::{truncate, width};
+use crate::text::{sanitize_line, truncate, width};
 use crate::theme::Role;
 
 enum DisplayItem {
     Heading(Context),
     Row(usize),
+}
+
+/// What became of the last key or button, in its look. While a key is waited for, only that the last
+/// one cannot be taken.
+fn feedback(editor: &Editor) -> Option<(&str, Role)> {
+    let (text, is_error) = editor.feedback.as_ref()?;
+    let role = if *is_error {
+        Role::Error
+    } else {
+        Role::StatusOk
+    };
+    let is_shown = match editor.stage {
+        EditorStage::Browse => true,
+        EditorStage::Capture => *is_error,
+        EditorStage::Conflict { .. } => false,
+    };
+    is_shown.then_some((text.as_str(), role))
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
@@ -25,7 +42,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
         EditorStage::Capture => "Press new key · Esc cancel",
         EditorStage::Conflict { .. } => "Enter replace · Esc cancel",
     };
-    let inner = popup(frame, app, area, rect, "Key bindings", footer);
+    // A low window has no row for what became of it: that stands in the title, so that no binding
+    // moves below a finger.
+    let asks = matches!(editor.stage, EditorStage::Conflict { .. });
+    let has_prompt = asks || rect.height >= 8;
+    let inner = match feedback(editor).filter(|_| !has_prompt) {
+        Some(told) => popup_told(frame, app, area, rect, told, footer),
+        None => popup(frame, app, area, rect, "Key bindings", footer),
+    };
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -34,9 +58,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
 
     // The list, its buttons and a question come first: in a low window the preset and the
     // line below it give way, and what the selected binding is called in the config.
-    let asks = matches!(editor.stage, EditorStage::Conflict { .. });
     let button_rows: u16 = 1;
-    let prompt_rows = u16::from(asks || inner.height >= 6);
+    let prompt_rows = u16::from(has_prompt);
     // A binding and its heading, or the one before it.
     let list_least = 2;
     let spare = inner
@@ -208,10 +231,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
     // Prompt / feedback row.
     if prompt_rows == 1 {
         let prompt_rect = row(inner, inner.height - button_rows - 1);
+        let told = feedback(editor).map(|(text, role)| (sanitize_line(text), role));
         let (text, role) = match &editor.stage {
             EditorStage::Capture => {
-                if let Some((msg, true)) = &editor.feedback {
-                    (msg.clone(), Role::Error)
+                if let Some(told) = told {
+                    told
                 } else if let Some(cur) = editor.current_row() {
                     (
                         format!(
@@ -243,11 +267,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
                 )
             }
             EditorStage::Browse => {
-                if let Some((msg, is_err)) = &editor.feedback {
-                    (
-                        msg.clone(),
-                        if *is_err { Role::Error } else { Role::StatusOk },
-                    )
+                if let Some(told) = told {
+                    told
                 } else if let Some(cur) = editor.current_row()
                     && let Some(spec) = action_spec(cur.action)
                 {

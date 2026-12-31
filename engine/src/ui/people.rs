@@ -5,14 +5,16 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
-use super::field::{Field, form_field};
+use super::field::{FIELD_LABEL, Field};
+use super::form::{Form, News, Part, draw_form};
 use super::hit::{HitId, InputTarget};
 use super::image::{Avatar, avatar_tile, draw_avatar};
-use super::modal::{button, centered, popup, row};
+use super::modal::{button, centered, draw_last_row, popup, popup_told};
 use super::roominfo::{
     BAN_PROMPT_ROWS, RoleQuestion, RoleRows, Words, ask, at_stake, draw_ban_prompt,
     draw_role_chooser, draw_words, more_after, title_naming, title_room,
 };
+use super::text_popup::room_for_text;
 use crate::app::App;
 use crate::app::question::About;
 use crate::manage::member_role_display;
@@ -53,16 +55,26 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
     } else {
         "↑↓ select · Enter · c copy ID · Esc close"
     };
-    let title = match at_stake(app, info.on_top.reason()) {
-        Some(user_id) => title_naming(
-            "User info",
-            &info.display_name(),
-            &user_id,
-            title_room(rect),
-        ),
-        None => "User info".to_owned(),
+    // What became of it has the last row. In the lowest window it stands in the title, so that no
+    // row moves below a finger. Only a title that names somebody stays, for they are at stake, and
+    // while something is asked nothing older is told.
+    let told = user_status_text(info, None, current, &ctx);
+    let told = Some(told).filter(|(_, role)| info.busy.is_some() || *role != Role::Muted);
+    let told = told.filter(|_| app.question().is_none());
+    let has_room = rect.height >= 6;
+    let stake = at_stake(app, info.on_top.reason());
+    let status = has_room || (told.is_some() && stake.is_some());
+    let inner = match (stake, told) {
+        (Some(user_id), _) => {
+            let (name, room) = (info.display_name(), title_room(rect));
+            let title = title_naming("User info", &name, &user_id, room);
+            popup(frame, app, area, rect, &title, footer)
+        }
+        (None, Some((text, role))) if !has_room => {
+            popup_told(frame, app, area, rect, (&text, role), footer)
+        }
+        (None, _) => popup(frame, app, area, rect, "User info", footer),
     };
-    let inner = popup(frame, app, area, rect, &title, footer);
     let theme = app.theme.clone();
     if inner.width < 10 || inner.height == 0 {
         return;
@@ -192,7 +204,6 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
 
     // A prompt has what the keys act on: in a low window the list gives way to it, down to
     // one row.
-    let status = inner.height >= 4;
     let height = inner.height as usize;
     let most = height.saturating_sub(usize::from(status) + 1);
     let role_question = RoleQuestion::open(app, room);
@@ -421,7 +432,11 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         );
     }
 
-    draw_words(frame, &theme, inner, &words, status_role);
+    if status && !asks && words.more.is_empty() {
+        draw_last_row(frame, app, inner, (&status_text, status_role));
+    } else {
+        draw_words(frame, &theme, inner, &words, status_role);
+    }
 
     if let Some(at) = cursor {
         frame.set_cursor_position(at);
@@ -480,230 +495,181 @@ fn fact(theme: &Theme, label: &str, value: String, role: Role, room: usize) -> E
     ]))
 }
 
-/// It lays itself out, and not as a [`super::form`]: each of its two fields has its buttons below
-/// what is typed.
+/// The own profile: who one is, the name and the picture with their buttons below them, a hint, and
+/// what became of it. Laid out by [`super::form`], but for the buttons: they stand in the column of
+/// what is typed, so they are drawn here, in the rows left free for them.
 pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut OwnProfilePopup) {
-    let Some(rect) = centered(area, 66, area.height.saturating_sub(2).clamp(5, 14)) else {
-        return;
-    };
-    let inner = popup(
-        frame,
-        app,
-        area,
-        rect,
-        "Your profile",
-        "Tab next · Enter · Esc close",
-    );
+    const WIDTH: u16 = 66;
+    // The rows of the window where the screen has them: it stands off the edges then, and some rows
+    // are blank. What became of it is in the last one, so nothing moves when that comes.
+    let rows = usize::from(area.height.saturating_sub(4).min(12));
+    let (apart, hinted) = (rows >= 8, rows >= 10);
+    let room = usize::from(room_for_text(area, WIDTH));
     let theme = app.theme.clone();
-    if inner.width < 12 || inner.height < 3 {
-        return;
-    }
-    let room = inner.width as usize;
-    let busy = form.busy.is_some();
-    let eff_name = sanitize_line(&form.effective_name());
-    let color_key = form.user_id.as_deref().unwrap_or(&eff_name);
-
-    // The head, the two fields with their buttons below them, and a hint. In a low window the
-    // gaps go first; then the one with the focus is in sight.
-    let rows = inner.height as usize - usize::from(inner.height >= 4);
-    let lines: [u16; 5] = if rows >= 7 {
-        [0, 2, 3, 5, 6]
-    } else {
-        [0, 1, 2, 3, 4]
-    };
-    let focus = match form.focus {
-        OwnProfilePopup::NAME_INPUT => 1,
-        OwnProfilePopup::SAVE_NAME => 2,
-        OwnProfilePopup::AVATAR_PATH => 3,
-        _ => 4,
-    };
-    let first = if rows < lines.len() {
-        crate::scroll::to_show(0, focus..focus + 1, rows, lines.len()) as u16
-    } else {
-        0
-    };
-    let [r0, r2, r3, r5, r6] = lines.map(|line| {
-        line.checked_sub(first)
-            .filter(|line| usize::from(*line) < rows)
-            .map_or(Rect::default(), |line| row(inner, line))
-    });
-
-    // Row 0: Avatar tile/picture + effective display name (+ user ID if space).
-    if r0.width > 0 {
-        let mut spans = Vec::new();
-        let avail = if r0.width > 4 {
-            spans.push(avatar_tile(&theme, color_key, &eff_name));
-            spans.push(Span::raw(" "));
-            room.saturating_sub(3)
-        } else {
-            room
-        };
-        let clean_id = form.user_id.as_deref().map(sanitize_line);
-        match clean_id {
-            Some(uid) if avail > width(&uid) + 8 => {
-                let name_max = avail - width(&uid) - 2;
-                spans.push(Span::styled(
-                    truncate(&eff_name, name_max),
-                    theme.style(Role::TitleFocused).add_modifier(Modifier::BOLD),
-                ));
-                spans.push(Span::raw("  "));
-                spans.push(Span::styled(uid, theme.style(Role::Muted)));
-            }
-            _ => {
-                spans.push(Span::styled(
-                    truncate(&eff_name, avail),
-                    theme.style(Role::TitleFocused).add_modifier(Modifier::BOLD),
-                ));
-            }
-        }
-        crate::ui::draw_line(frame.buffer_mut(), r0, &Line::from(spans));
-        if r0.width > 4
-            && let Some(url) = &form.current_avatar
-        {
-            let cells = Rect::new(r0.x, r0.y, 2, 1);
-            let avatar = Avatar::user(cells);
-            draw_avatar(frame, &mut app.images, &theme, url, avatar, false);
-        }
-    }
-
-    // Row 2: Display name input.
-    let target = InputTarget::OwnProfileName;
-    let name = Field::new("Display name", &mut form.display_name, target)
-        .focused(form.focus == OwnProfilePopup::NAME_INPUT)
-        .waiting(busy);
-    form_field(frame, &mut app.hits, &theme, r2, name);
-
-    // Row 3: Save name button.
-    if r3.width > 14 {
-        let label = " [Save name] ";
-        let w = (width(label) as u16).min(r3.width.saturating_sub(13));
-        let btn_rect = Rect::new(r3.x + 13, r3.y, w, 1);
-        button(
-            frame,
-            &theme,
-            btn_rect,
-            label,
-            !busy && form.focus == OwnProfilePopup::SAVE_NAME,
-        );
-        if !busy {
-            app.hits
-                .add(btn_rect, HitId::OwnProfileSlot(OwnProfilePopup::SAVE_NAME));
-        }
-    }
-
-    // Row 5: Avatar file path input; in the browser the file picker's field, which a
-    // tap or Enter opens and nothing is typed into.
     let browser = app.platform.is_browser();
-    let target = InputTarget::OwnProfileAvatar;
-    let path = Field::new("Avatar file", &mut form.avatar_path, target)
-        .focused(form.focus == OwnProfilePopup::AVATAR_PATH)
+    let busy = form.busy.is_some();
+    let focus = form.focus;
+
+    let head = own_head(&theme, form, room);
+    let status = own_status(form, browser);
+    // (Also while it is being saved: the row of the button that was pressed stays where it is.)
+    let own = |slots: &[usize]| Part::Own {
+        focused: slots.contains(&focus),
+    };
+    let name = InputTarget::OwnProfileName;
+    let path = InputTarget::OwnProfileAvatar;
+    let mut parts = vec![Part::Line(head)];
+    parts.extend(apart.then_some(Part::Gap));
+    let name = Field::new("Display name", &mut form.display_name, name)
+        .focused(focus == OwnProfilePopup::NAME_INPUT)
+        .waiting(busy);
+    parts.extend([Part::Field(name), own(&[OwnProfilePopup::SAVE_NAME])]);
+    let save = parts.len() - 1;
+    parts.extend(apart.then_some(Part::Gap));
+    // In the browser the file picker's field, which a tap or Enter opens and nothing is typed into.
+    let file = Field::new("Avatar file", &mut form.avatar_path, path)
+        .focused(focus == OwnProfilePopup::AVATAR_PATH)
         .waiting(busy)
         .picker(browser);
-    form_field(frame, &mut app.hits, &theme, r5, path);
-
-    // Row 6: Set avatar & optional Remove avatar buttons.
-    if r6.width > 14 {
-        let has_remove = form.current_avatar.is_some();
-        let set_full = " [Set avatar] ";
-        let rm_full = " [Remove avatar] ";
-        let rm_short = " [Remove] ";
-        let (indent, set_label, rm_label) = if !has_remove {
-            let indent = if r6.width >= 13 + width(set_full) as u16 {
-                13
-            } else {
-                0
-            };
-            (indent, set_full, "")
-        } else if r6.width >= 13 + width(set_full) as u16 + 1 + width(rm_full) as u16 {
-            (13, set_full, rm_full)
-        } else if r6.width >= width(set_full) as u16 + 1 + width(rm_full) as u16 {
-            (0, set_full, rm_full)
-        } else if r6.width >= width(set_full) as u16 + 1 + width(rm_short) as u16 {
-            (0, set_full, rm_short)
+    parts.extend([
+        Part::Field(file),
+        own(&[OwnProfilePopup::SET_AVATAR, OwnProfilePopup::REMOVE_AVATAR]),
+    ]);
+    let set = parts.len() - 1;
+    if hinted {
+        let hint = if browser {
+            "Tap Avatar file to choose a picture, or drop one here."
         } else {
-            (0, "[Set avatar]", "[Remove]")
+            "Tab completes image paths, or drop a picture here."
         };
-        let mut x = r6.x + indent;
-        let set_w = (width(set_label) as u16).min(r6.right().saturating_sub(x));
-        if set_w > 0 {
-            let set_rect = Rect::new(x, r6.y, set_w, 1);
-            button(
-                frame,
-                &theme,
-                set_rect,
-                set_label,
-                !busy && form.focus == OwnProfilePopup::SET_AVATAR,
-            );
-            if !busy {
-                app.hits
-                    .add(set_rect, HitId::OwnProfileSlot(OwnProfilePopup::SET_AVATAR));
-            }
-            x += set_w + 1;
-        }
-        if has_remove && x < r6.right() {
-            let rm_w = (width(rm_label) as u16).min(r6.right().saturating_sub(x));
-            if rm_w > 4 {
-                let rm_rect = Rect::new(x, r6.y, rm_w, 1);
-                let rm_style = if !busy && form.focus == OwnProfilePopup::REMOVE_AVATAR {
-                    theme.style(Role::Pill)
-                } else {
-                    theme.style(Role::Error)
-                };
-                frame.render_widget(Line::from(Span::styled(rm_label, rm_style)), rm_rect);
-                if !busy {
-                    app.hits.add(
-                        rm_rect,
-                        HitId::OwnProfileSlot(OwnProfilePopup::REMOVE_AVATAR),
-                    );
-                }
-            }
-        }
+        let hint = Span::styled(truncate(hint, room), theme.style(Role::Muted));
+        parts.extend([Part::Gap, Part::Line(Line::from(hint))]);
     }
+    let blank = rows.saturating_sub(parts.len() + status.lines(room));
+    parts.extend((0..blank).map(|_| Part::Gap));
+    parts.push(Part::News(status));
 
-    // Row 8: Subtle hint when room permits.
-    let r8 = row(inner, 8);
-    if inner.height >= 10 && r8.width > 0 {
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(
-                    if browser {
-                        "Tap Avatar file to choose a picture, or drop one here."
-                    } else {
-                        "Tab completes image paths, or drop a picture here."
-                    },
-                    room,
-                ),
-                theme.style(Role::Muted),
-            )),
-            r8,
-        );
+    let window = Form {
+        width: WIDTH,
+        title: "Your profile",
+        footer: "Tab next · Enter · Esc close",
+        parts,
+    };
+    let places = draw_form(frame, app, area, window);
+    let place = |part: usize| places.get(part).copied().unwrap_or_default();
+    let head = place(0);
+    if head.width > 4
+        && head.height > 0
+        && let Some(url) = &form.current_avatar
+    {
+        let avatar = Avatar::user(Rect::new(head.x, head.y, 2, 1));
+        draw_avatar(frame, &mut app.images, &theme, url, avatar, false);
     }
+    let buttons = [(" [Save name] ", OwnProfilePopup::SAVE_NAME)];
+    draw_own_buttons(frame, app, place(save), &buttons, form);
+    let set = place(set);
+    let has_two = form.current_avatar.is_some();
+    let (first, second) = [
+        (" [Set avatar] ", " [Remove avatar] "),
+        (" [Set avatar] ", " [Remove] "),
+        ("[Set avatar]", "[Remove]"),
+    ]
+    .into_iter()
+    .find(|(first, second)| !has_two || width(first) + 1 + width(second) <= set.width.into())
+    .unwrap_or(("[Set]", "[Remove]"));
+    let buttons = [
+        (first, OwnProfilePopup::SET_AVATAR),
+        (second, OwnProfilePopup::REMOVE_AVATAR),
+    ];
+    draw_own_buttons(frame, app, set, &buttons[..1 + usize::from(has_two)], form);
+}
 
-    // Bottom status row.
-    if inner.height >= 4 {
-        let status_rect = row(inner, inner.height - 1);
-        let (msg, role) = if let Some(busy_msg) = form.busy {
-            (busy_msg.to_owned(), Role::Muted)
-        } else if let Some(err) = &form.error {
-            (sanitize_line(err), Role::Error)
-        } else if let Some(notice) = &form.notice {
-            (sanitize_line(notice), Role::StatusOk)
-        } else if form.user_id.is_none() {
-            ("Sign in to save profile changes.".to_owned(), Role::Muted)
+/// Who one is: the picture's tile, the name, and the user ID where it has room beside that.
+fn own_head(theme: &Theme, form: &OwnProfilePopup, room: usize) -> Line<'static> {
+    let name = sanitize_line(&form.effective_name());
+    let id = form.user_id.as_deref();
+    let bold = theme.style(Role::TitleFocused).add_modifier(Modifier::BOLD);
+    let mut spans = Vec::new();
+    let mut avail = room;
+    if room > 4 {
+        spans.push(avatar_tile(theme, id.unwrap_or(&name), &name));
+        spans.push(Span::raw(" "));
+        avail -= 3;
+    }
+    match id.map(sanitize_line) {
+        Some(id) if avail > width(&id) + 8 => {
+            let name = truncate(&name, avail - width(&id) - 2);
+            spans.push(Span::styled(name, bold));
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(id, theme.style(Role::Muted)));
+        }
+        _ => spans.push(Span::styled(truncate(&name, avail), bold)),
+    }
+    Line::from(spans)
+}
+
+/// What became of it, or what can be done where the keys are.
+fn own_status(form: &OwnProfilePopup, browser: bool) -> News {
+    let (text, role) = if let Some(busy) = form.busy {
+        (busy, Role::Muted)
+    } else if let Some(error) = &form.error {
+        (error.as_str(), Role::Error)
+    } else if let Some(notice) = &form.notice {
+        (notice.as_str(), Role::StatusOk)
+    } else if form.user_id.is_none() {
+        ("Sign in to save profile changes.", Role::Muted)
+    } else {
+        let hint = match form.focus {
+            OwnProfilePopup::NAME_INPUT | OwnProfilePopup::SAVE_NAME => {
+                "Clear display name to reset to your localpart."
+            }
+            OwnProfilePopup::REMOVE_AVATAR => "Enter removes your current profile picture.",
+            _ if browser => "Choose a PNG, JPEG, GIF, WebP or BMP picture.",
+            _ => "Enter PNG, JPEG, GIF, WebP or BMP file path.",
+        };
+        (hint, Role::Muted)
+    };
+    News {
+        text: sanitize_line(text),
+        role,
+        kept: 1,
+    }
+}
+
+/// Buttons in the row `at`, below what is typed, or from the left where they have no room there.
+fn draw_own_buttons(
+    frame: &mut Frame,
+    app: &mut App,
+    at: Rect,
+    buttons: &[(&str, usize)],
+    form: &OwnProfilePopup,
+) {
+    if at.is_empty() {
+        return;
+    }
+    let busy = form.busy.is_some();
+    let wide: usize = buttons.iter().map(|(label, _)| width(label) + 1).sum();
+    let indent = match FIELD_LABEL + wide - 1 <= at.width.into() {
+        true => FIELD_LABEL as u16,
+        false => 0,
+    };
+    let mut x = at.x + indent;
+    for &(label, slot) in buttons {
+        let place = Rect::new(x, at.y, width(label) as u16, 1).intersection(at);
+        x += width(label) as u16 + 1;
+        // Two letters of it tell nobody what it does.
+        if place.width < 5 {
+            continue;
+        }
+        let focused = !busy && form.focus == slot;
+        if slot == OwnProfilePopup::REMOVE_AVATAR && !focused {
+            let label = Span::styled(label, app.theme.style(Role::Error));
+            frame.render_widget(Line::from(label), place);
         } else {
-            let hint = match form.focus {
-                OwnProfilePopup::NAME_INPUT | OwnProfilePopup::SAVE_NAME => {
-                    "Clear display name to reset to your localpart."
-                }
-                OwnProfilePopup::REMOVE_AVATAR => "Enter removes your current profile picture.",
-                _ if browser => "Choose a PNG, JPEG, GIF, WebP or BMP picture.",
-                _ => "Enter PNG, JPEG, GIF, WebP or BMP file path.",
-            };
-            (hint.to_owned(), Role::Muted)
-        };
-        frame.render_widget(
-            Line::from(Span::styled(truncate(&msg, room), theme.style(role))),
-            status_rect,
-        );
+            button(frame, &app.theme, place, label, focused);
+        }
+        if !busy {
+            app.hits.add(place, HitId::OwnProfileSlot(slot));
+        }
     }
 }

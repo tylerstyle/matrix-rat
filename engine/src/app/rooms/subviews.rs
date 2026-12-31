@@ -30,8 +30,7 @@ impl App {
             return false;
         }
         if let Some(Modal::RoomInfo(info)) = &mut self.modal {
-            info.error = None;
-            info.notice = None;
+            info.forget_what_was_said();
             info.wait_for(Pending::Change(change), busy);
         }
         self.manage(cmd)
@@ -755,8 +754,7 @@ impl App {
         }
         let request = self.next_request();
         if let Some(Modal::RoomInfo(info)) = &mut self.modal {
-            info.error = None;
-            info.notice = None;
+            info.forget_what_was_said();
             if let Some(SettingSubview::UpgradeConfirm { error, .. }) = info.on_top.page_mut() {
                 *error = None;
             }

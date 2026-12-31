@@ -6,6 +6,9 @@
 use crate::lineedit::LineEdit;
 use crate::lists::Place;
 
+/// What the window says where the server's list did not come.
+pub const NOT_LOADED: &str = "Could not load the server's thread list";
+
 /// How far the server's list of a room's threads has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadsLoad {

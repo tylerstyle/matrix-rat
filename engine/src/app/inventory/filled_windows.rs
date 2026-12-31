@@ -98,7 +98,8 @@ fn full_room_details_for_sweep() -> crate::matrix::RoomDetails {
     }
 }
 
-fn populated_room_info() -> InfoPopup {
+/// Room info, once the details of the room are there.
+pub(super) fn populated_room_info() -> InfoPopup {
     let mut info = room_info_base();
     info.set_details(full_room_details_for_sweep());
     info

@@ -351,15 +351,13 @@ impl App {
             KeyCode::Left if row == Some(InfoRow::SettingsToggle) && plain && !blind => {
                 if info.settings_open {
                     info.show_settings(false);
-                    info.error = None;
-                    info.notice = None;
+                    info.forget_what_was_said();
                 }
             }
             KeyCode::Right if row == Some(InfoRow::SettingsToggle) && plain && !blind => {
                 if !info.settings_open {
                     info.show_settings(true);
-                    info.error = None;
-                    info.notice = None;
+                    info.forget_what_was_said();
                     self.ask_access();
                 }
             }
@@ -696,8 +694,7 @@ impl App {
         if info.busy.is_some() {
             return;
         }
-        info.error = None;
-        info.notice = None;
+        info.forget_what_was_said();
         let room_id = info.room_id.clone();
         // Nothing is changed, shown as changed or asked about where there is no
         // account to do it with.

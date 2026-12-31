@@ -76,12 +76,15 @@ Read `doctor.rs`, `app/doctor.rs` and `ui/doctor.rs` for a small one, and the th
 3. `ui/<subject>.rs`: a `draw` function. What can be clicked gets a `HitId`.
    - Words, fields and buttons: a list of these parts for `draw_form` (`ui/form.rs`), or a `Dialog`
      (`ui/dialog.rs`) where they stand in the usual order. The window is as high as they are, and what
-     gives way on a low screen is the same in all of them. `ui/report.rs` is a small one.
+     gives way on a low screen is the same in all of them. `ui/report.rs` is a small one. A row that is
+     like none of the parts is left free for you to draw (`Part::Own`).
    - Only a text that scrolls: `text_popup` (`ui/text_popup.rs`).
    - Anything else, a list for example: `centered` and `popup` from `ui/modal.rs` draw the frame and the
      hint line, whose `Esc` can be tapped. A text field is drawn by `form_field` (`ui/field.rs`), which
      takes its clicks and sets the cursor, and a row of buttons by `pill_row` (`ui/pills.rs`): it leaves
-     none out where it is narrow. If they have shorter words for that, `in_one_row` picks them.
+     none out where it is narrow. If they have shorter words for that, `in_one_row` picks them. What
+     became of something is drawn by `draw_last_row`, and where a low window has no row for it by
+     `popup_told`, in the title.
 
 A window scrolls when it does not fit, keeps its hint line, and works at 80x24 and in the 40 columns of
 a phone.
@@ -100,6 +103,7 @@ a phone.
 | `page_of` in `app/held.rs` | whether it has pages, each as good as a window of its own |
 | `enter_in` in `app/held.rs` | what Enter does. `Shows`: it only opens or shows something. `Acts`: it changes something. `Settles`: it answers a question, or sends at once what others see. This keeps an Enter that was meant for the window before from doing harm. |
 | `focused_text` in `app/text_field/focused.rs` | which of its text fields has the keys |
+| `of` and `put` in `app/random/errors.rs` | where it keeps what went wrong, and how that comes there. The random events look whether it can be seen, on the lowest screen too. |
 
 **With a text field** it needs an `InputTarget` (`ui/hit.rs`) too. The compiler then asks three things in
 `app/text_field/line.rs`: where the field is and when it takes text (`line_mut`), what follows when its

@@ -1248,7 +1248,8 @@ fn every_recovery_button_shows_whole_on_a_phone() {
 
 /// While the key's file gets its name, in a window of any size: the key stands there
 /// whole with what has the focus, before what became of the file and before the tip. A
-/// window with too few rows says that the key is cut.
+/// window with too few rows says that the key is cut. What became of the file has the place of the
+/// title where it has no other.
 #[test]
 fn the_recovery_key_has_the_first_claim_on_a_low_window() {
     use crate::recovery::{SaveForm, ShownKey};
@@ -1275,7 +1276,8 @@ fn the_recovery_key_has_the_first_claim_on_a_low_window() {
             .flat_map(|y| (inside.x + 1..inside.right() - 1).map(move |x| (x, y)));
         let text: String = cells.map(|at| buffer[at].symbol()).collect();
         let words: Vec<&str> = text.split_whitespace().collect();
-        (words.join(" "), app)
+        let title = (inside.x..inside.right()).map(|x| buffer[(x, inside.y)].symbol());
+        (words.join(" "), title.collect::<String>(), app)
     };
     let shows = |app: &App, click| {
         let id = HitId::Do(Action::Devices(click));
@@ -1292,7 +1294,7 @@ fn the_recovery_key_has_the_first_claim_on_a_low_window() {
                 Some(SaveForm::CANCEL),
             ] {
                 for error in [None, Some("No such folder.")] {
-                    let (text, app) = screen((width, height), focus, error);
+                    let (text, title, app) = screen((width, height), focus, error);
                     let at = format!("{width}x{height}, {focus:?}, {error:?}: {text}");
                     match focus {
                         None => assert!(shows(&app, Click::KeySaved), "{at}"),
@@ -1312,8 +1314,16 @@ fn the_recovery_key_has_the_first_claim_on_a_low_window() {
                         let (part, _) = text[start..].split_once('…').expect(&at);
                         assert!(RECOVERY_KEY.starts_with(part), "{at}");
                     }
-                    if error.is_some() && focus.is_some() && rows >= parts + 2 {
-                        assert!(text.contains("No such"), "{at}");
+                    if error.is_some() && focus.is_some() {
+                        let below = text.contains("No such folder.");
+                        assert!(below || rows < parts + 2, "{at}");
+                        let place = if below {
+                            "Your recovery key"
+                        } else {
+                            "No such folder."
+                        };
+                        let place: String = place.chars().take(15).collect();
+                        assert!(title.contains(&place), "{title}: {at}");
                     }
                 }
             }
@@ -1321,7 +1331,7 @@ fn the_recovery_key_has_the_first_claim_on_a_low_window() {
     }
     // With the file's name and both buttons.
     for size in [(100, 6), (41, 7)] {
-        let (text, app) = screen(size, Some(0), None);
+        let (text, _, app) = screen(size, Some(0), None);
         assert!(text.contains(RECOVERY_KEY), "{size:?}: {text}");
         assert!(shows(&app, Click::Confirm) && shows(&app, Click::Cancel));
         assert!(app.text_focus_rect().is_some());
@@ -1329,4 +1339,43 @@ fn the_recovery_key_has_the_first_claim_on_a_low_window() {
     }
     // The tip comes with the first row that nothing else needs.
     assert!(screen((41, 8), Some(0), None).0.contains("Only you"));
+}
+
+/// What the last button did with the key, and what is wrong with the old one, is told in the place
+/// of the title where the key and its buttons leave no row for it.
+#[test]
+fn what_became_of_the_recovery_key_is_told_in_the_lowest_window_too() {
+    let screen = |(width, height): (u16, u16), copied: bool, old_key_left: bool| {
+        let (mut app, ..) = connected();
+        let recovery_key = crate::matrix::RecoveryKey::new(RECOVERY_KEY.to_owned());
+        let shown = crate::recovery::ShownKey::new(recovery_key, true, old_key_left);
+        app.modal = Some(Modal::Keys(Box::new(crate::devices::KeysPopup {
+            stage: KeysStage::Key(shown),
+            focus: None,
+        })));
+        if copied {
+            app.on_event(key(KeyCode::Char('c')));
+            app.on_copy_failed();
+            // (It says less, and goes again.)
+            app.toast = None;
+        }
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let shown = terminal.backend().to_string();
+        assert!(shown.contains("EsTx Test"), "{width}x{height}: {shown}");
+        shown
+    };
+    for (size, sentence) in [((41, 7), false), ((60, 6), false), ((41, 24), true)] {
+        for (copied, left, words) in [
+            (true, false, "The key could not be"),
+            (true, true, "The key could not be"),
+            (false, true, "The copies of your keys"),
+        ] {
+            let shown = screen(size, copied, left);
+            assert!(shown.contains(words), "{size:?}: {shown}");
+            assert_eq!(shown.contains("Your new recovery key"), sentence, "{shown}");
+        }
+        // And nothing else is.
+        assert!(screen(size, false, false).contains("Your new recovery key"));
+    }
 }

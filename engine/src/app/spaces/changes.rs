@@ -21,8 +21,7 @@ impl App {
         }
         let request = self.next_request();
         if let Some(Modal::RoomInfo(info)) = &mut self.modal {
-            info.error = None;
-            info.notice = None;
+            info.forget_what_was_said();
             let busy = match edit {
                 SpaceEdit::Add => "Adding…",
                 SpaceEdit::Remove => "Removing…",
@@ -73,7 +72,7 @@ impl App {
         };
         match (result, info) {
             (Ok(done), Some(info)) => {
-                info.notice = Some(done.clone());
+                (info.error, info.notice) = (None, Some(done.clone()));
                 self.show_toast(done);
             }
             (Ok(done), None) => self.show_toast(done),
