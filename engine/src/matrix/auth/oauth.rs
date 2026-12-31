@@ -534,11 +534,15 @@ pub(crate) const NOT_OFFERED: &str =
 /// What the login screen says when nothing came of a login by password. Refused it was only if the
 /// server said no.
 pub(crate) fn not_logged_in(err: &matrix_sdk::Error) -> String {
-    match logsafe::kind(err) {
-        Why::Http { status: 403, .. } => "The server refused this user name and password.".into(),
-        why if why.nobody_was_reached() => "Could not reach the homeserver.".into(),
-        why if why.is_refusal() => format!("The login was refused: {}.", explain(err)),
-        _ => could_not_log_in(err),
+    let why = logsafe::kind(err);
+    if matches!(why, Why::Http { status: 403, .. }) {
+        "The server refused this user name and password.".to_owned()
+    } else if why.nobody_was_reached() {
+        "Could not reach the homeserver.".to_owned()
+    } else if why.is_refusal() {
+        format!("The login was refused: {}.", explain(err))
+    } else {
+        could_not_log_in(err)
     }
 }
 
