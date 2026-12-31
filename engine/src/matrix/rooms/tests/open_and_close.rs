@@ -6,9 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_sdk::config::SyncSettings;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 
 use super::{
-    asks_for_older, live_timelines_of, opened_with, said, timelines_of, wait_for_timeline,
+    app_in, asks_for_older, live_timelines_of, opened_with, said, timelines_of, wait_for_timeline,
 };
 use crate::matrix::MatrixEvent;
 
@@ -603,6 +605,17 @@ async fn a_room_cleared_before_it_is_opened_is_empty_until_older_messages_are_as
     use crate::matrix::spaces::fake;
     use crate::matrix::{MatrixCmd, MatrixEvent};
 
+    /// The room and the view whose older messages are asked for.
+    fn older_of(command: &MatrixCmd) -> Option<(&str, u64)> {
+        match command {
+            MatrixCmd::Paginate {
+                room_id,
+                generation,
+            } => Some((room_id, *generation)),
+            _ => None,
+        }
+    }
+
     let room = "!cleared:localhost";
     let message = said(room, "$c:localhost", fake::ME, "said before", None);
     let mut joined = fake::joined(false, vec![]);
@@ -657,33 +670,42 @@ async fn a_room_cleared_before_it_is_opened_is_empty_until_older_messages_are_as
     .await
     .expect("an empty ignore list has the SDK clear the room");
 
-    timelines
-        .handle(MatrixCmd::OpenRoom {
-            room_id: room.to_owned(),
-            generation: 1,
-        })
-        .await;
-    let ask = tokio::time::timeout(Duration::from_secs(10), async {
+    let (mut app, mut commands) = app_in(room);
+    let mut asked = std::iter::from_fn(|| commands.try_recv().ok());
+    let opens = asked.find(|command| matches!(command, MatrixCmd::OpenRoom { .. }));
+    timelines.handle(opens.expect("the app opens it")).await;
+    let shown = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let event = events.recv().await.expect("the worker runs");
             if let MatrixEvent::Timeline { messages, .. } = &event {
                 assert!(messages.is_empty(), "the room was cleared");
-                return asks_for_older(&event);
+                return event;
             }
         }
     })
     .await
     .expect("the room was opened");
+    let as_the_app = asks_for_older(&shown).expect("a test asks here");
+    let (_, generation) = older_of(&as_the_app).expect("for older messages");
     let waited = tokio::time::timeout(
         Duration::from_millis(500),
-        wait_for_timeline(&mut events, room, 1, "said before"),
+        wait_for_timeline(&mut events, room, generation, "said before"),
     );
     assert!(waited.await.is_err(), "nobody asked, and it came by itself");
 
-    timelines
-        .handle(ask.expect("an empty room has the app ask"))
-        .await;
-    wait_for_timeline(&mut events, room, 1, "said before").await;
+    // The app asks once it has drawn the empty room, and for what `asks_for_older` says.
+    app.on_matrix(shown);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    app.after_draw();
+    let mut asked = std::iter::from_fn(|| commands.try_recv().ok());
+    let ask = asked.find(|command| older_of(command).is_some());
+    let ask = ask.expect("the app asks for older messages");
+    assert_eq!(older_of(&ask), older_of(&as_the_app));
+    timelines.handle(ask).await;
+    wait_for_timeline(&mut events, room, generation, "said before").await;
     drop(server);
 }
 
