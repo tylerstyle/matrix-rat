@@ -81,7 +81,7 @@ pub(super) fn poll_start_block(
         .map(|(i, text)| UnstablePollAnswer::new(format!("a{}", i + 1), text.clone()))
         .collect();
     let wrapped = UnstablePollAnswers::try_from(poll_answers)
-        .map_err(|err| anyhow!("invalid poll answers: {err}"))?;
+        .map_err(|_| anyhow!("a poll cannot have these answers"))?;
     let mut block = UnstablePollStartContentBlock::new(clean_question.clone(), wrapped);
     block.kind = if disclosed {
         PollKind::Disclosed

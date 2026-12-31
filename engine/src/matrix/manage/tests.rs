@@ -1405,35 +1405,7 @@ async fn a_changed_role_and_changed_permissions_have_the_open_info_look_again() 
 }
 
 #[test]
-fn errors_in_words() {
-    let other = || "something else".to_owned();
-    let said = || Some("You are not invited".to_owned());
-    assert_eq!(
-        explain_kind(Some(&ErrorKind::NotFound), None, false, other),
-        "not found"
-    );
-    assert_eq!(
-        explain_kind(Some(&ErrorKind::Forbidden), said(), false, other),
-        "not allowed (You are not invited)"
-    );
-    assert_eq!(
-        explain_kind(Some(&ErrorKind::RoomInUse), said(), false, other),
-        "that address is already taken"
-    );
-    assert_eq!(
-        explain_kind(Some(&ErrorKind::Unknown), None, false, other),
-        "the server refused"
-    );
-    assert_eq!(
-        explain_kind(Some(&ErrorKind::Unknown), said(), false, other),
-        "You are not invited"
-    );
-    assert_eq!(
-        explain_kind(None, None, true, other),
-        "the server could not be reached"
-    );
-    assert_eq!(explain_kind(None, None, false, other), "something else");
-    // Notification settings: words of our own, nothing quoted.
+fn what_goes_wrong_with_the_notification_settings_is_told_without_their_names() {
     for err in [
         NotificationSettingsError::UnableToSavePushRules,
         NotificationSettingsError::UnableToUpdatePushRule,

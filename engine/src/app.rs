@@ -90,7 +90,7 @@ mod held;
 mod identity;
 mod input;
 #[cfg(any(test, feature = "fuzzing"))]
-mod inventory;
+pub(crate) mod inventory;
 #[cfg(test)]
 mod kept_rows;
 mod keybinds;

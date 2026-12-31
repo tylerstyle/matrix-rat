@@ -4,6 +4,56 @@ use crate::matrix::MatrixEvent;
 use crate::matrix::devices::tests::offline;
 use crate::matrix::devices::{Devices, DevicesCmd, DevicesEvent, SignOutOutcome};
 
+/// What the sessions popup is told of the list, a new name and a sign-out, without a network.
+#[tokio::test]
+async fn the_sessions_popup_says_without_a_network_that_the_server_could_not_be_reached() {
+    const WHY: &str = "the server could not be reached";
+    let (events, mut shown) = crate::matrix::matrix_event_channel();
+    let server = crate::matrix::spaces::fake::Server::start(serde_json::json!({})).await;
+    let client = crate::matrix::spaces::fake::client(&server).await;
+    drop(server);
+    let mut devices = Devices::new(client, events);
+    devices.handle(DevicesCmd::Watch(Some(1)));
+    devices.handle(DevicesCmd::Rename {
+        request: 2,
+        device_id: "OTHER".to_owned(),
+        name: "new name".to_owned(),
+    });
+    devices.handle(DevicesCmd::SignOut {
+        request: 3,
+        device_id: "OTHER".to_owned(),
+        password: None,
+    });
+    let mut told = std::collections::BTreeSet::new();
+    let waited = tokio::time::timeout(Duration::from_secs(30), async {
+        while told.len() < 3 {
+            match shown.recv().await.expect("events closed") {
+                MatrixEvent::Devices(DevicesEvent::List { watch: 1, list }) => {
+                    told.insert(list.map(|_| ()).unwrap_err());
+                }
+                MatrixEvent::Devices(DevicesEvent::Renamed { request: 2, result }) => {
+                    told.insert(result.unwrap_err());
+                }
+                MatrixEvent::Devices(DevicesEvent::SignedOut {
+                    request: 3,
+                    outcome: SignOutOutcome::Failed(why),
+                }) => {
+                    told.insert(why);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "only told: {told:?}");
+    let expected = [
+        format!("Could not load the sessions: {WHY}"),
+        format!("Could not rename the session: {WHY}"),
+        format!("Could not sign the session out: {WHY}"),
+    ];
+    assert_eq!(told, expected.into());
+}
+
 /// Each request the sessions popup waits on has a budget: a server that never
 /// answers the list, a rename or a sign-out is told as too slow. Nothing ended either wait in
 /// the browser, and natively only the SDK's timeouts and retries, a minute later.

@@ -13,7 +13,7 @@ use matrix_sdk_base::crypto::{OlmError, SessionRecipientCollectionError};
 
 use super::PastShared;
 use super::doubts::Doubt;
-use crate::matrix::manage::explain;
+use crate::matrix::reason::explain;
 
 /// Said with an invitation that the server refused after the past was shared. (They cannot
 /// get the messages themselves without being in the room.)

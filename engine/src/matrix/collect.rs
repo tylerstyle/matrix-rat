@@ -53,6 +53,7 @@ use super::answer::{Missed, answer, answer_within};
 use super::convert::Repeats;
 use super::direct::Door;
 use super::paging::{self, PageError};
+use super::reason::explain_any;
 use super::safety::IgnoredSet;
 use super::{MatrixEvent, SdkResult};
 use crate::archive::Stamp;
@@ -564,10 +565,10 @@ enum Wanted {
     Last(usize),
 }
 
-/// What went wrong, in full for the user; the log only gets what kind of error it was.
+/// What went wrong, for the user; the log only gets what kind of error it was.
 fn told(err: &anyhow::Error, what: &'static str) -> String {
     tracing::warn!(why = %logsafe::kind_any(err), "{what}");
-    format!("{err:#}")
+    explain_any(err)
 }
 
 /// Tells the app how far a collection is.

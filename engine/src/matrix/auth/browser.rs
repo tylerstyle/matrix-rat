@@ -47,6 +47,7 @@ pub use super::{
 use crate::logsafe::Why;
 use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::media_store::LeanMediaStore;
+use crate::matrix::reason::explain;
 use crate::matrix::saving::{NotKept, Saving, password_login};
 use crate::matrix::{Left, MatrixCmd, MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
@@ -815,7 +816,8 @@ fn refused(err: &matrix_sdk::Error) -> anyhow::Error {
     match why {
         Why::Http { status: 403, .. } => anyhow!("The server refused this user name and password."),
         Why::Network(_) => anyhow!("Could not reach the homeserver."),
-        Why::Http { .. } | Why::Io(_) | Why::Word(_) => anyhow!("The login was refused ({why})."),
+        Why::Http { .. } => anyhow!("The login was refused: {}.", explain(err)),
+        Why::Io(_) | Why::Word(_) => anyhow!("Could not log in: {}.", explain(err)),
     }
 }
 

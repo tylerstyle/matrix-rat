@@ -60,8 +60,10 @@ async fn a_name_in_a_room_is_not_sent_without_our_membership_from_the_server() {
             Reply::Json(r#"{"membership":"leave"}"#.into()),
             "you are not in it.",
         ),
-        // The parser's own words follow.
-        (Reply::Json(r#"{"membership":7}"#.into()), "invalid type"),
+        (
+            Reply::Json(r#"{"membership":7}"#.into()),
+            "the data for it could not be read",
+        ),
     ] {
         let server = saying_of_members(answer).await;
         let client = fake::client(&server).await;

@@ -24,6 +24,7 @@ use crate::matrix::MatrixEvent;
 use crate::matrix::convert::Repeats;
 use crate::matrix::direct::Door;
 use crate::matrix::paging::{self, PageError};
+use crate::matrix::reason::explain_any;
 use crate::matrix::safety::IgnoredSet;
 use crate::rt::{self, JoinHandle};
 use crate::time::Instant;
@@ -120,7 +121,7 @@ async fn watch_room_keeping(
             Ok(Followed::Gone) => return,
             Err(err) => {
                 tracing::warn!(why = %logsafe::kind_any(&err), "agent: could not watch a room");
-                return ended(&format!("{err:#}"));
+                return ended(&explain_any(&err));
             }
         }
         tracing::debug!("agent: a watched room's timeline is opened anew");

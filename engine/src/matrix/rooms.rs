@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::{EventId, OwnedEventId, RoomId};
 use matrix_sdk::{Client, Room, SendOutsideWasm};
 use matrix_sdk_ui::timeline::{
@@ -24,6 +25,7 @@ use super::lanes::Lanes;
 use super::left::{self, NoRoom};
 use super::outbox::Outbox;
 use super::paging::Paging;
+use super::reason::{explain, explain_any};
 use super::requests::{self, BOTH_TRIES};
 use super::safety::{IgnoredSet, is_ignored_in};
 use super::{MatrixEvent, drafts, threads};
@@ -609,7 +611,7 @@ impl Timelines {
                         }
                     }
                     Err(err) => {
-                        let reason = format!("{err:#}");
+                        let reason = explain_any(&err);
                         if let Some(build) = self.pending_builds.remove(&key) {
                             for action in build.actions {
                                 self.fail_parked(action, anyhow!("{reason}"));
@@ -1052,13 +1054,14 @@ impl Timelines {
         });
     }
 
-    /// Tells the user what went wrong, in full; the log only gets what kind of error
-    /// it was, as its text can name rooms, people and servers.
+    /// Tells the user what went wrong; the log only gets what kind of error it was, as its
+    /// text can name rooms, people and servers.
     fn fail(&self, what: &'static str, err: anyhow::Error) {
         tracing::warn!(why = %logsafe::kind_any(&err), "{what}");
-        let _ = self
-            .events
-            .send(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
+        let _ = self.events.send(MatrixEvent::ActionFailed(format!(
+            "{what}: {}",
+            explain_any(&err)
+        )));
     }
 
     /// Runs `work` in the background and reports a failure to the user.
@@ -1075,7 +1078,8 @@ impl Timelines {
         self.spawn_action(async move {
             let panicked = Err(anyhow!("unexpected error"));
             if let Err(err) = caught("rooms::timeline_action", panicked, work).await {
-                events.tell(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
+                let why = explain_any(&err);
+                events.tell(MatrixEvent::ActionFailed(format!("{what}: {why}")));
             }
         });
     }
@@ -1096,7 +1100,7 @@ impl Timelines {
         };
         let room = match self.room(&room_id) {
             Ok(room) => room,
-            Err(err) => return jump_failed(err.to_string()),
+            Err(err) => return jump_failed(explain_any(&err)),
         };
         if room.state() != matrix_sdk::RoomState::Joined {
             return jump_failed("Join this room before jumping to a message in it.".to_owned());
@@ -1182,7 +1186,7 @@ impl Timelines {
                 }
                 self.pending_open_room = None;
                 self.room_opener = None;
-                let reason = format!("{error:#}");
+                let reason = explain_any(&error);
                 self.fail("Could not open the room", error);
                 if let Some(build) = self.pending_builds.remove(&key) {
                     for action in build.actions {
@@ -1247,7 +1251,7 @@ impl Timelines {
             }
             OpenedTimeline::CachedFailed { key, error } => {
                 if let Some(build) = self.pending_builds.remove(&key) {
-                    let reason = format!("{error:#}");
+                    let reason = explain_any(&error);
                     let mut actions = build.actions.into_iter();
                     if let Some(first) = actions.next() {
                         self.fail_parked(first, error);
@@ -1291,7 +1295,7 @@ impl Timelines {
                     Err(err) => {
                         let _ = self.events.send(MatrixEvent::JumpFailed {
                             generation,
-                            reason: err.to_string(),
+                            reason: explain_any(&err),
                         });
                         return;
                     }
@@ -1456,26 +1460,35 @@ pub(super) fn is_joined(room: &Room, left: &super::left::LeftRooms) -> bool {
     room.state() == matrix_sdk::RoomState::Joined && !left.gone(room)
 }
 
-fn friendly_jump_error(err: &matrix_sdk_ui::timeline::Error) -> String {
-    friendly_jump_message(&format!("{err:#}"))
+/// Why a message cannot be shown. `err`: the SDK's error, or its timeline's.
+fn friendly_jump_error(err: &(dyn std::error::Error + 'static)) -> String {
+    let request = logsafe::request(err);
+    if let Some(answer) = request.and_then(matrix_sdk::HttpError::as_client_api_error) {
+        // Whether the sender is ignored is looked for before the 404 and the 403: Tuwunel answers
+        // 404 with `M_SENDER_IGNORED` ("You have ignored the user that sent this event"),
+        // Continuwuity 26.9 403/M_UNKNOWN with `SENDER_IGNORED` ("You have ignored this sender"),
+        // and 26.11 404/M_NOT_FOUND with only the words ("You have ignored the sender of this
+        // event."). Every wording so far starts with "You have ignored".
+        let said = answer.to_string();
+        if said.contains("SENDER_IGNORED") || said.contains("You have ignored") {
+            return "That message is from an ignored user.".to_owned();
+        }
+        let status = answer.status_code.as_u16();
+        let kind = answer.error_kind();
+        if status == 404 || matches!(kind, Some(ErrorKind::NotFound)) {
+            return NO_SUCH_MESSAGE.to_owned();
+        }
+        if status == 403 || matches!(kind, Some(ErrorKind::Forbidden)) {
+            return "You do not have permission to view that message.".to_owned();
+        }
+    }
+    if logsafe::kind(err) == logsafe::NOT_THERE {
+        return NO_SUCH_MESSAGE.to_owned();
+    }
+    format!("Could not open the message: {}", explain(err))
 }
 
-fn friendly_jump_message(msg: &str) -> String {
-    // Check ignored-sender markers before 404/403: Tuwunel returns HTTP 404 with
-    // `M_SENDER_IGNORED` ("You have ignored the user that sent this event"), Continuwuity
-    // 26.9 HTTP 403/M_UNKNOWN with `SENDER_IGNORED` ("You have ignored this sender"), and
-    // 26.11 HTTP 404/M_NOT_FOUND with only the words ("You have ignored the sender of this
-    // event."). Every wording so far starts with "You have ignored".
-    if msg.contains("SENDER_IGNORED") || msg.contains("You have ignored") {
-        "That message is from an ignored user.".to_owned()
-    } else if msg.contains("404") || msg.contains("M_NOT_FOUND") {
-        "Message could not be found.".to_owned()
-    } else if msg.contains("403") || msg.contains("M_FORBIDDEN") {
-        "You do not have permission to view that message.".to_owned()
-    } else {
-        format!("Could not open the message: {msg}")
-    }
-}
+const NO_SUCH_MESSAGE: &str = "Message could not be found.";
 
 /// How long a jump to a message may take: asking for it, for the messages around it and, in a
 /// thread, for the thread's own.
@@ -1510,7 +1523,7 @@ async fn open_around(
 ) -> Result<(Arc<Timeline>, Option<String>), String> {
     const IGNORED: &str = "That message is from an ignored user.";
     let event = room.event(&target, None).await;
-    let event = event.map_err(|err| friendly_jump_message(&format!("{err:#}")))?;
+    let event = event.map_err(|err| friendly_jump_error(&err))?;
     if event
         .sender()
         .is_some_and(|sender| is_ignored_in(&ignored, &sender))
@@ -1535,7 +1548,7 @@ async fn open_around(
     };
     let opened = door.open_timeline_at(&room, builder).await;
     let timeline = opened
-        .map_err(|blocked| friendly_jump_message(&blocked.to_string()))?
+        .map_err(|blocked| format!("Could not open the message: {blocked}"))?
         .map_err(|err| friendly_jump_error(&err))?;
     let items = timeline.items().await;
     let shown = items

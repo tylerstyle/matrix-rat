@@ -18,7 +18,7 @@ use crate::matrix::invite::tests::{
     BOB, BUDGET, Bobs, ROOM, alice_who_met_bob, alice_with_a_past, count, error, invite,
     is_invitation, is_members, is_membership, is_to_device, is_upload, keys_of, meet_bob, say,
 };
-use crate::matrix::manage::explain;
+use crate::matrix::reason::explain;
 use crate::matrix::spaces::fake::{Reply, Request};
 
 #[tokio::test(flavor = "multi_thread")]

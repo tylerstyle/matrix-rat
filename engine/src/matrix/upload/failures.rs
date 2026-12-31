@@ -3,8 +3,9 @@
 //! that the send queue could not send, not for files alone.
 
 use matrix_sdk::QueueWedgeError;
-use matrix_sdk::ruma::api::error::ErrorKind;
+use matrix_sdk::ruma::api::error::{ErrorBody, ErrorKind};
 
+use crate::matrix::reason::explain;
 use crate::text::{sanitize_line, truncate};
 
 /// Why a file's upload failed when the SDK found no file to upload ([`file_gone`]), and
@@ -28,22 +29,59 @@ pub fn file_gone(error: &matrix_sdk::Error) -> bool {
 
 /// Why a message of ours could not be sent, in a few words for the user.
 pub fn failure_reason(error: &matrix_sdk::Error) -> String {
-    if file_gone(error) {
-        return FILE_GONE.to_owned();
+    if matches!(error.client_api_error_kind(), Some(ErrorKind::TooLarge)) {
+        return TOO_LARGE.to_owned();
     }
-    let matrix_sdk::Error::Http(http) = error else {
-        return short(&error.to_string());
+    if let Some(answer) = error.as_client_api_error() {
+        let said = matches!(answer.body, ErrorBody::Standard(_)).then(|| answer.to_string());
+        let told = refused(answer.status_code.as_u16(), said.as_deref());
+        return told.unwrap_or_else(|| explain(error));
+    }
+    let matrix_sdk::Error::SendQueueWedgeError(kept) = error else {
+        return explain(error);
     };
-    if matches!(http.client_api_error_kind(), Some(ErrorKind::TooLarge)) {
-        return "too large for the server".to_owned();
+    match &**kept {
+        QueueWedgeError::MissingMediaContent => FILE_GONE,
+        QueueWedgeError::InsecureDevices { .. } => {
+            "somebody in the room has a device that is not verified"
+        }
+        QueueWedgeError::IdentityViolations { .. } => {
+            "the identity of somebody in the room changed since you verified them"
+        }
+        QueueWedgeError::CrossVerificationRequired => "this device is not verified yet",
+        QueueWedgeError::ExpiredAccessToken => "the server wants you to log in again",
+        QueueWedgeError::InvalidMimeType { .. } => "this kind of file cannot be sent",
+        QueueWedgeError::GenericApiError { msg } => return as_kept(msg),
     }
-    match http.as_client_api_error() {
-        Some(api) if api.status_code.as_u16() == 413 => "too large for the server".to_owned(),
-        Some(api) if api.status_code.as_u16() == 403 => "not allowed in this room".to_owned(),
-        Some(api) if api.status_code.as_u16() == 429 => "the server asks to slow down".to_owned(),
-        Some(api) => short(&format!("the server said: {api}")),
-        None => "the server could not be reached".to_owned(),
-    }
+    .to_owned()
+}
+
+const TOO_LARGE: &str = "too large for the server";
+
+/// What it means that the server refused a message with `status`. `said`: its own words, after the
+/// code it gave them ("[400 / M_UNKNOWN] No"). `None` if it said nothing.
+fn refused(status: u16, said: Option<&str>) -> Option<String> {
+    Some(match status {
+        413 => TOO_LARGE.to_owned(),
+        403 => "not allowed in this room".to_owned(),
+        429 => "the server asks to slow down".to_owned(),
+        _ => short(&format!("the server said: {}", said?)),
+    })
+}
+
+/// The same after a restart: of an error the send queue keeps only `text`, which the SDK made of
+/// it. What the server said begins with its status in there; anything else is for programmers.
+fn as_kept(text: &str) -> String {
+    let answer = text.strip_prefix("the server returned an error: ");
+    let answer = answer.unwrap_or(text);
+    let status = answer.strip_prefix('[').and_then(|rest| rest.get(..3));
+    status
+        .and_then(|status| status.parse().ok())
+        .and_then(|status| {
+            let in_words = answer.get(4..7) == Some(" / ");
+            refused(status, in_words.then_some(answer))
+        })
+        .unwrap_or_else(|| "something unexpected went wrong".to_owned())
 }
 
 /// One line of bounded length without control characters: the text may come from the
@@ -72,5 +110,55 @@ mod tests {
             }));
         assert_ne!(failure_reason(&other), FILE_GONE);
         assert!(!file_gone(&other));
+    }
+
+    /// After a restart the send queue has only the text of the error: the same is said of it, and
+    /// nothing of a text for programmers.
+    #[test]
+    fn why_a_message_was_not_sent_is_told_the_same_after_a_restart() {
+        use crate::logsafe::tests::refused;
+        use matrix_sdk::reqwest::StatusCode;
+        for (status, kind, expected) in [
+            (403, ErrorKind::Forbidden, "not allowed in this room"),
+            (413, ErrorKind::TooLarge, "too large for the server"),
+            (429, ErrorKind::Unknown, "the server asks to slow down"),
+            (
+                400,
+                ErrorKind::BadJson,
+                "the server said: [400 / M_BAD_JSON] No, not that",
+            ),
+        ] {
+            let status = StatusCode::from_u16(status).unwrap();
+            let live = refused(status, kind, "No, not that");
+            let kept = QueueWedgeError::from(&live);
+            assert_eq!(failure_reason(&live), expected);
+            let kept = matrix_sdk::Error::SendQueueWedgeError(Box::new(kept));
+            assert_eq!(failure_reason(&kept), expected, "{kept}");
+        }
+        let kept = |error| failure_reason(&matrix_sdk::Error::SendQueueWedgeError(Box::new(error)));
+        let user = matrix_sdk::ruma::owned_user_id!("@secret:example.org");
+        for error in [
+            QueueWedgeError::GenericApiError {
+                msg: "error sending request for url (https://secret.example.org/)".to_owned(),
+            },
+            QueueWedgeError::GenericApiError {
+                msg: "[50".to_owned(),
+            },
+            QueueWedgeError::InsecureDevices {
+                user_device_map: [(user.clone(), Vec::new())].into(),
+            },
+            QueueWedgeError::IdentityViolations { users: vec![user] },
+            QueueWedgeError::CrossVerificationRequired,
+            QueueWedgeError::ExpiredAccessToken,
+            QueueWedgeError::InvalidMimeType {
+                mime_type: "secret/x".to_owned(),
+            },
+        ] {
+            let told = kept(error.clone());
+            assert_ne!(told, error.to_string());
+            for private in ["secret", "sending request", "[50"] {
+                assert!(!told.contains(private), "{told}");
+            }
+        }
     }
 }

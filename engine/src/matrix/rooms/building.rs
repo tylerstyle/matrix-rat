@@ -19,6 +19,7 @@ use super::{
 use crate::logsafe;
 use crate::matrix::answer::answer;
 use crate::matrix::direct::Door;
+use crate::matrix::reason::explain_any;
 use crate::matrix::{SdkResult, threads};
 use crate::rt::{self, JoinHandle};
 
@@ -95,7 +96,7 @@ impl Timelines {
             Parked::Action { what, .. } => self.fail(what, err),
             Parked::Piece(waits) => {
                 tracing::warn!(why = %logsafe::kind_any(&err), "no timeline to send in");
-                let _ = waits.send(Err(format!("{err:#}")));
+                let _ = waits.send(Err(explain_any(&err)));
             }
         }
     }

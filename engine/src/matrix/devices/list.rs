@@ -18,6 +18,7 @@ use tokio::sync::Notify;
 use super::{BackupUpload, DevicesEvent, ServerBackup, Session, SessionList, SessionTrust};
 use crate::matrix::dehydrated::Catcher;
 use crate::matrix::direct::{Blocked, Door, Unsaid};
+use crate::matrix::reason::explain;
 use crate::matrix::{MatrixEvent, requests};
 use crate::rt;
 use crate::time::Instant;
@@ -184,7 +185,7 @@ pub(in crate::matrix) async fn list(
     let response = client
         .devices()
         .await
-        .map_err(|err| format!("Could not load the sessions: {err}"))?;
+        .map_err(|err| format!("Could not load the sessions: {}", explain(&err)))?;
     let encryption = client.encryption();
     let mut known = encryption.get_user_devices(user_id).await.ok();
     let without: Vec<OwnedDeviceId> = response

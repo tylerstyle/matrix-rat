@@ -27,6 +27,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::logsafe;
 use crate::matrix::direct::{Blocked, GivenUp, NotSent, Way};
+use crate::matrix::reason::explain_any;
 use crate::matrix::requests::STEP;
 use crate::matrix::sdk_error::SdkResult;
 use crate::model::{ItemRef, Message};
@@ -91,7 +92,7 @@ pub(super) async fn end(
     });
     if let Err(err) = waits {
         tracing::warn!(why = %logsafe::kind_any(&err), "a poll is not ended");
-        return Err(format!("Could not end poll: {err}").into());
+        return Err(format!("Could not end poll: {}", explain_any(&err)).into());
     }
     let fallback = super::end_poll_fallback(timeline, poll).await;
     let content = UnstablePollEndEventContent::new(fallback, poll.to_owned());

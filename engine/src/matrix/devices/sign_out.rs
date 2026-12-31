@@ -18,6 +18,7 @@ use matrix_sdk::{AuthApi, Client, HttpError};
 use zeroize::Zeroizing;
 
 use super::SignOutOutcome;
+use crate::matrix::reason::explain;
 use crate::rt;
 
 /// Whether the server lets the request through for the account password alone.
@@ -106,8 +107,10 @@ pub(super) async fn sign_out(
             url: web_page(client, &device).await,
         };
     }
-    let failed =
-        |err: HttpError| SignOutOutcome::Failed(format!("Could not sign the session out: {err}"));
+    let failed = |err: HttpError| {
+        let why = explain(&err);
+        SignOutOutcome::Failed(format!("Could not sign the session out: {why}"))
+    };
     let info = match delete_device(client, &device, None).await {
         Ok(()) => return SignOutOutcome::Done,
         Err(err) => match err.as_uiaa_response() {

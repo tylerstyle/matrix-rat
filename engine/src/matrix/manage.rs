@@ -18,10 +18,11 @@ use super::directory::map_room_state;
 use super::invite::{Asked, Doubt, InviteFailed, PastMessages};
 use super::left::NoRoom;
 use super::own_lists::DirectChats;
+use super::reason::explain;
 use super::requests::{self, STEP};
 use super::{MatrixEvent, on_server};
 use crate::rt::{self, JoinHandle};
-use crate::text::{sanitize, sanitize_line, truncate};
+use crate::text::{sanitize, sanitize_line};
 use crate::way_out::WayOut;
 use actions::{
     Chat, after_leaving, create, direct_chat, follow_tombstone, leave, parse_local_alias,
@@ -35,7 +36,6 @@ pub use details::{
 };
 pub(super) use leaving::older_rooms;
 use matrix_sdk::notification_settings::NotificationSettings;
-use matrix_sdk::ruma::api::error::{ErrorBody, ErrorKind};
 use matrix_sdk::ruma::{Int, OwnedUserId, RoomId, UserId};
 use matrix_sdk::{Client, Room, SendOutsideWasm};
 use matrix_sdk_ui::spaces::SpaceService;
@@ -62,8 +62,6 @@ const MAX_MEMBERS: u64 = 20_000;
 const ALONE: &str = "Nobody else is in this room: it cannot be a direct chat.";
 /// How long the server gets to send a member list.
 const MEMBERS_TIMEOUT: Duration = Duration::from_secs(60);
-/// The longest piece of a server's own words that is passed on to the user.
-const SERVER_TEXT: usize = 160;
 /// Servers named in a join request; more only make it longer.
 const VIA_MAX: usize = 5;
 /// How long the server gets to make the new room of an upgrade: it copies the old
@@ -1420,67 +1418,9 @@ pub(super) fn failed(what: &'static str, err: &matrix_sdk::Error) -> Failed {
 pub(super) fn failed_saying(what: &'static str, shown: &str, err: &matrix_sdk::Error) -> Failed {
     let why = crate::logsafe::kind(err);
     tracing::warn!(%why, "could not {what}");
-    let timed_out = why.timed_out();
-    let why = if timed_out {
-        requests::TOO_SLOW.to_owned()
-    } else {
-        explain(err)
-    };
     Failed {
-        text: format!("Could not {shown}: {why}"),
-        timed_out,
-    }
-}
-
-/// The server's own words, made safe and short.
-fn server_text(err: &matrix_sdk::Error) -> Option<String> {
-    let ErrorBody::Standard(body) = &err.as_client_api_error()?.body else {
-        return None;
-    };
-    let text = sanitize_line(body.message.trim());
-    (!text.is_empty()).then(|| truncate(&text, SERVER_TEXT))
-}
-
-pub(super) fn explain(err: &matrix_sdk::Error) -> String {
-    explain_kind(
-        err.client_api_error_kind(),
-        server_text(err),
-        matches!(err, matrix_sdk::Error::Http(http) if http.as_ruma_api_error().is_none()),
-        || truncate(&sanitize_line(&err.to_string()), SERVER_TEXT),
-    )
-}
-
-/// `said`: the server's words; `unreachable`: no answer came from a server at all;
-/// `other`: the last resort for errors that are neither.
-fn explain_kind(
-    kind: Option<&ErrorKind>,
-    said: Option<String>,
-    unreachable: bool,
-    other: impl FnOnce() -> String,
-) -> String {
-    let with = |ours: &str| match &said {
-        Some(said) => format!("{ours} ({said})"),
-        None => ours.to_owned(),
-    };
-    match kind {
-        Some(ErrorKind::NotFound) => with("not found"),
-        Some(
-            ErrorKind::Forbidden
-            | ErrorKind::UnableToAuthorizeJoin
-            | ErrorKind::UnableToGrantJoin
-            | ErrorKind::GuestAccessForbidden
-            | ErrorKind::InviteBlocked,
-        ) => with("not allowed"),
-        Some(ErrorKind::LimitExceeded(_)) => {
-            "the server asks to slow down; try again in a moment".to_owned()
-        }
-        Some(ErrorKind::RoomInUse) => "that address is already taken".to_owned(),
-        Some(ErrorKind::BadAlias | ErrorKind::InvalidParam | ErrorKind::BadJson) => {
-            with("the server did not accept it")
-        }
-        Some(_) => said.unwrap_or_else(|| "the server refused".to_owned()),
-        None if unreachable => "the server could not be reached".to_owned(),
-        None => other(),
+        text: format!("Could not {shown}: {}", explain(err)),
+        timed_out: why.timed_out(),
     }
 }
 

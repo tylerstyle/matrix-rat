@@ -44,6 +44,8 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 pub(super) use filled_windows::extra_sweep_fixtures;
+#[cfg(test)]
+pub(crate) use hits::words_in_the_window;
 pub(super) use hits::{is_bordered_popup, popup_hits_slice};
 pub(super) use windows::{changed_people, fixtures};
 

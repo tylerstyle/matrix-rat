@@ -9,6 +9,8 @@ use matrix_sdk::{Client, reqwest};
 use url::Url;
 
 use super::stores::encryption_settings;
+use crate::logsafe::Why;
+use crate::matrix::reason::explain;
 
 /// Whether what is sent to `homeserver`, as the user typed it or a session was saved with
 /// it, goes over https alone: always, but where that address itself says `http://`.
@@ -64,6 +66,19 @@ impl LoginAt<'_> {
         } else {
             anyhow!(otherwise)
         }
+    }
+
+    /// Why the server did not take a login, or was not asked in the end: with `err`, that is
+    /// told apart, as only the first says anything about the name and the password.
+    pub(super) fn not_taken(&self, err: &(dyn std::error::Error + 'static)) -> anyhow::Error {
+        let why = explain(err);
+        self.failed(
+            err,
+            match crate::logsafe::kind(err) {
+                Why::Http { .. } => format!("login was refused: {why}"),
+                Why::Network(_) | Why::Io(_) | Why::Word(_) => format!("could not log in: {why}"),
+            },
+        )
     }
 
     fn plain_http(&self, at: Option<&Url>) -> PlainHttp {
@@ -164,7 +179,7 @@ pub(super) async fn discover_within(at: LoginAt<'_>, at_itself: Duration) -> Res
             return Err(at.plain_http(None).into());
         }
         Err(err) => {
-            return Err(err).with_context(|| format!("could not reach homeserver {homeserver:?}"));
+            return Err(err).with_context(|| format!("could not log in at {homeserver:?}"));
         }
     };
     match crate::rt::timeout(at_itself, memory_client(homeserver, http, false)).await {

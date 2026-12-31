@@ -25,6 +25,7 @@ use crate::logsafe;
 use crate::matrix::MatrixEvent;
 use crate::matrix::big_upload::SentNotes;
 use crate::matrix::lanes::{Answer, Limits, Rest, Step, Turn, Why};
+use crate::matrix::reason::{explain, explain_any};
 use crate::matrix::rooms::to_send::relation;
 use crate::model::ItemRef;
 use crate::picture_metadata::Metadata;
@@ -306,7 +307,7 @@ impl Batch {
             Ok(said) => said,
             Err(err) => {
                 tracing::warn!(why = %logsafe::kind_any(&err), "a file's place could not be made out");
-                return Some(Some(Err(cannot(format!("{err:#}")))));
+                return Some(Some(Err(cannot(explain_any(&err)))));
             }
         };
         let AttachmentSource::Data { bytes, filename } = source else {
@@ -340,7 +341,7 @@ impl Batch {
             }
             Err(err) => {
                 tracing::warn!(why = %logsafe::kind(&err), "could not queue a file for sending");
-                Err(cannot(err.to_string()))
+                Err(cannot(explain(&err)))
             }
         }))
     }

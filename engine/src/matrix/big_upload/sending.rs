@@ -24,6 +24,7 @@ use crate::logsafe;
 use crate::matrix::direct::{Door, Unsaid};
 use crate::matrix::lanes::{Answer, Lanes, Rest, Turn};
 use crate::matrix::on_server;
+use crate::matrix::reason::explain_any;
 use crate::matrix::rooms::to_send::placed;
 use crate::picture_metadata::Metadata;
 use crate::upload::{BigFile, Thumbnail};
@@ -137,7 +138,7 @@ pub(super) async fn send(
             let content = match turn.load("the message you answer", content).await {
                 Some(Ok(content)) => content,
                 Some(Err(err)) => {
-                    let _ = queued.send(Err(format!("{err:#}")));
+                    let _ = queued.send(Err(explain_any(&err)));
                     return;
                 }
                 None => return,

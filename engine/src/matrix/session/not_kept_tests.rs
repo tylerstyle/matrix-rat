@@ -54,6 +54,8 @@ struct Does {
     asked: Mutex<Option<String>>,
     /// It refuses to log out.
     keeps: AtomicBool,
+    /// The connection ends before it answers a login.
+    cuts: AtomicBool,
     /// It does not say who logged in by the browser.
     silent: AtomicBool,
     /// It does not say as which device.
@@ -88,6 +90,7 @@ impl Does {
             }
         };
         match request.path.as_str() {
+            LOGIN | TOKEN if on(&self.cuts) => Some(Reply::Cut),
             LOGIN => {
                 let asked: serde_json::Value = serde_json::from_str(&request.body).unwrap();
                 let device = *self.device.lock().unwrap();
@@ -146,7 +149,10 @@ async fn server() -> (fake::Server, Arc<Does>) {
 const KINDS: [ReauthKind; 2] = [ReauthKind::Password, ReauthKind::Browser];
 
 fn login(kind: ReauthKind, server: &fake::Server) -> MatrixCmd {
-    let homeserver = server.url.clone();
+    login_at(kind, server.url.clone())
+}
+
+fn login_at(kind: ReauthKind, homeserver: String) -> MatrixCmd {
     match kind {
         ReauthKind::Password => MatrixCmd::LoginPassword {
             homeserver,
@@ -551,6 +557,36 @@ async fn a_browser_login_nobody_confirms_is_logged_out_unless_it_may_be_the_old_
         "{said}"
     );
     remove(&paths);
+}
+
+/// "Login was refused" sent people looking for a typing mistake in the password, and what the
+/// library said of the request told them nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_without_a_network_says_that_the_server_could_not_be_reached() {
+    for kind in KINDS {
+        let (server, does) = server().await;
+        let (paths, waits) = profile("no-network", kind, &server, &does).await;
+        let url = server.url.clone();
+        // It goes while the login is under way, and is not there at all.
+        does.cuts.store(true, Ordering::SeqCst);
+        let during = "could not log in: the server could not be reached".to_owned();
+        let before = format!("could not log in at {url:?}: the server could not be reached");
+        let mut server = Some(server);
+        for expected in [during, before] {
+            for (waits, command) in [
+                (Some(waits.clone()), again(kind)),
+                (None, login_at(kind, url.clone())),
+            ] {
+                let Err(said) = ends(&paths, waits, command).await else {
+                    panic!("nobody was there to log in at");
+                };
+                // (A saved session has the address with a slash at its end.)
+                assert_eq!(said.replace("/\"", "\""), expected, "{kind:?}");
+            }
+            drop(server.take());
+        }
+        remove(&paths);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

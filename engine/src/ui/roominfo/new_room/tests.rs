@@ -1,5 +1,6 @@
 use super::footer;
 use crate::app::App;
+use crate::app::inventory::words_in_the_window;
 use crate::manage::{Click, NewPopup, Stage};
 use crate::matrix::PreviewMembership;
 use crate::modal::Modal;
@@ -147,7 +148,15 @@ fn low_screens() -> Vec<(u16, u16, bool)> {
 }
 
 /// The screen of this size with `form` open on it, and the app.
-fn shown((width, height, phone): (u16, u16, bool), form: &NewPopup) -> (String, App) {
+fn shown(screen: (u16, u16, bool), form: &NewPopup) -> (String, App) {
+    let (terminal, app) = drawn(screen, form);
+    (terminal.backend().to_string(), app)
+}
+
+fn drawn(
+    (width, height, phone): (u16, u16, bool),
+    form: &NewPopup,
+) -> (Terminal<TestBackend>, App) {
     let mut app = App::demo();
     if phone {
         app.set_platform(crate::platform::Platform::Browser);
@@ -158,7 +167,7 @@ fn shown((width, height, phone): (u16, u16, bool), form: &NewPopup) -> (String, 
     terminal
         .draw(|frame| crate::ui::draw(frame, &mut app))
         .unwrap();
-    (terminal.backend().to_string(), app)
+    (terminal, app)
 }
 
 /// Nothing was said of it on a low screen: Enter seemed to do nothing. What has the focus is
@@ -243,6 +252,20 @@ fn a_room_that_could_not_be_joined_says_why_on_the_lowest_screen() {
                 assert!(app.hits.rect_of(control).is_some(), "{at}");
             }
         }
+    }
+}
+
+/// What a preview fails with where there is no network, on a phone and on a computer.
+#[test]
+fn the_whole_reason_stands_there_when_the_server_of_a_preview_could_not_be_reached() {
+    let mut form = NewPopup::new(Stage::Preview);
+    form.preview_target = "#tea:example.org".into();
+    let whole = "Could not load room preview: the server could not be reached";
+    form.error = Some(whole.into());
+    for screen in [(41, 23, true), (41, 40, false), (80, 24, false)] {
+        let (terminal, app) = drawn(screen, &form);
+        let words = words_in_the_window(&app, &terminal);
+        assert!(words.contains(whole), "{screen:?}: {words}");
     }
 }
 

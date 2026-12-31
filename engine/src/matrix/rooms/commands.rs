@@ -30,6 +30,7 @@ use crate::logsafe;
 use crate::matrix::answer::{Listener as _, answer, caught};
 use crate::matrix::direct::{DirectSend, Door, Try};
 use crate::matrix::paging::{self, Paging};
+use crate::matrix::reason::explain_any;
 use crate::matrix::requests::BOTH_TRIES;
 use crate::matrix::{
     BigUploadCmd, DateJumpError, MatrixCmd, MatrixEvent, SdkResult, drafts, threads,
@@ -359,7 +360,7 @@ impl Timelines {
                         let _ = self.events.send(MatrixEvent::PinnedList {
                             room_id,
                             items: Vec::new(),
-                            error: Some(err.to_string()),
+                            error: Some(explain_any(&err)),
                         });
                         return;
                     }
@@ -433,7 +434,10 @@ impl Timelines {
                         let _ = self.events.send(MatrixEvent::ForwardResult {
                             to_room_id,
                             to_room_name: String::new(),
-                            result: Err(format!("Could not forward that message: {err}")),
+                            result: Err(format!(
+                                "Could not forward that message: {}",
+                                explain_any(&err)
+                            )),
                         });
                         return;
                     }
@@ -444,7 +448,10 @@ impl Timelines {
                         let _ = self.events.send(MatrixEvent::ForwardResult {
                             to_room_id,
                             to_room_name: String::new(),
-                            result: Err(format!("Could not forward that message: {err}")),
+                            result: Err(format!(
+                                "Could not forward that message: {}",
+                                explain_any(&err)
+                            )),
                         });
                         return;
                     }
@@ -502,7 +509,7 @@ impl Timelines {
                 };
                 let timeline = match timeline {
                     Ok((timeline, _)) => timeline,
-                    Err(err) => return self.events.tell(told(Err(format!("{err:#}")))),
+                    Err(err) => return self.events.tell(told(Err(explain_any(&err)))),
                 };
                 let again = async move {
                     decrypt_again(&timeline, &id, BOTH_TRIES)
@@ -512,7 +519,7 @@ impl Timelines {
                                 why = %logsafe::kind_any(&err),
                                 "could not retry decryption"
                             );
-                            format!("{err:#}")
+                            explain_any(&err)
                         })
                 };
                 self.spawn_lookup(answer(
@@ -533,7 +540,7 @@ impl Timelines {
                 let ignored = self.ignored.clone();
                 let timeline = match self.active_timeline(&room_id).await {
                     Ok((timeline, _)) => timeline,
-                    Err(err) => return self.events.tell(told(Err(format!("{err:#}")))),
+                    Err(err) => return self.events.tell(told(Err(explain_any(&err)))),
                 };
                 let fetching = async move {
                     let source =
@@ -971,7 +978,7 @@ impl Timelines {
                 }
                 Err(err) => {
                     tracing::warn!(why = %logsafe::kind_any(&err), "no timeline for a big upload");
-                    self.big_uploads.refuse(upload, attempt, &err.to_string());
+                    self.big_uploads.refuse(upload, attempt, &explain_any(&err));
                 }
             },
             MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }) => {

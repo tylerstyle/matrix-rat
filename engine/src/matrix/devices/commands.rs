@@ -23,6 +23,7 @@ use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::dehydrated::{CatchOutcome, Catcher};
 use crate::matrix::direct::Door;
 use crate::matrix::grant::{self, GrantEnd, GrantStep, GrantSupport};
+use crate::matrix::reason::explain;
 use crate::matrix::{MatrixEvent, WorkerOptions, recovery, requests};
 use crate::rt::{self, AbortHandle, JoinSet};
 
@@ -133,7 +134,7 @@ impl Devices {
                         let renaming = client.rename_device(&device, name.trim());
                         let result = match rt::timeout(budget, renaming).await {
                             Ok(Ok(_)) => Ok(()),
-                            Ok(Err(err)) => failed(err.to_string()),
+                            Ok(Err(err)) => failed(explain(&err)),
                             Err(_) => failed(requests::TOO_SLOW.to_owned()),
                         };
                         // (What went wrong is told to the user; its text can name
