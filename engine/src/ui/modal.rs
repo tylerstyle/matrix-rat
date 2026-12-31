@@ -9,6 +9,7 @@ use ratatui::widgets::{Block, BorderType, Clear};
 
 use super::form::fit_lines;
 use super::hit::HitId;
+use super::roominfo::fit;
 use crate::app::App;
 use crate::modal::Modal;
 use crate::text::{sanitize_line, truncate, width, wrap_at_spaces};
@@ -242,10 +243,10 @@ pub(super) fn draw_last_row(
     let lines = fit_lines(lines, rows, room);
     let first = inner.bottom() - lines.len() as u16;
     for ((line, ()), y) in lines.into_iter().zip(first..) {
-        // Over whatever stood there.
-        let line = format!("{:<1$}", truncate(&line, room), room);
+        // (With blanks up to the end, over whatever stood there.)
+        let line = Line::from(Span::styled(fit(&line, room), theme.style(role)));
         let at = Rect::new(inner.x, y, inner.width, 1);
-        frame.render_widget(Line::from(Span::styled(line, theme.style(role))), at);
+        super::draw_line(frame.buffer_mut(), at, &line);
     }
 }
 
@@ -351,5 +352,53 @@ mod tests {
             (" Enter close ".to_owned(), None)
         );
         assert_eq!(popup_footer("", 40), ("  ".to_owned(), None));
+    }
+
+    /// The rows of a window of 20 columns with these in it, after this was told in the last one.
+    fn told(rows: &[&str], text: &str, role: Role) -> Vec<String> {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let theme = Theme::builtin(crate::theme::DEFAULT_THEME).unwrap();
+        let area = Rect::new(0, 0, 20, rows.len() as u16);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| {
+                for (text, at) in rows.iter().zip(area.rows()) {
+                    frame.render_widget(*text, at);
+                }
+                draw_last_row(frame, &theme, area, (text, role));
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y| (0..area.width).map(move |x| buffer[(x, y)].symbol());
+        (0..area.height)
+            .map(|y| row(y).collect::<String>().trim_end().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn what_became_of_it_takes_blank_rows_and_no_others() {
+        const ERROR: &str = "The server is not there just now";
+        let error = |rows: &[&str]| told(rows, ERROR, Role::Error);
+        assert_eq!(
+            error(&["a", "", "", "a hint"]),
+            ["a", "", "The server is not", "there just now"]
+        );
+        assert_eq!(
+            error(&["", "a", "b", "a hint that is long"]),
+            ["", "a", "b", "The server is not…"]
+        );
+        assert_eq!(error(&[""]), ["The server is not…"]);
+        // A short one leaves the rows above it, and a hint does so however long it is.
+        assert_eq!(
+            told(&["a", "", ""], "Saved.", Role::StatusOk),
+            ["a", "", "Saved."]
+        );
+        assert_eq!(
+            told(&["a", "", ""], ERROR, Role::Muted),
+            ["a", "", "The server is not t…"]
+        );
+        assert_eq!(told(&["a", "b"], "", Role::Muted), ["a", ""]);
     }
 }
