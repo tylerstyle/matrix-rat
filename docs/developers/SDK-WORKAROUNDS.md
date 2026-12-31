@@ -105,6 +105,11 @@ Send nothing to `matrix-rust-sdk` that an AI wrote ([DECISIONS.md](DECISIONS.md#
   other reasons too, wrap it in `Woken` from the same file.
 - **An error of the SDK is not `Send` in the browser.** `.sdk()?` (`SdkResult` in `sdk_error.rs`) makes
   an `anyhow::Error` of it.
+- **The cause of an error of the SDK is not always in its `source()`.** Many of its types pass on the
+  source of the error in them and not that error, so a walk along the causes misses a request that
+  failed. `logsafe::request` finds it.
+- **`get_room_preview` hides why it failed.** It asks in several ways and says at last that it knows too
+  little, also where nobody answered. `matrix/directory.rs` takes the reason from its own request beside it.
 - **Nothing secret goes into the state store as a custom value.** The terminal's store writes it as it
   is. The store of keys encrypts it.
 

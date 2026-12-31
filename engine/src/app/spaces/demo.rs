@@ -95,6 +95,7 @@ impl App {
                 children,
                 more: false,
                 can_edit: true,
+                names_error: None,
             }),
             ..RoomDetails::default()
         }

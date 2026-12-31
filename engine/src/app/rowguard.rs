@@ -552,6 +552,7 @@ mod tests {
                     .collect(),
                 more: false,
                 can_edit: true,
+                names_error: None,
             }),
             ..details()
         }

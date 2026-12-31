@@ -12,7 +12,7 @@ use matrix_sdk::ruma::serde::Raw;
 
 use crate::images::BlurHash;
 use crate::model::{Attachment, AudioMeta, ImageInfo, ImageSource, MediaKind, MediaRef, Message};
-use crate::text::{sanitize, sanitize_line};
+use crate::text::{is_blank, sanitize, sanitize_line};
 
 /// Longest type of a sound or a video that is kept, as its sender states it, in characters.
 const MAX_STATED_TYPE: usize = 100;
@@ -128,7 +128,7 @@ pub(super) fn attach_media(
 ) -> String {
     let key = media_source_key(source);
     let name = sanitize_line(filename);
-    let name = if name.trim().is_empty() {
+    let name = if is_blank(&name) {
         match kind {
             MediaKind::Voice => "voice message",
             MediaKind::Audio => "audio",
@@ -282,7 +282,7 @@ pub(in crate::matrix) fn image_info(
             full: source,
             thumbnail,
         })),
-        name: if name.trim().is_empty() {
+        name: if is_blank(&name) {
             "image".to_owned()
         } else {
             name

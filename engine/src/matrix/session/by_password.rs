@@ -46,7 +46,7 @@ pub(in crate::matrix) async fn login_password_tracked(
     let made = saving
         .ask(&client, None, request)
         .await
-        .map_err(|err| at.failed(&err, format!("login was refused: {err}")))?;
+        .map_err(|err| at.not_taken(&err))?;
     commit_fresh_session_tracked(
         paths,
         Login::by_password(&client, &made),
@@ -107,7 +107,7 @@ pub(in crate::matrix) async fn reauth_password_tracked(
     let made = saving
         .ask(&client, Some(renewed), request)
         .await
-        .map_err(|err| at.failed(&err, format!("login was refused: {err}")))?;
+        .map_err(|err| at.not_taken(&err))?;
     finish_reauth_tracked(
         paths,
         Login::by_password(&client, &made),

@@ -54,6 +54,8 @@ struct Does {
     asked: Mutex<Option<String>>,
     /// It refuses to log out.
     keeps: AtomicBool,
+    /// The connection ends before it answers a login.
+    cuts: AtomicBool,
     /// It does not say who logged in by the browser.
     silent: AtomicBool,
     /// It does not say as which device.
@@ -66,6 +68,8 @@ struct Does {
     slow: AtomicBool,
     /// So does its next one about the account's own data.
     ponders: AtomicBool,
+    /// What ends with this is answered with a status and a code only.
+    fails: Mutex<Option<(&'static str, u16, &'static str)>>,
 }
 
 impl Does {
@@ -87,7 +91,14 @@ impl Does {
                 Reply::Json(session)
             }
         };
+        if let Some((path, status, code)) = *self.fails.lock().unwrap()
+            && request.path.ends_with(path)
+        {
+            let body = json!({ "errcode": code, "error": "" });
+            return Some(Reply::Status(status, body.to_string()));
+        }
         match request.path.as_str() {
+            LOGIN | TOKEN if on(&self.cuts) => Some(Reply::Cut),
             LOGIN => {
                 let asked: serde_json::Value = serde_json::from_str(&request.body).unwrap();
                 let device = *self.device.lock().unwrap();
@@ -146,7 +157,10 @@ async fn server() -> (fake::Server, Arc<Does>) {
 const KINDS: [ReauthKind; 2] = [ReauthKind::Password, ReauthKind::Browser];
 
 fn login(kind: ReauthKind, server: &fake::Server) -> MatrixCmd {
-    let homeserver = server.url.clone();
+    login_at(kind, server.url.clone())
+}
+
+fn login_at(kind: ReauthKind, homeserver: String) -> MatrixCmd {
     match kind {
         ReauthKind::Password => MatrixCmd::LoginPassword {
             homeserver,
@@ -551,6 +565,91 @@ async fn a_browser_login_nobody_confirms_is_logged_out_unless_it_may_be_the_old_
         "{said}"
     );
     remove(&paths);
+}
+
+/// "Login was refused" sent people looking for a typing mistake in the password, and what the
+/// library said of the request told them nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_without_a_network_says_that_the_server_could_not_be_reached() {
+    for kind in KINDS {
+        let (server, does) = server().await;
+        let (paths, waits) = profile("no-network", kind, &server, &does).await;
+        let url = server.url.clone();
+        // It goes while the login is under way, and is not there at all.
+        does.cuts.store(true, Ordering::SeqCst);
+        let during = "could not log in: the server could not be reached".to_owned();
+        let before = format!("could not log in at {url:?}: the server could not be reached");
+        let mut server = Some(server);
+        for expected in [during, before] {
+            for (waits, command) in [
+                (Some(waits.clone()), again(kind)),
+                (None, login_at(kind, url.clone())),
+            ] {
+                let Err(said) = ends(&paths, waits, command).await else {
+                    panic!("nobody was there to log in at");
+                };
+                // (A saved session has the address with a slash at its end.)
+                assert_eq!(said.replace("/\"", "\""), expected, "{kind:?}");
+            }
+            drop(server.take());
+        }
+        remove(&paths);
+    }
+}
+
+/// A server that was starting again, or had too much to do, was said to have refused the login, or to
+/// know none by the browser: people looked for a mistake of their own, or for another way in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_is_refused_or_not_offered_only_where_the_server_says_so() {
+    const WHERE: &str = "/auth_metadata";
+    const BUSY: &str = "could not log in: the server has a problem; try again later";
+    const SLOWER: &str = "could not log in: the server asks to slow down; try again in a moment";
+    const LATE: &str = "could not log in: it took too long";
+    const NOT_OFFERED: &str = "this homeserver does not offer browser login; use a password";
+    let mut wrong = Vec::new();
+    for (kind, path, status, code, expected) in [
+        (ReauthKind::Password, LOGIN, 503, "M_UNKNOWN", BUSY),
+        (ReauthKind::Password, LOGIN, 429, "M_LIMIT_EXCEEDED", SLOWER),
+        (ReauthKind::Password, LOGIN, 408, "M_UNKNOWN", LATE),
+        (
+            ReauthKind::Password,
+            LOGIN,
+            403,
+            "M_FORBIDDEN",
+            "login was refused: not allowed",
+        ),
+        (
+            ReauthKind::Password,
+            LOGIN,
+            400,
+            "M_UNKNOWN",
+            "login was refused: the server refused",
+        ),
+        (ReauthKind::Browser, WHERE, 503, "M_UNKNOWN", BUSY),
+        (ReauthKind::Browser, WHERE, 429, "M_LIMIT_EXCEEDED", SLOWER),
+        (ReauthKind::Browser, WHERE, 408, "M_UNKNOWN", LATE),
+        (
+            ReauthKind::Browser,
+            WHERE,
+            404,
+            "M_UNRECOGNIZED",
+            NOT_OFFERED,
+        ),
+        // One that does not know the address says so in its own way.
+        (ReauthKind::Browser, WHERE, 404, "M_NOT_FOUND", NOT_OFFERED),
+    ] {
+        let (server, does) = server().await;
+        *does.fails.lock().unwrap() = Some((path, status, code));
+        let paths = temp_paths("says-no");
+        let Err(said) = ends(&paths, None, login(kind, &server)).await else {
+            panic!("the server answered {status}");
+        };
+        if said != expected {
+            wrong.push(format!("{kind:?}, {status} {code}: {said}"));
+        }
+        remove(&paths);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

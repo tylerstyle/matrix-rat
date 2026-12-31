@@ -91,8 +91,11 @@ async fn run_oauth_login(
     saving: &Saving,
 ) -> Result<()> {
     client.oauth().server_metadata().await.map_err(|err| {
-        let not_offered = "this homeserver does not offer browser login; use a password";
-        at.failed(&err, not_offered.to_owned())
+        // Only the server itself can say that it has no such login.
+        if !err.is_not_supported() && !crate::logsafe::kind(&err).is_refusal() {
+            return at.not_taken(&err);
+        }
+        anyhow!("this homeserver does not offer browser login; use a password")
     })?;
 
     let (redirect_uri, redirect) = LocalServerBuilder::new()
@@ -114,10 +117,7 @@ async fn run_oauth_login(
     {
         builder = builder.user_id_hint(&uid);
     }
-    let authorization = builder
-        .build()
-        .await
-        .map_err(|err| at.failed(&err, format!("could not start browser login: {err}")))?;
+    let authorization = builder.build().await.map_err(|err| at.not_taken(&err))?;
     // A homeserver on plain http may have its login page there as well.
     let plain_http = client.homeserver().scheme() == "http";
     let page = crate::matrix::grant::approval_address(&authorization.url, plain_http)
@@ -147,7 +147,7 @@ async fn run_oauth_login(
     saving
         .see(finishing, undo)
         .await
-        .map_err(|err| at.failed(&err, format!("login was refused: {err}")))?;
+        .map_err(|err| at.not_taken(&err))?;
     let Some(target) = reauth else {
         if got_another_device(client, named.get().map(String::as_str)) {
             bail!(NOT_THE_DEVICE)

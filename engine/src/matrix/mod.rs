@@ -30,7 +30,7 @@
 //!   the write fence in `fence.rs`; what is left of a session that ended in `ended.rs` and
 //!   `waited.rs`.
 //! - **The connection:** `sync_start_stop.rs`, `sync_retry.rs`, `sync_state.rs`, `requests.rs`,
-//!   `sdk_error.rs`.
+//!   `sdk_error.rs`; `reason.rs` says to the user why something failed, whatever it was.
 //! - **The list of rooms:** `room_list.rs`, `room_list_previews.rs`, `room_queue.rs`, `names.rs`,
 //!   `latest.rs`, `first_room.rs`, `left.rs`, `still_joined.rs`, `invited.rs`, `spaces.rs`.
 //! - **What is in a room:** `rooms.rs` keeps the timelines and does what is done in them,
@@ -125,6 +125,7 @@ mod previews;
 mod protocol;
 mod push;
 mod qr_login;
+mod reason;
 mod receipts;
 mod recovery;
 mod refused_token;

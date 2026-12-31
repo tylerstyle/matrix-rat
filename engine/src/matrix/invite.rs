@@ -48,8 +48,9 @@ use past::given;
 use watching::{Watched, watched};
 
 use super::direct::Door;
-use super::manage::{explain, failed, room};
+use super::manage::{failed, room};
 use super::on_server::{self, NoState};
+use super::reason::explain;
 use crate::rt;
 
 pub use doubts::Doubt;

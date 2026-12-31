@@ -135,6 +135,9 @@ impl SavedAuth {
     }
 }
 
+/// What was read is not what was written there.
+const DAMAGED: &str = "the file is damaged";
+
 /// The session file, as the place of the passphrase where it is not in the keyring:
 /// each read and write is a step on the blocking threads.
 pub(super) struct DiskSessionFile(pub(super) PathBuf);
@@ -144,7 +147,7 @@ impl PassphraseFileStore for DiskSessionFile {
         let path = self.0.clone();
         on_disk(move |_| {
             let json = std::fs::read(&path).map_err(|err| err.to_string())?;
-            let saved: Saved = serde_json::from_slice(&json).map_err(|err| err.to_string())?;
+            let saved: Saved = serde_json::from_slice(&json).map_err(|_| DAMAGED.to_owned())?;
             Ok(saved.passphrase)
         })
         .await
@@ -157,7 +160,7 @@ impl PassphraseFileStore for DiskSessionFile {
         let (path, passphrase) = (self.0.clone(), passphrase.map(str::to_owned));
         on_disk(move |disk| {
             let json = std::fs::read(&path).map_err(|err| err.to_string())?;
-            let mut saved: Saved = serde_json::from_slice(&json).map_err(|err| err.to_string())?;
+            let mut saved: Saved = serde_json::from_slice(&json).map_err(|_| DAMAGED.to_owned())?;
             saved.passphrase = passphrase;
             write_saved(disk, &path, &saved).map_err(|err| err.to_string())
         })

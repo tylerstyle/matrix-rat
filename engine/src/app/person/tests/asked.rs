@@ -596,6 +596,7 @@ fn a_question_in_room_info_ends_where_the_permissions_are_not_known() {
         }],
         more: false,
         can_edit: true,
+        names_error: None,
     });
     for (row, step, stays) in [
         (InfoRow::Child(0), Click::ChildRemove, false),

@@ -22,6 +22,7 @@ use super::between_sessions::{
 };
 use super::ended::Ended;
 use super::keep_tokens::TokenWrites;
+use super::reason::explain_any;
 use super::terminal_or_browser::{
     before_logout, close_held_index_for_good, end_session, end_session_for_good,
     is_browser_panic_abandoned_any, keep_note_over_reload, wait_panic_abandon,
@@ -115,7 +116,7 @@ impl Worker {
                 let weak_client = active.client.downgrade();
                 tracing::error!(why = %crate::logsafe::kind_any(&err), "session failed");
                 self.emit(MatrixEvent::SessionRestarting);
-                self.emit(MatrixEvent::Error(format!("{err:#}")));
+                self.emit(MatrixEvent::Error(explain_any(&err)));
                 // Keep the session on disk: this may be a temporary problem.
                 // Try again shortly, unless told to stop or log out first (`A4-4`). The
                 // session is closed once that is known, and always before its stores are

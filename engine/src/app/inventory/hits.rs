@@ -131,6 +131,26 @@ pub(in crate::app) fn popup_hits_slice(
     &entries[..end]
 }
 
+/// The words in the window that is open on the drawn screen, one after the other however they are
+/// broken into lines.
+#[cfg(test)]
+pub(crate) fn words_in_the_window(app: &App, terminal: &Terminal<TestBackend>) -> String {
+    let buffer = terminal.backend().buffer();
+    let hits = popup_hits_slice(app.hits.entries(), buffer.area.width, buffer.area.height);
+    let window = hits.iter().rfind(|(_, hit)| *hit == HitId::Overlay);
+    let frame = window.expect("a window is open").0;
+    let mut text = String::new();
+    for row in frame.rows() {
+        text.extend(row.columns().map(|cell| buffer[(cell.x, cell.y)].symbol()));
+        text.push(' ');
+    }
+    let words = text.split(|it: char| it.is_whitespace() || "│▲▼↕".contains(it));
+    words
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 fn sweep_popup_geometry_issues(
     fixture: &Fixture,

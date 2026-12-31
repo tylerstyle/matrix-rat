@@ -27,6 +27,7 @@ use url::Url;
 
 use super::auth::renews;
 use super::between_sessions::{NOT_CONNECTED, refuse_send};
+use super::reason::explain_any;
 use super::{Left, MatrixCmd, MatrixEvent, MatrixEventTx, WorkerOptions, wait_panic_abandon};
 use crate::locks::lock_or_recover;
 use crate::logsafe::Why;
@@ -213,7 +214,7 @@ impl Saving {
 
     /// What the login screen says of the login that failed with `err`.
     pub(super) fn words(&self, err: &anyhow::Error) -> String {
-        let why = format!("{err:#}");
+        let why = explain_any(err);
         match &*lock_or_recover(&self.not_kept) {
             None => why,
             Some(not_kept) => {

@@ -15,7 +15,7 @@ use super::view::InView;
 use crate::app::App;
 use crate::images::{EMOTE_CELLS, ImageStore, Slot};
 use crate::model::{Message, MsgKind, SendState};
-use crate::text::{truncate, width};
+use crate::text::{truncate, width, wrap};
 use crate::theme::Role;
 use crate::ui::hit::HitId;
 use crate::ui::{image, jumbo};
@@ -47,19 +47,24 @@ pub(super) fn picture_rows<'m>(
             }));
         }
         Slot::Failed(reason) if message.file.is_none() => {
-            let text = truncate(&format!("🖼  {} — {reason}", image.name), lay.body_width);
-            let end = start + width(&text) as u16;
-            rows.push(Row {
-                // Clicking tries again, through the viewer.
-                hits: vec![(start, end, HitId::Image(i))],
-                ..Row::plain(
-                    Line::from(vec![
-                        Span::raw(INDENT),
-                        Span::styled(text, lay.theme.style(Role::Muted)),
-                    ]),
-                    Some(i),
-                )
-            });
+            rows.extend(
+                missing(&image.name, reason, lay.body_width)
+                    .into_iter()
+                    .map(|text| {
+                        let end = start + width(&text) as u16;
+                        Row {
+                            // Clicking tries again, through the viewer.
+                            hits: vec![(start, end, HitId::Image(i))],
+                            ..Row::plain(
+                                Line::from(vec![
+                                    Span::raw(INDENT),
+                                    Span::styled(text, lay.theme.style(Role::Muted)),
+                                ]),
+                                Some(i),
+                            )
+                        }
+                    }),
+            );
         }
         Slot::Failed(_) | Slot::Off => {}
     }
@@ -71,6 +76,25 @@ pub(super) fn picture_rows<'m>(
         .as_deref()
         .filter(|caption| !caption.is_empty())
 }
+
+/// What stands for the picture `name`, which is not shown for this `reason`: in one line, `max`
+/// columns wide, where the end of a long name gives way to it. The reason is always there whole: where
+/// it leaves less than [`NAME_AT_LEAST`] of the name, it has lines of its own below it.
+fn missing(name: &str, reason: &str, max: usize) -> Vec<String> {
+    const SIGN: &str = "🖼  ";
+    let rest = format!(" — {reason}");
+    if let Some(left) = max.checked_sub(width(SIGN) + width(&rest))
+        && left >= NAME_AT_LEAST.min(width(name))
+    {
+        return vec![format!("{SIGN}{}{rest}", truncate(name, left))];
+    }
+    let mut lines = vec![truncate(&format!("{SIGN}{name}"), max)];
+    lines.extend(wrap(reason, max));
+    lines
+}
+
+/// So much of a long name is worth showing beside the reason.
+const NAME_AT_LEAST: usize = 8;
 
 /// The rows of a message drawn big: blank, as wide as the emoji of `block`, which are
 /// drawn over them at the end of the frame (see [`jumbo`]). What is shown after a

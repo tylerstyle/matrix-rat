@@ -23,7 +23,7 @@ use crate::app::question::About;
 use crate::manage::member_role_display;
 use crate::matrix::UserVerifyStatus;
 use crate::people::{OwnProfilePopup, UserInfoCtx, UserInfoPopup, UserInfoRow};
-use crate::scroll::{Drawn, was_in_sight};
+use crate::scroll::{Drawn, was_in_sight, with_the_rest};
 use crate::text::{sanitize_line, truncate, width};
 use crate::theme::{Role, Theme};
 
@@ -271,12 +271,17 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         words
     } else {
         if reveal && let Some(line) = selected_line {
+            // (A question needs the room itself.)
+            let mut below = entries[line + 1..].iter();
+            let more_rows =
+                app.question().is_some() || below.any(|entry| matches!(entry, Entry::Row(..)));
+            let shown_to = with_the_rest(line, more_rows, entries.len());
             if info.selected == 0 && line < page {
                 info.scroll = 0;
             } else if line < info.scroll + 1 {
                 info.scroll = line.saturating_sub(usize::from(page > 1));
-            } else if line >= info.scroll + page {
-                info.scroll = line + 1 - page;
+            } else if shown_to >= info.scroll + page {
+                info.scroll = (shown_to + 1 - page).min(line);
             }
         }
         info.scroll = info.scroll.min(entries.len().saturating_sub(page));

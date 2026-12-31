@@ -18,6 +18,7 @@ use crate::matrix::keyring::{
     KeyringBackend, ResolvePassphraseError, SecretServiceKeyring, SecretStoreMode,
     resolve_passphrase,
 };
+use crate::matrix::reason::{explain, explain_any};
 use crate::matrix::saving::Saving;
 use crate::paths::Paths;
 
@@ -228,7 +229,10 @@ async fn restore_with_slot<K: KeyringBackend>(
         Err(err) => {
             return RestoreOutcome::Blocked(Blocked::new(
                 Hold::Unreadable,
-                format!("Could not open local encrypted store: {err:#}"),
+                format!(
+                    "Could not open local encrypted store: {}",
+                    explain_any(&err)
+                ),
             ));
         }
     };
@@ -244,7 +248,10 @@ async fn restore_with_slot<K: KeyringBackend>(
         let_go(client, paths).await;
         return RestoreOutcome::Blocked(Blocked::new(
             Hold::Unreadable,
-            format!("Could not restore your session: {err:#}. Your local store was kept intact."),
+            format!(
+                "Could not restore your session: {}. Your local store was kept intact.",
+                explain(&err)
+            ),
         ));
     }
     crate::matrix::search::prune_stale_search_indexes(&client, &paths.search_dir()).await;
