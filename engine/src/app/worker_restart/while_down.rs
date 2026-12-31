@@ -663,7 +663,8 @@ fn every_notice_says_that_there_is_no_connection_in_the_same_words() {
     use crate::matrix::MatrixEvent;
 
     assert_eq!(NOT_CONNECTED.strip_suffix('.'), Some(NOT_CONNECTED_NOTICE));
-    let wants: [(&str, fn(&mut App)); 6] = [
+    type Wants = (&'static str, fn(&mut App));
+    let wants: [Wants; 6] = [
         ("sessions", App::open_sessions),
         ("verify", |app| app.perform(Action::StartVerification)),
         ("archive", |app| app.perform(Action::ArchiveRoom)),
