@@ -5,7 +5,7 @@ use crate::input::{
     InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crate::matrix::{MatrixCmd, MatrixEvent};
-use crate::model::{ChangesWaiting, SendState};
+use crate::model::{ChangesWaiting, Reaction, SendState};
 use crate::ui::hit::HitId;
 
 const THREAD: &str = "$root:example.org";
@@ -224,6 +224,77 @@ fn changes_that_wait_are_counted_too() {
     changed.push(ours("1", true));
     seat.say(changed);
     assert_eq!(says(&seat), "3 wait: no connection");
+}
+
+/// After a first try the chat says of it that it was not sent, and is tried again. So it still waits.
+#[test]
+fn what_is_tried_again_by_itself_is_counted_like_what_waits() {
+    let reaction = |failed: bool| Reaction {
+        key: "👍".to_owned(),
+        count: 1,
+        own: true,
+        failed,
+    };
+    let why = || Some("the server could not be reached · trying again".to_owned());
+    let text = |again: bool| {
+        let mut message = ours("1", false);
+        (message.state, message.send_error) = (SendState::Failed, why());
+        message.tried_again.message = again;
+        message
+    };
+    let edit = |again: bool| {
+        let mut message = samples::messages()[0].clone();
+        message.edit_error = why();
+        message.tried_again.changes.edit = again;
+        message
+    };
+    let deletion = |again: bool| {
+        let mut message = samples::messages()[0].clone();
+        message.delete_error = why();
+        message.tried_again.changes.deletion = again;
+        message
+    };
+    let reacts = |again: bool| {
+        let mut message = samples::messages()[0].clone();
+        message.reactions = vec![reaction(true)];
+        message.reaction_error = why();
+        message.tried_again.changes.reaction = again;
+        message
+    };
+    // One of two reactions has failed, and the other waits behind it: that is said once at the message.
+    let both = |again: bool| {
+        let mut message = reacts(again);
+        message.reactions.push(reaction(false));
+        message.waits.reaction = again;
+        message
+    };
+    let all: [(&dyn Fn(bool) -> Message, &str); 5] = [
+        (&text, "1 message waits"),
+        (&edit, "1 change waits"),
+        (&deletion, "1 change waits"),
+        (&reacts, "1 change waits"),
+        (&both, "1 change waits"),
+    ];
+    for (held_up, step) in [
+        (HeldUp::NoConnection, "no connection"),
+        (HeldUp::TriesAgain, "trying again soon"),
+    ] {
+        for (failed, alone) in all {
+            let mut seat = Seat::waits((80, 24), 0);
+            seat.is_held_up(Some(held_up.clone()));
+            seat.say(vec![failed(true)]);
+            assert_eq!(seat.says().unwrap().0, format!("{alone}: {step}"));
+            let behind = ours("2", true);
+            seat.say(vec![failed(true), behind.clone()]);
+            let two = seat.says().unwrap().1;
+            assert!(two.starts_with("2 wait: "), "{alone}: {two}");
+            // What was refused for good does not wait: the user decides about it.
+            seat.say(vec![failed(false)]);
+            assert_eq!(seat.says(), None, "{alone}");
+            seat.say(vec![failed(false), behind]);
+            assert_eq!(seat.says().unwrap().0, format!("1 message waits: {step}"));
+        }
+    }
 }
 
 /// What is shown is marked there. The box says nothing of it before something waits for it.

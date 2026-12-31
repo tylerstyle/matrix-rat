@@ -99,10 +99,6 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
     let addressable = on_server || !facts.connected;
     let sent = message.state == SendState::Sent;
     let deleted = message.kind == MsgKind::Redacted;
-    let readable = matches!(
-        message.kind,
-        MsgKind::Text | MsgKind::Emote | MsgKind::Notice
-    );
     let mut items = Vec::new();
 
     // A change of ours to a message on the server that could not be sent.
@@ -140,7 +136,7 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
     if can_react(message, facts.connected) {
         items.push(Item::action(keys, "React…", Timeline, Action::React));
     }
-    if sent && addressable && readable && message.editable() {
+    if message.editable() {
         items.push(Item::action(keys, "Edit", Timeline, Action::Edit));
     }
     if let Some(poll) = &message.poll
@@ -333,6 +329,7 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
             FailedChange::Edit => "Discard edit",
             FailedChange::Deletion => "Keep the message",
             FailedChange::Reaction => "Remove the reaction",
+            FailedChange::Vote => "Discard vote",
             FailedChange::Several => "Discard what was not sent",
         };
         items.push(Item::action(keys, label, Timeline, Action::Delete));

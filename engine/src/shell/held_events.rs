@@ -119,6 +119,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::EditNoted(_)
         | MatrixEvent::EditNotSent { .. }
         | MatrixEvent::EditUnsure(_)
+        | MatrixEvent::NotDeleted(_)
         | MatrixEvent::MessageWent { .. }
         | MatrixEvent::MessagesFound(_)
         | MatrixEvent::FilesUnsure { .. }

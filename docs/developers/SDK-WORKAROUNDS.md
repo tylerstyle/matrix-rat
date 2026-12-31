@@ -51,6 +51,7 @@ Send nothing to `matrix-rust-sdk` that an AI wrote ([DECISIONS.md](DECISIONS.md#
 | File | Without it | Can go when |
 |---|---|---|
 | `late_members.rs` | Somebody who has just joined cannot read what is written next, on a server that tells of them in the timeline only. | the SDK takes member changes from the timeline |
+| `late_members/since_encrypted.rs`, `late_members/on_its_way.rs` | On such a server, when a room becomes encrypted, its messages are encrypted for whoever was in it when its list of members was fetched last. | the same |
 | `late_devices.rs` | What waited during an outage goes out before new devices are known, and these can never read it. | the SDK asks after an outage by itself, with a time limit |
 | `direct/members.rs` | A page of the browser app that was frozen writes a list of members into its stores that it had asked for before. Where it may not write any more, `web/db_gate.js` refuses that, and a page that is still the owner has to load again. (How the two go together: `matrix/fence.rs`.) | the SDK's stores know a write fence |
 | `direct/identities.rs` | The same for who somebody is and which devices they have. | the same |
@@ -87,6 +88,7 @@ Send nothing to `matrix-rust-sdk` that an AI wrote ([DECISIONS.md](DECISIONS.md#
 | `refused_token.rs` | A message that was refused because the session was over blocks its room after the next login. | the SDK takes the mark off after any login |
 | `rooms/as_written.rs` | In a room that is opened anew, texts that wait stand above the photos that were sent before them. | the SDK lists both in one order |
 | `rooms/noted.rs` | A change of a message that is just being sent waits beside the queue. The SDK makes the edit once the message has arrived. If it has not got the message in its cache then, it asks the server, and if that gives nothing it drops the change with a line in its log. | the SDK keeps the change, or tells of it |
+| `rooms/refused.rs`, `held_up/refused.rs`, `convert/unsent_edit.rs` | The server refuses an edit of a message that was just being sent, a reaction to one (if a sync brings the message before the answer to the request), or a vote. The timeline does not know it, so there is no mark, the chat shows the old text, nothing can be tried again or thrown away, and all that is sent in the room later waits behind it. | the timeline tells of all that was refused, and of votes too |
 | `rooms/polls.rs` | A poll is ended by the time of this computer's clock, and votes are missing or too many. | the SDK takes the server's time |
 
 ## Streams, wakers and errors

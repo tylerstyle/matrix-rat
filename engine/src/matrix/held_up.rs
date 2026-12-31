@@ -10,18 +10,19 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use matrix_sdk::Client;
-use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId};
-use matrix_sdk_base::store::{
-    DependentQueuedRequest, DependentQueuedRequestKind, QueuedRequest, QueuedRequestKind,
-};
-use serde::Deserialize;
+use matrix_sdk::ruma::{EventId, OwnedRoomId, RoomId};
 
+use self::refused::Refused;
+#[cfg(test)]
+pub(super) use self::refused::UnsentEdit;
+pub(super) use self::refused::{Kind, RefusedChange, RefusedChanges, RefusedHere, change_in};
 use super::outbox::{Outbox, Why, WhyNow};
 use super::{MatrixEvent, MatrixEventTx};
 use crate::model::ItemRef;
-use crate::{logsafe, rt};
+use crate::rt;
+
+mod refused;
 
 /// After this long it is looked up once more what was refused, if the store did not say it.
 const AGAIN: Duration = Duration::from_secs(5);
@@ -74,8 +75,14 @@ impl std::fmt::Debug for NotSent {
     }
 }
 
-/// Tells the app of each room why nothing goes out of it, for as long as it is let.
-pub(super) async fn tells(client: Client, outbox: Outbox, events: MatrixEventTx) {
+/// Tells the app of each room why nothing goes out of it, and the `chats` which changes were refused there,
+/// for as long as it is let.
+pub(super) async fn tells(
+    client: Client,
+    outbox: Outbox,
+    events: MatrixEventTx,
+    chats: RefusedChanges,
+) {
     let mut reasons = outbox.all_reasons();
     let mut told: BTreeMap<OwnedRoomId, (WhyNow, HeldUp)> = BTreeMap::new();
     let tell = |room: &OwnedRoomId, held_up| {
@@ -90,6 +97,7 @@ pub(super) async fn tells(client: Client, outbox: Outbox, events: MatrixEventTx)
             let still = now.contains_key(room);
             if !still {
                 tell(room, None);
+                chats.tell(room, Vec::new());
             }
             still
         });
@@ -101,12 +109,26 @@ pub(super) async fn tells(client: Client, outbox: Outbox, events: MatrixEventTx)
             if before.is_some_and(is_known) {
                 continue;
             }
+            // (Behind something refused it is always `Earlier`, also without a connection.)
+            let mut refused = Some(Vec::new());
             let held_up = match reason.why {
                 Why::NoConnection => HeldUp::NoConnection,
                 Why::Again { .. } => HeldUp::TriesAgain,
                 Why::Checking => HeldUp::Checking,
-                Why::Earlier => HeldUp::NotSent(first_refused(&client, &room).await),
+                Why::Earlier => {
+                    refused = refused::refused_in(&client, &room).await;
+                    let known = refused.as_deref().unwrap_or_default();
+                    HeldUp::NotSent(place_of(&client, &room, known).await)
+                }
             };
+            // (If the store could not be read, what the chats know stays until it can.)
+            if let Some(refused) = refused {
+                let changes = refused.into_iter().filter_map(|one| match one {
+                    Refused::Change(change) => Some(change),
+                    Refused::Message { .. } => None,
+                });
+                chats.tell(&room, changes.collect());
+            }
             if before.is_none_or(|(_, was)| *was != held_up) {
                 tell(&room, Some(held_up.clone()));
             }
@@ -120,93 +142,18 @@ pub(super) async fn tells(client: Client, outbox: Outbox, events: MatrixEventTx)
     }
 }
 
-/// The first in the send queue of `room` that was refused: nothing goes out before the user has
-/// decided about it.
-async fn first_refused(client: &Client, room: &RoomId) -> Option<NotSent> {
-    let store = client.state_store();
-    let could_not_look = |err: &matrix_sdk::StoreError| {
-        tracing::warn!(why = %logsafe::kind(err), "could not look up what was not sent");
-    };
-    let queue = store.load_send_queue_requests(room).await;
-    let queue = queue.inspect_err(could_not_look).ok()?;
-    let refused = queue.into_iter().find(QueuedRequest::is_wedged)?;
-    let (relation, item) = match refused.kind {
-        QueuedRequestKind::Event {
-            content,
-            extra_content,
-        } => {
-            let beside = extra_content.and_then(|beside| {
-                let relation = beside.get("m.relates_to")?;
-                serde_json::from_value(relation.clone()).ok()
-            });
-            let relation = beside.or_else(|| relation_of(content.raw().0));
-            (relation, refused.transaction_id)
-        }
-        // (The thread of a file stands with its message, which waits for the upload.)
-        QueuedRequestKind::MediaUpload { related_to, .. } => {
-            let noted = store.load_dependent_queued_requests(room).await;
-            let noted = noted.inspect_err(could_not_look).unwrap_or_default();
-            (relation_of_file(noted, &related_to), related_to)
-        }
-        QueuedRequestKind::Redaction { redacts, .. } => {
-            return Some(change_of(client, room, redacts).await);
-        }
-    };
-    Some(match relation {
-        Some(Relation {
-            rel_type: Some(kind),
-            event_id: Some(event),
-        }) => match kind.as_str() {
-            "m.thread" => NotSent {
-                thread: Some(event.to_string()),
-                item: ItemRef::Transaction(item.to_string()),
-            },
-            // It is an edit, a reaction or a vote.
-            _ => change_of(client, room, event).await,
+/// The first of what was `refused` in `room`: nothing goes out before the user has decided about it.
+async fn place_of(client: &Client, room: &RoomId, refused: &[Refused]) -> Option<NotSent> {
+    Some(match refused.first()? {
+        Refused::Message { number, thread } => NotSent {
+            thread: thread.as_ref().map(ToString::to_string),
+            item: ItemRef::Transaction(number.to_string()),
         },
-        Some(_) | None => NotSent {
-            thread: None,
-            item: ItemRef::Transaction(item.to_string()),
+        Refused::Change(RefusedChange { event, .. }) => NotSent {
+            thread: thread_of(client, room, event).await,
+            item: ItemRef::Event(event.to_string()),
         },
     })
-}
-
-/// What a message says of the one it belongs to.
-#[derive(Deserialize)]
-struct Relation {
-    rel_type: Option<String>,
-    event_id: Option<OwnedEventId>,
-}
-
-fn relation_of(content: &Raw<AnyMessageLikeEventContent>) -> Option<Relation> {
-    content.get_field("m.relates_to").ok()?
-}
-
-fn relation_of_file(
-    noted: Vec<DependentQueuedRequest>,
-    file: &OwnedTransactionId,
-) -> Option<Relation> {
-    noted.into_iter().find_map(|one| match one.kind {
-        DependentQueuedRequestKind::FinishUpload { extra_content, .. }
-            if *one.own_transaction_id == **file =>
-        {
-            let relation = extra_content?.get("m.relates_to")?.clone();
-            serde_json::from_value(relation).ok()
-        }
-        DependentQueuedRequestKind::FinishUpload { .. }
-        | DependentQueuedRequestKind::UploadFileOrThumbnail { .. }
-        | DependentQueuedRequestKind::EditEvent { .. }
-        | DependentQueuedRequestKind::RedactEventWithReason { .. }
-        | DependentQueuedRequestKind::ReactEvent { .. } => None,
-    })
-}
-
-/// A change of `event`, which was not sent.
-async fn change_of(client: &Client, room: &RoomId, event: OwnedEventId) -> NotSent {
-    NotSent {
-        thread: thread_of(client, room, &event).await,
-        item: ItemRef::Event(event.into()),
-    }
 }
 
 /// The thread that `event` is in, if that is known without asking the server.
@@ -214,15 +161,12 @@ async fn thread_of(client: &Client, room: &RoomId, event: &EventId) -> Option<St
     let (cache, _drop_handles) = client.event_cache()?.room(room).await.ok()?;
     let event = cache.find_event(event).await.ok()??;
     let content = event.raw().get_field::<Raw<_>>("content").ok()??;
-    let relation = relation_of(&content)?;
-    (relation.rel_type.as_deref() == Some("m.thread"))
-        .then_some(relation.event_id)?
-        .map(Into::into)
+    refused::relation_of(&content)?.thread().map(Into::into)
 }
 
 #[cfg(test)]
 mod tests {
-    use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+    use matrix_sdk::ruma::events::room::message::{ReplacementMetadata, RoomMessageEventContent};
     use matrix_sdk_base::store::{QueueWedgeError, SerializableEventContent};
 
     use super::*;
@@ -242,7 +186,8 @@ mod tests {
         let room: OwnedRoomId = ROOM.try_into().unwrap();
         session.hears(Input::Refused(room.clone()));
         let (tells, mut told) = matrix_event_channel();
-        let telling = rt::spawn(super::tells(client.clone(), session.outbox(), tells));
+        let telling = super::tells(client.clone(), session.outbox(), tells, Default::default());
+        let telling = rt::spawn(telling);
         let mut next = async || match told.recv().await.unwrap() {
             MatrixEvent::QueueWaits { held_up, .. } => held_up,
             other => panic!("{other:?}"),
@@ -265,5 +210,50 @@ mod tests {
         let found = rt::timeout(Duration::from_secs(60), next()).await;
         assert_eq!(found.unwrap(), Some(HeldUp::NotSent(Some(there))));
         telling.abort();
+    }
+
+    /// Something has happened in the room, and just then the store cannot be read: what the chats show of
+    /// the changes that were refused stays.
+    #[tokio::test]
+    async fn no_mark_goes_as_the_store_cannot_be_read() {
+        let folder = crate::matrix::test_folder("no-store");
+        let nowhere = Client::builder().homeserver_url("http://127.0.0.1:1");
+        let client = nowhere.sqlite_store(&folder, None).build().await.unwrap();
+        let room: OwnedRoomId = ROOM.try_into().unwrap();
+        let content = RoomMessageEventContent::text_plain("better");
+        let of = matrix_sdk::ruma::owned_event_id!("$e:localhost");
+        let edit = ReplacementMetadata::new(of, None);
+        let content = SerializableEventContent::new(&content.make_replacement(edit).into());
+        let store = client.state_store();
+        let now = matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now();
+        let content = content.unwrap().into();
+        let writes = store.save_send_queue_request(&room, "1".into(), now, content, 0);
+        writes.await.unwrap();
+        let wrong = QueueWedgeError::GenericApiError { msg: String::new() };
+        let marks = store.update_send_queue_request_status(&room, "1".into(), Some(wrong));
+        marks.await.unwrap();
+
+        let session = ByHand::quick();
+        session.comes_back();
+        session.hears(Input::Refused(room.clone()));
+        let (tells, mut told) = matrix_event_channel();
+        let chats = RefusedChanges::default();
+        let telling = super::tells(client.clone(), session.outbox(), tells, chats.clone());
+        let telling = rt::spawn(telling);
+        let mut next = async || match rt::timeout(Duration::from_secs(15), told.recv()).await {
+            Ok(Some(MatrixEvent::QueueWaits { held_up, .. })) => held_up,
+            _ => panic!("nothing is said"),
+        };
+        assert!(matches!(next().await, Some(HeldUp::NotSent(Some(_)))));
+        let mut here = chats.in_room(&room);
+        assert_eq!(here.now().len(), 1);
+
+        store.close().await.unwrap();
+        session.hears(Input::Changed(room.clone()));
+        assert_eq!(next().await, Some(HeldUp::NotSent(None)));
+        assert_eq!(here.now().len(), 1);
+        telling.abort();
+        drop(client);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

@@ -293,6 +293,20 @@ async fn a_change_in_a_room_that_was_left_was_not_dropped() {
     }
 }
 
+/// The user keeps a message that was to be deleted, and the app asks for the change of it once more.
+#[tokio::test(start_paused = true)]
+async fn a_change_is_waited_for_if_its_message_was_not_deleted_after_all() {
+    let mut seat = Seat::new().await;
+    seat.is_noted().await;
+    seat.went(MESSAGE, SENT);
+    seat.noted
+        .is_deleted(&ItemRef::Transaction(MESSAGE.to_owned()));
+    seat.watches(true);
+    seat.went(CHANGE, "$changed");
+    seat.is_gone().await;
+    assert_eq!(seat.says().await, Some(Said::Queued));
+}
+
 /// The user deletes a message while the change of it is just being written.
 #[tokio::test(start_paused = true)]
 async fn a_change_of_a_message_that_is_deleted_already_is_not_waited_for() {

@@ -1,3 +1,5 @@
+mod aside;
+
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
@@ -256,6 +258,22 @@ enum What {
     NotedAndNotSent,
 }
 
+impl What {
+    fn is_said(self, app: &mut App, send: u64) {
+        if matches!(self, Self::NotedAndQueued | Self::NotedAndNotSent) {
+            is_noted(app, send);
+        }
+        app.on_matrix(match self {
+            Self::Queued | Self::NotedAndQueued => MatrixEvent::EditQueued(send),
+            Self::NotSent | Self::NotedAndNotSent => MatrixEvent::EditNotSent {
+                send,
+                reason: REASON.to_owned(),
+            },
+            Self::Unsure => MatrixEvent::EditUnsure(send),
+        });
+    }
+}
+
 const ANSWERS: [What; 5] = [
     What::Queued,
     What::NotSent,
@@ -319,18 +337,7 @@ fn whatever_is_answered_and_when_the_last_change_of_a_message_counts() {
                     last_is_not_sent = false;
                 }
                 Step::Answers(n, what) => {
-                    let send = sent[n].0;
-                    if matches!(what, What::NotedAndQueued | What::NotedAndNotSent) {
-                        is_noted(&mut app, send);
-                    }
-                    app.on_matrix(match what {
-                        What::Queued | What::NotedAndQueued => MatrixEvent::EditQueued(send),
-                        What::NotSent | What::NotedAndNotSent => MatrixEvent::EditNotSent {
-                            send,
-                            reason: REASON.to_owned(),
-                        },
-                        What::Unsure => MatrixEvent::EditUnsure(send),
-                    });
+                    what.is_said(&mut app, sent[n].0);
                     let last = n + 1 == sent.len();
                     let is_queued = matches!(what, What::Queued | What::NotedAndQueued);
                     last_is_not_sent |= last && !is_queued;
@@ -395,7 +402,7 @@ fn a_noted_change_is_forgotten_once_it_does_not_count_any_more() {
             app.on_matrix(MatrixEvent::EditQueued(later));
         }),
         ("the message is deleted", |app, _, _| {
-            app.edits.forget(&ItemRef::Event("$e1".to_owned()));
+            app.edits.is_deleted(&ItemRef::Event("$e1".to_owned()));
         }),
         ("the room is left", |app, _, _| app.edits.forget_room("!a")),
     ];

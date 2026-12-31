@@ -258,12 +258,16 @@ fn failed_changes_are_tried_again_or_discarded() {
     let mut both = remote("4", "me", "Two things");
     both.edit_error = Some("not allowed in this room".into());
     both.reactions = reacted.reactions.clone();
-    app.on_matrix(timeline(&app, vec![edited, reacted, deleted, both]));
+    let mut voted = remote("5", "ann", "Where?");
+    voted.poll = Some(crate::model::PollInfo::default());
+    voted.vote_error = Some("not allowed in this room".into());
+    app.on_matrix(timeline(&app, vec![edited, reacted, deleted, both, voted]));
     // Someone else's message would ask for a reason here.
     app.rooms[app.active].power.can_redact_other = true;
     drain(&mut commands);
     app.on_event(key(KeyCode::Up));
     for (index, hint) in [
+        (4, "discard vote"),
         (3, "discard"),
         (2, "keep message"),
         (1, "remove reaction"),

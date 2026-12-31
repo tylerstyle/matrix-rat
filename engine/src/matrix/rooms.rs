@@ -44,6 +44,7 @@ mod message_content;
 pub(super) mod noted;
 mod older_messages;
 mod polls;
+mod refused;
 mod sending;
 pub(super) mod to_send;
 mod to_show;
@@ -316,6 +317,8 @@ pub struct Timelines {
     noted_watches: rt::JoinHandle<()>,
     /// Tells the app why nothing goes out of a room. `None` while nobody turns the send queues.
     held_up: Option<rt::JoinHandle<()>>,
+    /// The changes of messages that the server refused, as far as [`Self::held_up`] knows them.
+    refused: super::held_up::RefusedChanges,
     /// How far the user has read, for what is announced late.
     read_here: super::notify::ReadHere,
     /// Whoever turns the send queues.
@@ -356,6 +359,7 @@ impl Timelines {
             noted,
             noted_watches,
             held_up: None,
+            refused: Default::default(),
             big_uploads: super::big_upload::BigUploads::new(client.clone(), events.clone()),
             client,
             cache: VecDeque::new(),
@@ -427,6 +431,7 @@ impl Timelines {
         mut self,
         late_members: super::late_members::LateMembers,
     ) -> Self {
+        self.lanes.set_late_members(late_members.clone());
         self.late_members = late_members;
         self
     }
@@ -438,7 +443,12 @@ impl Timelines {
 
     pub(super) fn with_outbox(mut self, outbox: Outbox) -> Self {
         self.lanes.set_outbox(outbox.clone());
-        let tells = super::held_up::tells(self.client.clone(), outbox.clone(), self.events.clone());
+        let tells = super::held_up::tells(
+            self.client.clone(),
+            outbox.clone(),
+            self.events.clone(),
+            self.refused.clone(),
+        );
         if let Some(before) = self.held_up.replace(rt::spawn(tells)) {
             before.abort();
         }
@@ -641,6 +651,7 @@ impl Timelines {
         let (ctl_tx, ctl_rx) = unbounded_channel();
         self.forward_ctl = Some(ctl_tx);
         let reason = self.outbox.reason_in(room.room_id());
+        let refused = self.refused.in_room(room.room_id());
         self.forwarder = Some(rt::spawn(forward(
             room,
             timeline,
@@ -658,6 +669,7 @@ impl Timelines {
             self.left.clone(),
             self.ended_polls.subscribe(),
             reason,
+            refused,
             ctl_rx,
         )));
     }
@@ -974,6 +986,7 @@ impl Timelines {
         if is_joined(room, &self.left) && !room.are_members_synced() {
             while self.member_fetches.try_join_next().is_some() {}
             let (door, timeline) = (self.door.clone(), Arc::downgrade(timeline));
+            let late_members = self.late_members.clone();
             // Cut short, it leaves the senders waiting for their names: so it is done anew then,
             // unless the timeline is gone by that time.
             self.member_fetches.spawn(async move {
@@ -983,7 +996,10 @@ impl Timelines {
                             clippy::disallowed_methods,
                             reason = "given up at the write fence"
                         )]
-                        timeline.fetch_members().await;
+                        let fetching = timeline.fetch_members();
+                        late_members
+                            .while_a_list_comes(timeline.room(), fetching)
+                            .await;
                     }
                 };
                 door.anew_after_the_fence(load).await;

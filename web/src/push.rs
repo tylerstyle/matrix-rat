@@ -59,7 +59,7 @@ pub fn support(browser: &Browser<'_>) -> PushSupport {
 }
 
 /// iPhone, iPod or iPad, also an iPad that says it is a Mac.
-fn is_ios(user_agent: &str, touch_points: u32) -> bool {
+pub fn is_ios(user_agent: &str, touch_points: u32) -> bool {
     ["iPhone", "iPad", "iPod"]
         .iter()
         .any(|name| user_agent.contains(name))

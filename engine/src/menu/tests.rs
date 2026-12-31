@@ -423,6 +423,7 @@ fn unsent_messages_can_be_retried_or_discarded() {
         labels(&message_items(&failed, CONNECTED, &keys())),
         [
             "Try sending again",
+            "Edit",
             "Copy text",
             "Message details",
             "Discard"
@@ -432,14 +433,24 @@ fn unsent_messages_can_be_retried_or_discarded() {
     sending.state = SendState::Sending;
     assert_eq!(
         labels(&message_items(&sending, CONNECTED, &keys())),
-        ["Copy text", "Message details", "Discard"]
+        ["Edit", "Copy text", "Message details", "Discard"]
     );
     // Its file lost (a reload of the page): not tried again, only discarded.
     let mut lost = failed.clone();
     lost.send_lost = true;
+    lost.file = Some(crate::gallery::testing::attachment(
+        "a.txt",
+        crate::model::MediaKind::File,
+    ));
     assert_eq!(
         labels(&message_items(&lost, CONNECTED, &keys())),
-        ["Copy text", "Message details", "Discard"]
+        [
+            "Copy text",
+            "Open file",
+            "Download original",
+            "Message details",
+            "Discard"
+        ]
     );
 }
 
@@ -465,12 +476,16 @@ fn failed_changes_can_be_retried_or_discarded() {
     deleted.delete_error = Some(String::new());
     let mut reacted = text(false);
     reacted.reactions = vec![reaction(true)];
+    let mut voted = text(false);
+    voted.poll = Some(crate::model::PollInfo::default());
+    voted.vote_error = Some(String::new());
     let mut both = edited.clone();
     both.reactions = vec![reaction(true)];
     for (message, del) in [
         (&edited, "Discard edit"),
         (&deleted, "Keep the message"),
         (&reacted, "Remove the reaction"),
+        (&voted, "Discard vote"),
         (&both, "Discard what was not sent"),
     ] {
         let items = message_items(message, facts, &keys());

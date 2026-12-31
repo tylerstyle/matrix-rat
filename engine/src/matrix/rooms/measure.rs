@@ -461,6 +461,7 @@ impl Forward {
             &mut self.reuse,
             &mut self.requests,
             false,
+            &[],
         )
         .await
     }

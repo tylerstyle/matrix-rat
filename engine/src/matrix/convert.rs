@@ -19,6 +19,7 @@ mod polls;
 mod repeats;
 mod says;
 mod timeline;
+mod unsent_edit;
 
 use std::collections::HashSet;
 
@@ -52,6 +53,7 @@ pub(super) use timeline::Reuse;
 pub use timeline::convert;
 #[cfg(test)]
 pub(super) use timeline::convert_at;
+pub(super) use unsent_edit::lay_over;
 
 /// Why a message could not be decrypted, from the cause the SDK worked out: `None` for one
 /// that is not encrypted the way messages in rooms are.
@@ -243,6 +245,7 @@ pub(super) fn event_message(
                 super::upload::failure_reason(error),
                 *is_recoverable,
             ));
+            message.tried_again.message = *is_recoverable;
             message.send_lost = super::upload::file_gone(error);
         }
         _ => {}
@@ -258,6 +261,7 @@ pub(super) fn event_message(
             super::upload::failure_reason(error),
             *is_recoverable,
         ));
+        message.tried_again.changes.edit = *is_recoverable;
     }
     if let Some(EventSendState::SendingFailed {
         error,
@@ -268,6 +272,7 @@ pub(super) fn event_message(
             super::upload::failure_reason(error),
             *is_recoverable,
         ));
+        message.tried_again.changes.deletion = *is_recoverable;
     }
     // (Whether they wait for something else, or are gone in a moment, is not known here.)
     let on_its_way = |state| matches!(state, Some(&EventSendState::NotSentYet { .. }));
@@ -296,6 +301,7 @@ pub(super) fn event_message(
                     }) = ours
                     {
                         reaction.failed = true;
+                        message.tried_again.changes.reaction |= *is_recoverable;
                         message.reaction_error.get_or_insert_with(|| {
                             send_error(super::upload::failure_reason(error), *is_recoverable)
                         });

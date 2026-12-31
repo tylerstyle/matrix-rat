@@ -57,6 +57,22 @@ impl Door {
         Ok(())
     }
 
+    /// The user has just turned encryption on in `room`: what they write there next is for whoever is in
+    /// it now (`late_members::since_encrypted`). The server took it, though the store may not know of it
+    /// yet.
+    pub(in crate::matrix) async fn turned_encryption_on(&self, room: &Room) {
+        self.0.late_members.give_up_since_encrypted(room).await;
+    }
+
+    /// Does `work`, in the course of which the SDK may load the members of `room` by itself.
+    pub(in crate::matrix) fn while_a_list_comes<T>(
+        &self,
+        room: &Room,
+        work: impl Future<Output = T>,
+    ) -> impl Future<Output = T> {
+        self.0.late_members.while_a_list_comes(room, work)
+    }
+
     /// Has the store know who is in `room`: `members_no_sync` and `get_member_no_sync` tell it then.
     /// The server is only asked where the stored list is not whole, and gets `limit` to answer.
     pub(in crate::matrix) async fn load_members(
@@ -69,7 +85,8 @@ impl Door {
         }
         #[expect(clippy::disallowed_methods, reason = "given up at the write fence")]
         let loading = room.sync_members();
-        match self.send(limit, loading).await {
+        let loading = self.while_a_list_comes(room, self.send(limit, loading));
+        match loading.await {
             Ok(loaded) => loaded.map_err(Unsaid::Failed),
             Err(GivenUp::Fenced) => Err(Unsaid::Blocked(Blocked::Fenced)),
             Err(GivenUp::TimedOut) => Err(Unsaid::Late),

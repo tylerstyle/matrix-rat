@@ -658,8 +658,10 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
         edit_error,
         delete_error,
         reaction_error,
+        vote_error,
         waits,
         held,
+        tried_again,
         shield,
         mentions,
         read_by,
@@ -778,8 +780,10 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
     edit_error.hash(h);
     delete_error.hash(h);
     reaction_error.hash(h);
+    vote_error.hash(h);
     waits.hash(h);
     held.hash(h);
+    tried_again.hash(h);
     shield.map(|shield| discriminant(&shield)).hash(h);
     match mentions {
         None => 0u8.hash(h),

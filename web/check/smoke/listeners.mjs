@@ -13,7 +13,7 @@ window: resize
 visualViewport: resize scroll
 window: resize
 document: keydown paste
-#term: pointerdown pointermove pointerup pointercancel pointerleave
+#term: pointerdown pointermove pointerup pointercancel pointerleave mousedown
 window: pointerup pointercancel
 #term: touchend!
 document: gesturestart! gesturechange! gestureend! touchstart! touchmove!
@@ -90,6 +90,8 @@ const REFUSE = `(() => {
   };
 })();`;
 
+const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1";
+
 const WANTED = LISTENERS.trim().split("\n").flatMap((line) => {
   const [whose, kinds] = line.split(/: (?=[^:]*$)/);
   return kinds.split(" ").map((kind) => `${whose}: ${kind}`);
@@ -102,6 +104,12 @@ export async function listeners() {
   ok("every listener of the app is added once, with its options and in its order", at === undefined,
     at === undefined ? `${added.length}` : `number ${at + 1} is ${added[at] ?? "none"}, wanted ${WANTED[at] ?? "none"}; all: ${added.join(", ")}`);
 
+  // An iPhone could take the focus from the text field for it (listen/pointers.rs).
+  const onAnIphone = await listenersOfTheApp([WATCH], IPHONE);
+  ok("on an iPhone the grid does not listen for the mouse, and all else is the same",
+    onAnIphone.join() === added.filter((one) => one !== "#term: mousedown").join(),
+    `${onAnIphone.length} of ${added.length}`);
+
   const said = () => consoleLines.filter((line) => line.includes("matrix-rat: a listener could not be added: pointerover")).length;
   const before = said();
   const asked = await listenersOfTheApp([REFUSE, WATCH]);
@@ -110,9 +118,11 @@ export async function listeners() {
     `said ${said() - before} times, ${asked.length} of ${added.length} asked for`);
 }
 
-// What the app adds as it starts in the demo, with `scripts` run before its own.
-async function listenersOfTheApp(scripts) {
+// What the app adds as it starts in the demo, with `scripts` run before its own, in a browser that
+// says that it is `userAgent`.
+async function listenersOfTheApp(scripts, userAgent = null) {
   const page = await Page.open("listeners", null, 1280, 800);
+  if (userAgent) await page.cmd("Emulation.setUserAgentOverride", { userAgent });
   for (const source of scripts) await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source });
   await page.navigate(demoUrl);
   await page.waitText("Rooms");

@@ -5,7 +5,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 use crate::app::App;
-use crate::model::{ChangesWaiting, Message, MsgKind, Reaction};
+use crate::model::{ChangesWaiting, Message, MsgKind, PollInfo, Reaction};
 
 /// The demo's first room on a phone, with `message` in it and nothing else.
 fn shown(message: Message) -> String {
@@ -72,4 +72,19 @@ fn a_refused_reaction_says_why() {
     });
     assert!(screen.contains("✕ reaction not sent:"), "{screen}");
     assert!(screen.contains("this room"), "{screen}");
+}
+
+#[test]
+fn a_refused_vote_says_why() {
+    let screen = shown(Message {
+        body: "Where?".into(),
+        poll: Some(PollInfo {
+            question: "Where?".into(),
+            ..PollInfo::default()
+        }),
+        vote_error: Some("not allowed in this room".into()),
+        ..Message::default()
+    });
+    let why = "✕ vote not sent: not allowed in this";
+    assert!(screen.contains(why), "{screen}");
 }

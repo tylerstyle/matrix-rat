@@ -290,7 +290,7 @@ impl App {
                         .messages()
                         .iter()
                         .rfind(|message| message.editable())
-                        .is_some_and(Message::failed_any) =>
+                        .is_some_and(Message::failed_for_good) =>
                     {
                         self.perform(Action::SelectOlder)
                     }

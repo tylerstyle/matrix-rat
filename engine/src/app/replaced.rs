@@ -141,8 +141,9 @@ impl App {
     /// text to the message box there, where nobody would see it), a big upload there,
     /// running or failed (a failed one in a room no longer listed would be dropped, with
     /// no way to try it again), or a change of a message there, on its way, kept as it
-    /// was not sent, or one that the SDK may still drop. An old room stays listed until it is sent or discarded, so that
-    /// nothing is lost.
+    /// was not sent, or one that the SDK may still drop. An old room stays listed until it
+    /// is sent or discarded, so that nothing is lost. (A change of a message that the user
+    /// has deleted does not count, see `list_again_what_needs_it`.)
     pub(super) fn outgoing_for(&self, room_id: &str) -> bool {
         self.recording_in(room_id)
             || self.attach.outgoing_in(room_id)
@@ -207,6 +208,17 @@ impl App {
         {
             let last = self.replaced.last.clone();
             self.apply_rooms(last);
+        }
+    }
+
+    /// Something of the user's is on its way again in a room that left the list meanwhile, as a message
+    /// there is not deleted after all: the room is listed again.
+    pub(super) fn list_again_what_needs_it(&mut self) {
+        let mut hidden = self.replaced.hidden.iter();
+        if hidden.any(|id| self.outgoing_for(id)) {
+            let last = self.replaced.last.clone();
+            self.apply_rooms(last);
+            self.apply_pending_restored_drafts();
         }
     }
 

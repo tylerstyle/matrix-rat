@@ -366,8 +366,11 @@ pub(crate) fn refuse_command_during_restart(
             }
             CollectCmd::Cancel => {}
         },
-        MatrixCmd::Redact { .. }
-        | MatrixCmd::ToggleReaction { .. }
+        MatrixCmd::Redact { item, .. } => {
+            let _ = events.send(MatrixEvent::NotDeleted(item));
+            let _ = events.send(MatrixEvent::ActionFailed(RESTARTING.to_owned()));
+        }
+        MatrixCmd::ToggleReaction { .. }
         | MatrixCmd::Retry { .. }
         | MatrixCmd::Discard { .. }
         | MatrixCmd::Pin { .. }
