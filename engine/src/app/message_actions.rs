@@ -11,7 +11,7 @@ use crate::model::{Message, MsgKind, Reaction, SendState};
 
 impl App {
     /// Whether something of the selected message could not be sent: the message itself
-    /// (one of ours), or a change of ours to it (an edit, a deletion, a reaction).
+    /// (one of ours), or a change of ours to it (an edit, a deletion, a reaction, a vote).
     pub(crate) fn selected_failed(&self) -> bool {
         self.timeline
             .selected

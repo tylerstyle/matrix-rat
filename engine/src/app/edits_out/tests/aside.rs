@@ -130,6 +130,17 @@ fn what_is_answered_while_a_message_is_thought_to_be_deleted_counts() {
     assert!(tried > 300, "{tried}");
 }
 
+/// The changes that the worker is asked to look after, by their numbers.
+fn asked_for(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<String> {
+    let mut asked = Vec::new();
+    while let Ok(command) = commands.try_recv() {
+        if let MatrixCmd::WatchEdits(edits) = command {
+            asked.extend(edits.into_iter().map(|edit| edit.change));
+        }
+    }
+    asked
+}
+
 /// It is in the store, and nobody has looked after it meanwhile.
 #[test]
 fn a_change_that_is_only_noted_is_asked_for_when_its_message_is_there_again() {
@@ -137,19 +148,152 @@ fn a_change_that_is_only_noted_is_asked_for_when_its_message_is_there_again() {
     let send = changes(&mut app, &mut commands, ITS, "better");
     app.delete_message(ITS);
     is_noted(&mut app, send);
-    let asked = |commands: &mut UnboundedReceiver<MatrixCmd>| {
-        let mut asked = Vec::new();
-        while let Ok(command) = commands.try_recv() {
-            if let MatrixCmd::WatchEdits(edits) = command {
-                asked.extend(edits.into_iter().map(|edit| edit.change));
-            }
-        }
-        asked
-    };
-    assert!(asked(&mut commands).is_empty());
+    assert!(asked_for(&mut commands).is_empty());
     app.on_matrix(MatrixEvent::NotDeleted(item()));
-    assert_eq!(asked(&mut commands), [noted(send).change]);
+    assert_eq!(asked_for(&mut commands), [noted(send).change]);
     assert_eq!(all_here(&app), [("noted", "better".to_owned())]);
+}
+
+/// The others are watched as they were, and what is known of them would be lost if they were asked for
+/// once more.
+#[test]
+fn only_the_changes_that_are_back_are_asked_for() {
+    let (mut app, mut commands) = connected();
+    let other = changes(&mut app, &mut commands, 2, "another");
+    is_noted(&mut app, other);
+    let send = changes(&mut app, &mut commands, ITS, "better");
+    is_noted(&mut app, send);
+    app.delete_message(ITS);
+    assert!(asked_for(&mut commands).is_empty());
+    app.on_matrix(MatrixEvent::NotDeleted(item()));
+    assert_eq!(asked_for(&mut commands), [noted(send).change]);
+
+    // Nothing is back here.
+    app.on_matrix(MatrixEvent::NotDeleted(item()));
+    assert!(asked_for(&mut commands).is_empty());
+}
+
+/// The change was noted when the message was deleted, and got into the send queue after that. There it
+/// is refused, and the user throws it away: before it is known that the deletion fails, too, or after.
+#[test]
+fn a_change_that_the_user_threw_away_does_not_come_back_with_its_message() {
+    let sent = |commands: &mut UnboundedReceiver<MatrixCmd>| {
+        let mut sent = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            sent.push(match command {
+                MatrixCmd::Discard { .. } => "discard",
+                MatrixCmd::WatchEdits(_) => "look after a change",
+                _ => "something else",
+            });
+        }
+        sent
+    };
+    for deletion_failed in [true, false] {
+        let (mut app, mut commands) = connected();
+        let send = changes(&mut app, &mut commands, ITS, "better");
+        is_noted(&mut app, send);
+        app.delete_message(ITS);
+        let message = &mut app.rooms[0].messages[ITS];
+        message.kind = MsgKind::Redacted;
+        message.edit_error = Some("too large".to_owned());
+        if deletion_failed {
+            message.delete_error = Some("not allowed in this room".to_owned());
+        } else {
+            message.waits.deletion = true;
+        }
+        sent(&mut commands);
+        app.delete_message(ITS);
+        assert_eq!(sent(&mut commands), ["discard"], "{deletion_failed}");
+        if !deletion_failed {
+            let message = &mut app.rooms[0].messages[ITS];
+            message.edit_error = None;
+            message.waits.deletion = false;
+            message.delete_error = Some("not allowed in this room".to_owned());
+            app.delete_message(ITS);
+            assert_eq!(sent(&mut commands), ["discard"], "{deletion_failed}");
+        }
+        assert!(all_here(&app).is_empty(), "{deletion_failed}");
+        assert!(!app.edits.needs_room("!a"), "{deletion_failed}");
+    }
+}
+
+/// Of one that was not sent, the worker may still say something that it had said before. That changes
+/// nothing, whether the message is thought to be deleted or not.
+#[test]
+fn a_late_word_takes_nothing_from_a_change_that_was_not_sent() {
+    type IsSaid = fn(&mut App, u64);
+    let words: [(&str, IsSaid); 2] = [
+        ("noted", is_noted),
+        ("queued", |app, send| {
+            app.on_matrix(MatrixEvent::EditQueued(send));
+        }),
+    ];
+    for (word, is_said) in words {
+        for is_away in [false, true] {
+            let (mut app, mut commands) = connected();
+            let send = changes(&mut app, &mut commands, ITS, "better");
+            if is_away {
+                app.delete_message(ITS);
+            }
+            not_sent(&mut app, send);
+            is_said(&mut app, send);
+            app.on_matrix(MatrixEvent::NotDeleted(item()));
+            let here = [("kept", "better".to_owned())];
+            assert_eq!(all_here(&app), here, "{word}, {is_away}");
+        }
+    }
+}
+
+/// The old room left the list as nothing of the user's was on its way there any more. A change that is
+/// back has to have a conversation to come back in.
+#[test]
+fn a_room_that_was_replaced_is_listed_again_for_a_change_that_is_back() {
+    use crate::app::tests::summary;
+    use crate::matrix::{RoomCategory, RoomSummary};
+    use crate::replaced::Lineage;
+    let listed = |id: &str, lineage: Lineage| RoomSummary {
+        lineage,
+        ..summary(id, id, RoomCategory::Room, 0)
+    };
+    let (mut app, mut commands) = connected();
+    let send = changes(&mut app, &mut commands, ITS, "better");
+    app.on_matrix(MatrixEvent::Rooms(vec![
+        listed(
+            "!a",
+            Lineage {
+                tombstoned: true,
+                successor: Some("!new".to_owned()),
+                ..Lineage::default()
+            },
+        ),
+        listed(
+            "!new",
+            Lineage {
+                predecessor: Some("!a".to_owned()),
+                ..Lineage::default()
+            },
+        ),
+        listed("!b", Lineage::default()),
+    ]));
+    let opens = |app: &mut App, id: &str| {
+        let at = app.rooms.iter().position(|room| room.id == id);
+        app.perform(Action::OpenRoom(at.expect("it is listed")));
+        app.on_tick();
+    };
+    opens(&mut app, "!b");
+    assert!(!app.is_left_out("!a"));
+    opens(&mut app, "!a");
+    app.rooms[app.active].messages = vec![message(0, false), message(1, true)];
+    app.delete_message(ITS);
+    opens(&mut app, "!b");
+    assert!(app.is_left_out("!a"));
+
+    not_sent(&mut app, send);
+    app.on_matrix(MatrixEvent::NotDeleted(item()));
+    assert_eq!(kept(&app), ["better"]);
+    assert!(!app.is_left_out("!a"));
+    assert!(app.rooms.iter().any(|room| room.id == "!a"));
+    assert_eq!(app.rooms[app.active].id, "!b");
 }
 
 /// It has gone out, or its message has, by which it is known then.
@@ -210,4 +354,21 @@ fn no_more_than_the_last_ones_are_kept_of_deleted_messages_and_none_of_a_room_th
         edits.is_not_deleted(item);
     }
     assert!(!edits.any());
+}
+
+/// Two changes of one message, and there is room for only one more: the later one counts.
+#[test]
+fn of_the_changes_of_one_message_the_oldest_goes_first() {
+    let (mut app, mut commands) = connected();
+    app.rooms[0].messages = (0..30).map(|n| message(n, true)).collect();
+    let earlier = changes(&mut app, &mut commands, ITS, "better");
+    is_noted(&mut app, earlier);
+    changes(&mut app, &mut commands, ITS, "best");
+    app.delete_message(ITS);
+    for index in 2..21 {
+        changes(&mut app, &mut commands, index, "another");
+        app.delete_message(index);
+    }
+    app.on_matrix(MatrixEvent::NotDeleted(item()));
+    assert_eq!(all_here(&app), [("out", "best".to_owned())]);
 }

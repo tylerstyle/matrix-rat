@@ -200,9 +200,11 @@ impl EditsOut {
 
     /// The user throws away a change of our message `item` that was refused. So that one got into the
     /// send queue, and nobody waits for it any more. (Another one that is on its way, or was not sent,
-    /// is not in the queue, and stays.)
+    /// is not in the queue, and stays.) The same if the message is thought to be deleted: that one must
+    /// not come back with it.
     pub(super) fn thrown_away(&mut self, item: &ItemRef) {
         let item = self.by_its_id(item.clone());
+        self.aside.thrown_away(&item);
         self.noted.retain(|_, noted| noted.item != item);
     }
 
@@ -342,17 +344,21 @@ impl App {
     /// look up: nobody may have said it.
     pub(super) fn watch_edits_again(&mut self) {
         let noted = self.edits.noted.values();
-        let noted: Vec<_> = noted.filter_map(|change| change.noted.clone()).collect();
+        self.watch_edits(noted.filter_map(|change| change.noted.clone()).collect());
+    }
+
+    fn watch_edits(&mut self, noted: Vec<NotedEdit>) {
         if !noted.is_empty() {
             self.send_matrix(MatrixCmd::WatchEdits(noted));
         }
     }
 
-    /// The message `item` was to be deleted, and is still there. Its changes are back.
+    /// The message `item` was to be deleted, and is still there. Its changes are back. (Only those are
+    /// asked for: the others are watched as they were.)
     pub(super) fn on_not_deleted(&mut self, item: &ItemRef) {
-        if self.edits.is_not_deleted(item) {
-            self.watch_edits_again();
-        }
+        let noted = self.edits.is_not_deleted(item);
+        self.watch_edits(noted);
+        self.list_again_what_needs_it();
     }
 
     /// A message of ours has just gone out. The timeline is a moment behind.

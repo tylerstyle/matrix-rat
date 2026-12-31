@@ -52,27 +52,40 @@ impl AllAside {
         self.0.iter_mut().find(|it| it.send == send)
     }
 
-    /// Number `send` is in the send queue: nothing is left to come back.
+    /// Number `send` is in the send queue: nothing is left to come back. (One that was not sent is not
+    /// taken back by that, as in [`EditsOut::queued`].)
     pub(super) fn queued(&mut self, send: u64) {
         self.in_store(send);
-        self.0.retain(|it| it.send != send);
+        self.0
+            .retain(|it| it.send != send || it.place == Place::Kept);
     }
 
     pub(super) fn is_noted(&mut self, noted: &NotedEdit) {
         self.in_store(noted.send);
-        if let Some(it) = self.get(noted.send) {
-            it.place = Place::Noted;
+        if let Some(it) = self.get(noted.send)
+            && it.place == Place::Noted
+        {
             it.change.noted = Some(noted.clone());
         }
     }
 
-    /// Number `send` is in the store: an earlier change of the same message must not undo it.
+    /// Number `send`, which was with the worker, is in the store: an earlier change of the same message
+    /// must not undo it.
     fn in_store(&mut self, send: u64) {
-        if let Some(it) = self.get(send) {
+        if let Some(it) = self.get(send)
+            && it.place == Place::Out
+        {
+            it.place = Place::Noted;
             let item = it.change.item.clone();
             self.0
                 .retain(|it| it.send >= send || it.change.item != item);
         }
+    }
+
+    /// The user throws away what of `item` is in the store: see [`EditsOut::thrown_away`].
+    pub(super) fn thrown_away(&mut self, item: &ItemRef) {
+        self.0
+            .retain(|it| it.place != Place::Noted || it.change.item != *item);
     }
 
     /// Number `send` was not sent, or may not have been.
@@ -111,22 +124,27 @@ impl EditsOut {
             (Place::Noted, &mut self.noted),
             (Place::Kept, &mut self.kept),
         ];
+        let mut its = Vec::new();
         for (place, all) in all {
-            for (send, change) in all.extract_if(.., |_, change| change.item == item) {
-                self.aside.add(send, place, change);
-            }
+            let of_it = all.extract_if(.., |_, change| change.item == item);
+            its.extend(of_it.map(|(send, change)| (send, place, change)));
+        }
+        // Where there are too many, the oldest goes first, also of one message.
+        its.sort_by_key(|(send, ..)| *send);
+        for (send, place, change) in its {
+            self.aside.add(send, place, change);
         }
     }
 
-    /// But it was not, or the user keeps it after all: its changes are where they were. True if one of
-    /// them is only noted, and somebody has to look what became of it.
-    pub(in crate::app) fn is_not_deleted(&mut self, item: &ItemRef) -> bool {
+    /// But it was not, or the user keeps it after all: its changes are where they were. Says which of
+    /// them are only noted: somebody has to look what became of those.
+    pub(in crate::app) fn is_not_deleted(&mut self, item: &ItemRef) -> Vec<NotedEdit> {
         let item = self.by_its_id(item.clone());
         let (back, stay) = std::mem::take(&mut self.aside.0)
             .into_iter()
             .partition(|it| it.change.item == item);
         self.aside.0 = stay;
-        let mut is_noted = false;
+        let mut are_noted = Vec::new();
         for Aside {
             send,
             place,
@@ -142,7 +160,7 @@ impl EditsOut {
                     self.out.insert(send, change);
                 }
                 Place::Noted => {
-                    is_noted = true;
+                    are_noted.extend(change.noted.clone());
                     self.noted.insert(send, change);
                 }
                 Place::Kept => {
@@ -150,6 +168,6 @@ impl EditsOut {
                 }
             }
         }
-        is_noted
+        are_noted
     }
 }
