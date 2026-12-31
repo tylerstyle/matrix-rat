@@ -314,6 +314,7 @@ fn say(app: &mut App, why: &'static str) {
         },
         Modal::RoomInfo(info) if info.details.is_none() => info.details_failed(why.to_owned()),
         Modal::RoomInfo(info) => info.error = error(),
+        Modal::UserInfo(info) if info.profile.is_none() => info.not_looked_up(why.to_owned()),
         Modal::UserInfo(info) => info.error = error(),
         Modal::OwnProfile(form) => form.error = error(),
         Modal::Report(form) => form.error = error(),

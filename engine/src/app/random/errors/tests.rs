@@ -6,7 +6,7 @@ use ratatui::layout::Rect;
 
 use super::*;
 use crate::app::NOT_CONNECTED;
-use crate::app::inventory::{extra_sweep_fixtures, fixtures};
+use crate::app::inventory::{extra_sweep_fixtures, fixtures, popup_hits_slice};
 use crate::app::random::{Broken, Rule, Run, window_name};
 use crate::details::{EditHistoryState, SourceState};
 use crate::input::{KeyCode, KeyEvent, KeyModifiers};
@@ -652,18 +652,21 @@ fn no_answer(app: &mut App, setting: RoomSetting) {
     info.select(InfoRow::Setting(setting));
 }
 
-/// From the lowest screen on, but for a few windows, in which it is cut below these heights.
+/// From the lowest screen on, but for a few windows, in which it is cut below these heights. With
+/// the key bar and without it.
 #[test]
 fn that_there_is_no_connection_is_whole_in_every_window_of_a_phone() {
     let letters = |text: &str| text.split_whitespace().collect::<String>();
     let mut wrong = Vec::new();
     let windows = not_connected();
     assert!(windows.len() > 40, "only {} windows", windows.len());
+    let mut above_the_bar = 0;
     for (name, open, tell) in windows {
-        for width in [36, 41] {
+        for (width, bar) in [(36, false), (36, true), (41, false), (41, true)] {
             let mut app = App::demo();
             open(&mut app);
             tell(&mut app);
+            app.set_key_bar(bar);
             let mut cut = Vec::new();
             let lowest = match name {
                 // It comes after other facts, and is scrolled to.
@@ -684,9 +687,17 @@ fn that_there_is_no_connection_is_whole_in_every_window_of_a_phone() {
                         .draw(|frame| crate::ui::draw(frame, &mut app))
                         .unwrap();
                 }
-                let Some(frame) = app.hits.last_rect_of(HitId::Overlay) else {
+                // Of what is there for windows: the key bar has its rows below them.
+                let rows = height.saturating_sub(app.video_bottom_rows());
+                if rows < lowest {
+                    continue;
+                }
+                let hits = popup_hits_slice(app.hits.entries(), width, height);
+                let window = hits.iter().rfind(|(_, hit)| *hit == HitId::Overlay);
+                let Some((frame, _)) = window else {
                     continue;
                 };
+                above_the_bar += usize::from(rows < height);
                 let buffer = terminal.backend().buffer();
                 let text = frame.positions().map(|at| buffer[at].symbol());
                 let text: String = text.filter(|it| !"│▲▼↕".contains(it)).collect();
@@ -695,11 +706,15 @@ fn that_there_is_no_connection_is_whole_in_every_window_of_a_phone() {
                 }
             }
             if !cut.is_empty() {
-                wrong.push(format!("{name}, {width} columns: {cut:?}"));
+                wrong.push(format!("{name}, {width} columns, key bar {bar}: {cut:?}"));
             }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(
+        above_the_bar > 1000,
+        "only {above_the_bar} with the key bar"
+    );
 }
 
 /// Room info and user info, of which a low screen shows a part: what went wrong takes rows from the
@@ -720,16 +735,16 @@ fn an_error_has_its_rows_beside_the_sign_that_the_list_goes_on() {
                 let row =
                     |y| (frame.x + 1..frame.right() - 1).map(move |x| buffer[(x, y)].symbol());
                 let rows = (frame.y + 1..frame.bottom() - 1).map(|y| row(y).collect::<String>());
-                rows.collect::<Vec<String>>()
+                (rows.collect::<Vec<String>>(), frame.y + 1)
             };
-            let before = draw(&mut app);
+            let (before, _) = draw(&mut app);
             assert!(
                 before.concat().contains("↓ more"),
                 "{name}, {width}x{height}: {before:#?}"
             );
             put(&mut app);
             for _ in 0..2 {
-                let rows = draw(&mut app);
+                let (rows, top) = draw(&mut app);
                 let text = rows.concat().replace("↓ more", "");
                 let what = format!("{name}, {width}x{height}: {rows:#?}");
                 assert!(
@@ -738,6 +753,20 @@ fn an_error_has_its_rows_beside_the_sign_that_the_list_goes_on() {
                 );
                 assert!(letters(&text).contains(&letters(ERROR)), "{what}");
                 assert!(text.contains("› "), "{what}");
+                // What is clicked lies where it is seen, and nothing of it under the error.
+                let Some(Modal::UserInfo(info)) = &app.modal else {
+                    continue;
+                };
+                let seen_at = |text: &str| {
+                    let row = rows.iter().position(|row| row.contains(text));
+                    top + u16::try_from(row.expect(&what)).unwrap()
+                };
+                let marked = app.hits.last_rect_of(HitId::UserInfoRow(info.selected));
+                assert_eq!(marked.expect(&what).y, seen_at("› "), "{what}");
+                for (rect, hit) in app.hits.entries() {
+                    let is_row = matches!(hit, HitId::UserInfoRow(_));
+                    assert!(!is_row || rect.bottom() <= seen_at("The server"), "{what}");
+                }
             }
         }
     }
