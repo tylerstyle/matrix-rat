@@ -109,6 +109,8 @@ where
             if !is_over {
                 // Before anything else.
                 self.gate.breaks();
+                // Why something waits is known to nobody until the next owner has looked, if one comes.
+                self.reasons.send_replace(Reasons::default());
             }
             // They have the store in their hands, and nobody is left who wants to know. Whoever ends the
             // session waits for this, also if the owner has just broken down.

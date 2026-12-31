@@ -6,6 +6,9 @@ use crate::wakers::now;
 /// So long that a test can look at it while it is broken.
 const ONCE_A_SECOND: &[Duration] = &[Duration::from_secs(1); 3];
 const ONCE: &[Duration] = &[Duration::from_secs(1)];
+/// Longer than any test waits for something.
+const MUCH_LATER: &[Duration] = &[Duration::from_secs(600)];
+const NEVER: &[Duration] = &[];
 
 impl World {
     async fn all_is_well_until_it_breaks(restarts: &'static [Duration]) -> Self {
@@ -318,4 +321,34 @@ async fn whoever_has_the_owner_catch_up_waits_for_the_next_one_but_not_for_none(
     world.keeper.loses_its_owner().await;
     assert!(!outbox.catches_up().await);
     assert_eq!(outbox.why_shut(), Some(Shut::BrokenForGood));
+}
+
+/// Nobody knows any more why something waits: neither until there is another owner that has looked, nor
+/// after the last one.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_reason_is_told_of_what_waits_while_there_is_no_owner() {
+    for (restarts, shut) in [(MUCH_LATER, Shut::Broken), (NEVER, Shut::BrokenForGood)] {
+        let world = World::all_is_well_until_it_breaks(restarts).await;
+        let mut here = world.outbox.reason_in(HERE.try_into().unwrap());
+        let mut everywhere = world.outbox.all_reasons();
+        world.stage.plan("bad", Does::Refuses);
+        world.stage.write(HERE, "bad").await;
+        let is_told = async {
+            while here.now().is_none() || everywhere.now().is_empty() {
+                here.changed().await;
+            }
+        };
+        let is_told = tokio::time::timeout(LONG, is_told).await;
+        is_told.expect("no reason is told");
+        world.breaks_until(shut).await;
+        let is_over = async {
+            while here.now().is_some() {
+                here.changed().await;
+            }
+        };
+        let is_over = tokio::time::timeout(LONG, is_over).await;
+        is_over.expect("the reason is told still");
+        assert!(everywhere.now().is_empty());
+        assert_eq!(world.outbox.why_shut(), Some(shut));
+    }
 }
