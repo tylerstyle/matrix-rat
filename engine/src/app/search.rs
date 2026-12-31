@@ -266,7 +266,7 @@ impl App {
         let offline = !self.is_demo() && !self.worker_live() && has_older;
         let can_load = self.worker_live() && has_older;
         let note = if offline {
-            Some(self.offline_or_demo_reason())
+            Some(self.offline_or_demo_notice())
         } else if !can_load {
             Some("no older matches")
         } else if rounds == 0 {

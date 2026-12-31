@@ -94,7 +94,7 @@ impl App {
 
     /// A control of the page. Esc is `Click::Cancel`.
     pub(super) fn qr_login_click(&mut self, click: Click) {
-        let connected = self.worker_live();
+        let offline = (!self.worker_live()).then(|| self.offline_or_demo_reason());
         let Some(qr) = self.qr_login_mut() else {
             return;
         };
@@ -114,7 +114,7 @@ impl App {
             }
             (Step::Keys { asked: Some(_) }, Click::Confirm) if armed => self.stop_qr_login(None),
             (Step::Digits(digits), Click::Confirm) => {
-                if let Some(digits) = digits.send(connected) {
+                if let Some(digits) = digits.send(offline) {
                     let request = qr.request;
                     self.send_matrix(MatrixCmd::LoginQrDigits { request, digits });
                 }

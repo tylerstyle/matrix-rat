@@ -1,7 +1,7 @@
 //! The app's side of the warnings about changed identities: which room the worker
 //! watches, the banner and the list and what they ask for, and the worker's answers.
 
-use super::App;
+use super::{App, NOT_CONNECTED_NOTICE};
 use crate::identity::{
     Banner, ChangedPerson, Click, Identities, IdentitiesPopup, Pending, Warning, done_note,
 };
@@ -156,7 +156,7 @@ impl App {
             return None;
         }
         if !self.worker_live() {
-            self.show_toast("Not connected; try again once reconnected");
+            self.show_toast(NOT_CONNECTED_NOTICE);
             return None;
         }
         if person.warning != Warning::Changed && self.own_replaced() {

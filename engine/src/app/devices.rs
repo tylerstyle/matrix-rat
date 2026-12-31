@@ -19,7 +19,7 @@ mod keys;
 mod locked;
 mod sessions;
 
-use super::App;
+use super::{App, NOT_CONNECTED_NOTICE};
 use crate::devices::{Click, KeysStage, SessionStage};
 use crate::matrix::{DevicesCmd, DevicesEvent, MatrixCmd};
 use crate::modal::Modal;
@@ -32,7 +32,7 @@ impl App {
             return false;
         }
         if !self.worker_live() {
-            self.show_toast("Not connected; try again once reconnected.");
+            self.show_toast(NOT_CONNECTED_NOTICE);
             return false;
         }
         if self.logged_out || self.user_id.is_none() {

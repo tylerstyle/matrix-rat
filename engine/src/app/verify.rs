@@ -1,6 +1,6 @@
 //! The app's side of device verification: actions, popup keys and worker events.
 
-use super::App;
+use super::{App, NOT_CONNECTED_NOTICE};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::LineEdit;
 use crate::matrix::{
@@ -67,7 +67,7 @@ impl App {
             if standing == Some(Standing::OwnKeysGone) {
                 return self.open_modal(Modal::Verify(VerifyPopup::status()));
             }
-            return self.show_toast("Not connected; try again once reconnected");
+            return self.show_toast(NOT_CONNECTED_NOTICE);
         }
         if self.verify.active().is_some() {
             if self.makes_way_for_verification() {
@@ -132,7 +132,7 @@ impl App {
 
     fn press(&mut self, button: Button) {
         let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
+        let offline = self.offline_or_demo_notice();
         let flow = self.verify.active().map(|f| f.flow);
         let answer =
             |answer| flow.map(|flow| MatrixCmd::Verification(VerifyCmd::Answer { flow, answer }));
@@ -140,7 +140,7 @@ impl App {
             Button::Accept | Button::Start | Button::Match | Button::Mismatch | Button::Retry
                 if !connected =>
             {
-                self.show_toast(offline_reason);
+                self.show_toast(offline);
                 None
             }
             // (Their request came before it was known, or it became so meanwhile.)
@@ -206,7 +206,7 @@ impl App {
             // This device lacks the signing keys: a new verification brings them.
             Button::VerifyAgain => {
                 if !connected {
-                    self.show_toast(offline_reason);
+                    self.show_toast(offline);
                     None
                 } else {
                     self.forget_finished_flow();
@@ -240,7 +240,7 @@ impl App {
             {
                 popup.say_why_not(reason);
             } else {
-                self.show_toast(reason);
+                self.show_toast(self.offline_or_demo_notice());
             }
             return None;
         }

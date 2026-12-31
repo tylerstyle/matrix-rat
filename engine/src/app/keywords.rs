@@ -1,8 +1,8 @@
 //! The app's side of the notification keywords popup: opening it, typing and removing,
 //! and the worker's answers. The demo has no server and works on a list of its own.
 
-use super::App;
 use super::question::{About, Pressed};
+use super::{App, NOT_CONNECTED};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::keywords::{KeywordsPopup, Pending, check_keyword};
 use crate::lineedit::EditKeys;
@@ -113,7 +113,7 @@ impl App {
             return;
         }
         if !worker_live {
-            return self.refuse("Not connected; try again once reconnected.");
+            return self.refuse(NOT_CONNECTED);
         }
         popup.pending = Some((request, Pending::Add(keyword.clone())));
         self.keywords.next_request = request;
@@ -157,7 +157,7 @@ impl App {
             return;
         }
         if !worker_live {
-            return self.refuse("Not connected; try again once reconnected.");
+            return self.refuse(NOT_CONNECTED);
         }
         popup.pending = Some((request, Pending::Remove(keyword.clone())));
         self.keywords.next_request = request;

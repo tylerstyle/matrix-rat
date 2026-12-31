@@ -8,8 +8,8 @@ use super::{
     words,
 };
 use crate::action::Action;
-use crate::app::App;
 use crate::app::worker_restart::WorkerState;
+use crate::app::{App, NOT_CONNECTED};
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::{Identity, MatrixEvent, Security, SetUpOutcome};
 use crate::platform::Platform;
@@ -274,7 +274,6 @@ fn verify_password_edits_mid_text_and_clicks_to_place() {
 
 const FIRST_WORDS: &str = "Your account has no cross-signing keys yet.";
 const NOT_ACCEPTED: &str = "That password was not accepted.";
-const NOT_CONNECTED: &str = "Not connected; try again once reconnected.";
 
 /// Two phones with their keyboard open, and a low terminal: columns, rows, whether it is a phone.
 const LOW_WINDOWS: [(u16, u16, bool); 3] = [(40, 24, true), (41, 22, true), (80, 12, false)];

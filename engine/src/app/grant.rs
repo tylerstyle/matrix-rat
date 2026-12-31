@@ -112,8 +112,7 @@ impl App {
             return self.show_grant(Grant::new(None, Step::Refused(refusal)));
         }
         if !self.worker_live() {
-            let reason = self.offline_or_demo_reason();
-            return self.show_toast(reason);
+            return self.show_toast(self.offline_or_demo_notice());
         }
         if self.devices.grant_support == Some(GrantSupport::Offered) {
             return self.start_grant();
@@ -163,7 +162,7 @@ impl App {
 
     /// A control of the popup while a device is added.
     pub(super) fn grant_click(&mut self, click: Click) {
-        let connected = self.worker_live();
+        let offline = (!self.worker_live()).then(|| self.offline_or_demo_reason());
         let Some(grant) = self.grant_mut() else {
             return;
         };
@@ -182,7 +181,7 @@ impl App {
                 self.stop_grant();
             }
             (Step::Digits(digits), Click::Confirm) => {
-                if let Some(number) = digits.send(connected)
+                if let Some(number) = digits.send(offline)
                     && let Some(request) = grant.request
                 {
                     self.send_matrix(MatrixCmd::Devices(DevicesCmd::GrantDigits {

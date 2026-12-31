@@ -5,7 +5,7 @@
 //! A short one is done here, the others in the file of their subject. A new action gets its arm
 //! here, and its row in `action/table.rs`, whose head says what else it needs.
 
-use super::{App, ComposeMode};
+use super::{App, ComposeMode, NOT_CONNECTED_NOTICE};
 use crate::action::{Action, Dir, Pane};
 use crate::identity::Warning;
 use crate::matrix::MatrixCmd;
@@ -409,7 +409,7 @@ impl App {
                 let invited = self.room().filter(|room| room.kind == RoomKind::Invite);
                 if let Some(room_id) = invited.map(|room| room.id.clone()) {
                     if !self.is_demo() && !self.worker_live() {
-                        self.show_toast("Not connected; try again once reconnected");
+                        self.show_toast(NOT_CONNECTED_NOTICE);
                         return;
                     }
                     self.send_matrix(MatrixCmd::Join { room_id });

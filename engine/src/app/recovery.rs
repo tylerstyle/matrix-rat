@@ -158,7 +158,7 @@ impl App {
     /// A control of the set-up steps or of the key page.
     pub(super) fn recovery_click(&mut self, click: Click) {
         let connected = self.is_demo() || self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
+        let offline = self.offline_or_demo_notice();
         let Some(Modal::Keys(popup)) = &mut self.modal else {
             return;
         };
@@ -169,7 +169,7 @@ impl App {
                 // "I have it", on the offer of a new key: no start asks again.
                 Click::KeySaved if form.unconfirmed && form.armed() && form.request.is_none() => {
                     if !connected {
-                        self.show_toast(offline_reason);
+                        self.show_toast(offline);
                         return;
                     }
                     self.modal = None;
@@ -266,8 +266,7 @@ impl App {
             return;
         }
         if !self.worker_live() {
-            let reason = self.offline_or_demo_reason();
-            self.show_toast(reason);
+            self.show_toast(self.offline_or_demo_notice());
             return;
         }
         let Some(Modal::Keys(popup)) = &mut self.modal else {
@@ -425,7 +424,7 @@ impl App {
     /// "I've saved it": the key goes, back to the status page.
     fn recovery_key_saved(&mut self) {
         if !self.is_demo() && !self.worker_live() {
-            self.show_toast(self.offline_or_demo_reason());
+            self.show_toast(self.offline_or_demo_notice());
             return;
         }
         let Some(Modal::Keys(popup)) = &mut self.modal else {

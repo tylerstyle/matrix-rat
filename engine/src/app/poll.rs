@@ -1,6 +1,6 @@
 //! Poll creation, editing, voting, and `/poll` command handling.
 
-use super::{App, ComposeMode, Pane};
+use super::{App, ComposeMode, NOT_CONNECTED, Pane};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::matrix::{DirectSend, MatrixCmd};
 use crate::modal::{Modal, PollFormPopup, PollFormSlot, PollVotePopup};
@@ -403,7 +403,7 @@ impl App {
             }
         };
         if disconnected {
-            form.error = Some("Not connected; try again once reconnected.".to_owned());
+            form.error = Some(NOT_CONNECTED.to_owned());
             return;
         }
         let room_id = form.room_id.clone();

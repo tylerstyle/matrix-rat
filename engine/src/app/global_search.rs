@@ -3,7 +3,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use super::{App, TimelineState};
+use super::{App, NOT_CONNECTED, TimelineState};
 use crate::action::Pane;
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::LineEdit;
@@ -22,7 +22,6 @@ pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
 const DEMO_MAX_HITS: usize = 200;
 /// Instead of matches, until the search is made again.
 const CUT_SHORT: &str = "The connection stopped before the search was done";
-const NOT_CONNECTED: &str = "Not connected; try again once reconnected";
 
 #[derive(Clone)]
 pub struct GlobalSearch {

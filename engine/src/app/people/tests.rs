@@ -5,8 +5,8 @@ use ratatui::backend::TestBackend;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::action::{Action, Pane};
-use crate::app::App;
 use crate::app::question::About;
+use crate::app::{App, NOT_CONNECTED};
 use crate::complete::MentionKind;
 use crate::config::Config;
 use crate::input::{
@@ -742,7 +742,7 @@ fn user_info_says_when_it_is_not_connected_and_waits_for_nothing() {
         let popup = user_info(&app);
         if popup.busy.is_some()
             || popup.pending.is_some()
-            || popup.error.as_deref() != Some("Not connected; try again once reconnected.")
+            || popup.error.as_deref() != Some(NOT_CONNECTED)
         {
             wrong.push((what, popup.busy, popup.error.clone()));
             continue;
@@ -783,10 +783,7 @@ fn a_new_chat_is_not_begun_from_user_info_while_not_connected() {
     drain_cmds(&mut commands);
     app.activate_user_info_row(UserInfoRow::Action(UserAction::DirectChat));
     assert!(drain_cmds(&mut commands).is_empty());
-    assert_eq!(
-        user_info(&app).error.as_deref(),
-        Some("Not connected; try again once reconnected.")
-    );
+    assert_eq!(user_info(&app).error.as_deref(), Some(NOT_CONNECTED));
 }
 
 #[test]
