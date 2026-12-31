@@ -305,6 +305,7 @@ pub(super) fn put(app: &mut App) {
             | Stage::Invite
             | Stage::Preview => form.error = error(),
         },
+        Modal::RoomInfo(info) if info.details.is_none() => info.details_failed(ERROR.to_owned()),
         Modal::RoomInfo(info) => info.error = error(),
         Modal::UserInfo(info) => info.error = error(),
         Modal::OwnProfile(form) => form.error = error(),
