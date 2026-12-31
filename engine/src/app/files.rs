@@ -648,7 +648,10 @@ pub(super) mod tests {
     #[test]
     fn a_file_saved_without_content_is_said_to_be_empty_and_downloaded_again_when_opened() {
         let (mut app, mut commands) = app_with(vec![file_message("notes.txt", 0)]);
-        app.download_dir = "/srv/inbox".to_owned();
+        // (A file that is remembered is opened only if it is still there.)
+        let dir = crate::upload::tests::Scratch::new("saved-and-empty");
+        let path = dir.0.join("notes.txt");
+        std::fs::write(&path, b"").unwrap();
         app.timeline.selected = Some(0);
         for _ in 0..2 {
             app.on_event(key(KeyCode::Char('o')));
@@ -656,11 +659,11 @@ pub(super) mod tests {
             app.on_matrix(MatrixEvent::FileSaved {
                 key: "mxc://example.org/notes.txt".to_owned(),
                 open: true,
-                result: Ok(Saved::Empty(PathBuf::from("/srv/inbox/notes.txt"))),
+                result: Ok(Saved::Empty(path.clone())),
             });
             assert_eq!(
                 toast(&app),
-                "Saved to /srv/inbox/notes.txt. The file is empty"
+                format!("Saved to {}. The file is empty", files::display(&path))
             );
             assert!(app.take_opened().is_empty());
         }
