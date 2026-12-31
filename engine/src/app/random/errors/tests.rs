@@ -75,6 +75,37 @@ pub(in crate::app::random) fn windows() -> BTreeSet<String> {
     names
 }
 
+/// The windows that tell of no error: they show something, or let choose from what is there. (In a
+/// conflict of keys something is asked, and what is being done has not gone wrong yet.) By their
+/// names, in the order of the alphabet.
+#[rustfmt::skip]
+const WITHOUT: &[&str] = &[
+    "CrashNote", "Details", "Doctor", "Emoji", "Gallery", "GlobalSearch", "Help", "Identities",
+    "IgnoredUsers", "Keybinds Conflict", "Keys SetUp busy", "Keys Status", "Menu", "New Choose",
+    "Palette", "QuickReact", "Saved List", "Search", "Settings", "Stickers", "Toast", "no window",
+];
+
+/// Of a window that is on neither list nobody would ever notice that its errors are not seen: the
+/// rule holds in it whatever it shows.
+#[test]
+fn every_window_can_tell_of_an_error_or_is_known_to_have_none() {
+    let mut without = BTreeSet::new();
+    for window in fixtures().into_iter().chain(extra_sweep_fixtures()) {
+        let mut app = App::demo();
+        (window.setup)(&mut app);
+        without.insert(window_name(&app));
+    }
+    for name in windows() {
+        without.remove(&name);
+    }
+    let without: Vec<&str> = without.iter().map(String::as_str).collect();
+    assert_eq!(
+        without, WITHOUT,
+        "a window that can have an error needs its lines in `of` and `put`, and a fixture in which \
+         it can come; one that has none stands in `WITHOUT`"
+    );
+}
+
 /// The windows of all fixtures that can tell of an error, drawn with one in it at these sizes: a
 /// line for each window in which nothing is seen of it, with the lowest screen and the highest.
 /// And how many windows that were.
