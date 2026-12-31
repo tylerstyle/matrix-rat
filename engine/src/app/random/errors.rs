@@ -212,12 +212,14 @@ pub(super) fn words_at(app: &App) -> Option<usize> {
 }
 
 /// Whether those words were moved from where they show an error that has just come: at their end if
-/// it is why a password was not taken, else at their first line.
+/// it is why a password was not taken, else at their first line. Where all of them have room, nobody
+/// can.
 pub(super) fn moved(app: &App) -> bool {
     let Some(first) = words_at(app) else {
         return false;
     };
     match &app.modal {
+        Some(Modal::Verify(popup)) if popup.most == 0 => false,
         Some(Modal::Verify(popup)) if popup.has_field(&app.verify) => !popup.at_the_end,
         _ => first > 0,
     }

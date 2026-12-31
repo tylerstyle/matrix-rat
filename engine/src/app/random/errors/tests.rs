@@ -477,6 +477,25 @@ fn why_a_password_was_not_taken_is_asked_for_after_each_try() {
     }
 }
 
+/// Whoever went up in a low window has not read past anything in a high one.
+#[test]
+fn an_error_is_asked_for_again_where_all_the_words_have_room() {
+    let mut run = at("extra: verify setup password", 41, 8);
+    put(&mut run.app);
+    run.after().unwrap();
+    run.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE))
+        .unwrap();
+    run.after().unwrap();
+    assert!(moved(&run.app));
+    run.resize((41, 40));
+    run.after().unwrap();
+    let Some(Modal::Verify(popup)) = &run.app.modal else {
+        unreachable!()
+    };
+    assert_eq!((popup.most, popup.at_the_end), (0, false));
+    assert!(!moved(&run.app));
+}
+
 /// Of an error of nothing nothing is seen, and it has no row where another needs it.
 #[test]
 fn an_error_of_nothing_gives_its_row_to_the_old_key_that_is_left() {
