@@ -4,10 +4,23 @@
 //! The room is one of which the cache has nothing yet. The SDK does not put there what it has sent, and
 //! asks the server.
 
+use matrix_sdk::send_queue::LocalEchoContent;
+
 use super::*;
 use crate::matrix::NotedEdit;
+use crate::matrix::rooms::noted::Noted;
+use crate::rt;
 
 const NOT_SENT: &str = "Could not edit: the message you changed could not be loaded";
+
+/// What the user throws away as it could not be sent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Thrown {
+    Change,
+    ChangeOfAPoll,
+    /// And not the change of the same message, which goes out.
+    Reaction,
+}
 
 /// What is said of a change.
 #[derive(Debug, PartialEq)]
@@ -30,9 +43,13 @@ impl Stage {
 
     /// Hands over `message`, which the server has then and does not answer. Says its number.
     async fn is_sending(&mut self, message: MatrixCmd) -> ItemRef {
+        self.is_sending_in(THERE, message).await
+    }
+
+    async fn is_sending_in(&mut self, room: &str, message: MatrixCmd) -> ItemRef {
         self.does(message).await;
         self.took(1).await;
-        let queue = self.timelines.client.get_room(THERE.try_into().unwrap());
+        let queue = self.timelines.client.get_room(room.try_into().unwrap());
         let (waiting, _) = queue.unwrap().send_queue().subscribe().await.unwrap();
         assert_eq!(waiting.len(), 1);
         ItemRef::Transaction(waiting[0].transaction_id.to_string())
@@ -63,6 +80,35 @@ impl Stage {
         let client = self.timelines.client.clone();
         let left = crate::matrix::left::LeftRooms::default();
         (self.timelines, self.events, self._watches) = live_timelines_of(client, &left);
+    }
+
+    /// Nobody looks what becomes of the changes until the returned future is polled.
+    fn watches_later(&mut self) -> impl Future<Output = ()> + Send + 'static {
+        let (client, went) = (self.timelines.client.clone(), self.timelines.went.clone());
+        let (noted, watches) = Noted::to_watch(client, went, |_| false);
+        self.timelines.noted = noted;
+        watches
+    }
+
+    /// Something in the send queue of [`ROOM`] was refused.
+    async fn is_refused(&self) {
+        let room = self.timelines.client.get_room(ROOM.try_into().unwrap());
+        let queue = room.unwrap().send_queue();
+        let looks = async {
+            loop {
+                let (waiting, _) = queue.subscribe().await.unwrap();
+                let is_refused = waiting.iter().any(|it| {
+                    let content = &it.content;
+                    matches!(content, LocalEchoContent::Event { send_error, .. } if send_error.is_some())
+                });
+                if is_refused {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let refused = tokio::time::timeout(Duration::from_secs(20), looks).await;
+        refused.expect("nothing was refused");
     }
 
     /// Nothing is noted beside the queue any more.
@@ -122,21 +168,50 @@ impl Stage {
     }
 }
 
+fn poll(room: &str) -> MatrixCmd {
+    MatrixCmd::SendPoll {
+        room_id: room.to_owned(),
+        question: HELD_BACK.to_owned(),
+        answers: vec!["here".to_owned(), "there".to_owned()],
+        disclosed: true,
+        max_selections: 1,
+    }
+}
+
+fn change_of_poll(room: &str, item: &ItemRef, question: &str) -> MatrixCmd {
+    MatrixCmd::EditPoll {
+        room_id: room.to_owned(),
+        item: item.clone(),
+        question: question.to_owned(),
+        answers: vec!["here".to_owned(), "there".to_owned()],
+        disclosed: true,
+        max_selections: 1,
+    }
+}
+
 fn message() -> MatrixCmd {
+    message_in(THERE)
+}
+
+fn message_in(room: &str) -> MatrixCmd {
     MatrixCmd::Send {
         send: 1,
-        room_id: THERE.to_owned(),
+        room_id: room.to_owned(),
         message: text(HELD_BACK),
         reply_to: None,
     }
 }
 
 fn change(send: u64, item: &ItemRef) -> MatrixCmd {
+    change_in(THERE, send, item, "better")
+}
+
+fn change_in(room: &str, send: u64, item: &ItemRef, new: &str) -> MatrixCmd {
     MatrixCmd::Edit {
         send,
-        room_id: THERE.to_owned(),
+        room_id: room.to_owned(),
         item: item.clone(),
-        message: text("better"),
+        message: text(new),
     }
 }
 
@@ -205,27 +280,77 @@ async fn nothing_is_said_of_a_change_whose_message_was_deleted_or_whose_session_
     }
 }
 
+/// It got into the queue as soon as its message was out, and was refused. A chat that is opened then
+/// shows that, and the user is faster than whoever looks from time to time what became of the change.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_said_of_a_change_that_the_user_throws_away() {
+    for thrown in [Thrown::Change, Thrown::ChangeOfAPoll, Thrown::Reaction] {
+        // (In this room the app has messages. So it has this one too, once it is out.)
+        let mut stage = Stage::quiet_room(false).await;
+        let watches = stage.watches_later();
+        let message = match thrown {
+            Thrown::Change | Thrown::Reaction => message_in(ROOM),
+            Thrown::ChangeOfAPoll => poll(ROOM),
+        };
+        let item = stage.is_sending_in(ROOM, message).await;
+        stage
+            .does(match thrown {
+                Thrown::Change => change_in(ROOM, 7, &item, REFUSED),
+                Thrown::ChangeOfAPoll => change_of_poll(ROOM, &item, REFUSED),
+                Thrown::Reaction => change_in(ROOM, 7, &item, "better"),
+            })
+            .await;
+        let is_noted = stage.timelines.all_queued_so_far(ROOM);
+        is_noted.await.unwrap();
+        stage.permits.add_permits(1);
+        let sent = ItemRef::Event("$sent1:localhost".to_owned());
+        if thrown == Thrown::Reaction {
+            stage.took(2).await;
+            let reacts = MatrixCmd::ToggleReaction {
+                room_id: ROOM.to_owned(),
+                item: sent.clone(),
+                key: REFUSED.to_owned(),
+                shortcode: None,
+            };
+            stage.does(reacts).await;
+        }
+        stage.is_refused().await;
+        // The chat is opened anew.
+        stage.timelines.cache.clear();
+        let discards = MatrixCmd::Discard {
+            room_id: ROOM.to_owned(),
+            item: sent,
+        };
+        stage.does(discards).await;
+        while stage.timelines.actions.join_next().await.is_some() {}
+        rt::spawn(watches);
+        if thrown == Thrown::Reaction {
+            assert_eq!(stage.next_said().await, Said::Noted(7));
+            assert_eq!(stage.next_said().await, Said::Queued(7));
+        }
+        stage.nothing_said().await;
+    }
+}
+
+/// What waits in it goes with the room. (The app forgets the words as well.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_in_a_room_that_the_user_has_left_is_not_told_as_dropped() {
+    let mut stage = Stage::quiet_room(true).await;
+    let item = stage.is_sending(message()).await;
+    stage.does(change(7, &item)).await;
+    stage.notes(7).await;
+    stage.timelines.left.mark(THERE.try_into().unwrap());
+    stage.permits.add_permits(1);
+    assert_eq!(stage.next_said().await, Said::Queued(7));
+    stage.nothing_said().await;
+}
+
 /// The app keeps no text of a poll. So there is only the sentence.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_change_of_a_poll_is_told_too() {
     let mut stage = Stage::quiet_room(true).await;
-    let sends = MatrixCmd::SendPoll {
-        room_id: THERE.to_owned(),
-        question: HELD_BACK.to_owned(),
-        answers: vec!["here".to_owned(), "there".to_owned()],
-        disclosed: true,
-        max_selections: 1,
-    };
-    let item = stage.is_sending(sends).await;
-    let change = MatrixCmd::EditPoll {
-        room_id: THERE.to_owned(),
-        item,
-        question: "Where?".to_owned(),
-        answers: vec!["here".to_owned(), "there".to_owned()],
-        disclosed: true,
-        max_selections: 1,
-    };
-    stage.does(change).await;
+    let item = stage.is_sending(poll(THERE)).await;
+    stage.does(change_of_poll(THERE, &item, "Where?")).await;
     // It is noted then.
     let is_done = stage.timelines.all_queued_so_far(THERE);
     is_done.await.unwrap();

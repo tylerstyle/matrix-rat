@@ -1,6 +1,9 @@
 //! What is said of a change, by what the store has of it and what was heard of its message. The clock
 //! stands still but for the waiting, so each test decides what happens in which moment.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use matrix_sdk::ruma::MilliSecondsSinceUnixEpoch;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 use matrix_sdk_base::store::SerializableEventContent;
@@ -27,6 +30,8 @@ struct Seat {
     client: Client,
     went: Went,
     noted: Noted,
+    /// The user has left the room.
+    left: Arc<AtomicBool>,
     tells: MatrixEventTx,
     events: MatrixEventRx,
 }
@@ -37,11 +42,15 @@ impl Seat {
         let client = nowhere.build().await.unwrap();
         let (tells, events) = matrix_event_channel();
         let (went, _) = Went::listen(&client, tells.clone());
-        let (noted, _) = Noted::watch(client.clone(), went.clone());
+        let left = Arc::new(AtomicBool::new(false));
+        let is_left = left.clone();
+        let is_left = move |_: &RoomId| is_left.load(Ordering::SeqCst);
+        let (noted, _) = Noted::watch(client.clone(), went.clone(), is_left);
         Self {
             client,
             went,
             noted,
+            left,
             tells,
             events,
         }
@@ -247,4 +256,39 @@ async fn whoever_asks_twice_is_told_once() {
     seat.watches(true);
     assert_eq!(seat.says().await, Some(Said::Unsure));
     assert_eq!(seat.says().await, None);
+}
+
+/// What it was seen to be is not forgotten by that.
+#[tokio::test(start_paused = true)]
+async fn whoever_asks_again_is_told_what_was_seen_since_the_first_time() {
+    let mut seat = Seat::new().await;
+    seat.is_noted().await;
+    seat.watches(true);
+    seat.went(MESSAGE, SENT);
+    rt::sleep(LATER * 3).await;
+    // (Nobody else knows any more that its message went out.)
+    for n in 0..1000 {
+        seat.went(&n.to_string(), &format!("${n}:localhost"));
+    }
+    seat.is_gone().await;
+    seat.watches(true);
+    assert_eq!(seat.says().await, Some(Said::NotSent));
+    assert_eq!(seat.says().await, None);
+}
+
+/// The room is left and forgotten, and what waited there with it, also if the message was out already.
+#[tokio::test(start_paused = true)]
+async fn a_change_in_a_room_that_was_left_was_not_dropped() {
+    // Of a poll nothing is said at all, as the app keeps no words of it.
+    for (send, said) in [(Some(1), Some(Said::Queued)), (None, None)] {
+        let mut seat = Seat::new().await;
+        seat.is_noted().await;
+        seat.noted.add(Seat::change(), send, seat.answer());
+        seat.went(MESSAGE, SENT);
+        rt::sleep(LATER * 3).await;
+        seat.left.store(true, Ordering::SeqCst);
+        seat.is_gone().await;
+        assert_eq!(seat.says().await, said);
+        assert_eq!(seat.says().await, None);
+    }
 }

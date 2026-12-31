@@ -52,6 +52,8 @@ const ROUNDS: usize = 20;
 const HELD: Duration = Duration::from_millis(50);
 /// What a message says that the server takes and does not answer until it is let.
 const HELD_BACK: &str = "held back";
+/// What the server refuses for good says this.
+const REFUSED: &str = "refuse this";
 /// What the second message of a pair says.
 const THEN: &str = "and then this";
 
@@ -147,6 +149,10 @@ impl Stage {
             }
             if request.method != "PUT" || !path.contains("/send/") {
                 return None;
+            }
+            if request.body.contains(REFUSED) {
+                let refused = json!({ "errcode": "M_FORBIDDEN", "error": "no" });
+                return Some(fake::Reply::Status(403, refused.to_string()));
             }
             let mut log = log.lock().unwrap();
             log.push(request.body.clone());

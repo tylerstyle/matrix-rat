@@ -15,8 +15,8 @@
 
 use std::time::Duration;
 
-use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedTransactionId, TransactionId};
-use matrix_sdk::{Client, Room};
+use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId, TransactionId};
+use matrix_sdk::{Client, Room, SendOutsideWasm};
 use matrix_sdk_base::store::{DependentQueuedRequestKind, SentRequestKey, StoreError};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -136,7 +136,8 @@ enum Became {
 
 enum Told {
     Watch(Box<Watched>),
-    /// The user changed the message again, or deleted it: nobody waits for an earlier change.
+    /// The user changed the message again, deleted it, or threw the change away as it was refused.
+    /// Nobody waits for an earlier change.
     Over(ItemRef),
 }
 
@@ -149,10 +150,25 @@ pub(super) struct Noted {
 
 impl Noted {
     /// For the queues of `client`, until the task it does that in is stopped. Nothing is said then: the
-    /// store has the changes, and they go out in the next session.
-    pub(super) fn watch(client: Client, went: Went) -> (Self, rt::JoinHandle<()>) {
+    /// store has the changes, and they go out in the next session. `is_left`: whether the user is in a
+    /// room no more.
+    pub(super) fn watch(
+        client: Client,
+        went: Went,
+        is_left: impl Fn(&RoomId) -> bool + SendOutsideWasm + 'static,
+    ) -> (Self, rt::JoinHandle<()>) {
+        let (noted, watches) = Self::to_watch(client, went, is_left);
+        (noted, rt::spawn(watches))
+    }
+
+    /// The same, but nothing is looked at before the future is polled.
+    pub(super) fn to_watch(
+        client: Client,
+        went: Went,
+        is_left: impl Fn(&RoomId) -> bool + SendOutsideWasm + 'static,
+    ) -> (Self, impl Future<Output = ()> + SendOutsideWasm + 'static) {
         let (tells, told) = unbounded_channel();
-        let watches = rt::spawn(watch(client, went.clone(), told));
+        let watches = watch(client, went.clone(), told, is_left);
         (Self { tells, went }, watches)
     }
 
@@ -188,13 +204,18 @@ impl Noted {
         })));
     }
 
-    /// The user has changed `message` again, or deleted it.
+    /// The user has changed `message` again, deleted it, or thrown the change of it away.
     pub(super) fn is_over(&self, message: &ItemRef) {
         let _ = self.tells.send(Told::Over(message.clone()));
     }
 }
 
-async fn watch(client: Client, went: Went, mut told: UnboundedReceiver<Told>) {
+async fn watch(
+    client: Client,
+    went: Went,
+    mut told: UnboundedReceiver<Told>,
+    is_left: impl Fn(&RoomId) -> bool,
+) {
     let mut watched: Vec<Watched> = Vec::new();
     let mut pause = SOON;
     loop {
@@ -214,7 +235,12 @@ async fn watch(client: Client, went: Went, mut told: UnboundedReceiver<Told>) {
             Some(None) => return,
             None => {
                 for one in &mut watched {
-                    one.look(&client, &went).await;
+                    if is_left(&one.beside.room) {
+                        // What waits there goes with the room, and the app forgets the words as well.
+                        one.became = Some(Became::Queued);
+                    } else {
+                        one.look(&client, &went).await;
+                    }
                 }
                 // The store may have taken a while, and the user has gone on.
                 while let Ok(news) = told.try_recv() {
@@ -233,9 +259,11 @@ async fn watch(client: Client, went: Went, mut told: UnboundedReceiver<Told>) {
 fn hears(watched: &mut Vec<Watched>, news: Told, went: &Went) {
     match news {
         Told::Watch(one) => {
-            // (The app may ask twice for the same one.)
-            watched.retain(|other| other.send.is_none() || other.send != one.send);
-            watched.push(*one);
+            // The app may ask twice for the same one. What was seen of it so far still holds.
+            let is_known = one.send.is_some() && watched.iter().any(|it| it.send == one.send);
+            if !is_known {
+                watched.push(*one);
+            }
         }
         Told::Over(message) => watched.retain(|one| !one.is_of(&message, went)),
     }

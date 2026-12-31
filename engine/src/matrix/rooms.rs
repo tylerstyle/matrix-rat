@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use matrix_sdk::ruma::{EventId, OwnedEventId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, RoomId};
 use matrix_sdk::{Client, Room, SendOutsideWasm};
 use matrix_sdk_ui::timeline::{
     RoomExt, Timeline, TimelineEventFocusThreadMode, TimelineFocus, TimelineReadReceiptTracking,
@@ -336,7 +336,14 @@ impl Timelines {
         let outbox = Outbox::nobody();
         let lanes = Lanes::new(events.clone(), outbox.clone(), left.clone());
         let (went, went_listens) = to_send::Went::listen(&client, events.clone());
-        let (noted, noted_watches) = noted::Noted::watch(client.clone(), went.clone());
+        let is_left = {
+            let (client, left) = (client.clone(), left.clone());
+            move |room: &RoomId| {
+                let room = client.get_room(room);
+                room.is_none_or(|room| !is_joined(&room, &left))
+            }
+        };
+        let (noted, noted_watches) = noted::Noted::watch(client.clone(), went.clone(), is_left);
         Self {
             media: super::media::Media::new(client.clone(), events.clone()),
             previews: super::previews::Previews::new(client.clone(), events.clone()),
