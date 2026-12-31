@@ -83,12 +83,16 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, bar: &mut SearchBar) {
 }
 
 /// A note beside what is typed, in `room` columns. Some say what happened and, after a dot, what
-/// Enter does now: where both do not fit, that alone.
+/// Enter does now: where both do not fit, that alone. After a semicolon stands what follows from
+/// it: that can be left out.
 fn note_that_fits(note: &str, room: usize) -> &str {
     if width(note) <= room {
         return note;
     }
-    note.rsplit_once(" · ").map_or(note, |(_, act)| act)
+    if let Some((_, act)) = note.rsplit_once(" · ") {
+        return act;
+    }
+    note.split_once("; ").map_or(note, |(what, _)| what)
 }
 
 #[cfg(test)]
@@ -98,7 +102,43 @@ mod tests {
 
     use super::*;
     use crate::action::Action;
+    use crate::app::NOT_CONNECTED_NOTICE;
     use crate::modal::Modal;
+
+    /// The find bar on a screen of so many columns, with `note` in it.
+    fn line(columns: u16, note: &'static str) -> String {
+        let mut app = App::demo();
+        let mut terminal = Terminal::new(TestBackend::new(columns, 24)).unwrap();
+        // The bar opens only on a screen that has room for it.
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        app.perform(Action::Search);
+        let Some(Modal::Search(bar)) = &mut app.modal else {
+            panic!("no find bar")
+        };
+        bar.query.set("tea");
+        bar.note = Some(note);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let shown = format!("{}", terminal.backend());
+        let line = shown.lines().find(|line| line.contains(" ⌕ tea "));
+        line.unwrap().to_owned()
+    }
+
+    #[test]
+    fn that_there_is_no_connection_can_be_read_in_the_find_bar() {
+        // The narrowest has room for what is so, and none for what to do about it.
+        for (columns, words) in [
+            (36, "Not connected"),
+            (41, NOT_CONNECTED_NOTICE),
+            (80, NOT_CONNECTED_NOTICE),
+        ] {
+            let line = line(columns, NOT_CONNECTED_NOTICE);
+            assert!(line.contains(&format!(" {words}│")), "{columns}: {line}");
+        }
+    }
 
     /// The box is narrow in every window: a note was cut where it says what Enter does.
     #[test]
@@ -127,24 +167,8 @@ mod tests {
             ("no newer matches", "no newer matches"),
         ] {
             for columns in [41, 80] {
-                let mut app = App::demo();
-                let mut terminal = Terminal::new(TestBackend::new(columns, 24)).unwrap();
-                // The bar opens only on a screen that has room for it.
-                terminal
-                    .draw(|frame| crate::ui::draw(frame, &mut app))
-                    .unwrap();
-                app.perform(Action::Search);
-                let Some(Modal::Search(bar)) = &mut app.modal else {
-                    panic!("no find bar")
-                };
-                bar.query.set("tea");
-                bar.note = Some(note);
-                terminal
-                    .draw(|frame| crate::ui::draw(frame, &mut app))
-                    .unwrap();
-                let shown = format!("{}", terminal.backend());
-                let line = shown.lines().find(|line| line.contains(" ⌕ tea ")).unwrap();
-                assert!(line.contains(&format!(" {words}│")), "{columns}: {shown}");
+                let line = line(columns, note);
+                assert!(line.contains(&format!(" {words}│")), "{columns}: {line}");
             }
         }
     }
