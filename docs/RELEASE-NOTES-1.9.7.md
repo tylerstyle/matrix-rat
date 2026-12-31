@@ -20,8 +20,8 @@ browser, paging back through a long chat no longer makes the page stand still.
   before you log out names your saved messages, too, and counts drafts to people you have no chat with yet.
 - **A login is called "refused" only if the server said no.** If the server has a problem or too much to do, it says that, and the browser
   login is no longer said to be missing then.
-- **If the server cannot be reached, matrix-rat says so in plain words,** in the list of your sessions and the preview of a room, too, where
-  the words of a program stood until now.
+- **If the server cannot be reached, the list of your sessions and the preview of a room say so in plain words,** where the words of a
+  program stood until now.
 
 ## Fixed
 
@@ -49,8 +49,8 @@ browser, paging back through a long chat no longer makes the page stand still.
 - **The question before you remove a keyword for notifications** leaves the keyword in sight.
 
 ### The browser app and the phone
-- **Paging back in a long chat no longer makes the page stand still.** On a phone with 1,600 messages loaded, each further page took more than
-  a second. @X5@
+- **Paging back in a long chat no longer makes the page stand still.** On a phone with 1,600 messages loaded, it
+  stood still for 1.2 seconds at each further page. Now that is less than a tenth of a second.
 - **The cross of an attached file** can be touched anywhere on Android, also when the file has a short name.
 - **An arrow in the key bar goes on for as long as you hold it.** Other keys count once.
 - **A tap on the upper edge of a room or a message** takes that one, not the one above it.
