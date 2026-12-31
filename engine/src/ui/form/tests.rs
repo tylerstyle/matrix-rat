@@ -369,6 +369,20 @@ fn a_line_a_choice_and_a_row_of_the_window_s_own_have_their_places() {
     let (_, _, places) = drawn((60, 6), others);
     let shown: Vec<bool> = places.iter().map(|at| !at.is_empty()).collect();
     assert_eq!(shown, [false, true, true, true]);
+    // Where not all controls have a row, it has one before those above it.
+    let (_, _, places) = drawn((60, 6), |typed| {
+        let mut form = others(typed);
+        let pot = Choice {
+            label: "Pot",
+            value: Vec::new(),
+            focused: false,
+            hit: None,
+        };
+        form.parts.insert(1, Part::Choice(pot));
+        form
+    });
+    let shown = places.iter().filter(|at| !at.is_empty()).count();
+    assert!(shown == 3 && !places[3].is_empty(), "{places:?}");
 }
 
 /// Whoever fills up a window with blank rows needs the lines that the news will have in it.
