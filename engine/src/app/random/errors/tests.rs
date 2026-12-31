@@ -5,6 +5,7 @@ use ratatui::layout::Rect;
 use super::*;
 use crate::app::inventory::{extra_sweep_fixtures, fixtures};
 use crate::app::random::{Broken, Rule, Run};
+use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 use crate::ui::hit::HitId;
 
 const ERROR: &str = "The server said that this is not allowed here, and asks you to try again.";
@@ -416,6 +417,37 @@ fn whatever_a_window_says_went_wrong_is_asked_for() {
     assert!(of_digits(&digits).is_some());
     digits.sent = true;
     assert!(of_digits(&digits).is_none());
+}
+
+/// Who reads on in a low window moves the beginning out of sight. The next thing that goes wrong
+/// has to be seen again.
+#[test]
+fn an_error_that_the_user_has_read_past_is_not_asked_for_and_the_next_one_is() {
+    let window = "extra: verify compare flow emoji";
+    let window = extra_sweep_fixtures()
+        .into_iter()
+        .find(|it| it.name == window);
+    // (In an account, at 41x6.)
+    let mut run = Run::new(&[0, 4 | 8, 41 - 20, 0], &[]);
+    (window.unwrap().setup)(&mut run.app);
+    run.after().unwrap();
+    assert_eq!(of(&run.app).as_deref(), Some(TOO_SMALL));
+
+    run.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    run.after().unwrap();
+    // It holds also after what is no scrolling.
+    run.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    run.after().unwrap();
+    assert!(words_at(&run.app).is_some_and(|(at, _)| at > 0));
+
+    let flow = run.app.verify.flow.as_mut().unwrap();
+    flow.stage = VerifyStage::Cancelled {
+        reason: ERROR.to_owned(),
+    };
+    let broken = run.after().unwrap_err();
+    assert_eq!(broken.rule, Rule::ErrorShown);
 }
 
 /// The window at 41 columns with this error in it, and what takes a click.

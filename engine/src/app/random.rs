@@ -347,6 +347,9 @@ struct Run<'a> {
     /// The last thing done was to scroll: what has the focus may be out of sight now, as
     /// the user wished.
     scrolled: bool,
+    /// An error among words that the user has moved with a key since it came: its beginning may be
+    /// out of sight now, until something else is said.
+    read_on: Option<String>,
     steps: usize,
     /// The app would have ended.
     over: bool,
@@ -391,6 +394,7 @@ impl<'a> Run<'a> {
             height,
             asked: None,
             scrolled: false,
+            read_on: None,
             steps: 0,
             over: false,
             aloud: std::env::var_os("STEPS").is_some_and(|value| value == "1"),
@@ -635,7 +639,16 @@ impl<'a> Run<'a> {
 
     fn input(&mut self, event: InputEvent) {
         self.say(format_args!("{event:?}"));
+        let said = |app: &App| (errors::of(app), errors::words_at(app));
+        let (error, at) = said(&self.app);
         self.app.on_event(event);
+        let (error_now, at_now) = said(&self.app);
+        if error_now != error || error_now != self.read_on {
+            self.read_on = None;
+        }
+        if error_now == error && at.is_some() && at_now.is_some() && at_now != at {
+            self.read_on = error_now;
+        }
     }
 
     fn key(&mut self, key: KeyEvent) -> Result<(), Broken> {
@@ -1088,9 +1101,10 @@ impl<'a> Run<'a> {
     }
 
     /// The rule for what went wrong, in the window `frame`. An error among words that scroll may be
-    /// out of sight where the user has just scrolled.
+    /// out of sight where the user has just scrolled, or has moved these words with a key.
     fn error_rule(&self, frame: Rect) -> Result<(), Broken> {
-        let Some(error) = errors::of(&self.app).filter(|_| !self.scrolled) else {
+        let error = errors::of(&self.app).filter(|_| !self.scrolled);
+        let Some(error) = error.filter(|error| self.read_on.as_ref() != Some(error)) else {
             return Ok(());
         };
         let buffer = self.terminal.backend().buffer();
@@ -1718,6 +1732,7 @@ mod tests {
         ("what went wrong in the login, and in the window that sets up encryption", &[
             "338de4e19f2ec25970b33d7d2a", "2a5b34c78d1ce7f590a91d375a107df5",
             "6ac193e3eb10a8edafb878049dfccbdb7102a826ef0c5bfd26",
+            "ff6b9345cb5181cdf0a5400523a98bc7f1c884467d95",
         ]),
         ("a new room, a room's preview", &[
             "65010200000100", "65010300120303000306", "120102000a14000a1c00",

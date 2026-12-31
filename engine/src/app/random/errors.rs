@@ -198,6 +198,15 @@ pub(super) fn of(app: &App) -> Option<String> {
     as_drawn(error)
 }
 
+/// Where the words of the open window stand that a key moves up and down, if they can hold an error:
+/// the first line in sight, and whether they keep to their end.
+pub(super) fn words_at(app: &App) -> Option<(usize, bool)> {
+    let Some(Modal::Verify(popup)) = &app.modal else {
+        return None;
+    };
+    Some((popup.scroll, popup.at_the_end))
+}
+
 /// An error as a window draws it. None where nothing is seen of it.
 fn as_drawn(error: &str) -> Option<String> {
     Some(sanitize_line(error)).filter(|error| !is_blank(error))
