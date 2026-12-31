@@ -123,8 +123,8 @@ fn every_page_of_every_window_is_in_the_inventory() {
     for page in PAGES.iter().filter(|page| !there.contains(*page)) {
         wrong.push(format!(
             "no test opens the page \"{page}\", which engine/src/app/inventory/every_page.rs \
-             names: add it to `fixtures` in engine/src/app/inventory.rs, and the tests will tell \
-             what else it needs"
+             names: add it to `fixtures` in engine/src/app/inventory/windows.rs, and the tests \
+             will tell what else it needs"
         ));
     }
     none(&wrong);
