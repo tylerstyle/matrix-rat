@@ -1559,6 +1559,41 @@ mod tests {
         ));
     }
 
+    /// Of very many the worker sends the newest ones, and says that there are more.
+    #[test]
+    fn the_newest_pinned_messages_are_listed_with_the_word_that_there_are_more() {
+        let (mut app, _terminal, _commands) = connected();
+        app.perform(Action::OpenPinned);
+        let item = |n: usize| crate::model::PinnedMessage {
+            event_id: format!("${n}:example.org"),
+            sender: "bob".into(),
+            sender_id: Some(BOB.into()),
+            day: "Today".into(),
+            date: None,
+            time: "12:00".into(),
+            snippet: format!("message {n}."),
+            redacted: false,
+            undecryptable: false,
+            ignored: false,
+        };
+        app.on_matrix(MatrixEvent::PinnedList {
+            room_id: ROOM_A.into(),
+            items: (0..50).map(item).collect(),
+            error: Some("Showing newest 50 of 60 pinned messages.".into()),
+        });
+        for (width, height) in [(100, 30), (60, 10), (24, 9)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            for (code, highlighted) in
+                [(KeyCode::Home, "message 0."), (KeyCode::End, "message 49.")]
+            {
+                app.on_event(key(code));
+                let text = screen(&mut app, &mut terminal);
+                find(&text, highlighted);
+                find(&text, "Showing newest 50");
+            }
+        }
+    }
+
     #[test]
     fn pins_permissions_badge_popup_jump_unpin_redacted_ignored_and_unread_line() {
         let (mut app, mut terminal, mut commands) = connected();

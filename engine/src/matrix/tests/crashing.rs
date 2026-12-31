@@ -11,11 +11,12 @@ use tokio::sync::mpsc::unbounded_channel;
 use crate::matrix::ActiveClientSlot;
 use crate::matrix::ended::Ended;
 use crate::matrix::keep_tokens::TokenWrites;
+use crate::matrix::session_loop::watch_room_state;
 use crate::matrix::sync_start_stop::{SyncStarted, SyncStopGuard};
 use crate::matrix::{
     DevicesEvent, Fetching, MatrixEvent, ReauthKind, ReauthTarget, Recovered, SecretStoreMode,
     Worker, WorkerOptions, agent, calls, direct, emotes, left, manage, people, recovery, rooms,
-    safety, session, watch_room_state,
+    safety, session,
 };
 use crate::paths::Paths;
 use crate::picture_metadata::Metadata;

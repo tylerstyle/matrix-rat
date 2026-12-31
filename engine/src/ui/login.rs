@@ -9,6 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
 use super::field::{Field, form_field};
+use super::form::fit_lines;
 use super::hit::{HitId, InputTarget};
 use super::modal::{button, centered, draw_paste_text, popup, row};
 use crate::action::Action;
@@ -624,6 +625,7 @@ fn login_short(
     let gap_fb = usize::from(has_fields && has_buttons && rem > 0);
     rem -= gap_fb;
     let gap_bm = usize::from((has_fields || has_buttons) && has_msg && rem > 0);
+    let shown_urgent = fit_lines(wrapped_urgent, show_urgent, usize::from(inner.width));
 
     let mut y = 0u16;
     for (idx, slot) in fields.into_iter().enumerate() {
@@ -687,9 +689,8 @@ fn login_short(
     } else {
         inner.height
     };
-    for (line, role) in wrapped_urgent
+    for (line, role) in shown_urgent
         .into_iter()
-        .take(show_urgent)
         .chain(wrapped_notes.into_iter().take(show_notes))
     {
         if y >= msg_limit {

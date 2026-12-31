@@ -3,7 +3,8 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 
-use super::{slot_pills, subview_news};
+use super::bottom_line::subview_news;
+use super::buttons::slot_pills;
 use crate::app::App;
 use crate::images::AvatarKind;
 use crate::lineedit::LineEdit;

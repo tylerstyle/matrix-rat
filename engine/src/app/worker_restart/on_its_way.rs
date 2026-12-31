@@ -913,6 +913,40 @@ fn pinned(id: &str) -> PinnedMessage {
     }
 }
 
+/// Enter and Delete act on what is highlighted there, also before the answer is here.
+#[test]
+fn the_pinned_messages_stay_in_sight_while_a_new_connection_looks_them_up() {
+    let mut seat = Seat::new();
+    seat.app.perform(Action::OpenPinned);
+    let list = |ids: &[&str]| MatrixEvent::PinnedList {
+        room_id: ROOM.into(),
+        items: ids.iter().map(|id| pinned(id)).collect(),
+        error: None,
+    };
+    seat.app.on_matrix(list(&["$one", "$two"]));
+    match &mut seat.app.modal {
+        Some(Modal::Pinned(popup)) => popup.point_at(1),
+        _ => panic!("the window stays"),
+    }
+    let highlighted = |seat: &Seat| match &seat.app.modal {
+        Some(Modal::Pinned(popup)) => popup.selected_item().map(|item| item.event_id.clone()),
+        _ => panic!("the window stays"),
+    };
+
+    told(&mut seat);
+    restart(&mut seat);
+    let asked = told(&mut seat);
+    let is_asked = |command: &MatrixCmd| matches!(command, MatrixCmd::FetchPinned { .. });
+    assert!(asked.iter().any(is_asked));
+    seat.seen();
+    let text = seat.window_text();
+    assert_eq!(text.matches("Lunch at one").count(), 2, "{text}");
+    assert_eq!(highlighted(&seat).as_deref(), Some("$two"));
+
+    seat.app.on_matrix(list(&["$three", "$one", "$two"]));
+    assert_eq!(highlighted(&seat).as_deref(), Some("$two"));
+}
+
 /// They are asked for again whenever one is pinned or unpinned.
 #[test]
 fn the_pinned_messages_stay_where_the_worker_refused_to_look_again() {

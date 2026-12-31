@@ -4,9 +4,10 @@
 use super::collect::{ArchiveStage, Popup as CollectPopup};
 use super::mouse::ScrollAmount;
 use super::*;
+use crate::action::Action;
 use crate::devices::SessionStage;
 use crate::input::KeyEvent;
-use crate::keymap::{Context, EditorStage};
+use crate::keymap::{self, Context, EditorStage};
 use crate::lists::{Keys, Move, Place};
 use crate::manage::{
     InfoPopup, NewPopup, OnTop, PermAction, RoomSetting, SettingSubview, Stage as NewStage,

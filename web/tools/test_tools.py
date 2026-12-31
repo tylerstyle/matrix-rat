@@ -1775,6 +1775,56 @@ assert.equal(reload.closed, true, "a reload waits for the question that comes at
         )
         self.assertEqual(done.returncode, 0, msg=f"stdout={done.stdout}\nstderr={done.stderr}")
 
+    def test_a_closed_page_says_nothing_after_the_check_that_closed_it(self) -> None:
+        # A failed request counts for the check before it. The browser answers a closing before it has
+        # passed on all that the page still had to say.
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH")
+        driver = (REPO_ROOT / "web" / "check" / "smoke" / "driver").as_uri()
+        harness = f"""
+import assert from "node:assert/strict";
+import {{ ok }} from "{driver}/run.mjs";
+import {{ connect }} from "{driver}/devtools.mjs";
+import {{ networkLines }} from "{driver}/network.mjs";
+import {{ Page }} from "{driver}/page.mjs";
+// A browser that answers the closing, then tells of a refused request, then lets go of the tab.
+globalThis.fetch = async () => ({{ json: async () => ({{ webSocketDebuggerUrl: "ws://made.up" }}) }});
+globalThis.WebSocket = class {{
+  constructor() {{ setTimeout(() => this.onopen(), 0); }}
+  says(what, ms) {{ setTimeout(() => this.onmessage({{ data: JSON.stringify(what) }}), ms); }}
+  send(text) {{
+    const {{ id, method, params }} = JSON.parse(text);
+    if (params.targetId === "gone") return this.says({{ id, error: {{ message: "No target with given id found" }} }}, 0);
+    this.says({{ id, result: {{}} }}, 0);
+    if (method !== "Target.closeTarget") return;
+    const entry = {{ source: "network", level: "error", text: "status of 403", url: "http://made.up/_matrix/client/v3/refresh" }};
+    this.says({{ method: "Target.detachedFromTarget", params: {{ sessionId: "another tab's" }} }}, 5);
+    this.says({{ method: "Log.entryAdded", sessionId: "s", params: {{ entry }} }}, 30);
+    this.says({{ method: "Target.detachedFromTarget", params: {{ sessionId: "s" }} }}, 60);
+  }}
+}};
+await connect();
+const page = new Page("made up", "s", null);
+page.targetId = "t";
+ok("before", true);
+await page.close();
+ok("the check that closed it", true);
+await new Promise((resolve) => setTimeout(resolve, 100));
+assert.deepEqual(networkLines.map((line) => line.after), ["before"]);
+// A tab that is closed already is an error at once, as the parts that close one twice expect.
+page.targetId = "gone";
+const began = Date.now();
+await assert.rejects(page.close(), /No target/);
+assert.ok(Date.now() - began < 5000, "nothing is waited for");
+process.exit(0);
+"""
+        # (As smoke.sh calls it: the page's address, then the browser's port.)
+        done = subprocess.run(
+            [node, "--input-type=module", "-e", harness, "smoke.mjs", "http://made.up/", "1"],
+            capture_output=True, text=True, check=False
+        )
+        self.assertEqual(done.returncode, 0, msg=f"stdout={done.stdout}\nstderr={done.stderr}")
+
     def test_every_value_noted_in_the_smoke_check_has_its_kind(self) -> None:
         check = REPO_ROOT / "web" / "check"
         module = (check / "looked-for.mjs").read_text(encoding="utf-8")

@@ -67,6 +67,35 @@ fn leaving_asks_first() {
     assert_eq!(app.room().unwrap().id, CHAT);
 }
 
+/// A second press at the same place is for the same row.
+#[test]
+fn the_row_that_asks_stays_in_its_place_where_the_details_did_not_come() {
+    let (mut app, mut terminal, mut commands) = connected();
+    app.on_event(key(KeyCode::F(4)));
+    let why = "Could not load the details";
+    answer(
+        &mut app,
+        ManageEvent::Info {
+            room_id: ROOM.into(),
+            result: Err(why.into()),
+        },
+    );
+    sent(&mut commands);
+    let before = screen(&mut app, &mut terminal);
+    find(&before, why);
+    let (column, row) = find(&before, "Leave room");
+    app.clicks_apart();
+    app.on_event(click(column, row));
+    let asks = screen(&mut app, &mut terminal);
+    find(&asks, "Enter again to leave");
+    assert_eq!(find(&asks, "Leave room"), (column, row), "{before}{asks}");
+    assert!(!asks.contains("Loading…"), "{asks}");
+    // Who does not want to sees again what was told before.
+    app.on_event(key(KeyCode::Esc));
+    assert_eq!(app.window_asks(), None);
+    find(&screen(&mut app, &mut terminal), why);
+}
+
 #[test]
 fn the_words_are_of_declining_an_invitation_and_of_withdrawing_a_request_to_join() {
     // What is shown while it is under way, and in the end.

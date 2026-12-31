@@ -242,7 +242,7 @@ impl App {
     /// Something is pressed: what the window said of the last thing is no news any more.
     fn forget_what_was_said(&mut self) {
         match &mut self.modal {
-            Some(Modal::RoomInfo(info)) => (info.error, info.notice) = (None, None),
+            Some(Modal::RoomInfo(info)) => info.forget_what_was_said(),
             Some(Modal::UserInfo(popup)) => (popup.error, popup.notice) = (None, None),
             _ => {}
         }

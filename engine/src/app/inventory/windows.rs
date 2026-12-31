@@ -402,7 +402,8 @@ pub(in crate::app) fn fixtures() -> Vec<Fixture> {
         Fixture {
             name: "room info listing question",
             setup: |app| {
-                let mut info = room_info_base();
+                // (Nothing leads there before the details have come.)
+                let mut info = super::filled_windows::populated_room_info();
                 info.on_top = OnTop::Page(SettingSubview::ListConfirm {
                     focus: 2,
                     scroll: 0,

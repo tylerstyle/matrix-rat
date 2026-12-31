@@ -1,7 +1,12 @@
-//! The two questions about a person in a room: why they are banned or removed, and which role
-//! they get.
+//! The two questions about a person in a room that are asked in a window's last rows: why they are
+//! banned ([`draw_ban_prompt`]), and which role they get ([`draw_role_chooser`]). Room info and User
+//! info both ask them. What is typed and chosen is kept in `manage/moderation.rs`.
+//!
+//! While something is about to happen to somebody that is not simply taken back ([`at_stake`]), the
+//! title of the window names them ([`title_naming`]).
 
-use super::{fit, wrap_words};
+use super::modal::fit;
+use super::row_words::wrap_words;
 use crate::app::App;
 use crate::app::question::About;
 use crate::manage::{BanPrompt, Confirm, RoleChooser};
@@ -132,12 +137,12 @@ fn role_lines(chooser: &RoleChooser, room: usize) -> Vec<(usize, String)> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::ui) struct RoleRows {
     /// Lines of the options.
-    pub(super) options: usize,
+    options: usize,
     /// Lines of what is asked.
-    pub(super) asked: usize,
-    pub(super) heading: bool,
+    asked: usize,
+    heading: bool,
     /// The line above them all.
-    pub(super) rule: bool,
+    rule: bool,
 }
 
 impl RoleRows {
@@ -241,9 +246,9 @@ pub(in crate::ui) fn title_naming(what: &str, name: &str, user_id: &str, room: u
 
 /// What is asked in the list of roles before the chosen one is given.
 pub(in crate::ui) struct RoleQuestion {
-    pub(super) lines: Vec<String>,
+    lines: Vec<String>,
     /// It takes the place of the heading.
-    pub(super) is_heading: bool,
+    is_heading: bool,
 }
 
 impl RoleQuestion {

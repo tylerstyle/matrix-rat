@@ -34,6 +34,7 @@ fn debug_output_names_nothing_private() {
     assert!(!text.contains("Secret") && !text.contains("bob"));
     let mut info = InfoPopup::new("!r:example.org", "Secret plans", RoomKind::Room);
     info.set_details(details(&[("alice", false)]));
+    info.details_failed("alice is not in Secret plans".into());
     let text = format!("{info:?}");
     assert!(!text.contains("Secret") && !text.contains("alice"));
 }

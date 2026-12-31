@@ -10,7 +10,8 @@ use serde_json::Value;
 
 use super::*;
 use crate::matrix::chaos::{Fault, Proxy, Rule};
-use crate::matrix::{MatrixEventRx, MatrixHandle, spawn};
+use crate::matrix::testing::spawn_that_asks_for_older;
+use crate::matrix::{MatrixEventRx, MatrixHandle};
 use crate::paths::Paths;
 
 fn homeserver() -> String {
@@ -158,7 +159,7 @@ impl Alice {
             profile: "it".into(),
         };
         paths.create_dirs().unwrap();
-        let (handle, events) = spawn(paths);
+        let (handle, events) = spawn_that_asks_for_older(paths);
         handle.send(MatrixCmd::LoginPassword {
             homeserver,
             username: "alice".to_owned(),

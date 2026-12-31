@@ -398,16 +398,16 @@ fn an_answer_that_comes_too_late_is_none() {
 /// user does.
 type Way = (&'static str, &'static str, fn(&mut App));
 
-/// All that the user can quit with. Most of it performs the action, for which `app.rs` asks. The
+/// All that the user can quit with. Most of it performs the action, for which `app/perform.rs` asks. The
 /// picture viewer and the video take their keys by themselves, each with a call of its own. (Only
 /// the browser shows a video, and it has no Quit: should a terminal show one, it asks, too.)
 const WAYS: [Way; 8] = [
-    ("the key", "app.rs", ctrl_q),
-    ("the key, over the help", "app.rs", |app| {
+    ("the key", "app/perform.rs", ctrl_q),
+    ("the key, over the help", "app/perform.rs", |app| {
         app.help_open = true;
         ctrl_q(app);
     }),
-    ("the key, over a window", "app.rs", |app| {
+    ("the key, over a window", "app/perform.rs", |app| {
         app.perform(Action::OpenPalette);
         assert!(app.modal.is_some());
         ctrl_q(app);
@@ -423,12 +423,14 @@ const WAYS: [Way; 8] = [
         assert!(app.open_video(0) && app.video_open());
         ctrl_q(app);
     }),
-    ("the action", "app.rs", |app| app.perform(Action::Quit)),
-    ("the palette", "app.rs", |app| {
+    ("the action", "app/perform.rs", |app| {
+        app.perform(Action::Quit)
+    }),
+    ("the palette", "app/perform.rs", |app| {
         finds_quit(app);
         press(app, KeyCode::Enter, KeyModifiers::NONE);
     }),
-    ("a click in the palette", "app.rs", |app| {
+    ("a click in the palette", "app/perform.rs", |app| {
         finds_quit(app);
         let entry = app.hits.rect_of(HitId::Palette(0)).expect("it is listed");
         clicks(app, entry.x + 1, entry.y);

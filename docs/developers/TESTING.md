@@ -63,7 +63,7 @@ the compiler says so.
 | `app/inventory.rs`, `app/inventory/` | every window has a way out by key and by tap and fits a phone, every action can be reached without `Ctrl`, `Alt` and `Esc` |
 | `app/random.rs` | random keys, clicks and sizes: nothing panics, every click target is on the screen, `Esc` leads home, no message is drawn as it was before |
 | `app/kept_rows.rs` | the rows of the messages, kept from frame to frame, are laid out again when a setting or anything else that they depend on changes; the frame for it comes by itself, and an app that nobody touches comes to rest |
-| `app/fresh.rs` | after a logout nothing of the session is left in the app |
+| `app/fresh.rs`, `app/fresh/` | after a logout nothing of the session is left in the app |
 | `app/samples.rs` | one of every event that a worker can send, for the others in this table |
 | `app/tests.rs`, `modal/tests.rs` | nothing private in the `Debug` output |
 | `app/decided.rs`, `pages.rs`, `app/worker_restart/every_request.rs`, and the files named `every_…` | nothing is forgotten about a new command, window or message: [ADDING.md](ADDING.md) says which test asks for what |
@@ -116,10 +116,11 @@ MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
   [SDK-WORKAROUNDS.md](SDK-WORKAROUNDS.md#homeservers).
 - For the login by QR code there are `scripts/dev-homeserver.sh tuwunel-oidc` and `continuwuity-oauth`.
   Those tests leave themselves out on a server without OAuth.
-- **A room can open empty** right after a login with an account that ignores somebody: the SDK then
-  clears its event cache of every room, now and then after it was filled. The app asks for older messages
-  by itself. A test that waits for a message from before the login asks too: `asks_for_older` in
-  `matrix/rooms/tests.rs`.
+- **A room can open empty** right after a login with an account that has an ignore list, an empty one too
+  (alice's, once a test had her ignore somebody and take it back): the SDK then clears its event cache of
+  every room, now and then after it was filled. The app asks for older messages by itself. A test that
+  waits for a message from before the login asks too. Start its worker with `spawn_that_asks_for_older`
+  (`matrix/testing.rs`), or take `asks_for_older` (`matrix/rooms/tests.rs`) into its own loop.
 - Continuwuity now and then answers a sync with "pdu should have a shortstatehash", several times in a
   row. A test that waits for something then runs out of time. Run it again; any other failure has a
   cause that you look for.

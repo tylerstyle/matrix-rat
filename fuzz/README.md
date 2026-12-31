@@ -79,7 +79,7 @@ build or a run failed, 2 for a usage error. Nothing starts it by itself.
 | `keys` | a key in the `[keys]` config | text |
 | `edit_marks` | the mentions and emoji an edit starts with | HTML |
 | `osc11` | the terminal's replies at start | bytes |
-| `app_events` | the demo app with keys, clicks, scrolls, pastes, window sizes from 20x6 to 200x60, waits and everything the worker can say (`engine/src/app/samples.rs`), drawn after each; the rules are in `engine/src/app/random.rs` | window, kind of app, size, then three bytes for each event |
+| `app_events` | the demo app with keys, clicks, scrolls, pastes, window sizes from 20x6 to 200x60, waits, everything the worker can say (`engine/src/app/samples.rs`) and what goes wrong in the open window (`put` in `engine/src/app/random/errors.rs`), drawn after each; the rules are in `engine/src/app/random.rs` | window, kind of app, size, then three bytes for each event |
 | `webm_opus` | differential check of streaming `WebmOpusStream` vs whole-slice `remux_bounded` / salvage across arbitrary chunk splits | split header, WebM bytes |
 
 `corpus/<target>/` holds the seeds (taken from the unit tests; those of `animation` are
@@ -94,7 +94,8 @@ programs, keeps its things in memory, and what it asks of the machine is dropped
 every event the rules are checked (every click target is on the screen and in its window, what
 has the focus can be seen, a window shows its way out, `Esc` leads home, a button that asks to
 be pressed again stays where it is and its question can be read, a new recovery key is whole
-or says that it is cut, the palette opens). What does not hold yet is in the table `KNOWN`
+or says that it is cut, a window shows the beginning of what went wrong, the palette opens).
+What does not hold yet is in the table `KNOWN`
 there, each with its shortest input: the rule is off for exactly that, and a test fails when
 an entry holds after all, so that it is taken out. A rule that is broken and not fixed at once
 goes into that table; a panic of the app goes into `OPEN`, as with the other targets.

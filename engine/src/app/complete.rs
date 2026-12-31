@@ -597,8 +597,9 @@ crate::app::fresh::fields!(CompleteState {
 mod tests {
     use super::*;
     use crate::action::Action;
-    use crate::app::{Config, MatrixHandle};
+    use crate::app::MatrixHandle;
     use crate::complete::Kind;
+    use crate::config::Config;
     use crate::input::{InputEvent, KeyEvent};
     use crate::matrix::{MatrixEvent, RoomCategory, RoomSummary};
     use crate::model::{ItemRef, Message};

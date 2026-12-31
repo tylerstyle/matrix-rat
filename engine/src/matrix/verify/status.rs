@@ -22,7 +22,8 @@ use super::{BackupStatus, DeviceTrust, Identity, Security};
 use crate::matrix::direct::Door;
 use crate::matrix::own_keys::{self, OwnKeys};
 use crate::matrix::requests::BOTH_TRIES;
-use crate::matrix::{MatrixEvent, RecoveryStatus, recovery_status};
+use crate::matrix::sync_state::recovery_status;
+use crate::matrix::{MatrixEvent, RecoveryStatus};
 use crate::rt;
 
 /// Whether this device is verified, for a loop that turns for other things too, polled

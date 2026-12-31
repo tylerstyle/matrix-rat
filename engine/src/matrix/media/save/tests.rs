@@ -304,7 +304,8 @@ async fn uploaded_file_is_saved_into_bytes() {
     use matrix_sdk::attachment::AttachmentConfig;
     use matrix_sdk::config::SyncSettings;
 
-    use crate::matrix::{MatrixCmd, spawn};
+    use crate::matrix::MatrixCmd;
+    use crate::matrix::testing::spawn_that_asks_for_older;
     use crate::paths::Paths;
 
     let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
@@ -351,7 +352,7 @@ async fn uploaded_file_is_saved_into_bytes() {
         profile: "it".into(),
     };
     paths.create_dirs().unwrap();
-    let (handle, mut events) = spawn(paths);
+    let (handle, mut events) = spawn_that_asks_for_older(paths);
     handle.send(MatrixCmd::LoginPassword {
         homeserver,
         username,

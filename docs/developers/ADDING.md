@@ -34,7 +34,7 @@ The example is `Action::Doctor`, which opens "What the app found here".
 | Where | What you decide |
 |---|---|
 | `action/table.rs` | the row. An action that no key can be bound to is named in the second half of the table. |
-| `App::carry_out` | which function does it |
+| `App::carry_out` in `app/perform.rs` | which function does it |
 | `action_enabled` in `palette/actions.rs` | when the palette greys it |
 
 **The tests ask:**
@@ -76,12 +76,16 @@ Read `doctor.rs`, `app/doctor.rs` and `ui/doctor.rs` for a small one, and the th
 3. `ui/<subject>.rs`: a `draw` function. What can be clicked gets a `HitId`.
    - Words, fields and buttons: a list of these parts for `draw_form` (`ui/form.rs`), or a `Dialog`
      (`ui/dialog.rs`) where they stand in the usual order. The window is as high as they are, and what
-     gives way on a low screen is the same in all of them. `ui/report.rs` is a small one.
+     gives way on a low screen is the same in all of them. `ui/report.rs` is a small one. A row that is
+     like none of the parts is left free for you to draw (`Part::Own`).
    - Only a text that scrolls: `text_popup` (`ui/text_popup.rs`).
    - Anything else, a list for example: `centered` and `popup` from `ui/modal.rs` draw the frame and the
      hint line, whose `Esc` can be tapped. A text field is drawn by `form_field` (`ui/field.rs`), which
      takes its clicks and sets the cursor, and a row of buttons by `pill_row` (`ui/pills.rs`): it leaves
-     none out where it is narrow. If they have shorter words for that, `in_one_row` picks them.
+     none out where it is narrow. If they have shorter words for that, `in_one_row` picks them. What
+     became of something is drawn by `draw_last_row`, and where a low window has no row for it by
+     `popup_told`, in the title. A question about the selected row must not cover it: `ask`
+     (`ui/row_words.rs`) says where it stands.
 
 A window scrolls when it does not fit, keeps its hint line, and works at 80x24 and in the 40 columns of
 a phone.
@@ -94,12 +98,13 @@ a phone.
 | `App::on_modal_key` | its keys |
 | `App::close_modal` | what `Esc` does: close it, or go one step back in it |
 | `App::binds` | which chords it takes for itself. The browser keeps the others. |
-| `App::closes_with_the_session` | whether it goes when the session ends. What shows rooms or messages does. |
+| `App::closes_with_the_session` in `app/reset.rs` | whether it goes when the session ends. What shows rooms or messages does. |
 | `App::clear_in_flight_for_restart` | what it waits for. After a restart of the worker that answer never comes, so let go of it here. |
 | `list_keys` in `app/lists.rs` | which keys move in its list |
 | `page_of` in `app/held.rs` | whether it has pages, each as good as a window of its own |
 | `enter_in` in `app/held.rs` | what Enter does. `Shows`: it only opens or shows something. `Acts`: it changes something. `Settles`: it answers a question, or sends at once what others see. This keeps an Enter that was meant for the window before from doing harm. |
 | `focused_text` in `app/text_field/focused.rs` | which of its text fields has the keys |
+| `of` and `put` in `app/random/errors.rs` | where it keeps what went wrong, and how that comes there. The random events look whether it can be seen, on the lowest screen too. |
 
 **With a text field** it needs an `InputTarget` (`ui/hit.rs`) too. The compiler then asks three things in
 `app/text_field/line.rs`: where the field is and when it takes text (`line_mut`), what follows when its
@@ -163,7 +168,7 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 1. `config.rs`: the field of `Config` with its default, and its line in `Config::parse`. A value that is
    not understood keeps the default and is told to the user.
 2. `modal/settings.rs`: a line in `settings!`, at its place in the menu, with which of the two apps has it.
-3. `app.rs`: a field of `App`, filled from the config in the constructor.
+3. `app.rs`: a field of `App`. `app/start.rs`: its first value, from the config.
 
 **The compiler asks:**
 
@@ -173,14 +178,14 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 | `group`, `kind`, `label` and `hint_for` in `modal/settings.rs` | its group in the menu, its kind (`SettingKind`: a switch, a choice, a text and others), its name and its hint |
 | `App::setting_value` | what its row shows |
 | `App::change_setting` | how it changes. Save it there with `save_setting`. |
-| `App::reset_session` | that the field of `App` stays when the session ends, as every setting of the device does: it names all fields, and this one with a `_` |
+| `App::reset_session` in `app/reset.rs` | that the field of `App` stays when the session ends, as every setting of the device does: it names all fields, and this one with a `_` |
 
 **The tests ask:**
 
 - `config.rs`: `all_fields_round_trip_through_toml_edit_parser` names every field. Give it a value other
   than the default in `EVERY_SETTING_CHANGED`.
-- `app/fresh.rs`: the field in `fields!` for `App`, which does not compile without it, and its name in
-  the list `STAYS`.
+- `app/fresh/fields.rs`: the field in `fields!` for `App`, which does not compile without it.
+  `app/fresh/stays.rs`: its name in the list `STAYS`.
 - `palette/settings.rs`: its entry in `collect_settings`, with the words it is found by.
 - `app/settings/kept.rs`: that a changed value is there at the next start, so that the name in
   `save_setting` is the one in `Config::parse`, and its row in the table of `docs/SETTINGS.md`.
@@ -200,10 +205,10 @@ big two.
 
 1. The variants of `MatrixCmd` (`matrix/protocol/commands.rs`) and `MatrixEvent`
    (`matrix/protocol/events.rs`).
-2. `matrix/<subject>.rs`: the work. **Keep the arm in the worker's loop small:** a request runs in a
-   task of its own (`rt::spawn`), or the loop stands still for as long as the server takes. Every
-   request ends with one answer, also when it fails, panics or takes too long: start it by a function
-   of `matrix/answer.rs`, which sees to that. Work that asks the server gets a limit
+2. `matrix/<subject>.rs`: the work. **Keep the arm in the worker's loop
+   (`matrix/session_loop.rs`) small:** a request runs in a task of its own (`rt::spawn`), or the loop
+   stands still for as long as the server takes. Every request ends with one answer, also when it
+   fails, panics or takes too long: start it by a function of `matrix/answer.rs`, which sees to that. Work that asks the server gets a limit
    (`matrix/requests.rs` has the usual ones): the browser's SDK gives no request up by itself. What is
    only put in order once the server has done it stays outside of that limit (`afterwards` in
    `matrix/answer.rs`), or something that is done is told as failed.
