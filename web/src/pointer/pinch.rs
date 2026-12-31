@@ -1,8 +1,8 @@
 //! Two fingers on the grid ([`PinchZoom`]): each time the distance between them has changed enough
-//! since the last step, the text becomes a step larger or smaller. Safari on iOS tells of the same
-//! gesture in a way of its own, as a scale; while it does, the fingers are not counted a second
-//! time. After such a gesture a finger that is still down does nothing until all have left the
-//! screen. In the picture viewer two fingers zoom the picture instead (`viewer.rs`).
+//! since the last step, the text becomes a step larger or smaller. When one of them is lifted, the
+//! other does nothing until it has left the screen, too. Safari on iOS tells of the same gesture in
+//! a way of its own, as a scale; while it does, the fingers are not counted a second time. In the
+//! picture viewer two fingers zoom the picture instead (`viewer.rs`).
 
 /// Minimum span (`px`) between two touch pointers before a pinch-to-resize locks on.
 pub const MIN_PINCH_SPAN_PX: f64 = 20.0;

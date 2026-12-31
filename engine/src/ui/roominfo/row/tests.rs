@@ -1,5 +1,5 @@
-//! The rows of image packs; and that both arrows of the notifications can be seen and clicked on
-//! screens of 27 to 80 columns.
+//! The rows of image packs, and that `Debug` tells neither the name nor the key of one; and that
+//! both arrows of the notifications can be seen and clicked, on five screens of 27 to 80 columns.
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;

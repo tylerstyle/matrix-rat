@@ -1,5 +1,5 @@
 //! Which cell a point is in, also on a border and beside the grid, and the buttons and modifiers.
-//! The tests of the wheel and of fingers use the same grid ([`GRID`]).
+//! The tests of the wheel, of one finger and of two use the same grid ([`GRID`]).
 
 use super::*;
 

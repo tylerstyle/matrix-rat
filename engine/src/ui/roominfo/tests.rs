@@ -1,4 +1,4 @@
-//! What the tests of the pages and of the rows share: a page of the settings on a screen
+//! What the tests of the other files here share: a page of the settings on a screen
 //! ([`setting_page`], [`shown`]) and a room with all its settings ([`full_settings_details`]). The
 //! test here is about the place of the window: it covers no row of a message at the bottom of the
 //! screen that takes two.

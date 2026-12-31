@@ -1,5 +1,5 @@
-//! When two fingers make a step, Safari's scale, and that after a lift that the browser did not
-//! tell the next finger works again.
+//! When two fingers make a step, and that the one that stays longer does nothing; Safari's scale;
+//! and that after a lift that the browser did not tell the next finger works again.
 
 use super::*;
 use crate::pointer::tests::GRID;

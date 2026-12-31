@@ -1,7 +1,9 @@
 //! What the last line of Room info says ([`status_text`]). A question that is open comes before all
-//! else, then what is being done, what went wrong and what is done; otherwise it says what the
-//! selected row is for. What is asked before something is done is in [`confirm_prompt`]. A page of
-//! the settings has such a line, too, with words of its own ([`subview_status`]).
+//! else, then what is being done, what went wrong and what is done; otherwise it says how to go on
+//! in what is open, or what the selected row is for. The words of the questions are in
+//! [`confirm_prompt`]; before a room is left, the window says more
+//! ([`InfoPopup::ways_to_ask_to_leave`]). A page of the settings has such a line, too, with words
+//! of its own ([`subview_status`]).
 
 use ratatui::Frame;
 use ratatui::layout::Rect;

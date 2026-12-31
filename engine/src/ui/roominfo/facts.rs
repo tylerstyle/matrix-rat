@@ -90,7 +90,7 @@ fn format_retention_duration(d: std::time::Duration) -> String {
     parts.join(" ")
 }
 
-pub(in crate::ui) fn format_retention(retention: RoomRetention) -> Option<String> {
+pub(super) fn format_retention(retention: RoomRetention) -> Option<String> {
     match (retention.min_lifetime, retention.max_lifetime) {
         (None, None) => None,
         (Some(min), None) => Some(format!(

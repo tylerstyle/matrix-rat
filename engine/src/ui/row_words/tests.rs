@@ -1,5 +1,5 @@
-//! How a hint is wrapped, and that a question can be read beside its row in windows of 8 to 48
-//! columns and 2 to 8 rows.
+//! How a hint is wrapped; and that a question can be read beside its row, or is withdrawn where it
+//! has no room, in windows of 8 to 48 columns and 2 to 8 rows.
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;

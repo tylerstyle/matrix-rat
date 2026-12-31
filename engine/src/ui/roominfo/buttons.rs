@@ -15,7 +15,7 @@ pub(super) fn buttons_width(buttons: &[(&str, Click)]) -> usize {
     buttons.iter().map(|(label, _)| width(label) + 1).sum()
 }
 
-pub(in crate::ui) fn tight_pills_width(pills: &[(&str, Click)]) -> usize {
+pub(super) fn tight_pills_width(pills: &[(&str, Click)]) -> usize {
     if pills.is_empty() {
         0
     } else {

@@ -1,6 +1,7 @@
 //! The row of a member in Room info: the name, the ID, and at the right end the role and whether
 //! they are invited, banned or ignored. On the selected row there are buttons for what can be done
-//! with them. Where not all of it fits beside the name, the role goes first, then the buttons.
+//! with them. Where these and the words at the end do not both fit beside the name, only the
+//! buttons are shown; where they do not fit either, the words again, if there is room.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;

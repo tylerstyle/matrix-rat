@@ -1,5 +1,5 @@
-//! The rooms of a space on a phone and on a computer: their buttons, what is said of them, and what
-//! the window's footer says of the selected one.
+//! The rooms of a space: their buttons on a phone; and on a phone and a computer what is said of
+//! them, and what the window's footer says of the selected one.
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;

@@ -1,5 +1,6 @@
-//! Tap, long press and swipe, one after the other and with a second finger; a finger whose lift the
-//! browser did not tell; and who gets a tap where something else has come under the finger.
+//! Tap, long press and swipe, also with a second finger; how quick a swipe has to be to go on by
+//! itself; a finger whose lift the browser did not tell; that a tap keeps its cell when the grid
+//! becomes smaller; and who gets a tap where something else has come under the finger.
 
 use super::*;
 use crate::pointer::tests::GRID;

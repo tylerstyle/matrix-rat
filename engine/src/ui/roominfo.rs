@@ -1,6 +1,6 @@
 //! The window "Room info", about a room or a space, and the window "New chat or room". Here they
-//! are only drawn: what can be done in them is in `crate::manage`, and their keys are in
-//! `app/rooms.rs`.
+//! are only drawn: what they hold is in `crate::manage`, and what their keys do in `app/rooms.rs`
+//! and `app/rooms/`.
 //!
 //! | File | Holds |
 //! |---|---|
