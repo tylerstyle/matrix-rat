@@ -18,6 +18,8 @@ browser, paging back through a long chat no longer makes the page stand still.
 - **Room info shows each part as soon as it is there.** A server that is slow with the list of members no longer holds up the rest.
 - **After your session has ended,** the next login tells you once how many files, voice messages and changes were not sent. The question
   before you log out names your saved messages, too, and counts drafts to people you have no chat with yet.
+- **A login is called "refused" only if the server said no.** If the server has a problem or too much to do, it says that, and the browser
+  login is no longer said to be missing then.
 - **If the server cannot be reached, matrix-rat says so in plain words,** in the list of your sessions and the preview of a room, too, where
   the words of a program stood until now.
 
