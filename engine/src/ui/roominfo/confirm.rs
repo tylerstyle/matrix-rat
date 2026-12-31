@@ -5,7 +5,8 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 
-use super::{slot_pills, subview_news};
+use super::bottom_line::subview_news;
+use super::buttons::slot_pills;
 use crate::app::App;
 use crate::lineedit::LineEdit;
 use crate::manage::InfoPopup;

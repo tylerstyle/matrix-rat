@@ -1,7 +1,9 @@
 //! The pages behind the lines of a room's settings: who may join, encryption, a new version of
 //! the room, spaces, its picture, its addresses and who may do what.
 
-use super::{draw_pill_buttons, draw_slot_buttons, draw_subview_status, hit, info_rect};
+use super::bottom_line::draw_subview_status;
+use super::buttons::{draw_pill_buttons, draw_slot_buttons, tight_pills_width};
+use super::{hit, info_rect};
 use crate::app::App;
 use crate::app::question::About;
 use crate::manage::{
@@ -546,14 +548,6 @@ fn address_pills(
         ));
     }
     pills
-}
-
-pub(super) fn tight_pills_width(pills: &[(&str, Click)]) -> usize {
-    if pills.is_empty() {
-        0
-    } else {
-        pills.iter().map(|(l, _)| width(l)).sum::<usize>() + pills.len() - 1
-    }
 }
 
 /// The end of the question before an address goes, by itself where the whole has no room.
