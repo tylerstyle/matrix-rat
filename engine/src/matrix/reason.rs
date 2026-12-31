@@ -35,7 +35,7 @@ pub(super) fn explain(err: &(dyn Error + 'static)) -> String {
     if let Some(answer) = request.and_then(HttpError::as_client_api_error)
         && let Some(kind) = answer.error_kind()
     {
-        return refusal(kind, server_text(answer));
+        return refusal(kind, server_text(answer), logsafe::kind(err));
     }
     let renewal = request.and_then(renewal);
     let why = renewal.unwrap_or_else(|| logsafe::kind(err));
@@ -99,7 +99,7 @@ fn renewal(request: &HttpError) -> Option<Why> {
         RefreshTokenError::OAuth(err) => logsafe::kind(&**err),
         RefreshTokenError::RefreshTokenRequired => return None,
     };
-    matches!(why, Why::Network(_)).then_some(why)
+    why.nobody_was_reached().then_some(why)
 }
 
 /// The server's own words, made safe and short.
@@ -111,8 +111,9 @@ fn server_text(answer: &ServerError) -> Option<String> {
     (!text.is_empty()).then(|| truncate(&text, SERVER_TEXT))
 }
 
-/// What it means that the server refused with `kind`. `said`: its own words.
-fn refusal(kind: &ErrorKind, said: Option<String>) -> String {
+/// What it means that the server answered with `kind`. `said`: its own words; `why`: what is known
+/// by the status, which may be that it did not even get to a refusal.
+fn refusal(kind: &ErrorKind, said: Option<String>, why: Why) -> String {
     let with = |ours: &str| match &said {
         Some(said) => format!("{ours} ({said})"),
         None => ours.to_owned(),
@@ -132,7 +133,14 @@ fn refusal(kind: &ErrorKind, said: Option<String>) -> String {
         ErrorKind::BadAlias | ErrorKind::InvalidParam | ErrorKind::BadJson => {
             with("the server did not accept it")
         }
-        _ => said.unwrap_or_else(|| "the server refused".to_owned()),
+        _ => said.unwrap_or_else(|| {
+            let ours = if why.is_refusal() {
+                "the server refused"
+            } else {
+                why.in_words()
+            };
+            ours.to_owned()
+        }),
     }
 }
 

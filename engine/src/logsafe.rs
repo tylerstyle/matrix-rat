@@ -80,19 +80,38 @@ impl Why {
         matches!(self, TIMED_OUT | Self::Network("timed out"))
     }
 
+    /// Whether nobody was there to ask: the connection could not be made, or broke. (A server that
+    /// leads to plain http was not asked either, but that is another reason.)
+    pub fn nobody_was_reached(self) -> bool {
+        match self {
+            Self::Network(_) => self != PLAIN_HTTP,
+            Self::Io(kind) => of_a_connection(kind),
+            Self::Http { .. } | Self::Word(_) => false,
+        }
+    }
+
+    /// Whether the server said no to what it was asked. One that has a problem or too much to do has
+    /// decided nothing: the same may be asked again later.
+    pub fn is_refusal(self) -> bool {
+        matches!(self, Self::Http { status, .. }
+            if (400..500).contains(&status) && status != 408 && status != 429)
+    }
+
     /// For the user, after "Could not …: ". Our own words, as the log's: nothing of the
     /// error's text is in them, which is written for programmers.
     pub fn in_words(self) -> &'static str {
+        if self.nobody_was_reached() {
+            return "the server could not be reached";
+        }
         match self {
             Self::Http { status: 429, .. } => "the server asks to slow down; try again in a moment",
             Self::Http {
                 status: 401 | 403, ..
             } => "the server does not allow it",
             Self::Http { status: 500.., .. } => "the server has a problem; try again later",
+            Self::Http { status: 408, .. } => "it took too long",
             Self::Http { .. } => "the server refused",
-            Self::Network(_) if self == PLAIN_HTTP => "the server points to an unencrypted address",
-            Self::Network(_) => "the server could not be reached",
-            Self::Io(kind) if of_a_connection(kind) => "the server could not be reached",
+            Self::Network(_) => "the server points to an unencrypted address",
             Self::Io(_) => "a file could not be read or written",
             Self::Word("timed out") => "it took too long",
             Self::Word("not logged in") => "this device is not logged in",
@@ -366,6 +385,13 @@ fn recognise(err: &(dyn Error + 'static)) -> Option<Why> {
     }
     if let Some(err) = find::<OAuthError>(err) {
         return Some(oauth(err));
+    }
+    if let Some(err) = find::<OAuthDiscoveryError>(err) {
+        return Some(discovery(err));
+    }
+    // (Its text names the person that a chat could not be made with.)
+    if let Some(RequestVerificationError::RoomCreation(_)) = find(err) {
+        return Some(Why::Word("chat not created"));
     }
     if let Some(err) = find::<timeline::Error>(err) {
         return Some(in_timeline(err));
@@ -736,15 +762,11 @@ fn client_build(err: &ClientBuildError) -> Why {
 /// left out like any other's.
 fn oauth(err: &OAuthError) -> Why {
     use OAuthAuthorizationCodeError as A;
-    use OAuthDiscoveryError as D;
-    const NOT_OFFERED: Why = Why::Word("OAuth: not offered");
     #[expect(clippy::wildcard_enum_match_arm, reason = "foreign OAuthError")]
     match err {
-        OAuthError::Discovery(D::Http(err)) => http(err),
-        OAuthError::Discovery(D::NotSupported)
-        | OAuthError::ClientRegistration(OAuthClientRegistrationError::NotSupported) => NOT_OFFERED,
+        OAuthError::Discovery(err) => discovery(err),
+        OAuthError::ClientRegistration(OAuthClientRegistrationError::NotSupported) => NOT_OFFERED,
         // (The request that failed is in some of these, but not as their cause.)
-        OAuthError::Discovery(D::Oidc(err)) => token_request(err),
         OAuthError::ClientRegistration(OAuthClientRegistrationError::OAuth(err)) => {
             token_request(err)
         }
@@ -753,10 +775,35 @@ fn oauth(err: &OAuthError) -> Why {
         }
         OAuthError::AuthorizationCode(A::Cancelled) => Why::Word("OAuth: cancelled"),
         OAuthError::AuthorizationCode(A::Authorization(_)) => REFUSED_LOGIN,
-        _ => Why::Word("OAuth"),
+        _ => OAUTH,
     }
 }
 
+/// The server could not say where a login by the browser is made. Nobody has asked for a login yet,
+/// so none was refused.
+fn discovery(err: &OAuthDiscoveryError) -> Why {
+    use OAuthDiscoveryError as D;
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "foreign OAuthDiscoveryError"
+    )]
+    match err {
+        D::Http(err) => http(err),
+        D::NotSupported => NOT_OFFERED,
+        D::Json(_) => UNREADABLE_ANSWER,
+        D::Validation(_) | D::Url(_) => Why::Word("invalid input"),
+        // (The request that failed is in it, but not as its cause.)
+        D::Oidc(err) => match kind(err) {
+            OTHER => OAUTH,
+            why => why,
+        },
+        _ => OAUTH,
+    }
+}
+
+/// A login by the browser failed, and nothing more is known.
+const OAUTH: Why = Why::Word("OAuth");
+const NOT_OFFERED: Why = Why::Word("OAuth: not offered");
 const REFUSED_LOGIN: Why = Why::Word("OAuth: refused");
 
 /// A request to the server that logs in: the request itself failed, which one of the causes says,
@@ -1084,6 +1131,30 @@ pub(crate) mod tests {
             text.contains("keyring unavailable") && !text.contains("/run"),
             "{text}"
         );
+    }
+
+    /// Where the login is made was all that was asked: that is no login which the server refused.
+    #[test]
+    fn a_server_that_does_not_say_where_to_log_in_has_refused_no_login() {
+        use matrix_sdk::authentication::oauth::error::{HttpClientError, RequestTokenError};
+        let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        for (err, word) in [
+            (
+                RequestTokenError::Other("https://example.org/ says no".to_owned()),
+                "OAuth",
+            ),
+            (
+                RequestTokenError::Request(HttpClientError::Io(lost)),
+                "io ConnectionReset",
+            ),
+        ] {
+            let err = OAuthDiscoveryError::Oidc(err);
+            assert_eq!(kind(&err).to_string(), word);
+            assert_eq!(kind(&OAuthError::Discovery(err)).to_string(), word);
+        }
+        let err = OAuthDiscoveryError::NotSupported;
+        assert_eq!(kind(&err).to_string(), "OAuth: not offered");
+        assert_eq!(kind(&err).in_words(), "the server does not offer it");
     }
 
     /// The answer to the request for a new token is not the answer to the one that needed it.

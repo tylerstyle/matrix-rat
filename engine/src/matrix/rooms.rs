@@ -29,7 +29,7 @@ use super::reason::{explain, explain_any};
 use super::requests::{self, BOTH_TRIES};
 use super::safety::{IgnoredSet, is_ignored_in};
 use super::{MatrixEvent, drafts, threads};
-use crate::logsafe;
+use crate::logsafe::{self, Why};
 use crate::rt::{self, JoinHandle};
 use crate::time::Instant;
 
@@ -1479,7 +1479,8 @@ pub(super) fn is_joined(room: &Room, left: &super::left::LeftRooms) -> bool {
 /// Why a message cannot be shown. `err`: the SDK's error, or its timeline's.
 fn friendly_jump_error(err: &(dyn std::error::Error + 'static)) -> String {
     let request = logsafe::request(err);
-    if let Some(answer) = request.and_then(matrix_sdk::HttpError::as_client_api_error) {
+    let answer = request.and_then(matrix_sdk::HttpError::as_client_api_error);
+    if let Some(answer) = answer {
         // Whether the sender is ignored is looked for before the 404 and the 403: Tuwunel answers
         // 404 with `M_SENDER_IGNORED` ("You have ignored the user that sent this event"),
         // Continuwuity 26.9 403/M_UNKNOWN with `SENDER_IGNORED` ("You have ignored this sender"),
@@ -1489,17 +1490,16 @@ fn friendly_jump_error(err: &(dyn std::error::Error + 'static)) -> String {
         if said.contains("SENDER_IGNORED") || said.contains("You have ignored") {
             return "That message is from an ignored user.".to_owned();
         }
-        let status = answer.status_code.as_u16();
-        let kind = answer.error_kind();
-        if status == 404 || matches!(kind, Some(ErrorKind::NotFound)) {
-            return NO_SUCH_MESSAGE.to_owned();
-        }
-        if status == 403 || matches!(kind, Some(ErrorKind::Forbidden)) {
-            return "You do not have permission to view that message.".to_owned();
-        }
     }
-    if logsafe::kind(err) == logsafe::NOT_THERE {
+    let kind = answer.and_then(|answer| answer.error_kind());
+    let why = logsafe::kind(err);
+    // The status alone says it, too, where the answer is none of a Matrix server's.
+    let has_status = |wanted| matches!(why, Why::Http { status, .. } if status == wanted);
+    if why == logsafe::NOT_THERE || has_status(404) || matches!(kind, Some(ErrorKind::NotFound)) {
         return NO_SUCH_MESSAGE.to_owned();
+    }
+    if has_status(403) || matches!(kind, Some(ErrorKind::Forbidden)) {
+        return "You do not have permission to view that message.".to_owned();
     }
     format!("Could not open the message: {}", explain(err))
 }

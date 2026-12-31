@@ -30,13 +30,12 @@ pub fn file_gone(error: &matrix_sdk::Error) -> bool {
 
 /// Why a message of ours could not be sent, in a few words for the user.
 pub fn failure_reason(error: &matrix_sdk::Error) -> String {
-    if let Some(answer) = Answer::kept(error).or_else(|| Answer::given(error)) {
-        return answer.in_words();
+    // The mark that the send queue puts on it is all that is left after a restart, so it goes first.
+    if let Some(told) = marked(&QueueWedgeError::from(error)) {
+        return told.to_owned();
     }
-    if let matrix_sdk::Error::SendQueueWedgeError(mark) = error {
-        return marked(mark).to_owned();
-    }
-    explain(error)
+    let answer = Answer::kept(error).or_else(|| Answer::given(error));
+    answer.map_or_else(|| explain(error), |answer| answer.in_words())
 }
 
 /// What the server answered when it refused a message.
@@ -95,9 +94,10 @@ impl Answer {
 }
 
 /// What it means that the send queue put `mark` on a message that is not sent. The mark's own text is
-/// for programmers, and may name people and addresses.
-fn marked(mark: &QueueWedgeError) -> &'static str {
-    match mark {
+/// for programmers, and may name people and addresses. `None` for the one that says nothing but this
+/// text, which may be an answer of the server ([`Answer::kept`]).
+fn marked(mark: &QueueWedgeError) -> Option<&'static str> {
+    Some(match mark {
         QueueWedgeError::MissingMediaContent => FILE_GONE,
         QueueWedgeError::InsecureDevices { .. } => {
             "somebody in the room has a device that is not verified"
@@ -108,9 +108,8 @@ fn marked(mark: &QueueWedgeError) -> &'static str {
         QueueWedgeError::CrossVerificationRequired => "this device is not verified yet",
         QueueWedgeError::ExpiredAccessToken => "the server wants you to log in again",
         QueueWedgeError::InvalidMimeType { .. } => "this kind of file cannot be sent",
-        // No answer of the server: [`Answer::kept`] was asked before.
-        QueueWedgeError::GenericApiError { .. } => "something unexpected went wrong",
-    }
+        QueueWedgeError::GenericApiError { .. } => return None,
+    })
 }
 
 /// One line of bounded length without control characters: the text may come from the
@@ -136,13 +135,18 @@ mod tests {
     /// After a restart, and where only the store knows that something was refused.
     #[test]
     fn an_answer_that_the_send_queue_kept_is_said_like_a_fresh_one() {
-        use matrix_sdk::ruma::api::error::StandardErrorBody;
+        use matrix_sdk::ruma::api::error::{StandardErrorBody, UnknownTokenErrorData};
 
         for (status, kind, words) in [
             (403, ErrorKind::Forbidden, "not allowed in this room"),
             (413, ErrorKind::Unknown, "too large for the server"),
             (400, ErrorKind::TooLarge, "too large for the server"),
             (429, ErrorKind::Unknown, "the server asks to slow down"),
+            (
+                401,
+                ErrorKind::UnknownToken(UnknownTokenErrorData::new()),
+                "the server wants you to log in again",
+            ),
             (
                 500,
                 ErrorKind::Unknown,

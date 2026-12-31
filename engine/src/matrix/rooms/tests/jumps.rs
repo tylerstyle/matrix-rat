@@ -1124,6 +1124,20 @@ fn why_a_message_cannot_be_shown_is_told_by_the_answer_and_not_by_the_text_of_an
     ] {
         assert_eq!(friendly_jump_error(&refused(status, kind, said)), told);
     }
+    // No answer of a Matrix server: only the status is known.
+    for (status, told) in [
+        (404, "Message could not be found."),
+        (403, "You do not have permission to view that message."),
+        (
+            502,
+            "Could not open the message: the server has a problem; try again later",
+        ),
+    ] {
+        let answer = matrix_sdk::ruma::exports::http::Response::builder().status(status);
+        let answer = matrix_sdk::reqwest::Response::from(answer.body("404 403").unwrap());
+        let err = matrix_sdk::HttpError::from(answer.error_for_status().unwrap_err());
+        assert_eq!(friendly_jump_error(&err), told);
+    }
     let not_there = matrix_sdk::paginators::PaginatorError::EventNotFound(
         matrix_sdk::ruma::owned_event_id!("$secret"),
     );

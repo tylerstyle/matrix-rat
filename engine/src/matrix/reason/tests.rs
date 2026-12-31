@@ -1,6 +1,11 @@
+use std::sync::Arc;
+
 use anyhow::anyhow;
 use matrix_sdk::authentication::oauth::OAuthError;
-use matrix_sdk::authentication::oauth::error::OAuthDiscoveryError;
+use matrix_sdk::authentication::oauth::error::{
+    HttpClientError, OAuthDiscoveryError, RequestTokenError,
+};
+use matrix_sdk::encryption::identities::RequestVerificationError;
 use matrix_sdk::encryption::recovery::RecoveryError;
 use matrix_sdk::event_cache::EventCacheError;
 use matrix_sdk::paginators::PaginatorError;
@@ -48,6 +53,10 @@ fn what_the_server_refused_is_told_with_its_own_words_where_they_tell_more() {
     ] {
         assert_eq!(told(StatusCode::FORBIDDEN, kind, words), expected);
     }
+    // It refused nothing: it could not even look at it.
+    let busy = |words| told(StatusCode::SERVICE_UNAVAILABLE, ErrorKind::Unknown, words);
+    assert_eq!(busy(""), "the server has a problem; try again later");
+    assert_eq!(busy("Down until noon"), "Down until noon");
     // They are somebody else's: safe for the terminal, and not without end.
     let long = format!("\u{1b}[31mNo\u{202e}\n{}", "x".repeat(5_000));
     let shown = told(StatusCode::FORBIDDEN, ErrorKind::Unknown, &long);
@@ -91,6 +100,14 @@ async fn a_server_nobody_reaches_is_told_so_wherever_the_error_of_the_request_is
             Box::new(HttpError::RefreshToken(RefreshTokenError::MatrixAuth(
                 unreachable().await.into(),
             ))),
+        ),
+        (
+            "a new token, over a connection that broke",
+            Box::new(HttpError::RefreshToken(RefreshTokenError::OAuth(Arc::new(
+                OAuthError::RefreshToken(RequestTokenError::Request(HttpClientError::Io(
+                    std::io::ErrorKind::ConnectionReset.into(),
+                ))),
+            )))),
         ),
         (
             "a client",
@@ -181,7 +198,15 @@ async fn sentences_of_ours_stay_before_the_reason_and_nothing_of_a_library_follo
 fn what_a_library_says_of_our_own_failures_is_told_in_our_words() {
     let gone = timeline::Error::RedactError(RedactError::InvalidLocalEchoState);
     let store = StoreError::backend(std::io::Error::other("/home/alice/state.sqlite3"));
-    let cases: [(&(dyn Error + 'static), &str); 4] = [
+    let secret = matrix_sdk::ruma::owned_user_id!("@secret:example.org");
+    let no_chat = RequestVerificationError::RoomCreation(secret);
+    let cases: [(&(dyn Error + 'static), &str); 6] = [
+        // (Its text names the person.)
+        (&no_chat, "something unexpected went wrong"),
+        (
+            &OAuthDiscoveryError::NotSupported,
+            "the server does not offer it",
+        ),
         (
             &matrix_sdk::Error::InsufficientData,
             "this device does not know enough about it",
