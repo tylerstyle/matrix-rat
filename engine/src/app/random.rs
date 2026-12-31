@@ -1758,6 +1758,12 @@ mod tests {
             "1b8b0a0697bfe284eecf5e83acc0e800",
         ]),
         ("why a verification ended, below words that were scrolled", &["0d59f3fd62ade93ed2d9"]),
+        ("the pinned messages, while a new connection looks them up", &[
+            "65dc7794c93630cd371a8bd93b4bbba336fc9c0e6db78c48568b5163fcd7d09d0990",
+        ]),
+        ("what is said beside a list of pinned messages", &[
+            "65dc7794c93630cd371a8bd93b4bbba336fc9c0e6db78c48568b5163fcd7d01e0000",
+        ]),
         ("the way out of the new recovery key, its buttons, its file", &[
             "42010200", "42010300", "45010300",
         ]),

@@ -486,7 +486,8 @@ impl App {
         }
         if let Some(room_id) = pinned_room {
             if let Some(Modal::Pinned(popup)) = &mut self.modal {
-                popup.loading = true;
+                // What is listed stays in sight until the answer is here: the keys act on it.
+                popup.loading = popup.items.is_empty();
             }
             self.send_matrix(MatrixCmd::FetchPinned { room_id });
         }
