@@ -157,10 +157,11 @@ async fn a_server_nobody_reaches_is_told_so_wherever_the_error_of_the_request_is
             ))),
         ),
     ];
-    for (kept, err) in kept {
-        let told = instead_of(&*err);
-        assert_eq!(told.as_deref(), Some(NOT_REACHED), "{kept}: {err}");
-    }
+    let told = kept.iter().map(|(kept, err)| (*kept, instead_of(&**err)));
+    let wrong: Vec<_> = told
+        .filter(|(_, told)| told.as_deref() != Some(NOT_REACHED))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[tokio::test]
