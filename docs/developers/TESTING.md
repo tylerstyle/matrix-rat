@@ -44,6 +44,8 @@ broken.
 **The demo app:** `App::demo()`, then keys through `on_event`, then look at `app` or draw into ratatui's
 `TestBackend`. With `MatrixHandle::for_test()` the app has a worker that does nothing: you read the
 commands it was sent and answer yourself. The tests of `app/doctor.rs` do all of this in little space.
+Tests that look at the whole screen are in `ui/tests/`; the table at the top of `ui/tests.rs` says which
+file is about what.
 
 **The stand-in for the homeserver** is `fake::Server` in `matrix/spaces.rs`. You give it the answers.
 The SDK really runs against it, so this also shows what the SDK makes of them.
@@ -58,7 +60,7 @@ the compiler says so.
 
 | File | What it holds to |
 |---|---|
-| `app/inventory.rs` | every window has a way out by key and by tap and fits a phone, every action can be reached without `Ctrl`, `Alt` and `Esc` |
+| `app/inventory.rs`, `app/inventory/` | every window has a way out by key and by tap and fits a phone, every action can be reached without `Ctrl`, `Alt` and `Esc` |
 | `app/random.rs` | random keys, clicks and sizes: nothing panics, every click target is on the screen, `Esc` leads home, no message is drawn as it was before |
 | `app/kept_rows.rs` | the rows of the messages, kept from frame to frame, are laid out again when a setting or anything else that they depend on changes; the frame for it comes by itself, and an app that nobody touches comes to rest |
 | `app/fresh.rs` | after a logout nothing of the session is left in the app |

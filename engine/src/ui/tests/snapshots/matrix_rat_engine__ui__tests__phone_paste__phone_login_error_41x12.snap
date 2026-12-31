@@ -1,0 +1,16 @@
+---
+source: engine/src/ui/tests/phone_paste.rs
+expression: view
+---
+"╭╭ Log in to Matrix ───────────────────╮╮"
+"││ Username     _____________________  ││"
+"││ Password     _____________________  ││"
+"││  Log in    Log in with browser      ││"
+"││ Wrong username or password          ││"
+"│╰────────── Tab next · Enter continue ╯│"
+"╰───────────────────────────────────────╯"
+"                                         "
+"                                         "
+"≡ Esc Tab Ctl Alt  ↵   ←   ↑   ↓   →  Pst"
+"                                         "
+"                                         "

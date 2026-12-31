@@ -151,9 +151,10 @@ must not act: a tap beside the login, the recovery key or a verification does no
 info and your own profile ignore it while they wait for the server. The footer's Esc part is a tap
 target in every window: beside a window there is often only one column on a phone.
 
-**Two tests keep it so** (`engine/src/app/inventory.rs`), for the terminal and the browser alike:
-every action has a way on a phone or is on the hidden list; and for every window and each of its
-states, Esc and a tap on the footer's Esc part leave the same state, also 40 columns wide.
+**Two tests keep it so** (in `engine/src/app/inventory/`: `phone_ways.rs` and `closing.rs`), for the
+terminal and the browser alike: every action has a way on a phone or is on the hidden list; and for
+every window and each of its states, Esc and a tap on the footer's Esc part leave the same state, also
+40 columns wide.
 
 **The Send button and the native text field.** An iPhone opens its keyboard only for a focused field,
 and input methods, dictation and autocorrect work only there. So on phones a native field lies

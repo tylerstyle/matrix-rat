@@ -1,13 +1,9 @@
 //! The settings for transcripts and translations: the commands, the model, the language. A command
 //! is looked for as soon as it is set, and the user is told whether it was found; it is never run
 //! for that.
-//!
-//! The two functions for a typed setting serve all of these, also those of other parts of the app
-//! ([`App::setting_text`], [`App::set_setting_text`]).
 
 use super::NotesState;
 use crate::app::App;
-use crate::modal::TextSetting;
 use crate::notes::{self, NoTranslator, Transcriber};
 
 impl NotesState {
@@ -43,34 +39,6 @@ impl NotesState {
 }
 
 impl App {
-    /// A typed setting as it is edited.
-    pub(in crate::app) fn setting_text(&self, setting: TextSetting) -> String {
-        match setting {
-            TextSetting::DownloadDir => self.download_dir.clone(),
-            TextSetting::AudioPlayer => self.audio.setting.clone(),
-            TextSetting::AudioRecorder => self.audio.recorder_setting.clone(),
-            TextSetting::TranscribeCommand => self.notes.transcribe_command.clone(),
-            TextSetting::TranscribeModel => self.notes.transcribe_model.clone(),
-            TextSetting::TranslateCommand => self.notes.translate_command.clone(),
-            TextSetting::TranslateLanguage => notes::language(&self.notes.translate_language),
-            TextSetting::SummaryCommand => self.collect.summary_setting().to_owned(),
-        }
-    }
-
-    /// Enter in the field of a typed setting.
-    pub(in crate::app) fn set_setting_text(&mut self, setting: TextSetting, text: &str) {
-        match setting {
-            TextSetting::DownloadDir => self.set_download_dir(text),
-            TextSetting::AudioPlayer => self.set_audio_player(text),
-            TextSetting::AudioRecorder => self.set_audio_recorder(text),
-            TextSetting::TranscribeCommand => self.set_transcribe_command(text),
-            TextSetting::TranscribeModel => self.set_transcribe_model(text),
-            TextSetting::TranslateCommand => self.set_translate_command(text),
-            TextSetting::TranslateLanguage => self.set_translate_language(text),
-            TextSetting::SummaryCommand => self.set_summary_command(text),
-        }
-    }
-
     /// Enter on one of the text rows of the settings: kept, and looked up at once.
     pub(in crate::app) fn set_transcribe_command(&mut self, text: &str) {
         let setting = if crate::audio::is_auto(text) {

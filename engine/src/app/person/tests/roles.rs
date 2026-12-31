@@ -1,5 +1,5 @@
-//! The open list of roles and what changes in the room meanwhile: Enter never gives anybody a
-//! role that was not chosen for them as they are now.
+//! The list of roles: which one is highlighted when it opens, and what changes in the room while it
+//! is open. Enter never gives anybody a role that was not chosen for them as they are now.
 
 use super::*;
 
@@ -42,6 +42,63 @@ impl Seat {
             }
         }
         panic!("{level} cannot be reached: {}", self.text());
+    }
+}
+
+/// Whoever opens the list of roles for somebody whose level is none of the usual ones finds
+/// that level highlighted, and gives them none by pressing Enter or tapping it.
+#[test]
+fn the_list_of_roles_opens_at_the_level_they_have() {
+    for (place, size) in PLACES.iter().flat_map(|p| SIZES.map(|size| (*p, size))) {
+        for level in [75, 10, -5] {
+            let custom = format!("Custom ({level}) (current)");
+            for tapped in [false, true] {
+                let mut seat = Seat::at(place, size, &bob(level));
+                seat.open_roles();
+                let text = seat.text();
+                assert!(text.contains(&format!("▸ {custom}")), "{size:?}\n{text}");
+                match tapped {
+                    true => seat.tap(&custom),
+                    false => seat.key(KeyCode::Enter),
+                }
+                let sent = seat.sent();
+                assert!(sent.is_empty(), "{place:?} {size:?} {level}: {sent:?}");
+                assert!(seat.roles().is_none(), "{place:?} {size:?} {level}");
+                assert_eq!(seat.error(), None, "{place:?} {size:?} {level}");
+            }
+        }
+    }
+}
+
+/// The others stand around it by their level, and are one key or tap away.
+#[test]
+fn a_level_of_its_own_stands_among_the_roles_by_its_height() {
+    for place in PLACES {
+        for (code, expected) in [(KeyCode::Up, 100), (KeyCode::Down, 50)] {
+            let mut seat = Seat::at(place, (80, 24), &bob(75));
+            seat.open_roles();
+            seat.key(code);
+            seat.key(KeyCode::Enter);
+            // (An admin is made with a second press.)
+            if expected == 100 {
+                assert!(seat.sent().is_empty(), "{place:?}");
+                seat.key(KeyCode::Enter);
+            }
+            let sent = seat.sent();
+            assert!(
+                matches!(
+                    sent.as_slice(),
+                    [MatrixCmd::Manage(ManageCmd::SetRole { level, .. })] if *level == expected
+                ),
+                "{place:?} {code:?}: {sent:?}"
+            );
+        }
+        // The usual ones are listed once.
+        let mut seat = Seat::at(place, (80, 24), &bob(50));
+        seat.open_roles();
+        let text = seat.text();
+        assert!(text.contains("▸ Moderator (50) (current)"), "{text}");
+        assert!(!text.contains("Custom"), "{text}");
     }
 }
 

@@ -314,7 +314,7 @@ impl Notes {
     /// written by anything). A file that is not there or not a plain file (a link is
     /// not followed) gives none.
     ///
-    /// As `saved.rs` does with its list: a damaged file (also one too large, or that
+    /// As `saved/store.rs` does with its list: a damaged file (also one too large, or that
     /// cannot be read) is set aside
     /// (`notes.json.damaged`) for a person to look at, and the notes start empty; one a
     /// newer matrix-rat wrote stays as it is, and nothing is written over it. What the
