@@ -6,7 +6,7 @@ use matrix_sdk::config::SyncSettings;
 
 use super::checked_small;
 use crate::images::{self, AVATAR_PIXELS};
-use crate::matrix::media::tests::{serve, serve_with};
+use crate::matrix::media::tests::{Files, serve, serve_with};
 use crate::matrix::media::{FAILED, Media};
 use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
 use crate::paths::Paths;
@@ -200,4 +200,51 @@ async fn room_avatar_is_reported_and_fetched() {
     while events.recv().await.is_some() {}
     let _ = own_room.leave().await;
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// As the pictures of the chat do, the small ones come from the file where the server's preview
+/// is not there or comes without a byte; and nothing is kept that is empty or damaged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_picture_is_taken_from_its_file_where_the_preview_comes_empty_or_not_at_all() {
+    let (preview, file) = ("thumbnail/pic", "download/pic");
+    let png = crate::upload::tests::png(30, 30);
+    for ask in [Media::fetch_avatar, Media::fetch_emote] {
+        let files = Files::default();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let media = Media::new(files.serve().await, tx);
+        let mut comes = async || {
+            ask(&media, "mxc://example.org/pic".to_owned());
+            let answer = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await;
+            match answer.expect("no answer").expect("channel open") {
+                MatrixEvent::Avatar { result, .. } | MatrixEvent::EmotePicture { result, .. } => {
+                    result.map(|picture| picture.original)
+                }
+                other => panic!("{}", other.describe()),
+            }
+        };
+        // Neither has anything, and nothing stays of that.
+        files.put(preview, b"");
+        files.put(file, b"");
+        for _ in 0..2 {
+            assert_eq!(comes().await, Err(FAILED.to_owned()));
+            assert_eq!(files.asked(), [preview, file]);
+        }
+        // Of the preview only half came: said as such, and asked for again the next time.
+        files.put(preview, &png[..20]);
+        for _ in 0..2 {
+            assert_eq!(comes().await, Err(images::DAMAGED.to_owned()));
+            assert_eq!(files.asked(), [preview]);
+        }
+        files.put(preview, b"");
+        files.put(file, &png);
+        assert_eq!(comes().await, Ok((30, 30)));
+        assert_eq!(files.asked(), [preview, file]);
+        files.remove(preview);
+        assert_eq!(comes().await, Ok((30, 30)));
+        // (The file is kept by now.)
+        assert_eq!(
+            files.asked(),
+            [preview.to_owned(), format!("old/{preview}")]
+        );
+    }
 }

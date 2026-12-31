@@ -48,12 +48,10 @@ impl Media {
                 // as data comes, up to a day.
                 #[cfg(not(target_family = "wasm"))]
                 SaveTo::Dir(dir) => {
-                    let work =
-                        save_to_dir(&client, &file.source, dir, file.name, files::SAVE_MAX, IDLE);
-                    match rt::timeout(SAVE_CEILING, work).await {
-                        Ok(result) => result.map(Saved::Path),
-                        Err(_) => Err("the download took too long".to_owned()),
-                    }
+                    let (source, size, most) = (&file.source, file.size, files::SAVE_MAX);
+                    let work = save_to_dir(&client, source, dir, file.name, size, most, IDLE);
+                    let saved = rt::timeout(SAVE_CEILING, work).await;
+                    saved.unwrap_or_else(|_| Err("the download took too long".to_owned()))
                 }
                 // The browser saves through its own downloads (`SaveTo::Download`).
                 #[cfg(target_family = "wasm")]
@@ -86,7 +84,8 @@ async fn save_outside(
     budget: Option<&ByteBudget>,
 ) -> Result<Saved, String> {
     // Its type goes by its beginning: a photo's header may lie far into it.
-    let download = |limit| get_outside(client, &file.source, limit, IDLE, pieces::PIECE);
+    let (source, size, first) = (&file.source, file.size, pieces::PIECE);
+    let download = |limit| get_outside(client, source, size, limit, IDLE, first);
     let got = whole_file(budget, file.size, limit, false, SAVE_TIMEOUT, download).await;
     let downloaded = got.map_err(|not| not_saved(&files::safe_name(&file.name), limit, not))?;
     let hint = file.audio.as_ref().and_then(|audio| audio.mime.as_deref());

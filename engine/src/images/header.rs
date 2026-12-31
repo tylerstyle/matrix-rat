@@ -1,6 +1,7 @@
 //! What the first bytes of a picture say, before the browser is given the file to decode: its format, its
 //! size, whether it moves. A file that is no picture, or too large a one, is refused here.
 
+use super::DAMAGED;
 use super::exif::jpeg_header_exif_swaps;
 use super::limits::DecodeLimits;
 
@@ -142,7 +143,7 @@ fn check_browser_header_with_limits(
     let kind = imagesize::image_type(bytes).map_err(|err| match err {
         imagesize::ImageError::NotSupported => "not a picture this app can read".to_owned(),
         imagesize::ImageError::CorruptedImage | imagesize::ImageError::IoError(_) => {
-            "the file is damaged".to_owned()
+            DAMAGED.to_owned()
         }
     })?;
 
@@ -182,7 +183,7 @@ fn check_browser_header_with_limits(
     let size = imagesize::blob_size(bytes).map_err(|err| match err {
         imagesize::ImageError::NotSupported => "not a picture this app can read".to_owned(),
         imagesize::ImageError::CorruptedImage | imagesize::ImageError::IoError(_) => {
-            "the file is damaged".to_owned()
+            DAMAGED.to_owned()
         }
     })?;
 
@@ -190,7 +191,7 @@ fn check_browser_header_with_limits(
         return Err(limits.too_large_reason.to_owned());
     };
     if w == 0 || h == 0 {
-        return Err("the file is damaged".to_owned());
+        return Err(DAMAGED.to_owned());
     }
     let (w, h) = if matches!(kind, imagesize::ImageType::Gif) {
         let (frame_w, frame_h) = gif_first_frame_extent(bytes)?;
@@ -214,7 +215,7 @@ fn check_browser_header_with_limits(
 /// browsers grow a GIF whose first frame reaches past that screen to the frame: a 1×1 screen
 /// carrying a 16 000 × 16 000 frame would pass the size check and decode at full size.
 fn gif_first_frame_extent(bytes: &[u8]) -> Result<(u32, u32), String> {
-    let damaged = |_: gif::DecodingError| "the file is damaged".to_owned();
+    let damaged = |_: gif::DecodingError| DAMAGED.to_owned();
     let mut options = gif::DecodeOptions::new();
     // Only the frame's descriptor is wanted: no LZW decoder is set up for its pixels.
     options.skip_frame_decoding(true);
@@ -222,7 +223,7 @@ fn gif_first_frame_extent(bytes: &[u8]) -> Result<(u32, u32), String> {
     let frame = decoder
         .next_frame_info()
         .map_err(damaged)?
-        .ok_or_else(|| "the file is damaged".to_owned())?;
+        .ok_or_else(|| DAMAGED.to_owned())?;
     Ok((
         u32::from(frame.left) + u32::from(frame.width),
         u32::from(frame.top) + u32::from(frame.height),

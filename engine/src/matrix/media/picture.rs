@@ -11,7 +11,7 @@ use super::budget::{
     ByteBudget, NotHad, TimeoutBudget, budget_reservation, cache_copy_allowance, with_room,
 };
 use super::http::{Refused, Thumb};
-use super::source::get_with_cache_hint;
+use super::source::{Wanted, drawn, get_with_cache_hint};
 use super::{FAILED, Media};
 #[cfg(not(target_family = "wasm"))]
 use crate::images::Decoded;
@@ -279,7 +279,7 @@ pub(super) async fn load(
     slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<Decoded, String> {
     let mut deadline = TimeoutBudget::new(TIMEOUT);
-    let bytes = download_for_budgeted(
+    let DownloadedBytes { bytes, step } = download_for_budgeted(
         client,
         media,
         size,
@@ -289,14 +289,13 @@ pub(super) async fn load(
         budget,
         &mut deadline,
     )
-    .await?
-    .bytes;
+    .await?;
     let max = pixel_limit(false, full);
     let decode_deadline = deadline.wall_deadline();
     // Decoding is CPU work and must not hold up the async threads; it shares the single
     // picture deadline with the fetch steps and keeps the slot until
     // the blocking task exits.
-    deadline
+    let decoded = deadline
         .run(spawn_blocking_holding_slot(slot, move || {
             images::decode_within(&bytes, max, decode_deadline)
         }))
@@ -305,7 +304,8 @@ pub(super) async fn load(
         .map_err(|err| {
             tracing::warn!(why = %crate::logsafe::kind(&err), "image decoder crashed");
             FAILED.to_owned()
-        })?
+        })?;
+    drawn(client, step.source, step.thumbnail, decoded).await
 }
 
 /// The frames of a picture that moves, from its whole file: a preview made by the sender
@@ -339,21 +339,33 @@ async fn load_animation(
         })?
 }
 
-pub(super) struct DownloadedBytes {
+pub(super) struct DownloadedBytes<'a> {
     pub(super) bytes: Vec<u8>,
-    pub(super) from_full: bool,
+    /// The way they came.
+    step: Step<'a>,
 }
 
-impl std::fmt::Debug for DownloadedBytes {
+impl DownloadedBytes<'_> {
+    /// Whether they are the picture's own file, and no preview of it.
+    pub(super) fn is_from_full(&self) -> bool {
+        self.step.from_full
+    }
+}
+
+impl std::fmt::Debug for DownloadedBytes<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DownloadedBytes")
             .field("bytes_len", &self.bytes.len())
-            .field("from_full", &self.from_full)
+            .field("from_full", &self.is_from_full())
             .finish()
     }
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
+#[cfg_attr(
+    not(target_family = "wasm"),
+    expect(dead_code, reason = "a native test looks at the size alone")
+)]
 struct BrowserImagePayload {
     bytes: Vec<u8>,
     mime: &'static str,
@@ -363,7 +375,7 @@ struct BrowserImagePayload {
     from_full: bool,
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 async fn load_browser(
     client: &Client,
     media: &MediaRef,
@@ -373,7 +385,7 @@ async fn load_browser(
     budget: Option<&ByteBudget>,
 ) -> Result<BrowserImagePayload, String> {
     let mut deadline = TimeoutBudget::new(TIMEOUT);
-    let downloaded = download_for_budgeted(
+    let DownloadedBytes { bytes, step } = download_for_budgeted(
         client,
         media,
         size,
@@ -384,17 +396,18 @@ async fn load_browser(
         &mut deadline,
     )
     .await?;
-    let header = images::check_browser_bitmap_header(&downloaded.bytes)?;
-    let moves = images::animation::may_move(&downloaded.bytes);
+    let checked = images::check_browser_bitmap_header(&bytes);
+    let header = drawn(client, step.source, step.thumbnail, checked).await?;
+    let moves = images::animation::may_move(&bytes);
     let ceiling = max_pixels.unwrap_or_else(|| images::browser_bitmap_target(full));
     let target = images::fit_within(header.oriented_dimensions, ceiling);
     Ok(BrowserImagePayload {
-        bytes: downloaded.bytes,
+        bytes,
         mime: header.mime,
         original: header.oriented_dimensions,
         target,
         moves,
-        from_full: downloaded.from_full,
+        from_full: step.from_full,
     })
 }
 
@@ -420,7 +433,9 @@ async fn load_browser_anim(
     if bytes.len() as u64 > max_bytes {
         return Err(images::BrowserAnimError::TooLarge);
     }
-    let header = images::check_browser_bitmap_header(&bytes)
+    let checked = images::check_browser_bitmap_header(&bytes);
+    let header = drawn(client, step.source, step.thumbnail, checked)
+        .await
         .map_err(|_| images::BrowserAnimError::Invalid)?;
     let moves = images::animation::may_move(&bytes);
     if !moves {
@@ -573,8 +588,8 @@ impl<'a> Step<'a> {
         budget: Option<&ByteBudget>,
         deadline: &mut TimeoutBudget,
     ) -> Result<Vec<u8>, NotHad> {
-        let (source, declared) = (self.source, self.declared);
-        let work = get_with_cache_hint(client, source, self.thumbnail, self.limit, declared, true);
+        let (source, wanted) = (self.source, Wanted::Picture(self.declared));
+        let work = get_with_cache_hint(client, source, self.thumbnail, self.limit, wanted, true);
         with_room(budget, self.reserve, deadline, work).await
     }
 }
@@ -626,25 +641,20 @@ fn not_shown(not: NotHad) -> String {
     clippy::too_many_arguments,
     reason = "internal picture loader sharing budget and single deadline across steps"
 )]
-pub(super) async fn download_for_budgeted(
+pub(super) async fn download_for_budgeted<'a>(
     client: &Client,
-    media: &MediaRef,
+    media: &'a MediaRef,
     size: Option<u64>,
     full: bool,
     browser: bool,
     browser_target: Option<(u32, u32)>,
     budget: Option<&ByteBudget>,
     deadline: &mut TimeoutBudget,
-) -> Result<DownloadedBytes, String> {
+) -> Result<DownloadedBytes<'a>, String> {
     let budgeted = budget.is_some();
     for step in before_the_file(media, size, full, browser, browser_target, budgeted) {
         match step.get(client, budget, deadline).await {
-            Ok(bytes) => {
-                return Ok(DownloadedBytes {
-                    bytes,
-                    from_full: step.from_full,
-                });
-            }
+            Ok(bytes) => return Ok(DownloadedBytes { bytes, step }),
             Err(not @ (NotHad::TookTooLong | NotHad::Refused(Refused::Busy))) => {
                 return Err(not_shown(not));
             }
@@ -658,10 +668,7 @@ pub(super) async fn download_for_budgeted(
     }
     let step = Step::whole(media, size, MAX_DOWNLOAD, budgeted);
     match step.get(client, budget, deadline).await {
-        Ok(bytes) => Ok(DownloadedBytes {
-            bytes,
-            from_full: true,
-        }),
+        Ok(bytes) => Ok(DownloadedBytes { bytes, step }),
         Err(not) => Err(not_shown(not.classified(size, step.limit, MAX_DOWNLOAD))),
     }
 }

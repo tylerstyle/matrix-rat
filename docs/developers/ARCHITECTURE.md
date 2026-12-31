@@ -150,8 +150,9 @@ write the rule a second time next to your code.
 - **Addresses are checked** before they are opened or fetched.
 - **Work has a time limit,** and memory has one: a request goes by `matrix/requests.rs`, a picture
   through `images::decode_pixels`.
-- **A file that the user names** is read on a thread of its own (`user_fs.rs`): a network drive that is
-  gone would hold up whoever opens it.
+- **A file that the user names** is read on a thread of its own: a network drive that is gone would hold
+  up whoever opens it. The top of `user_fs.rs` says which three parts of the code do this, and in which
+  order to read them.
 
 A new reader of foreign data gets a [fuzz target](../../fuzz/README.md), too.
 
