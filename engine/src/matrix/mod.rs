@@ -1266,6 +1266,8 @@ impl Worker {
             sync.room_list_service(),
         )
         .telling(keeper.outbox(), client);
+        // (On the heap: see `the_future_of_the_session_loop_stays_small`.)
+        Box::pin(late_members.begin(client)).await;
         let late_devices =
             late_devices::LateDevices::new(active.crypto.clone(), self.fence_is_up.subscribe());
         // What does not go through the send queue asks here before it goes out.

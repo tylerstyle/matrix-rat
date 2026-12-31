@@ -230,6 +230,8 @@ pub(super) async fn build_timeline(
         }
     };
     let ((), timeline) = tokio::join!(compared, build);
+    // (The SDK asks whether the room is encrypted as it builds, if nobody has said so yet.)
+    late_members.see_to_if_encrypted(room).await;
     let timeline = timeline?;
     #[cfg_attr(
         target_family = "wasm",

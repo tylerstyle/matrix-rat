@@ -22,12 +22,17 @@
 //! - What was never heard (an answer missed here, a list that was wrong before) shows in the
 //!   server's counts: [`LateMembers::compare`] holds them against the store when a room is opened,
 //!   when an answer brings something of it, and when somebody may have been missed.
+//! - In a room that is known not to be encrypted nobody is given a key, and nothing of this is done.
+//!   So the list of an encrypted room is given up once since it is encrypted: see [`since_encrypted`].
 //! - While the sync is down, nobody hears who comes. What goes out then all the same has the list
 //!   asked for first, once for each time the sync is down.
 //!
 //! When somebody may have been missed is not known here. Whoever sends says so ([`LateMembers::see_to`]):
 //! the owner of the send queues (`outbox`) before it lets a room go on, and the door (`direct`) before
 //! something goes out past them. While all is well nobody looks at a room for a message.
+//!
+//! In rooms that are not encrypted the list stays as it was when it was fetched, on a server that
+//! tells of the members in the timeline only.
 //!
 //! All of it is bounded, for a server that never agrees with itself: see [`TRIES`] and
 //! [`LateMembers::compare`].
@@ -60,6 +65,8 @@ use tokio::sync::broadcast::error::RecvError;
 use super::outbox::{Input, Outbox};
 use crate::{logsafe, rt};
 
+mod since_encrypted;
+
 /// The rooms at a time whose next list is looked at once more, as many as
 /// `notify::OwnMembers` fetches lists of by itself. In a room beyond them a list still counts
 /// as missing when somebody came or went.
@@ -90,6 +97,8 @@ pub(super) struct LateMembers {
     news: Arc<tokio::sync::Notify>,
     /// Whoever turns the send queues, in a session.
     outbox: Option<Outbox>,
+    /// The rooms whose list was given up since they are encrypted.
+    since_encrypted: Arc<tokio::sync::Mutex<since_encrypted::SinceEncrypted>>,
     /// How long the next that looks at a room is held up ([`Self::hold_next`]).
     #[cfg(test)]
     holds: Arc<Mutex<Option<Duration>>>,
@@ -244,6 +253,7 @@ impl LateMembers {
             list: Some(list),
             news: Arc::default(),
             outbox: None,
+            since_encrypted: Arc::default(),
             #[cfg(test)]
             holds: Arc::default(),
         }
@@ -324,10 +334,14 @@ impl LateMembers {
         // The tasks of an earlier run ended with it.
         self.known().awaited.clear();
         let mut looking = rt::JoinSet::new();
+        // (Where an earlier run ended by a crash, answers were missed since.)
+        self.see_to_encrypted(&client, client.joined_rooms()).await;
         loop {
             tokio::select! {
                 news = updates.recv() => match news {
                     Ok(rooms) => {
+                        // At once: a message may go out before the rest is worked in.
+                        self.see_who_is_encrypted(&client, &rooms).await;
                         for (room_id, update) in &rooms.joined {
                             if let Some(room) = client.get_room(room_id)
                                 && self.heard(&room, update).await
@@ -348,6 +362,7 @@ impl LateMembers {
                         let forgets = |counts: &mut Option<_>| *counts = None;
                         self.known().compared.values_mut().for_each(forgets);
                         self.missed_some(&client);
+                        self.see_to_encrypted(&client, client.joined_rooms()).await;
                     }
                     Err(RecvError::Closed) => return,
                 },
@@ -568,6 +583,7 @@ impl LateMembers {
     ///
     /// Not while the room list is out of date: a list fetched since is newer than the counts.
     pub(super) async fn compare(&self, room: &Room) {
+        self.see_to_if_encrypted(room).await;
         let counts = (room.joined_members_count(), room.invited_members_count());
         let known = {
             let mut known = self.known();
@@ -611,6 +627,7 @@ impl LateMembers {
             self.compare(room).await;
             return;
         }
+        self.see_to_if_encrypted(room).await;
         if !may_be_encrypted(room) {
             return;
         }
@@ -640,16 +657,16 @@ impl LateMembers {
     }
 
     /// The list of `room` counts as missing from now on, also after a restart.
-    async fn give_up_list(&self, room: &Room) {
+    pub(super) async fn give_up_list(&self, room: &Room) {
         if give_up(room) {
             self.save_given_up(room).await;
         }
     }
 
-    /// Saves that the list of `room` was given up ([`give_up`]).
-    async fn save_given_up(&self, room: &Room) {
+    /// Saves that the list of `room` was given up ([`give_up`]). Whether that could be done.
+    async fn save_given_up(&self, room: &Room) -> bool {
         if self.is_fenced() {
-            return;
+            return false;
         }
         let saved = room
             .update_and_save_room_info(|mut info| {
@@ -662,7 +679,9 @@ impl LateMembers {
                 why = %logsafe::kind(&err),
                 "could not save that a room's members are to be fetched"
             );
+            return false;
         }
+        true
     }
 }
 

@@ -955,10 +955,12 @@ impl Manager {
                             Err(_) => Err("Could not enable encryption: the server does not say \
                                            whether it is on already."
                                 .into()),
-                            Ok(false) => room
-                                .enable_encryption()
-                                .await
-                                .map_err(|err| failed("enable encryption", &err)),
+                            Ok(false) => {
+                                let enabled = room.enable_encryption().await;
+                                enabled.map_err(|err| failed("enable encryption", &err))?;
+                                door.turned_encryption_on(&room).await;
+                                Ok(())
+                            }
                         }
                     },
                 );
