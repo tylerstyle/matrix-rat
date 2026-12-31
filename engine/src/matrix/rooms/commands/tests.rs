@@ -321,16 +321,20 @@ async fn edit_history_returns_four_versions_newest_first_and_ignores_other_sende
             .await
             .expect("bob initial sync")
             .next_batch;
-        let bob_room = loop {
-            if let Some(r) = bob.get_room(&parsed_room_id) {
-                break r;
+        let bob_room = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(r) = bob.get_room(&parsed_room_id) {
+                    break r;
+                }
+                bob_sync = bob
+                    .sync_once(SyncSettings::default().token(bob_sync.clone()))
+                    .await
+                    .expect("bob wait invite sync")
+                    .next_batch;
             }
-            bob_sync = bob
-                .sync_once(SyncSettings::default().token(bob_sync))
-                .await
-                .expect("bob wait invite sync")
-                .next_batch;
-        };
+        })
+        .await
+        .expect("bob never heard of the invitation");
         bob_room.join().await.expect("bob join room");
         bob_joined_room = Some(parsed_room_id.clone());
         let _ = bob

@@ -13,11 +13,14 @@ use crate::matrix::access::KnownRules;
 use crate::matrix::direct::Door;
 use crate::matrix::invite::PastMessages;
 use crate::matrix::requests::STEP;
+use crate::matrix::spaces::SpaceDetails;
 use crate::matrix::{MatrixEvent, on_server};
 use crate::model::RoomPower;
 use crate::rt;
 use crate::text::{sanitize, sanitize_line, truncate};
 use crate::time::Instant;
+use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
 use matrix_sdk::notification_settings::{NotificationSettings, RoomNotificationMode};
 use matrix_sdk::ruma::api::client::membership::get_member_events;
 use matrix_sdk::ruma::api::client::room::aliases::v3::Request as AliasesRequest;
@@ -29,6 +32,7 @@ use matrix_sdk::ruma::{Int, OwnedUserId, RoomId, UInt, UserId};
 use matrix_sdk::{Client, Room, RoomMemberships, RoomState};
 use matrix_sdk_ui::spaces::SpaceService;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -771,17 +775,79 @@ async fn joined_ancestor_space_names(
     names
 }
 
-async fn fetch_effective_retention(room: &Room) -> Option<RoomRetention> {
-    let Ok(Ok(Some(content))) =
-        rt::timeout(Duration::from_secs(10), room.effective_retention(true)).await
-    else {
+/// Whether the server said that it has no rules for how long messages are kept (MSC1763).
+///
+/// The SDK remembers the rules, but not that there are none: without this every look at a room's
+/// info would ask again. It holds for the session.
+#[derive(Clone, Default)]
+pub(super) struct NoRetention(Arc<AtomicBool>);
+
+async fn fetch_effective_retention(
+    client: &Client,
+    room: &Room,
+    none: &NoRetention,
+) -> Option<RoomRetention> {
+    if none.0.load(Ordering::Relaxed) {
+        return None;
+    }
+    let asking = client.retention_configuration();
+    let Ok(Ok(rules)) = rt::timeout(Duration::from_secs(10), asking).await else {
         return None;
     };
+    let Some(rules) = rules else {
+        none.0.store(true, Ordering::Relaxed);
+        return None;
+    };
+    let content = room.effective_retention_with_server_config(&rules)?;
     let retention = RoomRetention {
         min_lifetime: content.min_lifetime(),
         max_lifetime: content.max_lifetime(),
     };
     (!retention.is_empty()).then_some(retention)
+}
+
+/// What [`watch()`] asks the server for, each by itself.
+#[derive(Clone, Copy)]
+enum Ask {
+    /// The whole list of members, and who knocks with it.
+    Members,
+    Knocks,
+    Aliases,
+    Retention,
+    /// The names of the rooms of a space.
+    SpaceNames,
+}
+
+/// What came of an [`Ask`].
+enum Answer {
+    Members(Result<ServerMembers, String>),
+    Knocks(Result<Vec<RawKnock>, String>),
+    Aliases(Result<Vec<String>, String>),
+    Retention(Option<RoomRetention>),
+    /// The names, and the space as it is with them.
+    SpaceNames(crate::matrix::spaces::Named, SpaceDetails),
+}
+
+async fn answered(
+    ask: Ask,
+    client: &Client,
+    room: &Room,
+    left: &crate::matrix::left::LeftRooms,
+    no_retention: &NoRetention,
+) -> Answer {
+    match ask {
+        Ask::Members => Answer::Members(server_members(client, room).await),
+        Ask::Knocks => Answer::Knocks(server_knocks(client, room).await),
+        Ask::Aliases => Answer::Aliases(fetch_local_aliases(client, room).await),
+        Ask::Retention => {
+            Answer::Retention(fetch_effective_retention(client, room, no_retention).await)
+        }
+        Ask::SpaceNames => {
+            let names = crate::matrix::spaces::hierarchy_names(client, room).await;
+            let space = crate::matrix::spaces::space_details(client, room, &names, left).await;
+            Answer::SpaceNames(names, space)
+        }
+    }
 }
 
 /// The changes of `room`'s info for [`watch()`], polled only when they woke: an eyeball
@@ -794,8 +860,8 @@ fn info_changes(
     crate::wakers::Woken::new(room.subscribe_info())
 }
 
-/// Sends the room's details: at once from what is known here, again when the member
-/// list had to be asked for, and then whenever something that is shown changes.
+/// Sends the room's details: at once from what is known here, again with each answer of the
+/// server that has something new to show, and then whenever something that is shown changes.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn watch(
     client: Client,
@@ -807,6 +873,7 @@ pub(super) async fn watch(
     left: crate::matrix::left::LeftRooms,
     space_service: Arc<SpaceService>,
     door: Door,
+    no_retention: NoRetention,
 ) {
     let emit = |result: Result<RoomDetails, String>| {
         events
@@ -998,63 +1065,84 @@ pub(super) async fn watch(
         if sent.differs(&current, &list.shown) && !emit(Ok(sent.take(&current, &list.shown))) {
             return;
         }
-        if ask || ask_knocks || ask_aliases || ask_retention || ask_space_names {
-            if ask {
-                list.asked = Some(Instant::now());
-                match server_members(&client, &room).await {
-                    Ok(server) => {
-                        list.entries = server.entries;
-                        raw_knocks = server.knocks;
-                        knocks_loaded = true;
-                        list.error = None;
-                        list.complete = true;
-                        if !list.agrees(counts, &own) {
+        // All at once, and each is shown when it is there: a server that takes its time over one
+        // of them, or never answers it, holds up none of the others.
+        let mut asks = Vec::new();
+        if ask {
+            list.asked = Some(Instant::now());
+            asks.push(Ask::Members);
+        } else if ask_knocks {
+            asks.push(Ask::Knocks);
+        }
+        if ask_aliases {
+            asks.push(Ask::Aliases);
+        }
+        if ask_retention {
+            asks.push(Ask::Retention);
+        }
+        if ask_space_names {
+            asks.push(Ask::SpaceNames);
+        }
+        let mut answers: FuturesUnordered<_> = asks
+            .into_iter()
+            .map(|ask| answered(ask, &client, &room, &left, &no_retention))
+            .collect();
+        while let Some(answer) = answers.next().await {
+            match answer {
+                Answer::Members(members) => {
+                    match members {
+                        Ok(server) => {
+                            list.entries = server.entries;
+                            raw_knocks = server.knocks;
+                            knocks_loaded = true;
+                            list.error = None;
+                            list.complete = true;
+                            if !list.agrees(counts, &own) {
+                                list.gave_up = Some(counts);
+                            }
+                        }
+                        // What is shown stays; the reason goes next to it.
+                        Err(error) => {
+                            list.error = Some(error);
+                            list.complete = false;
                             list.gave_up = Some(counts);
                         }
                     }
-                    // What is shown stays; the reason goes next to it.
-                    Err(error) => {
-                        list.error = Some(error);
-                        list.complete = false;
-                        list.gave_up = Some(counts);
-                    }
+                    current.members_loading = false;
+                    list.apply(&mut current, levels.as_ref(), &own, own_name.clone());
+                    current.knock_requests =
+                        build_knock_requests(&raw_knocks, levels.as_ref(), &own);
                 }
-                current.members_loading = false;
-                list.apply(&mut current, levels.as_ref(), &own, own_name.clone());
-            } else if ask_knocks {
-                knocks_loaded = true;
-                if let Ok(knocks) = server_knocks(&client, &room).await {
-                    raw_knocks = knocks;
-                }
-            }
-            if joined {
-                current.knock_requests = build_knock_requests(&raw_knocks, levels.as_ref(), &own);
-            }
-            if ask_aliases {
-                local_aliases_loaded = true;
-                match fetch_local_aliases(&client, &room).await {
-                    Ok(aliases) => {
-                        local_aliases = aliases;
-                        local_aliases_error = None;
+                Answer::Knocks(knocks) => {
+                    knocks_loaded = true;
+                    if let Ok(knocks) = knocks {
+                        raw_knocks = knocks;
                     }
-                    Err(err) => {
-                        local_aliases_error = Some(err);
-                    }
+                    current.knock_requests =
+                        build_knock_requests(&raw_knocks, levels.as_ref(), &own);
                 }
-                current.local_aliases = local_aliases.clone();
-                current.local_aliases_error = local_aliases_error.clone();
-            }
-            if ask_retention {
-                retention_loaded = true;
-                retention = fetch_effective_retention(&room).await;
-                current.retention = retention;
-            }
-            if ask_space_names {
-                space_names_loaded = true;
-                space_names = crate::matrix::spaces::hierarchy_names(&client, &room).await;
-                current.space = Some(
-                    crate::matrix::spaces::space_details(&client, &room, &space_names, &left).await,
-                );
+                Answer::Aliases(aliases) => {
+                    local_aliases_loaded = true;
+                    match aliases {
+                        Ok(aliases) => {
+                            local_aliases = aliases;
+                            local_aliases_error = None;
+                        }
+                        Err(err) => local_aliases_error = Some(err),
+                    }
+                    current.local_aliases = local_aliases.clone();
+                    current.local_aliases_error = local_aliases_error.clone();
+                }
+                Answer::Retention(found) => {
+                    retention_loaded = true;
+                    retention = found;
+                    current.retention = found;
+                }
+                Answer::SpaceNames(names, space) => {
+                    space_names_loaded = true;
+                    space_names = names;
+                    current.space = Some(space);
+                }
             }
             if sent.differs(&current, &list.shown) && !emit(Ok(sent.take(&current, &list.shown))) {
                 return;
@@ -1063,7 +1151,7 @@ pub(super) async fn watch(
         // Until the room changes, a moderation event or knock arrives, or a postponed fetch is due.
         let deadline = wait.map(|time| Instant::now() + time);
         let burst = tokio::select! {
-            change = futures::StreamExt::next(&mut changes) => {
+            change = changes.next() => {
                 if change.is_none() {
                     return;
                 }

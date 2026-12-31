@@ -837,16 +837,17 @@ async function everyTabEnds() {
     }
     const asksAgain = (await tabB.text()).includes("Re-authenticate session");
     if (asksAgain) {
-      expectedFailures.push({ path: "/_matrix/client/v3/refresh", status: 403, after: NAME_GONE });
+      const WAITS = "session-end: while a login the server ended waits for its password, the stopped tab stays and keeps its unsent draft";
+      // (More than one request asks for new tokens then, and the last answer may take a while.)
+      for (const after of [NAME_GONE, WAITS]) expectedFailures.push({ path: "/_matrix/client/v3/refresh", status: 403, after });
       const soft = await tabB.eval("(({ soft_logout: soft, tokens }) => ({ soft, tokens: !!tokens }))(JSON.parse(localStorage.getItem('mr.session')))");
       await sleep(3000);
       const [stillC, overlayC, leftC] = [await tabC.eval(inOldDocument), await tabC.overlay(), await tabC.eval(left)];
-      ok("session-end: while a login the server ended waits for its password, the stopped tab stays and keeps its unsent draft",
+      ok(WAITS,
         soft.soft === true && !soft.tokens && stillC === true && overlayC.text === stoppedC?.text && overlayC.linkText === "Reload" &&
           leftC.term === 0 && !leftC.marker && leftC.draft,
         JSON.stringify({ ...soft, same: stillC, text: overlayC.text, ...leftC }));
-      expectedFailures.push({ under: "/_matrix/client/", status: 401,
-        after: "session-end: while a login the server ended waits for its password, the stopped tab stays and keeps its unsent draft" });
+      expectedFailures.push({ under: "/_matrix/client/", status: 401, after: WAITS });
       // Tab to "Log out" (its footer says so), then Enter.
       for (let i = 0; i < 4 && !(await tabB.text()).includes("Enter log out"); i++) {
         await tabB.key("Tab", "Tab", 9);
@@ -858,6 +859,17 @@ async function everyTabEnds() {
     const tabCReloaded = await reloaded(tabC, 10000);
     const saidC = await tabC.waitOverlay((o) => o.shown && o.text.includes("logged out in another tab"), "the end's word", 10000);
     const afterEndC = await tabC.eval(left);
+    // A page that is loaded with a room to open again and finds nobody logged in forgets that
+    // room. When it loaded itself again stays, or it could do that without end.
+    const loadedAt = await tabB.eval(`(() => {
+      const now = String(Math.floor(Date.now() / 1000));
+      sessionStorage.setItem("mr.open_room", ${JSON.stringify(roomId)});
+      sessionStorage.setItem("mr.load_again", now);
+      return now;
+    })()`);
+    // The page of the ended login goes before the checks are said: what it still asks for is
+    // refused, too, and is expected only until then.
+    await tabB.navigate("about:blank");
     ok("session-end: a login that the server ended loads the stopped tab again, too",
       sameC === true && endedInB && tabCReloaded && !!saidC?.shown && afterEndC.term === 0 && !afterEndC.marker && !afterEndC.draft,
       JSON.stringify({ asksAgain, endedInB, tabCReloaded, text: saidC?.text, ...afterEndC }));
@@ -867,14 +879,7 @@ async function everyTabEnds() {
         !after.text && !after.draft && after.layers === 0 && after.picker === 0 && !opened(after) &&
         after.bitmaps === 0 && after.urls === 0 && after.silent <= 1,
       JSON.stringify({ openInB, savedInB, typedInB, before, after }));
-    // A page that is loaded with a room to open again and finds nobody logged in forgets that
-    // room. When it loaded itself again stays, or it could do that without end.
-    const loadedAt = await tabB.eval(`(() => {
-      const now = String(Math.floor(Date.now() / 1000));
-      sessionStorage.setItem("mr.open_room", ${JSON.stringify(roomId)});
-      sessionStorage.setItem("mr.load_again", now);
-      return now;
-    })()`);
+    // (The page with the room to open again, from above.)
     await tabB.navigate(sessionUrl);
     const loginAsked = await tabB.waitText("Log in to Matrix", 60000);
     const remembered = await tabB.eval(

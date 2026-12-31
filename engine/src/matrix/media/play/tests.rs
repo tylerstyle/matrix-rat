@@ -12,7 +12,8 @@ use super::load_audio;
 use crate::audio::{self, Fetched};
 use crate::matrix::media::Media;
 use crate::matrix::media::tests::{Files, serve_with};
-use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
+use crate::matrix::testing::spawn_that_asks_for_older;
+use crate::matrix::{MatrixCmd, MatrixEvent};
 use crate::model::Attachment;
 use crate::paths::Paths;
 
@@ -259,7 +260,7 @@ async fn uploaded_audio_is_fetched_into_a_private_file() {
         profile: "it".into(),
     };
     paths.create_dirs().unwrap();
-    let (handle, mut events) = spawn(paths);
+    let (handle, mut events) = spawn_that_asks_for_older(paths);
     handle.send(MatrixCmd::LoginPassword {
         homeserver,
         username,

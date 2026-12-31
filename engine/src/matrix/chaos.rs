@@ -1473,15 +1473,42 @@ mod tests {
         // brings only the latest of them: older ones need a page from the server. (A room
         // the worker saw grow from its start has every message, and the start, at hand.)
         let helper = helper().await;
-        let room_id = room_with(&helper, 60).await.room_id().to_string();
+        let room_id = room_with(&helper, 80).await.room_id().to_string();
         let proxy = Proxy::start(&homeserver()).await;
         let mut session = log_in(&proxy, "paging", options(crate::matrix::SYNC_STALL)).await;
         listed(&mut session, &room_id).await;
         // The first page of a timeline that shows nothing yet is asked for twice (see
-        // `rooms::page_back`): wait for the latest messages the sync brings.
+        // `rooms::page_back`), so the page that fails comes only once messages are there. A room
+        // that opens empty is asked for them, as the app does: the sync may have brought them
+        // before the SDK cleared the room (see `asks_for_older`). That page is waited for as
+        // well, so that it is not the one that fails; 80 messages are more than the sync (20)
+        // and that page (40) bring together.
         if !open(&mut session, &room_id, 1).await {
-            until(&mut session.events, 30, "the latest messages", |event| {
-                matches!(event, MatrixEvent::Timeline { generation: 1, messages, .. } if !messages.is_empty())
+            session.handle.send(MatrixCmd::Paginate {
+                room_id: room_id.clone(),
+                generation: 1,
+            });
+            let (mut shown, mut answered) = (false, false);
+            until(&mut session.events, 60, "the latest messages", |event| {
+                match event {
+                    MatrixEvent::Timeline {
+                        generation: 1,
+                        messages,
+                        ..
+                    } => shown = !messages.is_empty(),
+                    MatrixEvent::Paginated {
+                        generation: 1,
+                        reached_start,
+                    } => {
+                        assert!(
+                            !reached_start,
+                            "nothing older is left for the page that fails"
+                        );
+                        answered = true;
+                    }
+                    _ => {}
+                }
+                shown && answered
             })
             .await;
         }

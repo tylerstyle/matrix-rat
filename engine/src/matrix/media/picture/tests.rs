@@ -25,7 +25,8 @@ use crate::matrix::media::budget::{
     BROWSER_INFLIGHT_BUDGET_MIB, ByteBudget, TimeoutBudget, cache_copy_allowance,
 };
 use crate::matrix::media::tests::{Files, serve_with};
-use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
+use crate::matrix::testing::spawn_that_asks_for_older;
+use crate::matrix::{MatrixCmd, MatrixEvent};
 use crate::model::{ImageSource, MediaRef};
 use crate::paths::Paths;
 use crate::upload::tests::png;
@@ -580,7 +581,7 @@ async fn uploaded_picture_is_fetched_and_decoded() {
         profile: "it".into(),
     };
     paths.create_dirs().unwrap();
-    let (handle, mut events) = spawn(paths);
+    let (handle, mut events) = spawn_that_asks_for_older(paths);
     handle.send(MatrixCmd::LoginPassword {
         homeserver,
         username,
