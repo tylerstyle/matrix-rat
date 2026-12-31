@@ -260,6 +260,13 @@ pub(super) struct Named {
     error: Option<String>,
 }
 
+impl Named {
+    /// No room is without its name any more: there is nothing left to say of it.
+    pub fn forget_error(&mut self) {
+        self.error = None;
+    }
+}
+
 fn clean_name(name: &str) -> String {
     truncate(sanitize_line(name).trim(), NAME_MAX)
 }

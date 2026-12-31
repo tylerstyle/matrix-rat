@@ -1053,11 +1053,16 @@ pub(super) async fn watch(
         let ask_aliases = joined && (!local_aliases_loaded || force_aliases);
         let ask_retention = joined && (!retention_loaded || force_retention);
         // Only when a room of the space has no name: asking costs a request.
-        let ask_space_names = (!space_names_loaded || force_space_names)
-            && current
-                .space
-                .as_ref()
-                .is_some_and(crate::matrix::spaces::names_missing);
+        let names_missing = current
+            .space
+            .as_ref()
+            .is_some_and(crate::matrix::spaces::names_missing);
+        if !names_missing {
+            // The next one without a name is asked for, whatever was said of those before it.
+            space_names_loaded = false;
+            space_names.forget_error();
+        }
+        let ask_space_names = names_missing && (!space_names_loaded || force_space_names);
         force_knocks = false;
         force_aliases = false;
         force_retention = false;
