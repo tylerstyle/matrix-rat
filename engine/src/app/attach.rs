@@ -5,13 +5,13 @@
 //! In this file is what the app keeps of them, for each room and thread. How files join it is in
 //! `adding.rs` and `upload_command.rs`, how they go out in `sending.rs`, and what became of them in
 //! `answers.rs`. What would be lost as the browser's page or the app closes is in `leaving.rs`, and
-//! what goes for good with the app, because the files are ours, in `lost.rs`. Files on their way are
-//! shown by `app/big_upload.rs`.
+//! what goes for good in `lost.rs`: with the app, because the files are ours, or with a session that
+//! the server ends. Files on their way are shown by `app/big_upload.rs`.
 
 mod adding;
 mod answers;
 mod leaving;
-mod lost;
+pub(super) mod lost;
 mod sending;
 mod upload_command;
 

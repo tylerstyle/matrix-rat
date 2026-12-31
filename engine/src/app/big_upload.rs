@@ -29,13 +29,15 @@
 //! In this file is what the app keeps of all of these. The order they go in is in `one_by_one.rs` and
 //! `behind.rs`, files that are with the worker in `with_worker.rs`, the lines that stand for them in
 //! the conversation in `stand_ins.rs`, Del and trying again in `cancel.rs`, and what the next start
-//! is told of them in `noted.rs`.
+//! is told of them in `noted.rs`. Which of them a store names as its session ends is in
+//! `still_noted.rs`.
 
 mod behind;
 mod cancel;
 mod noted;
 mod one_by_one;
 mod stand_ins;
+mod still_noted;
 mod with_worker;
 
 use std::collections::HashMap;

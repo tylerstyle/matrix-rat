@@ -18,6 +18,7 @@ use crate::time::Instant;
 mod leaving;
 mod on_their_way;
 mod words;
+pub(super) use words::so_many;
 
 use on_their_way::Over;
 use words::Waits;
@@ -236,9 +237,7 @@ impl App {
     fn not_sent_in(&self, rooms: &Rooms) -> Waits {
         let boxes = self.attach.pending.iter();
         let boxes = boxes.filter(|((room, _), _)| rooms.has(room));
-        let waiting = || boxes.clone().flat_map(|(_, files)| files);
-        let recorded = waiting().filter(|file| self.attach.voice(file).is_some());
-        let recorded = recorded.count();
+        let waiting = self.attach.count(boxes.flat_map(|(_, files)| files));
         // (Of the files that are only being read nobody knows yet for which room they are.)
         let (records, read) = match rooms {
             Rooms::All => (self.recording().is_some(), self.reading_files()),
@@ -247,8 +246,8 @@ impl App {
         let (voice, files) = self.files_on_their_way(rooms);
         Waits {
             messages: self.unsent_in(rooms),
-            voice: recorded + usize::from(records) + voice,
-            files: waiting().count() - recorded + read + files,
+            voice: waiting.voice + usize::from(records) + voice,
+            files: waiting.files + read + files,
             drafts: self.drafts_unsent(rooms),
         }
     }
@@ -270,7 +269,9 @@ impl App {
                 false => all.remove(scope),
             };
         }
-        all.len()
+        // (That one has no room yet.)
+        let begun = matches!(rooms, Rooms::All) && self.begun_chat_waits();
+        all.len() + usize::from(begun)
     }
 
     /// What waits to be sent, changes to messages with it: as the worker said, and what the app

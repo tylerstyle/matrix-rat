@@ -113,6 +113,7 @@ write the rule a second time next to your code.
 |---|---|
 | The end of a session in the app | `App::reset_session`. It names every field of `App`, so a new one does not compile until you say what becomes of it. `app/fresh.rs` compares the result with a new app. |
 | Its end in the worker | `matrix/ended.rs`, and `matrix/waited.rs` for what still waited to be sent |
+| What goes with a session that the server ended, told after the next login | `app/ended.rs` counts what the app had, without the files that the store still names (`app/big_upload/still_noted.rs`). `matrix/ended.rs` writes the numbers into the store of that session, and `app/waited.rs` says them with what `matrix/waited.rs` found in its send queue. |
 | Its end in the browser's page, and what a page that stops lets go of | `Shell::let_go_of_session` in `web/src/shell/session.rs`. It names every field of `Shell`. `web/src/held.rs` finds what the page holds outside of it. |
 | Whether a room may send now | `matrix/outbox/`. Only its `gate.rs` turns a send queue on. Tell the `Outbox` what happened, not what to do. |
 | The order in a room | `matrix/lanes.rs` |

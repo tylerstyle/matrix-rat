@@ -3,9 +3,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use matrix_sdk::Client;
 
+use super::left::left_in;
 use super::{
-    MAX_NOTE_BYTES, MAX_NOTED, MAX_NOTED_NAME, MAX_NOTED_NAME_BYTES, Noted, UNDER_WAY, UnderWay,
-    encode, noted_name, read_note, take_interrupted,
+    MAX_NOTE_BYTES, MAX_NOTED, MAX_NOTED_NAME, MAX_NOTED_NAME_BYTES, Noted, UNDER_WAY, UNTOLD,
+    UnderWay, encode, noted_name, read_note, take_interrupted,
 };
 use crate::matrix::big_upload::{BigUploadState, BigUploads, Control, Running, WaitingFile};
 use crate::matrix::lanes::Rest;
@@ -381,6 +382,56 @@ async fn uploads_cut_off_are_kept_until_they_are_told() {
     assert_eq!(names().await, ["one.mp4", "two.mp4"]);
     uploads.told().await;
     assert!(names().await.is_empty());
+}
+
+/// A start may end after it has put those that were under way among the untold ones, and before it
+/// has taken their own note away. The next one, and the count for a session that has ended for good,
+/// find both notes then, and count each upload once: also those that a note only counts, and those
+/// that there was no room to name.
+#[tokio::test]
+async fn a_start_that_ended_half_way_has_no_upload_counted_twice() {
+    let client = Client::builder()
+        .homeserver_url("http://127.0.0.1:1")
+        .build()
+        .await
+        .unwrap();
+    let store = client.state_store();
+    let noted = |names: std::ops::Range<usize>, more: usize| {
+        let named = names.map(|n| Noted {
+            upload: n as u64,
+            room_id: "!room:localhost".into(),
+            name: format!("{n}.mp4"),
+            size: 1,
+            waiting: n > 0,
+            handed: false,
+        });
+        encode(&named.collect::<Vec<_>>(), more)
+    };
+    // Untold, then under way: how many are named, and how many more there were.
+    for ((found, more), (cut, cut_more)) in [
+        ((0, 0), (3, 4)),
+        ((2, 1), (3, 4)),
+        ((2, 5), (1, 0)),
+        ((MAX_NOTED - 2, 0), (5, 0)),
+        ((MAX_NOTED - 2, 6), (5, 2)),
+        ((MAX_NOTED, 0), (4, 1)),
+        ((MAX_NOTED, 3), (5, 2)),
+        ((MAX_NOTED, 0), (MAX_NOTED, 0)),
+    ] {
+        let what = format!("({found}, {more}), ({cut}, {cut_more})");
+        let all = found + more + cut + cut_more;
+        let under_way = noted(found..found + cut, cut_more);
+        let untold = noted(0..found, more);
+        store.set_custom_value(UNTOLD, untold).await.unwrap();
+        for start in ["the first", "after one that ended half way", "again"] {
+            let cut = under_way.clone();
+            store.set_custom_value(UNDER_WAY, cut).await.unwrap();
+            assert_eq!(left_in(store).await.unwrap(), all, "{what}: {start}");
+            let (named, more) = take_interrupted(&client, &AtomicBool::default()).await;
+            assert_eq!(named.len() + more, all, "{what}: {start}");
+            assert_eq!(left_in(store).await.unwrap(), all, "{what}: {start}");
+        }
+    }
 }
 
 /// After a pause the app says which uploads are still under way: only those stay

@@ -415,6 +415,8 @@ impl App {
                     Pressed::Yes => {
                         self.modal = None;
                         self.send_matrix(MatrixCmd::Logout);
+                        // (Once the worker has logged out nobody knows whose it was.)
+                        self.forget_what_ended();
                         // Nothing may be sent for the old session from here on.
                         self.reset_session();
                         // At once: a quit before the worker is done must not leave them.

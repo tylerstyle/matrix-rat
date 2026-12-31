@@ -88,6 +88,7 @@ impl App {
         // a few kilobytes, at most `MAX_FILE_BYTES`.
         let (store, problem) = SavedStore::load(self.storage.as_ref(), owner, now);
         self.bookmarks.store = store;
+        self.bookmarks.at_login = 0;
         let missed = self.bookmarks.store.due(now).count();
         if let Some(problem) = problem {
             tracing::warn!("the saved messages file could not be read in full");
@@ -98,6 +99,14 @@ impl App {
             self.show_toast(format!(
                 "{missed} reminders came due while matrix-rat was not running"
             ));
+        }
+    }
+
+    /// The login of `owner` ended and is to be done again. The form may be answered with a logout
+    /// as well, and that deletes the list.
+    pub(super) fn count_saved_at_login(&mut self, owner: &str) {
+        if self.bookmarks.stored {
+            self.bookmarks.at_login = SavedStore::kept_of(self.storage.as_ref(), owner);
         }
     }
 

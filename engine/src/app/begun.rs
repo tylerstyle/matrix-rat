@@ -128,6 +128,13 @@ impl App {
             .insert(owner.to_owned(), kept);
     }
 
+    /// Such a message waits for the account that is logged in, or whose login ended. A logout
+    /// drops it with the drafts, and it is counted as one of them before that.
+    pub(super) fn begun_chat_waits(&self) -> bool {
+        let owner = self.user_id.as_deref().or(self.whose_login_ended());
+        owner.is_some_and(|owner| self.offline_drafts.kept_chats.contains_key(owner))
+    }
+
     /// Somebody is logged in: the window with what they had begun is there again, for them to
     /// go on. Nothing is asked of the server by itself.
     pub(super) fn reopen_begun_chat(&mut self) {
@@ -195,7 +202,11 @@ mod tests {
     }
 
     fn drawn(app: &mut App) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        drawn_at(app, (100, 30))
+    }
+
+    fn drawn_at(app: &mut App, (width, height): (u16, u16)) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| ui::draw(f, app)).unwrap();
         format!("{}", terminal.backend())
     }
@@ -294,10 +305,14 @@ mod tests {
     }
 
     fn login_again() -> MatrixEvent {
+        login_again_as(ME)
+    }
+
+    fn login_again_as(user_id: &str) -> MatrixEvent {
         MatrixEvent::NeedReauth {
             target: ReauthTarget {
                 homeserver: "https://example.org".into(),
-                user_id: ME.into(),
+                user_id: user_id.into(),
                 device_id: "DEV1".into(),
                 kind: ReauthKind::Password,
                 client_id: None,
@@ -739,6 +754,75 @@ mod tests {
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         logged_in(&mut app, ME);
         assert!(app.modal.is_none(), "{:?}", app.modal);
+    }
+
+    /// "Log out" on the login screen would lose it: the question counts it with the drafts, in
+    /// full and in short, and nobody else's. So does the one in the settings, if another window
+    /// has kept this one from opening again.
+    #[test]
+    fn the_question_before_a_logout_counts_a_message_that_is_kept() {
+        let store_has = |app: &mut App, drafts: &[&str]| {
+            let drafts = drafts.iter().map(|room| ((*room).to_owned(), None));
+            app.on_matrix(MatrixEvent::Queued {
+                request: None,
+                queued: crate::matrix::Queued::Nothing,
+                drafts: drafts.collect(),
+            });
+        };
+        for (in_store, full, short) in [
+            (
+                &[][..],
+                "1 draft is not sent yet: logging out drops it.",
+                "1 draft",
+            ),
+            (
+                &[RATS][..],
+                "2 drafts are not sent yet: logging out drops them.",
+                "2 drafts",
+            ),
+        ] {
+            for size in [(80, 24), (41, 12)] {
+                let (mut app, _commands) = begun("see you");
+                app.on_matrix(login_again());
+                store_has(&mut app, in_store);
+                assert_eq!(app.losses_at_login().as_deref(), Some(full));
+                assert!(app.logout_offer_in_short().ends_with(&format!(", {short}")));
+                app.perform(Action::LoginLogout);
+                let screen = drawn_at(&mut app, size);
+                // (On a phone it goes on in the next row of the window, past the borders.)
+                let words = screen.split(|c: char| !c.is_alphanumeric());
+                let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+                assert!(words.join(" ").contains(short), "{size:?}\n{screen}");
+                assert_eq!(app.window_asks(), Some(About::LogoutAtLogin), "{size:?}");
+            }
+        }
+
+        let (mut app, _commands) = begun("see you");
+        app.on_matrix(login_again());
+        // The window that is open as the login comes stays, and the message waits on.
+        let other = crate::modal::ToastPopup::unasked("Something else");
+        app.modal = Some(Modal::Toast(other));
+        logged_in(&mut app, ME);
+        assert_eq!(
+            app.logout_losses_in_short().as_deref(),
+            Some("Lost: 1 draft, maybe more")
+        );
+        // With a room goes only what is written there.
+        app.modal = None;
+        app.perform(Action::OpenRoom(0));
+        app.perform(Action::LeaveRoom);
+        let lost = app
+            .leaving_loses()
+            .expect("nobody has said that nothing waits");
+        assert!(!lost.contains("draft"), "{lost}");
+
+        // It is not the other account's.
+        let (mut app, _commands) = begun("see you");
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        logged_in(&mut app, "@other:example.org");
+        app.on_matrix(login_again_as("@other:example.org"));
+        store_has(&mut app, &[]);
+        assert_eq!(app.losses_at_login(), None);
     }
 
     /// The part of the app that talks to the server fails: the window stays with the message.

@@ -29,6 +29,7 @@ mod edits_out;
 mod emoji_browser;
 mod emoji_picker;
 mod emotes;
+mod ended;
 mod external_editor;
 mod files;
 mod finger;
@@ -515,6 +516,8 @@ pub struct App {
     pub(crate) big_uploads: big_upload::BigUploads,
     /// What waited to be sent when an earlier session ended.
     pub(crate) waited: waited::ToTell,
+    /// What went with an earlier session, and is not told yet.
+    pub(crate) ended: ended::Ended,
     /// What the user was asked before quitting.
     pub(crate) quitting: quitting::Quitting,
     /// What waits to be sent now, in whichever room.
@@ -711,6 +714,7 @@ impl std::fmt::Debug for App {
             .field("explicit_logout", &self.explicit_logout)
             .field("offline_drafts", &self.offline_drafts)
             .field("waited", &self.waited)
+            .field("ended", &self.ended)
             .field("quitting", &self.quitting)
             .field("queued", &self.queued)
             .field("saving", &self.saving.len())
@@ -1077,6 +1081,7 @@ impl App {
             attach: Default::default(),
             big_uploads: Default::default(),
             waited: Default::default(),
+            ended: Default::default(),
             quitting: Default::default(),
             queued: Default::default(),
             sends_wait: Default::default(),
@@ -1390,7 +1395,7 @@ impl App {
 
             // Set by a logout and by the worker's end, and taken back by the next login
             // (`explicit_logout`) or by the next worker ([`Self::attach_worker`]).
-            explicit_logout,
+            explicit_logout: _,
             worker_crashing: _,
             crash_unsure,
             direct_retries,
@@ -1407,6 +1412,7 @@ impl App {
             reopen_room: _,
             // Written with the first room that the next list of rooms opens.
             auto_opened: _,
+            ended,
         } = self;
         // What ran of them was stopped above.
         audio.reset_session();
@@ -1483,7 +1489,10 @@ impl App {
         crash_unsure.clear();
         direct_retries.clear();
         sends_wait.clear();
-        edits.end(*explicit_logout);
+        *edits = Default::default();
+        // (What went with this session stays, for the next login of its account to tell. A logout
+        // empties it: `Self::forget_what_ended`.)
+        ended.reset_session();
         // (It was asked about things of the session that ends.)
         *quitting = Default::default();
         drafts.clear();

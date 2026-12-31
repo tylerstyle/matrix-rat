@@ -1,9 +1,10 @@
 //! Drafts are back after the server has ended a session, in a real page: ann begins three messages
-//! and sends none, her device is signed out while no room is open, and she logs in again. The
-//! page is loaded anew after each part, so only what the browser has stored is left.
+//! and sends none, her device is signed out while no room is open, and she logs in again. Files and
+//! a voice message go with that session, and she is told how many. The page is loaded anew after
+//! each part, so only what the browser has stored is left.
 
 use super::*;
-use crate::matrix::LastDraft;
+use crate::matrix::{BigUploadCmd, LastDraft, Unsent, WaitingFile};
 
 /// The rooms where ann begins a message, the first of them also in a thread.
 const BEGUN_IN: [&str; 2] = ["where she begins", "the other one"];
@@ -19,16 +20,31 @@ const THE_APP: &str = "ann's app";
 /// The first room, the event its thread starts with, and the other room.
 type Three = [String; 3];
 
+/// How much the app had of files and voice messages as the session ended.
+fn in_message_boxes() -> Unsent {
+    Unsent {
+        files: 2,
+        voice: 1,
+        ..Unsent::default()
+    }
+}
+
+/// And with the file that its store has noted as waiting behind a large one.
+fn lost() -> Unsent {
+    let mut lost = in_message_boxes();
+    lost.files += 1;
+    lost
+}
+
 /// The three places, by what the app lists once it has caught up. Nothing is said of a draft
-/// that comes back.
-async fn three_places(app: &mut App, elsewhere: &Client) -> Result<Three, String> {
-    let (mut caught_up, mut ids) = (false, [None, None]);
+/// that comes back, but how much was lost with the session before.
+async fn three_places(app: &mut App, elsewhere: &Client, lost: Unsent) -> Result<Three, String> {
+    let (mut caught_up, mut told, mut ids) = (false, None, [None, None]);
     let there = |event| {
         match event {
             MatrixEvent::CaughtUp => caught_up = true,
-            MatrixEvent::Waited(waited) if !waited.is_empty() => {
-                return Some(Err("it was said that something waited"));
-            }
+            MatrixEvent::Waited(waited) => told = Some(waited),
+            MatrixEvent::NothingWaited => told = Some(Waited::default()),
             MatrixEvent::Rooms(listed) => {
                 for room in listed {
                     if let Some(at) = BEGUN_IN.iter().position(|name| *name == room.name) {
@@ -38,12 +54,18 @@ async fn three_places(app: &mut App, elsewhere: &Client) -> Result<Three, String
             }
             _ => {}
         }
-        let [Some(room), Some(other)] = &ids else {
+        let ([Some(room), Some(other)], Some(told)) = (&ids, &told) else {
             return None;
         };
-        caught_up.then(|| Ok((room.clone(), other.clone())))
+        caught_up.then(|| (room.clone(), other.clone(), told.clone()))
     };
-    let (room, other) = app.until("the app with its rooms", there).await??;
+    let (room, other, told) = app.until("the app with its rooms", there).await?;
+    if !told.rooms.is_empty() || told.gone > 0 {
+        return Err("it was said that something waited".to_owned());
+    }
+    if told.unsent != lost {
+        return Err("something else was said of what was lost".to_owned());
+    }
     let first = RoomId::parse(&room)
         .ok()
         .and_then(|id| elsewhere.get_room(&id));
@@ -104,7 +126,7 @@ pub(super) async fn begins_three(cast: &Cast, app: &mut App) -> Result<String, S
         username: cast.ann.id.localpart().to_owned(),
         password: cast.ann.password.clone().into(),
     });
-    let [room, root, other] = three_places(app, &elsewhere).await?;
+    let [room, root, other] = three_places(app, &elsewhere, Unsent::default()).await?;
     for (id, root, text) in [
         (&room, None, BEGUN[0]),
         (&room, Some(&*root), BEGUN[1]),
@@ -122,11 +144,20 @@ pub(super) async fn begins_three(cast: &Cast, app: &mut App) -> Result<String, S
 }
 
 /// The app starts again, and nobody opens a room. Its device is signed out elsewhere. One draft
-/// was changed just then, which the store has not heard yet; from then on that has it, and says so.
+/// was changed just then, which the store has not heard yet, nor of the files that wait in message
+/// boxes; from then on that has both, and says so.
 pub(super) async fn ends_unopened(cast: &Cast, app: &mut App) -> Result<String, String> {
     let elsewhere = log_in_elsewhere(cast, &cast.ann).await?;
-    let [_, _, other] = three_places(app, &elsewhere).await?;
+    let [room, _, other] = three_places(app, &elsewhere, Unsent::default()).await?;
     three_are_counted(app).await?;
+    app.worker.send(MatrixCmd::BigUpload(BigUploadCmd::Waiting {
+        room_id: room,
+        files: vec![WaitingFile {
+            upload: 1,
+            name: "behind a film.png".to_owned(),
+            size: 5,
+        }],
+    }));
     let all = elsewhere.devices().await;
     let all = all.map_err(|err| format!("the devices: {}", kind(&err)))?;
     let others = all.devices.into_iter();
@@ -143,22 +174,27 @@ pub(super) async fn ends_unopened(cast: &Cast, app: &mut App) -> Result<String, 
             text: CHANGED.to_owned(),
             below_stored: false,
         }],
+        unsent: in_message_boxes(),
     });
     let kept = |event| match event {
-        MatrixEvent::DraftsKept { places, .. } => Some(places),
+        MatrixEvent::DraftsKept { places, noted, .. } => Some((places, noted)),
         _ => None,
     };
-    let kept = app.until("the store to have the last draft", kept).await?;
+    let (kept, noted) = app.until("the store to have the last draft", kept).await?;
+    if !noted {
+        return Err("the store has not noted what was lost".to_owned());
+    }
     if kept != [(other, None)] {
         return Err(format!("the store has {} drafts for certain", kept.len()));
     }
     Ok("signed out".to_owned())
 }
 
-/// Each of the three is in its place, and none of them waits to be sent.
-async fn all_three_are_there(cast: &Cast, app: &mut App) -> Result<String, String> {
+/// Each of the three is in its place, and none of them waits to be sent. The worker tells what was
+/// `lost`, and hears that she has read it.
+async fn all_three_are_there(cast: &Cast, app: &mut App, lost: Unsent) -> Result<String, String> {
     let elsewhere = log_in_elsewhere(cast, &cast.ann).await?;
-    let [room, root, other] = three_places(app, &elsewhere).await?;
+    let [room, root, other] = three_places(app, &elsewhere, lost).await?;
     for (what, id, root, text) in [
         ("the first room", &room, None, BEGUN[0]),
         ("the thread", &room, Some(&*root), BEGUN[1]),
@@ -170,10 +206,14 @@ async fn all_three_are_there(cast: &Cast, app: &mut App) -> Result<String, Strin
         }
     }
     three_are_counted(app).await?;
+    if !lost.is_empty() {
+        app.worker.send(MatrixCmd::WaitedTold);
+    }
     Ok("all three are drafts in their places".to_owned())
 }
 
-/// Ann logs in again: everything she had begun is there, and nothing is said of it.
+/// Ann logs in again: everything she had begun is there, and nothing is said of that. What was lost
+/// she is told.
 pub(super) async fn finds_all_three(cast: &Cast, app: &mut App) -> Result<String, String> {
     login_screen(app).await?;
     app.worker.send(MatrixCmd::LoginPassword {
@@ -181,12 +221,13 @@ pub(super) async fn finds_all_three(cast: &Cast, app: &mut App) -> Result<String
         username: cast.ann.id.localpart().to_owned(),
         password: cast.ann.password.clone().into(),
     });
-    all_three_are_there(cast, app).await
+    all_three_are_there(cast, app, lost()).await
 }
 
-/// The page starts with that session: each is there once, as at any start.
+/// The page starts with that session: each is there once, as at any start, and nothing is told a
+/// second time.
 pub(super) async fn starts_with_all_three(cast: &Cast, app: &mut App) -> Result<String, String> {
-    all_three_are_there(cast, app).await
+    all_three_are_there(cast, app, Unsent::default()).await
 }
 
 /// A logout would drop the three that ann began, and nothing else.

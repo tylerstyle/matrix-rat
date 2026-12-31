@@ -302,6 +302,9 @@ are not sent. After the next login with the same account, each text is a draft i
 Files, reactions, edits and the like cannot come back, nor more text than fits into a draft. matrix-rat
 tells you how many there were. If the session had only expired and you log in again, everything goes out as
 usual. (On a Tuwunel server up to version 2.1.1, a session you signed out counts as expired, too.)
+In both cases, what matrix-rat had not handed over yet is lost: files and voice messages in a message box or still
+being read or uploaded, a voice message you were recording, and changes to messages that you were still writing or
+that had not gone out yet. After the login matrix-rat tells you once how many there were.
 
 **Logging out drops what has not been sent**, in every room, and your drafts with it. The question before it
 says how many messages wait and how many drafts there are, also in rooms you have not opened since the start,

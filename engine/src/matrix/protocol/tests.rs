@@ -291,6 +291,9 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
     });
     assert_eq!(format!("{event:?}"), "Waited");
     assert_eq!(event.describe(), "Waited");
+    let event = MatrixEvent::NothingWaited;
+    assert_eq!(format!("{event:?}"), "NothingWaited");
+    assert_eq!(event.describe(), "NothingWaited");
     assert_eq!(format!("{:?}", MatrixCmd::WaitedTold), "WaitedTold");
     let last = LastDraft {
         room_id: "!room:example.org".into(),
@@ -305,6 +308,10 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
     let command = MatrixCmd::KeepDrafts {
         user_id: "@alice:example.org".into(),
         drafts: vec![last],
+        unsent: crate::matrix::Unsent {
+            files: 4711,
+            ..Default::default()
+        },
     };
     assert_eq!(format!("{command:?}"), "KeepDrafts(1 drafts)");
     let event = MatrixEvent::Queued {
@@ -333,6 +340,7 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
     let event = MatrixEvent::DraftsKept {
         user_id: "@alice:example.org".into(),
         places: vec![("!room:example.org".into(), Some("$root".into()))],
+        noted: true,
     };
     assert_eq!(format!("{event:?}"), "DraftsKept(1 places)");
     assert_eq!(event.describe(), "DraftsKept(1 places)");

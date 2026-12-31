@@ -103,6 +103,8 @@ pub enum MatrixEvent {
     DraftsKept {
         user_id: String,
         places: Vec<(String, Option<String>)>,
+        /// It has noted how much else was not sent, too, and the next one tells it.
+        noted: bool,
     },
     /// After `LoggedIn`: how many stores set aside at earlier logins of the same account
     /// are kept here. A logout deletes them with the session, so its confirmation says
@@ -410,8 +412,11 @@ pub enum MatrixEvent {
         more: usize,
     },
     /// What waited to be sent when an earlier session ended for good
-    /// ([`waited`](crate::matrix::waited)).
+    /// ([`waited`](crate::matrix::waited)). Either this or [`Self::NothingWaited`] follows
+    /// [`Self::CaughtUp`], after up to 20 seconds if the server has to be asked for its rooms.
     Waited(Waited),
+    /// The store has nothing to tell of an earlier session.
+    NothingWaited,
     /// Joined members and `@room` permission for a room, used for `@` completions.
     /// The members come in the order of their names (see `App::on_room_members`).
     RoomMembers {
@@ -905,6 +910,7 @@ impl MatrixEvent {
             ),
             // Neither the rooms nor how much it was.
             Self::Waited(_) => ("Waited", vec![]),
+            Self::NothingWaited => ("NothingWaited", vec![]),
             Self::DraftsCameBack { .. } => ("DraftsCameBack", vec![]),
             Self::DraftsKept { places, .. } => {
                 ("DraftsKept", vec![Some(format!("{} places", places.len()))])

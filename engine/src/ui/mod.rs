@@ -553,6 +553,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         complete::draw(frame, app, area, composer_area.y, keybar_top);
     }
     status::draw(frame, app, status_area);
+    let cut_send = app.cut_send_is_to_be_read();
+    let cut_send = cut_send.then(|| status::written(frame, status_area));
     let pinned_status_hits = [
         (HitId::UpdateReload, app.hits.rect_of(HitId::UpdateReload)),
         (HitId::WorkerRestart, app.hits.rect_of(HitId::WorkerRestart)),
@@ -670,6 +672,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     image::verify(frame, app);
     app.question_frame_done();
     app.notice_is_drawn();
+    // (A high window may be above the line.)
+    if let Some(line) = cut_send
+        && !line.is_empty()
+        && line == status::written(frame, status_area)
+    {
+        app.cut_send_is_drawn();
+    }
     app.rows_are_drawn();
 }
 

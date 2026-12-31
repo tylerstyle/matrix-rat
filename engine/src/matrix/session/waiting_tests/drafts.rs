@@ -119,8 +119,12 @@ async fn drafts_of_conversations_that_were_not_opened_come_back_after_the_end() 
         let mut alice = Person::starts(&stage.root);
         alice.until("the rooms", has_rooms).await;
         alice.has_drafted(ROOM, BEGUN).await;
+        // (That the server has it is not enough: until its answer is there the text waits in the
+        // send queue, and would come back from there.)
+        stage.turns.answers_late.store(true, Ordering::SeqCst);
         alice.sends().await;
-        alice.until("it to go out", |_| stage.has(BEGUN)).await;
+        alice.until("it to go out", |app| is_sent(app, BEGUN)).await;
+        stage.turns.answers_late.store(false, Ordering::SeqCst);
         alice.is_logged_out(&stage).await;
         alice.logs_in(&stage.server).await;
         alice.has_drafted(OTHER, ELSEWHERE).await;
@@ -150,14 +154,20 @@ async fn a_logout_names_all_drafts_before_it_and_at_the_login_screen() {
             .until("the answer", |app| app.queued.is_answered())
             .await;
         let losses = alice.app.logout_losses().unwrap_or_default();
-        assert!(losses.contains(words), "{losses}");
+        // (From its beginning: a message that waits as well would stand before the drafts.)
+        assert!(losses.starts_with(words), "{losses}");
         alice.app.modal = None;
     };
     says(&mut alice, "3 drafts are not sent yet").await;
     alice.has_drafted(OTHER, ELSEWHERE).await;
     says(&mut alice, "3 drafts are not sent yet").await;
+    // (Until the server's answer is there it still waits.)
+    stage.turns.answers_late.store(true, Ordering::SeqCst);
     alice.sends().await;
-    alice.until("it to go out", |_| stage.has(ELSEWHERE)).await;
+    alice
+        .until("it to go out", |app| is_sent(app, ELSEWHERE))
+        .await;
+    stage.turns.answers_late.store(false, Ordering::SeqCst);
     says(&mut alice, "2 drafts are not sent yet").await;
     alice.types("one more");
     says(&mut alice, "3 drafts are not sent yet").await;

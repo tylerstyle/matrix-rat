@@ -4,6 +4,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::action::Action;
 use crate::app::App;
+use crate::app::question::About;
 use crate::app::tests::{commands_sent, connected, drain, key, redraw, test_probes};
 use crate::config::Config;
 use crate::files::{Picked, PickedFile, Source};
@@ -223,4 +224,93 @@ fn the_question_before_a_logout_tells_of_a_big_upload_that_failed() {
     ];
     let said = in_that_room_and_another(&mut app, &mut commands);
     assert_eq!(said, [one.clone(), one]);
+}
+
+/// The saved messages are on this device only, so they do not come back with the next login. The
+/// question names them in the settings and at the login form, where their list is not loaded.
+#[test]
+fn the_question_before_a_logout_names_the_saved_messages() {
+    use crate::storage::MemStorage;
+    const ME: &str = "@me:example.org";
+    let login_again = |user_id: &str| MatrixEvent::NeedReauth {
+        target: crate::matrix::ReauthTarget {
+            homeserver: "https://example.org".into(),
+            user_id: user_id.into(),
+            device_id: "DEV1".into(),
+            kind: crate::matrix::ReauthKind::Password,
+            client_id: None,
+        },
+        reason: "session expired".into(),
+    };
+    for (count, saved) in [(1, "1 saved message"), (12, "12 saved messages")] {
+        let storage = MemStorage::default();
+        let (handle, _commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(storage.clone()),
+            test_probes(),
+            Some(handle),
+            ColorScheme::Dark,
+        );
+        app.bookmarks.stored = true;
+        let items: Vec<_> = (0..count)
+            .map(|n| {
+                serde_json::json!({
+                    "room": "!a:example.org",
+                    "event": format!("$e{n}:example.org"),
+                    "saved_at": 1_700_000_000 + n,
+                })
+            })
+            .collect();
+        let list = serde_json::json!({ "version": 1, "owner": ME, "items": items });
+        storage.put(&Key::Saved, list.to_string().as_bytes());
+        let nothing_waits = |app: &mut App, drafts: usize| {
+            let drafts = (0..drafts).map(|n| (format!("!{n}:example.org"), None));
+            app.on_matrix(MatrixEvent::Queued {
+                request: None,
+                queued: Queued::Nothing,
+                drafts: drafts.collect(),
+            });
+        };
+        let sentence = format!("Logging out also deletes {saved}.");
+        // (The second time after a new login: they are not counted twice.)
+        for _ in 0..2 {
+            app.modal = None;
+            app.on_matrix(MatrixEvent::LoggedIn { user_id: ME.into() });
+            nothing_waits(&mut app, 0);
+            assert_eq!(app.logout_losses().as_deref(), Some(sentence.as_str()));
+            let short = app.logout_losses_in_short();
+            assert_eq!(short, Some(format!("Lost: {saved}")));
+
+            app.on_matrix(login_again(ME));
+            nothing_waits(&mut app, 0);
+            assert_eq!(app.losses_at_login().as_deref(), Some(sentence.as_str()));
+            let short = app.logout_offer_in_short();
+            assert!(short.ends_with(&format!(", {saved}")), "{short}");
+            nothing_waits(&mut app, 2);
+            let both = format!("2 drafts are not sent yet: logging out drops them. {sentence}");
+            assert_eq!(app.losses_at_login(), Some(both));
+            let short = app.logout_offer_in_short();
+            let few = format!(", 2 drafts, {count} saved");
+            assert!(short.ends_with(&few), "{short}");
+            // (Two rows of a phone's screen are to hold all of it.)
+            app.on_matrix(MatrixEvent::EarlierStores(2));
+            let short = app.logout_offer_in_short();
+            assert!(short.ends_with(&format!("{few}, 2 stores")), "{short}");
+            app.on_matrix(MatrixEvent::EarlierStores(0));
+        }
+        // Those of another account stay where they are.
+        app.on_matrix(login_again("@other:example.org"));
+        nothing_waits(&mut app, 0);
+        assert_eq!(app.losses_at_login(), None);
+        assert_eq!(storage.names(), ["saved"]);
+        // Once the user has confirmed it they are gone, and nothing more would be lost.
+        app.on_matrix(login_again(ME));
+        nothing_waits(&mut app, 0);
+        assert_eq!(app.losses_at_login().as_deref(), Some(sentence.as_str()));
+        app.set_window_asks(Some(About::LogoutAtLogin));
+        app.logout_from_login();
+        assert!(storage.names().is_empty(), "it was confirmed");
+        assert_eq!(app.losses_at_login(), None);
+    }
 }

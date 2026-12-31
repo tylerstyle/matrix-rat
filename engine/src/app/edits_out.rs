@@ -49,8 +49,6 @@ pub(crate) struct EditsOut {
     went: VecDeque<(String, String)>,
     /// Since when one is back in the message box, until the user has had a look at it.
     unseen: Option<Instant>,
-    /// How many went with a session that ended by itself, until the user is told.
-    lost: usize,
 }
 
 /// By hand: what somebody wrote, and in which room, is theirs.
@@ -59,20 +57,15 @@ impl std::fmt::Debug for EditsOut {
         f.debug_struct("EditsOut")
             .field("out", &self.out.len())
             .field("kept", &self.kept.len())
-            .field("lost", &self.lost)
             .finish_non_exhaustive()
     }
 }
 
 impl EditsOut {
-    /// The session ends: there is no message left that they could change. They are counted, unless
-    /// the user logged out (`by_user`).
-    pub(super) fn end(&mut self, by_user: bool) {
-        let lost = self.lost + self.out.len() + self.kept.len();
-        *self = Self::default();
-        if !by_user {
-            self.lost = lost;
-        }
+    /// How many there are. With the session they go: there is no message left then that they could
+    /// change.
+    pub(super) fn count(&self) -> usize {
+        self.out.len() + self.kept.len()
     }
 
     /// Whether one is with the worker, which has not said yet what became of it.
@@ -292,13 +285,6 @@ impl App {
     /// Puts the newest change that waits in the open conversation back into the message box, once
     /// that is free and the message is shown.
     pub(super) fn edits_tick(&mut self) {
-        match std::mem::take(&mut self.edits.lost) {
-            0 => {}
-            1 => self.tell_until_read("A change of a message was not sent when the session ended"),
-            n => self.tell_until_read(&format!(
-                "{n} changes of messages were not sent when the session ended"
-            )),
-        }
         if self.edits.kept.is_empty() || !self.free_for_an_edit() {
             return;
         }

@@ -214,6 +214,40 @@ fn the_login_asks_with_all_that_is_lost_and_with_log_out_beside_it() {
     assert!(counted.iter().all(|count| *count > 50), "{counted:?}");
 }
 
+/// On a phone with its keyboard open two rows are left for all that is lost. With the saved messages
+/// it still has room, in words that are not cut, and "Log out" stands beside it.
+#[test]
+fn the_login_on_a_low_phone_names_the_saved_messages_with_all_else() {
+    for window in LOGIN_AGAIN {
+        for (saved, stores, drafts, queued) in [1, 12, 500].into_iter().flat_map(|saved| {
+            [
+                (saved, 0, 0, Queued::Nothing),
+                (saved, 2, 0, Queued::Nothing),
+                (saved, 0, 12, Queued::Nothing),
+                (saved, 2, 12, Queued::Something(12)),
+                (saved, 2, 12, Queued::Unknown),
+            ]
+        }) {
+            let mut screen = login_again(window, stores);
+            hears(&mut screen.app, queued, drafts);
+            screen.app.bookmarks.at_login = saved;
+            turn_to(&mut screen, (41, 12), true);
+            screen.app.perform(Action::LoginLogout);
+            screen.draw();
+            let short = screen.app.logout_offer_in_short();
+            let what = format!("{window}: {short}\n{}", screen.text());
+            assert!(short.contains(&format!("{saved} saved")), "{what}");
+            let words = words_in_window(&screen);
+            let full = screen.app.logout_offer();
+            assert!(words.contains(&short) || words.contains(&full), "{what}");
+            let button = HitId::Do(Action::LoginLogout);
+            assert!(screen.app.hits.rect_of(button).is_some(), "{what}");
+            screen.key(KeyCode::Enter);
+            assert!(logs_out(&screen.sent()), "{what}");
+        }
+    }
+}
+
 /// Esc asks and takes it back; going on from "Log out", or to a field by a click, ends it, too.
 /// What nobody has seen yet is not answered.
 #[test]

@@ -23,6 +23,11 @@ impl Waits {
         self.messages == Queued::Nothing && self.voice + self.files == 0
     }
 
+    /// Whether nothing is known to wait, and nobody knows whether something does.
+    pub(super) fn is_only_a_maybe(&self) -> bool {
+        self.messages == Queued::Unknown && self.voice + self.files + self.drafts == 0
+    }
+
     /// All of it, one after the other, and whether that is a single thing. None where nothing is
     /// known to wait (which says nothing if nobody knows about the messages).
     pub(super) fn listed(&self) -> Option<(String, bool)> {
@@ -86,7 +91,7 @@ impl Waits {
 }
 
 /// `1 file`, `2 files`; nothing for none.
-fn so_many(n: usize, what: &str) -> Option<String> {
+pub(in crate::app) fn so_many(n: usize, what: &str) -> Option<String> {
     match n {
         0 => None,
         1 => Some(format!("1 {what}")),
@@ -113,9 +118,13 @@ impl App {
         Some((format!("{all} {is} not sent yet"), it))
     }
 
-    /// The same, in few words ([`Waits::in_short`]).
-    pub(in crate::app) fn unsent_in_short(&self) -> Option<String> {
-        self.not_sent_in(&Rooms::All).in_short()
+    /// The same, in few words ([`Waits::in_short`]), or in fewer where it is not `alone`.
+    pub(in crate::app) fn unsent_in_short(&self, alone: bool) -> Option<String> {
+        let waits = self.not_sent_in(&Rooms::All);
+        match waits.is_only_a_maybe() && !alone {
+            true => Some("maybe some unsent".to_owned()),
+            false => waits.in_short(),
+        }
     }
 }
 

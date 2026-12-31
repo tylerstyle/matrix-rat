@@ -374,6 +374,23 @@ async fn news(client: &Client, untold: Option<Untold>) -> Waited {
     }
 }
 
+/// The app waits for the worker's part, to tell its own with it. So it hears of it where there is
+/// nothing, too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_has_nothing_to_tell_says_so() {
+    let client = session_in(&[ROOM]).await;
+    for (untold, words) in [(None, "NothingWaited"), (Some(Untold::default()), "Waited")] {
+        let (events, mut told) = crate::matrix::matrix_event_channel();
+        let mut tasks = rt::JoinSet::new();
+        tell_in(&mut tasks, &client, untold, &events);
+        while tasks.join_next().await.is_some() {}
+        // (The task is done, so it is there by now or never.)
+        let event = told.try_recv().expect("it is told");
+        assert_eq!(event.describe(), words);
+        assert!(told.try_recv().is_err(), "{words}: once");
+    }
+}
+
 /// Every text goes into the draft of its room or thread, in the order it was written, above what
 /// is there; the old store keeps its own; and it is done once.
 #[tokio::test(flavor = "multi_thread")]
@@ -718,6 +735,8 @@ async fn what_cannot_be_a_draft_is_counted() {
     let place = json!({ "msgtype": "m.location", "body": "here", "geo_uri": "geo:1,2" });
     old.event(ROOM, MESSAGE, place).await;
     old.event(ROOM, "org.example.unknown", json!({})).await;
+    // Two that went around the queue, as big ones do in the browser.
+    crate::matrix::big_upload::notes::left::leave_in(&old.store, 2).await;
     // Before a logout: the three pictures, the poll, the sticker and the place are messages.
     let queued = Queued::of(&old.store, &Which::All).await.unwrap();
     assert_eq!(queued, Queued::Something(6));
@@ -728,7 +747,8 @@ async fn what_cannot_be_a_draft_is_counted() {
     let said = news(&client, taken).await;
     assert_eq!(said.rooms, [(ROOM.to_owned(), 2)]);
     let expected = Unsent {
-        files: 3,
+        voice: 0,
+        files: 5,
         changes: 1,
         deletions: 1,
         reactions: 1,
