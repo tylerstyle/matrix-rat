@@ -1,9 +1,9 @@
 ---
-source: engine/src/app/rooms/tests.rs
+source: engine/src/app/rooms/tests/on_screen.rs
 expression: "screen(&mut app, &mut terminal)"
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────────────────────────╮"
-"│ Filter room╭ Room info · bob (@bob:example.org) ────────────────────────────────────╮            │"
+"│ Filter room╭ Room info ─────────────────────────────────────────────────────────────╮            │"
 "│ ○ Unread  ○│ Rats                                                                   │            │"
 "│ People     │ All about rats, and a topic long enough that it has to wrap onto a     │            │"
 "│  B   bob   │ second line of the popup to be read in full.                           │            │"
@@ -13,7 +13,7 @@ expression: "screen(&mut app, &mut terminal)"
 "│▌           │ Encryption  on                                                         │            │"
 "│            │ Members     3 · 1 invited                                              │            │"
 "│            │                                                                        │            │"
-"│            │   Favourite         ○ off                                              │            │"
+"│            │ › Favourite         ○ off                                              │            │"
 "│            │   Low priority      ○ off                                              │            │"
 "│            │   Pinned messages                                                      │            │"
 "│            │   Media and files                                                      │            │"
@@ -26,9 +26,9 @@ expression: "screen(&mut app, &mut terminal)"
 "│            │                                                                        │            │"
 "│            │   ▸ Room settings                                                      │            │"
 "│            │                                                                        │            │"
-"│            │ Members  ⌕ bo                                                          │            │"
-"│            │ › bob                       @bob:example.org  chat   ignore   remove   │────────────╯"
-"│            │                                                                        │──── M  me ─╮"
-"│            │ Del again to remove, Esc to keep · bob will be out of the room         │      📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
-"╰────────────╰─────────────────────────────── Enter info · type to filter · Esc close ╯────────────╯"
+"│            │ Members  ⌕ type to filter…                                             │            │"
+"│            │   me (you)                  @me:example.org                      admin │────────────╯"
+"│            │   carol                     @carol:example.org               moderator │──── M  me ─╮"
+"│            │ Favourites are listed first in the room list.                   ↓ more │      📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
+"╰────────────╰───────────────────────────────────────── ↑↓ select · Enter · Esc close ╯────────────╯"
 " ◌ connecting…  Enter send  Shift-Enter line break                F1 help  F2 settings  F3 rat-dark "

@@ -1,5 +1,5 @@
 ---
-source: engine/src/app/rooms/tests.rs
+source: engine/src/app/rooms/tests/on_screen.rs
 expression: "screen(&mut app, &mut small)"
 ---
 " ☰ Rooms                                     " Hidden by multi-width symbols: [(2, " ")]
