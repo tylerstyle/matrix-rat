@@ -147,7 +147,7 @@ mod tests {
     use super::super::*;
     use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use crate::matrix::{DetachedTimeline, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
-    use crate::model::ItemRef;
+    use crate::model::{ItemRef, MsgKind};
     use crate::ui;
 
     struct Seat {

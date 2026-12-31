@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
 use super::hit::HitId;
-use super::modal::{centered, popup, row};
+use super::modal::{centered, draw_last_row, popup, row};
 use crate::app::App;
 use crate::modal::PinnedPopup;
 use crate::rowguard::CHOOSE_ANOTHER;
@@ -51,7 +51,9 @@ pub(super) fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: 
         );
         return;
     }
-    if let Some(error) = &popup_state.error {
+    if let Some(error) = &popup_state.error
+        && popup_state.items.is_empty()
+    {
         frame.render_widget(
             Paragraph::new(sanitize(error))
                 .style(theme.style(Role::Error))
@@ -69,7 +71,9 @@ pub(super) fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: 
     }
 
     let rows_per_item = 2usize;
-    let visible = ((inner.height as usize) / rows_per_item).max(1);
+    // Below the list stands that there are more, if so.
+    let bottom = inner.bottom() - u16::from(popup_state.error.is_some());
+    let visible = (usize::from(bottom - inner.y) / rows_per_item).max(1);
     popup_state
         .place
         .show(visible, rows_per_item, popup_state.items.len());
@@ -137,7 +141,7 @@ pub(super) fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: 
             app.hits.add(urect, HitId::PinnedUnpin(index));
         }
 
-        if y + 1 < inner.bottom() {
+        if y + 1 < bottom {
             let snippet_raw = if item.redacted {
                 "[message deleted]".to_owned()
             } else {
@@ -155,5 +159,8 @@ pub(super) fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: 
                 &Line::from(vec![Span::raw("  "), Span::styled(snippet, sstyle)]),
             );
         }
+    }
+    if let Some(more) = &popup_state.error {
+        draw_last_row(frame, app, inner, (more, Role::Muted));
     }
 }

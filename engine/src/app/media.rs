@@ -13,7 +13,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use super::*;
 #[cfg(not(target_family = "wasm"))]
 use crate::images::{EncodeDone, Graphics, ImageStore};
-use crate::model::{ImageInfo, Message, MsgKind};
+use crate::model::{ImageInfo, Message, MsgKind, SendState};
 
 pub(super) use viewer::{PALETTE_MESSAGE_CHANGED, PALETTE_MESSAGE_GONE, viewer_step};
 pub(crate) use viewer::{TimelineViewer, ViewerNav};

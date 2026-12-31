@@ -26,10 +26,8 @@ use tokio::sync::oneshot;
 use url::Url;
 
 use super::auth::renews;
-use super::{
-    Left, MatrixCmd, MatrixEvent, MatrixEventTx, NOT_CONNECTED, WorkerOptions, refuse_send,
-    wait_panic_abandon,
-};
+use super::between_sessions::{NOT_CONNECTED, refuse_send};
+use super::{Left, MatrixCmd, MatrixEvent, MatrixEventTx, WorkerOptions, wait_panic_abandon};
 use crate::locks::lock_or_recover;
 use crate::logsafe::Why;
 use crate::rt;

@@ -367,7 +367,8 @@ crate::app::fresh::fields!(EmoteState {
 mod tests {
     use super::*;
     use crate::action::Action;
-    use crate::app::{Config, MatrixHandle};
+    use crate::app::MatrixHandle;
+    use crate::config::Config;
     use crate::input::{InputEvent, KeyEvent};
     use crate::matrix::{CustomEmoji, EmotePack, MatrixEvent, StickerItem};
     use std::path::PathBuf;

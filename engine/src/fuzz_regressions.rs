@@ -130,7 +130,8 @@ fn every_case_the_fuzzers_found_stays_fixed() {
 }
 
 /// The chat's scroll position stands at its maximum until a frame draws the chat, which it
-/// does not under the room list of a narrow window: PageUp added to it (app.rs).
+/// does not under the room list of a narrow window: PageUp added to it
+/// (app/perform.rs).
 #[test]
 fn a_page_up_after_the_jump_to_the_oldest_under_the_room_list_stays_there() {
     replay_case("app_events", "page-up-from-the-oldest-under-the-room-list");

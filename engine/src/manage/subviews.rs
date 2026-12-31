@@ -579,6 +579,13 @@ impl InfoPopup {
     }
 
     /// Whether the viewer can edit `setting` given cached details and power levels.
+    /// Why the levels of `draft`, as they are picked by now, cannot be saved.
+    pub fn levels_refused(&self, draft: &PermissionsEdit) -> Option<String> {
+        let details = self.details.as_ref()?;
+        self.setting_editable(RoomSetting::Permissions)
+            .then(|| validate_permissions_draft(details, draft).err())?
+    }
+
     pub fn setting_editable(&self, setting: RoomSetting) -> bool {
         let Some(details) = &self.details else {
             return false;

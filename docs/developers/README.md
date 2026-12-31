@@ -62,16 +62,17 @@ leaves out `engine/src/` in front of the engine's files.
 
 | What | Where |
 |---|---|
-| The app's state and what happens on a key or click | `app.rs`, `app/` (a file per feature) |
+| The app's state and what happens on a key or click | `app.rs` (its top lists the files of `app/` by subject), `app/` (a file per feature) |
 | What a user can do, and its keys, menus and palette entries | `action.rs`, with a row for each action in `action/table.rs`; `keymap.rs`, `menu.rs`, `palette.rs` |
+| What the app shows of Matrix (a message, a room, who may do what), in types of our own | `model.rs`, `model/` (a file per subject) |
 | Drawing, and what a click hits | `ui/`, `ui/timeline.rs` and `ui/timeline/` for the messages, `ui/hit.rs` |
-| Windows and text fields | `modal.rs`, `modal/` (a file per window), `lineedit.rs`; drawn in `ui/`, with `ui/form.rs`, `ui/field.rs`, `ui/pills.rs` and `ui/text_popup.rs` for what they share |
-| A new chat, Room info, inviting, room addresses | `manage.rs`, `manage/` |
+| Windows and text fields | `modal.rs`, `modal/` (a file per window), `lineedit.rs`; drawn in `ui/`, with `ui/form.rs`, `ui/field.rs`, `ui/pills.rs`, `ui/row_words.rs` and `ui/text_popup.rs` for what they share |
+| A new chat, Room info, inviting, room addresses | `manage.rs`, `manage/`; drawn in `ui/roominfo.rs`, `ui/roominfo/` |
 | Message text | `rich.rs`, `rich/` (received HTML), `format.rs` (typed Markdown), `highlight.rs` (code), `complete.rs` |
 | Pictures, sound, video | `images.rs`, `images/`, `audio.rs`, `movie.rs`, `transcode.rs`; `matrix/media.rs` and `matrix/media/` for what is fetched; the picture viewer in `app/media/` |
 | Files on the user's disk, which may be on a network drive that is gone | `user_fs.rs` (its top says how the three belong together), `app/fs_query.rs`, `shell/terminal/fs_runner.rs`, each with its folder |
 | A file before it is sent | `upload.rs`, `upload/`: choosing, checking, its type and small version |
-| The Matrix worker | `matrix/protocol.rs` (what the app and the worker say to each other), `matrix/mod.rs` (the session's loop), and beside it `rooms.rs`, `manage.rs`, `verify.rs`, `search.rs`, `notify.rs` and others |
+| The Matrix worker | `matrix/protocol.rs` (what the app and the worker say to each other), `matrix/mod.rs` (its top lists the files by subject), `matrix/session_loop.rs` (a session from its start to its end), and beside them `rooms.rs`, `manage.rs`, `verify.rs`, `search.rs`, `notify.rs` and others |
 | Logging in, and the session and its stores on the disk | `matrix/session.rs`, `matrix/session/` |
 | Agents and scripts | `agent/` (`serve`, `mcp`, `send`, `read`, `listen`); what they say to each other in `agent/proto.rs`, `agent/proto/` |
 | A crash and its note | `crash.rs`, `crash/`; its window in `app/crash.rs`, a new worker in `app/worker_restart.rs` |

@@ -106,6 +106,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::super::*;
+    use crate::action::Action;
     use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };

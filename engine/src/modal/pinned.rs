@@ -13,6 +13,7 @@ pub struct PinnedPopup {
     pub room_name: String,
     pub items: Vec<crate::model::PinnedMessage>,
     pub loading: bool,
+    /// Why they did not come, or beside a list, that it holds only the newest ones.
     pub error: Option<String>,
     pub can_pin: bool,
     /// Whether its highlighted row counts, `guard` says: see `Self::selected_item`.

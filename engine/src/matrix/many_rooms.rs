@@ -9,7 +9,8 @@ use futures::StreamExt;
 use matrix_sdk_ui::eyeball_im::{ObservableVector, Vector, VectorDiff};
 use matrix_sdk_ui::sync_service::SyncService;
 
-use super::{left, room_list_entries};
+use super::left;
+use super::room_list::room_list_entries;
 
 /// Set for the process that lists the rooms.
 const CHILD: &str = "MATRIX_RAT_TEST_MANY_ROOMS";

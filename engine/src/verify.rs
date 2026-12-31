@@ -28,6 +28,10 @@ pub const REQUEST_LASTS: Duration = Duration::from_secs(10 * 60);
 /// does the app say they are missing.
 pub const KEYS_GRACE: Duration = Duration::from_secs(30);
 
+/// What stands in place of the emoji to compare where the window has no room for all of them.
+pub const TOO_SMALL: &str = "The window is too small to show all seven emoji. Make it larger to \
+                             compare them, or cancel.";
+
 #[derive(Debug, Default)]
 pub struct VerifyState {
     /// `None` until the worker reports (and always in demo mode).
@@ -765,9 +769,10 @@ impl VerifyPopup {
         self.at_the_end = false;
     }
 
-    /// Says why the password was not taken. That is the last line of the words, so they show
-    /// their end where not all of them fit. They keep to it: how many fit is only known when
-    /// they are drawn, and changes when a phone's keyboard opens for the field.
+    /// Says why the password was not taken. That comes last among the words, so they show their
+    /// end where not all of them fit, or as much of it as there is room for from its beginning
+    /// on. They keep to it: how many fit is only known when they are drawn, and changes when a
+    /// phone's keyboard opens for the field.
     pub fn say_why_not(&mut self, reason: &'static str) {
         self.password_error = Some(reason);
         self.at_the_end = true;
@@ -836,7 +841,9 @@ impl VerifyPopup {
 
     /// The password field is shown and can take the focus.
     pub fn has_field(&self, state: &VerifyState) -> bool {
-        self.kind == PopupKind::SetUp && self.password.is_some() && !state.setting_up
+        // (What is approved elsewhere is not typed here.)
+        let asked = self.password.is_some() && self.approval.is_none();
+        self.kind == PopupKind::SetUp && asked && !state.setting_up
     }
 
     /// What Esc does: cancel or close, whichever fits. (A request that was not answered here is
@@ -1019,6 +1026,10 @@ mod tests {
         assert!(!offer.has_field(&state));
         offer.step(&state, 1);
         assert_eq!(offer.focused(&state), None);
+        state.setting_up = false;
+        assert!(offer.has_field(&state));
+        offer.approval = Some(Approval::Nowhere);
+        assert!(!offer.has_field(&state));
         offer.password = Some({
             let mut pw = LineEdit::secret();
             pw.set("hunter2");

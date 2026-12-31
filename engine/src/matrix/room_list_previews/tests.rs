@@ -3,7 +3,8 @@ use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::room_list_service::RoomListItem;
 
 use super::{PreviewDone, PreviewStamp, Previews, latest_message};
-use crate::matrix::{left, names, notify, safety, summarize};
+use crate::matrix::room_list::summarize;
+use crate::matrix::{left, names, notify, safety};
 
 #[tokio::test]
 async fn no_latest_message_is_followed_for_a_room_left_here() {
