@@ -14,14 +14,21 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
-use matrix_sdk::RefreshTokenError;
 use matrix_sdk::authentication::oauth::OAuthError;
-use matrix_sdk::authentication::oauth::error::OAuthAuthorizationCodeError;
+use matrix_sdk::authentication::oauth::error::{
+    OAuthAuthorizationCodeError, OAuthClientRegistrationError, OAuthDiscoveryError,
+};
 use matrix_sdk::encryption::identities::RequestVerificationError;
 use matrix_sdk::encryption::recovery::RecoveryError;
 use matrix_sdk::encryption::secret_storage::SecretStorageError;
+use matrix_sdk::event_cache::EventCacheError;
+use matrix_sdk::paginators::PaginatorError;
+use matrix_sdk::room::{edit, reply::ReplyError};
 use matrix_sdk::ruma::api::error::Error as ServerError;
+use matrix_sdk::send_queue::{RoomSendQueueError, RoomSendQueueStorageError};
+use matrix_sdk::{ClientBuildError, HttpError, RefreshTokenError};
 use matrix_sdk_base::crypto::CryptoStoreError;
+use matrix_sdk_ui::timeline;
 
 #[cfg(not(target_family = "wasm"))]
 use crate::matrix::KeyringError;
@@ -51,6 +58,9 @@ pub const PLAIN_HTTP: Why = Why::Network("the server points to an unencrypted ad
 
 /// The server answered, and nobody can read what. It may have done what it was asked.
 pub const UNREADABLE_ANSWER: Why = Why::Word("unreadable answer");
+
+/// A message that something was to be done with is not where it was looked for.
+pub const NOT_THERE: Why = Why::Word("message not there");
 
 /// When nothing in the error is known.
 const OTHER: Why = Why::Word("other");
@@ -82,16 +92,43 @@ impl Why {
             Self::Http { .. } => "the server refused",
             Self::Network(_) if self == PLAIN_HTTP => "the server points to an unencrypted address",
             Self::Network(_) => "the server could not be reached",
+            Self::Io(kind) if of_a_connection(kind) => "the server could not be reached",
             Self::Io(_) => "a file could not be read or written",
             Self::Word("timed out") => "it took too long",
             Self::Word("not logged in") => "this device is not logged in",
             Self::Word("unreadable answer") => "the server's answer could not be read",
-            Self::Word(word) if word.starts_with("store") => {
+            Self::Word("unreadable data") => "the data for it could not be read",
+            Self::Word("not enough local data") => "this device does not know enough about it",
+            Self::Word("wrong room state") => "your membership in the room does not allow it",
+            NOT_THERE => "the message is not there any more",
+            Self::Word("invalid input") => "an ID or an address is not valid",
+            Self::Word("no key backup") => "there is no key backup",
+            Self::Word("token refresh") => "your login could not be renewed",
+            Self::Word("no homeserver") => "no Matrix server was found there",
+            Self::Word("OAuth: not offered") => "the server does not offer it",
+            Self::Word("OAuth: cancelled") => "it was cancelled in the browser",
+            Self::Word("OAuth: refused") => "the server refused",
+            Self::Word(word) if word.starts_with("store") || word.starts_with("event cache") => {
                 "this device could not read or write what it keeps"
             }
             Self::Word(_) => "something unexpected went wrong",
         }
     }
+}
+
+/// Whether a system call failed over a connection, not over a file.
+fn of_a_connection(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind as K;
+    matches!(
+        kind,
+        K::ConnectionRefused
+            | K::ConnectionReset
+            | K::ConnectionAborted
+            | K::NotConnected
+            | K::HostUnreachable
+            | K::NetworkUnreachable
+            | K::NetworkDown
+    )
 }
 
 impl fmt::Display for Why {
@@ -180,6 +217,11 @@ pub fn kind_any(err: &anyhow::Error) -> Why {
     kind(err.as_ref())
 }
 
+/// Whether `err` itself, not one of its causes, is of a type that is known here.
+pub(crate) fn knows(err: &(dyn Error + 'static)) -> bool {
+    recognise(err).is_some()
+}
+
 /// The error itself, or the same type in a `Box` or an `Arc` (as error types keep
 /// their causes).
 fn find<'a, T: Error + 'static>(err: &'a (dyn Error + 'static)) -> Option<&'a T> {
@@ -188,31 +230,131 @@ fn find<'a, T: Error + 'static>(err: &'a (dyn Error + 'static)) -> Option<&'a T>
         .or_else(|| err.downcast_ref::<Arc<T>>().map(|err| &**err))
 }
 
-fn recognise(err: &(dyn Error + 'static)) -> Option<Why> {
+/// The error of matrix-sdk's own that `err` is or holds. Many of the SDK's errors hold one and
+/// name only its cause as theirs, or nothing at all: along the chain of causes it is never met.
+fn sdk_error<'a>(err: &'a (dyn Error + 'static)) -> Option<&'a matrix_sdk::Error> {
     if let Some(err) = find::<matrix_sdk::Error>(err) {
-        return Some(sdk(err));
+        return Some(err);
     }
-    if let Some(err) = find::<matrix_sdk::HttpError>(err) {
+    if let Some(EventCacheError::PaginationError(err)) = find(err) {
+        return Some(&**err);
+    }
+    if let Some(EventCacheError::InitialPaginationError(err)) = find(err) {
+        return sdk_error(err);
+    }
+    if let Some(PaginatorError::SdkError(err)) = find(err) {
+        return Some(&**err);
+    }
+    if let Some(edit::EditError::Fetch(err)) = find(err) {
+        return Some(&**err);
+    }
+    if let Some(ReplyError::Fetch(err)) = find(err) {
+        return Some(&**err);
+    }
+    if let Some(RoomSendQueueError::Edit(err)) = find(err) {
+        return sdk_error(err);
+    }
+    if let Some(RecoveryError::Sdk(err)) = find(err) {
+        return Some(err);
+    }
+    if let Some(RecoveryError::SecretStorage(SecretStorageError::Sdk(err))) = find(err) {
+        return Some(err);
+    }
+    if let Some(SecretStorageError::Sdk(err)) = find(err) {
+        return Some(err);
+    }
+    if let Some(RequestVerificationError::Sdk(err)) = find(err) {
+        return Some(err);
+    }
+    let err = find::<timeline::Error>(err)?;
+    if let timeline::Error::Sdk(err) = err {
+        return Some(err);
+    }
+    if let timeline::Error::EventCacheError(err)
+    | timeline::Error::PaginationError(timeline::PaginationError::EventCache(err)) = err
+    {
+        return sdk_error(err);
+    }
+    if let timeline::Error::PaginationError(timeline::PaginationError::Pagination(err)) = err {
+        return sdk_error(err);
+    }
+    if let timeline::Error::EditError(timeline::EditError::RoomError(err)) = err {
+        return sdk_error(err);
+    }
+    if let timeline::Error::ReplyError(err) = err {
+        return sdk_error(err);
+    }
+    if let timeline::Error::SendQueueError(err) = err {
+        return sdk_error(err);
+    }
+    None
+}
+
+/// The failed request that `err` is about, wherever the SDK's errors keep it.
+pub(crate) fn request<'a>(err: &'a (dyn Error + 'static)) -> Option<&'a HttpError> {
+    let mut request = if let Some(err) = find::<HttpError>(err) {
+        err
+    } else if let Some(ClientBuildError::Http(err)) = find(err) {
+        err
+    } else if let Some(OAuthDiscoveryError::Http(err)) = find(err) {
+        err
+    } else if let Some(OAuthError::Discovery(OAuthDiscoveryError::Http(err))) = find(err) {
+        err
+    } else if let Some(timeline::Error::RedactError(timeline::RedactError::HttpError(err))) =
+        find(err)
+    {
+        err
+    } else {
+        match sdk_error(err)? {
+            matrix_sdk::Error::Http(err) => err,
+            // (The event cache asks the server as well, and so does a login.)
+            matrix_sdk::Error::EventCache(err) => return request(&**err),
+            matrix_sdk::Error::OAuth(err) => return request(&**err),
+            _ => return None,
+        }
+    };
+    for _ in 0..MAX_DEPTH {
+        let HttpError::Cached(err) = request else {
+            break;
+        };
+        request = err;
+    }
+    Some(request)
+}
+
+fn recognise(err: &(dyn Error + 'static)) -> Option<Why> {
+    if let Some(err) = request(err) {
         return Some(http(err));
     }
-    // These name the cause of the SDK's error in them, and not that error itself.
-    if let Some(RecoveryError::Sdk(err)) = find(err) {
+    if let Some(err) = sdk_error(err) {
         return Some(sdk(err));
     }
     if let Some(RecoveryError::SecretStorage(err)) = find(err) {
         return recognise(err);
     }
-    if let Some(SecretStorageError::Sdk(err)) = find(err) {
-        return Some(sdk(err));
-    }
     if let Some(SecretStorageError::Storage(err)) = find(err) {
         return Some(store(err));
     }
-    if let Some(RequestVerificationError::Sdk(err)) = find(err) {
-        return Some(sdk(err));
-    }
     if let Some(err) = find::<CryptoStoreError>(err) {
         return Some(store(err));
+    }
+    if let Some(err) = find::<matrix_sdk::StoreError>(err) {
+        return Some(store(err));
+    }
+    if let Some(err) = find::<EventCacheError>(err) {
+        return Some(event_cache(err));
+    }
+    if let Some(err) = find::<RoomSendQueueError>(err) {
+        return Some(send_queue(err));
+    }
+    if find::<edit::EditError>(err).is_some() || find::<ReplyError>(err).is_some() {
+        return Some(Why::Word("timeline"));
+    }
+    if let Some(err) = find::<ClientBuildError>(err) {
+        return Some(client_build(err));
+    }
+    if find::<matrix_sdk::IdParseError>(err).is_some() || find::<url::ParseError>(err).is_some() {
+        return Some(Why::Word("invalid input"));
     }
     if let Some(err) = find::<matrix_sdk::reqwest::Error>(err) {
         return Some(network(err));
@@ -220,15 +362,11 @@ fn recognise(err: &(dyn Error + 'static)) -> Option<Why> {
     if let Some(err) = find::<RefreshTokenError>(err) {
         return Some(token_refresh(err));
     }
-    // The request for a token that failed is in these two, but not as their cause.
-    if let Some(OAuthError::RefreshToken(err)) = find(err) {
-        return Some(kind(err));
+    if let Some(err) = find::<OAuthError>(err) {
+        return Some(oauth(err));
     }
-    if let Some(OAuthAuthorizationCodeError::RequestToken(err)) = find(err) {
-        return Some(kind(err));
-    }
-    if let Some(err) = find::<matrix_sdk_ui::timeline::Error>(err) {
-        return Some(timeline(err));
+    if let Some(err) = find::<timeline::Error>(err) {
+        return Some(in_timeline(err));
     }
     // In the browser an SDK error reaches `anyhow` as a copy, which knows what this
     // function made of the original (see `crate::matrix::sdk_error`).
@@ -330,7 +468,7 @@ fn sdk(err: &matrix_sdk::Error) -> Why {
         E::EventCache(err) => event_cache(err),
         E::SendQueueWedgeError(_) => Why::Word("send queue"),
         E::Media(_) => Why::Word("media"),
-        E::OAuth(_) => Why::Word("OAuth"),
+        E::OAuth(err) => oauth(err),
         _ => Why::Word("sdk"),
     }
 }
@@ -392,12 +530,13 @@ fn dom_exception(text: &str) -> Option<Why> {
 
 /// The event cache's failures. Its store's in the browser say what failed in their
 /// `details`: a `DOMException`'s text, or what matrix-sdk-indexeddb missed.
-pub(crate) fn event_cache(err: &matrix_sdk::event_cache::EventCacheError) -> Why {
-    use matrix_sdk::event_cache::EventCacheError as E;
+pub(crate) fn event_cache(err: &EventCacheError) -> Why {
+    use EventCacheError as E;
     match err {
         E::Storage(err) => event_cache_store(err),
         E::LockingStorage(_) => STORE,
         E::PaginationError(err) => sdk(err),
+        E::InitialPaginationError(err) => paginator(err),
         E::LinkedChunkLoader(_) | E::InvalidLinkedChunkMetadata { .. } => {
             Why::Word("event cache: broken chain")
         }
@@ -406,7 +545,6 @@ pub(crate) fn event_cache(err: &matrix_sdk::event_cache::EventCacheError) -> Why
         | E::PinnedEventsNotFound { .. }
         | E::EventFocusedNotFound { .. }
         | E::CacheStateAlreadyExists
-        | E::InitialPaginationError(_)
         | E::ClientDropped
         | E::UnableToLoadPinnedEvents => Why::Word("event cache"),
     }
@@ -450,8 +588,8 @@ fn sliding_sync(err: &matrix_sdk::sliding_sync::Error) -> Why {
     }
 }
 
-fn http(err: &matrix_sdk::HttpError) -> Why {
-    use matrix_sdk::HttpError as H;
+fn http(err: &HttpError) -> Why {
+    use HttpError as H;
     if let Some(err) = err.as_client_api_error() {
         return answer(err);
     }
@@ -531,18 +669,100 @@ fn network(err: &matrix_sdk::reqwest::Error) -> Why {
     })
 }
 
-fn timeline(err: &matrix_sdk_ui::timeline::Error) -> Why {
-    use matrix_sdk_ui::timeline::Error as T;
+/// What the timeline says itself; what it holds of the SDK's is found before ([`sdk_error`]).
+fn in_timeline(err: &timeline::Error) -> Why {
+    use timeline::{EditError, Error as T, PaginationError, RedactError};
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "foreign matrix_sdk_ui::timeline::Error"
     )]
     match err {
         T::Sdk(err) => sdk(err),
-        T::EventCacheError(_) => Why::Word("event cache"),
+        T::EventCacheError(err) | T::PaginationError(PaginationError::EventCache(err)) => {
+            event_cache(err)
+        }
+        T::PaginationError(PaginationError::Pagination(err)) => paginator(err),
         T::PaginationError(_) => Why::Word("pagination"),
-        T::SendQueueError(_) => Why::Word("send queue"),
+        T::SendQueueError(err) => send_queue(err),
+        T::EventNotInTimeline(_)
+        | T::EditError(EditError::InvalidLocalEchoState)
+        | T::RedactError(RedactError::ItemNotFound(_) | RedactError::InvalidLocalEchoState) => {
+            NOT_THERE
+        }
         _ => Why::Word("timeline"),
+    }
+}
+
+fn paginator(err: &PaginatorError) -> Why {
+    match err {
+        PaginatorError::SdkError(err) => sdk(err),
+        PaginatorError::EventNotFound(_) => NOT_THERE,
+        PaginatorError::InvalidPreviousState { .. } => Why::Word("pagination"),
+    }
+}
+
+fn send_queue(err: &RoomSendQueueError) -> Why {
+    use RoomSendQueueStorageError as S;
+    #[expect(clippy::wildcard_enum_match_arm, reason = "foreign RoomSendQueueError")]
+    match err {
+        RoomSendQueueError::RoomNotJoined | RoomSendQueueError::RoomDisappeared => {
+            Why::Word("wrong room state")
+        }
+        RoomSendQueueError::StorageError(S::StateStoreError(err)) => store(err),
+        RoomSendQueueError::StorageError(S::EventCacheStoreError(err)) => event_cache_store(err),
+        RoomSendQueueError::StorageError(S::MediaStoreError(_) | S::LockError(_)) => STORE,
+        _ => Why::Word("send queue"),
+    }
+}
+
+/// A client could not be made, or the server for it not be found.
+fn client_build(err: &ClientBuildError) -> Why {
+    #[expect(clippy::wildcard_enum_match_arm, reason = "foreign ClientBuildError")]
+    match err {
+        ClientBuildError::Http(err) => http(err),
+        ClientBuildError::InvalidServerName | ClientBuildError::Url(_) => {
+            Why::Word("invalid input")
+        }
+        ClientBuildError::AutoDiscovery(_) | ClientBuildError::SlidingSyncVersion(_) => {
+            Why::Word("no homeserver")
+        }
+        _ => STORE,
+    }
+}
+
+/// A login by the browser, and what comes after one. The words of the server that logs in are
+/// left out like any other's.
+fn oauth(err: &OAuthError) -> Why {
+    use OAuthAuthorizationCodeError as A;
+    use OAuthDiscoveryError as D;
+    const NOT_OFFERED: Why = Why::Word("OAuth: not offered");
+    #[expect(clippy::wildcard_enum_match_arm, reason = "foreign OAuthError")]
+    match err {
+        OAuthError::Discovery(D::Http(err)) => http(err),
+        OAuthError::Discovery(D::NotSupported)
+        | OAuthError::ClientRegistration(OAuthClientRegistrationError::NotSupported) => NOT_OFFERED,
+        // (The request that failed is in some of these, but not as their cause.)
+        OAuthError::Discovery(D::Oidc(err)) => token_request(err),
+        OAuthError::ClientRegistration(OAuthClientRegistrationError::OAuth(err)) => {
+            token_request(err)
+        }
+        OAuthError::RefreshToken(err) | OAuthError::AuthorizationCode(A::RequestToken(err)) => {
+            token_request(err)
+        }
+        OAuthError::AuthorizationCode(A::Cancelled) => Why::Word("OAuth: cancelled"),
+        OAuthError::AuthorizationCode(A::Authorization(_)) => REFUSED_LOGIN,
+        _ => Why::Word("OAuth"),
+    }
+}
+
+const REFUSED_LOGIN: Why = Why::Word("OAuth: refused");
+
+/// A request to the server that logs in: the request itself failed, which one of the causes says,
+/// or the server said no, and then there is none.
+fn token_request(err: &(dyn Error + 'static)) -> Why {
+    match kind(err) {
+        OTHER => REFUSED_LOGIN,
+        why => why,
     }
 }
 
@@ -570,7 +790,7 @@ pub fn shape(name: &str, parts: impl IntoIterator<Item = Option<String>>) -> Str
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use anyhow::Context;
     use matrix_sdk::reqwest::StatusCode;
@@ -584,7 +804,8 @@ mod tests {
         format!("{why} {why:?}")
     }
 
-    fn refused(status: StatusCode, kind: ErrorKind, said: &str) -> matrix_sdk::Error {
+    /// The server said no, in its own words.
+    pub(crate) fn refused(status: StatusCode, kind: ErrorKind, said: &str) -> matrix_sdk::Error {
         let answer =
             ErrorBody::Standard(StandardErrorBody::new(kind, said.to_owned())).into_error(status);
         let http = matrix_sdk::HttpError::from(FromHttpResponseError::Server(
