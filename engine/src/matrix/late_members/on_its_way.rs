@@ -23,9 +23,9 @@ use super::{LateMembers, may_be_encrypted};
 #[derive(Default)]
 pub(super) struct OnItsWay {
     /// How many wait for it.
-    waiting: usize,
+    pub(super) waiting: usize,
     /// Somebody may have come or gone since it was asked for, and nobody looked.
-    unheard: bool,
+    pub(super) unheard: bool,
 }
 
 impl LateMembers {
@@ -54,6 +54,13 @@ impl LateMembers {
     /// An answer tells of `room`, and nobody looks who came or went by it.
     pub(super) fn nobody_looks(&self, room: &RoomId) {
         if let Some(list) = self.known().on_its_way.get_mut(room) {
+            list.unheard = true;
+        }
+    }
+
+    /// Answers were missed, so nobody looked in any room.
+    pub(super) fn nobody_looked(&self) {
+        for list in self.known().on_its_way.values_mut() {
             list.unheard = true;
         }
     }

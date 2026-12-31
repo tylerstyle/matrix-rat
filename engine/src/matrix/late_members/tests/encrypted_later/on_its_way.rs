@@ -19,6 +19,43 @@ async fn until_asked(server: &fake::Server, times: usize) {
     }
 }
 
+async fn until_unheard(late: &LateMembers) {
+    for _ in 0..500 {
+        if late.known().on_its_way.values().any(|list| list.unheard) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the list counts as one of which everything was heard");
+}
+
+/// Somebody who waits for the list of a room.
+struct Waiting {
+    comes: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<bool>,
+}
+
+impl Waiting {
+    fn begin(late: &LateMembers, room: &Room) -> Self {
+        let (late, room) = (late.clone(), room.clone());
+        let (comes, came) = tokio::sync::oneshot::channel();
+        Self {
+            comes,
+            task: tokio::spawn(async move { late.while_a_list_comes(&room, came).await.is_ok() }),
+        }
+    }
+
+    async fn end(self, is_cut_off: bool) {
+        if is_cut_off {
+            self.task.abort();
+            assert!(self.task.await.unwrap_err().is_cancelled());
+        } else {
+            self.comes.send(()).unwrap();
+            assert!(self.task.await.unwrap());
+        }
+    }
+}
+
 /// Whatever has the SDK load the list.
 #[derive(Clone, Copy, Debug)]
 enum Loads {
@@ -100,6 +137,81 @@ async fn a_list_asked_for_while_nothing_was_known_of_the_encryption_is_not_taken
     assert!(loads.await.unwrap().is_ok());
     about_to_send(&room).await;
     bob_came_and_eve_went(&room).await;
+}
+
+/// The same, but the answers of that time are missed: too many came at once, or the task that follows
+/// them ended by a crash and was started again.
+#[tokio::test]
+async fn a_list_that_was_on_its_way_while_answers_were_missed_is_not_taken() {
+    for starts_anew in [false, true] {
+        let way = Arc::new(Semaphore::new(0));
+        let (server, room, late) = stage(false, 2, an_old_one_on_its_way(&way)).await;
+        let client = room.client();
+        late.begin(&client).await;
+        give_up(&room);
+        let (tell, updates) = tokio::sync::broadcast::channel(1);
+        let mut follows = tokio::spawn(late.clone().follow(client.clone(), updates));
+        tell.send(RoomUpdates::default()).unwrap();
+        while !tell.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let loads = tokio::spawn({
+            let (room, door) = (room.clone(), door_with(&late));
+            async move { door.load_members(&room, Duration::from_secs(20)).await }
+        });
+        until_asked(&server, 2).await;
+        // For a while the room was known as not encrypted, and bob came and eve went.
+        encryption_is(&room, Some(encryption())).await;
+        if starts_anew {
+            follows.abort();
+            assert!((&mut follows).await.is_err());
+            follows = tokio::spawn(late.clone().follow(client.clone(), tell.subscribe()));
+        } else {
+            for _ in 0..3 {
+                tell.send(RoomUpdates::default()).unwrap();
+            }
+        }
+        // (By then it has looked at the rooms.)
+        until_unheard(&late).await;
+        assert_eq!(done(&client).await, HashSet::new(), "anew: {starts_anew}");
+
+        way.add_permits(1);
+        assert!(loads.await.unwrap().is_ok());
+        assert_eq!(done(&client).await, only_this());
+        about_to_send(&room).await;
+        bob_came_and_eve_went(&room).await;
+        follows.abort();
+    }
+}
+
+/// Two wait for one list, and it was asked for before the encryption. The second goes on waiting
+/// after the first.
+#[tokio::test]
+async fn a_room_is_not_done_as_long_as_anybody_waits_for_its_old_list() {
+    for (first_is_cut_off, second_is_cut_off) in [(false, false), (true, false), (false, true)] {
+        let (_server, room, late) = a_clear_room_in_a_session().await;
+        let client = room.client();
+        let first = Waiting::begin(&late, &room);
+        while late.known().on_its_way.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        becomes_encrypted(&late, &room).await;
+        // The second asks when the room is known as encrypted, and is handed the same list.
+        let second = Waiting::begin(&late, &room);
+        while late.known().on_its_way[room.room_id()].waiting < 2 {
+            tokio::task::yield_now().await;
+        }
+        first.end(first_is_cut_off).await;
+        late.see_to_if_encrypted(&room).await;
+        assert!(late.comes_unheard(room.room_id()));
+        assert_eq!(done(&client).await, HashSet::new());
+
+        second.end(second_is_cut_off).await;
+        assert!(late.known().on_its_way.is_empty());
+        late.see_to_if_encrypted(&room).await;
+        assert_eq!(done(&client).await, only_this());
+        assert!(!room.are_members_synced());
+    }
 }
 
 /// It is known all the time that the room may be encrypted: the list is loaded once.

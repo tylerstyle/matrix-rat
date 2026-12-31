@@ -122,6 +122,8 @@ impl LateMembers {
     pub(super) async fn see_to_all_encrypted(&self, client: &Client) {
         let mut since = self.since_encrypted.lock().await;
         since.keep(|room| is_in(client, room));
+        // Before the look: a room that is noted now is done, whatever list comes after that.
+        self.nobody_looked();
         self.see_to_new_ones(&mut since, client, client.joined_rooms(), false)
             .await;
     }
