@@ -10,10 +10,11 @@ use super::form::{Form, News, Part, draw_form};
 use super::hit::{HitId, InputTarget};
 use super::image::{Avatar, avatar_tile, draw_avatar};
 use super::modal::{button, centered, draw_last_row, popup, popup_told};
-use super::roominfo::{
-    BAN_PROMPT_ROWS, RoleQuestion, RoleRows, Words, ask, at_stake, draw_ban_prompt,
-    draw_role_chooser, draw_words, more_after, title_naming, title_room,
+use super::moderation::{
+    BAN_PROMPT_ROWS, RoleQuestion, RoleRows, at_stake, draw_ban_prompt, draw_role_chooser,
+    title_naming, title_room,
 };
+use super::row_words::{Words, ask, draw_words, more_after};
 use super::text_popup::room_for_text;
 use crate::app::App;
 use crate::app::question::About;

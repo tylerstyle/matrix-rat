@@ -4,7 +4,7 @@
 //! A new room and the look at one are laid out by [`crate::ui::form`]. The others have lists in
 //! them, and more to weigh up on a low screen than that does, so each lays itself out.
 
-use super::{MORE_PEOPLE, SHARE_INDENT, USER_SEARCH_MAX_ROWS, fit, hit};
+use super::{MORE_PEOPLE, SHARE_INDENT, USER_SEARCH_MAX_ROWS, hit};
 use crate::app::App;
 use crate::app::question::About;
 use crate::manage::{BrowseTarget, Click, NewPopup, Stage};
@@ -16,7 +16,7 @@ use crate::ui::field::{Field, form_field};
 use crate::ui::form::{Choice, Form, News, Part, draw_form, fit_lines, most_rows};
 use crate::ui::hit::{HitId, InputTarget};
 use crate::ui::image::{Avatar, avatar_tile, draw_avatar};
-use crate::ui::modal::{button, centered, popup, register_popup_escape, row};
+use crate::ui::modal::{button, centered, fit, popup, register_popup_escape, row};
 use crate::ui::pills::{Pill, rows_of};
 use crate::ui::text_popup::room_for_text;
 use ratatui::Frame;

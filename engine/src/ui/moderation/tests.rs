@@ -9,7 +9,7 @@ use crate::modal::Modal;
 use crate::person::{Own, Person};
 use crate::text::width;
 use crate::ui::hit::HitId;
-use crate::ui::roominfo::wrap_words;
+use crate::ui::row_words::wrap_words;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 

@@ -1,6 +1,6 @@
 //! The windows over the app: which one is drawn by whom, and what all of them have: their place in
 //! the middle, the frame, and the hint line, whose `Esc` can be tapped. Here, too, the button that
-//! pastes, and how a lone button looks.
+//! pastes, how a lone button looks, and a text brought to the width of its row ([`fit`]).
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -9,7 +9,6 @@ use ratatui::widgets::{Block, BorderType, Clear};
 
 use super::form::fit_lines;
 use super::hit::HitId;
-use super::roominfo::fit;
 use crate::app::App;
 use crate::modal::Modal;
 use crate::text::{sanitize_line, truncate, width, wrap_at_spaces};
@@ -264,6 +263,14 @@ pub(super) fn draw_last_row(frame: &mut Frame, app: &App, inner: Rect, (text, ro
         let at = Rect::new(inner.x, y, inner.width, 1);
         super::draw_line(frame.buffer_mut(), at, &line);
     }
+}
+
+/// `text` cut or padded to exactly `columns` on screen.
+pub(super) fn fit(text: &str, columns: usize) -> String {
+    let mut out = truncate(text, columns);
+    let used = width(&out);
+    out.extend(std::iter::repeat_n(' ', columns.saturating_sub(used)));
+    out
 }
 
 pub(super) fn centered(area: Rect, width: u16, height: u16) -> Option<Rect> {
