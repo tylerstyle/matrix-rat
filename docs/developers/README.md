@@ -72,7 +72,7 @@ leaves out `engine/src/` in front of the engine's files.
 | Pictures, sound, video | `images.rs`, `images/`, `audio.rs`, `movie.rs`, `transcode.rs`; `matrix/media.rs` and `matrix/media/` for what is fetched; the picture viewer in `app/media/` |
 | Files on the user's disk, which may be on a network drive that is gone | `user_fs.rs` (its top says how the three belong together), `app/fs_query.rs`, `shell/terminal/fs_runner.rs`, each with its folder |
 | A file before it is sent | `upload.rs`, `upload/`: choosing, checking, its type and small version |
-| The Matrix worker | `matrix/protocol.rs` (what the app and the worker say to each other), `matrix/mod.rs` (the session's loop), and beside it `rooms.rs`, `manage.rs`, `verify.rs`, `search.rs`, `notify.rs` and others |
+| The Matrix worker | `matrix/protocol.rs` (what the app and the worker say to each other), `matrix/mod.rs` (its top lists the files by subject), `matrix/session_loop.rs` (a session from its start to its end), and beside them `rooms.rs`, `manage.rs`, `verify.rs`, `search.rs`, `notify.rs` and others |
 | Logging in, and the session and its stores on the disk | `matrix/session.rs`, `matrix/session/` |
 | Agents and scripts | `agent/` (`serve`, `mcp`, `send`, `read`, `listen`); what they say to each other in `agent/proto.rs`, `agent/proto/` |
 | A crash and its note | `crash.rs`, `crash/`; its window in `app/crash.rs`, a new worker in `app/worker_restart.rs` |

@@ -1,7 +1,7 @@
 //! What the Matrix worker tells the app: each `MatrixEvent` changes the state here, or is handed to
 //! the file of its subject. Answers to a question asked for another room or window, or in a
-//! session that has ended, are dropped. The events are declared in `matrix/mod.rs`; keys and
-//! clicks are in `input.rs` and `mouse.rs`.
+//! session that has ended, are dropped. The events are declared in
+//! `matrix/protocol/events.rs`; keys and clicks are in `input.rs` and `mouse.rs`.
 
 use super::{App, drafts, typed};
 use crate::action::Action;

@@ -15,7 +15,7 @@ here start at `engine/src/` unless they name another folder.
 | Never | calls `matrix-sdk` | draws, or decides what a key means |
 
 They share no state. The app sends a `MatrixCmd`, the worker answers with a `MatrixEvent`; both are
-enums in `matrix/mod.rs`. Types of the SDK stay in the worker. What the app gets are plain types of our
+enums in `matrix/protocol/`. Types of the SDK stay in the worker. What the app gets are plain types of our
 own (`model.rs`, `model/`).
 
 **An answer may come late.** The user can have left the room by then. So a request carries a number

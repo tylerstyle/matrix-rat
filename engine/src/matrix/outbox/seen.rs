@@ -1,7 +1,7 @@
 //! What the session loop sees of the sync, told to the owner of the send queues.
 
 use super::{Input, Outbox};
-use crate::matrix::SyncStarted;
+use crate::matrix::sync_start_stop::SyncStarted;
 
 /// (That a sync begins is told by whoever starts it: [`SyncStarted::begins`].)
 pub(in crate::matrix) struct SyncSeen {

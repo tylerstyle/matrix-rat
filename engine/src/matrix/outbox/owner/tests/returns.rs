@@ -2,8 +2,8 @@
 //! session loop does it.
 
 use super::*;
-use crate::matrix::SyncStarted;
 use crate::matrix::outbox::SyncSeen;
+use crate::matrix::sync_start_stop::SyncStarted;
 
 const LONG_PAUSES: &[Duration] = &[Duration::from_secs(600)];
 

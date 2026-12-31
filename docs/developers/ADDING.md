@@ -200,10 +200,10 @@ big two.
 
 1. The variants of `MatrixCmd` (`matrix/protocol/commands.rs`) and `MatrixEvent`
    (`matrix/protocol/events.rs`).
-2. `matrix/<subject>.rs`: the work. **Keep the arm in the worker's loop small:** a request runs in a
-   task of its own (`rt::spawn`), or the loop stands still for as long as the server takes. Every
-   request ends with one answer, also when it fails, panics or takes too long: start it by a function
-   of `matrix/answer.rs`, which sees to that. Work that asks the server gets a limit
+2. `matrix/<subject>.rs`: the work. **Keep the arm in the worker's loop
+   (`matrix/session_loop.rs`) small:** a request runs in a task of its own (`rt::spawn`), or the loop
+   stands still for as long as the server takes. Every request ends with one answer, also when it
+   fails, panics or takes too long: start it by a function of `matrix/answer.rs`, which sees to that. Work that asks the server gets a limit
    (`matrix/requests.rs` has the usual ones): the browser's SDK gives no request up by itself. What is
    only put in order once the server has done it stays outside of that limit (`afterwards` in
    `matrix/answer.rs`), or something that is done is told as failed.
