@@ -61,7 +61,7 @@ browser, paging back through a long chat no longer makes the page stand still.
 
 - Room info asks a server that has no rules for how long messages are kept only once per session, not each time it opens.
 - `matrix-sdk` stays at `=0.21.0`. The minimum Rust version (1.99), the content security policy and the supported browsers are unchanged.
-- The first visit loads @SIZE@.
+- The first visit loads 5.38 MiB (5.34 MiB with 1.9.6).
 
 ## For developers
 
@@ -82,4 +82,7 @@ browser, paging back through a long chat no longer makes the page stand still.
 - **Known:** (Continuwuity) if a session asks you to log in again, and you delete just that device from another one
   before you do, the server brings its old keys back and tells nobody. New messages then stay unreadable until you log
   out and in again.
-- **Tests:** @TESTS@
+- **Tests:** 7,021 unit tests, 172 tests against a real homeserver, all of them on Continuwuity and on
+  Tuwunel, 691 checks in a headless Chromium, 227 in Firefox on Linux, 8 scenarios of the part that
+  talks to the server in a real browser on both servers, 18 fuzz targets for 30 minutes each, and a round on an
+  Android phone.
