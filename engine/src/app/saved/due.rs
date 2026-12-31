@@ -1,6 +1,7 @@
 //! A reminder comes due ([`App::saved_tick`]): the app says so, and so does a notification of the
 //! desktop, unless notifications are off or held back. If it may show the message's text, that is
-//! asked for first, and waited for only so long ([`TEXT_WAIT`]).
+//! asked for first, and waited for only so long ([`TEXT_WAIT`]). Of more than a few that come due
+//! together ([`NOTIFY_EACH_MOST`]) one notification tells at once, with their number alone.
 //!
 //! A click on the notification goes to the message, and with that the reminder is done, if its room
 //! is still there. So does a click on the status line; with several due it opens the list instead.

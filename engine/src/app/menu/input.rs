@@ -1,5 +1,9 @@
-//! The mouse and the keys while a menu is open, and the mouse for the row of emojis: moving,
-//! choosing, and closing it. A click beside a menu closes it and does nothing else.
+//! The mouse and the keys while a menu is open, and the mouse for the row of emojis: choosing, going
+//! to an entry by its first letter, and closing. (The arrows and the other keys that go through a
+//! list are in `app/lists.rs`, for the menu as for every list.)
+//!
+//! A click beside a menu closes it and does nothing else. A right click beside it closes it too, and
+//! opens the menu of what it hit. A right click while no menu is open comes here as well.
 
 use crate::app::App;
 use crate::input::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};

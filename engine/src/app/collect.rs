@@ -4,8 +4,8 @@
 //!
 //! Both are about the room that room-level commands are about (the open one, or in the room list
 //! the one under the cursor). The worker collects the messages (`crate::matrix::collect`); for an
-//! archive it also writes the file, for a summary the text comes here and is handed to the user's
-//! command (`crate::catchup`).
+//! archive it also writes the file (in the browser it hands over what goes into it), for a summary
+//! the text comes here and is handed to the user's command (`crate::catchup`).
 //!
 //! Here is what the two share: the state ([`CollectState`]), the popup ([`Popup`]) with its keys
 //! and clicks, and the worker's news. As the worker does one collection at a time, the walk of the

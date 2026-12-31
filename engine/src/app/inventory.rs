@@ -17,7 +17,7 @@
 //! | `inventory/closing.rs` | `Esc`, a tap on the `Esc` in the footer and a tap beside the window agree |
 //! | `inventory/hits.rs` | what can be tapped lies inside its window, and nothing over anything else |
 //! | `inventory/small_screens.rs` | nothing is empty, cut or missing on a phone |
-//! | `inventory/told_to_browser.rs` | which keys a window takes for itself, and what its text fields hold |
+//! | `inventory/told_to_browser.rs` | which keys a window takes for itself, and of which kind its text fields are |
 
 #![cfg_attr(
     not(test),

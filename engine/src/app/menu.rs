@@ -1,4 +1,4 @@
-//! The context menu on `App`: opening it by right click or by key, moving in it, and running what
+//! The context menu on `App`: opening it by right click or by key, choosing in it, and running what
 //! was chosen. What it offers is decided in `crate::menu`.
 //!
 //! The menu remembers what it is about by id. The thing is looked up again when an entry is run,

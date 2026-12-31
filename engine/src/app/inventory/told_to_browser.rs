@@ -9,11 +9,6 @@ use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 use crate::modal::Modal;
 use crate::platform::Platform;
 
-/// Across every popup state (every `Modal` variant + sub-states, help, viewer) on both
-/// platforms: Esc and a tap on the footer's `Esc` part leave the same state; a backdrop
-/// tap leaves that state too except on Login, Recovery, Verify and busy
-/// UserInfo/OwnProfile (where it does nothing); and at 40 columns the footer's `Esc`
-/// part is drawn and works.
 /// A shell gives a field to the browser by what it is said to hold: a recovery key that
 /// passes for a password is offered to be saved as one.
 #[test]

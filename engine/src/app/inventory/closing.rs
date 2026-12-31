@@ -71,6 +71,10 @@ fn find_backdrop_cell(app: &App, width: u16, height: u16) -> (u16, u16) {
     panic!("no Backdrop hit cell found");
 }
 
+/// Across every popup state (every `Modal` variant + sub-states, help, viewer) on both
+/// platforms: Esc and a tap on the footer's `Esc` part leave the same state; a backdrop
+/// tap leaves that state too, but for the windows marked `backdrop_ignored` (a login, say),
+/// where it does nothing; and at 40 columns the footer's `Esc` part is drawn and works.
 #[test]
 fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
     let mut seen = BTreeSet::new();

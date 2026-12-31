@@ -1,7 +1,7 @@
 //! Catching up: the worker collects the unread messages of a room, or its last ones (`/catchup N`),
 //! and the program of the `summary_command` setting makes a summary of them, which only the user
-//! sees. Where the user stopped reading was not found, the popup asks before anything is given to
-//! the program ([`CatchUpStage::Asking`]).
+//! sees. If the place where the user stopped reading was not found, the popup asks before anything is
+//! given to the program ([`CatchUpStage::Asking`]).
 //!
 //! The program is started by the terminal's event loop, which takes the request for it with
 //! [`App::take_summary_start`]; the browser starts none.

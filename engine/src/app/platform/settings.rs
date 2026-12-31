@@ -1,4 +1,4 @@
-//! The settings. Some rows are the terminal's alone, some the browser's, and three say something
+//! The settings. Some rows are the terminal's alone, some the browser's, and some say something
 //! else in the browser. A value in the config file for one that does not count here is read and
 //! does nothing. The report of "What the app found here" is in the browser's words too.
 

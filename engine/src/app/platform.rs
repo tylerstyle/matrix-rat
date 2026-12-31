@@ -3,9 +3,9 @@
 //! one of the two hides, words differently or offers alone stays in the other as it was.
 //!
 //! Here is what they share. [`rich_app`] has everything that can be had (a player, a recorder, a
-//! program for transcripts, one for summaries): what is missing there in the browser is left out on
-//! purpose. The one test here is about what the page answers when it could not open a link or copy
-//! a text.
+//! program for transcripts, one for translations, one for summaries): what is missing there in the
+//! browser is left out on purpose. The one test here is about what the page answers when it could
+//! not open a link or copy a text.
 //!
 //! | File | Holds |
 //! |---|---|

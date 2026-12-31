@@ -2,7 +2,8 @@
 //! (a window that waits for an answer, a question before something is done, a page of its own). A
 //! new window gets an entry at its subject; the tests say so if it has none.
 //!
-//! An entry only sets the window up; what is true of it stands in its two marks (see [`Fixture`]).
+//! An entry only sets the window up. Its two marks say what is true of it: whether `Esc` stands in
+//! its footer (`has_esc_footer`), and whether a tap beside it leaves it open (`backdrop_ignored`).
 
 use std::path::Path;
 
