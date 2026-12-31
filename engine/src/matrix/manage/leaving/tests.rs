@@ -455,7 +455,7 @@ async fn an_invitation_in_a_ring_of_rooms_is_declined() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_room_that_was_left_goes_from_the_room_list_before_the_sync_says_so() {
     use crate::matrix::left::testing::BOB;
-    use crate::matrix::verify::tests::worker_paths;
+    use crate::matrix::testing::worker_paths;
     use crate::matrix::{
         MatrixCmd, MatrixEvent, MatrixEventRx, RoomSummary, SecretStoreMode, WorkerOptions,
         spawn_with,

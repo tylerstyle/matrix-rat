@@ -16,7 +16,7 @@ use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::agent::FileToSend;
 use crate::matrix::rooms::tests::timeline_where;
 use crate::matrix::spaces::fake;
-use crate::matrix::verify::tests::{wait_for, worker_paths};
+use crate::matrix::testing::{wait_for, worker_paths};
 use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, SecretStoreMode, SyncStatus,
     WorkerOptions, spawn_with, test_folder,

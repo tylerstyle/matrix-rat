@@ -558,7 +558,7 @@ async fn another_user_gets_a_picture_without_its_metadata_and_nothing_of_a_refus
     use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
     use serde_json::{Value, json};
 
-    use crate::matrix::verify::tests::{
+    use crate::matrix::testing::{
         accept_invitations, first_device, new_account, plain_login, wait_for,
     };
     use crate::picture_metadata::tests::{full, heic, tells};

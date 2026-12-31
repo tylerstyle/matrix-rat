@@ -9,8 +9,8 @@ use super::house::{APP, House, Phone, Trouble};
 use crate::matrix::dehydrated::*;
 use crate::matrix::recovery::tests::answer_and_status;
 use crate::matrix::recovery::{self, RecoveryOutcome};
+use crate::matrix::testing::{wait_for, worker_paths};
 use crate::matrix::verify::own_identity_verified;
-use crate::matrix::verify::tests::{wait_for, worker_paths};
 use crate::matrix::{
     DeviceTrust, DevicesCmd, Identity, MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle,
     SecretStoreMode, Security, WorkerOptions, spawn_with,

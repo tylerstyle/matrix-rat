@@ -1,6 +1,6 @@
 //! The same with the real worker, at a real server.
 
-use crate::matrix::verify::tests::{another_login, homeserver, new_account, worker_paths};
+use crate::matrix::testing::{another_login, homeserver, new_account, worker_paths};
 use crate::matrix::{SecretStoreMode, WorkerOptions, spawn_with};
 use crate::upload::tests::Scratch;
 use crate::worker_scenarios::{App, sends_in_order};

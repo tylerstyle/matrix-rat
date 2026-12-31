@@ -23,9 +23,9 @@ use crate::matrix::identity::{
 use crate::matrix::invite::tests::encryption;
 use crate::matrix::people::{self, UserVerifyStatus};
 use crate::matrix::spaces::fake;
-use crate::matrix::verify::{
-    NoSignature, THIS_DEVICE_FIRST, Target, Verifier, VerifyCmd, VerifyStage, no_signature,
-};
+use crate::matrix::verify::flow::Target;
+use crate::matrix::verify::signature::{NoSignature, no_signature};
+use crate::matrix::verify::{THIS_DEVICE_FIRST, Verifier, VerifyCmd, VerifyStage};
 use crate::matrix::{MatrixEvent, MatrixEventRx};
 
 async fn lookup_verify_status(client: &Client, user: &UserId) -> UserVerifyStatus {

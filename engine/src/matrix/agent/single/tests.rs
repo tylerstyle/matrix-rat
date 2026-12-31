@@ -1258,7 +1258,7 @@ async fn a_message_does_not_wait_past_its_time_for_why_it_cannot_be_read() {
 /// downloaded.
 ///
 /// `cargo test matrix::agent -- --ignored --test-threads=1`; makes its own accounts (see
-/// `verify::tests::new_account`).
+/// `testing::new_account`).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a local homeserver"]
 async fn an_agent_answers_edits_reacts_reads_back_and_downloads_a_verified_users_files() {
@@ -1277,10 +1277,10 @@ async fn an_agent_answers_edits_reacts_reads_back_and_downloads_a_verified_users
     use crate::agent::keep::Folder;
     use crate::agent::mcp::{Config, Server};
     use crate::agent::serve::{Limits, Served};
-    use crate::matrix::verify::tests::{
-        accept_invitations, first_device, homeserver, new_account, plain_login, verify_each_other,
-        worker_paths,
+    use crate::matrix::testing::{
+        accept_invitations, first_device, homeserver, new_account, plain_login, worker_paths,
     };
+    use crate::matrix::verify::on_a_server::verify_each_other;
     use crate::matrix::{MatrixCmd, SecretStoreMode};
 
     fn png(width: u32) -> Vec<u8> {

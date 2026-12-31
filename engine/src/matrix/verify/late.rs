@@ -18,8 +18,10 @@ use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedUserId, Roo
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::Incoming;
 use super::elsewhere::Elsewhere;
-use super::{CryptoHandle, Incoming, is_fresh, is_step};
+use super::incoming::{is_fresh, is_step};
+use crate::matrix::crypto_handle::CryptoHandle;
 
 /// How many messages wait for their key at most; the oldest go first.
 const AT_MOST: usize = 64;
@@ -172,7 +174,7 @@ pub(super) async fn watch(
 /// of ours, or followed by another one of the same person: the SDK ends both when it is told
 /// of a second one.
 fn still_open(events: Vec<AnyMessageLikeEvent>, own: Option<&UserId>) -> Vec<AnyMessageLikeEvent> {
-    let to_us = |event: &AnyMessageLikeEvent| own.is_some() && super::asks(event) == own;
+    let to_us = |event: &AnyMessageLikeEvent| own.is_some() && super::incoming::asks(event) == own;
     let over: Vec<bool> = events
         .iter()
         .enumerate()
@@ -203,7 +205,7 @@ fn ends(event: &AnyMessageLikeEvent, request: &AnyMessageLikeEvent, own: Option<
 impl Incoming {
     /// The request in `event`, if it is one to us (`own`).
     pub(super) fn in_chat(event: &AnyMessageLikeEvent, own: Option<&UserId>) -> Option<Self> {
-        let to = super::asks(event)?;
+        let to = super::incoming::asks(event)?;
         (Some(to) == own).then(|| Self {
             sender: OwnedUserId::from(event.sender()),
             flow_id: event.event_id().to_string(),
@@ -223,13 +225,14 @@ pub(super) mod tests {
     use serde_json::{Value, json};
 
     use super::super::own::members;
-    use super::super::{LOOKS_AT_ONCE, LookAgain, Verifier, VerifyStage};
+    use super::super::{Verifier, VerifyStage};
     use super::*;
     use crate::matrix::MatrixEvent;
     use crate::matrix::crypto_handle::tests::{FLOW, Side, ours_at, room, them};
     use crate::matrix::direct::Door;
     use crate::matrix::invite::tests::encryption;
     use crate::matrix::spaces::fake::{self, Reply};
+    use crate::matrix::verify::incoming::{LOOKS_AT_ONCE, LookAgain};
 
     /// Our client at a server that hands out `syncs`, one after the other, and knows the
     /// keys of the other person.

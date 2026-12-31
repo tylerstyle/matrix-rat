@@ -104,6 +104,8 @@ mod sync_retry;
 mod sync_start_stop;
 mod sync_state;
 mod terminal_or_browser;
+#[cfg(test)]
+mod testing;
 mod threads;
 mod unwedge;
 mod upload;

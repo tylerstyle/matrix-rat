@@ -31,12 +31,12 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::task::JoinHandle;
 
 use super::chaos::{Fault, Proxy, Rule, Tokens};
-use super::verify::tests::{
-    another_login, homeserver, new_account, plain_login, trace, wait_for, worker_paths,
-};
 use super::{
     DeviceTrust, Identity, MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, OwnKeys,
     SecretStoreMode, SetUpOutcome, VerifyCmd, WorkerOptions, spawn_with,
+};
+use crate::matrix::testing::{
+    another_login, homeserver, new_account, plain_login, trace, wait_for, worker_paths,
 };
 use crate::model::{ItemRef, MsgKind};
 

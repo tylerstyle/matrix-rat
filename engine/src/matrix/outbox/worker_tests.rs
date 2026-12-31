@@ -15,7 +15,7 @@ use super::stage::{LONG, QUIET};
 use crate::files::Source;
 use crate::matrix::rooms::tests::timeline_where;
 use crate::matrix::spaces::fake;
-use crate::matrix::verify::tests::{wait_for, worker_paths};
+use crate::matrix::testing::{wait_for, worker_paths};
 use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, OutgoingFile, SecretStoreMode,
     WorkerOptions, spawn_with, test_folder,
