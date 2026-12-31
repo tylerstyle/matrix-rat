@@ -102,7 +102,7 @@ async fn of_a_change_that_was_refused_the_message_is_told_that_it_was_for() {
                 stage.delete(ItemRef::Event(MINE.to_owned())).await;
                 MINE
             }
-            Refused::Message(_) | Refused::File => unreachable!(),
+            Refused::Message(_) | Refused::Vote | Refused::File => unreachable!(),
         };
         let place = (None, ItemRef::Event(event.to_owned()));
         assert_eq!(stage.told_where().await, place);

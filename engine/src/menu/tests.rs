@@ -465,12 +465,16 @@ fn failed_changes_can_be_retried_or_discarded() {
     deleted.delete_error = Some(String::new());
     let mut reacted = text(false);
     reacted.reactions = vec![reaction(true)];
+    let mut voted = text(false);
+    voted.poll = Some(crate::model::PollInfo::default());
+    voted.vote_error = Some(String::new());
     let mut both = edited.clone();
     both.reactions = vec![reaction(true)];
     for (message, del) in [
         (&edited, "Discard edit"),
         (&deleted, "Keep the message"),
         (&reacted, "Remove the reaction"),
+        (&voted, "Discard vote"),
         (&both, "Discard what was not sent"),
     ] {
         let items = message_items(message, facts, &keys());

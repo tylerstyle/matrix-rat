@@ -92,6 +92,8 @@ pub enum FailedChange {
     Edit,
     Deletion,
     Reaction,
+    /// In a poll.
+    Vote,
     /// More than one of them.
     Several,
 }
@@ -211,6 +213,8 @@ pub struct Message {
     /// Reactions of ours to it could not be sent (those are marked in `reactions`): why the first
     /// of them, in a few words.
     pub reaction_error: Option<String>,
+    /// Our vote in this poll could not be sent: why, in a few words.
+    pub vote_error: Option<String>,
     /// Changes of ours to it that wait in the room's send queue, from which nothing goes out now (see
     /// `prepare_messages`).
     pub waits: ChangesWaiting,
@@ -355,6 +359,7 @@ impl fmt::Debug for Message {
             .field("edit_error", &self.edit_error.is_some())
             .field("delete_error", &self.delete_error.is_some())
             .field("reaction_error", &self.reaction_error.is_some())
+            .field("vote_error", &self.vote_error.is_some())
             .field("waits", &self.waits)
             .field("held", &self.held)
             .field("shield", &self.shield)
@@ -1064,7 +1069,7 @@ impl Message {
     }
 
     /// What of this message could not be sent, if anything: the message itself, or a
-    /// change of ours to it (an edit, a deletion, a reaction).
+    /// change of ours to it (an edit, a deletion, a reaction, a vote).
     pub fn failed_any(&self) -> bool {
         self.state == SendState::Failed || self.failed_change().is_some()
     }
@@ -1081,11 +1086,13 @@ impl Message {
         let reactions = self.reactions.iter().filter(|r| r.failed).count();
         let edit = usize::from(self.edit_error.is_some());
         let deletion = usize::from(self.delete_error.is_some());
-        match (edit, deletion, reactions) {
-            (0, 0, 0) => None,
-            (1, 0, 0) => Some(FailedChange::Edit),
-            (0, 1, 0) => Some(FailedChange::Deletion),
-            (0, 0, 1) => Some(FailedChange::Reaction),
+        let vote = usize::from(self.vote_error.is_some());
+        match (edit, deletion, reactions, vote) {
+            (0, 0, 0, 0) => None,
+            (1, 0, 0, 0) => Some(FailedChange::Edit),
+            (0, 1, 0, 0) => Some(FailedChange::Deletion),
+            (0, 0, 1, 0) => Some(FailedChange::Reaction),
+            (0, 0, 0, 1) => Some(FailedChange::Vote),
             _ => Some(FailedChange::Several),
         }
     }

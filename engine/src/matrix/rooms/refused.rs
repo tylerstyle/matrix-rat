@@ -28,7 +28,8 @@ pub(super) fn mark(messages: &mut [Message], refused: &[RefusedChange]) {
                 mark_reaction(&mut message.reactions, key);
                 &mut message.reaction_error
             }
-            Kind::Vote | Kind::Deletion => continue,
+            Kind::Vote => &mut message.vote_error,
+            Kind::Deletion => continue,
         };
         error.get_or_insert_with(|| change.why.clone());
     }

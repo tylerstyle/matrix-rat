@@ -24,7 +24,7 @@ use crate::matrix::left::LeftRooms;
 use crate::matrix::outbox::{BROKEN, ByHand, Input, Keeper, People};
 use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent};
-use crate::model::{ChangesWaiting, ItemRef, Message, MsgKind, SendState};
+use crate::model::{ChangesWaiting, FailedChange, ItemRef, Message, MsgKind, SendState};
 
 mod not_loaded;
 mod noted;
@@ -50,6 +50,7 @@ enum Refused {
     /// Our new message saying this.
     Message(&'static str),
     Reaction,
+    Vote,
     Deletion,
     /// What a file is made of, before there is a message about it.
     File,
@@ -68,6 +69,7 @@ impl Refused {
                 message && !edit && request.body.contains(&format!("\"{text}\""))
             }
             Self::Reaction => request.path.contains("/send/m.reaction/"),
+            Self::Vote => (request.path).contains("/send/org.matrix.msc3381.poll.response/"),
             Self::Deletion => request.path.contains("/redact/"),
             Self::File => request.path.ends_with("/upload"),
         }

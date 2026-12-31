@@ -176,6 +176,9 @@ fn delivery(message: &Message) -> Vec<String> {
             why.unwrap_or_default(),
         ));
     }
+    if let Some(why) = &message.vote_error {
+        lines.push(not_sent("Vote", why));
+    }
     lines.extend(message.waits.labels().map(str::to_owned));
     if message.held {
         lines.push("Waiting for a failed change before it".to_owned());
@@ -802,6 +805,15 @@ mod tests {
                 ("", "Reaction 👍[31m: not sent".to_owned()),
                 ("", "Reaction (custom emoji): not sent".to_owned()),
             ]
+        );
+        let mut poll = message();
+        poll.vote_error = Some("not allowed in this room".into());
+        assert_eq!(
+            lines(&DetailsPopup::new(&poll, false, true, 1)),
+            [(
+                "Delivery",
+                "Vote: not sent: not allowed in this room".to_owned()
+            )]
         );
         let mut own = message();
         own.own = true;

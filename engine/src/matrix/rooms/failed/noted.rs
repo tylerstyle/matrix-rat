@@ -357,3 +357,42 @@ async fn a_deletion_that_does_not_get_into_the_queue_says_that_the_message_is_th
         assert_eq!(there, item);
     }
 }
+
+/// Of a vote no timeline says that it was refused, whenever the poll was sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_vote_is_marked_and_sent_by_retry_or_discarded() {
+    for retried in [true, false] {
+        let mut stage = Stage::new(Refused::Vote, 403).await;
+        stage.permits.add_permits(1);
+        stage.handle(poll(HELD_BACK)).await;
+        let poll = |messages: &[Message]| message_of(messages, HELD)?.poll.clone();
+        let messages = stage.until(|messages| poll(messages).is_some()).await;
+        let answers = poll(&messages).unwrap().answers;
+        let votes = MatrixCmd::VotePoll {
+            room_id: ROOM.to_owned(),
+            poll_event_id: HELD.to_owned(),
+            answers: vec![answers[0].id.clone()],
+        };
+        stage.handle(votes).await;
+        let why = |messages: &[Message]| message_of(messages, HELD)?.vote_error.clone();
+        let messages = stage.until(|messages| why(messages).is_some()).await;
+        assert_eq!(why(&messages).as_deref(), Some("not allowed in this room"));
+        let message = message_of(&messages, HELD).unwrap();
+        assert_eq!(message.failed_change(), Some(FailedChange::Vote));
+        stage.send("after").await;
+        stage.until(|messages| held(messages, "after")).await;
+
+        stage.accept();
+        let item = ItemRef::Event(HELD.to_owned());
+        if retried {
+            stage.retry(item).await;
+        } else {
+            stage.discard(item).await;
+        }
+        let messages = stage.until(goes_on).await;
+        let times = if retried { 2 } else { 1 };
+        assert_eq!(stage.sent(Refused::Vote), times, "{retried}");
+        let answers = poll(&messages).unwrap().answers;
+        assert_eq!(answers[0].own, retried, "whether the vote is still shown");
+    }
+}
