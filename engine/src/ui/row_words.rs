@@ -164,7 +164,7 @@ pub(super) fn wrap_words(text: &str, max: usize) -> Vec<String> {
     wrap_at_spaces(&words.join(" "), max)
 }
 
-/// Wraps a Room Info hint across up to `max_rows` rows of `room` columns while keeping
+/// Wraps a hint or a question across up to `max_rows` rows of `room` columns while keeping
 /// `more` (`" ↓ more"` or `""`) right-aligned in its own slot on the final row. Where there is
 /// no row for it, there is no line of it.
 pub(super) fn wrap_hint_with_more(

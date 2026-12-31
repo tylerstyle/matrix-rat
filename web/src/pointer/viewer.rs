@@ -1,8 +1,9 @@
 //! Fingers on the picture viewer ([`ViewerZoom`]). Two of them zoom the picture around the place
-//! between them, up to five times the size at which it fits. One finger moves a picture that is
-//! zoomed, no further than to its edges ([`ViewerBox`]); on one that is not, a swipe to the side
-//! goes to another picture ([`classify_viewer_swipe`]). The first finger decides whose they all
-//! are: if it came down on the key bar below the picture, none of them moves the picture.
+//! between them, up to five times the size at which it fits; Safari on iOS can tell of such a
+//! gesture by itself, as a scale. One finger moves a picture that is zoomed, no further than to its
+//! edges ([`ViewerBox`]); on one that is not, a swipe to the side goes to another picture
+//! ([`classify_viewer_swipe`]). The first finger decides whose they all are: if it came down on the
+//! key bar below the picture, none of them moves the picture.
 
 mod reset;
 

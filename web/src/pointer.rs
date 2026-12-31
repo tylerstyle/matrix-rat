@@ -1,7 +1,7 @@
 //! The mouse, the wheel and fingers on the grid: from where something is on the page, and when, to
 //! what it means. Nothing here touches the page, so it is tested natively. The listeners are in
-//! `listen/pointers.rs`; what a key of the key bar does that is held is in `bar_hold.rs`. (How it
-//! was planned: docs/developers/WEB-PHASE-2.md §2, "Keys and mouse".)
+//! `listen/pointers.rs` and `listen/fingers.rs`; what a key of the key bar does that is held is in
+//! `bar_hold.rs`. (How it was planned: docs/developers/WEB-PHASE-2.md §2, "Keys and mouse".)
 //!
 //! | File | Holds |
 //! |---|---|

@@ -1,10 +1,11 @@
 //! One finger on the grid ([`TouchGesture`]). As long as it stays where it came down it is a tap
-//! or, held for longer, a long press, which is the click with the right button. Once it has moved
-//! it is a swipe, which scrolls line by line; where it leaves the screen quickly, the swipe goes on
-//! by itself (`glide.rs`). A second finger is not looked at here (`pinch.rs`).
+//! or, held for longer, a long press: the click with the right button, or a key of the key bar that
+//! is held (`bar_hold.rs`). Once it has moved it is a swipe, which scrolls line by line; where it
+//! leaves the screen quickly, the swipe goes on by itself (`glide.rs`). A second finger is not
+//! looked at here (`pinch.rs`).
 //!
-//! [`TouchFor`] says who gets a tap: a key of the key bar and Send count only if the finger came
-//! down on them, too.
+//! [`TouchFor`] says who gets a tap or a long press: a key of the key bar and Send count only if
+//! the finger came down on them, too.
 
 use matrix_rat_engine::engine::{BarKey, Touched};
 
