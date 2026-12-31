@@ -1,0 +1,27 @@
+---
+source: engine/src/ui/tests/phone_windows.rs
+expression: login_web_view
+---
+" ╭ Log in to Matrix ───────────────────╮ "
+"╭│ Homeserver   …rver.example.org:443  │╮"
+"││ Username     _____________________  ││"
+"││ Password     _____________________  ││"
+"││                                     ││"
+"││  Log in    Log in with browser      ││"
+"││                                     ││"
+"││ Use the browser login for           ││"
+"││ matrix.org and other servers with   ││"
+"││ single sign-on.                     ││"
+"││                                     ││"
+"││  Paste text                         ││"
+"│╰────────── Tab next · Enter continue ╯│"
+"╰ carol is typing… ─────────────────────╯"
+"                                         "
+"                                         "
+"≡ Esc Tab Ctl Alt  ↵   ←   ↑   ↓   →  Pst"
+"                                         "
+"                                         "
+"╭ 3 Message ─────────────────────╮       "
+"│ Type a message…          📎 🙂 │   ➤   " Hidden by multi-width symbols: [(28, " "), (31, " ")]
+"╰────────────────────────────────╯       "
+"                   @1                    "
