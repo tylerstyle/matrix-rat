@@ -193,13 +193,13 @@ fn why_nothing_goes_out_can_be_read_whole_on_a_phone() {
                 n => Some(format!("{n} wait: {behind}")),
             };
             let said = seat.says();
-            assert_eq!(said.as_ref().map(|said| &said.1), words.as_ref());
             let screen = seat.drawn();
             assert!(screen.contains('➤'), "{screen}");
-            if let Some((wide, narrow)) = said {
+            if let Some((wide, narrow)) = &said {
                 let whole = [wide, narrow].map(|words| format!(" {words} "));
                 assert!(whole.iter().any(|line| screen.contains(line)), "{screen}");
             }
+            assert_eq!(said.map(|said| said.1), words);
         }
     }
 }
