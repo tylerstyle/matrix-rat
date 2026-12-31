@@ -17,7 +17,7 @@ use crate::matrix::rooms::tests::timeline_where;
 use crate::matrix::spaces::fake;
 use crate::matrix::testing::{wait_for, worker_paths};
 use crate::matrix::{
-    MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, OutgoingFile, SecretStoreMode,
+    MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, OutgoingFile, Queued, SecretStoreMode,
     WorkerOptions, spawn_with, test_folder,
 };
 use crate::model::SendState;
@@ -542,5 +542,59 @@ async fn what_is_written_right_before_quitting_goes_out_or_comes_back() {
         tokio::time::sleep(QUIET).await;
         assert_eq!(stage.was_told(HERE), goes, "written {moment} ms before");
     }
+    quits(handle, events).await;
+}
+
+/// The queue has the message, and the app ends before it can take the text out of the draft that
+/// the store holds of it. (It does so with a command of its own, which never comes here.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_was_queued_right_before_the_app_was_killed_is_no_draft_too() {
+    let stage = Stage::new("twice").await;
+    stage.turns.busy.store(true, Ordering::SeqCst);
+    let (handle, mut events) = stage.is_up(options()).await;
+    handle.send(MatrixCmd::OpenRoom {
+        room_id: HERE.to_owned(),
+        generation: 1,
+    });
+    timeline_where(&mut events, HERE, 1, |_| true).await;
+    handle.send(MatrixCmd::SaveDraft {
+        room_id: HERE.to_owned(),
+        text: "hello".to_owned(),
+        below_stored: false,
+        tell: false,
+    });
+    write(&handle, HERE, "hello");
+    wait_for(&mut events, "its place in the queue", |event| {
+        matches!(event, MatrixEvent::TextQueued(1))
+    })
+    .await;
+    quits(handle, events).await;
+
+    let (handle, mut events) = starts(&stage.root, options());
+    is_caught_up(&mut events).await;
+    handle.send(MatrixCmd::AskQueued {
+        request: 7,
+        room_id: None,
+    });
+    let mut waits = None;
+    wait_for(&mut events, "what waits", |event| {
+        if let MatrixEvent::Queued {
+            request: Some(7),
+            queued,
+            drafts,
+        } = event
+        {
+            waits = Some((*queued, drafts.clone()));
+        }
+        waits.is_some()
+    })
+    .await;
+    assert_eq!(waits, Some((Queued::Something(1), Vec::new())));
+    // It goes, once.
+    stage.turns.busy.store(false, Ordering::SeqCst);
+    quits(handle, events).await;
+    let (handle, events) = starts(&stage.root, options());
+    let goes = || stage.was_told(HERE) == ["hello"];
+    stage.until("the message", goes).await;
     quits(handle, events).await;
 }

@@ -1303,11 +1303,14 @@ impl Worker {
         };
         let mut entries = room_list_entries(&room_list);
 
+        let fenced = || waited::fenced(&self.fenced);
+        // Before anything else comes into the drafts: only what stands at the top of one is seen.
+        Box::pin(waited::taken_out(client, &fenced)).await;
+
         // What still waited when an earlier session ended comes back as drafts, before the app
         // or the first answer has anything to do with the store.
         // (On the heap: see `the_future_of_the_session_loop_stays_small`.)
         let mut waited = None;
-        let fenced = || waited::fenced(&self.fenced);
         if self.options.take_waited {
             let taken = Box::pin(waited::take(client, &self.paths, &user_id, &fenced)).await;
             if taken

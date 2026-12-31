@@ -74,9 +74,10 @@ same questions and the same check of rights.
    written first goes first. `matrix/rooms/to_send.rs` makes the content, for a reply with the message
    it answers.
 7. **It goes into the SDK's send queue,** which is kept on disk. The app hears `TextQueued` and lets go
-   of the draft. If that did not work it hears `TextNotSent`, or `TextUnsure` where nobody knows whether
-   the message went into the queue. Both give the text back to its conversation. After `TextUnsure` the
-   user is also told to look before sending it again (`app/unsure.rs`).
+   of the draft. (If it is killed before that, the next session takes the text out of the draft, see
+   `matrix/waited/twice.rs`.) If that did not work it hears `TextNotSent`, or `TextUnsure` where nobody
+   knows whether the message went into the queue. Both give the text back to its conversation. After
+   `TextUnsure` the user is also told to look before sending it again (`app/unsure.rs`).
 8. **The queue sends when it may.** `matrix/outbox/` decides that: not while the connection is down, not
    before it is known who is in the room. The SDK encrypts, sends and tries again.
 
