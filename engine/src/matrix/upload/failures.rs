@@ -73,8 +73,8 @@ fn kept(error: &matrix_sdk::Error) -> Option<Kept<'_>> {
     let QueueWedgeError::GenericApiError { msg } = &**wedge else {
         return None;
     };
-    let said = &msg[msg.find('[')?..];
-    let (code, _) = said[1..].split_once(']')?;
+    let said = msg.strip_prefix("the server returned an error: ")?;
+    let (code, _) = said.strip_prefix('[')?.split_once(']')?;
     let (status, kind) = code.split_once(" / ").unwrap_or((code, ""));
     Some(Kept {
         status: status.parse().ok()?,
@@ -119,7 +119,15 @@ mod tests {
             let kept = QueueWedgeError::from(&fresh);
             assert_eq!(failure_reason(&kept.into()), words);
         }
-        for other in ["", "no answer", "[no number] no", "[403"] {
+        // The last ones say something in brackets, but are no answers of the server.
+        for other in [
+            "",
+            "no answer",
+            "the server returned an error: [no number] no",
+            "the server returned an error: [403",
+            "[403 / M_FORBIDDEN] no",
+            "error 7 [429] while reading",
+        ] {
             let msg = other.to_owned();
             let kept = QueueWedgeError::GenericApiError { msg };
             let words = short(&kept.to_string());
