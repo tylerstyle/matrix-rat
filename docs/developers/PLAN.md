@@ -65,7 +65,7 @@ From 1.1 on the details are in the [release notes](../releases/).
 | 1.9.4 | 2026-12-28 | Messages that waited in an ended session come back, changes no longer take back those of others, and the second round of tidying up |
 | 1.9.5 | 2026-12-29 | What is sent goes out in order, waits where it should, and comes back when it cannot go |
 | 1.9.6 | 2026-12-30 | Files on their way can be taken back, the question before leaving names what would be lost, and the code is divided by subject |
-| 1.9.7 | 2026-12-31 | What waits and what was refused says so, errors can be read on every screen, and paging back in the browser no longer stands still |
+| 1.9.7 | 2026-12-31 | What waits and what was refused says so, errors stay in sight on small screens, and paging back in the browser no longer stands still |
 
 Each release is a tag, a release with notes, archives for x86-64 and ARM64 Linux, the browser app's
 archive with its checksums, and the packages in the NUR with a binary cache.

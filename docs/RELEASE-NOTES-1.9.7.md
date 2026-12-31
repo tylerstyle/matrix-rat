@@ -41,7 +41,7 @@ browser, paging back through a long chat no longer makes the page stand still.
 - **A picture with a long name says that it could not be loaded.** Until now a long name pushed these words off the line.
 
 ### Windows
-- **An error can be read in every window, however small.** Where there is no other room it takes the place of the title or the last line.
+- **An error stays in sight in a small window.** Where there is no other room it takes the place of the title or the last line.
 - **"Turning on encryption cannot be undone" stands there whole,** also in a narrow window, and buttons are no longer cut.
 - **Room info and user info keep saying why something could not be loaded,** and the rows stay where they are when you press one.
 - **The question before you ban or remove somebody** keeps in sight who it is, also in a small window.
@@ -79,6 +79,7 @@ browser, paging back through a long chat no longer makes the page stand still.
   back to matrix-rat or try it again.
 - **Known:** a vote that waits for the connection has no mark yet, and a poll that you edit before it was sent shows the old text until
   it goes out. What is sent is right.
+- **Known:** on a narrow screen a few lines are still cut, such as the one that the server's list of threads could not be loaded.
 - **Known:** (Continuwuity) if a session asks you to log in again, and you delete just that device from another one
   before you do, the server brings its old keys back and tells nobody. New messages then stay unreadable until you log
   out and in again.
