@@ -51,15 +51,20 @@ async fn direct_chat(client: &Client, user: &UserId) -> String {
 
 /// Asks `user` for verification (in the direct chat), as Element would.
 async fn request_user(client: &Client, user: &UserId) -> VerificationRequest {
-    let identity = loop {
-        if let Some(identity) = crate::matrix::direct::identity_now(client, user)
-            .await
-            .expect("keys")
-        {
-            break identity;
+    let known = async {
+        loop {
+            if let Some(identity) = crate::matrix::direct::identity_now(client, user)
+                .await
+                .expect("keys")
+            {
+                break identity;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
     };
+    let identity = tokio::time::timeout(Duration::from_secs(60), known)
+        .await
+        .expect("they have no identity");
     identity
         .request_verification_with_methods(vec![VerificationMethod::SasV1])
         .await
