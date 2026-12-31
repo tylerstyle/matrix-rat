@@ -591,7 +591,12 @@ samples! {
     }];
     TextUnsure => |asked| vec![MatrixEvent::TextUnsure(sent(asked))];
     EditQueued => |asked| vec![MatrixEvent::EditQueued(edited(asked))];
-    EditNoted => |asked| vec![MatrixEvent::EditNoted(edited(asked))];
+    EditNoted => |asked| vec![MatrixEvent::EditNoted(crate::matrix::NotedEdit {
+        send: edited(asked),
+        room_id: draft_scope(asked).0,
+        message: text("message"),
+        change: text("change"),
+    })];
     EditNotSent => |asked| vec![MatrixEvent::EditNotSent {
         send: edited(asked),
         reason: text("Could not edit"),

@@ -28,11 +28,21 @@ use crate::matrix::notify::Notice;
 use crate::matrix::push::{PushCmd, PushEvent};
 use crate::matrix::qr_login::{Left, QrLoginEnd, QrLoginStep};
 use crate::matrix::recovery::{RecoveryKey, RecoveryOutcome};
+use crate::matrix::rooms::noted::NotedEdit;
 use crate::matrix::saved::{SavedCmd, SavedEvent};
 use crate::matrix::upload::VoiceMeta;
 use crate::matrix::verify::SetUpOutcome;
 use crate::matrix::waited::{Queued, Waited};
 use crate::picture_metadata::Metadata;
+
+fn noted() -> NotedEdit {
+    NotedEdit {
+        send: 3,
+        room_id: "!room:example.org".into(),
+        message: "a number".into(),
+        change: "another number".into(),
+    }
+}
 
 #[test]
 fn event_by_timestamp_and_date_event_redact_debug() {
@@ -108,6 +118,9 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
         event.describe(),
         "TextNotSent(send 3, Could not send: refused by example.org)"
     );
+    let command = MatrixCmd::WatchEdits(vec![noted(), noted()]);
+    assert_eq!(format!("{command:?}"), "WatchEdits(2)");
+    assert_eq!(format!("{:?}", noted()), "NotedEdit { send: 3, .. }");
     let command = MatrixCmd::Edit {
         send: 4,
         room_id: "!room:example.org".into(),
@@ -222,7 +235,7 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
     assert_eq!(format!("{event:?}"), "FilesPartlySent(from 1)");
     for event in [
         MatrixEvent::EditQueued(3),
-        MatrixEvent::EditNoted(3),
+        MatrixEvent::EditNoted(noted()),
         MatrixEvent::EditUnsure(3),
         MatrixEvent::AloneUnsure("your vote"),
     ] {

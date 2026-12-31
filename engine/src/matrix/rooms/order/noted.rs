@@ -5,6 +5,7 @@
 //! asks the server.
 
 use super::*;
+use crate::matrix::NotedEdit;
 
 const NOT_SENT: &str = "Could not edit: the message you changed could not be loaded";
 
@@ -42,11 +43,49 @@ impl Stage {
         self.timelines.settle_builds().await;
     }
 
+    /// The change `send` is noted beside the queue. Says what the app hears of it.
+    async fn notes(&mut self, send: u64) -> NotedEdit {
+        let noted = async {
+            loop {
+                if let MatrixEvent::EditNoted(edit) = self.events.recv().await.unwrap() {
+                    return edit;
+                }
+            }
+        };
+        let noted = tokio::time::timeout(Duration::from_secs(20), noted).await;
+        let noted = noted.expect("it is not noted");
+        assert_eq!(noted.send, send);
+        noted
+    }
+
+    /// The next session begins, with what the store has. The queue sends as before.
+    fn begins_anew(&mut self) {
+        let client = self.timelines.client.clone();
+        let left = crate::matrix::left::LeftRooms::default();
+        (self.timelines, self.events, self._watches) = live_timelines_of(client, &left);
+    }
+
+    /// Nothing is noted beside the queue any more.
+    async fn nothing_is_noted(&self) {
+        let store = self.timelines.client.state_store();
+        let looks = async {
+            loop {
+                let noted = store.load_dependent_queued_requests(THERE.try_into().unwrap());
+                if noted.await.unwrap().is_empty() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let gone = tokio::time::timeout(Duration::from_secs(20), looks).await;
+        gone.expect("it is noted still");
+    }
+
     async fn next_said(&mut self) -> Said {
         let next = async {
             loop {
                 return match self.events.recv().await.expect("the lanes go on") {
-                    MatrixEvent::EditNoted(send) => Said::Noted(send),
+                    MatrixEvent::EditNoted(edit) => Said::Noted(edit.send),
                     MatrixEvent::EditQueued(send) => Said::Queued(send),
                     MatrixEvent::EditNotSent { send, reason } => Said::NotSent(send, reason),
                     MatrixEvent::EditUnsure(send) => Said::Unsure(send),
@@ -157,11 +196,10 @@ async fn nothing_is_said_of_a_change_whose_message_was_deleted_or_whose_session_
                 reason: None,
             };
             stage.does(deletes).await;
+            while stage.timelines.actions.join_next().await.is_some() {}
         } else {
             stage.timelines.stop().await;
         }
-        // (Until the deletion is noted, too.)
-        tokio::time::sleep(Duration::from_millis(300)).await;
         stage.permits.add_permits(1);
         stage.nothing_said().await;
     }
@@ -188,9 +226,56 @@ async fn a_dropped_change_of_a_poll_is_told_too() {
         max_selections: 1,
     };
     stage.does(change).await;
-    // (Until it is noted.)
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // It is noted then.
+    let is_done = stage.timelines.all_queued_so_far(THERE);
+    is_done.await.unwrap();
     stage.permits.add_permits(1);
     let why = "Could not edit poll: the message you changed could not be loaded";
     assert_eq!(stage.next_said().await, Said::Failed(why.to_owned()));
+}
+
+/// The session ends while the message is on its way, by a crash for example, and nobody says what
+/// becomes of the change. The next one is asked, and the SDK goes on with it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_session_tells_what_became_of_a_change_that_was_noted_before() {
+    for dropped in [true, false] {
+        let mut stage = Stage::quiet_room(dropped).await;
+        let item = stage.is_sending(message()).await;
+        stage.does(change(7, &item)).await;
+        let noted = stage.notes(7).await;
+        stage.begins_anew();
+        stage.does(MatrixCmd::WatchEdits(vec![noted])).await;
+        stage.permits.add_permits(1);
+        let said = match dropped {
+            true => Said::NotSent(7, NOT_SENT.to_owned()),
+            false => Said::Queued(7),
+        };
+        assert_eq!(stage.next_said().await, said);
+        stage.nothing_said().await;
+        stage.took(if dropped { 1 } else { 2 }).await;
+    }
+}
+
+/// All of it happens between two sessions, and nobody hears whether the change went out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_nobody_heard_of_is_told_as_unsure() {
+    let mut stage = Stage::quiet_room(true).await;
+    let item = stage.is_sending(message()).await;
+    stage.does(change(7, &item)).await;
+    let noted = stage.notes(7).await;
+    stage.timelines.stop().await;
+    stage.permits.add_permits(1);
+    stage.nothing_is_noted().await;
+    stage.begins_anew();
+    let nowhere = NotedEdit {
+        send: 8,
+        room_id: "no room".to_owned(),
+        ..noted.clone()
+    };
+    stage
+        .does(MatrixCmd::WatchEdits(vec![nowhere, noted]))
+        .await;
+    assert_eq!(stage.next_said().await, Said::Unsure(8));
+    assert_eq!(stage.next_said().await, Said::Unsure(7));
+    stage.nothing_said().await;
 }

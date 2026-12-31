@@ -647,6 +647,7 @@ impl App {
                 | MatrixCmd::Join { .. }
                 | MatrixCmd::Logout
                 | MatrixCmd::Previews(_)
+                | MatrixCmd::WatchEdits(_)
                 | MatrixCmd::NudgeSync
                 | MatrixCmd::NudgeSyncAfterFocus
                 | MatrixCmd::NetworkGone

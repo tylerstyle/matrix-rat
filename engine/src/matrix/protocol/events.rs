@@ -32,6 +32,7 @@ use crate::matrix::people::{OwnProfile, OwnProfileAction, UserProfile};
 use crate::matrix::push::PushEvent;
 use crate::matrix::qr_login::QrLoginStep;
 use crate::matrix::recovery::Recovered;
+use crate::matrix::rooms::noted::NotedEdit;
 use crate::matrix::saved::SavedEvent;
 use crate::matrix::search::SearchHit;
 use crate::matrix::search_history::HistoryRun;
@@ -370,8 +371,9 @@ pub enum MatrixEvent {
     EditQueued(u64),
     /// It is noted beside the send queue, as its message was just being sent. The store has it, but
     /// the SDK may still drop it. [`Self::EditQueued`], [`Self::EditNotSent`] or
-    /// [`Self::EditUnsure`] follows, unless the session ends before that is known.
-    EditNoted(u64),
+    /// [`Self::EditUnsure`] follows. If the session ends before that is known, the next one can be asked
+    /// with a [`MatrixCmd::WatchEdits`].
+    EditNoted(NotedEdit),
     /// It was not sent, and why: what was written goes back, as a change of that message.
     EditNotSent {
         send: u64,
@@ -891,7 +893,7 @@ impl MatrixEvent {
             ),
             Self::TextUnsure(send) => ("TextUnsure", vec![Some(format!("send {send}"))]),
             Self::EditQueued(send) => ("EditQueued", vec![Some(format!("send {send}"))]),
-            Self::EditNoted(send) => ("EditNoted", vec![Some(format!("send {send}"))]),
+            Self::EditNoted(edit) => ("EditNoted", vec![Some(format!("send {}", edit.send))]),
             Self::EditNotSent { send, reason } => (
                 "EditNotSent",
                 vec![Some(format!("send {send}")), text(reason)],

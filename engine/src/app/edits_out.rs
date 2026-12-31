@@ -4,7 +4,8 @@
 //! then it is kept here, for as long as the session lasts.
 //!
 //! A change of a message that was just being sent is in the store, too, but the SDK may still drop it
-//! (see `matrix::rooms::noted`). Its text stays here until it is known what became of it.
+//! (see `matrix::rooms::noted`). Its text stays here until it is known what became of it. If the worker
+//! or its session ends before that, the next one is asked.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
@@ -14,6 +15,7 @@ use super::typed::Input;
 use super::unsure::LAST_MESSAGE;
 use super::{App, ComposeMode};
 use crate::complete::MentionMark;
+use crate::matrix::{MatrixCmd, NotedEdit};
 use crate::model::{ItemRef, Message, MsgKind};
 use crate::time::Instant;
 
@@ -37,6 +39,8 @@ struct Change {
     marks: Vec<MentionMark>,
     /// Whether the message mentioned somebody before.
     had_mentions: bool,
+    /// What the worker calls it, once it is noted beside the send queue.
+    noted: Option<NotedEdit>,
 }
 
 /// Each has the number it was sent with. The app counts them, and never begins anew, so that of two
@@ -111,6 +115,15 @@ impl EditsOut {
         self.noted.remove(&send);
     }
 
+    /// The store has number `send` no more: only this and the worker know of it. False if it is not known
+    /// here.
+    fn out_again(&mut self, send: u64) -> bool {
+        if let Some(change) = self.noted.remove(&send) {
+            self.out.insert(send, change);
+        }
+        self.out.contains_key(&send)
+    }
+
     /// Number `send` is in the store: no earlier change of the same message counts any more.
     fn in_store(&mut self, send: u64) {
         if let Some(change) = self.out.remove(&send) {
@@ -125,6 +138,12 @@ impl EditsOut {
     /// The message that was `number` in the send queue is with the server, which calls it
     /// `event_id`: changes of it follow.
     fn follow(&mut self, number: String, event_id: String) {
+        // Or it was a change itself, and is done.
+        let is_it = |change: &Change| {
+            let noted = change.noted.as_ref();
+            noted.is_some_and(|noted| noted.change == number)
+        };
+        self.noted.retain(|_, change| !is_it(change));
         let waited = ItemRef::Transaction(number);
         let sent = ItemRef::Event(event_id);
         let out = self.out.values_mut().chain(self.noted.values_mut());
@@ -149,10 +168,16 @@ impl EditsOut {
         went.map_or(item, |(_, id)| ItemRef::Event(id.clone()))
     }
 
-    /// Whether one of the room `room_id` is here.
+    /// Whether one of the room `room_id` is here that would be lost with the page.
     pub(super) fn in_room(&self, room_id: &str) -> bool {
         let mut all = self.out.values().chain(self.kept.values());
         all.any(|change| change.scope.0 == room_id)
+    }
+
+    /// Whether one of the room `room_id` waits to come back, or may still have to.
+    pub(super) fn needs_room(&self, room_id: &str) -> bool {
+        let mut noted = self.noted.values();
+        self.in_room(room_id) || noted.any(|change| change.scope.0 == room_id)
     }
 
     /// Our message `item` was deleted here, or is not to be sent: nothing is left to change.
@@ -202,6 +227,7 @@ impl App {
             text: self.composer.text().to_owned(),
             marks,
             had_mentions,
+            noted: None,
         };
         // What was kept of the same message is older.
         self.edits.kept.retain(|_, kept| kept.item != change.item);
@@ -215,23 +241,28 @@ impl App {
         self.edits.queued(send);
     }
 
-    pub(super) fn on_edit_noted(&mut self, send: u64) {
-        if let Some(change) = self.edits.out.get(&send) {
+    pub(super) fn on_edit_noted(&mut self, edit: NotedEdit) {
+        if let Some(change) = self.edits.out.get(&edit.send) {
             self.queued.went_over(&change.scope.0);
         }
-        self.edits.in_store(send);
+        self.edits.in_store(edit.send);
+        if let Some(change) = self.edits.noted.get_mut(&edit.send) {
+            change.noted = Some(edit);
+        }
     }
 
     pub(super) fn on_edit_not_sent(&mut self, send: u64, reason: &str) {
         // While the worker crashes, the crash's rescue keeps it with the others.
-        if !self.worker_crashing {
+        if self.worker_crashing {
+            self.edits.out_again(send);
+        } else {
             self.keep_edit(send, reason);
         }
     }
 
     pub(super) fn on_edit_unsure(&mut self, send: u64) {
         if self.worker_crashing {
-            let known = self.edits.out.contains_key(&send);
+            let known = self.edits.out_again(send);
             self.unsure_after_crash(known, LAST_MESSAGE);
         } else {
             self.keep_edit(send, MAYBE_CHANGED);
@@ -265,9 +296,8 @@ impl App {
     }
 
     /// The worker that had them is gone, and answers nothing any more. True if there were any.
+    /// (What is noted is in the store: see [`Self::watch_edits_again`].)
     pub(super) fn keep_edits_on_restart(&mut self) -> bool {
-        // (The next session finds these in the store.)
-        self.edits.noted.clear();
         let out = std::mem::take(&mut self.edits.out);
         let any = !out.is_empty();
         // The later one of two first.
@@ -275,6 +305,16 @@ impl App {
             self.edits.keep(send, change);
         }
         any
+    }
+
+    /// A session begins after another. What became of the changes that were noted in that one it has to
+    /// look up: nobody may have said it.
+    pub(super) fn watch_edits_again(&mut self) {
+        let noted = self.edits.noted.values();
+        let noted: Vec<_> = noted.filter_map(|change| change.noted.clone()).collect();
+        if !noted.is_empty() {
+            self.send_matrix(MatrixCmd::WatchEdits(noted));
+        }
     }
 
     /// A message of ours has just gone out. The timeline is a moment behind.

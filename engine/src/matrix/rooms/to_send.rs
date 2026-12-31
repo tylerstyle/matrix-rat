@@ -94,7 +94,7 @@ impl Went {
         true
     }
 
-    fn tell(&self, number: OwnedTransactionId, sent: OwnedEventId) {
+    pub(super) fn tell(&self, number: OwnedTransactionId, sent: OwnedEventId) {
         let _ = self.events.send(MatrixEvent::MessageWent {
             number: number.to_string(),
             event_id: sent.to_string(),

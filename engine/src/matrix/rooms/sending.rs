@@ -29,7 +29,7 @@ use crate::format::Outgoing;
 use crate::logsafe;
 use crate::matrix::lanes::{Answer, Rest, Turn, Why};
 use crate::matrix::waited::Which;
-use crate::matrix::{MatrixEvent, STOPPED, SdkResult, threads, upload};
+use crate::matrix::{MatrixEvent, NotedEdit, STOPPED, SdkResult, threads, upload};
 use crate::model::ItemRef;
 
 /// The timeline that something in a lane is sent through.
@@ -93,7 +93,26 @@ impl Timelines {
     /// Changes a text of ours into `message`. Answered either way: until the send queue holds it,
     /// the app keeps what was written (`App::hand_edit`).
     pub(super) fn edit_text(&mut self, send: u64, room_id: &str, item: ItemRef, message: Outgoing) {
-        let answer = Answer::new(self.events.clone(), move |why| match why {
+        let new = content_without_relation(&message).map(to_send::New::Message);
+        self.edit(room_id, self.told_of_edit(send), Some(send), item, new);
+    }
+
+    /// Tells what becomes of `edits`, which were noted beside the send queue in a session before this
+    /// one. The app has the words of each, and hears an answer for each.
+    pub(super) fn watch_edits(&self, edits: Vec<NotedEdit>) {
+        for edit in edits {
+            let send = edit.send;
+            let mut answer = self.told_of_edit(send);
+            match noted::Beside::of(edit) {
+                Some(beside) => self.noted.add_again(beside, send, answer),
+                None => answer.not_sent(Why::Unsure),
+            }
+        }
+    }
+
+    /// The answer for the change `send` of a text.
+    fn told_of_edit(&self, send: u64) -> Answer {
+        Answer::new(self.events.clone(), move |why| match why {
             Why::Stopped => MatrixEvent::EditNotSent {
                 send,
                 reason: STOPPED.to_owned(),
@@ -103,9 +122,7 @@ impl Timelines {
                 send,
                 reason: format!("Could not edit: {why}"),
             },
-        });
-        let new = content_without_relation(&message).map(to_send::New::Message);
-        self.edit(room_id, answer, Some(send), item, new);
+        })
     }
 
     /// Changes a poll of ours into `new`, which has its words for clients that know no polls, too.
@@ -149,7 +166,7 @@ impl Timelines {
                 match (changed, send) {
                     (Some(Ok(Some(beside))), send) => {
                         if let Some(send) = send {
-                            let _ = events.send(MatrixEvent::EditNoted(send));
+                            let _ = events.send(MatrixEvent::EditNoted(beside.named(send)));
                         }
                         noted.add(beside, send, answer);
                     }

@@ -39,7 +39,7 @@ mod forward_changes;
 mod jump_to_date;
 mod message_actions;
 mod message_content;
-mod noted;
+pub(super) mod noted;
 mod older_messages;
 mod polls;
 mod sending;

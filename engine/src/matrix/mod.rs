@@ -195,6 +195,7 @@ pub use people::{
     Membership, OwnProfile, OwnProfileAction, UserProfile, UserSharedRoom, UserVerifyStatus,
     fallback_localpart,
 };
+pub use rooms::noted::NotedEdit;
 pub use saved::{MAX_FETCH as SAVED_MAX_FETCH, SavedCmd, SavedEvent};
 #[cfg(target_family = "wasm")]
 pub(crate) use sdk_error::CopiedError;

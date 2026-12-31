@@ -675,7 +675,7 @@ impl App {
             }
             MatrixEvent::TextUnsure(send) => self.on_text_unsure(send),
             MatrixEvent::EditQueued(send) => self.on_edit_queued(send),
-            MatrixEvent::EditNoted(send) => self.on_edit_noted(send),
+            MatrixEvent::EditNoted(edit) => self.on_edit_noted(edit),
             MatrixEvent::EditNotSent { send, reason } => self.on_edit_not_sent(send, &reason),
             MatrixEvent::EditUnsure(send) => self.on_edit_unsure(send),
             MatrixEvent::MessageWent { number, event_id } => {

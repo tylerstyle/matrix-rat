@@ -8,12 +8,16 @@
 //!
 //! So such a change is watched here until it is in the queue, or gone. The app keeps for as long what
 //! the user has written ([`MatrixEvent::EditNoted`]), and gets the [`Answer`] in the end.
+//!
+//! The one who watches stops with the session, and the store and the app both still have the change. So
+//! the app asks the next session what became of it (`MatrixCmd::WatchEdits`). If it is in the store no
+//! more by then, nobody may know whether it was sent or dropped.
 
 use std::time::Duration;
 
-use matrix_sdk::ruma::{OwnedRoomId, OwnedTransactionId, TransactionId};
+use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedTransactionId, TransactionId};
 use matrix_sdk::{Client, Room};
-use matrix_sdk_base::store::{DependentQueuedRequestKind, StoreError};
+use matrix_sdk_base::store::{DependentQueuedRequestKind, SentRequestKey, StoreError};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::to_send::{HEARD_LOOK, HEARD_LOOKS, Went};
@@ -29,12 +33,54 @@ const LATER: Duration = Duration::from_secs(2);
 /// What is said of a change that was dropped.
 const DROPPED: &str = "the message you changed could not be loaded";
 
+/// A change of a message that is noted beside the send queue, in words that hold from one session to the
+/// next.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NotedEdit {
+    /// The app's number for the change.
+    pub send: u64,
+    pub room_id: String,
+    /// The message and its change, by their numbers in the send queue.
+    pub message: String,
+    pub change: String,
+}
+
+/// (By hand: no ids.)
+impl std::fmt::Debug for NotedEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotedEdit")
+            .field("send", &self.send)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A change of a message that is noted beside the send queue.
 pub(super) struct Beside {
     room: OwnedRoomId,
     /// The message and its change, by their numbers in the queue.
     message: OwnedTransactionId,
     change: OwnedTransactionId,
+}
+
+impl Beside {
+    /// For the app, which calls the change `send`.
+    pub(super) fn named(&self, send: u64) -> NotedEdit {
+        NotedEdit {
+            send,
+            room_id: self.room.to_string(),
+            message: self.message.to_string(),
+            change: self.change.to_string(),
+        }
+    }
+
+    /// `None`: it names no room.
+    pub(super) fn of(edit: NotedEdit) -> Option<Self> {
+        Some(Self {
+            room: edit.room_id.try_into().ok()?,
+            message: edit.message.into(),
+            change: edit.change.into(),
+        })
+    }
 }
 
 /// The change of `message` that was written into the send queue of `room` last, if it is noted beside
@@ -70,6 +116,22 @@ struct Watched {
     answer: Answer,
     /// [`Went::missed`] when it began.
     missed: usize,
+    /// What the server calls the message, once that is known. ([`Went`] does not keep it for ever.)
+    sent: Option<OwnedEventId>,
+    /// The change was in the store at some time since this session began.
+    was_here: bool,
+    /// How often it was looked for since it is neither beside the queue nor in it.
+    looks: usize,
+    became: Option<Became>,
+}
+
+/// What became of a change.
+enum Became {
+    /// It is in the send queue, went out from there, or has nothing to change any more.
+    Queued,
+    Dropped,
+    /// It is in the queue no more, and whether it went out was not heard.
+    Unknown,
 }
 
 enum Told {
@@ -94,16 +156,35 @@ impl Noted {
         (Self { tells, went }, watches)
     }
 
-    /// Has `answer` given once it is known what became of the change `beside`. `send`: its number for
-    /// the app.
-    pub(super) fn add(&self, beside: Beside, send: Option<u64>, mut answer: Answer) {
+    /// Has `answer` given once it is known what became of the change `beside`, which was noted just now.
+    /// `send`: its number for the app.
+    pub(super) fn add(&self, beside: Beside, send: Option<u64>, answer: Answer) {
+        self.tells(beside, send, answer, self.went.missed(), true);
+    }
+
+    /// The same for one that was noted in a session before this one.
+    pub(super) fn add_again(&self, beside: Beside, send: u64, answer: Answer) {
+        self.tells(beside, Some(send), answer, 0, false);
+    }
+
+    fn tells(
+        &self,
+        beside: Beside,
+        send: Option<u64>,
+        mut answer: Answer,
+        missed: usize,
+        was_here: bool,
+    ) {
         answer.owes_nothing();
-        let missed = self.went.missed();
         let _ = self.tells.send(Told::Watch(Box::new(Watched {
             beside,
             send,
             answer,
             missed,
+            sent: None,
+            was_here,
+            looks: 0,
+            became: None,
         })));
     }
 
@@ -123,104 +204,156 @@ async fn watch(client: Client, went: Went, mut told: UnboundedReceiver<Told>) {
             () = rt::sleep(pause), if !watched.is_empty() => None,
         };
         match news {
-            Some(Some(Told::Watch(one))) => {
-                watched.push(one);
-                pause = SOON;
-            }
-            Some(Some(Told::Over(message))) => {
-                watched.retain(|one| !is_of(one, &message, &went));
+            Some(Some(news)) => {
+                if matches!(news, Told::Watch(_)) {
+                    pause = SOON;
+                }
+                hears(&mut watched, news, &went);
             }
             // The timelines are gone.
             Some(None) => return,
             None => {
-                pause = (pause * 2).min(LATER);
-                let mut waits = Vec::new();
-                for one in watched {
-                    match became(&client, &went, &one.beside, one.missed).await {
-                        Became::StillNoted => waits.push(one),
-                        Became::Queued => match one.send {
-                            Some(send) => one.answer.give(MatrixEvent::EditQueued(send)),
-                            None => one.answer.done(),
-                        },
-                        Became::Dropped => {
-                            tracing::warn!("the SDK dropped a change of a message");
-                            one.answer.refuse(DROPPED.to_owned());
-                        }
-                        Became::Unknown => {
-                            let mut answer = one.answer;
-                            answer.not_sent(Why::Unsure);
-                        }
-                    }
+                for one in &mut watched {
+                    one.look(&client, &went).await;
                 }
-                watched = waits;
+                // The store may have taken a while, and the user has gone on.
+                while let Ok(news) = told.try_recv() {
+                    hears(&mut watched, news, &went);
+                }
+                watched = watched.into_iter().filter_map(tell).collect();
+                pause = match watched.iter().any(|one| one.looks > 0) {
+                    true => HEARD_LOOK,
+                    false => (pause * 2).min(LATER),
+                };
             }
         }
     }
 }
 
-/// Whether `one` is a change of `message`, by whichever of its names.
-fn is_of(one: &Watched, message: &ItemRef, went: &Went) -> bool {
-    match message {
-        ItemRef::Transaction(number) => one.beside.message == number.as_str(),
-        ItemRef::Event(id) => {
-            let sent = went.sent_as(&one.beside.message);
-            sent.is_some_and(|sent| sent == id.as_str())
+fn hears(watched: &mut Vec<Box<Watched>>, news: Told, went: &Went) {
+    match news {
+        Told::Watch(one) => {
+            // (The app may ask twice for the same one.)
+            watched.retain(|other| other.send.is_none() || other.send != one.send);
+            watched.push(one);
+        }
+        Told::Over(message) => watched.retain(|one| !one.is_of(&message, went)),
+    }
+}
+
+/// Tells what became of `one`. Gives it back while that is not known.
+fn tell(one: Box<Watched>) -> Option<Box<Watched>> {
+    match one.became {
+        None => return Some(one),
+        Some(Became::Queued) => match one.send {
+            Some(send) => one.answer.give(MatrixEvent::EditQueued(send)),
+            None => one.answer.done(),
+        },
+        Some(Became::Dropped) => {
+            tracing::warn!("the SDK dropped a change of a message");
+            one.answer.refuse(DROPPED.to_owned());
+        }
+        Some(Became::Unknown) => {
+            let mut answer = one.answer;
+            answer.not_sent(Why::Unsure);
+        }
+    }
+    None
+}
+
+impl Watched {
+    /// Whether it is a change of `message`, by whichever of its names.
+    fn is_of(&self, message: &ItemRef, went: &Went) -> bool {
+        match message {
+            ItemRef::Transaction(number) => self.beside.message == number.as_str(),
+            ItemRef::Event(id) => {
+                let heard = || went.sent_as(&self.beside.message);
+                let sent = self.sent.clone().or_else(heard);
+                sent.is_some_and(|sent| sent == id.as_str())
+            }
+        }
+    }
+
+    /// Looks once more what became of it.
+    async fn look(&mut self, client: &Client, went: &Went) {
+        if self.sent.is_none() {
+            self.sent = went.sent_as(&self.beside.message);
+        }
+        // Once it is in neither place it does not come back.
+        if self.looks == 0 {
+            match place_of(client, &self.beside).await {
+                Ok(Place::Beside(sent)) => {
+                    self.was_here = true;
+                    self.sent = self.sent.take().or(sent);
+                    return;
+                }
+                Ok(Place::Queue) => {
+                    self.became = Some(Became::Queued);
+                    return;
+                }
+                Ok(Place::Nowhere) => {}
+                Err(err) => {
+                    let why = logsafe::kind(&err);
+                    tracing::debug!(why = %why, "could not look for a change that is noted");
+                    return;
+                }
+            }
+        }
+        // What goes out leaves the queue a moment before that is heard. ([`Went`] cannot have forgotten it
+        // already: hundreds of others would have to go out since the last look, which was seconds ago.)
+        self.looks += 1;
+        if went.sent_as(&self.beside.change).is_some() {
+            self.became = Some(Became::Queued);
+        } else if self.looks > HEARD_LOOKS {
+            self.became = Some(self.without_a_trace(went));
+        }
+    }
+
+    /// What became of it, if nobody has heard that it went out.
+    fn without_a_trace(&self, went: &Went) -> Became {
+        if went.missed() != self.missed {
+            Became::Unknown
+        } else if self.sent.is_some() {
+            Became::Dropped
+        } else if self.was_here {
+            // The message was taken out before it went, and its change with it.
+            Became::Queued
+        } else {
+            // It went, or was dropped, while no session was there.
+            Became::Unknown
         }
     }
 }
 
-/// What became of a change.
-enum Became {
-    StillNoted,
-    /// It is in the send queue, went out from there, or has nothing to change any more.
-    Queued,
-    Dropped,
-    /// It is in the queue no more, and whether it went out was not heard.
-    Unknown,
-}
-
-/// `missed`: [`Went::missed`] when it was noted.
-async fn became(client: &Client, went: &Went, change: &Beside, missed: usize) -> Became {
-    match is_waiting(client, change).await {
-        Ok(Some(became)) => return became,
-        Ok(None) => {}
-        Err(err) => {
-            tracing::debug!(why = %logsafe::kind(&err), "could not look for a change that is noted");
-            return Became::StillNoted;
-        }
-    }
-    // It is in neither place. What goes out leaves the queue a moment before that is heard.
-    for _ in 0..HEARD_LOOKS {
-        if went.sent_as(&change.change).is_some() {
-            return Became::Queued;
-        }
-        rt::sleep(HEARD_LOOK).await;
-    }
-    if went.missed() != missed {
-        Became::Unknown
-    } else if went.sent_as(&change.message).is_some() {
-        Became::Dropped
-    } else {
-        // The message was taken out before it went, and its change with it.
-        Became::Queued
-    }
+enum Place {
+    /// Beside the queue, and what the server calls the message, if that has arrived.
+    Beside(Option<OwnedEventId>),
+    Queue,
+    Nowhere,
 }
 
 /// Where the change waits, if it does. It is put into the queue before it is taken from beside it, so
 /// it cannot be missed between the two looks.
-async fn is_waiting(client: &Client, change: &Beside) -> Result<Option<Became>, StoreError> {
+async fn place_of(client: &Client, change: &Beside) -> Result<Place, StoreError> {
     let store = client.state_store();
     let noted = store.load_dependent_queued_requests(&change.room).await?;
-    if noted
-        .iter()
-        .any(|it| *it.own_transaction_id == *change.change)
-    {
-        return Ok(Some(Became::StillNoted));
+    let mut noted = noted.into_iter();
+    if let Some(it) = noted.find(|it| *it.own_transaction_id == *change.change) {
+        return Ok(Place::Beside(
+            it.parent_key.and_then(SentRequestKey::into_event_id),
+        ));
     }
     let queue = store.load_send_queue_requests(&change.room).await?;
     // (If the message itself is there it could not be sent, and has got the new text.)
     let is_there = queue
         .iter()
         .any(|it| it.transaction_id == change.change || it.transaction_id == change.message);
-    Ok(is_there.then_some(Became::Queued))
+    Ok(if is_there {
+        Place::Queue
+    } else {
+        Place::Nowhere
+    })
 }
+
+#[cfg(test)]
+mod tests;

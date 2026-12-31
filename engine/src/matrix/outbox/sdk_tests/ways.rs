@@ -110,6 +110,8 @@ fn goes(command: &MatrixCmd) -> Goes {
         | MatrixCmd::SetImagePackEnabledGlobally { .. }
         | MatrixCmd::Logout
         | MatrixCmd::Previews(_)
+        // (It only looks.)
+        | MatrixCmd::WatchEdits(_)
         | MatrixCmd::NudgeSync
         | MatrixCmd::NudgeSyncAfterFocus
         | MatrixCmd::NetworkGone
