@@ -101,6 +101,17 @@ pub fn was_in_sight(at: usize, first: usize, page: usize, total: usize) -> bool 
     (first..first + page).contains(&at)
 }
 
+/// The last line that is to be in sight with the selected row, whose own lines end at `end`: what
+/// stands below the last row of all comes into sight with it, as the keys go no further. `more_rows`:
+/// whether another row comes after it.
+pub fn with_the_rest(end: usize, more_rows: bool, total: usize) -> usize {
+    if more_rows {
+        end
+    } else {
+        end.max(total.saturating_sub(1))
+    }
+}
+
 /// Scrolls a list of `total` entries that is about to be drawn on `rows` rows. `scroll` is
 /// its first entry on the screen and `page` the number of rows it was drawn on last, which
 /// this sets to `rows`. An entry may take several lines: a row is the place of one.

@@ -377,6 +377,11 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         }
         end
     });
+    // (A question needs the room itself.)
+    let below = &entries[(selected_end + 1).min(entries.len())..];
+    let more_rows =
+        app.question().is_some() || below.iter().any(|entry| matches!(entry, Entry::Row(..)));
+    let shown_to = scroll::with_the_rest(selected_end, more_rows, entries.len());
     // The row that asks stays where it was. A question is only open while it can be read:
     // where it cannot, the second press must not count.
     let ways = match app.question() {
@@ -471,8 +476,8 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                     // With the line above it, which may be the members' heading, where there
                     // is a row for it.
                     scroll = line.saturating_sub(usize::from(cur_page > 1));
-                } else if selected_end >= scroll + cur_page {
-                    scroll = (selected_end + 1).saturating_sub(cur_page).min(line);
+                } else if shown_to >= scroll + cur_page {
+                    scroll = (shown_to + 1).saturating_sub(cur_page).min(line);
                 }
             }
             scroll.min(entries.len().saturating_sub(cur_page))
