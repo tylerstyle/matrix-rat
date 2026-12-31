@@ -24,6 +24,8 @@ use crate::time::given::GivenClock;
 use crate::ui;
 use crate::verify::GUARD;
 
+mod without_profile;
+
 pub(super) const ROOM: &str = "!rats:example.org";
 pub(super) const OTHER: &str = "!other:example.org";
 const DM: &str = "!dm:example.org";
