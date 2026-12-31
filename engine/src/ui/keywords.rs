@@ -292,6 +292,36 @@ mod tests {
         }
     }
 
+    /// A keyword of nothing but blanks looks like a free row, and is none: a click there selects it.
+    #[test]
+    fn an_error_covers_no_keyword_that_shows_nothing() {
+        const ERROR: &str = "The server said that this is not allowed here, try it again later.";
+        for (width, height) in [(41, 10), (41, 16), (60, 12), (80, 24)] {
+            let mut app = App::demo();
+            let blank = "  ".to_owned();
+            let mut popup = KeywordsPopup::new(Some((vec![blank; 40], 40)));
+            popup.error = Some(ERROR.to_owned());
+            app.modal = Some(Modal::Keywords(popup));
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let draw = |frame: &mut Frame| crate::ui::draw(frame, &mut app);
+            terminal.draw(draw).unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows = app.hits.entries().iter();
+            let rows = rows.filter(|(_, hit)| matches!(hit, HitId::KeywordRow(_)));
+            let mut count = 0;
+            for (at, _) in rows {
+                let cells = (at.x..at.right()).map(|x| buffer[(x, at.y)].symbol());
+                let text: String = cells.collect();
+                // (The first one is selected, and has its button.)
+                let text = text.replace('›', "").replace(REMOVE, "");
+                assert_eq!(text.trim(), "", "{width}x{height}, row {}", at.y);
+                count += 1;
+            }
+            assert!(count >= 2, "{width}x{height}");
+            assert!(terminal.backend().to_string().contains("The server said"));
+        }
+    }
+
     /// "Tap remove" in the last line read as if a tap on the keyword removed it. The button that
     /// does it stands with the keyword.
     #[test]

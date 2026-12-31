@@ -1,5 +1,6 @@
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::layout::Rect;
 
 use super::*;
 use crate::app::inventory::{extra_sweep_fixtures, fixtures};
@@ -375,6 +376,7 @@ fn whatever_a_window_says_went_wrong_is_asked_for() {
         tell(&mut app);
         of(&app)
     };
+    let mut wrong = Vec::new();
     for (name, says) in [
         ("login code digits", ERROR),
         ("login code ended", "Those were not the digits"),
@@ -401,8 +403,11 @@ fn whatever_a_window_says_went_wrong_is_asked_for() {
         ),
     ] {
         let error = told(name).unwrap_or_default();
-        assert!(error.starts_with(says), "{name}: {error:?}");
+        if !error.starts_with(says) {
+            wrong.push(format!("{name}: {error:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert_eq!(told("keybinds conflict"), None);
     assert_eq!(told("keys set up recovery busy"), None);
 
@@ -413,28 +418,30 @@ fn whatever_a_window_says_went_wrong_is_asked_for() {
     assert!(of_digits(&digits).is_none());
 }
 
+/// The window at 41 columns with this error in it, and what takes a click.
+fn draw(name: &str, height: u16, error: Option<&str>) -> (String, Vec<(Rect, HitId)>) {
+    let mut app = App::demo();
+    let window = fixtures().into_iter().find(|it| it.name == name).unwrap();
+    (window.setup)(&mut app);
+    match &mut app.modal {
+        Some(Modal::RoomInfo(info)) => info.error = error.map(str::to_owned),
+        Some(Modal::UserInfo(info)) => info.error = error.map(str::to_owned),
+        Some(Modal::Keybinds(editor)) => {
+            editor.feedback = error.map(|error| (error.to_owned(), true));
+        }
+        _ => unreachable!(),
+    }
+    let mut terminal = Terminal::new(TestBackend::new(41, height)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    (terminal.backend().to_string(), app.hits.entries().to_vec())
+}
+
 /// What became of a tap comes while the finger is still over the row: in the lowest window it stands
 /// in the title, and no row moves. Where the title names somebody, it has a row.
 #[test]
 fn what_became_of_it_moves_no_row_in_the_lowest_window() {
-    let draw = |name: &str, height: u16, error: Option<&str>| {
-        let mut app = App::demo();
-        let window = fixtures().into_iter().find(|it| it.name == name).unwrap();
-        (window.setup)(&mut app);
-        match &mut app.modal {
-            Some(Modal::RoomInfo(info)) => info.error = error.map(str::to_owned),
-            Some(Modal::UserInfo(info)) => info.error = error.map(str::to_owned),
-            Some(Modal::Keybinds(editor)) => {
-                editor.feedback = error.map(|error| (error.to_owned(), true));
-            }
-            _ => unreachable!(),
-        }
-        let mut terminal = Terminal::new(TestBackend::new(41, height)).unwrap();
-        terminal
-            .draw(|frame| crate::ui::draw(frame, &mut app))
-            .unwrap();
-        (terminal.backend().to_string(), app.hits.entries().to_vec())
-    };
     let error = Some("The server is not there.");
     for height in [6, 7] {
         for name in [
@@ -457,14 +464,19 @@ fn what_became_of_it_moves_no_row_in_the_lowest_window() {
             assert!(places.iter().any(|(_, hit)| is_field(hit)), "{text}");
         }
     }
-    // While something is asked, that is told, and nothing of what was before.
-    for height in 6..=10 {
-        for name in ["room info confirm", "user info confirm"] {
-            let (text, places) = draw(name, height, error);
+}
+
+/// While something is asked, the question is told, and nothing of what was before: not in the title
+/// of the lowest window either.
+#[test]
+fn nothing_older_is_told_while_something_is_asked() {
+    for name in ["room info confirm", "user info confirm"] {
+        for height in 6..=10 {
+            let (text, places) = draw(name, height, Some("The server is not there."));
             assert!(!text.contains("The server"), "{name}: {text}");
-            assert!(text.contains(" info "), "{name}: {text}");
             let (before, places_before) = draw(name, height, None);
-            assert_eq!(places, places_before, "{name}: {before}{text}");
+            assert_eq!(text, before, "{name}");
+            assert_eq!(places, places_before, "{name}: {text}");
         }
     }
 }
