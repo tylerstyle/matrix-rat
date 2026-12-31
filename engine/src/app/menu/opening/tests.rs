@@ -186,6 +186,7 @@ fn unsent_messages_and_readers() {
         labels(&app),
         [
             "Try sending again",
+            "Edit",
             "Copy text",
             "Message details",
             "Discard"

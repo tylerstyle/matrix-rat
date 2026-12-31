@@ -349,8 +349,8 @@ impl App {
         let last = self.messages().iter().rposition(Message::editable)?;
         // One that could not be sent (or a change to it) wants sending again or
         // discarding first, which is offered on the message itself; an older one is not
-        // "the last".
-        (!self.messages()[last].failed_any()).then_some(last)
+        // "the last". What is tried again by itself waits like any other.
+        (!self.messages()[last].failed_for_good()).then_some(last)
     }
 
     /// Starts editing the message at `index` with its text in the composer.
