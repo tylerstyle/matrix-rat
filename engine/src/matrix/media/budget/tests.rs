@@ -15,7 +15,7 @@ use crate::images::MAX_DOWNLOAD;
 use crate::matrix::MatrixEvent;
 use crate::matrix::media::picture::{TIMEOUT, download_for_budgeted, load};
 use crate::matrix::media::tests::{serve_with, tiny_png_bytes};
-use crate::matrix::media::{IDLE, Media, PARALLEL, Refused, download_for_forward};
+use crate::matrix::media::{IDLE, Media, PARALLEL, Refused, Wanted, download_for_forward};
 use crate::model::{Attachment, MediaRef};
 
 #[test]
@@ -156,7 +156,7 @@ async fn media_fetch_save_audio_video_and_forward_share_single_byte_budget() {
         download_for_forward(
             &fwd_client,
             &fwd_src,
-            Some(png_len),
+            Wanted::File(Some(png_len)),
             Some(files::BIG_FILE),
             Duration::from_secs(5),
             IDLE,
@@ -288,7 +288,7 @@ async fn all_download_paths_reserve_declared_size_not_full_cap() {
         download_for_forward(
             &client,
             &src,
-            Some(15_000),
+            Wanted::File(Some(15_000)),
             Some(files::BIG_FILE),
             Duration::from_secs(5),
             IDLE,
@@ -380,7 +380,7 @@ async fn declared_oversize_and_under_declared_transfers_are_enforced_against_bud
         download_for_forward(
             &client,
             &src,
-            Some(files::BIG_FILE + 1),
+            Wanted::File(Some(files::BIG_FILE + 1)),
             Some(files::BIG_FILE),
             Duration::from_secs(5),
             IDLE,
@@ -414,7 +414,7 @@ async fn declared_oversize_and_under_declared_transfers_are_enforced_against_bud
     let exact_mib_plus_slack = download_for_forward(
         &client,
         &src,
-        Some(ByteBudget::MIB),
+        Wanted::File(Some(ByteBudget::MIB)),
         Some(files::BIG_FILE),
         Duration::from_secs(5),
         IDLE,
@@ -449,7 +449,7 @@ async fn declared_oversize_and_under_declared_transfers_are_enforced_against_bud
     let fwd_err = download_for_forward(
         &client,
         &src,
-        Some(15_000),
+        Wanted::File(Some(15_000)),
         Some(files::BIG_FILE),
         Duration::from_secs(5),
         IDLE,

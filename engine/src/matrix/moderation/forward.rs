@@ -20,6 +20,7 @@ use matrix_sdk::{Client, Room, RoomState};
 
 use super::is_event_redacted;
 use crate::matrix::direct::{NotSent, Unsaid, Way};
+use crate::matrix::media::Wanted;
 use crate::matrix::{on_server, requests, search};
 use crate::rt;
 
@@ -294,13 +295,14 @@ async fn send_on(way: Way, to_room: &Room, copy: RoomMessageEventContent) -> Res
         .await
 }
 
-fn forward_declared_size(info: &AttachmentInfo) -> Option<u64> {
+/// What is asked for to be sent on, with the size that its sender says it has.
+fn wanted(info: &AttachmentInfo) -> Wanted {
     match info {
-        AttachmentInfo::Image(info) => info.size.map(u64::from),
-        AttachmentInfo::File(info) => info.size.map(u64::from),
-        AttachmentInfo::Video(info) => info.size.map(u64::from),
-        AttachmentInfo::Audio(info) => info.size.map(u64::from),
-        AttachmentInfo::Voice(info) => info.size.map(u64::from),
+        AttachmentInfo::Image(info) => Wanted::Picture(info.size.map(u64::from)),
+        AttachmentInfo::File(info) => Wanted::File(info.size.map(u64::from)),
+        AttachmentInfo::Video(info) => Wanted::File(info.size.map(u64::from)),
+        AttachmentInfo::Audio(info) => Wanted::File(info.size.map(u64::from)),
+        AttachmentInfo::Voice(info) => Wanted::File(info.size.map(u64::from)),
     }
 }
 
@@ -325,11 +327,10 @@ async fn forward_media_reupload_within(
 ) -> Result<(), NotSent> {
     let max_bytes = (cfg!(target_family = "wasm") || budget.is_some())
         .then_some(crate::matrix::media::BROWSER_FORWARD_MAX_BYTES);
-    let declared_size = forward_declared_size(&media.info);
     let data = crate::matrix::media::download_for_forward(
         client,
         &media.source,
-        declared_size,
+        wanted(&media.info),
         max_bytes,
         limits.download,
         limits.idle,
@@ -377,14 +378,14 @@ async fn forward_media_reupload_within(
             if let Ok(thumb_bytes) = crate::matrix::media::download_for_forward(
                 client,
                 &thumb_source,
-                None,
+                Wanted::Picture(None),
                 max_bytes.map(|_| 1024 * 1024),
                 limits.rest,
                 limits.idle,
                 budget,
             )
             .await
-                // A server may answer with nothing for a preview: then the message goes without.
+                // (An encrypted one can be whole and empty: the message goes without it, too.)
                 && !thumb_bytes.is_empty()
                 && let Ok(content_type) = thumb_mime.parse::<mime::Mime>()
                 && let Ok(size) = matrix_sdk::ruma::UInt::try_from(thumb_bytes.len())

@@ -945,6 +945,9 @@ fn preview_and_file() -> [(Option<Thumb>, &'static str); 2] {
 /// was shown as "the file is damaged", and kept: the picture stayed so for good.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_picture_that_comes_empty_is_a_failed_download_and_is_not_kept() {
+    use crate::matrix::media::budget::{BROWSER_INFLIGHT_BUDGET_MIB, ByteBudget};
+    use crate::matrix::media::download_for_forward;
+
     let files = Files::default();
     let client = files.serve().await;
     let source = unencrypted("mxc://example.org/pic");
@@ -961,6 +964,19 @@ async fn a_picture_that_comes_empty_is_a_failed_download_and_is_not_kept() {
             let got = get(&client, &source, thumbnail, 100).await;
             assert_eq!(got, Ok(b"picture".to_vec()), "{name}");
             assert_eq!(files.asked(), asked);
+        }
+    }
+
+    // To be sent on, in the terminal and in the browser, whatever its sender says of its size.
+    let source = unencrypted("mxc://example.org/other");
+    files.put("download/other", b"");
+    let budget = ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB);
+    let most = Duration::from_secs(10);
+    for declared in [Some(5), Some(0), None] {
+        for (cap, budget) in [(None, None), (Some(100), Some(&budget))] {
+            let wanted = Wanted::Picture(declared);
+            let got = download_for_forward(&client, &source, wanted, cap, most, IDLE, budget).await;
+            assert_eq!(got, Err(Refused::Failed), "{declared:?}, {cap:?}");
         }
     }
 }
@@ -1044,8 +1060,16 @@ async fn a_file_that_comes_empty_failed_only_if_its_sender_says_that_it_has_cont
         // To be sent on, in the terminal and in the browser.
         let most = Duration::from_secs(10);
         for (cap, budget) in [(None, None), (Some(100), Some(&budget))] {
-            let got =
-                download_for_forward(&client, &source, declared, cap, most, IDLE, budget).await;
+            let got = download_for_forward(
+                &client,
+                &source,
+                Wanted::File(declared),
+                cap,
+                most,
+                IDLE,
+                budget,
+            )
+            .await;
             assert_eq!(got, expected, "to be sent on, {declared:?}, {cap:?}");
         }
         assert_eq!(kept(&client, &source, None).await, None, "{declared:?}");

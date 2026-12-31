@@ -29,7 +29,7 @@ use budget::BROWSER_INFLIGHT_BUDGET_MIB;
 use budget::{NotHad, whole_file};
 use matrix_sdk::Client;
 use matrix_sdk::ruma::events::room::MediaSource;
-use source::{Wanted, get_within};
+use source::get_within;
 use tokio::sync::Semaphore;
 
 use super::MatrixEvent;
@@ -44,6 +44,7 @@ pub(crate) use budget::BUSY_DOWNLOAD;
 pub(super) use budget::ByteBudget;
 pub(crate) use http::Refused;
 pub(crate) use pieces::Checked;
+pub(super) use source::Wanted;
 #[cfg(not(target_family = "wasm"))]
 pub(super) use source::fetch_encrypted;
 
@@ -185,7 +186,7 @@ impl Media {
 pub(super) async fn download_for_forward(
     client: &Client,
     source: &MediaSource,
-    declared_size: Option<u64>,
+    wanted: Wanted,
     max_bytes: Option<u64>,
     timeout: Duration,
     idle: Duration,
@@ -195,15 +196,13 @@ pub(super) async fn download_for_forward(
         // Cap soft pre-reserve when native forwards have no ceiling so a hostile
         // multi-GB `info.size` cannot trigger a huge upfront allocation without
         // Content-Length.
-        let hint = declared_size.map(|size| size.min(files::LARGE_FILE));
-        let wanted = Wanted::File(hint);
+        let wanted = wanted.reserving(files::LARGE_FILE);
         let work = get_within(client, source, None, u64::MAX, wanted, false, idle);
         let got = rt::timeout(timeout, work).await;
         return got.unwrap_or(Err(Refused::Failed));
     };
-    let wanted = Wanted::File(declared_size);
     let download = |limit| get_within(client, source, None, limit, wanted, false, idle);
-    let got = whole_file(budget, declared_size, cap, false, timeout, download).await;
+    let got = whole_file(budget, wanted.declared(), cap, false, timeout, download).await;
     got.map_err(|not| match not {
         NotHad::Refused(refused) => refused,
         NotHad::TookTooLong => Refused::Failed,

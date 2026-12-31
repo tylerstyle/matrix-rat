@@ -244,7 +244,7 @@ async fn native_download_for_forward_is_unbounded_and_counts_real_bytes() {
     let got = download_for_forward(
         &client,
         &src,
-        Some(150_000_000),
+        Wanted::File(Some(150_000_000)),
         None,
         Duration::from_secs(10),
         IDLE,
@@ -260,7 +260,7 @@ async fn native_download_for_forward_is_unbounded_and_counts_real_bytes() {
         download_for_forward(
             &client,
             &src,
-            None,
+            Wanted::File(None),
             Some(files::BIG_FILE),
             Duration::from_secs(10),
             IDLE,

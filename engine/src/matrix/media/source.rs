@@ -94,7 +94,7 @@ fn verified_media_cache_request(
 /// What is asked for, by which one knows whether it can be empty; with the size that its sender
 /// says it has, if he does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Wanted {
+pub(in crate::matrix) enum Wanted {
     /// A picture or a preview of one: it has content, whatever its sender says.
     Picture(Option<u64>),
     /// Any file: it has content if its sender says that it has more than 0 bytes.
@@ -102,9 +102,18 @@ pub(super) enum Wanted {
 }
 
 impl Wanted {
-    fn declared(self) -> Option<u64> {
+    pub(super) fn declared(self) -> Option<u64> {
         let (Self::Picture(declared) | Self::File(declared)) = self;
         declared
+    }
+
+    /// The same, for a download that reserves no more than `most` for what its sender says.
+    pub(super) fn reserving(self, most: u64) -> Self {
+        let less = |declared: Option<u64>| declared.map(|size| size.min(most));
+        match self {
+            Self::Picture(declared) => Self::Picture(less(declared)),
+            Self::File(declared) => Self::File(less(declared)),
+        }
     }
 
     /// Refuses a download of `source` that brought nothing (`size` bytes) where there is
