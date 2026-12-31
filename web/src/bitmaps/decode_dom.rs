@@ -1,8 +1,9 @@
 //! The decoding itself. The first picture is preceded by a tiny one, which shows whether the
-//! browser can make a picture smaller while it decodes it (`probe_resize_support`); that is
-//! remembered for as long as the page lives. A picture that is too large still is drawn smaller on
-//! a canvas. Afterwards the large one is closed and the canvas emptied, on every way out, also when
-//! the work is dropped half way (`Scratch`).
+//! browser can make a picture smaller while it decodes it (`probe_resize_support`). That is
+//! remembered for as long as the page lives; only a yes turns into a no, if a picture comes back in
+//! its full size after all. A picture that is too large still is drawn smaller on a canvas.
+//! Afterwards the large one is closed and the canvas emptied, on every way out, also when the work
+//! is dropped half way (`Scratch`).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -125,8 +126,8 @@ pub(crate) async fn decode_bitmap_keeping_blob(
     Ok((bitmap, kept))
 }
 
-/// [`decode_bitmap`] for a `Blob` the page holds already (a picked `File`): nothing of
-/// it passes through wasm memory, and the browser reads it where it keeps it.
+/// Decodes a `Blob` that the page holds already (a picked `File`): nothing of it passes
+/// through wasm memory, and the browser reads it where it keeps it.
 pub(crate) async fn decode_blob_bitmap(
     blob: &Blob,
     original: (u32, u32),

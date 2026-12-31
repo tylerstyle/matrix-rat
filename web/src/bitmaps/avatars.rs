@@ -1,6 +1,7 @@
-//! Avatars and custom emoji that the page has to make small, as the server gave them large or
-//! moving. They wait in a queue of their own and are done one at a time. The queue takes only so
-//! many, and only so many bytes: of what does not fit the engine is told to try it again later.
+//! Avatars and custom emoji that the page has to make small, as the server gave them moving, or
+//! large (in pixels, or as a file). They wait in a queue of their own and are done one at a time.
+//! The queue takes only so many, and only so many bytes: of what does not fit the engine is told to
+//! try it again later.
 
 use std::collections::VecDeque;
 use std::future::Future;

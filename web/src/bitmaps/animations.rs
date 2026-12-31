@@ -1,7 +1,8 @@
 //! Moving pictures. They are played by an `<img>` of the page, which needs the file as it came: the
 //! page keeps the files of some of them, up to a number and to so many bytes
 //! ([`anim_cache_limits`]). When a new one needs the room, the one that was used longest ago goes,
-//! but none that plays at the moment. If these need it all, the new one is not kept.
+//! but none that plays at the moment. If these need it all, the new one is not kept. Only when the
+//! limits themselves get smaller, one that plays may have to go.
 
 #[cfg(any(target_family = "wasm", test))]
 use std::cell::Cell;
