@@ -615,6 +615,7 @@ impl Timelines {
     ) {
         let (ctl_tx, ctl_rx) = unbounded_channel();
         self.forward_ctl = Some(ctl_tx);
+        let reason = self.outbox.reason_in(room.room_id());
         self.forwarder = Some(rt::spawn(forward(
             room,
             timeline,
@@ -631,6 +632,7 @@ impl Timelines {
             self.bridge_fetcher.clone(),
             self.left.clone(),
             self.ended_polls.subscribe(),
+            reason,
             ctl_rx,
         )));
     }

@@ -419,15 +419,19 @@ impl Rules {
         rooms.map(|(id, _)| id.clone()).collect()
     }
 
+    /// What [`Self::waits_for`] says of all rooms, without those of which there is nothing to say.
+    pub(super) fn reasons(&self, now: Instant, fenced: bool) -> BTreeMap<OwnedRoomId, Why> {
+        let rooms = self.rooms.keys();
+        rooms
+            .filter_map(|room| Some((room.clone(), self.waits_for(room, now, fenced)?)))
+            .collect()
+    }
+
     /// What to tell the user of a message that waits in `room` at `now`. `None` as well while the
     /// app is paused, the store is fenced or the session is over.
     ///
     /// The order is another than that of the holds. Without a connection it is no use to know that a
     /// message is tried again in ten seconds.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "nobody tells the user of it yet")
-    )]
     pub(super) fn waits_for(&self, room: &RoomId, now: Instant, fenced: bool) -> Option<Why> {
         let room = self.rooms.get(room)?;
         if self.session.held_with_all(fenced).is_some() || room.on.is_some() {

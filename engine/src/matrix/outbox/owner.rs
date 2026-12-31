@@ -33,6 +33,7 @@ use tokio::sync::{oneshot, watch};
 
 use super::gate::{Gate, Opened, Shut};
 use super::looks::{self, AsksForPeople};
+use super::reasons::{Reasons, tell_of_the_rooms};
 use super::rules::Rules;
 use super::rules::session::Session;
 use super::{Input, Question};
@@ -70,6 +71,8 @@ pub(super) struct Owner<People, Lists> {
     pub(super) fence: watch::Receiver<bool>,
     /// What is known of the session, for whoever sends something past the queues.
     pub(super) session: watch::Sender<Session>,
+    /// Why something waits in the rooms, for whoever shows them.
+    pub(super) reasons: watch::Sender<Reasons>,
     pub(super) timer: Timer,
     pub(super) clock: Clock,
     pub(super) patience: Duration,
@@ -293,6 +296,7 @@ where
         // Before anybody is asked by one of its numbers: if the owner breaks down after that, the next
         // one must know them.
         tell_of_the_session(&self.owner.session, &self.rules);
+        tell_of_the_rooms(&self.owner.reasons, &self.rules, now, self.fenced);
         if let Some(waits) = self.waits.take() {
             let _ = waits.send(());
         }

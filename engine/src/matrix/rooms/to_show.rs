@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use super::as_written;
 use crate::matrix::safety::IgnoredSet;
 
+/// `queue_waits`: the user is told that nothing goes out of the room's send queue now.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_messages(
     room: &Room,
@@ -29,6 +30,7 @@ pub(super) async fn prepare_messages(
     dedup: &mut crate::matrix::convert::EventDedup,
     reuse: &mut crate::matrix::convert::Reuse,
     requests: &mut crate::matrix::asked::Requests,
+    queue_waits: bool,
 ) -> Vec<crate::model::Message> {
     // The set is taken out of the channel first: holding the borrow over a conversion of
     // the whole room would hold the channel's lock, and a change of the list would wait.
@@ -36,7 +38,7 @@ pub(super) async fn prepare_messages(
     let mut messages = reuse.convert(items, own, &ignored);
     crate::matrix::bridge::clear_known_bridge_shields(room, &mut messages, items, bridge, bridges)
         .await;
-    mark_held(&mut messages);
+    mark_held(&mut messages, queue_waits);
     let own_name = crate::matrix::people::room_own_display_name(room, own_room_names).await;
     crate::matrix::convert::apply_own_display_name(&mut messages, own_name.as_deref());
     readers
@@ -50,19 +52,21 @@ pub(super) async fn prepare_messages(
     messages
 }
 
-/// Marks our messages still on their way as held up when something in the room could
-/// not be sent: a failure blocks the room's send queue (one the server refused) or
-/// stops it (one taken as passing), so nothing after it goes out until it is tried
-/// again or discarded. Done on the whole list after [`Reuse`](crate::matrix::convert::Reuse):
-/// whether a message is held depends on other items, and a message `Reuse` hands back
-/// unchanged must still follow them. Only what is loaded is seen.
+/// Marks our messages still on their way as held up, if nothing goes out of the room's send queue
+/// (`queue_waits`: there is no connection, or something in another conversation of the room was
+/// refused) or something here could not be sent. Such a failure blocks the queue (one the server
+/// refused) or stops it (one taken as passing), so nothing after it goes out until it is tried again
+/// or discarded. The queue says so itself, but a moment after the failure is shown.
 ///
-/// The same goes for our changes to messages: those on their way wait only if something failed.
-pub(super) fn mark_held(messages: &mut [crate::model::Message]) {
-    let blocked = messages.iter().any(crate::model::Message::failed_any);
+/// Done on the whole list after [`Reuse`](crate::matrix::convert::Reuse): whether a message is held
+/// depends on other items, and a message `Reuse` hands back unchanged must still follow them.
+///
+/// The same goes for our changes to messages. One that is only on its way is not said to wait.
+pub(super) fn mark_held(messages: &mut [crate::model::Message], queue_waits: bool) {
+    let waits = queue_waits || messages.iter().any(crate::model::Message::failed_any);
     for message in messages {
-        message.held = blocked && message.own && message.state == crate::model::SendState::Sending;
-        if !blocked {
+        message.held = waits && message.own && message.state == crate::model::SendState::Sending;
+        if !waits {
             message.waits = crate::model::ChangesWaiting::default();
         }
     }

@@ -14,6 +14,7 @@ use super::gate::Gate;
 use super::handle::{Keeper, Manner, Outbox, Shared};
 use super::looks::People;
 use super::owner::{Told, tell_of_the_session};
+use super::reasons::{Reasons, tell_of_the_rooms};
 use super::rules::Rules;
 use super::rules::session::Session;
 use crate::matrix::{MatrixEventRx, MatrixEventTx, matrix_event_channel};
@@ -27,9 +28,19 @@ impl Keeper {
         pauses: &'static [Duration],
         events: MatrixEventTx,
     ) -> Self {
+        Self::with_patience(people, Duration::ZERO, pauses, events).await
+    }
+
+    /// The same, but in an outage it waits as long as `patience` before it tries all the same.
+    pub(in crate::matrix) async fn with_patience(
+        people: People,
+        patience: Duration,
+        pauses: &'static [Duration],
+        events: MatrixEventTx,
+    ) -> Self {
         let client = people.client.clone();
         let fence = watch::channel(false).1;
-        let manner = Manner::new(Duration::ZERO, pauses);
+        let manner = Manner::new(patience, pauses);
         let mut keeper = Self::new(client.clone(), fence, events, manner).await;
         // Before the owner begins, so that it hears of them first. The sync's answer ends an outage,
         // and whoever was asked for in the outage would be asked for once more.
@@ -75,6 +86,8 @@ pub(in crate::matrix) struct ByHand {
 struct Known {
     rules: Mutex<Rules>,
     session: watch::Sender<Session>,
+    reasons: watch::Sender<Reasons>,
+    fence: watch::Receiver<bool>,
     /// The computer slept, and it has not noticed yet.
     has_slept: AtomicBool,
     /// It comes to nothing any more.
@@ -86,8 +99,10 @@ struct Known {
 impl Known {
     fn hears(&self, input: Input) {
         let mut rules = self.rules.lock().unwrap();
-        rules.hear(input, Instant::now());
+        let now = Instant::now();
+        rules.hear(input, now);
         tell_of_the_session(&self.session, &rules);
+        tell_of_the_rooms(&self.reasons, &rules, now, *self.fence.borrow());
     }
 
     /// What [`Outbox::catches_up`] says.
@@ -112,11 +127,14 @@ impl ByHand {
         let gate = Arc::new(Gate::of_nobody(fence.subscribe()));
         let rules = Rules::new(Instant::now(), patience, &[]);
         let (session, sees) = watch::channel(rules.session().clone());
+        let (reasons, hears) = watch::channel(Reasons::default());
         let (tells, told) = unbounded_channel();
         let (events_tx, events) = matrix_event_channel();
         let known = Arc::new(Known {
             rules: Mutex::new(rules),
             session,
+            reasons,
+            fence: fence.subscribe(),
             has_slept: AtomicBool::new(false),
             is_stuck: AtomicBool::new(false),
             breaks: AtomicBool::new(false),
@@ -125,6 +143,7 @@ impl ByHand {
         let shared = Shared {
             gate: gate.clone(),
             session: sees,
+            reasons: hears,
             owner: Some((tells, events_tx)),
             by_hand: Some(Arc::new(move || catches_up.catches_up())),
         };

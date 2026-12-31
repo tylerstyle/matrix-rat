@@ -211,11 +211,10 @@ pub struct Message {
     /// Reactions of ours to it could not be sent (those are marked in `reactions`): why the first
     /// of them, in a few words.
     pub reaction_error: Option<String>,
-    /// Changes of ours to it that wait behind something in the room that could not be sent (see
+    /// Changes of ours to it that wait in the room's send queue, from which nothing goes out now (see
     /// `prepare_messages`).
     pub waits: ChangesWaiting,
-    /// A message of ours on its way, held up behind a change that could not be sent
-    /// in the same room (see `prepare_messages`).
+    /// A message of ours that waits there, too.
     pub held: bool,
     /// A doubt about who really sent this (encrypted rooms only).
     pub shield: Option<Shield>,

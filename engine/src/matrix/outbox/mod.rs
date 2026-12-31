@@ -61,6 +61,7 @@
 //!   nothing, so that every order of events can be tried in a test.
 //! - [`owner`]: the task that hears what happens, asks the rules, and does what they say. What there
 //!   is when it breaks down stands there, too.
+//! - [`reasons`]: why something waits in a room, for whoever shows the room to the user.
 //! - [`gate`]: the switches themselves, and how all of them go off at once.
 //! - [`looks`]: how it is looked up what waits, and who the people are.
 //!
@@ -79,6 +80,7 @@ mod gate;
 mod handle;
 mod looks;
 mod owner;
+mod reasons;
 mod rules;
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(super) mod sdk_tests;
@@ -93,6 +95,7 @@ mod worker_tests;
 pub(super) use gate::Shut;
 pub(super) use handle::{BROKEN, Keeper, Manner, Outbox, is_up_to_date};
 pub(super) use looks::People;
+pub(super) use reasons::ReasonHere;
 pub(super) use rules::PAUSES;
 pub(super) use seen::SyncSeen;
 #[cfg(all(test, not(target_family = "wasm")))]
