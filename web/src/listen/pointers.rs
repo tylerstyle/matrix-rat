@@ -1,6 +1,7 @@
 //! Mouse, pen and fingers on the grid: clicks, drags, the wheel, taps, long presses, swipes and two
 //! fingers that make the text larger. One of them at a time: while one is down, the others wait. How
-//! a finger's way becomes a gesture is in `crate::pointer`.
+//! a finger's way becomes a gesture is in `crate::pointer`, and what a key of the key bar does that
+//! is held in `crate::bar_hold`.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -13,6 +14,7 @@ use matrix_rat_engine::engine::{
 use web_sys::{Document, Element, Event, PointerEvent, WheelEvent, Window};
 
 use super::fingers;
+use crate::bar_hold::{self, BarHold, HeldBy, WhenHeld};
 use crate::dom;
 use crate::field::GestureFocus;
 use crate::listener::{NotAdded, on, on_active, with};
@@ -31,10 +33,11 @@ struct Press {
     moved: bool,
 }
 
-/// A mouse press held on `Ctrl` or `Alt` on the key bar: short release taps `Off <-> Latched`
-/// (or releases `Locked`); holding >= `KEYBAR_LONG_PRESS_MS` locks the modifier across keys.
+/// A mouse press on a key of the key bar that it may hold. An arrow has made its first step, and
+/// goes on ([`BarHold`]). `Ctrl` and `Alt` wait: short release taps `Off <-> Latched` (or releases
+/// `Locked`); holding >= `KEYBAR_LONG_PRESS_MS` locks the modifier across keys.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct BarHold {
+struct BarPress {
     pointer: i32,
     key: BarKey,
     generation: u64,
@@ -47,9 +50,9 @@ pub(super) struct Pointers {
     term: Element,
     /// The press being dragged; other pointers (and touch) wait until it ends.
     held: Cell<Option<Press>>,
-    /// The active mouse press on `Ctrl`/`Alt` on the key bar.
-    bar_hold: Cell<Option<BarHold>>,
-    bar_hold_gen: Cell<u64>,
+    /// The active mouse press on `Ctrl`, `Alt` or an arrow of the key bar.
+    bar_press: Cell<Option<BarPress>>,
+    bar_press_gen: Cell<u64>,
     /// The active touch gesture; other pointers (and mouse) wait until it ends.
     pub(super) touch: RefCell<TouchGesture>,
     /// What the finger of that gesture came down on, if that is known: something else may be there
@@ -70,8 +73,8 @@ pub(super) fn install(
         shell: shell.clone(),
         term: term.clone(),
         held: Cell::new(None),
-        bar_hold: Cell::new(None),
-        bar_hold_gen: Cell::new(0),
+        bar_press: Cell::new(None),
+        bar_press_gen: Cell::new(0),
         touch: RefCell::new(TouchGesture::default()),
         touched: RefCell::new(None),
         pinch: RefCell::new(PinchZoom::default()),
@@ -175,63 +178,18 @@ fn touch_for(shell: &Shell, cell: (u16, u16), touched: Option<&Touched>) -> Touc
     TouchFor::new(touched, key, send)
 }
 
-/// Delivers the engine input events produced by a touch gesture that began on `touched`.
-fn emit_touch(
-    shell: &Rc<Shell>,
-    effect: TouchEffect,
-    touched: &RefCell<Option<Touched>>,
-    time_ms: f64,
-) {
-    match effect {
-        TouchEffect::Tap { cell } => {
-            let touched = touched.borrow().clone();
-            match touch_for(shell, cell, touched.as_ref()) {
-                TouchFor::Key(key) => shell.press_bar_key(key),
-                TouchFor::Send => shell.press_composer_send(),
-                TouchFor::Nothing => {}
-                TouchFor::App => {
-                    let focus = tap_focus(shell, cell, touched.as_ref());
-                    let [down, up] = touch_click(MouseButton::Left, cell, touched);
-                    shell.run_gesture(down, focus);
-                    shell.run(up);
-                }
-            }
-        }
-        TouchEffect::LongPress { cell } => {
-            let touched = touched.borrow().clone();
-            match touch_for(shell, cell, touched.as_ref()) {
-                TouchFor::Key(key @ (BarKey::Ctrl | BarKey::Alt)) => shell.long_press_bar_key(key),
-                TouchFor::Key(_) | TouchFor::Send | TouchFor::Nothing => {}
-                TouchFor::App => {
-                    let [down, up] = touch_click(MouseButton::Right, cell, touched);
-                    shell.run(down);
-                    shell.run(up);
-                }
-            }
-        }
-        TouchEffect::Swipe { lines, cell } => {
-            shell.run(Work::Input(InputEvent::Scroll {
-                column: cell.0,
-                row: cell.1,
-                lines,
-            }));
-        }
-        TouchEffect::GlideStart {
-            velocity_px_per_ms,
-            cell,
-        } => {
-            shell.start_glide(velocity_px_per_ms, cell, time_ms);
-        }
-    }
-}
-
 pub(super) fn is_touch(event: &PointerEvent) -> bool {
     event.pointer_type() == "touch"
 }
 
-/// Where on the page it is, in CSS pixels.
+/// Where on the page it is, in CSS pixels. The browser says it to a fraction of one, which web-sys
+/// leaves out: a finger in the topmost part of a row would count for the row above.
 fn position(event: &web_sys::MouseEvent) -> (f64, f64) {
-    (event.client_x().into(), event.client_y().into())
+    let exact = |name| fingers::number(event, name).filter(|at| at.is_finite());
+    (
+        exact("clientX").unwrap_or_else(|| event.client_x().into()),
+        exact("clientY").unwrap_or_else(|| event.client_y().into()),
+    )
 }
 
 /// Refreshes `#term`'s hover cursor class for a non-touch pointer event's cell.
@@ -258,10 +216,10 @@ impl Pointers {
     }
 
     /// The press on the key bar, if `event` is its pointer's.
-    fn bar_held(&self, event: &PointerEvent) -> Option<BarHold> {
-        self.bar_hold
+    fn bar_pressed(&self, event: &PointerEvent) -> Option<BarPress> {
+        self.bar_press
             .get()
-            .filter(|hold| hold.pointer == event.pointer_id())
+            .filter(|press| press.pointer == event.pointer_id())
     }
 
     /// The cell under the pointer, `None` beside the grid.
@@ -300,8 +258,8 @@ impl Pointers {
             self.cancel_finger(event.pointer_id());
             return;
         }
-        if self.bar_held(event).is_some() {
-            self.bar_hold.set(None);
+        if self.bar_pressed(event).is_some() {
+            self.bar_press.set(None);
         }
         if self.pressed(event).is_some() {
             self.held.set(None);
@@ -316,7 +274,7 @@ impl Pointers {
         self.shell.cancel_glide();
         self.held.set(None);
         self.shell.set_pointer_held(false);
-        self.bar_hold.set(None);
+        self.bar_press.set(None);
         self.touch.borrow_mut().clear();
         self.touched.take();
         self.pinch.borrow_mut().clear();
@@ -340,18 +298,18 @@ impl Pointers {
         } else {
             pointer::LONG_PRESS_MS
         };
-        self.after(delay_ms, move |this| {
+        self.after(Duration::from_millis(delay_ms), move |this| {
             let effect = this.touch.borrow_mut().long_press(pointer, generation);
             if let Some(effect) = effect {
-                emit_touch(&this.shell, effect, &this.touched, 0.0);
+                this.emit_touch(effect, 0.0);
             }
         });
     }
 
-    /// Does `act` in `delay_ms`, unless the app is stopped by then.
-    fn after(self: &Rc<Self>, delay_ms: u64, act: impl FnOnce(&Self) + 'static) {
+    /// Does `act` in `delay`, unless the app is stopped by then.
+    fn after(self: &Rc<Self>, delay: Duration, act: impl FnOnce(&Rc<Self>) + 'static) {
         let weak = Rc::downgrade(self);
-        let deadline = Instant::now() + Duration::from_millis(delay_ms);
+        let deadline = Instant::now() + delay;
         wasm_bindgen_futures::spawn_local(async move {
             sleep_until(deadline).await;
             if let Some(this) = weak.upgrade()
@@ -360,6 +318,123 @@ impl Pointers {
                 act(&this);
             }
         });
+    }
+
+    /// Delivers the engine input events produced by the touch gesture that began on
+    /// [`Self::touched`].
+    fn emit_touch(self: &Rc<Self>, effect: TouchEffect, time_ms: f64) {
+        let shell = &self.shell;
+        match effect {
+            TouchEffect::Tap { cell } => {
+                let touched = self.touched.borrow().clone();
+                match touch_for(shell, cell, touched.as_ref()) {
+                    TouchFor::Key(key) => shell.press_bar_key(key),
+                    TouchFor::Send => shell.press_composer_send(),
+                    TouchFor::Nothing => {}
+                    TouchFor::App => {
+                        let focus = tap_focus(shell, cell, touched.as_ref());
+                        let [down, up] = touch_click(MouseButton::Left, cell, touched);
+                        shell.run_gesture(down, focus);
+                        shell.run(up);
+                    }
+                }
+            }
+            TouchEffect::LongPress { cell } => {
+                let touched = self.touched.borrow().clone();
+                match touch_for(shell, cell, touched.as_ref()) {
+                    TouchFor::Key(key) => self.hold_with_finger(key),
+                    TouchFor::Send | TouchFor::Nothing => {}
+                    TouchFor::App => {
+                        let [down, up] = touch_click(MouseButton::Right, cell, touched);
+                        shell.run(down);
+                        shell.run(up);
+                    }
+                }
+            }
+            TouchEffect::Swipe { lines, cell } => {
+                shell.run(Work::Input(InputEvent::Scroll {
+                    column: cell.0,
+                    row: cell.1,
+                    lines,
+                }));
+            }
+            TouchEffect::GlideStart {
+                velocity_px_per_ms,
+                cell,
+            } => {
+                shell.start_glide(velocity_px_per_ms, cell, time_ms);
+            }
+        }
+    }
+
+    /// The finger of a long press is on `key` of the key bar.
+    fn hold_with_finger(self: &Rc<Self>, key: BarKey) {
+        if bar_hold::when_held(key) == WhenHeld::Locks {
+            self.shell.long_press_bar_key(key);
+            return;
+        }
+        let Some((number, from)) = self.touch.borrow().long_pressed() else {
+            return;
+        };
+        let (by, now) = (HeldBy::Finger(number), Instant::now());
+        let hold = BarHold::new(by, key, from, now);
+        self.shell.bar_hold.set(Some(hold));
+        if let Some(wait) = hold.next_step(now) {
+            self.shell.press_bar_key(key);
+            self.go_on(by, wait);
+        }
+    }
+
+    /// The arrow that `by` holds makes its next step in `wait`, and goes on from there.
+    fn go_on(self: &Rc<Self>, by: HeldBy, wait: Duration) {
+        self.after(wait, move |this| {
+            let Some(hold) = this.bar_hold(by) else {
+                return;
+            };
+            let next = hold.next_step(Instant::now());
+            let Some(wait) = next.filter(|_| this.is_on_its_key(&hold)) else {
+                this.shell.bar_hold.set(None);
+                return;
+            };
+            this.shell.repeat_bar_key(hold.key);
+            this.go_on(by, wait);
+        });
+    }
+
+    /// The key of the key bar that `by` holds, as long as it does. (With the finger it ends in all
+    /// the ways a touch does, and with the session.)
+    fn bar_hold(&self, by: HeldBy) -> Option<BarHold> {
+        let is_down = match by {
+            HeldBy::Finger(number) => {
+                let touch = self.touch.borrow().long_pressed();
+                touch.is_some_and(|(this, _)| this == number)
+            }
+            HeldBy::Mouse(number) => {
+                let press = self.bar_press.get();
+                press.is_some_and(|press| press.generation == number)
+            }
+        };
+        self.shell
+            .bar_hold
+            .get()
+            .filter(|hold| is_down && hold.by == by)
+    }
+
+    /// The same for the finger `pointer`.
+    fn held_by_finger(&self, pointer: i32) -> Option<BarHold> {
+        let touch = self.touch.borrow();
+        let (number, _) = touch.long_pressed().filter(|_| touch.tracks(pointer))?;
+        self.bar_hold(HeldBy::Finger(number))
+    }
+
+    fn is_on_its_key(&self, hold: &BarHold) -> bool {
+        let Some(grid) = self.shell.grid(&self.term) else {
+            return false;
+        };
+        hold.is_on_its_key(|(x, y)| {
+            let (column, row) = grid.cell_at(x, y)?;
+            self.shell.key_bar_hit(column, row)
+        })
     }
 
     fn down(self: &Rc<Self>, event: &PointerEvent) {
@@ -372,8 +447,8 @@ impl Pointers {
         shell.observe_pointer_type(&event.pointer_type());
         if is_touch(event) {
             shell.reset_hover_cursor();
-            // One pointer at a time: ignore touch while a mouse drag or bar hold is active.
-            if self.held.get().is_none() && self.bar_hold.get().is_none() {
+            // One pointer at a time: ignore touch while a mouse drag or bar press is active.
+            if self.held.get().is_none() && self.bar_press.get().is_none() {
                 self.finger_down(event);
             }
         } else {
@@ -403,7 +478,9 @@ impl Pointers {
         let viewer = shell.viewer_interactive();
         let pinch_start = if viewer {
             self.pinch.borrow_mut().clear();
-            shell.viewer_pointer_down(pointer, x, y)
+            let cell = self.cell_at(event);
+            let key = cell.and_then(|(column, row)| shell.key_bar_hit(column, row));
+            shell.viewer_pointer_down(pointer, (x, y), event.is_primary(), key.is_some())
         } else {
             self.pinch.borrow_mut().down(pointer, x, y, false)
         };
@@ -455,9 +532,9 @@ impl Pointers {
             || self.pinch.borrow().blocks_single_touch()
             || shell.viewer_blocks_single_touch()
             || self
-                .bar_hold
+                .bar_press
                 .get()
-                .is_some_and(|h| h.pointer != event.pointer_id())
+                .is_some_and(|press| press.pointer != event.pointer_id())
             || self
                 .held
                 .get()
@@ -474,12 +551,20 @@ impl Pointers {
         if button == MouseButton::Left
             && let Some(key) = shell.key_bar_hit(cell.0, cell.1)
         {
-            if matches!(key, BarKey::Ctrl | BarKey::Alt) {
-                self.keep(event);
-                self.hold_bar_key(event.pointer_id(), key);
-            } else {
-                event.prevent_default();
-                shell.press_bar_key(key);
+            match bar_hold::when_held(key) {
+                WhenHeld::Locks => {
+                    self.keep(event);
+                    self.hold_modifier(event, key);
+                }
+                WhenHeld::GoesOn => {
+                    self.keep(event);
+                    shell.press_bar_key(key);
+                    self.hold_arrow(event, key);
+                }
+                WhenHeld::CountsOnce => {
+                    event.prevent_default();
+                    shell.press_bar_key(key);
+                }
             }
             return;
         }
@@ -506,22 +591,37 @@ impl Pointers {
         shell.run_gesture(mouse(MouseEventKind::Down(button), cell, event), gesture);
     }
 
-    /// `Ctrl` or `Alt` on the key bar: held long enough, it stays down for the keys after it.
-    fn hold_bar_key(self: &Rc<Self>, pointer: i32, key: BarKey) {
-        let generation = self.bar_hold_gen.get().wrapping_add(1);
-        self.bar_hold_gen.set(generation);
-        let hold = BarHold {
-            pointer,
+    /// The mouse went down on `key` of the key bar, and may hold it.
+    fn press_bar(&self, event: &PointerEvent, key: BarKey) -> BarPress {
+        let generation = self.bar_press_gen.get().wrapping_add(1);
+        self.bar_press_gen.set(generation);
+        let press = BarPress {
+            pointer: event.pointer_id(),
             key,
             generation,
         };
-        self.bar_hold.set(Some(hold));
-        self.after(pointer::KEYBAR_LONG_PRESS_MS, move |this| {
-            if this.bar_hold.get() == Some(hold) {
-                this.bar_hold.set(None);
+        self.bar_press.set(Some(press));
+        press
+    }
+
+    /// `Ctrl` or `Alt` on the key bar: held long enough, it stays down for the keys after it.
+    fn hold_modifier(self: &Rc<Self>, event: &PointerEvent, key: BarKey) {
+        let press = self.press_bar(event, key);
+        let long = Duration::from_millis(pointer::KEYBAR_LONG_PRESS_MS);
+        self.after(long, move |this| {
+            if this.bar_press.get() == Some(press) {
+                this.bar_press.set(None);
                 this.shell.long_press_bar_key(key);
             }
         });
+    }
+
+    /// An arrow of the key bar, which the mouse has pressed: held long enough, it goes on.
+    fn hold_arrow(self: &Rc<Self>, event: &PointerEvent, key: BarKey) {
+        let by = HeldBy::Mouse(self.press_bar(event, key).generation);
+        let hold = BarHold::new(by, key, position(event), Instant::now());
+        self.shell.bar_hold.set(Some(hold));
+        self.go_on(by, Duration::from_millis(pointer::LONG_PRESS_MS));
     }
 
     fn moved(self: &Rc<Self>, event: &PointerEvent) {
@@ -532,13 +632,13 @@ impl Pointers {
             self.finger_moved(event);
             return;
         }
-        if let Some(hold) = self.bar_held(event) {
+        if let Some(press) = self.bar_pressed(event) {
             let on_key = self
                 .cell_at(event)
                 .and_then(|cell| self.shell.key_bar_hit(cell.0, cell.1))
-                == Some(hold.key);
+                == Some(press.key);
             if !on_key {
-                self.bar_hold.set(None);
+                self.bar_press.set(None);
             }
             return;
         }
@@ -564,7 +664,7 @@ impl Pointers {
             .run(mouse(MouseEventKind::Drag(press.button), cell, event));
     }
 
-    fn finger_moved(&self, event: &PointerEvent) {
+    fn finger_moved(self: &Rc<Self>, event: &PointerEvent) {
         let shell = &self.shell;
         let pointer = event.pointer_id();
         let (x, y) = position(event);
@@ -594,6 +694,13 @@ impl Pointers {
                 return;
             }
         }
+        if let Some(mut hold) = self.held_by_finger(pointer) {
+            // Off its key it lets go, also where it comes back.
+            hold.at = (x, y);
+            let on_it = self.is_on_its_key(&hold);
+            shell.bar_hold.set(on_it.then_some(hold));
+            return;
+        }
         let Some(grid) = shell.grid(&self.term) else {
             return;
         };
@@ -602,7 +709,7 @@ impl Pointers {
             .borrow_mut()
             .move_to(pointer, x, y, time_ms, &grid);
         if let Some(effect) = effect {
-            emit_touch(shell, effect, &self.touched, time_ms);
+            self.emit_touch(effect, time_ms);
         }
     }
 
@@ -612,10 +719,12 @@ impl Pointers {
             self.finger_up(event);
             return;
         }
-        if let Some(hold) = self.bar_held(event) {
-            self.bar_hold.set(None);
-            if !shell.stopped() {
-                shell.press_bar_key(hold.key);
+        if let Some(press) = self.bar_pressed(event) {
+            self.bar_press.set(None);
+            // (An arrow counted as it was pressed.)
+            let waits = bar_hold::when_held(press.key) == WhenHeld::Locks;
+            if waits && !shell.stopped() {
+                shell.press_bar_key(press.key);
             }
             return;
         }
@@ -636,12 +745,16 @@ impl Pointers {
         refresh_hover_cursor(shell, event);
     }
 
-    fn finger_up(&self, event: &PointerEvent) {
+    fn finger_up(self: &Rc<Self>, event: &PointerEvent) {
         let shell = &self.shell;
         let pointer = event.pointer_id();
         let (x, y) = position(event);
         let time_ms = event.time_stamp();
         self.pinch.borrow_mut().up(pointer);
+        let held = self.held_by_finger(pointer);
+        if held.is_some() {
+            shell.bar_hold.set(None);
+        }
         let viewer_up = shell.viewer_pointer_up(pointer, x, y);
         let effect = if viewer_up.suppress_tap {
             self.touch.borrow_mut().cancel(pointer);
@@ -658,7 +771,13 @@ impl Pointers {
                 older,
             ))));
         } else if let Some(effect) = effect {
-            emit_touch(shell, effect, &self.touched, time_ms);
+            self.emit_touch(effect, time_ms);
+        } else if let Some(mut hold) = held {
+            hold.at = (x, y);
+            let once = bar_hold::when_held(hold.key) == WhenHeld::CountsOnce;
+            if once && self.is_on_its_key(&hold) {
+                shell.press_bar_key(hold.key);
+            }
         }
     }
 

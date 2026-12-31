@@ -1504,3 +1504,47 @@ fn what_to_do_after_a_notice_can_be_read_in_a_narrow_viewer() {
         assert_eq!(App::viewer_notice(notice, 80), notice);
     }
 }
+
+/// The middle of a phone's viewer has some thirty columns, and a name that a camera gave takes most
+/// of them. The name stands in the title, too; the reason stands nowhere else.
+#[test]
+fn why_a_picture_is_not_there_can_be_read_whole_in_a_narrow_viewer() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    // (Two of them: what leads from one to the other takes columns as well.)
+    let one = picture("p1", named_image("mxc://example.org/p1", "one.png"));
+    let long = named_image("mxc://example.org/p2", "IMG_20261224_181502.jpg");
+    let key = long.key.clone();
+    for reason in [
+        "could not be loaded",
+        "could not be prepared",
+        "not a picture this app can read",
+        "larger than its sender declared (12.5 MB)",
+    ] {
+        let messages = vec![one.clone(), picture("p2", long.clone())];
+        let (mut app, _terminal, _commands) = app_with(Graphics::halfblocks(), messages);
+        assert!(app.open_image(1));
+        app.on_matrix(MatrixEvent::Image {
+            key: key.clone(),
+            full: true,
+            result: Err(reason.to_owned()),
+        });
+        for columns in 31..=90 {
+            let mut terminal = Terminal::new(TestBackend::new(columns, 24)).unwrap();
+            frame(&mut app, &mut terminal);
+            let shown = screen(&terminal);
+            // The words of the middle, without the border and the marks at the sides.
+            let middle: Vec<&str> = shown
+                .lines()
+                .skip(1)
+                .take(22)
+                .flat_map(str::split_whitespace)
+                .map(|word| word.trim_matches(['"', '│', '‹', '›']))
+                .filter(|word| !word.is_empty())
+                .collect();
+            let middle = middle.join(" ");
+            assert!(middle.contains(reason), "{columns} columns: {shown}");
+        }
+    }
+}

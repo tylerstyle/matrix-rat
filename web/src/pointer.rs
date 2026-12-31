@@ -27,6 +27,10 @@ pub const WHEEL_GAIN: f64 = 1.0;
 /// Idle pause (`ms`) after which [`WheelScroll`] resets any leftover fractional pixel
 /// remainder so the next scroll gesture starts cleanly.
 pub const WHEEL_PAUSE_MS: f64 = 250.0;
+/// How far above or left of a cell a point still counts as in it, in CSS pixels. What is measured of
+/// the grid is a little off in its last digits, times the number of rows, and on a phone a finger is
+/// often exactly on a border: both lie on whole pixels of its finer screen.
+const BORDER_PX: f64 = 0.01;
 /// Rounding tolerance when turning accumulated fractional lines into whole steps so exact
 /// multiples like `-100/18 - 8/18` do not fall short of `1.0` due to binary float rounding.
 const FLOAT_EPS: f64 = 1e-9;
@@ -100,8 +104,8 @@ impl Grid {
             return None;
         }
         Some((
-            ((x - self.left) / self.cell_width).floor(),
-            ((y - self.top) / self.cell_height).floor(),
+            ((x - self.left + BORDER_PX) / self.cell_width).floor(),
+            ((y - self.top + BORDER_PX) / self.cell_height).floor(),
         ))
     }
 }
@@ -268,8 +272,9 @@ impl TouchFor {
 enum TouchPhase {
     /// Finger down and still within [`MOVE_TOLERANCE_PX`] of start.
     Pending { generation: u64 },
-    /// Long press already fired: ignore further movement and the final lift.
-    LongPressed,
+    /// Long press already fired: ignore further movement and the final lift. (A key of the key
+    /// bar has its own rules for both: `crate::bar_hold`.)
+    LongPressed { generation: u64 },
     /// Moved at least [`MOVE_TOLERANCE_PX`]: vertical swipe scrolling, one step per cell
     /// height moved, with release-velocity tracking for inertia.
     Swiping { remainder_y: f64 },
@@ -365,6 +370,16 @@ impl TouchGesture {
         self.active.map(|active| active.pointer)
     }
 
+    /// The touch that is down for longer than a tap, as [`Self::down`] numbered it, and where it
+    /// came down. None once it has lifted, or whatever else has ended it.
+    pub fn long_pressed(&self) -> Option<(u64, (f64, f64))> {
+        let active = self.active?;
+        let TouchPhase::LongPressed { generation } = active.phase else {
+            return None;
+        };
+        Some((generation, (active.start_x, active.start_y)))
+    }
+
     /// Clears any orphaned touch if a new primary touch pointer starts (`isPrimary: true`).
     pub fn reset_for_primary(&mut self, pointer: i32) {
         if self.active.is_some_and(|active| active.pointer != pointer) {
@@ -407,14 +422,14 @@ impl TouchGesture {
         }
         match active.phase {
             TouchPhase::Pending { generation: g } if g == generation => {
-                active.phase = TouchPhase::LongPressed;
+                active.phase = TouchPhase::LongPressed { generation };
                 Some(TouchEffect::LongPress {
                     cell: active.start_cell,
                 })
             }
-            TouchPhase::Pending { .. } | TouchPhase::LongPressed | TouchPhase::Swiping { .. } => {
-                None
-            }
+            TouchPhase::Pending { .. }
+            | TouchPhase::LongPressed { .. }
+            | TouchPhase::Swiping { .. } => None,
         }
     }
 
@@ -438,7 +453,7 @@ impl TouchGesture {
             return None;
         }
         let (dy, mut remainder_y) = match active.phase {
-            TouchPhase::LongPressed => return None,
+            TouchPhase::LongPressed { .. } => return None,
             TouchPhase::Pending { .. } => {
                 let dx = x - active.start_x;
                 let dy_start = y - active.start_y;
@@ -510,7 +525,7 @@ impl TouchGesture {
             TouchPhase::Pending { .. } => Some(TouchEffect::Tap {
                 cell: active.start_cell,
             }),
-            TouchPhase::LongPressed => None,
+            TouchPhase::LongPressed { .. } => None,
             TouchPhase::Swiping { .. } => {
                 active
                     .release_velocity(time_ms)
@@ -1142,8 +1157,31 @@ impl ViewerZoom {
         self.clear_gesture();
     }
 
+    /// A finger comes down while the picture viewer is open: the `first` one on the screen or a
+    /// further one, `on_a_key` of the key bar, which stays below the picture, or beside it. The
+    /// first one decides whose they all are. On a key it is for that key until it lifts, wherever
+    /// it goes: the picture does not move with it, and no other one comes. A further one then only
+    /// ends what the first one did there ([`PinchStart::Started`]), and is nobody's.
+    pub fn finger_down(
+        &mut self,
+        pointer: i32,
+        (x, y): (f64, f64),
+        first: bool,
+        on_a_key: bool,
+        box_rect: ViewerBox,
+    ) -> PinchStart {
+        if first && on_a_key {
+            self.clear_gesture();
+            PinchStart::None
+        } else if first || !self.touches.is_empty() {
+            self.down(pointer, x, y, box_rect)
+        } else {
+            PinchStart::Started
+        }
+    }
+
     /// Records a touch `pointerdown` while the picture viewer is open.
-    pub fn down(&mut self, pointer: i32, x: f64, y: f64, _box_rect: ViewerBox) -> PinchStart {
+    fn down(&mut self, pointer: i32, x: f64, y: f64, _box_rect: ViewerBox) -> PinchStart {
         if !x.is_finite() || !y.is_finite() {
             return PinchStart::None;
         }
@@ -1549,6 +1587,41 @@ mod tests {
         assert_eq!(unknown(None, false), TouchFor::App);
     }
 
+    /// What a finger holds ends with its touch, whichever way that ends.
+    #[test]
+    fn a_long_press_is_known_until_its_touch_ends() {
+        type Ends = fn(&mut TouchGesture);
+        let ends: [Ends; 5] = [
+            |touch| {
+                touch.up(7, 900.0);
+            },
+            |touch| {
+                touch.cancel(7);
+            },
+            TouchGesture::clear,
+            |touch| touch.reset_for_primary(8),
+            |touch| {
+                // The next finger, on the same spot.
+                touch.up(7, 900.0);
+                touch.down(8, 100.0, 100.0, 1000.0, &GRID);
+            },
+        ];
+        for (case, end) in ends.into_iter().enumerate() {
+            let mut touch = TouchGesture::default();
+            let generation = touch.down(7, 100.0, 100.0, 0.0, &GRID).unwrap();
+            assert_eq!(touch.long_pressed(), None, "{case}");
+            touch.long_press(7, generation).unwrap();
+            let held = Some((generation, (100.0, 100.0)));
+            assert_eq!(touch.long_pressed(), held, "{case}");
+            // Another finger ends it only by one of these, and moving does not.
+            touch.cancel(8);
+            touch.move_to(7, 100.0, 300.0, 600.0, &GRID);
+            assert_eq!(touch.long_pressed(), held, "{case}");
+            end(&mut touch);
+            assert_eq!(touch.long_pressed(), None, "{case}");
+        }
+    }
+
     #[test]
     fn a_point_is_in_the_cell_it_falls_in() {
         assert_eq!(GRID.cell_at(0.0, 22.0), Some((0, 0)));
@@ -1561,6 +1634,53 @@ mod tests {
         assert_eq!(GRID.cell_at(720.0, 30.0), None);
         assert_eq!(GRID.cell_at(10.0, 22.0 + 432.0), None);
         assert_eq!(GRID.cell_at(f64::NAN, 30.0), None);
+    }
+
+    /// On a phone the cells are a whole number of the screen's pixels high, which is a fraction of
+    /// the page's, and a finger is on such a pixel: on the first one of a row as often as on any.
+    #[test]
+    fn a_point_on_a_border_at_a_fraction_of_a_pixel_is_in_the_cell_that_begins_there() {
+        for (finer, high, wide) in [(2.8125, 49.0, 24.0), (2.625, 46.0, 25.0), (3.5, 61.0, 31.0)] {
+            // (The size comes through an `f32`, as the page is told it.)
+            let size = |pixels: f64| f64::from((pixels / finer) as f32);
+            let grid = Grid {
+                left: 4.0 / finer,
+                top: 11.0 / finer,
+                cell_width: size(wide),
+                cell_height: size(high),
+                columns: 41,
+                rows: 47,
+            };
+            for row in 0..grid.rows {
+                let border = 11.0 + high * f64::from(row);
+                for (pixel, there) in [
+                    (border, row),
+                    (border + 1.0, row),
+                    (border + high - 1.0, row),
+                ] {
+                    let y = pixel / finer;
+                    assert_eq!(grid.cell_at(10.0, y).map(|cell| cell.1), Some(there), "{y}");
+                    assert_eq!(
+                        grid.cell_near(10.0, y).map(|cell| cell.1),
+                        Some(there),
+                        "{y}"
+                    );
+                }
+            }
+            for column in 0..grid.columns {
+                let x = (4.0 + wide * f64::from(column)) / finer;
+                assert_eq!(
+                    grid.cell_at(x, 30.0).map(|cell| cell.0),
+                    Some(column),
+                    "{x}"
+                );
+                assert_eq!(
+                    grid.cell_near(x, 30.0).map(|cell| cell.0),
+                    Some(column),
+                    "{x}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2234,6 +2354,77 @@ mod tests {
         // Closing the viewer clears last_id and resets zoom.
         assert!(sync_viewer_zoom_id(&mut last_id, false, None));
         assert_eq!(last_id, None);
+    }
+
+    /// The key bar stays under the picture. A thumb that rolls on a key of it, or slides off, means
+    /// the key.
+    #[test]
+    fn a_finger_that_comes_down_on_a_key_never_moves_or_changes_the_picture() {
+        let rect = ViewerBox::from_rect(0.0, 20.0, 400.0, 600.0);
+        let key = (200.0, 640.0);
+        let as_it_was = |vz: &ViewerZoom| (vz.scale(), vz.pan_css());
+        for zoomed in [false, true] {
+            let mut vz = ViewerZoom::default();
+            if zoomed {
+                vz.finger_down(1, (150.0, 300.0), true, false, rect);
+                vz.finger_down(2, (250.0, 300.0), false, false, rect);
+                vz.move_to(2, 400.0, 300.0, rect);
+                vz.up(2, 400.0, 300.0);
+                vz.up(1, 150.0, 300.0);
+            }
+            assert_eq!(vz.is_zoomed(), zoomed);
+            let before = as_it_was(&vz);
+            // A roll on the key, and a slide to the side as far as for a swipe.
+            for to in [
+                (214.0, 641.0),
+                (320.0, 641.0),
+                (80.0, 641.0),
+                (200.0, 300.0),
+            ] {
+                assert_eq!(vz.finger_down(3, key, true, true, rect), PinchStart::None);
+                assert_eq!(vz.move_to(3, to.0, to.1, rect), ViewerMove::default());
+                assert!(!vz.blocks_single_touch(), "{to:?}");
+                assert_eq!(vz.up(3, to.0, to.1), ViewerUp::default());
+                assert_eq!(as_it_was(&vz), before);
+            }
+            // A second finger ends what the first one held, wherever it comes down. Neither has the
+            // picture then, whichever stays longer.
+            for (second, on_a_key) in [((200.0, 300.0), false), ((100.0, 640.0), true)] {
+                for longer in [3, 4] {
+                    vz.finger_down(3, key, true, true, rect);
+                    let started = vz.finger_down(4, second, false, on_a_key, rect);
+                    assert_eq!(started, PinchStart::Started);
+                    for pointer in [7 - longer, longer] {
+                        assert_eq!(
+                            vz.move_to(pointer, 20.0, 300.0, rect),
+                            ViewerMove::default()
+                        );
+                        assert_eq!(vz.up(pointer, 20.0, 300.0), ViewerUp::default());
+                    }
+                    assert_eq!(as_it_was(&vz), before);
+                }
+            }
+            // What a finger left behind whose lift was missed is not this one's, whose number it had.
+            vz.finger_down(5, (100.0, 300.0), true, false, rect);
+            vz.reset_for_primary(5);
+            vz.finger_down(5, key, true, true, rect);
+            assert_eq!(vz.move_to(5, 320.0, 640.0, rect), ViewerMove::default());
+            assert_eq!(vz.up(5, 320.0, 640.0), ViewerUp::default());
+            assert_eq!(as_it_was(&vz), before);
+        }
+    }
+
+    /// One finger on the picture and the next one on the key bar below it are two on the picture.
+    #[test]
+    fn a_pinch_that_begins_on_the_picture_may_reach_onto_the_key_bar() {
+        let rect = ViewerBox::from_rect(0.0, 20.0, 400.0, 600.0);
+        let mut vz = ViewerZoom::default();
+        let first = vz.finger_down(1, (200.0, 540.0), true, false, rect);
+        assert_eq!(first, PinchStart::None);
+        let second = vz.finger_down(2, (200.0, 640.0), false, true, rect);
+        assert_eq!(second, PinchStart::Started);
+        vz.move_to(1, 200.0, 340.0, rect);
+        assert!(vz.is_zoomed());
     }
 
     #[test]

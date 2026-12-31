@@ -4,6 +4,7 @@
 
 import { ok, pageUrl, sleep } from "./driver/run.mjs";
 import { demoUrl, fits, GRID, Page, sizeNote } from "./driver/page.mjs";
+import { heldByFinger, heldByMouse, heldUnderAPicture } from "./held-bar-keys.mjs";
 
 // --- Touch: tap selects, long press opens context menu, swipe scrolls, page fixed ----
 
@@ -235,6 +236,51 @@ export async function touch() {
   ok("a tap opens the room that the finger came down on, though the list has moved since",
     stood > 0 && stands > 0 && stands !== stood && openedHeld,
     `line ${stood} -> ${stands}, opened=${openedHeld}`);
+  await onABorder();
+}
+
+// A finger exactly on the border between two rows. On a phone, whose screen is finer than the page's
+// pixels, both the border and the place of a touch have a fraction: without it the touch would be in
+// the row above.
+async function onABorder() {
+  const page = await Page.open("touch-border", null, 720, 420);
+  await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+  await page.navigate(demoUrl);
+  await page.waitText("Rooms");
+  // As high as a phone's: 49 pixels of its screen, of which it has 2.8125 to one of the page's. (Rows
+  // are as high as a cell that is measured, and a pixel ratio set from here does not change that.)
+  await page.eval(`(() => {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync("#term > pre > span { height: 17.4222px; }");
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+    window.dispatchEvent(new Event("resize"));
+    return true;
+  })()`);
+  await page.waitGeometry((x) => x.rows > 0 && Math.abs(x.cellH - 17.4222) < 0.02 && fits(x));
+  // Each stands right below another room, which would open in its place.
+  const said = [];
+  let tapped = 0;
+  let wrong = 0;
+  for (const name of ["nixos", "matrix-rat", "off-topic"]) {
+    const at = await page.eval(`(() => {
+      const row = [...${GRID}.children].find((r) =>
+        [...r.children].slice(0, 25).map((s) => s.textContent || " ").join("").includes(" ${name}"));
+      const r = row?.children[6].getBoundingClientRect();
+      return r ? { x: r.left, y: r.top } : null;
+    })()`);
+    if (!at || at.y % 1 < 0.05) {
+      said.push(at ? `${name} at ${at.y}, almost a whole pixel` : `${name} not in the list`);
+      continue;
+    }
+    tapped += 1;
+    await page.tap(at.x, at.y, 9);
+    const opened = await page.waitFor((t) => t.split("\n")[0].includes(`#${name}`), `#${name} opened at its border`, 3000);
+    said.push(`${name} at ${at.y.toFixed(3)}: ${opened ? "opened" : (await page.text()).split("\n")[0].trim()}`);
+    if (!opened) wrong += 1;
+  }
+  ok("a tap exactly on the upper border of a room's row, at a fraction of a pixel, opens that room",
+    tapped > 0 && wrong === 0, said.join("; "));
+  await page.close();
 }
 
 // --- Engine-drawn key bar and visual viewport ----------------------------------------
@@ -367,6 +413,10 @@ export async function keybar() {
     await page.key(ch, code, keyCode, 0, ch);
   }
   ok("grid key bar Tab cycles focus back to composer", await page.waitText("tab-ok", 5000));
+
+  await heldByMouse(page);
+  await heldByFinger();
+  await heldUnderAPicture();
 }
 
 export async function viewport() {

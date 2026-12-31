@@ -10,7 +10,7 @@ use super::cleared::clear_browser_cells;
 use super::render;
 use crate::app::{App, ViewerNav};
 use crate::images::{ViewerContent, fit_cells, human_size};
-use crate::text::{truncate, width};
+use crate::text::{truncate, width, wrap_at_spaces};
 use crate::theme::Role;
 use crate::ui::hit::HitId;
 
@@ -202,9 +202,9 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
             drawn = true;
             None
         }
-        ViewerContent::Loading => Some((format!("Loading {name}…"), true, Role::Muted)),
-        ViewerContent::Preparing => Some(("Preparing the picture…".to_owned(), true, Role::Muted)),
-        ViewerContent::Failed(reason) => Some((format!("{name}: {reason}"), false, Role::Error)),
+        ViewerContent::Loading => Some((format!("Loading {name}…"), true)),
+        ViewerContent::Preparing => Some(("Preparing the picture…".to_owned(), true)),
+        ViewerContent::Failed(reason) => Some((reason.to_owned(), false)),
     };
     app.images.drew(rect, 0, kitty_id);
     if let Some((x, y)) = sent {
@@ -214,26 +214,40 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
     if let Some(info) = info.filter(|_| drawn && !play) {
         app.images.motion_drawn(&info, true, size, covered);
     }
-    if let Some((text, busy, role)) = message {
-        let text = if busy {
-            format!("{} {text}", app.images.spinner())
+    if let Some((text, busy)) = message {
+        let room = usize::from(pic_area.width);
+        let (lines, role) = if busy {
+            let text = format!("{} {text}", app.images.spinner());
+            (vec![truncate(&text, room)], Role::Muted)
         } else {
-            text
+            (failed_words(&name, &text, room), Role::Error)
         };
-        let text = truncate(&text, usize::from(pic_area.width));
-        let line =
-            Line::from(Span::styled(text, app.theme.style(role))).alignment(Alignment::Center);
-        crate::ui::draw_line(
-            frame.buffer_mut(),
-            Rect::new(
-                pic_area.x,
-                pic_area.y + pic_area.height / 2,
-                pic_area.width,
-                1,
-            ),
-            &line,
-        );
+        let above = (lines.len() as u16 / 2).min(pic_area.height / 2);
+        let top = pic_area.y + pic_area.height / 2 - above;
+        for (text, y) in lines.into_iter().zip(top..pic_area.bottom()) {
+            let line =
+                Line::from(Span::styled(text, app.theme.style(role))).alignment(Alignment::Center);
+            crate::ui::draw_line(
+                frame.buffer_mut(),
+                Rect::new(pic_area.x, y, pic_area.width, 1),
+                &line,
+            );
+        }
     }
+}
+
+/// Why the picture `name` is not there, in lines of `room` columns. The reason is always whole: the
+/// name, which the title says too, gives way to it, and a long reason has several lines.
+fn failed_words(name: &str, reason: &str, room: usize) -> Vec<String> {
+    /// Less of a name says nothing.
+    const LEAST_NAME: usize = 6;
+    let left = room.saturating_sub(width(reason) + 2);
+    let named = width(name);
+    // (It may be empty, or made of characters that nobody sees.)
+    if named > 0 && (named <= left || left >= LEAST_NAME) {
+        return vec![format!("{}: {reason}", truncate(name, left))];
+    }
+    wrap_at_spaces(reason, room)
 }
 
 /// Columns of each side of the viewer when stepping is available: what is clicked (or

@@ -250,6 +250,7 @@ impl Shell {
             viewer_zoom: RefCell::new(pointer::ViewerZoom::default()),
             text_size: Cell::new(initial_text_size),
             glide: RefCell::new(pointer::ScrollGlide::default()),
+            bar_hold: Cell::new(None),
             bitmaps: RefCell::new(initial_bitmaps),
             decode_queue: RefCell::new(bitmaps::DecodeQueue::default()),
             avatar_downscale_queue: RefCell::new(bitmaps::AvatarDownscaleQueue::default()),

@@ -50,6 +50,11 @@ impl BarKey {
         Self::Palette,
     ];
 
+    /// The four that go on while they are held.
+    pub const fn is_arrow(self) -> bool {
+        matches!(self, Self::Left | Self::Up | Self::Down | Self::Right)
+    }
+
     /// Display label for the fixed keys (empty for [`Self::Paste`], whose label is chosen
     /// by `ui::keybar` for the available width).
     pub const fn fixed_label(self) -> &'static str {

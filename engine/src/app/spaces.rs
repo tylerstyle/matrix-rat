@@ -179,7 +179,7 @@ impl App {
         let (in_space, can_add) = self.space_context(space_id);
         popup.set_space_context(in_space, can_add);
         if self.is_demo() {
-            popup.details = Some(self.demo_space_details(space_id, &name));
+            popup.set_details(self.demo_space_details(space_id, &name));
             popup.demo_access();
         }
         if let Some(row) = select {
@@ -946,6 +946,72 @@ mod tests {
                 result: Ok(Box::new(details(can_edit))),
             },
         );
+    }
+
+    /// The first thing there may be to leave it: Enter in a window that has just opened does not
+    /// ask about that, neither before the details are in nor after it.
+    #[test]
+    fn enter_in_the_info_of_a_space_that_has_just_opened_does_not_ask_to_leave_it() {
+        for (can_edit, first) in [(false, InfoRow::Invite), (true, InfoRow::Name)] {
+            let (mut app, mut terminal, mut commands) = connected();
+            app.select_space(Some(0));
+            app.perform(Action::SpaceInfo);
+            let before = screen(&mut app, &mut terminal);
+            assert!(before.contains("  Leave space"), "{before}");
+            assert!(!before.contains("› "), "{before}");
+            assert!(!before.contains("gone"), "{before}");
+            app.on_event(key(KeyCode::Enter));
+            assert_eq!(info(&app).current(), None);
+            assert!(app.question().is_none());
+            let result = Ok(Box::new(details(can_edit)));
+            let room_id = SPACE.into();
+            sent(&mut commands);
+            answer(&mut app, ManageEvent::Info { room_id, result });
+            assert_eq!(info(&app).current(), Some(first));
+            let after = screen(&mut app, &mut terminal);
+            assert!(!after.contains("› Leave"), "{after}");
+            app.on_event(key(KeyCode::Enter));
+            assert!(app.question().is_none());
+            // (Another window may take the place of this one, which is all the worker hears.)
+            let mut said = described(&mut commands);
+            said.retain(|command| command != "StopInfo");
+            assert_eq!(said, [""; 0]);
+        }
+    }
+
+    /// That an entry is gone is said where one was highlighted, and not where none has been yet.
+    #[test]
+    fn the_info_of_a_space_does_not_say_of_an_entry_that_never_was_that_it_is_gone() {
+        let says = |app: &mut App, terminal: &mut _, highlighted: Option<InfoRow>| {
+            let text = screen(app, terminal);
+            assert!(!text.contains("gone"), "{text}");
+            assert_eq!(info(app).current(), highlighted, "{text}");
+        };
+        let come = |app: &mut App| {
+            let result = Ok(Box::new(details(true)));
+            let room_id = SPACE.into();
+            answer(app, ManageEvent::Info { room_id, result });
+        };
+        // Somebody is looked for who is not there, and then not any more.
+        let (mut app, mut terminal, _commands) = connected();
+        app.select_space(Some(0));
+        app.perform(Action::SpaceInfo);
+        type_text(&mut app, "zo");
+        says(&mut app, &mut terminal, None);
+        come(&mut app);
+        says(&mut app, &mut terminal, None);
+        app.on_event(key(KeyCode::Backspace));
+        says(&mut app, &mut terminal, None);
+        app.on_event(key(KeyCode::Backspace));
+        says(&mut app, &mut terminal, Some(InfoRow::Name));
+        // The window comes back for a row that is not there yet, or not any more.
+        for (row, highlighted) in [(0, InfoRow::Child(0)), (70, InfoRow::Name)] {
+            let (mut app, mut terminal, _commands) = connected();
+            app.open_space_info(SPACE, "", Some(InfoRow::Child(row)));
+            says(&mut app, &mut terminal, None);
+            come(&mut app);
+            says(&mut app, &mut terminal, Some(highlighted));
+        }
     }
 
     /// "Leave space" asks as "Leave room" does: what the worker knows of the space is asked for as

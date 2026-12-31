@@ -3,7 +3,7 @@
 //! `ui/keybar.rs`; which keys it has is in `keybar.rs`.
 
 use crate::app::App;
-use crate::input::InputEvent;
+use crate::input::{InputEvent, KeyEventKind};
 
 impl App {
     /// Enables or disables the engine-drawn phone key bar row (`☰ Esc Tab Ctrl Alt ↵ ← ↑ ↓ → Paste`).
@@ -48,6 +48,27 @@ impl App {
         let event = self.key_bar_latch.press_bar(key);
         self.note_bar_tap(key, matches!(event, Some(InputEvent::Key(_))));
         event
+    }
+
+    /// An arrow of the key bar is still held after [`Self::press_bar_key`]: the next of its steps,
+    /// as a keyboard sends a key again that is held down. It does nothing in what the first one
+    /// opened ([`once`](crate::app::once)). None for every other key: it is pressed once.
+    pub fn repeat_bar_key(&mut self, key: crate::keybar::BarKey) -> Option<InputEvent> {
+        if !key.is_arrow() {
+            return None;
+        }
+        let Some(InputEvent::Key(mut step)) = self.press_bar_key(key) else {
+            return None;
+        };
+        step.kind = KeyEventKind::Repeat;
+        // `Ctrl` or `Alt` was tapped for the first step, and this one is without it: it is the
+        // same key all the same.
+        if let Some((code, modifiers)) = &mut self.moved_by
+            && *code == step.code
+        {
+            *modifiers = step.modifiers;
+        }
+        Some(InputEvent::Key(step))
     }
 
     /// Handles a long-press (>= 450 ms) on `Ctrl` or `Alt` on the key bar: locks the

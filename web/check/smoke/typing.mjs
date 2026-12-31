@@ -359,13 +359,13 @@ export async function kb() {
   await kb.eval("window.__clipText = ''; true");
   await boxText("old draft kept here", 4, 9);
   await kb.pressBar("paste", 1907);
-  await kb.waitText("No text in the clipboard", 5000);
+  const selNoneSaid = await kb.waitText("No text in the clipboard", 5000);
   const selNoPaste = await fieldNow();
-  ok("phone, text selected: a line break (Alt and Return) and Pst take its place, an empty clipboard leaves it",
+  ok("phone, text selected: a line break (Alt and Return) and Pst take its place, an empty clipboard leaves it and is told",
     selBreak.value === "old \n kept here" && selBreak.start === 5 &&
     selPasteDrawn && selPaste.value === "old new words kept here" && selPaste.start === 13 && selPaste.end === 13 &&
-    selNoPaste.value === "old draft kept here",
-    `break=${said(selBreak)}, paste=${said(selPaste)}, empty=${said(selNoPaste)}`);
+    selNoneSaid && selNoPaste.value === "old draft kept here",
+    `break=${said(selBreak)}, paste=${said(selPaste)}, empty=${said(selNoPaste)}, told=${selNoneSaid}`);
 
   // What takes its place is the same text: the field's own range goes all the same, or the next
   // letter would replace it.

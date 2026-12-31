@@ -77,6 +77,93 @@ fn a_space_keeps_the_selection_on_its_room_and_drops_questions_that_no_longer_ap
     );
 }
 
+/// The first row of all may be the one that leaves the space, and Enter would ask about that.
+#[test]
+fn a_space_opens_on_the_first_row_that_changes_nothing() {
+    let opened = || {
+        let mut popup = InfoPopup::for_space("!s:example.org", "Space");
+        assert_eq!(popup.rows(), [InfoRow::Leave]);
+        assert_eq!(popup.current(), None);
+        let work = SpaceRef {
+            id: "!work:example.org".into(),
+            name: "Work".into(),
+            can_edit: true,
+        };
+        popup.set_space_context(Some(work), true);
+        assert_eq!(popup.rows().len(), 3);
+        assert_eq!(popup.current(), None);
+        popup
+    };
+    // Where we may change the space, and where we may not.
+    let ours = space_details(&["!a"], true);
+    let mut theirs = space_details(&["!a"], false);
+    (theirs.can_rename, theirs.can_set_topic, theirs.can_invite) = (false, false, false);
+    let mut popup = opened();
+    popup.set_details(ours.clone());
+    assert_eq!(popup.current(), Some(InfoRow::Name));
+
+    let mut popup = InfoPopup::for_space("!s:example.org", "Space");
+    let mut asked = theirs.clone();
+    asked.knock_requests = vec![RoomKnockRequest {
+        user_id: "@carol:example.org".into(),
+        acceptable: true,
+        ..RoomKnockRequest::default()
+    }];
+    popup.set_details(asked);
+    assert_eq!(popup.rows()[0], InfoRow::Leave);
+    assert_eq!(popup.current(), Some(InfoRow::AddChild));
+    // The rows that come with a later answer do not move it.
+    popup.set_details(ours.clone());
+    assert_eq!(popup.current(), Some(InfoRow::AddChild));
+    popup.set_space_context(None, true);
+    popup.set_details(theirs.clone());
+    assert_eq!(popup.current(), Some(InfoRow::AddChild));
+
+    // A choice that was made before the details came stays: a step, a click, the row the
+    // window was opened for.
+    let mut popup = opened();
+    popup.step(1);
+    assert_eq!(popup.current(), Some(InfoRow::AddToSpace));
+    popup.set_details(ours.clone());
+    assert_eq!(popup.current(), Some(InfoRow::AddToSpace));
+    let mut popup = opened();
+    popup.point_at(2);
+    popup.set_details(ours.clone());
+    assert_eq!(popup.current(), Some(InfoRow::Leave));
+    for row in [InfoRow::Child(0), InfoRow::Leave] {
+        let mut popup = opened();
+        popup.select(row);
+        popup.set_details(ours.clone());
+        assert_eq!(popup.current(), Some(row));
+    }
+    // Who was looked for by then is highlighted, or nobody.
+    let mut popup = opened();
+    popup.set_filter("ali".to_owned());
+    assert_eq!(popup.current(), None);
+    popup.set_details(ours.clone());
+    assert_eq!(popup.current(), Some(InfoRow::Member(0)));
+    let mut popup = opened();
+    popup.set_filter("zoe".to_owned());
+    popup.set_details(ours.clone());
+    assert_eq!(popup.current(), None);
+    // Nobody is looked for any more: as where nobody was.
+    popup.set_filter(String::new());
+    assert_eq!(popup.current(), Some(InfoRow::Name));
+    // Not before the details are in.
+    let mut popup = opened();
+    popup.set_filter("zoe".to_owned());
+    popup.set_filter(String::new());
+    assert_eq!(popup.current(), None);
+    popup.set_details(ours.clone());
+    assert_eq!(popup.current(), Some(InfoRow::Name));
+    // The row that the window was opened for may not be there.
+    let mut popup = opened();
+    popup.select(InfoRow::Child(7));
+    assert_eq!(popup.current(), None);
+    popup.set_details(ours);
+    assert_eq!(popup.current(), Some(InfoRow::Name));
+}
+
 #[test]
 fn questions_and_edits_end_when_their_reason_does() {
     let mut list = details(&[("alice", false), ("bob", false)]);

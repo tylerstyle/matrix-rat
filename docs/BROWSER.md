@@ -98,7 +98,7 @@ You type with your phone's own keyboard. The square **➤** beside the message b
 | Key | Does |
 |---|---|
 | `☰` | opens the command palette, which has every action |
-| `Esc`, `Tab`, arrows | as on a keyboard |
+| `Esc`, `Tab`, arrows | as on a keyboard: an arrow goes on while you hold it |
 | `Ctrl`, `Alt` | a tap holds it for the next key, a long press until you tap it again |
 | `↵` | Enter: opens or switches what the arrows reached. In the message box it makes a new line |
 | `Paste`, `Rec` | pastes text; records, once that is switched on |

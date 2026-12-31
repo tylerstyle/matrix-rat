@@ -27,6 +27,7 @@ mod session;
 mod start;
 mod window;
 
+use crate::bar_hold::BarHold;
 use crate::field::{self, GestureFocus};
 use crate::keybar::{KeyBarMode, ModifierLatch};
 use crate::notify::{DeliveryState, NoticeClick};
@@ -430,6 +431,9 @@ pub(crate) struct Shell {
     text_size: Cell<u8>,
     /// Active touch swipe inertia glide state (stepped inside `Shell::frame`).
     glide: RefCell<pointer::ScrollGlide>,
+    /// The key of the key bar that a finger or the mouse is held on. Here and not with the
+    /// listener, so that it ends with the session.
+    pub(crate) bar_hold: Cell<Option<BarHold>>,
     /// Decoded `ImageBitmap` store for browser message pictures (`OsRequest::DecodeImage`).
     bitmaps: RefCell<bitmaps::BitmapStore>,
     /// Bounded concurrent `createImageBitmap` queue (max 2 concurrent decodes).

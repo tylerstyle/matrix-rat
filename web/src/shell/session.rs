@@ -89,6 +89,7 @@ impl Shell {
             emoji,
             voice,
             files,
+            bar_hold,
             badge: _, // `clear_badge`, below.
 
             // Each end does these in its own way, and says why.
@@ -161,6 +162,8 @@ impl Shell {
         if let Some(emoji) = emoji {
             emoji.clear();
         }
+        // An arrow that goes on would go on in the login form.
+        bar_hold.set(None);
         voice.cancel();
         self.clear_badge();
         files_dom::let_go_of_downloads();
