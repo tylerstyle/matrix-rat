@@ -3,7 +3,7 @@ use crate::app::App;
 use crate::manage::{Click, NewPopup, Stage};
 use crate::matrix::PreviewMembership;
 use crate::modal::Modal;
-use crate::ui::hit::HitId;
+use crate::ui::hit::{HitId, InputTarget};
 use crate::ui::roominfo::hit;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -135,5 +135,147 @@ fn a_room_without_a_preview_can_be_joined_all_the_same_and_a_phone_says_so() {
             .unwrap();
         let shown = format!("{}", terminal.backend());
         assert!(shown.contains(words), "{columns} columns: {shown}");
+    }
+}
+
+/// The screens on which these windows are low: of a terminal, and of a phone with the key bar.
+fn low_screens() -> Vec<(u16, u16, bool)> {
+    let terminal = (6..=12).flat_map(|height| [(41, height, false), (100, height, false)]);
+    terminal
+        .chain((8..=21).map(|height| (41, height, true)))
+        .collect()
+}
+
+/// The screen of this size with `form` open on it, and the app.
+fn shown((width, height, phone): (u16, u16, bool), form: &NewPopup) -> (String, App) {
+    let mut app = App::demo();
+    if phone {
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+    }
+    app.modal = Some(Modal::New(Box::new(form.clone())));
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    (terminal.backend().to_string(), app)
+}
+
+/// Nothing was said of it on a low screen: Enter seemed to do nothing. What has the focus is
+/// beside it.
+#[test]
+fn a_room_that_could_not_be_made_says_why_on_the_lowest_screen() {
+    for stage in [Stage::Create, Stage::CreateSpace] {
+        for (screen, focus) in low_screens()
+            .into_iter()
+            .flat_map(|screen| (0..=NewPopup::BUTTON).map(move |focus| (screen, focus)))
+        {
+            let mut form = NewPopup::new(stage);
+            form.public = true;
+            form.focus = focus;
+            form.error = Some("That address is taken.".into());
+            let (text, app) = shown(screen, &form);
+            assert!(
+                text.contains("That address is taken."),
+                "{screen:?}: {text}"
+            );
+            let control = match focus {
+                NewPopup::ACCESS => hit(Click::Flip(NewPopup::ACCESS)),
+                NewPopup::BUTTON => hit(Click::Submit),
+                field => HitId::Input(InputTarget::NewField(field)),
+            };
+            assert!(app.hits.rect_of(control).is_some(), "{screen:?}: {text}");
+        }
+    }
+}
+
+/// The rows for what comes of it are there before it comes.
+#[test]
+fn nothing_moves_in_the_window_for_a_new_room_when_something_is_said() {
+    for height in 9..=30 {
+        for public in [false, true] {
+            let mut form = NewPopup::new(Stage::Create);
+            form.public = public;
+            let places = |form: &NewPopup| {
+                let (_, app) = shown((80, height, false), form);
+                app.hits.entries().to_vec()
+            };
+            let before = places(&form);
+            form.error = Some("That address is taken.".into());
+            assert_eq!(places(&form), before, "{height} rows, public: {public}");
+        }
+    }
+}
+
+#[test]
+fn a_room_that_could_not_be_joined_says_why_on_the_lowest_screen() {
+    let found = crate::matrix::RoomPreview {
+        room_id: "!club:example.org".into(),
+        canonical_alias: Some("#tea:example.org".into()),
+        name: Some("Tea Club".into()),
+        topic: Some("Everything about tea. ".repeat(9)),
+        avatar: None,
+        joined_members: 4,
+        join_rule: crate::matrix::PreviewJoinRule::Knock,
+        encrypted: Some(true),
+        world_readable: false,
+        membership: PreviewMembership::None,
+        via: Vec::new(),
+        space: false,
+    };
+    for preview in [None, Some(found)] {
+        for screen in low_screens() {
+            let mut form = NewPopup::new(Stage::Preview);
+            form.preview = preview.clone();
+            form.preview_target = "#tea:example.org".into();
+            form.error = Some("You are banned there.".into());
+            let last = usize::from(form.preview_has_reason()) + form.preview_buttons().len();
+            for focus in 0..last {
+                form.focus = focus;
+                let (text, app) = shown(screen, &form);
+                let found = preview.is_some();
+                let at = format!("{screen:?}, found: {found}, {focus}: {text}");
+                assert!(text.contains("You are banned there."), "{at}");
+                let control = match focus.checked_sub(usize::from(form.preview_has_reason())) {
+                    Some(button) => hit(Click::PreviewBtn(button)),
+                    None => HitId::Input(InputTarget::NewField(0)),
+                };
+                assert!(app.hits.rect_of(control).is_some(), "{at}");
+            }
+        }
+    }
+}
+
+/// What a room is like is one line each: none of them gives way to the second line of what the room
+/// says of itself.
+#[test]
+fn the_facts_of_a_room_come_before_the_rest_of_its_topic() {
+    let mut form = NewPopup::new(Stage::Preview);
+    form.preview = Some(crate::matrix::RoomPreview {
+        room_id: "!club:example.org".into(),
+        canonical_alias: None,
+        name: Some("Tea Club".into()),
+        topic: Some("Everything about tea. ".repeat(9)),
+        avatar: None,
+        joined_members: 4,
+        join_rule: crate::matrix::PreviewJoinRule::Public,
+        encrypted: Some(true),
+        world_readable: false,
+        membership: PreviewMembership::None,
+        via: Vec::new(),
+        space: false,
+    });
+    // The name, a line of the topic, five facts, the buttons; without a blank row.
+    let (text, _) = shown((100, 11, false), &form);
+    for words in [
+        "Tea Club",
+        "Everything",
+        "Address",
+        "Members",
+        "Join rule",
+        "Encryption",
+        "History",
+    ] {
+        assert!(text.contains(words), "no {words}: {text}");
     }
 }

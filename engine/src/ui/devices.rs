@@ -8,7 +8,7 @@ use super::dialog::{DIALOG_WIDTH, Dialog, draw_dialog};
 use super::field::{Field, form_field};
 use super::form::fit_lines;
 use super::hit::{HitId, InputTarget};
-use super::modal::{button, centered, popup, row};
+use super::modal::{button, centered, popup, popup_told, row};
 use super::pills::{Pill, button_rows};
 use crate::action::Action;
 use crate::app::App;
@@ -971,6 +971,8 @@ fn fewer_buttons(
 /// it ", the only way out, stay. While the key is being saved, what has the focus stays with
 /// it, the file's name or the buttons, before the other of the two: Enter and Esc work from
 /// either. Only where the key has no room even so, it is cut, and says so.
+///
+/// So it is no window for [`super::form`], where the words one reads are the first to give way.
 fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) {
     let inner_width = DIALOG_WIDTH
         .min(area.width.saturating_sub(2))
@@ -1024,6 +1026,7 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
             Role::Error,
         ));
     }
+    let told = !notes.is_empty();
     // What became of saving the file, if anything did yet.
     let news = shown
         .save
@@ -1061,18 +1064,8 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
     let Some(rect) = centered(area, DIALOG_WIDTH, height.max(6)) else {
         return;
     };
-    let title = if shown.reset {
-        "Your new recovery key"
-    } else {
-        "Your recovery key"
-    };
-    let footer = if saving {
-        "Tab next · Enter save · Esc back"
-    } else {
-        "c copy · s save · Tab choose · Enter"
-    };
-    let inner = popup(frame, app, area, rect, title, footer);
-    let inner_height = inner.height as usize;
+    // (Without the border.)
+    let inner_height = usize::from(rect.height).saturating_sub(2);
     // The buttons that show, in their order.
     let first_note = usize::from(news);
     let fits = |others: usize| inner_height >= rows.len() + others + first_note;
@@ -1106,6 +1099,25 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
     left -= note_gap as usize;
     // What is left is for the words, after the blank first row and the gap below them.
     intro.truncate(left.saturating_sub(2));
+
+    // The key is never cut for something that can be asked for again, nor is the way out. Where
+    // those two leave no row, what came of the last button stands in place of the title: what this
+    // window is about can be seen by the key.
+    let in_title = notes.first().filter(|_| told && note_rows == 0);
+    let title = if shown.reset {
+        "Your new recovery key"
+    } else {
+        "Your recovery key"
+    };
+    let footer = if saving {
+        "Tab next · Enter save · Esc back"
+    } else {
+        "c copy · s save · Tab choose · Enter"
+    };
+    let inner = match in_title {
+        Some((text, role)) => popup_told(frame, app, area, rect, (text, *role), footer),
+        None => popup(frame, app, area, rect, title, footer),
+    };
     let mut y = u16::from(left > 1);
     let words = !intro.is_empty();
     for line in intro {

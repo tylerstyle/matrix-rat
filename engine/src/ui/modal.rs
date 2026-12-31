@@ -7,10 +7,11 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
 
+use super::form::fit_lines;
 use super::hit::HitId;
 use crate::app::App;
 use crate::modal::Modal;
-use crate::text::{truncate, width};
+use crate::text::{sanitize_line, truncate, width, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -193,6 +194,59 @@ pub(super) fn popup(
         inner.width.saturating_sub(2),
         inner.height,
     )
+}
+
+/// [`popup`] with what became of something in place of its title, in the look of `role`: for a
+/// window with no row left for that, where the title says nothing that cannot be seen below it.
+/// None of its rows moves when that comes, nor when it goes.
+pub(super) fn popup_told(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    rect: Rect,
+    (text, role): (&str, Role),
+    footer: &str,
+) -> Rect {
+    // (The corners, and a space on either side.)
+    let room = usize::from(rect.width).saturating_sub(4);
+    let title = truncate(&sanitize_line(text), room);
+    let inner = popup(frame, app, area, rect, &title, footer);
+    let at = Rect::new(rect.x + 2, rect.y, width(&title) as u16, 1);
+    frame.buffer_mut().set_style(at, app.theme.style(role));
+    inner
+}
+
+/// Draws what a window says in its last row, `inner` being its inside. What became of something is
+/// not cut for want of a second row where there is one to spare: it begins in the blank rows right
+/// above, as far up as it needs. So this comes after all else is drawn. A hint (muted) keeps to one.
+pub(super) fn draw_last_row(
+    frame: &mut Frame,
+    theme: &Theme,
+    inner: Rect,
+    (text, role): (&str, Role),
+) {
+    if inner.is_empty() {
+        return;
+    }
+    let room = usize::from(inner.width);
+    let lines = match role {
+        Role::Muted => vec![text.to_owned()],
+        _ => wrap_at_spaces(text, room),
+    };
+    let last = inner.bottom() - 1;
+    let buffer = frame.buffer_mut();
+    let is_blank = |y: &u16| (inner.x..inner.right()).all(|x| buffer[(x, *y)].symbol() == " ");
+    let above = (inner.y..last).rev().take(lines.len().saturating_sub(1));
+    let rows = 1 + above.take_while(is_blank).count();
+    let lines = lines.into_iter().map(|line| (line, ())).collect();
+    let lines = fit_lines(lines, rows, room);
+    let first = inner.bottom() - lines.len() as u16;
+    for ((line, ()), y) in lines.into_iter().zip(first..) {
+        // Over whatever stood there.
+        let line = format!("{:<1$}", truncate(&line, room), room);
+        let at = Rect::new(inner.x, y, inner.width, 1);
+        frame.render_widget(Line::from(Span::styled(line, theme.style(role))), at);
+    }
 }
 
 pub(super) fn centered(area: Rect, width: u16, height: u16) -> Option<Rect> {

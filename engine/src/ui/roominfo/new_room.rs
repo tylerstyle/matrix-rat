@@ -1,26 +1,32 @@
 //! The windows for finding and making: a new chat, a new room or space, the rooms of a server,
 //! and what a room looks like before joining it.
 //!
-//! With their lists, switches and facts they are more than the words, fields and buttons that
-//! [`crate::ui::form`] lays out, so each does it for itself.
+//! A new room and the look at one are laid out by [`crate::ui::form`]. The others have lists in
+//! them, and more to weigh up on a low screen than that does, so each lays itself out.
 
 use super::{MORE_PEOPLE, SHARE_INDENT, USER_SEARCH_MAX_ROWS, fit, hit};
 use crate::app::App;
 use crate::app::question::About;
 use crate::manage::{BrowseTarget, Click, NewPopup, Stage};
-use crate::matrix::PreviewMembership;
+use crate::matrix::{PreviewMembership, RoomPreview};
 use crate::scroll;
 use crate::text::{sanitize_line, truncate, width, wrap};
 use crate::theme::{Role, Theme};
 use crate::ui::field::{Field, form_field};
+use crate::ui::form::{Choice, Form, News, Part, draw_form, fit_lines, most_rows};
 use crate::ui::hit::{HitId, InputTarget};
 use crate::ui::image::{Avatar, avatar_tile, draw_avatar};
 use crate::ui::modal::{button, centered, popup, register_popup_escape, row};
+use crate::ui::pills::{Pill, rows_of};
+use crate::ui::text_popup::room_for_text;
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
+
+/// How wide a window for making something is, and that of a room before joining it.
+const WIDTH: u16 = 66;
 
 pub fn draw_new(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     match form.stage {
@@ -747,15 +753,24 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
             };
             (status, Role::Muted)
         };
-    frame.render_widget(
-        Line::from(Span::styled(
-            truncate(&status, status_rect.width as usize),
-            theme.style(status_role),
-        )),
-        status_rect,
-    );
-
     let list_top = 3u16;
+    let is_free = status_role == Role::Error && address.is_none() && form.dir_results.is_empty();
+    if is_free {
+        // What went wrong has all the rows that the list would have.
+        let below = status_rect.y - inner.y;
+        let place = Rect::new(inner.x, status_rect.y, inner.width, inner.height - below);
+        let lines = wrap(&status, usize::from(inner.width)).into_iter();
+        let lines = lines.map(|line| (line, ())).collect();
+        let lines = fit_lines(lines, place.height.into(), place.width.into());
+        for ((line, ()), at) in lines.into_iter().zip(place.rows()) {
+            let line = Line::from(Span::styled(line, theme.style(status_role)));
+            crate::ui::draw_line(frame.buffer_mut(), at, &line);
+        }
+    } else {
+        let status = truncate(&status, status_rect.width.into());
+        let line = Line::from(Span::styled(status, theme.style(status_role)));
+        frame.render_widget(line, status_rect);
+    }
     if let Some(address) = &address {
         // Only the room (or person) named; the list is not drawn under it.
         let (target, hint) = match address {
@@ -963,217 +978,121 @@ fn no_preview_words(room: usize) -> &'static str {
 }
 
 fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
-    // As `centered` and `popup` leave it.
-    let inner_w = 66
-        .min(area.width.saturating_sub(2))
-        .saturating_sub(4)
-        .max(1) as usize;
-    let has_reason = form.preview_has_reason();
-    let msg_text = form
-        .busy
-        .map(str::to_owned)
-        .or_else(|| form.error.as_deref().map(crate::text::sanitize));
-    let msg_lines = msg_text
-        .as_deref()
-        .map_or(0u16, |t| wrap(t, inner_w).len().clamp(1, 3) as u16);
-    let body_rows: u16 = if form.preview_loading {
-        4
-    } else if let Some(p) = &form.preview {
-        let topic_rows = p
-            .topic
-            .as_deref()
-            .map(sanitize_line)
-            .filter(|t| !t.is_empty())
-            .map_or(0u16, |t| wrap(&t, inner_w).len().min(3) as u16 + 1);
-        2 + topic_rows + 6
-    } else {
-        4
-    };
-    let tail_rows = if msg_lines > 0 { 1 + msg_lines } else { 0 };
-    let labels: Vec<&str> = form
-        .preview_buttons()
-        .iter()
-        .map(|btn| btn.label())
-        .collect();
-    let placed = crate::ui::pills::button_rows(&labels, inner_w);
-    let button_rows = placed.last().map_or(0, |(row, _)| row + 1);
-    let desired_h = (body_rows + u16::from(has_reason) * 2 + button_rows + tail_rows + 2).max(7);
-    let Some(rect) = centered(area, 66, desired_h) else {
-        return;
-    };
-    let inner = popup(frame, app, area, rect, form.stage.title(), footer(form));
+    let room = room_for_text(area, WIDTH);
+    let columns = usize::from(room).max(1);
     let theme = app.theme.clone();
     let busy = form.busy.is_some();
-    let mut y = 0u16;
-    // The reason and the buttons always show, right below one another in a low window: what
-    // is said of the room gives way to them.
-    let content = inner
-        .height
-        .saturating_sub(button_rows + u16::from(has_reason));
-    let below_head = if content > 2 { 2 } else { 1 };
-
-    if form.preview_loading {
-        let target = truncate(&sanitize_line(&form.preview_target), inner.width as usize);
-        frame.render_widget(
-            Line::from(Span::styled(target, theme.style(Role::TitleFocused))),
-            row(inner, y),
-        );
-        y = below_head;
-        if y < content {
-            frame.render_widget(
-                Line::from(Span::styled(
-                    "Loading room preview…",
-                    theme.style(Role::Muted),
-                )),
-                row(inner, y),
-            );
-        }
-        y += 2;
-    } else if let Some(p) = &form.preview {
-        let clean_name = p.name.as_deref().map(sanitize_line);
-        let clean_alias = p.canonical_alias.as_deref().map(sanitize_line);
-        let clean_id = sanitize_line(&p.room_id);
-        let title_str = clean_name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or(clean_alias.as_deref())
-            .unwrap_or(&clean_id);
-        let membership_badge = match p.membership {
-            PreviewMembership::Joined => Some((" · already joined", Role::StatusOk)),
-            PreviewMembership::Invited => Some((" · invited", Role::TitleFocused)),
-            PreviewMembership::Knocked => Some((" · request pending", Role::Muted)),
-            PreviewMembership::Banned => Some((" · banned", Role::Error)),
-            PreviewMembership::None => None,
-        };
-        let badge_w = membership_badge.map_or(0, |(b, _)| width(b));
-        let mut head = vec![
-            avatar_tile(&theme, &p.room_id, title_str),
-            Span::raw(" "),
-            Span::styled(
-                truncate(
-                    title_str,
-                    (inner.width as usize).saturating_sub(3 + badge_w),
-                ),
-                theme.style(Role::TitleFocused).add_modifier(Modifier::BOLD),
-            ),
-        ];
-        if let Some((badge, role)) = membership_badge {
-            head.push(Span::styled(badge, theme.style(role)));
-        }
-        crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &Line::from(head));
-        y += 2;
-
-        if let Some(topic) = &p.topic {
-            let clean_topic = sanitize_line(topic);
-            if !clean_topic.is_empty() {
-                let non_topic = 10 + usize::from(has_reason) * 2;
-                let max_topic = (inner.height as usize).saturating_sub(non_topic).min(3);
-                let lines = wrap(&clean_topic, inner.width.max(1) as usize);
-                for line in lines.into_iter().take(max_topic) {
-                    if y + 5 < inner.height {
-                        frame.render_widget(
-                            Line::from(Span::styled(line, theme.style(Role::Muted))),
-                            row(inner, y),
-                        );
-                        y += 1;
-                    }
-                }
-                y += 1;
-            }
-        }
-
-        let join_rule_str = p.join_rule.label();
-        let (enc_str, enc_role) = match p.encrypted {
-            Some(true) => ("on", Role::StatusOk),
-            Some(false) => ("off · not encrypted", Role::Text),
-            None => ("unknown", Role::Muted),
-        };
-        let history_str = if p.world_readable {
-            "world readable (anyone can read)"
-        } else {
-            "members only"
-        };
-        let address = clean_alias
-            .filter(|a| !a.is_empty())
-            .unwrap_or_else(|| clean_id.clone());
-        let facts: [(&str, String, Role); 5] = [
-            ("Address", address, Role::Text),
-            ("Members", p.joined_members.to_string(), Role::Text),
-            ("Join rule", join_rule_str.to_owned(), Role::Text),
-            ("Encryption", enc_str.to_owned(), enc_role),
-            ("History", history_str.to_owned(), Role::Text),
-        ];
-        const LABEL_W: usize = 13;
-        for (label, value, role) in facts {
-            if y + u16::from(has_reason) * 2 + 1 + button_rows >= inner.height {
-                break;
-            }
-            let r = row(inner, y);
-            let shown = truncate(&value, (r.width as usize).saturating_sub(LABEL_W));
-            crate::ui::draw_line(
-                frame.buffer_mut(),
-                r,
-                &Line::from(vec![
-                    Span::styled(format!("{label:<LABEL_W$}"), theme.style(Role::Muted)),
-                    Span::styled(shown, theme.style(role)),
-                ]),
-            );
-            y += 1;
-        }
-        y += 1;
+    let (title, footer, message) = (form.stage.title(), footer(form), message_text(form));
+    let one = |text: &str, role: Role| {
+        let text = Span::styled(truncate(text, columns), theme.style(role));
+        Part::Line(Line::from(text))
+    };
+    let mut parts = if let Some(found) = form.preview.as_ref().filter(|_| !form.preview_loading) {
+        room_found(&theme, found, columns)
     } else {
-        let target = truncate(&sanitize_line(&form.preview_target), inner.width as usize);
-        frame.render_widget(
-            Line::from(Span::styled(target, theme.style(Role::TitleFocused))),
-            row(inner, y),
-        );
-        y = below_head;
-        if y < content {
-            let room = inner.width as usize;
-            frame.render_widget(
-                Line::from(Span::styled(
-                    truncate(no_preview_words(room), room),
-                    theme.style(Role::Muted),
-                )),
-                row(inner, y),
-            );
-        }
-        y += 2;
-    }
-
-    let gap = u16::from(has_reason && y + 2 + button_rows <= inner.height);
-    y = y.min(content - gap.min(content));
-    if form.preview_has_reason() && y < inner.height {
-        let reason_rect = row(inner, y);
-        app.hits.add(reason_rect, hit(Click::Slot(0)));
+        let words = if form.preview_loading {
+            "Loading room preview…"
+        } else {
+            no_preview_words(columns)
+        };
+        vec![
+            one(&sanitize_line(&form.preview_target), Role::TitleFocused),
+            Part::Gap,
+            one(words, Role::Muted),
+        ]
+    };
+    parts.push(Part::Gap);
+    let has_reason = form.preview_has_reason();
+    let labels: Vec<&str> = form.preview_buttons().iter().map(|it| it.label()).collect();
+    let (focus, first) = (form.focus, usize::from(has_reason));
+    if has_reason {
         let reason = Field::new("Reason", &mut form.preview_reason, InputTarget::NewField(0));
-        let reason = reason.focused(form.focus == 0).waiting(busy);
-        form_field(frame, &mut app.hits, &theme, reason_rect, reason);
-        y += 1 + gap;
+        let reason = reason.focused(focus == 0).waiting(busy);
+        parts.extend([Part::Field(reason), Part::Gap]);
     }
+    if busy {
+        // Their rows stay: nothing moves while the server is asked.
+        parts.extend((0..rows_of(&labels, room)).map(|_| Part::Gap));
+    } else {
+        let pill = |(at, label): (usize, &'static str)| {
+            Pill::with_focus(label, hit(Click::PreviewBtn(at)), focus == first + at)
+        };
+        parts.push(Part::Buttons(
+            labels.into_iter().enumerate().map(pill).collect(),
+        ));
+    }
+    if let Some((text, role)) = message {
+        let kept = 0;
+        parts.extend([Part::Gap, Part::News(News { text, role, kept })]);
+    }
+    let window = Form {
+        width: WIDTH,
+        title,
+        footer,
+        parts,
+    };
+    draw_form(frame, app, area, window);
+}
 
-    if !busy {
-        let base = usize::from(form.preview_has_reason());
-        // Where not even the buttons have their rows, the one with the focus is in sight.
-        let focused = form.focus.checked_sub(base).and_then(|at| placed.get(at));
-        let first = focused.map_or(0, |(line, _)| {
-            let line = usize::from(*line);
-            let rows = usize::from(inner.height.saturating_sub(y));
-            crate::scroll::to_show(0, line..line + 1, rows, usize::from(button_rows)) as u16
-        });
-        for (idx, (label, (line, x))) in labels.into_iter().zip(placed).enumerate() {
-            let Some(line) = line.checked_sub(first) else {
-                continue;
-            };
-            let line = row(inner, y + line);
-            let start = line.x + x;
-            let w = (width(label) as u16).min(line.right().saturating_sub(start));
-            let r = Rect::new(start, line.y, w, line.height);
-            button(frame, &theme, r, label, form.focus == base + idx);
-            app.hits.add(r, hit(Click::PreviewBtn(idx)));
-        }
+/// What a server tells of a room: its name, what it is about, and what one has to know before
+/// joining it.
+fn room_found(theme: &Theme, found: &RoomPreview, room: usize) -> Vec<Part<'static>> {
+    const LABEL: usize = 13;
+    /// The columns of the room's tile, with the one after it.
+    const TILE: usize = 3;
+    let clean = |text: &Option<String>| {
+        let text = text.as_deref().map(sanitize_line);
+        text.filter(|text| !text.is_empty())
+    };
+    let id = sanitize_line(&found.room_id);
+    let address = clean(&found.canonical_alias).unwrap_or_else(|| id.clone());
+    let name = clean(&found.name).unwrap_or_else(|| address.clone());
+    let (badge, badge_role) = match found.membership {
+        PreviewMembership::Joined => (" · already joined", Role::StatusOk),
+        PreviewMembership::Invited => (" · invited", Role::TitleFocused),
+        PreviewMembership::Knocked => (" · request pending", Role::Muted),
+        PreviewMembership::Banned => (" · banned", Role::Error),
+        PreviewMembership::None => ("", Role::Text),
+    };
+    let bold = theme.style(Role::TitleFocused).add_modifier(Modifier::BOLD);
+    let shown = truncate(&name, room.saturating_sub(TILE + width(badge)));
+    let head = Line::from(vec![
+        avatar_tile(theme, &found.room_id, &name),
+        Span::raw(" "),
+        Span::styled(shown, bold),
+        Span::styled(badge, theme.style(badge_role)),
+    ]);
+    let mut parts = vec![Part::Line(head), Part::Gap];
+    if let Some(topic) = clean(&found.topic) {
+        let lines = wrap(&topic, room).into_iter().take(3);
+        let topic = lines.map(|line| (line, theme.style(Role::Muted))).collect();
+        parts.extend([Part::Words(topic), Part::Gap]);
     }
-    message(frame, &theme, form, inner, y + button_rows + 1);
+    let encryption = match found.encrypted {
+        Some(true) => ("on", Role::StatusOk),
+        Some(false) => ("off · not encrypted", Role::Text),
+        None => ("unknown", Role::Muted),
+    };
+    let history = match found.world_readable {
+        true => "world readable (anyone can read)",
+        false => "members only",
+    };
+    let members = found.joined_members.to_string();
+    let facts = [
+        ("Address", (address.as_str(), Role::Text)),
+        ("Members", (members.as_str(), Role::Text)),
+        ("Join rule", (found.join_rule.label(), Role::Text)),
+        ("Encryption", encryption),
+        ("History", (history, Role::Text)),
+    ];
+    parts.extend(facts.map(|(label, (value, role))| {
+        let value = truncate(value, room.saturating_sub(LABEL));
+        Part::Line(Line::from(vec![
+            Span::styled(format!("{label:<LABEL$}"), theme.style(Role::Muted)),
+            Span::styled(value, theme.style(role)),
+        ]))
+    }));
+    parts
 }
 
 /// The people found, below the field: as many as there is room for, with the highlighted one
@@ -1320,140 +1239,59 @@ fn user_search_rows(
     }
 }
 
-/// A labelled switch with the same label column as `field`.
-fn switch(
-    frame: &mut Frame,
-    theme: &Theme,
-    rect: Rect,
-    label: &str,
-    value: Vec<Span<'static>>,
-    focused: bool,
-) {
-    if rect.width == 0 {
-        return;
-    }
-    let label_style = if focused {
-        theme.style(Role::TitleFocused)
-    } else {
-        theme.style(Role::Muted)
-    };
-    let mut spans = vec![Span::styled(format!("{label:<13}"), label_style)];
-    spans.extend(value);
-    crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
-}
-
+/// A new room or space. Its controls stand on every other row where the screen has room for that,
+/// else below each other. The rows left below them are kept for what comes of it: nothing moves
+/// when that comes, unless it needs more than there are.
 fn create(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
-    let Some(rect) = centered(area, 66, 16) else {
-        return;
-    };
-    let inner = popup(frame, app, area, rect, form.stage.title(), footer(form));
+    const CONTROLS: u16 = NewPopup::BUTTON as u16 + 1;
+    /// With the blank rows above, between and below them.
+    const APART: u16 = 2 * CONTROLS + 1;
+    let rows = most_rows(area).min(APART + 3);
+    let apart = rows > APART;
+    let kept = rows.saturating_sub(if apart { APART } else { CONTROLS });
+
+    let columns = usize::from(room_for_text(area, WIDTH));
     let theme = app.theme.clone();
     let busy = form.busy.is_some();
     let focus = form.focus;
-    let focused = |slot: usize| !busy && focus == slot;
-    // Every other row when there is room; where there is none for all, the one with the
-    // focus is in sight.
-    let pitch = if inner.height >= 12 { 2 } else { 1 };
-    let first = scroll::to_show(
-        0,
-        focus..focus + 1,
-        inner.height as usize,
-        NewPopup::BUTTON + 1,
-    );
-    let at = |slot: usize| {
-        slot.checked_sub(first).map_or(Rect::default(), |line| {
-            row(inner, (pitch - 1) + line as u16 * pitch)
+    let space = form.stage == Stage::CreateSpace;
+    let (title, footer) = (form.stage.title(), footer(form));
+    let (text, role) = message_text(form).unwrap_or((String::new(), Role::Muted));
+    let field = |label, value, slot: usize| {
+        let field = Field::new(label, value, InputTarget::NewField(slot));
+        field.focused(focus == slot).waiting(busy)
+    };
+    let choice = |label, value, slot: usize| {
+        Part::Choice(Choice {
+            label,
+            value,
+            focused: !busy && focus == slot,
+            hit: (!busy).then(|| hit(Click::Flip(slot))),
         })
     };
 
-    for (slot, label, value) in [
-        (NewPopup::NAME, "Name", &mut form.name),
-        (NewPopup::TOPIC, "Topic", &mut form.topic),
-    ] {
-        let rect = at(slot);
-        app.hits.add(rect, hit(Click::Slot(slot)));
-        let value = Field::new(label, value, InputTarget::NewField(slot));
-        let value = value.focused(focus == slot).waiting(busy);
-        form_field(frame, &mut app.hits, &theme, rect, value);
-    }
-
-    let arrow = theme.style(Role::StatusKey);
-    let access = at(NewPopup::ACCESS);
-    let text = if form.public {
+    let access = if form.public {
         "Public · anyone can join by its address"
     } else {
         "Private · by invitation only"
     };
-    switch(
-        frame,
-        &theme,
-        access,
-        "Access",
-        vec![
-            Span::styled("◂ ", arrow),
-            Span::styled(
-                truncate(text, access.width.saturating_sub(17) as usize),
-                theme.style(Role::Text),
-            ),
-            Span::styled(" ▸", arrow),
-        ],
-        focused(NewPopup::ACCESS),
-    );
-    app.hits.add(access, hit(Click::Flip(NewPopup::ACCESS)));
-
-    let extra = at(NewPopup::EXTRA);
-    if form.public {
-        app.hits.add(extra, hit(Click::Slot(NewPopup::EXTRA)));
-        if form.alias.starts_with('#') {
-            let target = InputTarget::NewField(NewPopup::EXTRA);
-            let address = Field::new("Address", &mut form.alias, target)
-                .focused(focus == NewPopup::EXTRA)
-                .waiting(busy);
-            form_field(frame, &mut app.hits, &theme, extra, address);
-        } else if extra.width > 0 {
-            const LABEL: usize = 13;
-            let room = (extra.width as usize).saturating_sub(LABEL + 2);
-            let view = form.alias.view(room, false);
-            let is_focused = focused(NewPopup::EXTRA);
-            let label_style = if is_focused {
-                theme.style(Role::TitleFocused)
-            } else {
-                theme.style(Role::Muted)
-            };
-            let underline = "_".repeat(room.saturating_sub(width(&view.text)));
-            crate::ui::draw_line(
-                frame.buffer_mut(),
-                extra,
-                &Line::from(vec![
-                    Span::styled(format!("{:<LABEL$}", "Address"), label_style),
-                    Span::raw("#"),
-                    Span::raw(view.text),
-                    Span::styled(underline, theme.style(Role::Border)),
-                ]),
-            );
-            if is_focused {
-                let x =
-                    extra.x + (LABEL + 1 + view.cursor_col).min(extra.width as usize - 1) as u16;
-                frame.set_cursor_position(Position::new(x, extra.y));
-            }
-            if !busy {
-                app.hits.add(
-                    Rect::new(extra.x, extra.y, (LABEL as u16 + 1).min(extra.width), 1),
-                    HitId::InputLabel(InputTarget::NewField(NewPopup::EXTRA)),
-                );
-                app.hits.add(
-                    Rect::new(
-                        extra.x + LABEL as u16 + 1,
-                        extra.y,
-                        extra.width.saturating_sub(LABEL as u16 + 1),
-                        1,
-                    ),
-                    HitId::Input(InputTarget::NewField(NewPopup::EXTRA)),
-                );
-            }
-        }
-    } else if form.stage == Stage::Create {
-        let (dot, role) = if form.encrypted {
+    let arrow = theme.style(Role::StatusKey);
+    let access = vec![
+        Span::styled("◂ ", arrow),
+        Span::styled(
+            truncate(access, columns.saturating_sub(17)),
+            theme.style(Role::Text),
+        ),
+        Span::styled(" ▸", arrow),
+    ];
+    let extra = if form.public {
+        let mark = if form.alias.starts_with('#') { "" } else { "#" };
+        Part::Field(field("Address", &mut form.alias, NewPopup::EXTRA).mark(mark))
+    } else if space {
+        // (A public one has its address there.)
+        Part::Gap
+    } else {
+        let (text, role) = if form.encrypted {
             ("● on", Role::StatusOk)
         } else {
             (
@@ -1461,39 +1299,46 @@ fn create(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
                 Role::Muted,
             )
         };
-        switch(
-            frame,
-            &theme,
-            extra,
-            "Encryption",
-            vec![Span::styled(
-                truncate(dot, extra.width.saturating_sub(13) as usize),
-                theme.style(role),
-            )],
-            focused(NewPopup::EXTRA),
-        );
-        app.hits.add(extra, hit(Click::Flip(NewPopup::EXTRA)));
-    }
-
-    let buttons = at(NewPopup::BUTTON);
-    if !busy && buttons.width > 0 {
-        let label = if form.stage == Stage::CreateSpace {
+        let text = truncate(text, columns.saturating_sub(13));
+        let value = vec![Span::styled(text, theme.style(role))];
+        choice("Encryption", value, NewPopup::EXTRA)
+    };
+    let button = if busy {
+        Part::Gap
+    } else {
+        let label = if space {
             " Create space "
         } else {
             " Create room "
         };
-        let w = (width(label) as u16).min(buttons.width);
-        let rect = Rect::new(buttons.x, buttons.y, w, 1);
-        button(frame, &theme, rect, label, form.focus == NewPopup::BUTTON);
-        app.hits.add(rect, hit(Click::Submit));
+        let focused = focus == NewPopup::BUTTON;
+        Part::Buttons(vec![Pill::with_focus(label, hit(Click::Submit), focused)])
+    };
+    let controls = [
+        Part::Field(field("Name", &mut form.name, NewPopup::NAME)),
+        Part::Field(field("Topic", &mut form.topic, NewPopup::TOPIC)),
+        choice("Access", access, NewPopup::ACCESS),
+        extra,
+        button,
+    ];
+    let mut parts = Vec::new();
+    for control in controls {
+        parts.extend(apart.then_some(Part::Gap));
+        parts.push(control);
     }
-    message(
-        frame,
-        &theme,
-        form,
-        inner,
-        (pitch - 1) + (NewPopup::BUTTON as u16 + 1) * pitch,
-    );
+    parts.extend(apart.then_some(Part::Gap));
+    parts.push(Part::News(News {
+        text,
+        role,
+        kept: kept.into(),
+    }));
+    let window = Form {
+        width: WIDTH,
+        title,
+        footer,
+        parts,
+    };
+    draw_form(frame, app, area, window);
 }
 
 #[cfg(test)]

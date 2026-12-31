@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 
 use super::field::{Field, form_field};
 use super::hit::{HitId, InputTarget};
-use super::modal::{centered, popup, row};
+use super::modal::{centered, draw_last_row, popup, row};
 use crate::app::App;
 use crate::app::question::About;
 use crate::keywords::{KeywordsPopup, Pending, confirm_prompt};
@@ -124,13 +124,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
         }
     } else {
         let (text, role) = status_text(state);
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(&text, inner.width as usize),
-                theme.style(role),
-            )),
-            row(inner, status_y),
-        );
+        draw_last_row(frame, &theme, inner, (&text, role));
     }
 }
 

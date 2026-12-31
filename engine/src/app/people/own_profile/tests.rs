@@ -341,3 +341,88 @@ fn an_own_name_put_on_our_messages_is_told_apart_as_it_is_now() {
     assert_eq!(name_of(&app, "t1"), "Sammy (@alice:example.org)");
     assert_eq!(name_of(&app, "t3"), "Sammy (@sammy:elsewhere.org)");
 }
+
+/// The screen of this size with the own profile on it, and the app.
+fn profile(
+    (width, height, phone): (u16, u16, bool),
+    set: impl Fn(&mut crate::people::OwnProfilePopup),
+) -> (String, App) {
+    let mut app = App::demo();
+    if phone {
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+    }
+    let own = OwnProfile {
+        display_name: Some("Alice M".into()),
+        avatar: Some("mxc://example.org/av1".into()),
+        ..OwnProfile::default()
+    };
+    let user_id = Some("@alice:example.org".to_owned());
+    let mut form = crate::people::OwnProfilePopup::new(user_id, Some(&own));
+    set(&mut form);
+    app.modal = Some(Modal::OwnProfile(form));
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    (terminal.backend().to_string(), app)
+}
+
+/// Nothing was said of it on a low screen: Enter seemed to do nothing. What has the focus is
+/// beside it.
+#[test]
+fn a_profile_that_could_not_be_saved_says_why_on_the_lowest_screen() {
+    use crate::people::OwnProfilePopup as Own;
+    use crate::ui::hit::{HitId, InputTarget};
+
+    let controls = [
+        (Own::NAME_INPUT, HitId::Input(InputTarget::OwnProfileName)),
+        (Own::SAVE_NAME, HitId::OwnProfileSlot(Own::SAVE_NAME)),
+        (
+            Own::AVATAR_PATH,
+            HitId::Input(InputTarget::OwnProfileAvatar),
+        ),
+        (Own::SET_AVATAR, HitId::OwnProfileSlot(Own::SET_AVATAR)),
+        (
+            Own::REMOVE_AVATAR,
+            HitId::OwnProfileSlot(Own::REMOVE_AVATAR),
+        ),
+    ];
+    let terminal = (6..=12).flat_map(|height| [(41, height, false), (100, height, false)]);
+    let phone = (8..=21).map(|height| (41, height, true));
+    for screen in terminal.chain(phone) {
+        for (focus, control) in controls {
+            let (text, app) = profile(screen, |form| {
+                form.focus = focus;
+                form.error = Some("That name is too long.".into());
+            });
+            assert!(
+                text.contains("That name is too long."),
+                "{screen:?}: {text}"
+            );
+            assert!(app.hits.rect_of(control).is_some(), "{screen:?}: {text}");
+        }
+    }
+}
+
+/// It was cut in every window of a phone, above it two blank rows.
+#[test]
+fn a_long_error_of_the_own_profile_can_be_read_to_its_end() {
+    let error = "The server does not take a picture that is larger than five megabytes.";
+    let rows = |error: Option<&str>| {
+        let (text, app) = profile((41, 30, true), |form| {
+            form.error = error.map(str::to_owned);
+        });
+        // (The first of them: the key bar is one as well.)
+        let mut places = app.hits.entries().iter();
+        let window = places.find(|(_, hit)| *hit == crate::ui::hit::HitId::Overlay);
+        let window = window.unwrap().0;
+        (text, window)
+    };
+    let (text, window) = rows(Some(error));
+    for part in ["The server does not take a picture", "megabytes."] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert_eq!(rows(None).1, window, "it stays as large as it is");
+}
