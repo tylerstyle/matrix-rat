@@ -17,6 +17,7 @@ use super::Input;
 use super::gate::{Gate, Shut};
 use super::looks::AsksForPeople;
 use super::owner::{Clock, Ended, Owner, Timer, Told, moves};
+use super::reasons::Reasons;
 use super::rules::session::Session;
 use crate::matrix::{MatrixEvent, MatrixEventTx, sync_retry};
 use crate::reply_guard::TASK_RESTART_BACKOFFS;
@@ -48,6 +49,7 @@ pub(in crate::matrix) struct Outbox(pub(super) Arc<Shared>);
 pub(super) struct Shared {
     pub(super) gate: Arc<Gate>,
     pub(super) session: watch::Receiver<Session>,
+    pub(super) reasons: watch::Receiver<Reasons>,
     /// The way to the owner, and to the user once the owner is gone. `None`: there is none, and none is
     /// missed ([`Outbox::nobody`]).
     pub(super) owner: Option<(UnboundedSender<Told>, MatrixEventTx)>,
@@ -67,7 +69,8 @@ impl Outbox {
     /// The same behind this write fence.
     pub(in crate::matrix) fn nobody_behind(fence: watch::Receiver<bool>) -> Self {
         let session = watch::channel(Session::of_nobody()).1;
-        Self::over(Gate::of_nobody(fence), session, None)
+        let reasons = watch::channel(Reasons::default()).1;
+        Self::over(Gate::of_nobody(fence), session, reasons, None)
     }
 
     #[cfg_attr(
@@ -80,11 +83,13 @@ impl Outbox {
     fn over(
         gate: Gate,
         session: watch::Receiver<Session>,
+        reasons: watch::Receiver<Reasons>,
         owner: Option<(UnboundedSender<Told>, MatrixEventTx)>,
     ) -> Self {
         Self(Arc::new(Shared {
             gate: Arc::new(gate),
             session,
+            reasons,
             owner,
             #[cfg(all(test, not(target_family = "wasm")))]
             by_hand: None,
@@ -256,10 +261,16 @@ pub(in crate::matrix) struct Keeper {
     manner: Manner,
     fence: watch::Receiver<bool>,
     timer: Timer,
-    /// Until the owner begins: what it is told, and where it tells of the session.
-    waiting: Option<(UnboundedReceiver<Told>, watch::Sender<Session>)>,
+    /// Until the owner begins: what it is told, and where it tells of the session and of the rooms.
+    waiting: Option<Waits>,
     task: Option<JoinHandle<()>>,
 }
+
+type Waits = (
+    UnboundedReceiver<Told>,
+    watch::Sender<Session>,
+    watch::Sender<Reasons>,
+);
 
 impl Keeper {
     /// For the session of `client`. All rooms are off from now on, and stay off until
@@ -273,13 +284,14 @@ impl Keeper {
         let (told, waits) = unbounded_channel();
         let now = (manner.clock)().0;
         let (session, sees) = watch::channel(Session::new(now, manner.patience));
+        let (reasons, hears) = watch::channel(Reasons::default());
         let gate = Gate::new(client, fence.clone()).await;
         Self {
-            outbox: Outbox::over(gate, sees, Some((told, events))),
+            outbox: Outbox::over(gate, sees, hears, Some((told, events))),
             manner,
             fence,
             timer: Timer::default(),
-            waiting: Some((waits, session)),
+            waiting: Some((waits, session, reasons)),
             task: None,
         }
     }
@@ -301,7 +313,7 @@ impl Keeper {
         Lists: Fn() -> List + SendOutsideWasm + SyncOutsideWasm + 'static,
         List: Stream<Item = bool> + Unpin + SendOutsideWasm + 'static,
     {
-        let Some((told, session)) = self.waiting.take() else {
+        let Some((told, session, reasons)) = self.waiting.take() else {
             return;
         };
         let gate = self.outbox.0.gate.clone();
@@ -312,6 +324,7 @@ impl Keeper {
             lists,
             fence: self.fence.clone(),
             session,
+            reasons,
             timer: self.timer.clone(),
             clock: self.manner.clock.clone(),
             patience: self.manner.patience,

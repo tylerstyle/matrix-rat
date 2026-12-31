@@ -22,12 +22,14 @@ use matrix_sdk::ruma::events::sticker::StickerEventContent;
 use matrix_sdk_ui::timeline::Timeline;
 use tokio::sync::oneshot;
 
-use super::{NOT_IN_THIS_ROOM, Parked, Timelines, content_without_relation, is_joined, to_send};
+use super::{
+    NOT_IN_THIS_ROOM, Parked, Timelines, content_without_relation, is_joined, noted, to_send,
+};
 use crate::format::Outgoing;
 use crate::logsafe;
 use crate::matrix::lanes::{Answer, Rest, Turn, Why};
 use crate::matrix::waited::Which;
-use crate::matrix::{MatrixEvent, STOPPED, SdkResult, threads, upload};
+use crate::matrix::{MatrixEvent, NotedEdit, STOPPED, SdkResult, threads, upload};
 use crate::model::ItemRef;
 
 /// The timeline that something in a lane is sent through.
@@ -91,7 +93,26 @@ impl Timelines {
     /// Changes a text of ours into `message`. Answered either way: until the send queue holds it,
     /// the app keeps what was written (`App::hand_edit`).
     pub(super) fn edit_text(&mut self, send: u64, room_id: &str, item: ItemRef, message: Outgoing) {
-        let answer = Answer::new(self.events.clone(), move |why| match why {
+        let new = content_without_relation(&message).map(to_send::New::Message);
+        self.edit(room_id, self.told_of_edit(send), Some(send), item, new);
+    }
+
+    /// Tells what becomes of `edits`, which were noted beside the send queue in a session before this
+    /// one. The app has the words of each, and hears an answer for each.
+    pub(super) fn watch_edits(&self, edits: Vec<NotedEdit>) {
+        for edit in edits {
+            let send = edit.send;
+            let mut answer = self.told_of_edit(send);
+            match noted::Beside::of(edit) {
+                Some(beside) => self.noted.add_again(beside, send, answer),
+                None => answer.not_sent(Why::Unsure),
+            }
+        }
+    }
+
+    /// The answer for the change `send` of a text.
+    fn told_of_edit(&self, send: u64) -> Answer {
+        Answer::new(self.events.clone(), move |why| match why {
             Why::Stopped => MatrixEvent::EditNotSent {
                 send,
                 reason: STOPPED.to_owned(),
@@ -101,10 +122,7 @@ impl Timelines {
                 send,
                 reason: format!("Could not edit: {why}"),
             },
-        });
-        let new = content_without_relation(&message).map(to_send::New::Message);
-        let queued = Some(MatrixEvent::EditQueued(send));
-        self.edit(room_id, answer, queued, item, new);
+        })
     }
 
     /// Changes a poll of ours into `new`, which has its words for clients that know no polls, too.
@@ -119,13 +137,13 @@ impl Timelines {
         self.edit(room_id, answer, None, item, new);
     }
 
-    /// Changes `item`, a message of ours, into `new`. `answer` says why it is not sent, and
-    /// `queued`, if there is anything to say then, that it is with the send queue.
+    /// Changes `item`, a message of ours, into `new`. `answer` says why it is not sent. `send` is the
+    /// number of the change, if the app keeps what was written until it is with the send queue.
     fn edit(
         &mut self,
         room_id: &str,
         answer: Answer,
-        queued: Option<MatrixEvent>,
+        send: Option<u64>,
         item: ItemRef,
         new: Result<to_send::New>,
     ) {
@@ -136,15 +154,24 @@ impl Timelines {
                 return answer.refuse(format!("{err:#}"));
             }
         };
-        let went = self.went.clone();
+        let (went, noted, events) = (self.went.clone(), self.noted.clone(), self.events.clone());
         self.in_lane_shown(
             room_id,
             answer,
             move |mut turn, timeline, mut answer| async move {
                 let changed = change(&mut turn, &timeline, &went, &mut answer, &item, new).await;
-                match (changed, queued) {
-                    (Some(Ok(())), Some(queued)) => answer.give(queued),
-                    (changed, _) => tell_alone(changed, answer),
+                if matches!(changed, Some(Ok(_))) {
+                    noted.is_over(&item);
+                }
+                match (changed, send) {
+                    (Some(Ok(Some(beside))), send) => {
+                        if let Some(send) = send {
+                            let _ = events.send(MatrixEvent::EditNoted(beside.named(send)));
+                        }
+                        noted.add(beside, send, answer);
+                    }
+                    (Some(Ok(None)), Some(send)) => answer.give(MatrixEvent::EditQueued(send)),
+                    (changed, _) => tell_alone(changed.map(|done| done.map(|_| ())), answer),
                 }
             },
         );
@@ -369,8 +396,8 @@ impl Timelines {
 }
 
 /// Changes `item`, a message of ours that `timeline` shows, into `new`: in the send queue where it
-/// waits there still, else with a message about it. `None` if the session stopped before that was
-/// done, which `answer` says.
+/// waits there still, else with a message about it. If it is only noted beside the queue this says
+/// where. `None` if the session stopped before that was done, which `answer` says.
 async fn change(
     turn: &mut Turn,
     timeline: &Timeline,
@@ -378,7 +405,7 @@ async fn change(
     answer: &mut Answer,
     item: &ItemRef,
     new: to_send::New,
-) -> Option<Result<()>> {
+) -> Option<Result<Option<noted::Beside>>> {
     let mut gone = false;
     loop {
         let made = to_send::change(timeline, went, item, new.clone(), gone);
@@ -386,16 +413,26 @@ async fn change(
             Ok(to_send::Change::Sent(change)) => {
                 let queue = timeline.send(change);
                 let queued = turn.write(timeline.room(), answer, queue).await?;
-                return Some(queued.sdk().map(|_| ()));
+                return Some(queued.sdk().map(|_| None));
             }
             Ok(to_send::Change::Waits(handle, new)) => {
-                turn.write(timeline.room(), answer, handle.edit(new))
-                    .await?
+                let writes = async {
+                    let written = handle.edit(new).await;
+                    let beside = match item {
+                        ItemRef::Transaction(number) if matches!(written, Ok(true)) => {
+                            noted::beside(timeline.room(), number.as_str().into()).await
+                        }
+                        ItemRef::Transaction(_) | ItemRef::Event(_) => None,
+                    };
+                    (written, beside)
+                };
+                turn.write(timeline.room(), answer, writes).await?
             }
             Err(err) => return Some(Err(err)),
         };
+        let (written, beside) = written;
         match written.sdk() {
-            Ok(true) => return Some(Ok(())),
+            Ok(true) => return Some(Ok(beside)),
             // It went out in the meantime, and so the change was not written.
             Ok(false) => {
                 answer.nothing_written();

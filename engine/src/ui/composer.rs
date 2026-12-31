@@ -309,6 +309,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let in_thread = app.thread_open();
     let title = if in_thread { "Thread reply" } else { "Message" };
     let mut block = super::pane_block(app, Pane::Composer, title);
+    let mut leads = None;
     if let Some(said) = app.sends_wait_here() {
         // Between the corners, with a space on each side.
         let width = usize::from(area.width.saturating_sub(4));
@@ -317,14 +318,24 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             truncate(&said.narrow, width)
         };
-        block = block.title_bottom(Line::from(Span::styled(
-            format!(" {line} "),
-            app.theme.style(Role::Muted),
-        )));
+        let line = format!(" {line} ");
+        let role = match said.leads_to {
+            Some(_) => Role::Error,
+            None => Role::Muted,
+        };
+        leads = said.leads_to.map(|action| {
+            let width = crate::text::width(&line) as u16;
+            let bottom = area.bottom().saturating_sub(1);
+            (Rect::new(area.x + 1, bottom, width, 1), action)
+        });
+        block = block.title_bottom(Line::from(Span::styled(line, app.theme.style(role))));
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     app.hits.add(area, HitId::Pane(Pane::Composer));
+    if let Some((words, action)) = leads {
+        app.hits.add(words.intersection(area), HitId::Do(action));
+    }
     draw_own_badge(frame, app, area, title);
     // Until a row shows them, waiting files count as not seen.
     app.attach.hidden = !app.attachments().is_empty();

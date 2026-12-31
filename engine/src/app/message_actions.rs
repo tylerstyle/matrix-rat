@@ -113,13 +113,16 @@ impl App {
             Some(message)
                 if message.state == SendState::Sent && message.failed_change().is_some() =>
             {
-                let item = message.item.clone();
+                let (item, is_edit) = (message.item.clone(), message.edit_error.is_some());
                 if !self.is_demo() {
                     if !self.worker_live() {
                         self.show_toast("Not connected; cannot discard failed change right now");
                         return;
                     }
                     if let (Some(item), Some(room_id)) = (item, self.room_id()) {
+                        if is_edit {
+                            self.edits.thrown_away(&item);
+                        }
                         self.send_matrix(MatrixCmd::Discard { room_id, item });
                     }
                 }

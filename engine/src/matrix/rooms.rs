@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use matrix_sdk::ruma::{EventId, OwnedEventId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, RoomId};
 use matrix_sdk::{Client, Room, SendOutsideWasm};
 use matrix_sdk_ui::timeline::{
     RoomExt, Timeline, TimelineEventFocusThreadMode, TimelineFocus, TimelineReadReceiptTracking,
@@ -17,6 +17,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 
 use super::answer::{Listener as _, answer, caught};
+use super::convert::is_gone;
 use super::direct::Door;
 use super::first_room::View;
 use super::lanes::Lanes;
@@ -38,6 +39,7 @@ mod forward_changes;
 mod jump_to_date;
 mod message_actions;
 mod message_content;
+pub(super) mod noted;
 mod older_messages;
 mod polls;
 mod sending;
@@ -306,6 +308,12 @@ pub struct Timelines {
     went: to_send::Went,
     /// Has [`Self::went`] told.
     went_listens: rt::JoinHandle<()>,
+    /// Changes of messages that the SDK may still drop.
+    noted: noted::Noted,
+    /// Watches [`Self::noted`].
+    noted_watches: rt::JoinHandle<()>,
+    /// Tells the app why nothing goes out of a room. `None` while nobody turns the send queues.
+    held_up: Option<rt::JoinHandle<()>>,
     /// How far the user has read, for what is announced late.
     read_here: super::notify::ReadHere,
     /// Whoever turns the send queues.
@@ -328,6 +336,14 @@ impl Timelines {
         let outbox = Outbox::nobody();
         let lanes = Lanes::new(events.clone(), outbox.clone(), left.clone());
         let (went, went_listens) = to_send::Went::listen(&client, events.clone());
+        let is_left = {
+            let (client, left) = (client.clone(), left.clone());
+            move |room: &RoomId| {
+                let room = client.get_room(room);
+                room.is_none_or(|room| !is_joined(&room, &left))
+            }
+        };
+        let (noted, noted_watches) = noted::Noted::watch(client.clone(), went.clone(), is_left);
         Self {
             media: super::media::Media::new(client.clone(), events.clone()),
             previews: super::previews::Previews::new(client.clone(), events.clone()),
@@ -335,6 +351,9 @@ impl Timelines {
             uploads: super::upload::Uploads::new(client.clone(), events.clone()),
             went,
             went_listens,
+            noted,
+            noted_watches,
+            held_up: None,
             big_uploads: super::big_upload::BigUploads::new(client.clone(), events.clone()),
             client,
             cache: VecDeque::new(),
@@ -417,6 +436,10 @@ impl Timelines {
 
     pub(super) fn with_outbox(mut self, outbox: Outbox) -> Self {
         self.lanes.set_outbox(outbox.clone());
+        let tells = super::held_up::tells(self.client.clone(), outbox.clone(), self.events.clone());
+        if let Some(before) = self.held_up.replace(rt::spawn(tells)) {
+            before.abort();
+        }
         self.outbox = outbox;
         self
     }
@@ -615,6 +638,7 @@ impl Timelines {
     ) {
         let (ctl_tx, ctl_rx) = unbounded_channel();
         self.forward_ctl = Some(ctl_tx);
+        let reason = self.outbox.reason_in(room.room_id());
         self.forwarder = Some(rt::spawn(forward(
             room,
             timeline,
@@ -631,6 +655,7 @@ impl Timelines {
             self.bridge_fetcher.clone(),
             self.left.clone(),
             self.ended_polls.subscribe(),
+            reason,
             ctl_rx,
         )));
     }
@@ -712,6 +737,10 @@ impl Timelines {
         self.actions.abort_all();
         self.lookups.abort_all();
         self.went_listens.abort();
+        self.noted_watches.abort();
+        if let Some(task) = self.held_up.take() {
+            task.abort();
+        }
         self.unread_flags.stop();
     }
 }
@@ -1090,7 +1119,7 @@ impl Timelines {
                 if is_ignored_in(&self.ignored, item.sender()) {
                     return jump_failed("That message is from an ignored user.".to_owned());
                 }
-                if item.content().is_redacted() {
+                if is_gone(&item) {
                     return jump_failed("That message was deleted.".to_owned());
                 }
                 let timeline = self.cached(&cache_key).unwrap_or(cached);
@@ -1517,7 +1546,7 @@ async fn open_around(
     if is_ignored_in(&ignored, shown.sender()) {
         return Err(IGNORED.to_owned());
     }
-    if shown.content().is_redacted() {
+    if is_gone(shown) {
         return Err("That message was deleted.".to_owned());
     }
     let thread = thread_root.or_else(|| {

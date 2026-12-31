@@ -140,15 +140,15 @@ impl App {
     /// to the room's list of waiting files, which a room left out would drop, and its
     /// text to the message box there, where nobody would see it), a big upload there,
     /// running or failed (a failed one in a room no longer listed would be dropped, with
-    /// no way to try it again), or a change of a message there, on its way or kept as it
-    /// was not sent. An old room stays listed until it is sent or discarded, so that
+    /// no way to try it again), or a change of a message there, on its way, kept as it
+    /// was not sent, or one that the SDK may still drop. An old room stays listed until it is sent or discarded, so that
     /// nothing is lost.
     pub(super) fn outgoing_for(&self, room_id: &str) -> bool {
         self.recording_in(room_id)
             || self.attach.outgoing_in(room_id)
             || self.drafts.texts_out_in(room_id)
             || self.big_uploads.in_room(room_id)
-            || self.edits.in_room(room_id)
+            || self.edits.needs_room(room_id)
     }
 
     /// Room `room_id` as if it had been left out of the list as replaced without
@@ -599,6 +599,56 @@ mod tests {
         app.left_out_for_test(OLD);
         app.on_matrix(MatrixEvent::Rooms(vec![there]));
         assert!(!app.edits.any(), "it goes with the room");
+    }
+
+    /// A change that is noted beside the send queue is in the store, and the SDK may still drop it.
+    #[test]
+    fn an_old_room_stays_listed_until_a_change_there_is_dropped_no_more() {
+        for is_dropped in [true, false] {
+            let (mut app, mut commands) = connected();
+            let there = summary(OTHER, "Other", RoomCategory::Room);
+            app.on_matrix(MatrixEvent::Rooms(vec![old_room(), there.clone()]));
+            open(&mut app, OLD);
+            app.rooms[0].messages = vec![crate::model::Message {
+                item: Some(crate::model::ItemRef::Event("$ours".into())),
+                own: true,
+                ..Default::default()
+            }];
+            app.set_focus(crate::action::Pane::Composer);
+            app.edit_message(0);
+            app.composer.set_text("better");
+            app.perform(Action::Send);
+            let sent = std::iter::from_fn(|| commands.try_recv().ok());
+            let mut sent = sent.filter_map(|command| match command {
+                MatrixCmd::Edit { send, .. } => Some(send),
+                _ => None,
+            });
+            let send = sent.next().expect("the change goes to the worker");
+            app.on_matrix(MatrixEvent::EditNoted(crate::matrix::NotedEdit {
+                send,
+                room_id: OLD.into(),
+                message: "1".into(),
+                change: "2".into(),
+            }));
+            let new = new_room(RoomCategory::Room);
+            app.on_matrix(MatrixEvent::Rooms(vec![old_room(), there, new]));
+            open(&mut app, OTHER);
+            app.on_tick();
+            assert_eq!(listed(&app), [OLD, OTHER, NEW]);
+            app.on_matrix(match is_dropped {
+                true => MatrixEvent::EditNotSent {
+                    send,
+                    reason: "Could not edit: no answer".into(),
+                },
+                false => MatrixEvent::EditQueued(send),
+            });
+            app.on_tick();
+            assert_eq!(app.edits.any(), is_dropped);
+            match is_dropped {
+                true => assert_eq!(listed(&app), [OLD, OTHER, NEW]),
+                false => assert_eq!(listed(&app), [OTHER, NEW]),
+            }
+        }
     }
 
     /// A text on its way comes back into its room if it is not sent. So the old room stays until

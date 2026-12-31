@@ -334,6 +334,7 @@ impl Timelines {
             } => {
                 self.edit_text(send, &room_id, item, message);
             }
+            MatrixCmd::WatchEdits(edits) => self.watch_edits(edits),
             MatrixCmd::Pin {
                 room_id,
                 event_id,

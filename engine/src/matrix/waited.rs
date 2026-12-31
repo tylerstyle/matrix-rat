@@ -32,6 +32,8 @@
 //! Of an old store only the state store is opened, never a client on it, which would send.
 //! One that does not open is left as it is, without a mark, and does not stop the session.
 //!
+//! A text can also be in the queue and in a draft of one session: see [`twice`].
+//!
 //! A logout deletes the stores, and what waits in them with them, and so does leaving a room with
 //! what waits there: whether something does, the app asks before ([`Queued`]).
 
@@ -64,7 +66,9 @@ use crate::paths::Paths;
 use crate::rt;
 use crate::time::Instant;
 
+mod twice;
 mod which;
+pub(super) use twice::taken_out;
 pub(super) use which::Which;
 
 /// Where the [`Note`] is kept in the store of the session that took the texts.
@@ -857,7 +861,7 @@ impl Queued {
                 let until = Instant::now() + LOOK_INTO_ROOMS;
                 let found = list::all_in(&store, also, Ask::Once, until).await?;
                 let all = found.asked_to.is_none();
-                let places = found.drafts.into_iter().map(|(place, _)| place).collect();
+                let places = twice::only_drafts(&store, found.drafts).await?;
                 Ok((queued, There { places, all }))
             };
             let found = found.await;
@@ -1082,8 +1086,8 @@ async fn read_left(
     }))
 }
 
-/// `ask`: for all its drafts. Else only those it had taken over itself are read.
-async fn read(store: &Arc<DynStateStore>, ask: Option<Ask<'_>>, until: Instant) -> Result<Found> {
+/// What waits in the send queue of `store`: the texts, and how much else there is.
+async fn queue_in(store: &DynStateStore) -> Result<Found> {
     let mut found = Found::default();
     for room in store.load_rooms_with_unsent_requests().await? {
         let requests = store.load_send_queue_requests(&room).await?;
@@ -1092,6 +1096,12 @@ async fn read(store: &Arc<DynStateStore>, ask: Option<Ask<'_>>, until: Instant) 
             one.goes_into(room.as_str(), &mut found);
         }
     }
+    Ok(found)
+}
+
+/// `ask`: for all its drafts. Else only those it had taken over itself are read.
+async fn read(store: &Arc<DynStateStore>, ask: Option<Ask<'_>>, until: Instant) -> Result<Found> {
+    let mut found = queue_in(store).await?;
     // (Of the browser: no start of this session tells them any more.)
     let uploads = super::big_upload::notes::left::left_in(store).await?;
     found.unsent.files = found.unsent.files.saturating_add(uploads);

@@ -64,6 +64,28 @@ fn changes(
     sent[0].0
 }
 
+fn noted(send: u64) -> NotedEdit {
+    NotedEdit {
+        send,
+        room_id: "!a".to_owned(),
+        message: "n1".to_owned(),
+        change: format!("change {send}"),
+    }
+}
+
+/// The change stands beside the send queue, and the SDK may still drop it.
+fn is_noted(app: &mut App, send: u64) {
+    app.on_matrix(MatrixEvent::EditNoted(noted(send)));
+}
+
+/// The change has a number in the send queue, too, and goes out from there.
+fn went(send: u64) -> MatrixEvent {
+    MatrixEvent::MessageWent {
+        number: noted(send).change,
+        event_id: "$changed".to_owned(),
+    }
+}
+
 fn not_sent(app: &mut App, send: u64) {
     app.on_matrix(MatrixEvent::EditNotSent {
         send,
@@ -229,7 +251,18 @@ enum What {
     Queued,
     NotSent,
     Unsure,
+    /// The same, for one that was noted beside the queue first.
+    NotedAndQueued,
+    NotedAndNotSent,
 }
+
+const ANSWERS: [What; 5] = [
+    What::Queued,
+    What::NotSent,
+    What::Unsure,
+    What::NotedAndQueued,
+    What::NotedAndNotSent,
+];
 
 /// Every way in which `changes` changes of a message and an answer for each can follow one another,
 /// after the steps `so_far`.
@@ -248,7 +281,7 @@ fn all_orders(changes: usize, so_far: &mut Vec<Step>, all: &mut Vec<Vec<Step>>) 
         next.push(Step::Changes);
     }
     for n in (0..made).filter(|n| !answered(*n)) {
-        next.extend([What::Queued, What::NotSent, What::Unsure].map(|what| Step::Answers(n, what)));
+        next.extend(ANSWERS.map(|what| Step::Answers(n, what)));
     }
     for step in next {
         so_far.push(step);
@@ -266,8 +299,8 @@ fn whatever_is_answered_and_when_the_last_change_of_a_message_counts() {
     for changes in [2, 3] {
         all_orders(changes, &mut Vec::new(), &mut all);
     }
-    // (3 orders of two changes with 9 answers, and 15 of three with 27.)
-    assert_eq!(all.len(), 3 * 9 + 15 * 27);
+    // (3 orders of two changes with 25 answers, and 15 of three with 125.)
+    assert_eq!(all.len(), 3 * 25 + 15 * 125);
     let (mut app, mut commands) = connected();
     for steps in all {
         app.edits = EditsOut::default();
@@ -287,20 +320,26 @@ fn whatever_is_answered_and_when_the_last_change_of_a_message_counts() {
                 }
                 Step::Answers(n, what) => {
                     let send = sent[n].0;
+                    if matches!(what, What::NotedAndQueued | What::NotedAndNotSent) {
+                        is_noted(&mut app, send);
+                    }
                     app.on_matrix(match what {
-                        What::Queued => MatrixEvent::EditQueued(send),
-                        What::NotSent => MatrixEvent::EditNotSent {
+                        What::Queued | What::NotedAndQueued => MatrixEvent::EditQueued(send),
+                        What::NotSent | What::NotedAndNotSent => MatrixEvent::EditNotSent {
                             send,
                             reason: REASON.to_owned(),
                         },
                         What::Unsure => MatrixEvent::EditUnsure(send),
                     });
                     let last = n + 1 == sent.len();
-                    last_is_not_sent |= last && what != What::Queued;
+                    let is_queued = matches!(what, What::Queued | What::NotedAndQueued);
+                    last_is_not_sent |= last && !is_queued;
                     let said = match what {
                         _ if !last => String::new(),
-                        What::Queued => String::new(),
-                        What::NotSent => format!("{REASON}: it comes back into the message box"),
+                        What::Queued | What::NotedAndQueued => String::new(),
+                        What::NotSent | What::NotedAndNotSent => {
+                            format!("{REASON}: it comes back into the message box")
+                        }
                         What::Unsure => {
                             format!("{MAYBE_CHANGED}: it comes back into the message box")
                         }
@@ -316,6 +355,253 @@ fn whatever_is_answered_and_when_the_last_change_of_a_message_counts() {
         }
         assert!(!app.edits.any_out(), "{steps:?}");
     }
+}
+
+/// The SDK had noted the change beside its queue, and dropped it: until it is known the text is kept.
+/// Nothing of it would be lost with the page meanwhile, as the store has it.
+#[test]
+fn a_change_that_the_sdk_drops_later_comes_back() {
+    let (mut app, mut commands) = connected();
+    let send = changes(&mut app, &mut commands, 1, "better");
+    is_noted(&mut app, send);
+    assert!(!app.edits.any());
+    assert_eq!(app.edits.count(), 0);
+    assert_eq!(app.unsent(), Queued::Something(0));
+    not_sent(&mut app, send);
+    assert_eq!(
+        toast(&app),
+        format!("{REASON}: it comes back into the message box")
+    );
+    app.on_tick();
+    assert_eq!(box_holds(&app), (ComposeMode::Edit(1), "better"));
+}
+
+/// Whatever ends the wait for it, no later word brings it back.
+#[test]
+fn a_noted_change_is_forgotten_once_it_does_not_count_any_more() {
+    type Ends = fn(&mut App, &mut UnboundedReceiver<MatrixCmd>, u64);
+    let ends: [(&str, Ends); 6] = [
+        ("it is queued", |app, _, send| {
+            app.on_matrix(MatrixEvent::EditQueued(send));
+        }),
+        ("it went out", |app, _, send| app.on_matrix(went(send))),
+        ("a later one is queued", |app, commands, _| {
+            let later = changes(app, commands, 1, "best");
+            app.on_matrix(MatrixEvent::EditQueued(later));
+        }),
+        ("a later one is noted, and queued", |app, commands, _| {
+            let later = changes(app, commands, 1, "best");
+            is_noted(app, later);
+            app.on_matrix(MatrixEvent::EditQueued(later));
+        }),
+        ("the message is deleted", |app, _, _| {
+            app.edits.forget(&ItemRef::Event("$e1".to_owned()));
+        }),
+        ("the room is left", |app, _, _| app.edits.forget_room("!a")),
+    ];
+    for (what, ends) in ends {
+        let (mut app, mut commands) = connected();
+        let send = changes(&mut app, &mut commands, 1, "better");
+        is_noted(&mut app, send);
+        ends(&mut app, &mut commands, send);
+        assert!(!app.edits.needs_room("!a"), "{what}");
+        app.toast = None;
+        not_sent(&mut app, send);
+        assert_eq!(kept(&app), [""; 0], "{what}");
+    }
+}
+
+/// The last that is heard of a change before the worker is gone, or its session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LastWord {
+    Nothing,
+    Queued,
+    Went,
+    NotSent,
+    Unsure,
+}
+
+impl LastWord {
+    fn is_said(self, app: &mut App, send: u64) {
+        match self {
+            Self::Nothing => {}
+            Self::Queued => app.on_matrix(MatrixEvent::EditQueued(send)),
+            Self::Went => app.on_matrix(went(send)),
+            Self::NotSent => not_sent(app, send),
+            Self::Unsure => app.on_matrix(MatrixEvent::EditUnsure(send)),
+        }
+    }
+
+    fn is_sent(self) -> bool {
+        matches!(self, Self::Queued | Self::Went)
+    }
+}
+
+/// The worker is gone, or only its session, with this as its last word of the change `send`. Then the
+/// next one begins. Says which changes that is asked about.
+fn begins_anew(app: &mut App, crashes: bool, last: LastWord, send: u64) -> Vec<NotedEdit> {
+    if crashes {
+        // The tasks of the worker say theirs while it crashes.
+        app.on_matrix(MatrixEvent::WorkerCrashing);
+        last.is_said(app, send);
+        app.on_matrix(MatrixEvent::WorkerCrashed);
+    } else {
+        last.is_said(app, send);
+        app.on_matrix(MatrixEvent::SessionRestarting);
+    }
+    let (handle, mut commands) = MatrixHandle::for_test();
+    match crashes {
+        true => app.attach_worker(handle),
+        // (It is the same worker, only its commands are read anew here.)
+        false => app.matrix = Some(handle),
+    }
+    app.on_matrix(MatrixEvent::LoggedIn {
+        user_id: "@me:localhost".to_owned(),
+    });
+    let mut asked = Vec::new();
+    while let Ok(command) = commands.try_recv() {
+        if let MatrixCmd::WatchEdits(edits) = command {
+            asked.extend(edits);
+        }
+    }
+    asked
+}
+
+/// The text of a change that was not sent comes back, once. That of one that was sent does not.
+#[test]
+fn no_text_is_lost_or_comes_back_twice_when_the_worker_is_gone() {
+    use LastWord::{NotSent, Nothing, Queued, Unsure, Went};
+    for crashes in [true, false] {
+        for was_noted in [true, false] {
+            for last in [Nothing, Queued, Went, NotSent, Unsure] {
+                if last == Went && !was_noted {
+                    continue;
+                }
+                for answer in [Queued, NotSent, Unsure] {
+                    let what = format!("{crashes} {was_noted} {last:?} {answer:?}");
+                    let (mut app, mut commands) = connected();
+                    let send = changes(&mut app, &mut commands, 1, "better");
+                    if was_noted {
+                        is_noted(&mut app, send);
+                    }
+                    let asked = begins_anew(&mut app, crashes, last, send);
+                    let is_open = was_noted && last == Nothing;
+                    let unsure = "It is not known whether";
+                    let says_so = toast(&app).contains(unsure);
+                    assert_eq!(says_so, last == Unsure, "{what}: {}", toast(&app));
+                    if is_open {
+                        assert!(asked == [noted(send)], "{what}");
+                        // That session ends as well before it has said anything.
+                        assert_eq!(kept(&app), [""; 0], "{what}");
+                        let again = begins_anew(&mut app, crashes, Nothing, send);
+                        assert!(again == asked, "{what}");
+                        answer.is_said(&mut app, send);
+                    } else {
+                        assert!(asked.is_empty(), "{what}");
+                    }
+                    let is_sent = if is_open { answer } else { last }.is_sent();
+                    // A word that comes late does nothing.
+                    answer.is_said(&mut app, send);
+                    assert!(begins_anew(&mut app, crashes, Nothing, send).is_empty());
+                    app.on_tick();
+                    let there = match is_sent {
+                        true => (ComposeMode::Normal, ""),
+                        false => (ComposeMode::Edit(1), "better"),
+                    };
+                    assert_eq!(box_holds(&app), there, "{what}");
+                    assert!(!app.edits.any(), "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// It got into the send queue and was refused there. The user sees that before the worker has said what
+/// became of it.
+#[test]
+fn a_refused_change_that_the_user_throws_away_does_not_come_back() {
+    for is_change in [true, false] {
+        for has_later in [false, true] {
+            for is_answered in [true, false] {
+                let what = format!("{is_change} {has_later} {is_answered}");
+                let (mut app, mut commands) = connected();
+                let send = changes(&mut app, &mut commands, 1, "better");
+                is_noted(&mut app, send);
+                let there = changes(&mut app, &mut commands, 2, "another");
+                is_noted(&mut app, there);
+                if has_later {
+                    changes(&mut app, &mut commands, 1, "best");
+                }
+                let message = &mut app.rooms[0].messages[1];
+                if is_change {
+                    message.edit_error = Some("refused".to_owned());
+                } else {
+                    // Only this goes.
+                    message.reactions.push(crate::model::Reaction {
+                        key: "yes".to_owned(),
+                        count: 1,
+                        own: true,
+                        failed: true,
+                    });
+                }
+                app.delete_message(1);
+                let discards = matches!(commands.try_recv(), Ok(MatrixCmd::Discard { .. }));
+                assert!(discards, "{what}");
+
+                let comes_back = is_answered && !is_change && !has_later;
+                if is_answered {
+                    not_sent(&mut app, send);
+                    assert_eq!(!kept(&app).is_empty(), comes_back, "{what}");
+                }
+                let asked = begins_anew(&mut app, true, LastWord::Nothing, send);
+                match is_answered || is_change {
+                    true => assert!(asked == [noted(there)], "{what}"),
+                    false => assert!(asked == [noted(send), noted(there)], "{what}"),
+                }
+                // The later one was on its way still when the worker crashed.
+                let left = match (has_later, comes_back) {
+                    (true, _) => vec!["best"],
+                    (false, true) => vec!["better"],
+                    (false, false) => vec![],
+                };
+                assert_eq!(kept(&app), left, "{what}");
+            }
+        }
+    }
+}
+
+/// Its message was just being sent. Both were out before the worker had said that the change is noted.
+#[test]
+fn a_change_that_went_out_before_it_is_told_as_noted_is_done() {
+    for crashes in [true, false] {
+        let (mut app, mut commands) = connected();
+        let send = changes(&mut app, &mut commands, 1, "better");
+        app.on_matrix(went(send));
+        is_noted(&mut app, send);
+        assert!(!app.edits.needs_room("!a"));
+        let asked = begins_anew(&mut app, crashes, LastWord::Nothing, send);
+        assert!(asked.is_empty(), "{crashes}");
+        app.on_matrix(MatrixEvent::EditUnsure(send));
+        app.on_tick();
+        assert_eq!(box_holds(&app), (ComposeMode::Normal, ""));
+    }
+}
+
+/// The message goes out meanwhile, and is called by its id then.
+#[test]
+fn a_noted_change_follows_its_message() {
+    let (mut app, mut commands) = connected();
+    app.rooms[0].messages[1].item = Some(ItemRef::Transaction("n1".to_owned()));
+    let send = changes(&mut app, &mut commands, 1, "better");
+    is_noted(&mut app, send);
+    app.on_matrix(MatrixEvent::MessageWent {
+        number: "n1".to_owned(),
+        event_id: "$e1".to_owned(),
+    });
+    app.rooms[0].messages[1].item = Some(ItemRef::Event("$e1".to_owned()));
+    not_sent(&mut app, send);
+    app.on_tick();
+    assert_eq!(box_holds(&app), (ComposeMode::Edit(1), "better"));
 }
 
 /// Otherwise an old change would count as the later one, and undo the new one.
@@ -556,7 +842,7 @@ fn no_change_stays_after_its_room_or_the_login_is_gone_nor_shows_in_the_log() {
     changes(&mut app, &mut commands, 1, "a secret");
     assert_eq!(
         format!("{:?}", app.edits),
-        "EditsOut { out: 1, kept: 1, .. }"
+        "EditsOut { out: 1, noted: 0, kept: 1, .. }"
     );
     assert!(app.reload_loses().message);
     app.edits.forget_room("!a");

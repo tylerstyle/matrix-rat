@@ -19,6 +19,7 @@ use crate::matrix::emotes::EmoteCatalog;
 #[cfg(any(test, feature = "fuzzing"))]
 use crate::matrix::grant::CodeData;
 use crate::matrix::grant::{GrantEnd, GrantStep, GrantSupport};
+use crate::matrix::held_up::{HeldUp, NotSent};
 use crate::matrix::identity::{IdentityCmd, IdentityEvent, Watch as IdentityWatch};
 use crate::matrix::lanes::{Step as LaneStep, Waiting};
 use crate::matrix::manage::{Change, ManageCmd, ManageEvent, RoomJoinRule};
@@ -27,11 +28,21 @@ use crate::matrix::notify::Notice;
 use crate::matrix::push::{PushCmd, PushEvent};
 use crate::matrix::qr_login::{Left, QrLoginEnd, QrLoginStep};
 use crate::matrix::recovery::{RecoveryKey, RecoveryOutcome};
+use crate::matrix::rooms::noted::NotedEdit;
 use crate::matrix::saved::{SavedCmd, SavedEvent};
 use crate::matrix::upload::VoiceMeta;
 use crate::matrix::verify::SetUpOutcome;
 use crate::matrix::waited::{Queued, Waited};
 use crate::picture_metadata::Metadata;
+
+fn noted() -> NotedEdit {
+    NotedEdit {
+        send: 3,
+        room_id: "!room:example.org".into(),
+        message: "a number".into(),
+        change: "another number".into(),
+    }
+}
 
 #[test]
 fn event_by_timestamp_and_date_event_redact_debug() {
@@ -107,6 +118,9 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
         event.describe(),
         "TextNotSent(send 3, Could not send: refused by example.org)"
     );
+    let command = MatrixCmd::WatchEdits(vec![noted(), noted()]);
+    assert_eq!(format!("{command:?}"), "WatchEdits(2)");
+    assert_eq!(format!("{:?}", noted()), "NotedEdit { send: 3, .. }");
     let command = MatrixCmd::Edit {
         send: 4,
         room_id: "!room:example.org".into(),
@@ -221,12 +235,14 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
     assert_eq!(format!("{event:?}"), "FilesPartlySent(from 1)");
     for event in [
         MatrixEvent::EditQueued(3),
+        MatrixEvent::EditNoted(noted()),
         MatrixEvent::EditUnsure(3),
         MatrixEvent::AloneUnsure("your vote"),
     ] {
         let told = format!("{event:?}");
         let plain = [
             "EditQueued(send 3)",
+            "EditNoted(send 3)",
             "EditUnsure(send 3)",
             "AloneUnsure(your vote)",
         ];
@@ -244,6 +260,18 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
     };
     let shown = format!("{event:?}");
     assert!(shown.contains("3 for Reading"), "{shown}");
+    assert!(!shown.contains("secret"), "{shown}");
+    let not_sent = NotSent {
+        thread: Some("$secret".to_owned()),
+        item: crate::model::ItemRef::Transaction("secret".to_owned()),
+    };
+    assert!(!format!("{not_sent:?}").contains("secret"));
+    let event = MatrixEvent::QueueWaits {
+        room_id: "!secret:example.org".to_owned(),
+        held_up: Some(HeldUp::NotSent(Some(not_sent))),
+    };
+    let shown = format!("{event:?}");
+    assert!(shown.contains("NotSent(in a thread)"), "{shown}");
     assert!(!shown.contains("secret"), "{shown}");
     // One file of a send: which place, and whether it goes, never its name.
     for (result, told) in [

@@ -591,6 +591,12 @@ samples! {
     }];
     TextUnsure => |asked| vec![MatrixEvent::TextUnsure(sent(asked))];
     EditQueued => |asked| vec![MatrixEvent::EditQueued(edited(asked))];
+    EditNoted => |asked| vec![MatrixEvent::EditNoted(crate::matrix::NotedEdit {
+        send: edited(asked),
+        room_id: draft_scope(asked).0,
+        message: text("message"),
+        change: text("change"),
+    })];
     EditNotSent => |asked| vec![MatrixEvent::EditNotSent {
         send: edited(asked),
         reason: text("Could not edit"),
@@ -613,6 +619,13 @@ samples! {
             first: None,
             step: crate::matrix::LaneStep::Reading(text("holiday.jpg")),
         }),
+    }];
+    QueueWaits => |asked| vec![MatrixEvent::QueueWaits {
+        room_id: draft_scope(asked).0,
+        held_up: Some(crate::matrix::HeldUp::NotSent(Some(crate::matrix::NotSent {
+            thread: Some(text("$thread:localhost")),
+            item: crate::model::ItemRef::Transaction(text("number")),
+        }))),
     }];
     BigUpload => |asked| {
         let (upload, attempt) = asked

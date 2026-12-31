@@ -407,6 +407,7 @@ pub(crate) fn refuse_command_during_restart(
         | MatrixCmd::CancelOpenEvent { .. }
         | MatrixCmd::Typing { .. }
         | MatrixCmd::Previews(_)
+        | MatrixCmd::WatchEdits(_)
         | MatrixCmd::NudgeSync
         | MatrixCmd::NudgeSyncAfterFocus
         | MatrixCmd::NetworkGone

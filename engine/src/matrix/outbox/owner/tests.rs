@@ -19,6 +19,7 @@ use crate::matrix::{MatrixEvent, MatrixEventRx, matrix_event_channel};
 mod breaks;
 mod fence;
 mod news;
+mod reasons;
 mod returns;
 mod sleeps;
 

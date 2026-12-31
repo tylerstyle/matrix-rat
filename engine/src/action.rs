@@ -254,6 +254,9 @@ pub enum Action {
     /// Go to the room the open room continues in (it was upgraded or replaced): joins it
     /// first if need be. Only ever joined by this action, never on its own.
     GoToNewRoom,
+    /// Go to what was not sent in the open room and holds up what was written after it, in
+    /// whichever of its conversations that is.
+    GoToNotSent,
     /// Go back to the room the open room continues (the room it was upgraded from).
     GoToOldRoom,
     /// List the people in the open room whose encryption identity changed (the

@@ -460,6 +460,7 @@ impl Forward {
             &mut self.dedup,
             &mut self.reuse,
             &mut self.requests,
+            false,
         )
         .await
     }
