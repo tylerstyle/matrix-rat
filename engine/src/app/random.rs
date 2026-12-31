@@ -33,11 +33,13 @@
 //!     paste and a click change ([`App::lost_line`]).
 //! 13. The rows of the messages that were kept from the frame before are what they would be laid
 //!     out as now ([`ui::outdated_row`]).
+//! 14. A window that tells what went wrong shows the beginning of it.
 //!
 //! `STEPS=1` in the environment prints each step of a run as it is taken, and the frame in
 //! which a rule was broken or the last one, for a case the fuzzer found. All of it is the demo's and this
 //! file's, nothing private.
 
+mod errors;
 mod windows;
 
 use std::time::Duration;
@@ -191,6 +193,7 @@ pub(crate) enum Rule {
     KeyShown,
     OneField,
     RowsAsNow,
+    ErrorShown,
 }
 
 /// A rule that did not hold.
@@ -259,8 +262,6 @@ const KNOWN: &[Known] = &{
         Known::new(FocusShown, "Settings", "the field ", (32, 0), "0e009a000a5d2b"),
         Known::new(FocusShown, "PollForm", "the field Answer", (25, 0), "6d00ee00"),
         Known::new(FocusShown, "RoomInfo", "the field ", (27, 0), "57005e000a3239"),
-        Known::new(FocusShown, "RoomInfo Addresses", "the field Address", (25, 0), "6100be00"),
-        Known::new(FocusShown, "RoomInfo Permissions", "Do(Manage(SettingSlot(", (28, 0), "5900b200000000"),
         // The label in front of a field reaches past the window it is in.
         Known::new(OnTheScreen, "Settings", "InputLabel(", (30, 0), "0e0022000ac803"),
         Known::new(InsideTheWindow, "Settings", "InputLabel(", (30, 0), "0e0016000a7200"),
@@ -301,6 +302,7 @@ pub(crate) fn check(data: &[u8]) {
         Rule::KeyShown => panic!("a recovery key is cut: {at}"),
         Rule::OneField => panic!("the field with the keys is not the one that changes: {at}"),
         Rule::RowsAsNow => panic!("the messages are drawn as they were before: {at}"),
+        Rule::ErrorShown => panic!("nothing is seen of what went wrong: {at}"),
     }
 }
 
@@ -1033,7 +1035,8 @@ impl<'a> Run<'a> {
             let at = format!("the window at {frame:?}");
             self.broken(Rule::QuestionShown, words, at)?;
         }
-        self.key_rule(frame)
+        self.key_rule(frame)?;
+        self.error_rule(frame)
     }
 
     /// What stands in the window `frame`, line after line, without its lines and signs.
@@ -1082,6 +1085,32 @@ impl<'a> Run<'a> {
         }
         let at = format!("the window at {frame:?}");
         self.broken(Rule::KeyShown, "the key".to_owned(), at)
+    }
+
+    /// The rule for what went wrong, in the window `frame`. An error among words that scroll may be
+    /// out of sight where the user has just scrolled.
+    fn error_rule(&self, frame: Rect) -> Result<(), Broken> {
+        let Some(error) = errors::of(&self.app).filter(|_| !self.scrolled) else {
+            return Ok(());
+        };
+        let buffer = self.terminal.backend().buffer();
+        let mut text = String::new();
+        for y in frame.top()..frame.bottom() {
+            let mut x = frame.left();
+            while let Some(cell) = buffer.cell((x, y)).filter(|_| x < frame.right()) {
+                let letter = cell.symbol();
+                if !matches!(letter, "│" | "▲" | "▼") {
+                    text.push_str(letter);
+                }
+                // The cell behind a wide letter still has what stood there before.
+                x += crate::text::width(letter).max(1) as u16;
+            }
+        }
+        if errors::begins_in(&text, &error) {
+            return Ok(());
+        }
+        let at = format!("the window at {frame:?}");
+        self.broken(Rule::ErrorShown, "the error".to_owned(), at)
     }
 
     fn focus_rule(&self, targets: &[(Rect, HitId)]) -> Result<(), Broken> {
@@ -1819,6 +1848,16 @@ mod tests {
             .filter(|(_, id)| !matches!(id, HitId::Palette(_)))
             .collect();
         assert_eq!(rule(run.window_rules(&without_rows)), Some(Rule::ListShown));
+        // The window has more to tell than was drawn.
+        let mut form = crate::manage::NewPopup::new(crate::manage::Stage::Create);
+        let before = run.app.modal.replace(Modal::New(Box::new(form.clone())));
+        run.draw();
+        assert_eq!(rule(run.rules()), None);
+        form.error = Some("No connection to the server.".to_owned());
+        run.app.modal = Some(Modal::New(Box::new(form)));
+        assert_eq!(rule(run.rules()), Some(Rule::ErrorShown));
+        run.app.modal = before;
+        run.draw();
         // A message goes and nobody says so: its rows are still there.
         assert_eq!(rule(run.rules()), None);
         let open = run.app.open_index().unwrap();
