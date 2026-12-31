@@ -841,7 +841,9 @@ impl VerifyPopup {
 
     /// The password field is shown and can take the focus.
     pub fn has_field(&self, state: &VerifyState) -> bool {
-        self.kind == PopupKind::SetUp && self.password.is_some() && !state.setting_up
+        // (What is approved elsewhere is not typed here.)
+        let asked = self.password.is_some() && self.approval.is_none();
+        self.kind == PopupKind::SetUp && asked && !state.setting_up
     }
 
     /// What Esc does: cancel or close, whichever fits. (A request that was not answered here is
@@ -1024,6 +1026,10 @@ mod tests {
         assert!(!offer.has_field(&state));
         offer.step(&state, 1);
         assert_eq!(offer.focused(&state), None);
+        state.setting_up = false;
+        assert!(offer.has_field(&state));
+        offer.approval = Some(Approval::Nowhere);
+        assert!(!offer.has_field(&state));
         offer.password = Some({
             let mut pw = LineEdit::secret();
             pw.set("hunter2");
