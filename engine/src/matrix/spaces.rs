@@ -25,6 +25,7 @@ use matrix_sdk_ui::spaces::SpaceFilter;
 
 use super::left::LeftRooms;
 use super::manage::{Failed, Limit, STEPS, failed};
+use super::reason::explain;
 use crate::rt;
 use crate::text::{sanitize, sanitize_line, truncate};
 use crate::time::Instant;
@@ -130,6 +131,8 @@ pub struct SpaceDetails {
     pub more: bool,
     /// We may put rooms into it, take them out and suggest them.
     pub can_edit: bool,
+    /// Why some of them have no name, if the server was asked and it is not known.
+    pub names_error: Option<String>,
 }
 
 /// Counts only: which rooms are in a space is nobody's business in a log.
@@ -137,10 +140,11 @@ impl std::fmt::Debug for SpaceDetails {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "SpaceDetails({} children, more: {}, can_edit: {})",
+            "SpaceDetails({} children, more: {}, can_edit: {}, names_error: {})",
             self.children.len(),
             self.more,
-            self.can_edit
+            self.can_edit,
+            self.names_error.is_some()
         )
     }
 }
@@ -247,9 +251,14 @@ async fn may_edit(space: &Room, left: &LeftRooms) -> bool {
             .user_can_send_state(space.own_user_id(), StateEventType::SpaceChild)
 }
 
-/// What the server says about the rooms of a space: name, and whether it is a space,
-/// by room id.
-pub(super) type Named = HashMap<String, (String, bool)>;
+/// What the server says about the rooms of a space.
+#[derive(Default)]
+pub(super) struct Named {
+    /// Name, and whether it is a space, by room id.
+    rooms: HashMap<String, (String, bool)>,
+    /// Why not all of them could be asked for, for the user.
+    error: Option<String>,
+}
 
 fn clean_name(name: &str) -> String {
     truncate(sanitize_line(name).trim(), NAME_MAX)
@@ -277,7 +286,7 @@ pub(super) async fn space_details(
     let (events, more) = child_events(space).await;
     let mut children = Vec::with_capacity(events.len());
     for event in events {
-        let told = named.get(event.id.as_str());
+        let told = named.rooms.get(event.id.as_str());
         let (mut name, joined, is_space) = match client.get_room(&event.id) {
             // A room that was left long ago is only an id here; the server knows more.
             Some(room) if room.state() != RoomState::Left => {
@@ -313,11 +322,16 @@ pub(super) async fn space_details(
                 .collect(),
         });
     }
-    SpaceDetails {
+    let mut details = SpaceDetails {
         children,
         more,
         can_edit: may_edit(space, left).await,
+        names_error: None,
+    };
+    if names_missing(&details) {
+        details.names_error.clone_from(&named.error);
     }
+    details
 }
 
 /// Whether some room of the space still has no name, so the server is worth asking.
@@ -334,7 +348,7 @@ pub(super) async fn hierarchy_names(client: &Client, space: &Room) -> Named {
 /// `hierarchy_names` of the space `space_id`, given `within` for all of it.
 async fn names_within(client: &Client, space_id: &RoomId, within: Duration) -> Named {
     let deadline = Instant::now() + within;
-    let mut named = Named::new();
+    let mut named = Named::default();
     let mut from = None;
     for _ in 0..HIERARCHY_PAGES {
         let mut request = get_hierarchy::v1::Request::new(space_id.to_owned());
@@ -345,10 +359,12 @@ async fn names_within(client: &Client, space_id: &RoomId, within: Duration) -> N
             Ok(Ok(response)) => response,
             Ok(Err(err)) => {
                 tracing::warn!(why = %crate::logsafe::kind(&err), "could not list the rooms of a space");
+                named.error = Some(explain(&err));
                 break;
             }
             Err(_) => {
                 tracing::warn!(why = %crate::logsafe::TIMED_OUT, "could not list the rooms of a space");
+                named.error = Some(super::requests::TOO_SLOW.to_owned());
                 break;
             }
         };
@@ -358,7 +374,7 @@ async fn names_within(client: &Client, space_id: &RoomId, within: Duration) -> N
             if summary.room_id.as_str() == space_id.as_str() {
                 continue;
             }
-            if named.len() >= CHILDREN_MAX {
+            if named.rooms.len() >= CHILDREN_MAX {
                 break;
             }
             let name = summary
@@ -366,7 +382,7 @@ async fn names_within(client: &Client, space_id: &RoomId, within: Duration) -> N
                 .filter(|name| !crate::text::is_blank(name))
                 .or_else(|| summary.canonical_alias.map(|alias| alias.to_string()))
                 .unwrap_or_default();
-            named.insert(
+            named.rooms.insert(
                 summary.room_id.to_string(),
                 (
                     clean_name(&name),
@@ -375,7 +391,7 @@ async fn names_within(client: &Client, space_id: &RoomId, within: Duration) -> N
             );
         }
         match response.next_batch {
-            Some(next) if named.len() < CHILDREN_MAX => from = Some(next),
+            Some(next) if named.rooms.len() < CHILDREN_MAX => from = Some(next),
             _ => break,
         }
     }
@@ -740,6 +756,7 @@ mod tests {
             }],
             more: false,
             can_edit: true,
+            names_error: Some("Secret words".into()),
         };
         for text in [
             format!("{summary:?}"),
@@ -879,8 +896,12 @@ mod tests {
         )
         .await;
         assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(named.len(), 1, "{:?}", named.keys());
-        assert_eq!(named["!a:localhost"], ("Alpha".to_owned(), false));
+        assert_eq!(named.rooms.len(), 1, "{:?}", named.rooms.keys());
+        assert_eq!(named.rooms["!a:localhost"], ("Alpha".to_owned(), false));
+        assert_eq!(
+            named.error.as_deref(),
+            Some("the server did not answer in time")
+        );
         let asked: Vec<String> = server
             .requests()
             .into_iter()
@@ -933,7 +954,7 @@ mod tests {
                 .map(|child| (child.room_id.clone(), child.joined, child.space))
                 .collect()
         };
-        let details = space_details(&client, &space, &Named::new(), &left).await;
+        let details = space_details(&client, &space, &Named::default(), &left).await;
         assert_eq!(
             rows(&details),
             [
@@ -946,7 +967,7 @@ mod tests {
         for id in ["!room:localhost", "!sub:localhost"] {
             left.mark(&RoomId::parse(id).unwrap());
         }
-        let details = space_details(&client, &space, &Named::new(), &left).await;
+        let details = space_details(&client, &space, &Named::default(), &left).await;
         assert_eq!(
             rows(&details),
             [
@@ -958,7 +979,7 @@ mod tests {
         assert!(details.can_edit);
         left.mark(space.room_id());
         assert!(
-            !space_details(&client, &space, &Named::new(), &left)
+            !space_details(&client, &space, &Named::default(), &left)
                 .await
                 .can_edit
         );

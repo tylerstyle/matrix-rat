@@ -432,6 +432,63 @@ async fn a_server_without_rules_for_keeping_messages_is_asked_for_them_once() {
     assert_eq!(asked.count(), 1);
 }
 
+/// A room of the space that we are not in has its name only from the server, and so has who is in
+/// the space. Both were missing without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_info_of_a_space_says_without_a_network_why_names_and_members_are_missing() {
+    use crate::matrix::spaces::fake;
+    const SPACE: &str = "!space:localhost";
+    let via = serde_json::json!({ "via": ["localhost"] });
+    let child = fake::state("m.space.child", "!else:localhost", via);
+    let server = fake::Server::start(serde_json::json!({ "join": {
+        SPACE: fake::joined(true, vec![child]),
+    } }))
+    .await;
+    let client = fake::client(&server).await;
+    drop(server);
+    let settings = client.notification_settings().await;
+    let space_service = Arc::new(SpaceService::new(client.clone()).await);
+    let (events, mut received) = crate::matrix::matrix_event_channel();
+    let (_refresh, changes) = watch::channel(0u64);
+    let watcher = tokio::spawn(watch(
+        client,
+        SPACE.into(),
+        events,
+        changes,
+        Default::default(),
+        settings,
+        LeftRooms::default(),
+        space_service,
+        Door::default(),
+        Default::default(),
+    ));
+    let names_error = |details: &RoomDetails| {
+        let space = details.space.as_ref();
+        space.and_then(|space| space.names_error.clone())
+    };
+    let details = tokio::time::timeout(
+        Duration::from_secs(30),
+        info(&mut received, SPACE, |details| {
+            details.members_error.is_some() && names_error(details).is_some()
+        }),
+    )
+    .await
+    .expect("nothing was said of what is missing");
+    watcher.abort();
+    assert_eq!(
+        details.members_error.as_deref(),
+        Some("Could not load the member list: the server could not be reached")
+    );
+    assert_eq!(
+        names_error(&details).as_deref(),
+        Some("the server could not be reached")
+    );
+    // The ID stands there, as nothing better is known.
+    let children = &details.space.unwrap().children;
+    assert_eq!(children[0].room_id, "!else:localhost");
+    assert_eq!(children[0].name, "");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_info_of_a_room_left_here_that_looks_joined_is_told_it_is_gone() {
     use crate::matrix::spaces::fake;

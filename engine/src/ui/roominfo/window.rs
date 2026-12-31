@@ -23,7 +23,7 @@ use crate::manage::{Ask, Click, Confirm, InfoPopup, InfoRow};
 use crate::rowguard::CHOOSE_ANOTHER;
 use crate::scroll::{self, Drawn};
 use crate::text::{sanitize_line, truncate, width, wrap};
-use crate::theme::Role;
+use crate::theme::{Role, Theme};
 use crate::ui::hit::{HitId, InputTarget};
 use crate::ui::modal::{popup, popup_told};
 use crate::ui::moderation::{
@@ -36,6 +36,13 @@ use crate::ui::row_words::{
 
 /// Lines of topic shown before it is cut.
 const TOPIC_LINES: usize = 6;
+
+/// `text` in lines of its own, `room` columns wide.
+fn text_lines(theme: &Theme, role: Role, text: &str, room: usize) -> impl Iterator<Item = Entry> {
+    let style = theme.style(role);
+    let lines = wrap(text, room).into_iter();
+    lines.map(move |line| Entry::Text(Line::from(Span::styled(line, style))))
+}
 
 pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPopup) {
     let Some(rect) = info_rect(app, frame, area, 74, 5, 40) else {
@@ -210,12 +217,8 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                 format!("Join requests ({count})"),
                 theme.style(Role::SidebarSection),
             ))));
-            for line in info
-                .accepting_shares()
-                .map_or_else(Vec::new, |text| wrap(text, room))
-            {
-                let line = Line::from(Span::styled(line, theme.style(Role::Muted)));
-                entries.push(Entry::Text(line));
+            if let Some(text) = info.accepting_shares() {
+                entries.extend(text_lines(&theme, Role::Muted, text, room));
             }
         }
         if matches!(row, InfoRow::AddChild) {
@@ -234,6 +237,11 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                 heading,
                 theme.style(Role::SidebarSection),
             ))));
+            let space = info.details.as_ref().and_then(|d| d.space.as_ref());
+            if let Some(why) = space.and_then(|space| space.names_error.as_deref()) {
+                let text = format!("Some names could not be loaded: {}", sanitize_line(why));
+                entries.extend(text_lines(&theme, Role::Muted, &text, room));
+            }
         }
         if matches!(row, InfoRow::ImagePack(_)) && !image_packs_heading_done {
             image_packs_heading_done = true;
@@ -318,6 +326,16 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                 theme.style(Role::Muted),
             ))));
         }
+    } else if !heading_done
+        && let Some(error) = info.details.as_ref().and_then(|d| d.members_error.as_ref())
+    {
+        // Beside a list the selected member says it.
+        entries.push(Entry::Text(Line::default()));
+        entries.push(Entry::Text(Line::from(Span::styled(
+            "Members",
+            theme.style(Role::SidebarSection),
+        ))));
+        entries.extend(text_lines(&theme, Role::Error, &sanitize_line(error), room));
     }
 
     // Bottom rows are kept for the selected row's hint (wrapped when narrow) and "↓ more";

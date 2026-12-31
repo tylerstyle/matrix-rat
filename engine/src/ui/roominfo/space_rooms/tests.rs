@@ -5,6 +5,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 use super::*;
+use crate::app::inventory::words_in_the_window;
 use crate::manage::{InfoPopup, InfoRow};
 use crate::matrix::RoomDetails;
 use crate::modal::Modal;
@@ -40,6 +41,7 @@ fn a_room_of_a_space_has_its_buttons_on_a_phone() {
                     children: vec![child(&room.id, false), child("!else:example.org", true)],
                     more: false,
                     can_edit: true,
+                    names_error: None,
                 }),
                 ..RoomDetails::default()
             });
@@ -82,6 +84,7 @@ fn a_drawn_space(
             children: children(&room.id),
             more: false,
             can_edit: true,
+            names_error: None,
         }),
         ..RoomDetails::default()
     });
@@ -159,5 +162,50 @@ fn a_room_of_a_space_says_on_a_phone_that_we_are_not_in_it() {
                 assert_eq!(said, Some(words), "{columns} columns, {name}: {shown}");
             }
         }
+    }
+}
+
+/// A room that we are not in has its name only from the server. Without it the ID stood there, and
+/// the members were left out, both without a word.
+#[test]
+fn a_space_says_why_names_of_its_rooms_and_its_members_are_missing() {
+    const NAMES: &str = "Some names could not be loaded: the server could not be reached";
+    const MEMBERS: &str = "Could not load the member list: the server could not be reached";
+    let shown = |columns, rows, phone, failed: bool| {
+        let mut app = App::demo();
+        if phone {
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_key_bar(true);
+        }
+        let room = app.rooms[app.active].clone();
+        let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+        info.space = true;
+        info.details = Some(RoomDetails {
+            members_error: failed.then(|| MEMBERS.to_owned()),
+            space: Some(crate::matrix::SpaceDetails {
+                children: vec![child_of_a_space("!else:example.org", "")],
+                names_error: failed.then(|| "the server could not be reached".to_owned()),
+                ..crate::matrix::SpaceDetails::default()
+            }),
+            ..RoomDetails::default()
+        });
+        info.select(InfoRow::SettingsToggle);
+        info.reveal = true;
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        let mut terminal = Terminal::new(TestBackend::new(columns, rows)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        words_in_the_window(&app, &terminal)
+    };
+    for (columns, rows, phone) in [(41, 60, false), (41, 60, true), (80, 60, false)] {
+        let words = shown(columns, rows, phone, true);
+        assert!(words.contains("!else:example.org"), "{words}");
+        assert!(words.contains(&format!("Rooms (1) {NAMES}")), "{words}");
+        assert!(words.contains(&format!("Members {MEMBERS}")), "{words}");
+        // Nobody is there to look for.
+        assert!(!words.contains("type to filter"), "{words}");
+        let words = shown(columns, rows, phone, false);
+        assert!(!words.contains("could not be"), "{words}");
     }
 }

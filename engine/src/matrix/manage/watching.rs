@@ -910,7 +910,7 @@ pub(super) async fn watch(
     let mut retention_loaded = false;
     let mut force_retention = false;
     // For a space: the names the server gave for its rooms that this client is not in.
-    let mut space_names = crate::matrix::spaces::Named::new();
+    let mut space_names = crate::matrix::spaces::Named::default();
     let mut space_names_loaded = false;
     let mut force_space_names = false;
     loop {

@@ -85,6 +85,7 @@ pub(super) fn asking_rows() -> Vec<(&'static str, Screen, KeyEvent)> {
             }],
             more: false,
             can_edit: true,
+            names_error: None,
         });
     };
     let mut addresses = Screen::open(SIZE, "extra: room info addresses populated", |_| {});
