@@ -1,85 +1,14 @@
+use std::collections::BTreeSet;
+
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 
 use super::*;
 use crate::app::inventory::{extra_sweep_fixtures, fixtures};
-use crate::app::random::{Broken, Rule, Run};
+use crate::app::random::{Broken, Rule, Run, window_name};
 use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 use crate::ui::hit::HitId;
-
-const ERROR: &str = "The server said that this is not allowed here, and asks you to try again.";
-
-/// Puts [`ERROR`] where the open window has the place for one, or what it says in words of its own.
-fn put(app: &mut App) {
-    let error = || Some(ERROR.to_owned());
-    match &mut app.modal {
-        Some(Modal::Login(form)) => match &mut form.code {
-            Some(code) => {
-                if let CodeStep::Digits(digits) = &mut code.step {
-                    digits.error = Some(ERROR);
-                }
-            }
-            None => form.error = error(),
-        },
-        Some(Modal::Recovery(form)) => form.error = error(),
-        Some(Modal::Verify(popup)) if popup.has_field(&app.verify) => popup.say_why_not(ERROR),
-        Some(Modal::Verify(_)) => {
-            if let Some(flow) = &mut app.verify.flow {
-                let reason = ERROR.to_owned();
-                flow.stage = VerifyStage::Cancelled { reason };
-            }
-        }
-        Some(Modal::New(form)) => match form.stage {
-            Stage::Browse => form.dir_error = error(),
-            _ => form.error = error(),
-        },
-        Some(Modal::RoomInfo(info)) => info.error = error(),
-        Some(Modal::UserInfo(info)) => info.error = error(),
-        Some(Modal::OwnProfile(form)) => form.error = error(),
-        Some(Modal::Report(form)) => form.error = error(),
-        Some(Modal::ReasonConfirm(form)) => form.error = error(),
-        Some(Modal::Pinned(popup)) => popup.error = error(),
-        Some(Modal::PollForm(form)) => form.error = error(),
-        Some(Modal::PollVote(vote)) => vote.error = error(),
-        Some(Modal::Keywords(popup)) => popup.error = error(),
-        Some(Modal::Keybinds(editor)) => editor.feedback = Some((ERROR.to_owned(), true)),
-        Some(Modal::Threads(list)) => list.load = ThreadsLoad::Failed,
-        Some(Modal::Sessions(popup)) => match &mut popup.stage {
-            SessionStage::Rename(form) => form.error = error(),
-            SessionStage::SignOut(form) => form.error = error(),
-            SessionStage::List => app.devices.list = Some(Err(ERROR.to_owned())),
-            SessionStage::Grant(grant) => {
-                if let GrantStep::Digits(digits) = &mut grant.step {
-                    digits.error = Some(ERROR);
-                }
-            }
-        },
-        Some(Modal::Keys(popup)) => match &mut popup.stage {
-            KeysStage::Export(form) => form.error = error(),
-            KeysStage::Import(form) => form.error = error(),
-            KeysStage::Key(shown) => match &mut shown.save {
-                Some(save) => save.error = error(),
-                None => shown.old_key_left = true,
-            },
-            KeysStage::SetUp(form) => match &mut form.step {
-                SetUpStep::Password { rejected, .. } => *rejected = true,
-                step => *step = SetUpStep::Failed(ERROR.to_owned()),
-            },
-            KeysStage::Catch(form) => match &mut form.step {
-                CatchStep::Key { rejected, .. } => *rejected = true,
-                step => *step = CatchStep::Failed(ERROR.to_owned()),
-            },
-            KeysStage::Status => {}
-        },
-        Some(Modal::Saved(popup)) => {
-            if let crate::saved::Stage::Remind(form) = &mut popup.stage {
-                form.error = error();
-            }
-        }
-        _ => {}
-    }
-}
 
 /// A window that tells what went wrong: its name, how it is opened, and how that comes into it.
 type Telling = (&'static str, fn(&mut App), fn(&mut App));
@@ -93,20 +22,9 @@ fn telling() -> Vec<Telling> {
             "the picked levels cannot be saved",
             opens("extra: room info permissions"),
             |app| {
-                let Some(Modal::RoomInfo(info)) = &mut app.modal else {
-                    unreachable!()
-                };
-                let details = info.details.as_mut().unwrap();
-                details.settings_power.can_permissions = true;
-                details.own_is_creator = false;
-                let own = details.own_power_level;
-                let page = info.on_top.page_mut();
-                let Some(SettingSubview::Permissions { draft, .. }) = page else {
-                    unreachable!()
-                };
-                draft.next.kick = own + 50;
+                assert!(pick_too_high(app));
                 // What is wrong with the levels comes before what became of another setting.
-                info.error = Some("Another setting was not saved.".into());
+                put(app);
             },
         ),
         (
@@ -132,7 +50,60 @@ fn telling() -> Vec<Telling> {
         ),
     ];
     let fixtures = all().map(|it| (it.name, it.setup, put as fn(&mut App)));
-    fixtures.chain(more).collect()
+    // And the pages of room info that tell of it in a place of their own.
+    let pages = all().filter(|it| {
+        let mut app = App::demo();
+        (it.setup)(&mut app);
+        put_on_page(&mut app)
+    });
+    let on_page: fn(&mut App) = |app| assert!(put_on_page(app));
+    let pages = pages.map(|it| (it.name, it.setup, on_page));
+    fixtures.chain(pages).chain(more).collect()
+}
+
+/// The windows that can tell of an error, by the names the rules have for them.
+pub(in crate::app::random) fn windows() -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (_, open, tell) in telling() {
+        let mut app = App::demo();
+        open(&mut app);
+        tell(&mut app);
+        if of(&app).is_some() {
+            names.insert(window_name(&app));
+        }
+    }
+    names
+}
+
+/// The windows that tell of no error: they show something, or let choose from what is there. (In a
+/// conflict of keys something is asked, and what is being done has not gone wrong yet.) By their
+/// names, in the order of the alphabet.
+#[rustfmt::skip]
+const WITHOUT: &[&str] = &[
+    "CrashNote", "Details", "Doctor", "Emoji", "Gallery", "GlobalSearch", "Help", "Identities",
+    "IgnoredUsers", "Keybinds Conflict", "Keys SetUp busy", "Keys Status", "Menu", "New Choose",
+    "Palette", "QuickReact", "Saved List", "Search", "Settings", "Stickers", "Toast", "no window",
+];
+
+/// Of a window that is on neither list nobody would ever notice that its errors are not seen: the
+/// rule holds in it whatever it shows.
+#[test]
+fn every_window_can_tell_of_an_error_or_is_known_to_have_none() {
+    let mut without = BTreeSet::new();
+    for window in fixtures().into_iter().chain(extra_sweep_fixtures()) {
+        let mut app = App::demo();
+        (window.setup)(&mut app);
+        without.insert(window_name(&app));
+    }
+    for name in windows() {
+        without.remove(&name);
+    }
+    let without: Vec<&str> = without.iter().map(String::as_str).collect();
+    assert_eq!(
+        without, WITHOUT,
+        "a window that can have an error needs its lines in `of` and `put`, and a fixture in which \
+         it can come; one that has none stands in `WITHOUT`"
+    );
 }
 
 /// The windows of all fixtures that can tell of an error, drawn with one in it at these sizes: a
@@ -423,14 +394,7 @@ fn whatever_a_window_says_went_wrong_is_asked_for() {
 /// has to be seen again.
 #[test]
 fn an_error_that_the_user_has_read_past_is_not_asked_for_and_the_next_one_is() {
-    let window = "extra: verify compare flow emoji";
-    let window = extra_sweep_fixtures()
-        .into_iter()
-        .find(|it| it.name == window);
-    // (In an account, at 41x6.)
-    let mut run = Run::new(&[0, 4 | 8, 41 - 20, 0], &[]);
-    (window.unwrap().setup)(&mut run.app);
-    run.after().unwrap();
+    let mut run = at("extra: verify compare flow emoji", 41, 6);
     assert_eq!(of(&run.app).as_deref(), Some(TOO_SMALL));
 
     run.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
@@ -440,7 +404,7 @@ fn an_error_that_the_user_has_read_past_is_not_asked_for_and_the_next_one_is() {
     run.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
         .unwrap();
     run.after().unwrap();
-    assert!(words_at(&run.app).is_some_and(|(at, _)| at > 0));
+    assert!(moved(&run.app));
 
     let flow = run.app.verify.flow.as_mut().unwrap();
     flow.stage = VerifyStage::Cancelled {
@@ -448,6 +412,116 @@ fn an_error_that_the_user_has_read_past_is_not_asked_for_and_the_next_one_is() {
     };
     let broken = run.after().unwrap_err();
     assert_eq!(broken.rule, Rule::ErrorShown);
+}
+
+/// The same words once more are another error: they came by themselves, and nobody has read them.
+#[test]
+fn an_error_that_comes_anew_is_asked_for_though_it_says_the_same() {
+    let mut run = at("extra: verify compare flow emoji", 41, 6);
+    run.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    run.after().unwrap();
+    assert!(moved(&run.app));
+    assert!(run.read_on.is_some());
+
+    let set = |run: &mut Run, stage| {
+        let flow = run.app.verify.flow.as_mut().unwrap();
+        std::mem::replace(&mut flow.stage, stage)
+    };
+    let compare = set(&mut run, VerifyStage::Waiting);
+    run.after().unwrap();
+    assert_eq!(of(&run.app), None);
+    set(&mut run, compare);
+    // (As in a window that forgot to begin at its first line.)
+    let Some(Modal::Verify(popup)) = &mut run.app.modal else {
+        unreachable!()
+    };
+    popup.scroll = 1;
+    let broken = run.after().unwrap_err();
+    assert_eq!(broken.rule, Rule::ErrorShown);
+}
+
+/// Where the words have no row, the title tells of it, and no key moves that.
+#[test]
+fn an_error_in_the_title_is_asked_for_whatever_was_pressed() {
+    let mut run = at("extra: verify setup password", 22, 6);
+    put(&mut run.app);
+    run.after().unwrap();
+    for code in [KeyCode::PageUp, KeyCode::PageDown] {
+        run.key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap();
+        run.after().unwrap();
+        let Some(Modal::Verify(popup)) = &run.app.modal else {
+            unreachable!()
+        };
+        assert_eq!(popup.page, 0);
+        assert!(popup.most > 0);
+        assert_eq!(run.read_on, None);
+    }
+}
+
+/// Why a password was not taken is the last thing that the words say. Who goes up from there has
+/// read it; when the next one is not taken either, it is asked for again.
+#[test]
+fn why_a_password_was_not_taken_is_asked_for_after_each_try() {
+    let mut run = at("extra: verify setup password", 41, 8);
+    for _ in 0..2 {
+        put(&mut run.app);
+        run.after().unwrap();
+        assert!(words_at(&run.app).is_some_and(|first| first > 0));
+        assert!(!moved(&run.app));
+        run.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE))
+            .unwrap();
+        run.after().unwrap();
+        assert!(moved(&run.app));
+        assert!(run.read_on.is_some());
+    }
+}
+
+/// Whoever went up in a low window has not read past anything in a high one.
+#[test]
+fn an_error_is_asked_for_again_where_all_the_words_have_room() {
+    let mut run = at("extra: verify setup password", 41, 8);
+    put(&mut run.app);
+    run.after().unwrap();
+    run.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE))
+        .unwrap();
+    run.after().unwrap();
+    assert!(moved(&run.app));
+    run.resize((41, 40));
+    run.after().unwrap();
+    let Some(Modal::Verify(popup)) = &run.app.modal else {
+        unreachable!()
+    };
+    assert_eq!((popup.most, popup.at_the_end), (0, false));
+    assert!(!moved(&run.app));
+}
+
+/// Of an error of nothing nothing is seen, and it has no row where another needs it.
+#[test]
+fn an_error_of_nothing_gives_its_row_to_the_old_key_that_is_left() {
+    for height in 6..=18 {
+        let mut run = at("keys recovery key saving", 41, height);
+        let Some(Modal::Keys(popup)) = &mut run.app.modal else {
+            unreachable!()
+        };
+        let KeysStage::Key(shown) = &mut popup.stage else {
+            unreachable!()
+        };
+        shown.old_key_left = true;
+        shown.save.as_mut().unwrap().error = Some("\u{1b} ".to_owned());
+        assert_eq!(of(&run.app).as_deref(), Some(OLD_KEY_LEFT));
+        run.after().unwrap();
+    }
+}
+
+/// A run in an account, with this window of the inventory open at this size.
+fn at(name: &str, width: u16, height: u16) -> Run<'static> {
+    let all = || fixtures().into_iter().chain(extra_sweep_fixtures());
+    let window = all().find(|it| it.name == name).unwrap();
+    let mut run = Run::new(&[0, 4 | 8, (width - 20) as u8, (height - 6) as u8], &[]);
+    (window.setup)(&mut run.app);
+    run.after().unwrap();
+    run
 }
 
 /// The window at 41 columns with this error in it, and what takes a click.

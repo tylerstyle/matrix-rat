@@ -185,7 +185,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             entries.push(Entry::Text(Line::default()));
             let id_label = if info.space { "Space ID" } else { "Room ID" };
             entries.push(fact(&theme, id_label, room_id.clone(), Role::Text, room));
-            if info.error.is_none() {
+            if info.not_loaded.is_none() {
                 entries.push(Entry::Text(Line::from(Span::styled(
                     "Loading…",
                     theme.style(Role::Muted),

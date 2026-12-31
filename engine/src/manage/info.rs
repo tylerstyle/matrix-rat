@@ -222,6 +222,9 @@ pub struct InfoPopup {
     pub bridged: bool,
     pub details: Option<RoomDetails>,
     pub error: Option<String>,
+    /// Why the details did not come the last time. What `error` says of that is over once they
+    /// do, and what it says of something else is not.
+    pub not_loaded: Option<String>,
     pub notice: Option<String>,
     /// Narrows the member list.
     pub filter: LineEdit,
@@ -291,6 +294,7 @@ impl InfoPopup {
             bridged: false,
             details: None,
             error: None,
+            not_loaded: None,
             notice: None,
             filter: LineEdit::new().with_max_bytes(FIELD_MAX),
             before_filter: None,
@@ -788,9 +792,27 @@ impl InfoPopup {
         }
     }
 
+    /// Something is pressed: what was said of the last thing is no news any more. Why there are no
+    /// details is still true, and is said again.
+    pub fn forget_what_was_said(&mut self) {
+        let why = self.not_loaded.as_ref().filter(|_| self.details.is_none());
+        self.error = why.cloned();
+        self.notice = None;
+    }
+
+    /// The details did not come. What is shown stays, with the reason it may be out of date.
+    pub fn details_failed(&mut self, why: String) {
+        self.not_loaded = Some(why.clone());
+        self.error = Some(why);
+    }
+
     /// Takes new details, keeping the selection on the same row (members move when
     /// the list is reloaded).
     pub fn set_details(&mut self, details: RoomDetails) {
+        let why = self.not_loaded.take();
+        if why.is_some() && self.error == why {
+            self.error = None;
+        }
         let rows_before = self.rows();
         self.name.clone_from(&details.name);
         let details_before = self.details.replace(details);

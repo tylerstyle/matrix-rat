@@ -165,6 +165,7 @@ impl App {
             has_predecessor: self
                 .room()
                 .is_some_and(|room| room.lineage.predecessor.is_some()),
+            has_not_sent: self.has_not_sent(),
             keymap: self.keymap.clone(),
         }
     }

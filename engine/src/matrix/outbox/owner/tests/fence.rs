@@ -43,6 +43,7 @@ impl ByHand {
             lists: list as Lists,
             fence: is_up,
             session: watch::Sender::new(Session::new(Instant::now(), PATIENCE)),
+            reasons: watch::Sender::default(),
             timer: Timer::default(),
             clock: Arc::new(|| (Instant::now(), SystemTime::now())),
             patience: PATIENCE,

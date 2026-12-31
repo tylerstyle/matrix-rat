@@ -31,6 +31,12 @@ impl Deleter {
     }
 }
 
+/// Whether `event` is deleted for all. A deletion of ours that waits, or was refused, is shown at the
+/// event, where the user can still decide about it.
+pub(in crate::matrix) fn is_gone(event: &EventTimelineItem) -> bool {
+    event.content().is_redacted() && event.redaction_send_state().is_none()
+}
+
 /// Who deleted `event`, which is deleted. While a deletion of ours is on its way, it
 /// is ours. Otherwise the server's copy says ([`redacted_because`]; the SDK keeps only the
 /// reason, see `redaction_reason`). Where it does not say (some servers; a deletion that has

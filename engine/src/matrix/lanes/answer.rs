@@ -93,6 +93,12 @@ impl Answer {
 
     /// It is in the send queue, and there is nothing to be said of it.
     pub(in crate::matrix) fn done(mut self) {
+        self.owes_nothing();
+    }
+
+    /// It is in the store, and what becomes of it is still to be said. If nobody does, because the
+    /// session stops, there is nothing to say.
+    pub(in crate::matrix) fn owes_nothing(&mut self) {
         self.stopped = false;
         self.owed.owe_nothing();
     }

@@ -331,6 +331,7 @@ pub(super) fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::LastRoom => ctx.has_last_room,
         Action::GoToNewRoom => ctx.has_successor,
         Action::GoToOldRoom => ctx.has_predecessor,
+        Action::GoToNotSent => ctx.has_not_sent,
         Action::JumpToDate | Action::SendNotice => {
             ctx.has_room
                 && !in_pending

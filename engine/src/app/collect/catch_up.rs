@@ -38,16 +38,10 @@ pub enum Of {
 #[derive(Clone, PartialEq, Eq)]
 pub enum CatchUpStage {
     /// The worker collects what is unread, or the last messages.
-    Collecting {
-        request: u64,
-        loaded: usize,
-    },
+    Collecting { request: u64, loaded: usize },
     /// Where the user stopped reading was not found: nothing is given to the
     /// command unless the user says so here. Holds the newest messages as text.
-    Asking {
-        text: String,
-        messages: usize,
-    },
+    Asking { text: String, messages: usize },
     /// The user's command has the text. `cut`: there were more than a summary
     /// holds, and these are the newest.
     Summarising {
@@ -77,7 +71,19 @@ pub enum CatchUpStage {
     /// [`LAST_EVENTS`](crate::matrix::LAST_EVENTS) events: loading ended there,
     /// before it saw the room's first message.
     NothingInNewest,
-    Failed(String),
+    /// Why nothing came of it, and what could not be done, if the reason does not say so.
+    Failed {
+        what: Option<&'static str>,
+        why: String,
+    },
+}
+
+impl CatchUpStage {
+    /// Nothing came of it, and the reason says all there is to say.
+    pub(crate) fn failed(why: &str) -> Self {
+        let why = why.to_owned();
+        Self::Failed { what: None, why }
+    }
 }
 
 /// The popup of a summary.
@@ -229,14 +235,15 @@ impl App {
         }
         match result {
             Err(why) => {
-                popup.stage = CatchUpStage::Failed(format!("Could not load the messages: {why}"));
+                let what = Some("Could not load the messages");
+                popup.stage = CatchUpStage::Failed { what, why };
             }
             Ok(text) if text.messages == 0 => {
                 popup.stage = match (popup.last, text.stopped) {
                     // Of the last messages, none is no answer where loading ended
                     // before the room's first message.
                     (Some(_), Some(Cut::LoadFailed)) => {
-                        CatchUpStage::Failed("Could not load the messages.".to_owned())
+                        CatchUpStage::failed("Could not load the messages.")
                     }
                     (Some(_), Some(Cut::Limit)) => CatchUpStage::NothingInNewest,
                     // Only an archive is cut by its size.
@@ -286,7 +293,7 @@ impl App {
         let command = match command {
             Ok(command) => command,
             Err(why) => {
-                popup.stage = CatchUpStage::Failed(why.message().to_owned());
+                popup.stage = CatchUpStage::failed(why.message());
                 return;
             }
         };
@@ -364,8 +371,8 @@ impl App {
                 cut,
                 of,
             },
-            Outcome::Failed(failure) => CatchUpStage::Failed(failure.message().to_owned()),
-            Outcome::Stopped => CatchUpStage::Failed("Stopped".to_owned()),
+            Outcome::Failed(failure) => CatchUpStage::failed(failure.message()),
+            Outcome::Stopped => CatchUpStage::failed("Stopped"),
         };
     }
 

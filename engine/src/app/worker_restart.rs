@@ -370,8 +370,8 @@ impl App {
                         popup.stage,
                         crate::app::collect::CatchUpStage::Collecting { .. }
                     ) {
-                        popup.stage = crate::app::collect::CatchUpStage::Failed(
-                            "The connection restarted before messages finished loading.".to_owned(),
+                        popup.stage = crate::app::collect::CatchUpStage::failed(
+                            "The connection restarted before messages finished loading.",
                         );
                     }
                 }
@@ -416,6 +416,7 @@ impl App {
     /// Re-opens the active room/thread with a fresh generation, flushes any unsent draft,
     /// and asks again what the open window waits for, after a session or worker restart.
     pub(super) fn resume_after_restart(&mut self) {
+        self.watch_edits_again();
         self.ask_emotes_again();
         if !self.chat_closed && self.room().is_some_and(|room| !room.is_pending()) {
             if let Some(root) = self.threads.open_root().map(str::to_owned) {
@@ -485,7 +486,8 @@ impl App {
         }
         if let Some(room_id) = pinned_room {
             if let Some(Modal::Pinned(popup)) = &mut self.modal {
-                popup.loading = true;
+                // What is listed stays in sight until the answer is here: the keys act on it.
+                popup.loading = popup.items.is_empty();
             }
             self.send_matrix(MatrixCmd::FetchPinned { room_id });
         }

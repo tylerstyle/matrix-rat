@@ -230,6 +230,14 @@ pub const DEFAULT: &[Binding] = &[
     ),
     bind(
         Global,
+        Char('x'),
+        ALT,
+        Action::GoToNotSent,
+        "Alt-X",
+        "Go to what was not sent",
+    ),
+    bind(
+        Global,
         Char('s'),
         ALT,
         Action::SpaceNext,

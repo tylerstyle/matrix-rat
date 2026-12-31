@@ -859,6 +859,17 @@ fn the_debug_output_of_the_app_holds_nothing_private() {
         ("!hidden-room:private.example".into(), "$launch".into()),
         Instant::now(),
     ));
+    // Something was not sent in a thread, and what is sent now waits.
+    app.on_matrix(MatrixEvent::QueueWaits {
+        room_id: "!hidden-room:private.example".into(),
+        held_up: Some(crate::matrix::HeldUp::NotSent(Some(
+            crate::matrix::NotSent {
+                thread: Some("$launch-root".into()),
+                item: ItemRef::Event("$launch".into()),
+            },
+        ))),
+    });
+    app.sends_wait.leads_to = Some(ItemRef::Event("$launch".into()));
     app.user_id = Some("@self-secret:example.org".into());
     app.recent_emoji = crate::emoji::RecentEmoji::for_owner("@self-secret:example.org");
     app.recent_emoji.record_unicode("🐙");

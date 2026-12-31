@@ -22,6 +22,7 @@ use crate::matrix::devices::DevicesEvent;
 use crate::matrix::direct::Attempt;
 use crate::matrix::directory::DirectoryPage;
 use crate::matrix::emotes::EmoteCatalog;
+use crate::matrix::held_up::HeldUp;
 use crate::matrix::identity::IdentityEvent;
 use crate::matrix::keywords::KeywordsEvent;
 use crate::matrix::lanes::Waiting;
@@ -31,6 +32,7 @@ use crate::matrix::people::{OwnProfile, OwnProfileAction, UserProfile};
 use crate::matrix::push::PushEvent;
 use crate::matrix::qr_login::QrLoginStep;
 use crate::matrix::recovery::Recovered;
+use crate::matrix::rooms::noted::NotedEdit;
 use crate::matrix::saved::SavedEvent;
 use crate::matrix::search::SearchHit;
 use crate::matrix::search_history::HistoryRun;
@@ -367,6 +369,11 @@ pub enum MatrixEvent {
     TextUnsure(u64),
     /// The change of a [`MatrixCmd::Edit`] (by its number) is in the send queue.
     EditQueued(u64),
+    /// It is noted beside the send queue, as its message was just being sent. The store has it, but
+    /// the SDK may still drop it. [`Self::EditQueued`], [`Self::EditNotSent`] or
+    /// [`Self::EditUnsure`] follows. If the session ends before that is known, the next one can be asked
+    /// with a [`MatrixCmd::WatchEdits`].
+    EditNoted(NotedEdit),
     /// It was not sent, and why: what was written goes back, as a change of that message.
     EditNotSent {
         send: u64,
@@ -401,6 +408,12 @@ pub enum MatrixEvent {
     SendsWait {
         room_id: String,
         waiting: Option<Waiting>,
+    },
+    /// Why nothing goes out of the send queue of a room, or (`None`) that this is over. The last one
+    /// counts.
+    QueueWaits {
+        room_id: String,
+        held_up: Option<HeldUp>,
     },
     /// How a [`MatrixCmd::BigUpload`] goes.
     BigUpload(BigUploadUpdate),
@@ -880,6 +893,7 @@ impl MatrixEvent {
             ),
             Self::TextUnsure(send) => ("TextUnsure", vec![Some(format!("send {send}"))]),
             Self::EditQueued(send) => ("EditQueued", vec![Some(format!("send {send}"))]),
+            Self::EditNoted(edit) => ("EditNoted", vec![Some(format!("send {}", edit.send))]),
             Self::EditNotSent { send, reason } => (
                 "EditNotSent",
                 vec![Some(format!("send {send}")), text(reason)],
@@ -898,6 +912,10 @@ impl MatrixEvent {
             Self::SendsWait { room_id, waiting } => {
                 ("SendsWait", vec![id(room_id), Some(format!("{waiting:?}"))])
             }
+            Self::QueueWaits { room_id, held_up } => (
+                "QueueWaits",
+                vec![id(room_id), Some(format!("{held_up:?}"))],
+            ),
             // A failure's reason may be the server's words: its `Debug` leaves it out.
             Self::BigUpload(update) => ("BigUpload", vec![Some(format!("{update:?}"))]),
             // The rooms and the names are the user's.

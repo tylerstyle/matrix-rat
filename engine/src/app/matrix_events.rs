@@ -451,6 +451,7 @@ impl App {
                             self.timeline.want_newer = false;
                         }
                     }
+                    self.follow_lead();
                 }
             }
             MatrixEvent::TimelineReset {
@@ -674,6 +675,7 @@ impl App {
             }
             MatrixEvent::TextUnsure(send) => self.on_text_unsure(send),
             MatrixEvent::EditQueued(send) => self.on_edit_queued(send),
+            MatrixEvent::EditNoted(edit) => self.on_edit_noted(edit),
             MatrixEvent::EditNotSent { send, reason } => self.on_edit_not_sent(send, &reason),
             MatrixEvent::EditUnsure(send) => self.on_edit_unsure(send),
             MatrixEvent::MessageWent { number, event_id } => {
@@ -687,6 +689,7 @@ impl App {
             MatrixEvent::NotSent(said) => self.show_toast(said),
             MatrixEvent::AloneUnsure(what) => self.on_alone_unsure(what),
             MatrixEvent::SendsWait { room_id, waiting } => self.on_sends_wait(room_id, waiting),
+            MatrixEvent::QueueWaits { room_id, held_up } => self.on_queue_waits(room_id, held_up),
             MatrixEvent::BigUpload(update) => self.on_big_upload(update),
             MatrixEvent::BigUploadsInterrupted { uploads, more } => {
                 self.on_big_uploads_interrupted(uploads, more);

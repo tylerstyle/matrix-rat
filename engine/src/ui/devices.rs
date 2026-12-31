@@ -20,7 +20,7 @@ use crate::devices::{
 };
 use crate::matrix::{Identity, Session};
 use crate::recovery::{KEY_BUTTONS, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey, key_rows};
-use crate::text::{sanitize_line, split_at_width, truncate, width, wrap};
+use crate::text::{is_blank, sanitize_line, split_at_width, truncate, width, wrap};
 use crate::theme::Role;
 
 const LIST_WIDTH: u16 = 90;
@@ -1003,12 +1003,15 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
     let placed = button_rows(&labels, inner_width);
     let button_count = placed.last().map_or(0, |(row, _)| *row as usize + 1);
     let mut notes: Vec<(String, Role)> = Vec::new();
+    // What became of saving the file, if anything did yet.
+    let mut news = false;
     if let Some(save) = &shown.save {
         if save.request.is_some() {
             notes.push(("Saving…".to_owned(), Role::Muted));
-        } else if let Some(error) = &save.error {
+        } else if let Some(error) = save.error.as_ref().filter(|error| !is_blank(error)) {
             notes.push((error.clone(), Role::Error));
         }
+        news = !notes.is_empty();
     } else if let Some(note) = &shown.note {
         notes.push((note.clone(), Role::Muted));
     }
@@ -1016,11 +1019,6 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
         notes.push((crate::recovery::OLD_KEY_LEFT.to_owned(), Role::Error));
     }
     let told = !notes.is_empty();
-    // What became of saving the file, if anything did yet.
-    let news = shown
-        .save
-        .as_ref()
-        .is_some_and(|save| save.request.is_some() || save.error.is_some());
     if saving && !news {
         notes.push((
             "Only you can read the file. Nothing is overwritten: a file of that name \

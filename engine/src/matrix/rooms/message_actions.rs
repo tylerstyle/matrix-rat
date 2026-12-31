@@ -94,7 +94,7 @@ impl Timelines {
                 let on_its_way = self.beside.goes(&room_id);
                 let cache = self.pinned_cache.clone();
                 let (outbox, left) = (self.outbox.clone(), self.left.clone());
-                let went = self.went.clone();
+                let (went, noted) = (self.went.clone(), self.noted.clone());
                 let rid = room_id.clone();
                 let clean_reason = reason
                     .as_deref()
@@ -115,6 +115,7 @@ impl Timelines {
                     delete(&timeline, &went, &target, clean_reason.as_deref())
                         .await
                         .sdk()?;
+                    noted.is_deleted(&item);
                     match item {
                         // If it failed with an error taken as passing, the room's queue is
                         // stopped: taking it out only wakes the queue, and what was held up behind
@@ -158,7 +159,7 @@ impl Timelines {
                 .await;
             }
             MatrixCmd::Discard { room_id, item } => {
-                let outbox = self.outbox.clone();
+                let (outbox, noted) = (self.outbox.clone(), self.noted.clone());
                 self.with_active_timeline(
                     &room_id,
                     "Could not discard",
@@ -166,7 +167,12 @@ impl Timelines {
                         let wanted = item_id(&item)?;
                         let mut dropped = false;
                         for target in failed_parts(&timeline, &wanted, false).await {
-                            dropped |= timeline.abort_send(&wanted, target).await.sdk()?;
+                            let is_change = matches!(target, SendTarget::Edit);
+                            let is_out = timeline.abort_send(&wanted, target).await.sdk()?;
+                            if is_change && is_out {
+                                noted.is_over(&item);
+                            }
+                            dropped |= is_out;
                         }
                         if !dropped {
                             bail!(NOTHING_WAITS);

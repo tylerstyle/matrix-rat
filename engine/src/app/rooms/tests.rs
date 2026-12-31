@@ -17,6 +17,7 @@
 //! | `leaving` | leaving a room, declining an invitation, withdrawing a request to join |
 //! | `typing` | text typed and pasted into the fields |
 //! | `on_screen` | how the windows are drawn, on low and narrow screens too |
+//! | `without_details` | Room info before its details have come, and where they do not come |
 
 use super::*;
 use crate::app::question::About;
@@ -38,6 +39,7 @@ mod members;
 mod on_screen;
 mod typing;
 mod ways_in;
+mod without_details;
 
 pub(super) const ROOM: &str = "!rats:example.org";
 pub(super) const CHAT: &str = "!bob:example.org";

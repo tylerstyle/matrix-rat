@@ -17,6 +17,7 @@ use crate::matrix::identity::IdentityCmd;
 use crate::matrix::keywords::KeywordsCmd;
 use crate::matrix::manage::ManageCmd;
 use crate::matrix::push::PushCmd;
+use crate::matrix::rooms::noted::NotedEdit;
 use crate::matrix::saved::SavedCmd;
 use crate::matrix::upload::OutgoingFile;
 use crate::matrix::verify::VerifyCmd;
@@ -107,7 +108,9 @@ pub enum MatrixCmd {
         reply_to: Option<String>,
     },
     /// A change of a message of ours. Answered as a [`MatrixCmd::Send`] is, with
-    /// [`MatrixEvent::EditQueued`], [`MatrixEvent::EditNotSent`] or [`MatrixEvent::EditUnsure`].
+    /// [`MatrixEvent::EditQueued`], [`MatrixEvent::EditNotSent`] or [`MatrixEvent::EditUnsure`],
+    /// maybe with a [`MatrixEvent::EditNoted`] before it. (If the session ends after that one, the app
+    /// asks again with a [`MatrixCmd::WatchEdits`].)
     Edit {
         /// The app's number for this change, among those of its messages.
         send: u64,
@@ -115,6 +118,9 @@ pub enum MatrixCmd {
         item: ItemRef,
         message: Outgoing,
     },
+    /// What became of changes that were noted in a session before this one. Answered for each as a
+    /// [`MatrixCmd::Edit`] is.
+    WatchEdits(Vec<NotedEdit>),
     SendPoll {
         room_id: String,
         question: String,
@@ -660,6 +666,7 @@ impl MatrixCmd {
             // Message text is private too.
             Self::Send { room_id, .. } => ("Send", vec![id(room_id)]),
             Self::Edit { room_id, .. } => ("Edit", vec![id(room_id)]),
+            Self::WatchEdits(edits) => ("WatchEdits", vec![Some(edits.len().to_string())]),
             Self::SendPoll { room_id, .. } => ("SendPoll", vec![id(room_id)]),
             Self::EditPoll { room_id, .. } => ("EditPoll", vec![id(room_id)]),
             Self::VotePoll { room_id, .. } => ("VotePoll", vec![id(room_id)]),

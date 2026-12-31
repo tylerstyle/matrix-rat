@@ -78,6 +78,7 @@ impl MatrixCmd {
             | Self::PaginateForwards { .. }
             | Self::Send { .. }
             | Self::Edit { .. }
+            | Self::WatchEdits(_)
             | Self::SendPoll { .. }
             | Self::EditPoll { .. }
             | Self::VotePoll { .. }
@@ -289,6 +290,12 @@ pub(super) mod tests {
             item: item(),
             message: crate::format::parse("hello"),
         },
+        MatrixCmd::WatchEdits(_) => MatrixCmd::WatchEdits(vec![NotedEdit {
+            send: 1,
+            room_id: ROOM.into(),
+            message: "1".into(),
+            change: "2".into(),
+        }]),
         MatrixCmd::SendPoll { .. } => MatrixCmd::SendPoll {
             room_id: ROOM.into(),
             question: "Tea?".into(),

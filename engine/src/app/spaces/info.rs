@@ -107,8 +107,7 @@ impl App {
         if info.busy.is_some() || !info.on_top.leaves_the_rows() {
             return;
         }
-        info.error = None;
-        info.notice = None;
+        info.forget_what_was_said();
         let Some(child) = info.selected_child().cloned() else {
             return;
         };
@@ -139,8 +138,7 @@ impl App {
         if info.busy.is_some() || !info.on_top.leaves_the_rows() {
             return;
         }
-        info.error = None;
-        info.notice = None;
+        info.forget_what_was_said();
         self.asking.withdraw();
         if !info.can_edit_children() {
             return self.refuse(NOT_ALLOWED);

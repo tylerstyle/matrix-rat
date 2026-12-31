@@ -22,10 +22,11 @@ use crate::action::{Action, Pane};
 use crate::audio::recorder::Tool;
 use crate::audio::{NoPlayer, Player, recorder};
 use crate::matrix::{
-    MatrixCmd, MatrixEvent, MatrixHandle, RingingCall, RoomCategory, SpaceSummary, SyncStatus,
+    HeldUp, MatrixCmd, MatrixEvent, MatrixHandle, NotSent, RingingCall, RoomCategory, SpaceSummary,
+    SyncStatus,
 };
 use crate::modal::Setting;
-use crate::model::{Message, RoomKind, UtdWhy};
+use crate::model::{ItemRef, Message, RoomKind, UtdWhy};
 use crate::notes::{NoTranscriber, NoTranslator, NoteKind, NoteState, Transcriber, Translator};
 use crate::probes::{NothingHere, Probes};
 use crate::time::given::GivenClock;
@@ -360,6 +361,15 @@ pub(super) const SITUATIONS: &[Situation] = &[
         lineage.tombstoned = true;
         lineage.successor = Some("!newer:example.org".into());
         lineage.predecessor = Some("!older:example.org".into());
+    }),
+    ("something was not sent", |seat| {
+        seat.app.on_matrix(MatrixEvent::QueueWaits {
+            room_id: ROOM.to_owned(),
+            held_up: Some(HeldUp::NotSent(Some(NotSent {
+                thread: None,
+                item: ItemRef::Event(samples::messages()[1].id.clone()),
+            }))),
+        });
     }),
     ("the identity of people changed", |seat| {
         let watch = seat.app.identities.watch(ROOM.to_owned());

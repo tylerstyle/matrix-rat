@@ -24,6 +24,9 @@ use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent};
 use crate::model::{ChangesWaiting, ItemRef, Message, MsgKind, SendState};
 
+mod not_loaded;
+mod told;
+
 const ROOM: &str = "!failed:localhost";
 /// A message of ours, and one of bob's, on the server from the start.
 const MINE: &str = "$mine:localhost";
@@ -40,6 +43,8 @@ enum Refused {
     Message(&'static str),
     Reaction,
     Deletion,
+    /// What a file is made of, before there is a message about it.
+    File,
 }
 
 impl Refused {
@@ -53,6 +58,7 @@ impl Refused {
             }
             Self::Reaction => request.path.contains("/send/m.reaction/"),
             Self::Deletion => request.path.contains("/redact/"),
+            Self::File => request.path.ends_with("/upload"),
         }
     }
 }
@@ -75,6 +81,11 @@ struct Stage {
 
 impl Stage {
     async fn new(refused: Refused, status: u16) -> Self {
+        Self::with_patience(refused, status, Duration::ZERO).await
+    }
+
+    /// The same, but without a connection nothing goes out before this time has passed.
+    async fn with_patience(refused: Refused, status: u16, patience: Duration) -> Self {
         let mut joined = fake::joined(false, vec![]);
         joined["timeline"]["events"] = json!([
             said(ROOM, MINE, fake::ME, "original", None),
@@ -99,9 +110,19 @@ impl Stage {
                 if request.method == "GET" && path.contains("/event/") && path.contains("never") {
                     return Some(fake::Reply::Never);
                 }
-                if request.method != "PUT"
-                    || !(path.contains("/send/") || path.contains("/redact/"))
-                {
+                // What a thread is opened with: nothing is in it yet.
+                if request.method == "GET" && path.contains("/relations/") {
+                    return Some(fake::Reply::Json(json!({ "chunk": [] }).to_string()));
+                }
+                if request.method == "GET" && path.contains("/event/") && path.contains("bobs") {
+                    let bobs = said(ROOM, BOBS, "@bob:localhost", "from bob", None);
+                    return Some(fake::Reply::Json(bobs.to_string()));
+                }
+                if fake::asks_for_the_limit(request) {
+                    return Some(fake::Reply::Json(fake::UPLOADS.to_owned()));
+                }
+                let changes = path.contains("/send/") || path.contains("/redact/");
+                if !(request.method == "PUT" && changes || path.ends_with("/upload")) {
                     return None;
                 }
                 let status = refusing.load(Ordering::SeqCst);
@@ -131,7 +152,8 @@ impl Stage {
             devices: Default::default(),
             door: Default::default(),
         };
-        let keeper = Keeper::at_work(people, PAUSES, timelines.events.clone()).await;
+        let events_too = timelines.events.clone();
+        let keeper = Keeper::with_patience(people, patience, PAUSES, events_too).await;
         let mut timelines = timelines.with_outbox(keeper.outbox());
         timelines
             .handle(MatrixCmd::OpenRoom {
@@ -617,11 +639,11 @@ fn a_change_waits_only_behind_something_that_failed() {
     };
     let mut messages = [Message::default(), mine];
     let mut behind = messages.clone();
-    super::mark_held(&mut messages);
+    super::mark_held(&mut messages, false);
     assert_eq!(messages[1].waits, ChangesWaiting::default());
 
     behind[0].edit_error = Some("not allowed in this room".into());
-    super::mark_held(&mut behind);
+    super::mark_held(&mut behind, false);
     assert_eq!(behind[1].waits, deletion);
 }
 

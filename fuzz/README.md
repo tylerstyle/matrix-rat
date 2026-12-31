@@ -79,7 +79,7 @@ build or a run failed, 2 for a usage error. Nothing starts it by itself.
 | `keys` | a key in the `[keys]` config | text |
 | `edit_marks` | the mentions and emoji an edit starts with | HTML |
 | `osc11` | the terminal's replies at start | bytes |
-| `app_events` | the demo app with keys, clicks, scrolls, pastes, window sizes from 20x6 to 200x60, waits and everything the worker can say (`engine/src/app/samples.rs`), drawn after each; the rules are in `engine/src/app/random.rs` | window, kind of app, size, then three bytes for each event |
+| `app_events` | the demo app with keys, clicks, scrolls, pastes, window sizes from 20x6 to 200x60, waits, everything the worker can say (`engine/src/app/samples.rs`) and what goes wrong in the open window (`put` in `engine/src/app/random/errors.rs`), drawn after each; the rules are in `engine/src/app/random.rs` | window, kind of app, size, then three bytes for each event |
 | `webm_opus` | differential check of streaming `WebmOpusStream` vs whole-slice `remux_bounded` / salvage across arbitrary chunk splits | split header, WebM bytes |
 
 `corpus/<target>/` holds the seeds (taken from the unit tests; those of `animation` are

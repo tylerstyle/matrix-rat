@@ -265,6 +265,7 @@ impl Hub {
             | MatrixEvent::TextNotSent { .. }
             | MatrixEvent::TextUnsure(_)
             | MatrixEvent::EditQueued(_)
+            | MatrixEvent::EditNoted(_)
             | MatrixEvent::EditNotSent { .. }
             | MatrixEvent::EditUnsure(_)
             | MatrixEvent::MessageWent { .. }
@@ -273,6 +274,7 @@ impl Hub {
             | MatrixEvent::NotSent(_)
             | MatrixEvent::AloneUnsure(_)
             | MatrixEvent::SendsWait { .. }
+            | MatrixEvent::QueueWaits { .. }
             | MatrixEvent::BigUpload(_)
             | MatrixEvent::BigUploadsInterrupted { .. }
             | MatrixEvent::Waited(_)

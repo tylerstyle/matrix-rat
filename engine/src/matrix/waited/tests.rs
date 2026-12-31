@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::matrix::left::testing::{ME, Server};
 
+mod twice;
+
 const ROOM: &str = "!waits:localhost";
 const OTHER: &str = "!other:localhost";
 const ROOT: &str = "$root:localhost";

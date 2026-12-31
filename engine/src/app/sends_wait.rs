@@ -1,27 +1,38 @@
 //! What was sent and waits for longer than a moment before it is in the send queue: until then
 //! it is not in the chat, and its text is not in the message box any more. So the box says how
-//! much waits in the conversation it is for, and for what.
+//! much waits in the conversation it is for, and for what. What waits in the queue itself is in
+//! [`super::queue_waits`], and the box says it where nothing waits before it.
 
 use std::collections::HashMap;
 
 use super::App;
-use crate::matrix::{LaneStep as Step, Waiting};
+use crate::action::Action;
+use crate::matrix::{HeldUp, LaneStep as Step, Waiting};
+use crate::model::ItemRef;
 use crate::text::sanitize_line;
 
 /// By the room's id: what the worker said last.
 #[derive(Default, PartialEq)]
-pub(crate) struct SendsWait(HashMap<String, Waiting>);
+pub(crate) struct SendsWait {
+    before_the_queue: HashMap<String, Waiting>,
+    /// Why nothing goes out of its send queue.
+    pub(super) queues: HashMap<String, HeldUp>,
+    /// The message the user is on the way to, in a conversation that is being asked for. Whatever ends a
+    /// jump ends this too (`App::cancel_pending_jump`).
+    pub(super) leads_to: Option<ItemRef>,
+}
 
 /// How many rooms, and none of them by its id.
 impl std::fmt::Debug for SendsWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SendsWait({})", self.0.len())
+        let (before, queues) = (self.before_the_queue.len(), self.queues.len());
+        write!(f, "SendsWait({before}, {queues} in their queues)")
     }
 }
 
 impl SendsWait {
     pub(super) fn clear(&mut self) {
-        self.0.clear();
+        *self = Self::default();
     }
 }
 
@@ -30,6 +41,8 @@ impl SendsWait {
 pub(crate) struct Said {
     pub(crate) wide: String,
     pub(crate) narrow: String,
+    /// What a click on it does. There is something then that the user has to see to.
+    pub(crate) leads_to: Option<Action>,
 }
 
 /// Not the words: a file can be named in them.
@@ -40,13 +53,13 @@ impl std::fmt::Debug for Said {
 }
 
 /// After "3 messages wait: ", and after "3 wait: " where that has no room: a phone's Send button
-/// takes some of the width, so the short words have 17 columns at most. Only a file's name is cut.
+/// takes some of the width, so the short words have 16 columns at most. Only a file's name is cut.
 fn step_words(step: &Step) -> (String, String) {
     let (wide, narrow) = match step {
         Step::Opening => ("opening the conversation", "opening the chat"),
-        Step::Loading(what) => return (format!("for {what}"), "loading a message".to_owned()),
-        Step::Limit => ("asking for the size limit", "checking the size"),
-        Step::Metadata => ("looking at the pictures", "checking pictures"),
+        Step::Loading(what) => return (format!("for {what}"), "loading message".to_owned()),
+        Step::Limit => ("asking for the size limit", "checking size"),
+        Step::Metadata => ("looking at the pictures", "reading pictures"),
         Step::Reading(name) => {
             let words = format!("reading {}", sanitize_line(name));
             return (words.clone(), words);
@@ -64,17 +77,23 @@ impl App {
             // The crash's rescue gives everything back, and nothing waits then.
             Some(_) if self.worker_crashing => {}
             Some(waiting) => {
-                self.sends_wait.0.insert(room_id, waiting);
+                self.sends_wait.before_the_queue.insert(room_id, waiting);
             }
             None => {
-                self.sends_wait.0.remove(&room_id);
+                self.sends_wait.before_the_queue.remove(&room_id);
             }
         }
     }
 
     /// What waits in the conversation the message box is for.
     pub(crate) fn sends_wait_here(&self) -> Option<Said> {
-        let waiting = self.sends_wait.0.get(self.open_room_id()?)?;
+        self.waits_before_the_queue()
+            .or_else(|| self.queue_waits_here())
+    }
+
+    fn waits_before_the_queue(&self) -> Option<Said> {
+        let waiting = &self.sends_wait.before_the_queue;
+        let waiting = waiting.get(self.open_room_id()?)?;
         let here = self.threads.open_root();
         let mut all = waiting.messages.iter();
         let (_, n) = all.find(|(root, n)| root.as_deref() == here && *n > 0)?;
@@ -84,7 +103,7 @@ impl App {
             (first, here) if first == here => ("", narrow_step),
             (None, _) => ("in the room, ", "for the room".to_owned()),
             (Some(_), None) => ("in a thread, ", "for a thread".to_owned()),
-            (Some(_), Some(_)) => ("in another thread, ", "for other threads".to_owned()),
+            (Some(_), Some(_)) => ("in another thread, ", "for other thread".to_owned()),
         };
         let (wide, narrow) = match n {
             1 => ("1 message waits".to_owned(), "1 waits".to_owned()),
@@ -93,6 +112,7 @@ impl App {
         Some(Said {
             wide: format!("{wide}: {place}{wide_step}"),
             narrow: format!("{narrow}: {narrow_step}"),
+            leads_to: None,
         })
     }
 }
@@ -133,19 +153,28 @@ mod tests {
     fn debug_output_names_no_room_and_no_file() {
         let mut waits = SendsWait::default();
         let waiting = reading(&[(Some(THREAD), 2)], Some(THREAD));
-        waits.0.insert("!secret:example.org".to_owned(), waiting);
+        let room = || "!secret:example.org".to_owned();
+        waits.before_the_queue.insert(room(), waiting);
+        let not_sent = HeldUp::NotSent(Some(crate::matrix::NotSent {
+            thread: Some(THREAD.to_owned()),
+            item: crate::model::ItemRef::Transaction("secret".to_owned()),
+        }));
+        waits.queues.insert(room(), not_sent);
         let said = Said {
             wide: "2 messages wait: reading holiday.jpg".to_owned(),
             narrow: "2 wait: reading holiday.jpg".to_owned(),
+            leads_to: None,
         };
         let output = format!("{waits:?} {said:?}");
         for private in ["secret", "example", "holiday", THREAD] {
             assert!(!output.contains(private), "{output}");
         }
-        assert!(output.contains("SendsWait(1)"), "{output}");
+        let rooms = "SendsWait(1, 1 in their queues)";
+        assert!(output.contains(rooms), "{output}");
     }
 
-    /// Beside the Send button, and also in a small phone's 37 columns. Only a file's name is ever cut.
+    /// Beside the Send button, which takes the most of a small phone's width where that has 36 columns.
+    /// Only a file's name is ever cut.
     #[test]
     fn each_reason_can_be_read_whole_on_a_phone() {
         let steps = [
@@ -158,7 +187,13 @@ mod tests {
             Step::Writing,
         ];
         let says = |step: &Step, first: Option<&str>, here: Option<&str>, words: &str| {
-            for (width, n, in_few) in [(41, 12, "12 wait"), (37, 1, "1 waits")] {
+            for (width, n, in_few) in [
+                (36, 1, "1 waits"),
+                (36, 12, "12 wait"),
+                (37, 1, "1 waits"),
+                (37, 12, "12 wait"),
+                (41, 12, "12 wait"),
+            ] {
                 let mut app = App::demo();
                 app.key_bar = true;
                 if let Some(root) = here {
@@ -184,7 +219,7 @@ mod tests {
             &Step::Limit,
             Some("$other"),
             Some(THREAD),
-            "for other threads",
+            "for other thread",
         );
     }
 
