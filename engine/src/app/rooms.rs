@@ -696,7 +696,11 @@ impl App {
         if info.busy.is_some() {
             return;
         }
-        info.error = None;
+        // While it is asked whether to leave, why the details did not come stays true. ("Loading…"
+        // would come back in its place, and move the row that asks away from below the finger.)
+        if info.details.is_some() || row != InfoRow::Leave {
+            info.error = None;
+        }
         info.notice = None;
         let room_id = info.room_id.clone();
         // Nothing is changed, shown as changed or asked about where there is no
