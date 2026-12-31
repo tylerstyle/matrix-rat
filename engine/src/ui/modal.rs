@@ -244,8 +244,9 @@ pub(super) fn draw_last_row(frame: &mut Frame, app: &App, inner: Rect, (text, ro
     };
     let last = inner.bottom() - 1;
     let buffer = frame.buffer_mut();
-    let targets = app.hits.entries().iter();
-    let targets = targets.filter(|(_, hit)| !matches!(hit, HitId::Backdrop | HitId::Overlay));
+    // (What was drawn before the window lies below it.)
+    let hits = app.hits.entries().iter().rev();
+    let targets = hits.take_while(|(_, hit)| *hit != HitId::Overlay);
     let is_free = |y: u16| {
         let row = Rect::new(inner.x, y, inner.width, 1);
         targets.clone().all(|(at, _)| !at.intersects(row))
@@ -382,6 +383,7 @@ mod tests {
         let area = Rect::new(0, 0, 20, rows.len() as u16);
         let mut app = App::demo();
         app.hits.clear();
+        app.hits.add(area, HitId::KeywordRow(1));
         app.hits.add(area, HitId::Backdrop);
         app.hits.add(area, HitId::Overlay);
         if let Some(y) = target {
