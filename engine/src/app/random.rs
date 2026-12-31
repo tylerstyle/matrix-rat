@@ -7,7 +7,8 @@
 //! (`crate::time::given`), keeps its things in memory and finds no programs; what it asks
 //! of the machine around it (a link to open, the clipboard, whether a file is there) is
 //! dropped unanswered. With a worker it hears everything a worker can say (`app::samples`),
-//! as an answer to what it asked last or out of the blue. A run ends where the app would end.
+//! as an answer to what it asked last or out of the blue. Now and then what the open window was
+//! asked for goes wrong (`errors::put`). A run ends where the app would end.
 //!
 //! The rules ([`check`] panics where one does not hold, after a line `finding: ...` by
 //! which `fuzz/run.sh` tells its cases apart; [`KNOWN`] is what does not hold yet):
@@ -348,7 +349,7 @@ struct Run<'a> {
     /// the user wished.
     scrolled: bool,
     /// An error among words that the user has moved with a key since it came: its beginning may be
-    /// out of sight now, until something else is said.
+    /// out of sight now, until something else is said or it comes anew.
     read_on: Option<String>,
     steps: usize,
     /// The app would have ended.
@@ -603,6 +604,13 @@ impl<'a> Run<'a> {
             // (Told apart by a bit that no older case has: those say what they always did.)
             28 | 29 if kind >= 128 && self.commands.is_some() => self.sample(a, b),
             28 | 29 => self.news(a, b),
+            // (Of a window, what has gone wrong; without one, an action.)
+            30 if self.app.modal.is_some() => {
+                self.say(format_args!("something goes wrong"));
+                if a.is_multiple_of(2) || !errors::put_on_page(&mut self.app) {
+                    errors::put(&mut self.app);
+                }
+            }
             30 => {
                 // What the palette and the menus of the main view run.
                 if let Some(spec) = ACTIONS.get(pair % ACTIONS.len())
@@ -630,6 +638,9 @@ impl<'a> Run<'a> {
             return Ok(());
         }
         self.draw();
+        if errors::of(&self.app) != self.read_on {
+            self.read_on = None;
+        }
         if let Some(target) = self.app.lost_line() {
             let otherwise = "another field is changed, or none".to_owned();
             self.broken(Rule::OneField, format!("{target:?}"), otherwise)?;
@@ -643,9 +654,6 @@ impl<'a> Run<'a> {
         let (error, at) = said(&self.app);
         self.app.on_event(event);
         let (error_now, at_now) = said(&self.app);
-        if error_now != error || error_now != self.read_on {
-            self.read_on = None;
-        }
         if error_now == error && at.is_some() && at_now.is_some() && at_now != at {
             self.read_on = error_now;
         }
@@ -1104,7 +1112,8 @@ impl<'a> Run<'a> {
     /// out of sight where the user has just scrolled, or has moved these words with a key.
     fn error_rule(&self, frame: Rect) -> Result<(), Broken> {
         let error = errors::of(&self.app).filter(|_| !self.scrolled);
-        let Some(error) = error.filter(|error| self.read_on.as_ref() != Some(error)) else {
+        let read_on = self.read_on.as_ref().filter(|_| errors::moved(&self.app));
+        let Some(error) = error.filter(|error| read_on != Some(error)) else {
             return Ok(());
         };
         let buffer = self.terminal.backend().buffer();
@@ -1598,23 +1607,27 @@ mod tests {
     /// that fails is written out in hex; `STEPS=1` and the test below it show its steps.
     #[test]
     fn random_keys_clicks_and_sizes_break_no_window() {
-        let seen: Vec<(BTreeSet<String>, usize)> = std::thread::scope(|scope| {
+        let seen: Vec<(BTreeSet<String>, BTreeSet<String>, usize)> = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..THREADS)
                 .map(|thread| {
                     scope.spawn(move || {
                         let mut windows = BTreeSet::new();
+                        let mut told = BTreeSet::new();
                         let mut steps = 0;
                         for number in (thread..RUNS).step_by(THREADS as usize) {
                             let data = bytes(number);
                             let run = follow(&data, |run| {
                                 windows.insert(window_name(&run.app));
+                                if errors::of(&run.app).is_some() && !run.scrolled {
+                                    told.insert(window_name(&run.app));
+                                }
                                 steps += 1;
                             });
                             if let Err(broken) = run {
                                 panic!("run {number} ({}): {broken:?}", hex(&data));
                             }
                         }
-                        (windows, steps)
+                        (windows, told, steps)
                     })
                 })
                 .collect();
@@ -1628,14 +1641,24 @@ mod tests {
                 .collect()
         });
         // The runs are only worth something if they get around.
-        let windows: BTreeSet<&String> = seen.iter().flat_map(|(windows, _)| windows).collect();
-        let steps: usize = seen.iter().map(|(_, steps)| steps).sum();
+        let windows: BTreeSet<&String> = seen.iter().flat_map(|(windows, ..)| windows).collect();
+        let steps: usize = seen.iter().map(|(.., steps)| steps).sum();
         assert!(
             windows.len() >= 55,
             "{} windows: {windows:?}",
             windows.len()
         );
         assert!(steps >= 15_000, "{steps} steps");
+        // Nor is the rule for errors, if hardly a window ever has one.
+        let told: BTreeSet<&String> = seen.iter().flat_map(|(_, told, _)| told).collect();
+        let all = errors::tests::windows();
+        let never: Vec<&String> = all.iter().filter(|window| !told.contains(window)).collect();
+        assert!(
+            never.is_empty(),
+            "no run has an error in these windows, of {}: {never:?}. `errors::put` brings it there; \
+             if it does, the runs are too few",
+            all.len()
+        );
     }
 
     /// One run by its hex, for a case of the fuzzer's (`od -An -v -tx1 <file>` prints it):

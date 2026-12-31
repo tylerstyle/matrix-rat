@@ -103,7 +103,7 @@ a phone.
 | `page_of` in `app/held.rs` | whether it has pages, each as good as a window of its own |
 | `enter_in` in `app/held.rs` | what Enter does. `Shows`: it only opens or shows something. `Acts`: it changes something. `Settles`: it answers a question, or sends at once what others see. This keeps an Enter that was meant for the window before from doing harm. |
 | `focused_text` in `app/text_field/focused.rs` | which of its text fields has the keys |
-| `of` in `app/random/errors.rs` | where it keeps what went wrong. The random events look whether that can be seen, on the lowest screen too. |
+| `of` and `put` in `app/random/errors.rs` | where it keeps what went wrong, and how that comes there. The random events look whether it can be seen, on the lowest screen too. |
 
 **With a text field** it needs an `InputTarget` (`ui/hit.rs`) too. The compiler then asks three things in
 `app/text_field/line.rs`: where the field is and when it takes text (`line_mut`), what follows when its

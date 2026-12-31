@@ -136,10 +136,13 @@ pub(super) fn of(app: &App) -> Option<String> {
             },
             KeysStage::Key(shown) => match &shown.save {
                 Some(save) if save.request.is_some() => None,
-                Some(save) if save.error.is_some() => save.error.as_deref(),
                 // What became of the last button comes first.
                 None if shown.note.is_some() => None,
-                _ => shown.old_key_left.then_some(OLD_KEY_LEFT),
+                save => {
+                    let error = save.as_ref().and_then(|save| save.error.as_deref());
+                    let old = || shown.old_key_left.then_some(OLD_KEY_LEFT);
+                    error.filter(|error| !is_blank(error)).or_else(old)
+                }
             },
             KeysStage::Catch(form) if form.request.is_some() => None,
             KeysStage::Catch(form) => match &form.step {
@@ -199,12 +202,25 @@ pub(super) fn of(app: &App) -> Option<String> {
 }
 
 /// Where the words of the open window stand that a key moves up and down, if they can hold an error:
-/// the first line in sight, and whether they keep to their end.
-pub(super) fn words_at(app: &App) -> Option<(usize, bool)> {
+/// their first line in sight. None where they have no row: then the title tells of it, and that
+/// does not move.
+pub(super) fn words_at(app: &App) -> Option<usize> {
     let Some(Modal::Verify(popup)) = &app.modal else {
         return None;
     };
-    Some((popup.scroll, popup.at_the_end))
+    (popup.page > 0).then_some(popup.scroll)
+}
+
+/// Whether those words were moved from where they show an error that has just come: at their end if
+/// it is why a password was not taken, else at their first line.
+pub(super) fn moved(app: &App) -> bool {
+    let Some(first) = words_at(app) else {
+        return false;
+    };
+    match &app.modal {
+        Some(Modal::Verify(popup)) if popup.has_field(&app.verify) => !popup.at_the_end,
+        _ => first > 0,
+    }
 }
 
 /// An error as a window draws it. None where nothing is seen of it.
@@ -246,6 +262,138 @@ fn of_page(page: &SettingSubview) -> Option<&str> {
     }
 }
 
+/// What a server might say, too long for one line of a window.
+pub(super) const ERROR: &str =
+    "The server said that this is not allowed here, and asks you to try again.";
+
+/// What the open window was asked for goes wrong: [`ERROR`] comes where the window has the place
+/// for one, or what it says in words of its own. Nothing happens in a window that cannot tell of
+/// any.
+///
+/// Such a window has a line in [`of`] and one here: from here the random events and the tests of
+/// this module know that there is something to ask for.
+pub(super) fn put(app: &mut App) {
+    let error = || Some(ERROR.to_owned());
+    let Some(modal) = &mut app.modal else {
+        return;
+    };
+    match modal {
+        Modal::Login(form) => match &mut form.code {
+            Some(code) => {
+                if let CodeStep::Digits(digits) = &mut code.step {
+                    digits.error = Some(ERROR);
+                }
+            }
+            None => form.error = error(),
+        },
+        Modal::Recovery(form) => form.error = error(),
+        Modal::Verify(popup) if popup.has_field(&app.verify) => popup.say_why_not(ERROR),
+        Modal::Verify(_) => {
+            if let Some(flow) = &mut app.verify.flow {
+                let reason = ERROR.to_owned();
+                flow.stage = VerifyStage::Cancelled { reason };
+            }
+        }
+        Modal::New(form) => match form.stage {
+            Stage::Browse => form.dir_error = error(),
+            Stage::Choose
+            | Stage::Create
+            | Stage::CreateSpace
+            | Stage::Direct
+            | Stage::Invite
+            | Stage::Preview => form.error = error(),
+        },
+        Modal::RoomInfo(info) => info.error = error(),
+        Modal::UserInfo(info) => info.error = error(),
+        Modal::OwnProfile(form) => form.error = error(),
+        Modal::Report(form) => form.error = error(),
+        Modal::ReasonConfirm(form) => form.error = error(),
+        Modal::Pinned(popup) => popup.error = error(),
+        Modal::PollForm(form) => form.error = error(),
+        Modal::PollVote(vote) => vote.error = error(),
+        Modal::Keywords(popup) => popup.error = error(),
+        Modal::Keybinds(editor) => editor.feedback = Some((ERROR.to_owned(), true)),
+        Modal::Threads(list) => list.load = ThreadsLoad::Failed,
+        Modal::Sessions(popup) => match &mut popup.stage {
+            SessionStage::Rename(form) => form.error = error(),
+            SessionStage::SignOut(form) => form.error = error(),
+            SessionStage::List => app.devices.list = Some(Err(ERROR.to_owned())),
+            SessionStage::Grant(grant) => {
+                if let GrantStep::Digits(digits) = &mut grant.step {
+                    digits.error = Some(ERROR);
+                }
+            }
+        },
+        Modal::Keys(popup) => match &mut popup.stage {
+            KeysStage::Export(form) => form.error = error(),
+            KeysStage::Import(form) => form.error = error(),
+            KeysStage::Key(shown) => match &mut shown.save {
+                Some(save) => save.error = error(),
+                None => shown.old_key_left = true,
+            },
+            KeysStage::SetUp(form) => match &mut form.step {
+                SetUpStep::Password { rejected, .. } => *rejected = true,
+                step => *step = SetUpStep::Failed(ERROR.to_owned()),
+            },
+            KeysStage::Catch(form) => match &mut form.step {
+                CatchStep::Key { rejected, .. } => *rejected = true,
+                step => *step = CatchStep::Failed(ERROR.to_owned()),
+            },
+            KeysStage::Status => {}
+        },
+        Modal::Saved(popup) => match &mut popup.stage {
+            crate::saved::Stage::Remind(form) => form.error = error(),
+            crate::saved::Stage::List => {}
+        },
+        Modal::Collect(Collect::Archive(popup)) => {
+            popup.stage = ArchiveStage::Failed(ERROR.to_owned());
+        }
+        Modal::Collect(Collect::CatchUp(popup)) => popup.stage = CatchUpStage::failed(ERROR),
+        Modal::Emoji(_)
+        | Modal::QuickReact(_)
+        | Modal::Settings(_)
+        | Modal::Palette(_)
+        | Modal::Search(_)
+        | Modal::GlobalSearch(_)
+        | Modal::Menu(_)
+        | Modal::IgnoredUsers(_)
+        | Modal::Stickers(_)
+        | Modal::Details(_)
+        | Modal::Identities(_)
+        | Modal::Doctor(_)
+        | Modal::CrashNote(_)
+        | Modal::Gallery(_)
+        | Modal::Toast(_) => {}
+    }
+}
+
+/// As [`put`], where a page of room info has a place of its own for what went wrong on it. Whether
+/// it has one.
+pub(super) fn put_on_page(app: &mut App) -> bool {
+    let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+        return false;
+    };
+    let error = match info.on_top.page_mut() {
+        Some(
+            SettingSubview::JoinSpaces { error, .. }
+            | SettingSubview::EncryptConfirm { error, .. }
+            | SettingSubview::Picture { error, .. }
+            | SettingSubview::Addresses { error, .. }
+            | SettingSubview::Permissions { error, .. }
+            | SettingSubview::UpgradeConfirm { error, .. },
+        ) => error,
+        Some(
+            SettingSubview::JoinRule { .. }
+            | SettingSubview::GuestAccess { .. }
+            | SettingSubview::ListConfirm { .. }
+            | SettingSubview::History { .. },
+        )
+        | None => return false,
+    };
+    *error = Some(ERROR.to_owned());
+    true
+}
+
 /// Whether `text`, what stands in a window, has the beginning of `error`: all of a short one,
 /// the first letters of a long one, or in a narrow window its first word (but three letters at
 /// least) and "…".
@@ -270,4 +418,4 @@ pub(super) fn begins_in(text: &str, error: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
