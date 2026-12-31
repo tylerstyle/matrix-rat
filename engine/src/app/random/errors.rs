@@ -165,7 +165,7 @@ pub(super) fn of(app: &App) -> Option<String> {
             _ => None,
         },
         Modal::Collect(Collect::CatchUp(popup)) => match &popup.stage {
-            CatchUpStage::Failed(error) => Some(error.as_str()),
+            CatchUpStage::Failed { why, .. } => Some(why.as_str()),
             _ => None,
         },
         Modal::Keybinds(editor) => match editor.stage {

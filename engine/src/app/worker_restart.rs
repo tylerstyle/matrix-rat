@@ -370,8 +370,8 @@ impl App {
                         popup.stage,
                         crate::app::collect::CatchUpStage::Collecting { .. }
                     ) {
-                        popup.stage = crate::app::collect::CatchUpStage::Failed(
-                            "The connection restarted before messages finished loading.".to_owned(),
+                        popup.stage = crate::app::collect::CatchUpStage::failed(
+                            "The connection restarted before messages finished loading.",
                         );
                     }
                 }

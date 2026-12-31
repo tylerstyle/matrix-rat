@@ -2,6 +2,7 @@
 //! the test, and what stands in the popup. The tests here are about both.
 
 mod way_out;
+mod why;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;

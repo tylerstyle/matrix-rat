@@ -1,12 +1,13 @@
 //! Drawing the popups of an archive and of catching up: a few sentences that wrap,
 //! the "how far back" list, a summary that scrolls, and the buttons, which stay in
-//! view at the bottom.
+//! view at the bottom. Where not all has room, the last line ends with "…".
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::form::{fit_lines, most_rows};
 use super::hit::HitId;
 use super::modal::{centered, popup};
 use super::pills::{Pill, pill_row, rows_of};
@@ -19,7 +20,8 @@ use crate::app::collect::{
 use crate::collect::{Cut, Span as Stretch};
 use crate::files;
 use crate::matrix::{ARCHIVE_EVENTS, LAST_EVENTS};
-use crate::text::{sanitize_line, truncate, wrap_at_spaces};
+use crate::scroll;
+use crate::text::{is_blank, sanitize_line, truncate, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 
 /// The popup's width, where the screen has it.
@@ -36,8 +38,8 @@ const CLOSE: Buttons = &[(" Close ", CLICK_CLOSE)];
 const ASK_NEWEST: Buttons = &[(" Summarise ", CLICK_GO), (" Cancel ", CLICK_CLOSE)];
 const SUMMARY: Buttons = &[(" Copy ", CLICK_COPY), (" Close ", CLICK_CLOSE)];
 
-/// A line of a popup, and the row of the "how far back" list it is, if one.
-type Row = (Line<'static>, Option<u8>);
+/// A line of a popup: its words, their look, and the row of the "how far back" list it is, if one.
+type Row = (String, (Style, Option<u8>));
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, which: &mut Popup) {
     match which {
@@ -61,12 +63,32 @@ fn pills(buttons: Buttons) -> Vec<Pill<'static>> {
 fn sentences(theme: &Theme, text: &str, room: usize, role: Role) -> Vec<Row> {
     wrap_at_spaces(text, room.max(8))
         .into_iter()
-        .map(|part| (Line::from(Span::styled(part, theme.style(role))), None))
+        .map(|part| (part, (theme.style(role), None)))
         .collect()
 }
 
 fn blank() -> Row {
-    (Line::default(), None)
+    (String::new(), (Style::default(), None))
+}
+
+fn line((text, (style, _)): Row) -> Line<'static> {
+    Line::from(Span::styled(text, style))
+}
+
+/// Why nothing came of it, after `what` could not be done. On a screen where not all of that has
+/// room the reason stands alone: what the window is for its title says, too.
+fn failed(theme: &Theme, area: Rect, what: Option<&str>, why: &str) -> Vec<Row> {
+    let room = room(area);
+    let why = sanitize_line(why);
+    let Some(what) = what else {
+        return sentences(theme, &why, room, Role::Error);
+    };
+    let whole = sentences(theme, &format!("{what}: {why}"), room, Role::Error);
+    // (Beside them, the one button needs a row.)
+    if whole.len() < usize::from(most_rows(area)) || is_blank(&why) {
+        return whole;
+    }
+    sentences(theme, &why, room, Role::Error)
 }
 
 fn draw_archive(frame: &mut Frame, app: &mut App, area: Rect, archive: &ArchivePopup) {
@@ -79,12 +101,11 @@ fn draw_archive(frame: &mut Frame, app: &mut App, area: Rect, archive: &ArchiveP
     let mut rows: Vec<Row> = Vec::new();
     let (footer, buttons): (&str, Buttons) = match &archive.stage {
         ArchiveStage::Asking => {
-            rows.push((
-                Line::from(Span::styled(
-                    "How far back?",
-                    theme.style(Role::SidebarSection),
-                )),
-                None,
+            rows.extend(sentences(
+                &theme,
+                "How far back?",
+                room,
+                Role::SidebarSection,
             ));
             for (at, span) in archive.spans().iter().copied().enumerate() {
                 let chosen = at == archive.selected;
@@ -99,10 +120,7 @@ fn draw_archive(frame: &mut Frame, app: &mut App, area: Rect, archive: &ArchiveP
                     theme.style(Role::Text)
                 };
                 for (prefix, part) in super::wrap_choice(mark, &label, room) {
-                    rows.push((
-                        Line::from(Span::styled(format!("{prefix}{part}"), style)),
-                        Some(at as u8),
-                    ));
+                    rows.push((format!("{prefix}{part}"), (style, Some(at as u8))));
                 }
             }
             rows.push(blank());
@@ -178,33 +196,43 @@ fn draw_archive(frame: &mut Frame, app: &mut App, area: Rect, archive: &ArchiveP
             ("Enter or Esc close", CLOSE)
         }
         ArchiveStage::Failed(why) => {
-            rows.extend(sentences(
-                &theme,
-                &format!("Could not archive the room: {}", sanitize_line(why)),
-                room,
-                Role::Error,
-            ));
+            let what = "Could not archive the room";
+            rows.extend(failed(&theme, area, Some(what), why));
             ("Enter or Esc close", CLOSE)
         }
     };
+    draw_rows(frame, app, area, (&title, footer), rows, buttons);
+}
+
+/// Draws a window of `rows` and the buttons below them, after a blank row where there is room.
+fn draw_rows(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    (title, footer): (&str, &str),
+    rows: Vec<Row>,
+    buttons: Buttons,
+) {
     let labels: Vec<&str> = buttons.iter().map(|(label, _)| *label).collect();
-    let button_rows = rows_of(&labels, room as u16);
+    let button_rows = rows_of(&labels, room_for_text(area, WIDTH));
     let height = u16::try_from(rows.len())
         .unwrap_or(u16::MAX)
         .saturating_add(3 + button_rows);
     let Some(rect) = centered(area, WIDTH, height) else {
         return;
     };
-    let inner = popup(frame, app, area, rect, &title, footer);
+    let inner = popup(frame, app, area, rect, title, footer);
     if inner.width < 10 || inner.height == 0 {
         return;
     }
     // One row at least stays for the rest.
     let button_rows = button_rows.min(inner.height.saturating_sub(2)).max(1);
-    let shown = inner.height.saturating_sub(1 + button_rows) as usize;
-    for (n, (line, click)) in rows.into_iter().take(shown).enumerate() {
-        let rect = Rect::new(inner.x, inner.y + n as u16, inner.width, 1);
-        crate::ui::draw_line(frame.buffer_mut(), rect, &line);
+    let most = inner.height.saturating_sub(button_rows).into();
+    let rows = fit_lines(rows, most, inner.width.into());
+    for (row, y) in rows.into_iter().zip(inner.y..) {
+        let (_, (_, click)) = row;
+        let rect = Rect::new(inner.x, y, inner.width, 1);
+        crate::ui::draw_line(frame.buffer_mut(), rect, &line(row));
         if let Some(click) = click {
             app.hits.add(rect, HitId::Collect(click));
         }
@@ -214,6 +242,7 @@ fn draw_archive(frame: &mut Frame, app: &mut App, area: Rect, archive: &ArchiveP
         height: button_rows,
         ..inner
     };
+    let theme = app.theme.clone();
     pill_row(frame, &mut app.hits, &theme, row, &pills(buttons));
 }
 
@@ -327,12 +356,17 @@ fn draw_catch_up(frame: &mut Frame, app: &mut App, area: Rect, catch_up: &mut Ca
             ));
             ("Enter or Esc close", CLOSE)
         }
-        CatchUpStage::Failed(why) => {
-            head.extend(sentences(&theme, &sanitize_line(why), room, Role::Error));
+        CatchUpStage::Failed { what, why } => {
+            head.extend(failed(&theme, area, *what, why));
             ("Enter or Esc close", CLOSE)
         }
     };
-    let lines = |rows: Vec<Row>| rows.into_iter().map(|(line, _)| line).collect();
+    if body.is_empty() {
+        // The summary that comes starts at its first line, whatever was pressed until then.
+        catch_up.lines = scroll::Text::default();
+        return draw_rows(frame, app, area, (&title, footer), head, buttons);
+    }
+    let lines = |rows: Vec<Row>| rows.into_iter().map(line).collect();
     let show = TextPopup {
         width: WIDTH,
         title: &title,

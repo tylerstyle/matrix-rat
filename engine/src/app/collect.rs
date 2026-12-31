@@ -145,7 +145,7 @@ impl std::fmt::Debug for Popup {
                     CatchUpStage::Done { .. } => "Done",
                     CatchUpStage::Nothing => "Nothing",
                     CatchUpStage::NothingInNewest => "NothingInNewest",
-                    CatchUpStage::Failed(_) => "Failed",
+                    CatchUpStage::Failed { .. } => "Failed",
                 },
             ),
         };
@@ -353,7 +353,7 @@ impl App {
                             CatchUpStage::Done { .. }
                             | CatchUpStage::Nothing
                             | CatchUpStage::NothingInNewest
-                            | CatchUpStage::Failed(_) => self.close_collect(),
+                            | CatchUpStage::Failed { .. } => self.close_collect(),
                         }
                     }
                     KeyCode::Char('c') if plain => self.copy_summary(),
