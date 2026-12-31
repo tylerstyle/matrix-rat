@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::matrix::rooms::tests::live_timelines_of;
+use crate::matrix::rooms::tests::{asks_for_older, live_timelines_of};
 use crate::matrix::{MatrixCmd, MatrixEvent};
 
 #[tokio::test(flavor = "multi_thread")]
@@ -76,15 +76,20 @@ async fn duplicate_reaction_race_against_server() {
             })
             .await;
 
-        // Wait for alice2's timeline to show "race target".
+        // Wait for alice2's timeline to show "race target". It was sent before alice2's first
+        // sync, so the room can open empty.
         let mut latest_messages = Vec::new();
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if let Some(MatrixEvent::Timeline {
+                let event = events.recv().await.expect("the worker runs");
+                if let Some(ask) = asks_for_older(&event) {
+                    timelines.handle(ask).await;
+                }
+                if let MatrixEvent::Timeline {
                     room_id: rid,
                     messages,
                     ..
-                }) = events.recv().await
+                } = event
                     && rid == room_id.as_str()
                 {
                     let found = messages

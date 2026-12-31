@@ -3,7 +3,8 @@ use matrix_sdk::config::SyncSettings;
 
 use super::budget::BROWSER_INFLIGHT_BUDGET_MIB;
 use super::*;
-use crate::matrix::{MatrixCmd, spawn};
+use crate::matrix::MatrixCmd;
+use crate::matrix::testing::spawn_that_asks_for_older;
 use crate::model::{ImageSource, MediaRef};
 use crate::paths::Paths;
 
@@ -497,7 +498,7 @@ async fn doctor_store_sizes_and_media_metrics_report_a_cached_picture() {
         profile: "it".into(),
     };
     paths.create_dirs().unwrap();
-    let (handle, mut events) = spawn(paths);
+    let (handle, mut events) = spawn_that_asks_for_older(paths);
     handle.send(MatrixCmd::LoginPassword {
         homeserver,
         username,
