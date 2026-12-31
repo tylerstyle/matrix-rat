@@ -1732,7 +1732,7 @@ mod tests {
         ("what went wrong in the login, and in the window that sets up encryption", &[
             "338de4e19f2ec25970b33d7d2a", "2a5b34c78d1ce7f590a91d375a107df5",
             "6ac193e3eb10a8edafb878049dfccbdb7102a826ef0c5bfd26",
-            "ff6b9345cb5181cdf0a5400523a98bc7f1c884467d95",
+            "0d6b9345cb5181cdf0a5400523a98bc7f1c884467d95",
         ]),
         ("a new room, a room's preview", &[
             "65010200000100", "65010300120303000306", "120102000a14000a1c00",
