@@ -25,7 +25,7 @@ use std::collections::HashSet;
 
 use matrix_sdk::ruma::OwnedRoomId;
 use matrix_sdk::sync::RoomUpdates;
-use matrix_sdk::{Client, Room, RoomState};
+use matrix_sdk::{Client, Room, RoomState, StateChanges};
 
 use super::{LateMembers, give_up};
 use crate::logsafe;
@@ -34,7 +34,7 @@ use crate::logsafe;
 pub(super) const DONE: &[u8] = b"matrix-rat.members-since-encrypted";
 
 /// The most rooms that are kept. The list of any beyond them is given up once in each session.
-const MOST: usize = 10_000;
+const MOST: usize = 5000;
 
 /// The most that is read: [`MOST`] ids of 255 bytes, with what JSON puts around them.
 const MAX_BYTES: usize = MOST * 258 + 2;
@@ -44,40 +44,70 @@ pub(super) struct SinceEncrypted {
     /// The rooms that are done. `None` where there is no session ([`LateMembers::begin`]): nothing is
     /// looked at then. No more than the SDK knows.
     done: Option<HashSet<OwnedRoomId>>,
+    /// The store has others as done.
+    changed: bool,
     /// Some rooms could not be seen to: the next look is at all of them.
     unfinished: bool,
+}
+
+impl SinceEncrypted {
+    /// `room` is done. (If the store has as many as it is to keep, nothing changes there.)
+    fn add(&mut self, room: OwnedRoomId) {
+        if let Some(done) = &mut self.done {
+            self.changed |= done.len() < MOST;
+            done.insert(room);
+        }
+    }
+
+    /// Only those that `stay` are done: if the user comes back to a room, it is one like any other.
+    fn keep(&mut self, stay: impl Fn(&OwnedRoomId) -> bool) {
+        if let Some(done) = &mut self.done {
+            let before = done.len();
+            done.retain(stay);
+            self.changed |= done.len() < before;
+        }
+    }
+
+    /// Those of `rooms` that are encrypted and not done.
+    fn new_ones(&self, rooms: Vec<Room>) -> Vec<Room> {
+        let Some(done) = &self.done else {
+            return Vec::new();
+        };
+        let is_new = |room: &Room| {
+            room.encryption_state().is_encrypted()
+                && is_joined(room)
+                && !done.contains(room.room_id())
+        };
+        rooms.into_iter().filter(is_new).collect()
+    }
 }
 
 impl LateMembers {
     /// Reads which rooms are done, and sees to all the others. Before the sync begins and before
     /// anything goes out.
     pub(in crate::matrix) async fn begin(&self, client: &Client) {
-        let mut done = read(client).await;
-        // (One that the user left is forgotten: if they come back, it is a room like any other.)
-        done.retain(|room| client.get_room(room).is_some_and(|room| is_joined(&room)));
-        self.since_encrypted.lock().await.done = Some(done);
-        self.see_to_encrypted(client, client.joined_rooms()).await;
+        let mut since = self.since_encrypted.lock().await;
+        *since = SinceEncrypted {
+            done: Some(read(client).await),
+            ..Default::default()
+        };
+        since.keep(|room| client.get_room(room).is_some_and(|room| is_joined(&room)));
+        self.see_to_new_ones(&mut since, client, client.joined_rooms(), true)
+            .await;
     }
 
     /// Sees to the rooms that `news`, a sync answer, is about, and forgets those that the user is not
     /// in any more.
     pub(super) async fn see_who_is_encrypted(&self, client: &Client, news: &RoomUpdates) {
-        let gone = news.left.keys().chain(news.invited.keys());
-        let gone: Vec<_> = gone.chain(news.knocked.keys()).collect();
-        if !gone.is_empty()
-            && let Some(done) = &mut self.since_encrypted.lock().await.done
-        {
-            let before = done.len();
-            for room in gone {
-                done.remove(room);
-            }
-            if done.len() < before && !self.is_fenced() {
-                write(client, done).await;
-            }
-        }
+        let mut since = self.since_encrypted.lock().await;
+        since.keep(|room| {
+            !(news.left.contains_key(room)
+                || news.invited.contains_key(room)
+                || news.knocked.contains_key(room))
+        });
         let rooms = news.joined.keys();
         let rooms = rooms.filter_map(|room| client.get_room(room)).collect();
-        self.see_to_encrypted(client, rooms).await;
+        self.see_to_new_ones(&mut since, client, rooms, false).await;
     }
 
     /// Gives up the list of `room` if it is encrypted and not done yet.
@@ -89,45 +119,75 @@ impl LateMembers {
     /// The same for each of `rooms`.
     pub(super) async fn see_to_encrypted(&self, client: &Client, rooms: Vec<Room>) {
         let mut since = self.since_encrypted.lock().await;
-        let SinceEncrypted {
-            done: Some(done),
-            unfinished,
-        } = &mut *since
-        else {
-            return;
-        };
-        let rooms = if *unfinished {
+        self.see_to_new_ones(&mut since, client, rooms, false).await;
+    }
+
+    async fn see_to_new_ones(
+        &self,
+        since: &mut SinceEncrypted,
+        client: &Client,
+        rooms: Vec<Room>,
+        at_the_start: bool,
+    ) {
+        let rooms = if since.unfinished {
             client.joined_rooms()
         } else {
             rooms
         };
-        let is_new = |room: &Room| {
-            room.encryption_state().is_encrypted()
-                && is_joined(room)
-                && !done.contains(room.room_id())
-        };
-        let new: Vec<Room> = rooms.into_iter().filter(is_new).collect();
-        if new.is_empty() {
-            *unfinished = false;
-            return;
-        }
+        let new = since.new_ones(rooms);
+        // Until they are seen to. (So it stays if whoever asked is stopped before the end.)
+        since.unfinished = !new.is_empty();
         // Nothing is saved now. (Whoever has the stores by then may have seen to them.)
         if self.is_fenced() {
-            *unfinished = true;
             return;
         }
-        // One that could not be saved is given up already, and is to be saved all the same.
-        let again = std::mem::take(unfinished);
-        for room in new {
-            if (give_up(&room) || again) && !self.save_given_up(&room).await {
-                *unfinished = true;
-            } else {
-                done.insert(room.room_id().to_owned());
+        // Saved also where the list counts as missing already: that may be known here alone.
+        if at_the_start {
+            since.unfinished = !self.save_all_given_up(client, &new).await;
+            if !since.unfinished {
+                for room in new {
+                    since.add(room.room_id().to_owned());
+                }
             }
+        } else {
+            let mut all_saved = true;
+            for room in new {
+                give_up(&room);
+                if self.save_given_up(&room).await {
+                    since.add(room.room_id().to_owned());
+                } else {
+                    all_saved = false;
+                }
+            }
+            since.unfinished = !all_saved;
         }
-        if !self.is_fenced() {
-            write(client, done).await;
+        if since.changed
+            && !self.is_fenced()
+            && let Some(done) = &since.done
+        {
+            since.changed = !write(client, done).await;
         }
+    }
+
+    /// Gives up the lists of all `rooms` and saves that in one go: after an update these may be
+    /// hundreds. Only before the sync begins, as nobody else changes what is known of a room then.
+    async fn save_all_given_up(&self, client: &Client, rooms: &[Room]) -> bool {
+        if rooms.is_empty() {
+            return true;
+        }
+        let mut changes = StateChanges::default();
+        for room in rooms {
+            give_up(room);
+            changes.add_room(room.clone_info());
+        }
+        let saved = client.state_store().save_changes(&changes).await;
+        if let Err(err) = &saved {
+            tracing::warn!(
+                why = %logsafe::kind(err),
+                "could not save that the members of encrypted rooms are to be fetched"
+            );
+        }
+        saved.is_ok()
     }
 }
 
@@ -156,16 +216,40 @@ async fn read(client: &Client) -> HashSet<OwnedRoomId> {
     })
 }
 
-async fn write(client: &Client, done: &HashSet<OwnedRoomId>) {
+/// Whether that could be done.
+async fn write(client: &Client, done: &HashSet<OwnedRoomId>) -> bool {
     let rooms: Vec<_> = done.iter().take(MOST).collect();
     let Ok(bytes) = serde_json::to_vec(&rooms) else {
-        return;
+        return false;
     };
     let store = client.state_store();
-    if let Err(err) = store.set_custom_value_no_read(DONE, bytes).await {
+    let written = store.set_custom_value_no_read(DONE, bytes).await;
+    if let Err(err) = &written {
         tracing::warn!(
-            why = %logsafe::kind(&err),
+            why = %logsafe::kind(err),
             "could not note whose members were looked at since they are encrypted"
         );
+    }
+    written.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_note_is_not_written_again_for_every_new_room() {
+        let room = |n: usize| OwnedRoomId::try_from(format!("!{n}:localhost")).unwrap();
+        let mut since = SinceEncrypted {
+            done: Some((1..MOST).map(room).collect()),
+            ..Default::default()
+        };
+        since.add(room(MOST));
+        assert!(std::mem::take(&mut since.changed));
+        since.add(room(MOST + 1));
+        assert!(!since.changed);
+        assert_eq!(since.done.as_ref().map(HashSet::len), Some(MOST + 1));
+        since.keep(|it| *it != room(1));
+        assert!(since.changed);
     }
 }
