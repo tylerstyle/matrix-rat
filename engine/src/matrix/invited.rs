@@ -81,8 +81,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::matrix::room_list::summarize;
+    use crate::matrix::room_list_previews::Previews;
     use crate::matrix::spaces::fake;
-    use crate::matrix::{Previews, left, names, notify, safety, summarize};
+    use crate::matrix::{left, names, notify, safety};
 
     /// An invitation, to a chat between two if it is `direct`.
     fn invitation(direct: Option<bool>) -> Value {

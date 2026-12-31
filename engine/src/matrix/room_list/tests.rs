@@ -7,8 +7,9 @@ use matrix_sdk_ui::room_list_service::filters::new_filter_non_left;
 use matrix_sdk_ui::sync_service::SyncService;
 
 use super::{ROOM_PAGE, room_list_entries, summarize};
+use crate::matrix::room_list_previews::Previews;
 use crate::matrix::tests::TURNS;
-use crate::matrix::{Previews, RoomCategory, left, names, notify, safety};
+use crate::matrix::{RoomCategory, left, names, notify, safety};
 use crate::rt;
 
 #[tokio::test(flavor = "multi_thread")]

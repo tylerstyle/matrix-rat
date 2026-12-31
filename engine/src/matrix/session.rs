@@ -18,7 +18,8 @@
 //!
 //! Which kinds of login and session there are, and how an ended one is told, is in
 //! `matrix/auth.rs`; the passphrases' keyring in `matrix/keyring.rs`; stopping a login that is
-//! just being saved in `matrix/saving.rs`. The loop that runs a session is in `matrix/mod.rs`.
+//! just being saved in `matrix/saving.rs`. The loop that runs a session is in
+//! `matrix/session_loop.rs`.
 
 mod by_browser;
 pub(super) mod by_code;

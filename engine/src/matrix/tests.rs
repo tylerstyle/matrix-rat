@@ -5,7 +5,16 @@ mod paused;
 mod stopping_the_sync;
 mod syncing;
 
+use std::time::Duration;
+
+use matrix_sdk::{Client, SessionChange};
+use tokio::sync::mpsc::unbounded_channel;
+
+use super::keep_tokens::TokenWrites;
+use super::login_screen::NEWER_NO_LOGIN;
 use super::names::room_display_name;
+use super::session_end::SessionEnd;
+use super::session_loop::on_session_change;
 use super::*;
 use crate::model::ItemRef;
 use crate::picture_metadata::Metadata;

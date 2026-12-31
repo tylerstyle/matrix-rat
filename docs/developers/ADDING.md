@@ -34,7 +34,7 @@ The example is `Action::Doctor`, which opens "What the app found here".
 | Where | What you decide |
 |---|---|
 | `action/table.rs` | the row. An action that no key can be bound to is named in the second half of the table. |
-| `App::carry_out` | which function does it |
+| `App::carry_out` in `app/perform.rs` | which function does it |
 | `action_enabled` in `palette/actions.rs` | when the palette greys it |
 
 **The tests ask:**
@@ -98,7 +98,7 @@ a phone.
 | `App::on_modal_key` | its keys |
 | `App::close_modal` | what `Esc` does: close it, or go one step back in it |
 | `App::binds` | which chords it takes for itself. The browser keeps the others. |
-| `App::closes_with_the_session` | whether it goes when the session ends. What shows rooms or messages does. |
+| `App::closes_with_the_session` in `app/reset.rs` | whether it goes when the session ends. What shows rooms or messages does. |
 | `App::clear_in_flight_for_restart` | what it waits for. After a restart of the worker that answer never comes, so let go of it here. |
 | `list_keys` in `app/lists.rs` | which keys move in its list |
 | `page_of` in `app/held.rs` | whether it has pages, each as good as a window of its own |
@@ -168,7 +168,7 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 1. `config.rs`: the field of `Config` with its default, and its line in `Config::parse`. A value that is
    not understood keeps the default and is told to the user.
 2. `modal/settings.rs`: a line in `settings!`, at its place in the menu, with which of the two apps has it.
-3. `app.rs`: a field of `App`, filled from the config in the constructor.
+3. `app.rs`: a field of `App`. `app/start.rs`: its first value, from the config.
 
 **The compiler asks:**
 
@@ -178,14 +178,14 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 | `group`, `kind`, `label` and `hint_for` in `modal/settings.rs` | its group in the menu, its kind (`SettingKind`: a switch, a choice, a text and others), its name and its hint |
 | `App::setting_value` | what its row shows |
 | `App::change_setting` | how it changes. Save it there with `save_setting`. |
-| `App::reset_session` | that the field of `App` stays when the session ends, as every setting of the device does: it names all fields, and this one with a `_` |
+| `App::reset_session` in `app/reset.rs` | that the field of `App` stays when the session ends, as every setting of the device does: it names all fields, and this one with a `_` |
 
 **The tests ask:**
 
 - `config.rs`: `all_fields_round_trip_through_toml_edit_parser` names every field. Give it a value other
   than the default in `EVERY_SETTING_CHANGED`.
-- `app/fresh.rs`: the field in `fields!` for `App`, which does not compile without it, and its name in
-  the list `STAYS`.
+- `app/fresh/fields.rs`: the field in `fields!` for `App`, which does not compile without it.
+  `app/fresh/stays.rs`: its name in the list `STAYS`.
 - `palette/settings.rs`: its entry in `collect_settings`, with the words it is found by.
 - `app/settings/kept.rs`: that a changed value is there at the next start, so that the name in
   `save_setting` is the one in `Config::parse`, and its row in the table of `docs/SETTINGS.md`.
@@ -205,10 +205,10 @@ big two.
 
 1. The variants of `MatrixCmd` (`matrix/protocol/commands.rs`) and `MatrixEvent`
    (`matrix/protocol/events.rs`).
-2. `matrix/<subject>.rs`: the work. **Keep the arm in the worker's loop small:** a request runs in a
-   task of its own (`rt::spawn`), or the loop stands still for as long as the server takes. Every
-   request ends with one answer, also when it fails, panics or takes too long: start it by a function
-   of `matrix/answer.rs`, which sees to that. Work that asks the server gets a limit
+2. `matrix/<subject>.rs`: the work. **Keep the arm in the worker's loop
+   (`matrix/session_loop.rs`) small:** a request runs in a task of its own (`rt::spawn`), or the loop
+   stands still for as long as the server takes. Every request ends with one answer, also when it
+   fails, panics or takes too long: start it by a function of `matrix/answer.rs`, which sees to that. Work that asks the server gets a limit
    (`matrix/requests.rs` has the usual ones): the browser's SDK gives no request up by itself. What is
    only put in order once the server has done it stays outside of that limit (`afterwards` in
    `matrix/answer.rs`), or something that is done is told as failed.

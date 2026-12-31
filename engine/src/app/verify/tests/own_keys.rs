@@ -456,7 +456,7 @@ fn who_looks_at_the_trust_alone_has_a_reason() {
         // The stored device that catches messages has keys of its own.
         ("catching.rs", 1),
         // What helps to read a message that came without its key.
-        ("model.rs", 2),
+        ("model/undecrypted.rs", 2),
         // The standing itself, two parts of it, and the rows with the single facts.
         ("verify.rs", 5),
         // Which of the two confirms first.

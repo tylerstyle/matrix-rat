@@ -1,14 +1,19 @@
+use std::path::PathBuf;
+
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 use super::*;
+use crate::action::Action;
 use crate::app::question::About;
+use crate::config::Config;
 use crate::format::Outgoing;
+use crate::identity::Warning;
 use crate::input::{InputEvent, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use crate::lineedit::LineEdit;
 use crate::matrix::{MatrixEvent, RoomCategory, RoomSummary};
-use crate::modal::{LoginForm, Setting};
-use crate::model::{ItemRef, OWN_NAME};
+use crate::modal::{LoginForm, Setting, SettingsMenu};
+use crate::model::{ItemRef, OWN_NAME, RoomKind};
 use crate::storage::Key;
 use crate::ui;
 

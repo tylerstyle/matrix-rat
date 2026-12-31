@@ -6,11 +6,12 @@ use matrix_sdk::ruma::RoomId;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Answer, Lanes, Limits, Rest, Step, Turn, Waiting, Why};
+use crate::matrix::fence::Unfenced;
+use crate::matrix::keep_tokens::{keep_tokens_saved_with_initial, save_unless_fenced};
 use crate::matrix::left::{LeftRooms, testing::Server};
 use crate::matrix::outbox::{BROKEN, ByHand, Outbox};
 use crate::matrix::{
-    MatrixEvent, MatrixEventRx, MatrixEventTx, MatrixHandle, Unfenced,
-    keep_tokens_saved_with_initial, matrix_event_channel, save_unless_fenced,
+    MatrixEvent, MatrixEventRx, MatrixEventTx, MatrixHandle, matrix_event_channel,
 };
 
 const HERE: &str = "!here:localhost";

@@ -63,7 +63,7 @@ the compiler says so.
 | `app/inventory.rs`, `app/inventory/` | every window has a way out by key and by tap and fits a phone, every action can be reached without `Ctrl`, `Alt` and `Esc` |
 | `app/random.rs` | random keys, clicks and sizes: nothing panics, every click target is on the screen, `Esc` leads home, no message is drawn as it was before |
 | `app/kept_rows.rs` | the rows of the messages, kept from frame to frame, are laid out again when a setting or anything else that they depend on changes; the frame for it comes by itself, and an app that nobody touches comes to rest |
-| `app/fresh.rs` | after a logout nothing of the session is left in the app |
+| `app/fresh.rs`, `app/fresh/` | after a logout nothing of the session is left in the app |
 | `app/samples.rs` | one of every event that a worker can send, for the others in this table |
 | `app/tests.rs`, `modal/tests.rs` | nothing private in the `Debug` output |
 | `app/decided.rs`, `pages.rs`, `app/worker_restart/every_request.rs`, and the files named `every_…` | nothing is forgotten about a new command, window or message: [ADDING.md](ADDING.md) says which test asks for what |

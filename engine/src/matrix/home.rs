@@ -143,6 +143,7 @@ pub(super) mod tests {
     use matrix_sdk::ruma::events::room::MediaSource;
     use serde_json::json;
 
+    use super::super::between_sessions::NOT_CONNECTED;
     use super::super::spaces::fake;
     use super::super::*;
     use super::*;

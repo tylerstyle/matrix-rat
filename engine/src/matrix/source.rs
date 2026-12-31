@@ -469,7 +469,7 @@ pub(super) async fn fetch_edit_history(
                 .checked_duration_since(crate::time::Instant::now())
                 .filter(|d| !d.is_zero())
                 .ok_or_else(|| "Loading edit history timed out".to_owned())?;
-            let ev = super::rt::timeout(remaining, room.load_or_fetch_event(&event_id, None))
+            let ev = crate::rt::timeout(remaining, room.load_or_fetch_event(&event_id, None))
                 .await
                 .map_err(|_| "Loading edit history timed out".to_owned())?
                 .map_err(|err| {
@@ -529,7 +529,7 @@ pub(super) async fn fetch_edit_history(
             include_relations: IncludeRelations::RelationsOfType(RelationType::Replacement),
             recurse: false,
         };
-        let page = match super::rt::timeout(remaining, room.relations(event_id.clone(), opts)).await
+        let page = match crate::rt::timeout(remaining, room.relations(event_id.clone(), opts)).await
         {
             Ok(Ok(page)) => page,
             Ok(Err(err)) => {
