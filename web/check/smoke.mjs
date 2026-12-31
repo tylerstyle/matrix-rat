@@ -44,6 +44,7 @@ import { browserCrashSafety } from "./smoke/crash-safety.mjs";
 import { againRuns, raceRuns, storeRace, wake, wakeAgain, wakeCount, wakeRuns } from "./smoke/frozen-tab.mjs";
 import { phoneLive } from "./smoke/phone-live.mjs";
 import { firstRoom, newChat } from "./smoke/chats.mjs";
+import { olderMessages } from "./smoke/older-messages.mjs";
 import { wholeRun } from "./smoke/whole-run.mjs";
 
 // A part that logs in: it needs the session page.
@@ -193,6 +194,9 @@ if (live("new-chat")) await newChat();
 
 // The room that is open after a login.
 if (live("first-room")) await firstRoom();
+
+// Scrolling back loads older messages, and the browser is asked for its time zone once.
+if (live("older-messages")) await olderMessages();
 
 // A key that is held down acts once.
 if (live("held-keys")) await heldKeys();

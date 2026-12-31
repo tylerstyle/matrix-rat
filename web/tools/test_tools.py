@@ -153,6 +153,7 @@ def make_fake_repo(
     (root / "web" / "sw.js").write_text(SW_TEMPLATE, encoding="utf-8")
     shutil.copy2(REPO_ROOT / "web" / "early.js", root / "web" / "early.js")
     shutil.copy2(REPO_ROOT / "web" / "encode_worker.js", root / "web" / "encode_worker.js")
+    shutil.copy2(REPO_ROOT / "web" / "time_zone.js", root / "web" / "time_zone.js")
     shutil.copy2(REPO_ROOT / "web" / "db_gate.js", root / "web" / "db_gate.js")
     shutil.copy2(REPO_ROOT / "web" / "crash_overlay.js", root / "web" / "crash_overlay.js")
     (root / "fake-syntaxes.packdump").write_bytes(FAKE_SYNTAXES)
@@ -2704,12 +2705,12 @@ class PrecompressTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, msg=res.stderr)
 
-    def test_db_gate_and_crash_overlay_templates_are_valid_js_and_fail_closed(self) -> None:
-        """web/db_gate.js and web/crash_overlay.js parse cleanly before substitution, and
+    def test_the_scripts_of_the_loader_are_valid_js_and_fail_closed(self) -> None:
+        """web/time_zone.js, web/db_gate.js and web/crash_overlay.js parse cleanly before substitution, and
         missing/empty files or missing/duplicated placeholders fail closed without host paths."""
         node = shutil.which("node")
         self.assertIsNotNone(node, "node must be on PATH to syntax-check web/*.js")
-        for name in (post_build.DB_GATE, post_build.CRASH_OVERLAY):
+        for name in (post_build.TIME_ZONE, post_build.DB_GATE, post_build.CRASH_OVERLAY):
             path = REPO_ROOT / "web" / name
             res = subprocess.run(
                 [node, "--check", str(path)],
@@ -2739,7 +2740,7 @@ class PrecompressTests(unittest.TestCase):
         with self.assertRaises(post_build.PostBuildError):
             post_build.fill_crash_overlay(template + f"\nconst dup = {first_marker};\n")
 
-        for name in (post_build.DB_GATE, post_build.CRASH_OVERLAY):
+        for name in (post_build.TIME_ZONE, post_build.DB_GATE, post_build.CRASH_OVERLAY):
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 make_fake_repo(root)
@@ -4296,6 +4297,119 @@ for (const [shutBefore, runs] of [[false, 1], [true, 0]]) {
         env = dict(os.environ, GATE_JS=post_build.load_db_gate(REPO_ROOT))
         res = subprocess.run([node, "-e", harness], capture_output=True, text=True, env=env, check=False)
         self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+
+    def test_the_browser_is_asked_for_its_time_zone_once_and_others_get_its_own_answer(self) -> None:
+        """web/time_zone.js in Node: who names nothing gets what was kept, for five minutes, and
+        everybody else the browser's own object. A page whose `Intl` is locked starts all the same."""
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH")
+        harness = r"""
+const assert = require("assert");
+const vm = require("vm");
+
+// A page of its own: `asked` counts what reaches the browser, `clock` is the page's.
+function page(before = "") {
+  const seen = { made: 0, options: 0 };
+  const clock = { now: 0 };
+  const ctx = vm.createContext({ seen, performance: { now: () => clock.now } });
+  vm.runInContext(`{
+    const own = Intl.DateTimeFormat;
+    const { resolvedOptions } = own.prototype;
+    own.prototype.resolvedOptions = function () { seen.options++; return resolvedOptions.call(this); };
+    Intl.DateTimeFormat = new Proxy(own, {
+      construct(...what) { seen.made++; return Reflect.construct(...what); },
+    });
+  }`, ctx);
+  vm.runInContext(before, ctx);
+  vm.runInContext(process.env.TIME_ZONE_JS, ctx);
+  return { seen, clock, run: (code) => vm.runInContext(code, ctx) };
+}
+const ZONE = "new Intl.DateTimeFormat([], {}).resolvedOptions().timeZone";
+process.env.TZ = "Europe/Berlin";
+
+// As the app asks, and in the other ways to name nothing.
+{
+  const { seen, run } = page();
+  for (let i = 0; i < 1000; i++) assert.strictEqual(run(ZONE), "Europe/Berlin");
+  for (const names of ["", "[]", "undefined", "undefined, undefined", "undefined, {}"]) {
+    assert.strictEqual(run(`new Intl.DateTimeFormat(${names}).resolvedOptions().timeZone`), "Europe/Berlin");
+  }
+  assert.deepStrictEqual(seen, { made: 1, options: 1 });
+  // Whoever writes into the answer does not write into the next one's.
+  run("new Intl.DateTimeFormat().resolvedOptions().timeZone = 'elsewhere'");
+  assert.strictEqual(run(ZONE), "Europe/Berlin");
+}
+
+// Somebody who travels: a new answer after five minutes.
+{
+  const { seen, clock, run } = page();
+  assert.strictEqual(run(ZONE), "Europe/Berlin");
+  process.env.TZ = "Asia/Tokyo";
+  clock.now = 299999;
+  assert.strictEqual(run(ZONE), "Europe/Berlin");
+  clock.now = 300000;
+  assert.strictEqual(run(ZONE), "Asia/Tokyo");
+  assert.strictEqual(seen.made, 2);
+  process.env.TZ = "Europe/Berlin";
+}
+
+// Who names something gets an object of their own, with what they named.
+{
+  const { seen, run } = page();
+  run(ZONE);
+  const named = {
+    "'de'": ["locale", "de"],
+    "['ja'], {}": ["locale", "ja"],
+    "[], { timeZone: 'Asia/Tokyo' }": ["timeZone", "Asia/Tokyo"],
+    "undefined, Object.create({ timeZone: 'Asia/Tokyo' })": ["timeZone", "Asia/Tokyo"],
+  };
+  for (const [names, [key, value]] of Object.entries(named)) {
+    const before = seen.made;
+    assert.strictEqual(run(`new Intl.DateTimeFormat(${names}).resolvedOptions().${key}`), value, names);
+    assert.strictEqual(run(`new Intl.DateTimeFormat(${names}) === new Intl.DateTimeFormat(${names})`), false, names);
+    assert.strictEqual(seen.made, before + 3, names);
+  }
+  assert.throws(() => run("new Intl.DateTimeFormat([], null)"), { name: "TypeError" });
+  assert.throws(() => run("new Intl.DateTimeFormat('no locale')"), { name: "RangeError" });
+}
+
+// It is still what it was: the class, its static function, a class that extends it, a plain call.
+{
+  const { run } = page();
+  assert.ok(run("new Intl.DateTimeFormat() instanceof Intl.DateTimeFormat"));
+  assert.ok(run("new Intl.DateTimeFormat('de') instanceof Intl.DateTimeFormat"));
+  assert.ok(run("typeof new Intl.DateTimeFormat().format(new Date(0)) === 'string'"));
+  assert.strictEqual(run("Intl.DateTimeFormat.supportedLocalesOf(['de', 'xx']).join()"), "de");
+  assert.ok(run(`{
+    class Mine extends Intl.DateTimeFormat { mine() { return true; } }
+    const [one, other] = [new Mine(), new Mine()];
+    one !== other && one.mine() && one instanceof Intl.DateTimeFormat;
+  }`));
+  assert.ok(run("Intl.DateTimeFormat() !== Intl.DateTimeFormat()"));
+}
+
+// Locked by an extension of the browser's: left as it is, and nothing is thrown.
+{
+  const { seen, run } = page(
+    "Object.defineProperty(Intl, 'DateTimeFormat', { value: Intl.DateTimeFormat, writable: false, configurable: false })");
+  assert.strictEqual(run(ZONE), "Europe/Berlin");
+  assert.strictEqual(run(ZONE), "Europe/Berlin");
+  assert.strictEqual(seen.made, 2);
+}
+"""
+        # A module is strict, so it is run as one here: what would be thrown there is thrown here.
+        script = '"use strict";\n' + post_build.load_page_script(post_build.TIME_ZONE, REPO_ROOT)
+        res = subprocess.run(
+            [node, "-e", harness],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, TIME_ZONE_JS=script),
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+        # In the page it is there before the app is loaded.
+        wrapped = post_build.wrap_loader("await init();\n")
+        self.assertLess(wrapped.index('"DateTimeFormat"'), wrapped.index("await init();"))
 
     def test_the_loader_starts_nothing_after_a_logout_in_another_tab(self) -> None:
         """The start a stopped page's own reload leads to: the overlay's words, no app."""
