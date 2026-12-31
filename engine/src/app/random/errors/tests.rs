@@ -154,9 +154,11 @@ fn no_error_is_cut_next_to_a_blank_row() {
             let first = rows.iter().position(|row| row.contains("The server"));
             let first = first.unwrap_or_else(|| panic!("{}: {rows:#?}", window.name));
             let more = rows[first..].iter().position(|row| row.contains('…'));
-            let last = first + more.unwrap();
+            let last = first + more.unwrap_or(0);
             let is_blank = |row: Option<&String>| row.is_some_and(|row| row.trim().is_empty());
-            if is_blank(first.checked_sub(1).and_then(|at| rows.get(at)))
+            // (Nor is it cut without a sign of that.)
+            if more.is_none()
+                || is_blank(first.checked_sub(1).and_then(|at| rows.get(at)))
                 || is_blank(rows.get(last + 1))
             {
                 let name = window.name;
