@@ -1,6 +1,6 @@
 //! Running the entry that was chosen ([`App::run_menu_at`]). Most entries are actions, done as
 //! their key would do them, but about what the menu was opened for: the message is selected first,
-//! and what is about a room is done for that room without opening it.
+//! and what is about a room is done for that room, whether it is the open one or not.
 
 use crate::action::{Action, Pane};
 use crate::app::App;

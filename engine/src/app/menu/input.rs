@@ -1,5 +1,5 @@
-//! The mouse and the keys while a menu is open: moving in it, choosing, and closing it. A click
-//! beside the menu closes it and does nothing else.
+//! The mouse and the keys while a menu is open, and the mouse for the row of emojis: moving,
+//! choosing, and closing it. A click beside a menu closes it and does nothing else.
 
 use crate::app::App;
 use crate::input::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};

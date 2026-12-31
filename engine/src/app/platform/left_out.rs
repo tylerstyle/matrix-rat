@@ -1,6 +1,6 @@
 //! What the browser leaves out: the actions of [`BROWSER_HIDDEN_ACTIONS`], from the palette to the
-//! menus and the list of keys, the hints that would name them, and reading keys from a file and
-//! writing them to one.
+//! menus and the list of keys, and the hints that would name them. Saving the encryption keys to a
+//! file and reading them from one is not hidden but grey, with the reason.
 
 use matrix_sdk::ruma::events::room::MediaSource;
 

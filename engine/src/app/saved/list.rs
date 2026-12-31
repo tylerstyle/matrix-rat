@@ -1,6 +1,6 @@
-//! The popup with the saved messages of all rooms: its keys and clicks, going to a message, taking
-//! one off the list. The list may change while the popup is open, so the highlight stays with its
-//! message and not with its row.
+//! The popup with the saved messages of all rooms: its keys (those of the form for a reminder too),
+//! going to a message, taking one off the list. The list may change while the popup is open, so the
+//! highlight stays with its message and not with its row.
 
 use crate::app::App;
 use crate::input::{KeyCode, KeyModifiers};

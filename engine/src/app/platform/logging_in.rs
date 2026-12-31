@@ -1,6 +1,7 @@
 //! The login screen: a login by the browser, which leaves the page and comes back to it, a session
 //! that needs a login again, with the way out of it, and a start that could not open the saved
-//! session. Some of this is the same in the terminal, and tested in both.
+//! session or found one of a newer matrix-rat. Some of this is the same in the terminal, and tested
+//! in both.
 
 use super::{key, render};
 use crate::action::Action;

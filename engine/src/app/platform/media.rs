@@ -1,5 +1,6 @@
 //! Sound, videos and pictures. The page plays a voice message or a video itself, where the terminal
-//! starts a player; and it draws pictures in blocks of colour, never with a terminal's own way.
+//! starts a player, and has no buttons for what needs another program (a transcript, a
+//! translation). Pictures it draws in blocks of colour, never in a terminal's own way.
 
 use std::time::Duration;
 

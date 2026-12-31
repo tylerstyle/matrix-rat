@@ -1,7 +1,7 @@
 //! Where the targets for the mouse lie in each window. On eight sizes of screen, in the terminal
 //! and in the browser: all inside the window, none on its border but the footer's `Esc`, and no two
 //! over each other, unless one belongs to the other ([`is_allowed_parent_child_hit`]: a button in a
-//! row, say).
+//! row, say). And no window is empty inside.
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;

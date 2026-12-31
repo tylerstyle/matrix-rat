@@ -1,7 +1,7 @@
 //! Saving the selected message for later, or taking it off the list again, and the mark that a
-//! saved message has in the chat ([`flag`]). A message is known by its event id; the demo's have
-//! none, and are known by their place. One whose reminder still waits is asked about before it
-//! goes.
+//! saved message has in the chat ([`flag`]). A message is known by its event id; in the demo, which
+//! has none, by an id of its own or by its place. One whose reminder still waits is asked about
+//! before it goes.
 
 use std::collections::HashSet;
 use std::time::Duration;

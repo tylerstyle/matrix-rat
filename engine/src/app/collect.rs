@@ -8,8 +8,9 @@
 //! command (`crate::catchup`).
 //!
 //! Here is what the two share: the state ([`CollectState`]), the popup ([`Popup`]) with its keys
-//! and clicks, and the worker's news. `collect/archive.rs` holds the archive, `collect/catch_up.rs`
-//! the summary.
+//! and clicks, and the worker's news. As the worker does one collection at a time, the walk of the
+//! gallery through a room is counted here too. `collect/archive.rs` holds the archive,
+//! `collect/catch_up.rs` the summary.
 
 mod archive;
 mod catch_up;

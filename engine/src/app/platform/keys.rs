@@ -1,6 +1,6 @@
 //! Keys. The browser has uses of its own for many of them, so the app says of each whether it takes
 //! it now ([`App::binds`]); one whose action the browser does not have is left to it. And the
-//! editor for the keys names no program that only the terminal uses.
+//! editor for the key bindings does not name mpv there, as the page plays by itself.
 
 use super::{key, render, rich_app};
 use crate::action::{Action, Dir, Pane};

@@ -1,7 +1,8 @@
 //! Who wrote a saved message and what it says. None of this is kept: while the popup is open, the
 //! worker is asked about the rows on the screen that it has not told about yet
-//! ([`App::saved_fetch_visible`]). The answers come one by one ([`App::on_saved_event`]), also
-//! those for a reminder that is due. The demo looks at its own messages.
+//! ([`App::saved_fetch_visible`]). An answer tells of some of them, and the rest follow
+//! ([`App::on_saved_event`]); the texts for reminders that are due come the same way. The demo
+//! looks at its own messages.
 
 use crate::app::App;
 use crate::app::global_search::find_target_message;

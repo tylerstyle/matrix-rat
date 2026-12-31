@@ -2,8 +2,8 @@
 //! the command palette, or something to tap ([`TOUCH_WAYS`]). Those that the browser does not offer
 //! ([`BROWSER_HIDDEN_ACTIONS`]) need none.
 //!
-//! A new action whose only key has `Esc`, `Ctrl` or `Alt` in it, and that is not in the palette,
-//! fails here until its tap target is named.
+//! A new action that is not in the palette and has only keys that phones lack (with `Esc`, `Ctrl`
+//! or `Alt`, an F key and the like) fails here until its tap target is named.
 
 use super::{changed_people, render};
 use crate::action::{Action, Dir, Pane};

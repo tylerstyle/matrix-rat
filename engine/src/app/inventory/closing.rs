@@ -1,7 +1,7 @@
 //! How a window is closed. `Esc` and a tap on the `Esc` in its footer do the same, for whoever has
 //! no such key. A tap beside it does that too, but for the windows in which a stray tap would lose
-//! something (a login, a recovery key, a verification). On a phone's width the footer still has its
-//! `Esc`, whole.
+//! something (a login, a recovery key, a verification) or that wait for the server. On a phone's
+//! width the footer still has its `Esc`, whole.
 
 use std::collections::BTreeSet;
 

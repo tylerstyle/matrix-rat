@@ -4,11 +4,12 @@
 //!
 //! Here is what they share. [`rich_app`] has everything that can be had (a player, a recorder, a
 //! program for transcripts, one for summaries): what is missing there in the browser is left out on
-//! purpose.
+//! purpose. The one test here is about what the page answers when it could not open a link or copy
+//! a text.
 //!
 //! | File | Holds |
 //! |---|---|
-//! | `platform/left_out.rs` | actions and hints that the browser does not have |
+//! | `platform/left_out.rs` | actions, buttons and hints that the browser does not have |
 //! | `platform/media.rs` | what plays in the page, and pictures |
 //! | `platform/settings.rs` | the settings of one of the two alone, or in other words |
 //! | `platform/keys.rs` | which keys the browser keeps for itself |
