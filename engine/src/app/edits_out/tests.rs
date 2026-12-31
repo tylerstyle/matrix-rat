@@ -516,6 +516,77 @@ fn no_text_is_lost_or_comes_back_twice_when_the_worker_is_gone() {
     }
 }
 
+/// It got into the send queue and was refused there. The user sees that before the worker has said what
+/// became of it.
+#[test]
+fn a_refused_change_that_the_user_throws_away_does_not_come_back() {
+    for is_change in [true, false] {
+        for has_later in [false, true] {
+            for is_answered in [true, false] {
+                let what = format!("{is_change} {has_later} {is_answered}");
+                let (mut app, mut commands) = connected();
+                let send = changes(&mut app, &mut commands, 1, "better");
+                is_noted(&mut app, send);
+                let there = changes(&mut app, &mut commands, 2, "another");
+                is_noted(&mut app, there);
+                if has_later {
+                    changes(&mut app, &mut commands, 1, "best");
+                }
+                let message = &mut app.rooms[0].messages[1];
+                if is_change {
+                    message.edit_error = Some("refused".to_owned());
+                } else {
+                    // Only this goes.
+                    message.reactions.push(crate::model::Reaction {
+                        key: "yes".to_owned(),
+                        count: 1,
+                        own: true,
+                        failed: true,
+                    });
+                }
+                app.delete_message(1);
+                let discards = matches!(commands.try_recv(), Ok(MatrixCmd::Discard { .. }));
+                assert!(discards, "{what}");
+
+                let comes_back = is_answered && !is_change && !has_later;
+                if is_answered {
+                    not_sent(&mut app, send);
+                    assert_eq!(!kept(&app).is_empty(), comes_back, "{what}");
+                }
+                let asked = begins_anew(&mut app, true, LastWord::Nothing, send);
+                match is_answered || is_change {
+                    true => assert!(asked == [noted(there)], "{what}"),
+                    false => assert!(asked == [noted(send), noted(there)], "{what}"),
+                }
+                // The later one was on its way still when the worker crashed.
+                let left = match (has_later, comes_back) {
+                    (true, _) => vec!["best"],
+                    (false, true) => vec!["better"],
+                    (false, false) => vec![],
+                };
+                assert_eq!(kept(&app), left, "{what}");
+            }
+        }
+    }
+}
+
+/// Its message was just being sent. Both were out before the worker had said that the change is noted.
+#[test]
+fn a_change_that_went_out_before_it_is_told_as_noted_is_done() {
+    for crashes in [true, false] {
+        let (mut app, mut commands) = connected();
+        let send = changes(&mut app, &mut commands, 1, "better");
+        app.on_matrix(went(send));
+        is_noted(&mut app, send);
+        assert!(!app.edits.needs_room("!a"));
+        let asked = begins_anew(&mut app, crashes, LastWord::Nothing, send);
+        assert!(asked.is_empty(), "{crashes}");
+        app.on_matrix(MatrixEvent::EditUnsure(send));
+        app.on_tick();
+        assert_eq!(box_holds(&app), (ComposeMode::Normal, ""));
+    }
+}
+
 /// The message goes out meanwhile, and is called by its id then.
 #[test]
 fn a_noted_change_follows_its_message() {

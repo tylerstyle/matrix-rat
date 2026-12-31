@@ -188,6 +188,19 @@ impl EditsOut {
         self.out.retain(|_, out| out.item != item);
     }
 
+    /// The user throws away a change of our message `item` that was refused. So that one got into the
+    /// send queue, and nobody waits for it any more. (Another one that is on its way, or was not sent,
+    /// is not in the queue, and stays.)
+    pub(super) fn thrown_away(&mut self, item: &ItemRef) {
+        let item = self.by_its_id(item.clone());
+        self.noted.retain(|_, noted| noted.item != item);
+    }
+
+    /// Whether what had this number in the send queue is with the server, as far as was told lately.
+    fn has_gone(&self, number: &str) -> bool {
+        self.went.iter().any(|(theirs, _)| theirs == number)
+    }
+
     /// For the tests: since when one is back in the message box.
     #[cfg(test)]
     pub(super) fn back_since(&mut self) -> Option<&mut Instant> {
@@ -244,6 +257,10 @@ impl App {
     pub(super) fn on_edit_noted(&mut self, edit: NotedEdit) {
         if let Some(change) = self.edits.out.get(&edit.send) {
             self.queued.went_over(&change.scope.0);
+        }
+        // Its message was just being sent. Both may be out by the time that this is told.
+        if self.edits.has_gone(&edit.change) {
+            return self.edits.queued(edit.send);
         }
         self.edits.in_store(edit.send);
         if let Some(change) = self.edits.noted.get_mut(&edit.send) {
