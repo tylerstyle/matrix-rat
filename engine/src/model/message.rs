@@ -8,7 +8,7 @@ use std::fmt;
 
 use super::{
     Attachment, ChangesWaiting, Deletion, ImageInfo, MediaKind, PollInfo, ReadBy, Shield,
-    ThreadSummary, UtdWhy, disambiguated,
+    ThreadSummary, TriedAgain, UtdWhy, disambiguated,
 };
 
 #[derive(Clone, Default)]
@@ -91,6 +91,8 @@ pub struct Message {
     pub waits: ChangesWaiting,
     /// A message of ours that waits there, too.
     pub held: bool,
+    /// What failed and is tried again by itself: it still waits, though it has a reason above.
+    pub tried_again: TriedAgain,
     /// A doubt about who really sent this (encrypted rooms only).
     pub shield: Option<Shield>,
     /// Mentions (`m.mentions`) carried by the message, used to preserve them on edit.
@@ -137,6 +139,7 @@ impl fmt::Debug for Message {
             .field("vote_error", &self.vote_error.is_some())
             .field("waits", &self.waits)
             .field("held", &self.held)
+            .field("tried_again", &self.tried_again)
             .field("shield", &self.shield)
             .field("utd", &self.utd)
             .field("deleted", &self.deleted)

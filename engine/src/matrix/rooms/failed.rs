@@ -30,6 +30,7 @@ mod not_loaded;
 mod noted;
 mod on_a_server;
 mod told;
+mod tried_again;
 
 const ROOM: &str = "!failed:localhost";
 /// A message of ours, and one of bob's, on the server from the start.
@@ -37,6 +38,8 @@ const MINE: &str = "$mine:localhost";
 const BOBS: &str = "$bobs:localhost";
 /// How long a failed message waits before it is tried again by itself.
 const PAUSES: &[Duration] = &[Duration::from_secs(3600)];
+/// Instead of a status: the connection ends before there is an answer.
+const CUT: u16 = 1;
 /// What a message says that the server takes and does not answer until it is let.
 const HELD_BACK: &str = "held back";
 /// What the server calls that message then.
@@ -153,6 +156,9 @@ impl Stage {
                     return None;
                 }
                 let status = refusing.load(Ordering::SeqCst);
+                if status == CUT && refused.matches(request) {
+                    return Some(fake::Reply::Cut);
+                }
                 if status != 0 && refused.matches(request) {
                     let errcode = match (status, refused) {
                         (403, _) => "M_FORBIDDEN",
