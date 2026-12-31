@@ -70,12 +70,12 @@ From 1.1 on the details are in the [release notes](../releases/).
 Each release is a tag, a release with notes, archives for x86-64 and ARM64 Linux, the browser app's
 archive with its checksums, and the packages in the NUR with a binary cache.
 
-**How big it is.** About 688,000 lines of Rust with its tests (at 1.9.6).
+**How big it is.** About @LINES@ lines of Rust with its tests (at 1.9.7).
 
-At 1.9.6, 6713 tests run by themselves, and 190 only when they are asked for: 170 of these need a real
-homeserver, 17 are measurements, and three have a use of their own. There are 104 tests of the browser
-build's tools, 31 of the release workflow, 22 of the fuzz runner, 20 of the typing measurement, 671
-headless browser checks (21 more around a deliberate crash) and 215 in Firefox, 8 scenarios of the
+At 1.9.7, @UNIT@ tests run by themselves, and @IGNORED@ only when they are asked for: @SERVER@ of these need a real
+homeserver, 17 are measurements, and three have a use of their own. There are @TOOLS@ tests of the browser
+build's tools, @RELEASE@ of the release workflow, @FUZZRUN@ of the fuzz runner, @TYPING@ of the typing measurement, @BROWSER@
+headless browser checks (@CRASH@ more around a deliberate crash) and @FIREFOX@ in Firefox, @SCENARIOS@ scenarios of the
 worker in a real browser, and 18 fuzz targets run 30 minutes each before the release.
 
 **How a release is made.** On the commit that is to be released: the new version in `Cargo.toml`,
