@@ -16,7 +16,7 @@ here start at `engine/src/` unless they name another folder.
 
 They share no state. The app sends a `MatrixCmd`, the worker answers with a `MatrixEvent`; both are
 enums in `matrix/mod.rs`. Types of the SDK stay in the worker. What the app gets are plain types of our
-own (`model.rs`).
+own (`model.rs`, `model/`).
 
 **An answer may come late.** The user can have left the room by then. So a request carries a number
 (`request`, `generation`, `watch`), the answer quotes it, and the app drops an answer whose number is
