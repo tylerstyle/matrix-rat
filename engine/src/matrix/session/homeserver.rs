@@ -9,6 +9,7 @@ use matrix_sdk::{Client, reqwest};
 use url::Url;
 
 use super::stores::encryption_settings;
+use crate::matrix::reason::explain;
 
 /// Whether what is sent to `homeserver`, as the user typed it or a session was saved with
 /// it, goes over https alone: always, but where that address itself says `http://`.
@@ -64,6 +65,17 @@ impl LoginAt<'_> {
         } else {
             anyhow!(otherwise)
         }
+    }
+
+    /// Why no login came of it. Refused it was only if the server said no: nothing else says
+    /// anything about the name and the password.
+    pub(super) fn not_taken(&self, err: &(dyn std::error::Error + 'static)) -> anyhow::Error {
+        let what = if crate::logsafe::kind(err).is_refusal() {
+            "login was refused"
+        } else {
+            "could not log in"
+        };
+        self.failed(err, format!("{what}: {}", explain(err)))
     }
 
     fn plain_http(&self, at: Option<&Url>) -> PlainHttp {
@@ -164,7 +176,7 @@ pub(super) async fn discover_within(at: LoginAt<'_>, at_itself: Duration) -> Res
             return Err(at.plain_http(None).into());
         }
         Err(err) => {
-            return Err(err).with_context(|| format!("could not reach homeserver {homeserver:?}"));
+            return Err(err).with_context(|| format!("could not log in at {homeserver:?}"));
         }
     };
     match crate::rt::timeout(at_itself, memory_client(homeserver, http, false)).await {

@@ -17,6 +17,7 @@ use super::direct::Door;
 use super::left::LeftRooms;
 use super::manage::{Failed, failed, failed_saying};
 use super::paging::Paging;
+use super::reason::explain;
 use super::safety::safe_mxc;
 use crate::rt;
 use crate::text::{is_blank, sanitize, sanitize_line};
@@ -470,7 +471,14 @@ pub(super) async fn fetch_preview(
     .await
     .map_err(|_| "Timed out while loading the room preview.".to_owned())?;
 
-    let preview = preview_res.map_err(|err| friendly_preview_error(&err))?;
+    let preview = preview_res.map_err(|err| match &summary_res {
+        // The SDK asks in several ways, tells of none that failed, and says then that it knows too
+        // little. Ours was one of them, and has the reason.
+        Err(why) if matches!(err, matrix_sdk::Error::InsufficientData) => {
+            friendly_preview_error(why, why.client_api_error_kind())
+        }
+        _ => friendly_preview_error(&err, err.client_api_error_kind()),
+    })?;
 
     // A room left here can look joined while it is not (see `super::left`): what is
     // known of it here is stale, and the server's word counts.
@@ -559,12 +567,19 @@ fn friendly_directory_error(err: &matrix_sdk::Error, server: Option<&str>) -> St
     }
 }
 
-fn friendly_preview_error(err: &matrix_sdk::Error) -> String {
-    match err.client_api_error_kind() {
+/// Why there is no preview. `err`: the failure of a request for it, which was refused with `kind`.
+fn friendly_preview_error(
+    err: &(dyn std::error::Error + 'static),
+    kind: Option<&ErrorKind>,
+) -> String {
+    match kind {
         Some(ErrorKind::NotFound) => "Room not found.".to_owned(),
         Some(ErrorKind::Forbidden) => "You cannot preview this private room.".to_owned(),
         Some(ErrorKind::Unrecognized) => "That server does not support room previews.".to_owned(),
-        _ => failed("load room preview", err).could_not(),
+        _ => {
+            tracing::warn!(why = %crate::logsafe::kind(err), "could not load a room's preview");
+            format!("Could not load room preview: {}", explain(err))
+        }
     }
 }
 
@@ -614,6 +629,47 @@ mod tests {
         assert!(!map_public_room(&client, &left, &found).joined);
         let preview = fetch_preview(&client, &left, &door, room.as_str(), Vec::new()).await;
         assert_eq!(preview.unwrap().membership, PreviewMembership::None);
+    }
+
+    /// The SDK asks for a preview in more than one way, and keeps to itself why each of them failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preview_that_nobody_answers_or_that_is_refused_says_so() {
+        use crate::matrix::spaces::fake;
+        const ROOM: &str = "!else:localhost";
+        for (status, code, expected) in [
+            (404, "M_NOT_FOUND", "Room not found."),
+            (403, "M_FORBIDDEN", "You cannot preview this private room."),
+            (
+                400,
+                "M_UNKNOWN",
+                "Could not load room preview: Something is broken",
+            ),
+        ] {
+            let body = format!(r#"{{"errcode":"{code}","error":"Something is broken"}}"#);
+            let server = fake::Server::answering(
+                serde_json::json!({}),
+                Box::new(move |request| {
+                    request
+                        .path
+                        .contains("else")
+                        .then(|| fake::Reply::Status(status, body.clone()))
+                }),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            let (left, door) = (LeftRooms::default(), Door::default());
+            let preview = fetch_preview(&client, &left, &door, ROOM, Vec::new()).await;
+            assert_eq!(preview.unwrap_err(), expected);
+        }
+        let server = fake::Server::start(serde_json::json!({})).await;
+        let client = fake::client(&server).await;
+        drop(server);
+        let (left, door) = (LeftRooms::default(), Door::default());
+        let preview = fetch_preview(&client, &left, &door, ROOM, Vec::new()).await;
+        assert_eq!(
+            preview.unwrap_err(),
+            "Could not load room preview: the server could not be reached"
+        );
     }
 
     #[test]

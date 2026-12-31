@@ -28,6 +28,7 @@ use super::{
 use crate::format::Outgoing;
 use crate::logsafe;
 use crate::matrix::lanes::{Answer, Rest, Turn, Why};
+use crate::matrix::reason::explain_any;
 use crate::matrix::waited::Which;
 use crate::matrix::{MatrixEvent, NotedEdit, STOPPED, SdkResult, threads, upload};
 use crate::model::ItemRef;
@@ -82,7 +83,7 @@ impl Timelines {
                     Some(Ok(_)) => answer.give(MatrixEvent::TextQueued(send)),
                     Some(Err(err)) => {
                         tracing::warn!(why = %logsafe::kind_any(&err), "could not send");
-                        answer.refuse(format!("{err:#}"));
+                        answer.refuse(explain_any(&err));
                     }
                     None => {}
                 }
@@ -151,7 +152,7 @@ impl Timelines {
             Ok(new) => new,
             Err(err) => {
                 tracing::warn!(why = %logsafe::kind_any(&err), "a change cannot be sent");
-                return answer.refuse(format!("{err:#}"));
+                return answer.refuse(explain_any(&err));
             }
         };
         let (went, noted, events) = (self.went.clone(), self.noted.clone(), self.events.clone());
@@ -292,7 +293,7 @@ impl Timelines {
                 return Some(answer);
             }
             Err(err) => {
-                answer.not_sent(Why::Because(format!("{err:#}")));
+                answer.not_sent(Why::Because(explain_any(&err)));
                 return Some(answer);
             }
         };
@@ -342,7 +343,7 @@ impl Timelines {
         let answer = self.told_alone(failed, what);
         let content = match content {
             Ok(content) => content,
-            Err(err) => return answer.refuse(format!("{err:#}")),
+            Err(err) => return answer.refuse(explain_any(&err)),
         };
         self.in_lane_through(
             detached,
@@ -450,7 +451,7 @@ fn tell_alone(queued: Option<Result<()>>, answer: Answer) {
         Some(Ok(())) => answer.done(),
         Some(Err(err)) => {
             tracing::warn!(why = %logsafe::kind_any(&err), "could not send");
-            answer.refuse(format!("{err:#}"));
+            answer.refuse(explain_any(&err));
         }
         // The answer knows.
         None => {}

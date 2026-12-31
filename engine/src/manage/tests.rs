@@ -54,6 +54,7 @@ pub(super) fn space_details(children: &[&str], can_edit: bool) -> RoomDetails {
             children: children.iter().map(|id| child(id)).collect(),
             more: false,
             can_edit,
+            names_error: None,
         }),
         ..details(&[("alice", false)])
     }

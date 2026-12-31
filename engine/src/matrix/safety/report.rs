@@ -7,6 +7,7 @@ use matrix_sdk::ruma::EventId;
 
 use crate::matrix::MatrixEvent;
 use crate::matrix::answer::answer;
+use crate::matrix::reason::explain;
 use crate::rt;
 
 /// Reports a message to the server's administrators, and tells what came of it.
@@ -47,7 +48,7 @@ pub(super) async fn report_within(
     async {
         let room = crate::matrix::left::known_room(client, room_id)
             .map_err(|_| "Room is no longer available".to_owned())?;
-        let event_id = EventId::parse(event_id).map_err(|err| format!("{err:#}"))?;
+        let event_id = EventId::parse(event_id).map_err(|err| explain(&err))?;
         let clean_reason = reason.and_then(|text| {
             let trimmed = text.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
@@ -56,7 +57,7 @@ pub(super) async fn report_within(
             .await
             .map_err(|_| crate::matrix::requests::TOO_SLOW.to_owned())?
             .map(|_| ())
-            .map_err(|err| format!("{err:#}"))
+            .map_err(|err| explain(&err))
     }
     .await
 }

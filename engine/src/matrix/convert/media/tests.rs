@@ -63,6 +63,23 @@ fn image_info_is_taken_from_the_event_and_made_safe() {
     assert!(bare.blurhash.is_none());
     assert!(bare.animated.is_none());
     assert_eq!(image_fallback(&bare), "🖼  image");
+    // So does one that shows nothing, of a picture and of any other file.
+    let source = MediaSource::Plain(mxc_uri!("mxc://example.org/abc").to_owned());
+    let unseen = "\u{200b}\u{2800}";
+    assert_eq!(image_info(source.clone(), unseen, None, None).name, "image");
+    let mut message = Message::default();
+    attach_media(
+        &mut message,
+        MediaKind::File,
+        "",
+        &source,
+        unseen,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(message.file.unwrap().name, "attachment");
 
     // Nonsense dimensions are ignored instead of trusted.
     let mut zero = RumaImageInfo::new();

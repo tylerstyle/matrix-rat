@@ -172,6 +172,7 @@ pub(super) fn details(can_edit: bool) -> RoomDetails {
             ],
             more: false,
             can_edit,
+            names_error: None,
         }),
         ..RoomDetails::default()
     }

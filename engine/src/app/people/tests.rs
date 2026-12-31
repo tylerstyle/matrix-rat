@@ -836,3 +836,36 @@ fn user_info_marks_shared_rooms_maybe_more_when_incomplete() {
     let text2 = screen(&mut app, &mut terminal);
     assert!(text2.contains("Shared rooms (0, maybe more)"), "{text2}");
 }
+
+/// Nobody can choose it, so it stands below the last row that the keys go to.
+#[test]
+fn the_last_line_of_user_info_comes_into_sight_in_a_low_window() {
+    let mut unseen = Vec::new();
+    for (columns, rows) in [(80, 24), (80, 16), (80, 8), (80, 7), (41, 16), (41, 8)] {
+        let (mut app, _, mut commands) = connected();
+        let mut terminal = Terminal::new(TestBackend::new(columns, rows)).unwrap();
+        app.open_user_info(CAROL.into(), Some(ROOM.into()), Some("Carol".into()));
+        let Some(MatrixCmd::FetchUserProfile { request, .. }) = drain_cmds(&mut commands).pop()
+        else {
+            panic!("the profile is not asked for");
+        };
+        app.on_matrix(MatrixEvent::UserProfile {
+            request,
+            result: Ok(Box::new(UserProfile {
+                user_id: CAROL.into(),
+                display_name: Some("Carol".into()),
+                shared_rooms_incomplete: true,
+                ..UserProfile::default()
+            })),
+        });
+        screen(&mut app, &mut terminal);
+        app.on_event(key(KeyCode::End));
+        let text = screen(&mut app, &mut terminal);
+        let words = crate::app::inventory::words_in_the_window(&app, &terminal);
+        // The row that is chosen is there, too.
+        if !words.contains("Shared rooms (0, maybe more)") || !words.contains("Ignore") {
+            unseen.push(format!("{columns}x{rows}: {text}"));
+        }
+    }
+    assert!(unseen.is_empty(), "{}", unseen.join("\n"));
+}

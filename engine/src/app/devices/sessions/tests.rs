@@ -7,6 +7,7 @@ use crate::app::devices::tests::{
     ask_to_sign_out, click, connected, devices, drain, find, key, listed, screen, security,
     sessions, sign_out_stage, toast, type_text, with_sessions,
 };
+use crate::app::inventory::words_in_the_window;
 use crate::devices::SessionStage;
 use crate::input::KeyCode;
 use crate::matrix::{
@@ -328,6 +329,21 @@ fn the_shortest_window_has_two_sessions_and_an_error_is_read_in_it() {
             !text.contains(" Rename ") || text.contains("Could not load the sessions: no"),
             "{rows} rows:\n{text}"
         );
+    }
+}
+
+/// The list never came, as there is no network.
+#[test]
+fn a_list_of_sessions_that_never_came_says_that_the_server_could_not_be_reached() {
+    let whole = "Could not load the sessions: the server could not be reached";
+    for (columns, rows) in [(41, 23), (80, 24)] {
+        let (mut app, _, _commands) = connected();
+        app.perform(Action::Setting(Setting::Sessions));
+        app.on_matrix(listed(&app, Err(whole.into())));
+        let mut terminal = Terminal::new(TestBackend::new(columns, rows)).unwrap();
+        let text = screen(&mut app, &mut terminal);
+        let words = words_in_the_window(&app, &terminal);
+        assert!(words.contains(whole), "{columns} columns:\n{text}");
     }
 }
 

@@ -5,6 +5,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 use super::*;
+use crate::app::inventory::words_in_the_window;
 use crate::manage::{InfoPopup, InfoRow};
 use crate::matrix::RoomDetails;
 use crate::modal::Modal;
@@ -40,6 +41,7 @@ fn a_room_of_a_space_has_its_buttons_on_a_phone() {
                     children: vec![child(&room.id, false), child("!else:example.org", true)],
                     more: false,
                     can_edit: true,
+                    names_error: None,
                 }),
                 ..RoomDetails::default()
             });
@@ -82,6 +84,7 @@ fn a_drawn_space(
             children: children(&room.id),
             more: false,
             can_edit: true,
+            names_error: None,
         }),
         ..RoomDetails::default()
     });
@@ -160,4 +163,100 @@ fn a_room_of_a_space_says_on_a_phone_that_we_are_not_in_it() {
             }
         }
     }
+}
+
+/// A room that we are not in has its name only from the server. Without it the ID stood there, and
+/// the members were left out, both without a word.
+#[test]
+fn a_space_says_why_names_of_its_rooms_and_its_members_are_missing() {
+    const NAMES: &str = "Some names could not be loaded: the server could not be reached";
+    const MEMBERS: &str = "Could not load the member list: the server could not be reached";
+    let shown = |columns, rows, phone, failed: bool| {
+        let details = RoomDetails {
+            members_error: failed.then(|| MEMBERS.to_owned()),
+            space: Some(crate::matrix::SpaceDetails {
+                children: vec![child_of_a_space("!else:example.org", "")],
+                names_error: failed.then(|| "the server could not be reached".to_owned()),
+                ..crate::matrix::SpaceDetails::default()
+            }),
+            ..RoomDetails::default()
+        };
+        at_the_last_row(details, columns, rows, phone)
+    };
+    for (columns, rows, phone) in [(41, 60, false), (41, 60, true), (80, 60, false)] {
+        let words = shown(columns, rows, phone, true);
+        assert!(words.contains("!else:example.org"), "{words}");
+        assert!(words.contains(&format!("Rooms (1) {NAMES}")), "{words}");
+        assert!(words.contains(&format!("Members {MEMBERS}")), "{words}");
+        // Nobody is there to look for.
+        assert!(!words.contains("type to filter"), "{words}");
+        let words = shown(columns, rows, phone, false);
+        assert!(!words.contains("could not be"), "{words}");
+    }
+}
+
+/// The words of the window of a space with `details`, once the user went to its last row.
+fn at_the_last_row(details: RoomDetails, columns: u16, rows: u16, phone: bool) -> String {
+    let mut app = App::demo();
+    if phone {
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+    }
+    let room = app.rooms[app.active].clone();
+    let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+    info.space = true;
+    info.details = Some(details);
+    app.modal = Some(Modal::RoomInfo(Box::new(info)));
+    let mut terminal = Terminal::new(TestBackend::new(columns, rows)).unwrap();
+    let mut draw = |app: &mut App| {
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        words_in_the_window(app, &terminal)
+    };
+    draw(&mut app);
+    let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+        panic!("no window");
+    };
+    info.go(crate::lists::Move::Last);
+    assert_eq!(info.current(), Some(InfoRow::SettingsToggle));
+    draw(&mut app)
+}
+
+/// The keys go no further than the last row: what stands below it was never seen without a mouse.
+#[test]
+fn what_stands_below_the_last_row_comes_into_sight_with_it() {
+    let shown = |why: &str, columns, rows, phone| {
+        let child = |n| child_of_a_space(&format!("!r{n}:example.org"), &format!("Room {n}"));
+        let details = RoomDetails {
+            members_error: Some(why.to_owned()),
+            space: Some(crate::matrix::SpaceDetails {
+                children: (0..12).map(child).collect(),
+                ..crate::matrix::SpaceDetails::default()
+            }),
+            ..RoomDetails::default()
+        };
+        at_the_last_row(details, columns, rows, phone)
+    };
+    let why = "Could not load the member list: the server could not be reached";
+    // The row itself stays, however much there is.
+    let long = format!(
+        "Could not load the member list: {}",
+        "so it is ".repeat(300)
+    );
+    let mut wrong = Vec::new();
+    for (columns, rows, phone) in [
+        (80, 24, false),
+        (41, 23, false),
+        (41, 23, true),
+        (36, 16, false),
+    ] {
+        let words = shown(why, columns, rows, phone);
+        if !words.contains("Room settings") || !words.contains(&format!("Members {why}")) {
+            wrong.push(format!("{columns}x{rows}, {phone}: {words}"));
+        }
+        let words = shown(&long, columns, rows, phone);
+        if !words.contains("Room settings Members Could not load the member list") {
+            wrong.push(format!("{columns}x{rows}, {phone}, long: {words}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

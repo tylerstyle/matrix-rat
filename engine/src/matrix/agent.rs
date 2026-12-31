@@ -29,6 +29,7 @@ use tokio::sync::watch;
 
 use super::MatrixEvent;
 use super::direct::Door;
+use super::reason::explain_any;
 use super::safety::IgnoredSet;
 use crate::agent::proto::{self, Page};
 use crate::logsafe;
@@ -293,7 +294,7 @@ impl Agent {
         let work = match work {
             Ok(work) => work,
             Err(err) => {
-                self.emit(event(request, Err(format!("{err:#}"))));
+                self.emit(event(request, Err(explain_any(&err))));
                 return None;
             }
         };
@@ -304,7 +305,7 @@ impl Agent {
             if let Err(err) = &result {
                 tracing::warn!(what, why = %logsafe::kind_any(err), "agent: a request failed");
             }
-            let result = result.map_err(|err| format!("{err:#}"));
+            let result = result.map_err(|err| explain_any(&err));
             let _ = answers.send(MatrixEvent::Agent(event(request, result)));
         };
         // Without an answer the client waits out its whole time, and `serve` counts the request
@@ -333,7 +334,7 @@ impl Agent {
             Err(err) => {
                 return self.emit(AgentEvent::WatchEnded {
                     room_id,
-                    reason: format!("{err:#}"),
+                    reason: explain_any(&err),
                 });
             }
         };

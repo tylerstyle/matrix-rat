@@ -5,9 +5,9 @@
 //! In the browser the SDK's catch-all (`matrix_sdk::Error::UnknownError`) holds a
 //! `Box<dyn Error>` that is neither, and so is every error that can hold it (the
 //! timeline's, the sync service's): there [`SdkResult`] first copies the error into an
-//! `CopiedError` (its text, its causes', and what [`crate::logsafe`] makes of it), and that
-//! goes into the `anyhow::Error`. What the user is shown and what the log says stay
-//! the same.
+//! `CopiedError` (its text, its causes', what [`crate::logsafe`] makes of it, and what the user is
+//! told instead of its text), and that goes into the `anyhow::Error`. What the user is shown and
+//! what the log says stay the same.
 
 use std::fmt::Display;
 
@@ -55,12 +55,13 @@ where
     }
 }
 
-/// An error copied so that it can be sent: its text, the copies of its causes, and
-/// what the log may say of it.
+/// An error copied so that it can be sent: its text, the copies of its causes, what the log may say
+/// of it, and what stands for it in a sentence for the user.
 #[cfg(target_family = "wasm")]
 pub(crate) struct CopiedError {
     text: String,
     why: crate::logsafe::Why,
+    instead: Option<String>,
     source: Option<Box<CopiedError>>,
 }
 
@@ -73,6 +74,7 @@ impl CopiedError {
         Self {
             text: err.to_string(),
             why: crate::logsafe::kind(err),
+            instead: super::reason::instead_of(err),
             source: err
                 .source()
                 .filter(|_| depth + 1 < Self::MAX_DEPTH)
@@ -83,6 +85,11 @@ impl CopiedError {
     /// What [`crate::logsafe::kind`] made of the error it was copied from.
     pub(crate) fn why(&self) -> crate::logsafe::Why {
         self.why
+    }
+
+    /// What [`super::reason::instead_of`] made of it.
+    pub(crate) fn instead(&self) -> Option<&str> {
+        self.instead.as_deref()
     }
 }
 

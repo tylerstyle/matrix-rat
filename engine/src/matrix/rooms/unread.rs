@@ -17,6 +17,7 @@ use super::building::{NOT_OPENED, room_timeline};
 use super::{PAGE, is_joined};
 use crate::logsafe;
 use crate::matrix::direct::Door;
+use crate::matrix::reason::explain;
 use crate::matrix::{MatrixEvent, SdkResult, paging};
 use crate::rt;
 
@@ -261,7 +262,7 @@ impl UnreadFlags {
                         }
                         Ok(Err(err)) => {
                             tracing::warn!(why = %logsafe::kind(&err), "could not change the unread mark");
-                            Some(err.to_string())
+                            Some(explain(&err))
                         }
                         Err(_) => {
                             tracing::warn!(why = %logsafe::TIMED_OUT, "could not change the unread mark");

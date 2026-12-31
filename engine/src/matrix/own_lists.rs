@@ -27,7 +27,8 @@ use matrix_sdk_base::StateChanges;
 use serde_json::{Map, Value};
 
 use super::late_members::LateMembers;
-use super::manage::{Failed, explain, failed};
+use super::manage::{Failed, failed};
+use super::reason::explain;
 use super::requests::{STEP, TOO_SLOW};
 use crate::{logsafe, rt};
 

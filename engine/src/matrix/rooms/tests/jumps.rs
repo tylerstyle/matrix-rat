@@ -1075,34 +1075,75 @@ async fn a_view_that_cannot_come_back_after_a_jump_is_told_of_a_reset() {
 }
 
 #[test]
-fn friendly_jump_message_recognises_ignored_sender_over_404() {
-    use crate::matrix::rooms::friendly_jump_message;
+fn why_a_message_cannot_be_shown_is_told_by_the_answer_and_not_by_the_text_of_an_error() {
+    use crate::logsafe::tests::refused;
+    use crate::matrix::rooms::friendly_jump_error;
+    use matrix_sdk::reqwest::StatusCode;
+    use matrix_sdk::ruma::api::error::ErrorKind;
 
-    // Tuwunel 2.x wraps `M_SENDER_IGNORED` inside an HTTP 404 response.
-    assert_eq!(
-        friendly_jump_message(
-            "404 Not Found: {\"errcode\":\"M_SENDER_IGNORED\",\"error\":\"You have ignored the user that sent this event\"}"
+    let (missing, no) = (StatusCode::NOT_FOUND, StatusCode::FORBIDDEN);
+    for (status, kind, said, told) in [
+        // Tuwunel, Continuwuity 26.9, and 26.11, where only the words say it.
+        (
+            missing,
+            ErrorKind::Unknown,
+            "M_SENDER_IGNORED: You have ignored the user that sent this event",
+            "That message is from an ignored user.",
         ),
-        "That message is from an ignored user."
-    );
-    // Continuwuity MSC4406 wording (26.9).
-    assert_eq!(
-        friendly_jump_message("M_UNKNOWN: You have ignored this sender"),
-        "That message is from an ignored user."
-    );
-    // Continuwuity 26.11: a plain 404 M_NOT_FOUND, the reason only in the words.
-    assert_eq!(
-        friendly_jump_message(
-            "the server returned an error: [404 / M_NOT_FOUND] You have ignored the sender of this event."
+        (
+            no,
+            ErrorKind::Unknown,
+            "You have ignored this sender",
+            "That message is from an ignored user.",
         ),
-        "That message is from an ignored user."
+        (
+            missing,
+            ErrorKind::NotFound,
+            "You have ignored the sender of this event.",
+            "That message is from an ignored user.",
+        ),
+        (
+            missing,
+            ErrorKind::NotFound,
+            "Event not found",
+            "Message could not be found.",
+        ),
+        (
+            no,
+            ErrorKind::Forbidden,
+            "No",
+            "You do not have permission to view that message.",
+        ),
+        // Whatever the server's words hold.
+        (
+            StatusCode::BAD_GATEWAY,
+            ErrorKind::Unknown,
+            "nobody at 404",
+            "Could not open the message: nobody at 404",
+        ),
+    ] {
+        assert_eq!(friendly_jump_error(&refused(status, kind, said)), told);
+    }
+    // No answer of a Matrix server: only the status is known.
+    for (status, told) in [
+        (404, "Message could not be found."),
+        (403, "You do not have permission to view that message."),
+        (
+            502,
+            "Could not open the message: the server has a problem; try again later",
+        ),
+    ] {
+        let answer = matrix_sdk::ruma::exports::http::Response::builder().status(status);
+        let answer = matrix_sdk::reqwest::Response::from(answer.body("404 403").unwrap());
+        let err = matrix_sdk::HttpError::from(answer.error_for_status().unwrap_err());
+        assert_eq!(friendly_jump_error(&err), told);
+    }
+    let not_there = matrix_sdk::paginators::PaginatorError::EventNotFound(
+        matrix_sdk::ruma::owned_event_id!("$secret"),
     );
+    let not_there = matrix_sdk_ui::timeline::Error::PaginationError(not_there.into());
     assert_eq!(
-        friendly_jump_message("404 Not Found: M_NOT_FOUND"),
+        friendly_jump_error(&not_there),
         "Message could not be found."
-    );
-    assert_eq!(
-        friendly_jump_message("403 Forbidden: M_FORBIDDEN"),
-        "You do not have permission to view that message."
     );
 }

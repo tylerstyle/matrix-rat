@@ -15,7 +15,7 @@ use matrix_sdk::ruma::{OwnedTransactionId, TransactionId};
 
 use super::{Blocked, Door, PATIENCE};
 use crate::logsafe;
-use crate::matrix::{MatrixEvent, MatrixEventTx, manage, requests};
+use crate::matrix::{MatrixEvent, MatrixEventTx, manage, reason, requests};
 
 /// What the user sends past the queue, and may try again.
 #[derive(Clone, PartialEq, Eq)]
@@ -132,7 +132,7 @@ impl NotSent {
             } else if why == logsafe::UNREADABLE_ANSWER {
                 "the answer of the server cannot be read".to_owned()
             } else {
-                manage::explain(err)
+                reason::explain(err)
             };
             format!("It is not known whether {done}: {why}")
         } else {

@@ -22,6 +22,8 @@ use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use matrix_sdk::HttpError;
+use matrix_sdk::authentication::oauth::OAuthError;
 use matrix_sdk::ruma::OwnedUserId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,6 +33,8 @@ use zeroize::{Zeroize, Zeroizing};
 pub(crate) use super::https_or_loopback;
 use super::is_loopback;
 use super::kv::{Kv, Refused};
+use crate::logsafe::{self, Why};
+use crate::matrix::reason::explain;
 
 /// The login under way, in `sessionStorage`.
 pub(crate) const PENDING: &str = "mr.oauth.pending";
@@ -523,6 +527,48 @@ fn error_code(raw: &str) -> &'static str {
         .unwrap_or(OTHER_CODE)
 }
 
+/// Said where the homeserver has no account service.
+pub(crate) const NOT_OFFERED: &str =
+    "This homeserver offers no login by the browser; log in with a password.";
+
+/// What the login screen says when nothing came of a login by password. Refused it was only if the
+/// server said no.
+pub(crate) fn not_logged_in(err: &matrix_sdk::Error) -> String {
+    let why = logsafe::kind(err);
+    if matches!(why, Why::Http { status: 403, .. }) {
+        "The server refused this user name and password.".to_owned()
+    } else if why.nobody_was_reached() {
+        "Could not reach the homeserver.".to_owned()
+    } else if why.is_refusal() {
+        format!("The login was refused: {}.", explain(err))
+    } else {
+        could_not_log_in(err)
+    }
+}
+
+/// What it says when the homeserver was asked for its account service and named none. Only the server
+/// itself can say that it has none.
+pub(crate) fn no_account_service(err: &HttpError) -> String {
+    if logsafe::kind(err).is_refusal() {
+        NOT_OFFERED.to_owned()
+    } else {
+        could_not_log_in(err)
+    }
+}
+
+/// What it says when the account service did not register this page.
+pub(crate) fn not_registered(err: &OAuthError) -> String {
+    if logsafe::kind(err).nobody_was_reached() {
+        could_not_log_in(err)
+    } else {
+        "The account service refused to register this page.".to_owned()
+    }
+}
+
+fn could_not_log_in(err: &(dyn std::error::Error + 'static)) -> String {
+    format!("Could not log in: {}.", explain(err))
+}
+
 /// What the login screen says of a refusal.
 pub(crate) fn refused_note(code: &str) -> String {
     format!("The login was not completed ({code}); try again here.")
@@ -858,6 +904,67 @@ mod tests {
             again: false,
             copied: false,
         }
+    }
+
+    /// What a request fails with that the server answered with `status`.
+    fn answered(status: u16) -> HttpError {
+        use matrix_sdk::ruma::api::error::{ErrorBody, FromHttpResponseError};
+        let status = matrix_sdk::reqwest::StatusCode::from_u16(status).unwrap();
+        let answer = ErrorBody::Json(serde_json::json!({})).into_error(status);
+        FromHttpResponseError::Server(answer).into()
+    }
+
+    #[test]
+    fn a_login_is_refused_or_not_offered_only_where_the_server_says_so() {
+        let busy = "Could not log in: the server has a problem; try again later.";
+        let slower = "Could not log in: the server asks to slow down; try again in a moment.";
+        let late = "Could not log in: it took too long.";
+        for (status, login, service) in [
+            (503, busy, busy),
+            (429, slower, slower),
+            (408, late, late),
+            (
+                400,
+                "The login was refused: the server refused.",
+                NOT_OFFERED,
+            ),
+            (
+                403,
+                "The server refused this user name and password.",
+                NOT_OFFERED,
+            ),
+            (
+                404,
+                "The login was refused: the server refused.",
+                NOT_OFFERED,
+            ),
+        ] {
+            assert_eq!(not_logged_in(&answered(status).into()), login, "{status}");
+            assert_eq!(no_account_service(&answered(status)), service, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_network_a_login_says_that_nobody_was_reached() {
+        use matrix_sdk::authentication::oauth::error::OAuthClientRegistrationError as NoClient;
+        let unreachable = async || {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", port.local_addr().unwrap());
+            drop(port);
+            HttpError::from(matrix_sdk::reqwest::get(url).await.unwrap_err())
+        };
+        let nobody = "Could not log in: the server could not be reached.";
+        assert_eq!(no_account_service(&unreachable().await), nobody);
+        assert_eq!(
+            not_logged_in(&unreachable().await.into()),
+            "Could not reach the homeserver."
+        );
+        let asked = OAuthError::Discovery(unreachable().await.into());
+        assert_eq!(not_registered(&asked), nobody);
+        assert_eq!(
+            not_registered(&OAuthError::ClientRegistration(NoClient::NotSupported)),
+            "The account service refused to register this page."
+        );
     }
 
     /// A page start's clock (ms since 1970).

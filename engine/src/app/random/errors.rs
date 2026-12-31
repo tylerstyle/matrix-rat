@@ -26,7 +26,8 @@ const BEGINNING: usize = 12;
 /// Not among them, though in the same look:
 /// - what is missing of a list that is shown all the same: the members of a room or its other
 ///   addresses that did not come (`members_error`, `local_aliases_error`), older files. It has the
-///   row of a hint, and gives way to what is told of an action;
+///   row of a hint, and gives way to what is told of an action. Where nobody is listed the members'
+///   stands among the lines that scroll, below the last row;
 /// - how something stands (the encryption, a session, a reminder that is due), and the lines of a
 ///   report;
 /// - what is lost by a yes. While that is asked, the rule for questions holds; else it warns of

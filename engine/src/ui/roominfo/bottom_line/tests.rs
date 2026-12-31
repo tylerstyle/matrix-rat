@@ -237,6 +237,7 @@ fn touch_confirm_questions_never_mention_del_at_41_cols() {
             }],
             more: false,
             can_edit: true,
+            names_error: None,
         });
         info.details = Some(details);
         let rows = info.rows();
