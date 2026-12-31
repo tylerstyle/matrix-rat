@@ -625,6 +625,35 @@ export async function decode() {
       openedPlainGif && plainInlineOk && plainViewerOk,
       `opened=${openedPlainGif} inline=${JSON.stringify(plainInlineAnims)} viewer=${JSON.stringify(plainViewerAnims)}`);
 
+    // A preview that the server answers with success and without a byte, as one does while it
+    // makes it for someone else, is none: the picture is shown from its file.
+    await decPage.eval(`(() => {
+      const real = window.fetch;
+      const seen = (window.__previews = { real, asked: 0 });
+      window.fetch = (input, init) => {
+        const url = typeof input === "string" ? input : (input?.url ?? "");
+        if (!/\\/thumbnail\\/.*method=scale/.test(url)) return real.call(window, input, init);
+        seen.asked++;
+        return Promise.resolve(new Response("", { status: 200, headers: { "content-type": "image/png" } }));
+      };
+      return true;
+    })()`);
+    const previewless = await newRoom("Empty Preview Room");
+    await sendPicture(previewless, "no-preview.png", pngBuf, "image/png", { w: 120, h: 80 });
+    const openedPreviewless = await openRoom("Empty Preview Room");
+    let withoutPreview = null;
+    for (let i = 0; i < 100; i++) {
+      withoutPreview = await scanPictures();
+      if (withoutPreview.inlineCount === 1 && withoutPreview.halfblocks === 0) break;
+      await sleep(100);
+    }
+    const previewsAsked = await decPage.eval("window.__previews.asked");
+    const previewlessText = await decPage.text();
+    ok("decode: a preview without a byte is none, and the picture comes from its file",
+      openedPreviewless && withoutPreview?.inlineCount === 1 && previewsAsked === 1,
+      `opened=${openedPreviewless} canvases=${withoutPreview?.inlineCount} previews asked=${previewsAsked} row=${JSON.stringify(previewlessText.split("\n").find((l) => l.includes("no-preview.png"))?.trim() ?? null)}`);
+    await decPage.eval("window.fetch = window.__previews.real; true");
+
     // Decode EXIF Room: 240x80 JPEG + Rotate90 renders as 80x240 portrait <canvas> (top red, bottom blue) + viewer canvas + Download original + tap-to-close.
     await keepDownloads(decPage);
     const openedExif = await openRoom("Decode EXIF Room");

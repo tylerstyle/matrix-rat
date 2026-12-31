@@ -1187,6 +1187,8 @@ export async function avatars() {
     await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
     await sleep(250);
 
+    // Of the first the server has no thumbnail, and for the others it answers with success and
+    // without a byte, as one does while it makes it for someone else: both are none.
     // Oversized (600x600 > 512) un-thumbnailed avatar fallbacks exercise the full
     // OsRequest::DownscaleAvatar -> AvatarDownscaleQueue (concurrency = 1) ->
     // downscale_avatar_blob -> static 96x96 PNG <img> pipeline end-to-end in Chromium.
@@ -1220,7 +1222,8 @@ export async function avatars() {
         window.fetch = function (input, init) {
           const url = typeof input === "string" ? input : (input && input.url) || "";
           if (url.includes("/thumbnail/") && targets.some((t) => url.includes(t))) {
-            return Promise.resolve(new Response("", { status: 404 }));
+            const status = url.includes(targets[0]) ? 404 : 200;
+            return Promise.resolve(new Response("", { status, headers: { "content-type": "image/png" } }));
           }
           return origFetch(input, init);
         };
