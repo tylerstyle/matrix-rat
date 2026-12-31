@@ -1,0 +1,1196 @@
+//! The archive of a room and the summary of what is unread, with a fake worker. The summary command
+//! is looked up and never started.
+
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use super::*;
+use crate::action::{Action, Pane};
+use crate::input::{InputEvent, KeyEvent};
+use crate::matrix::{LAST_EVENTS, MatrixHandle};
+use crate::model::{Room, RoomKind};
+use crate::ui;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+mod way_out;
+
+fn key(code: KeyCode) -> InputEvent {
+    InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn app() -> (App, UnboundedReceiver<MatrixCmd>) {
+    let mut app = App::demo();
+    let (handle, commands) = MatrixHandle::for_test();
+    app.matrix = Some(handle);
+    let mut other = Room::new("!b:example.org", "Beta", RoomKind::Room);
+    other.unread = 3;
+    app.rooms = vec![
+        Room::new("!a:example.org", "Alpha Plans", RoomKind::Room),
+        other,
+    ];
+    app.active = 0;
+    app.focus = Pane::Timeline;
+    app.download_dir = "/tmp/matrix-rat-never-written".to_owned();
+    (app, commands)
+}
+
+fn asked(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(command) = commands.try_recv() {
+        out.push(command.describe());
+    }
+    out
+}
+
+fn screen(app: &mut App) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|f| ui::draw(f, app)).unwrap();
+    format!("{}", terminal.backend())
+}
+
+/// The screen without the line breaks a narrow popup puts into its sentences.
+fn flat(screen: &str) -> String {
+    screen
+        .lines()
+        .map(|line| line.trim_matches(|c: char| c == '"' || c == '│' || c.is_whitespace()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A summary command that is never started: `sh` is on every machine the tests
+/// run on, and only looked up.
+fn with_command(app: &mut App) {
+    app.collect
+        .set_summary_setting("/bin/sh -c 'never run'", app.probes.as_ref());
+    assert!(app.summary_command().is_ok());
+}
+
+fn archive_stage(app: &App) -> &ArchiveStage {
+    match &app.modal {
+        Some(Modal::Collect(Popup::Archive(popup))) => &popup.stage,
+        other => panic!("no archive popup: {other:?}"),
+    }
+}
+
+fn catch_up_stage(app: &App) -> &CatchUpStage {
+    match &app.modal {
+        Some(Modal::Collect(Popup::CatchUp(popup))) => &popup.stage,
+        other => panic!("no catch-up popup: {other:?}"),
+    }
+}
+
+#[test]
+fn the_archive_asks_first_and_warns_that_it_is_text_only() {
+    let (mut app, mut commands) = app();
+    app.perform(Action::ArchiveRoom);
+    assert!(*archive_stage(&app) == ArchiveStage::Asking);
+    // Nothing is asked of the worker before the user says so.
+    assert!(asked(&mut commands).is_empty());
+    let shown = flat(&screen(&mut app));
+    assert!(shown.contains("Archive Alpha Plans"), "{shown}");
+    for row in [
+        "What is loaded now",
+        "The last 7 days",
+        "The last 30 days",
+        "As far back as it goes, at most 5,000 messages",
+    ] {
+        assert!(shown.contains(row), "{row} in {shown}");
+    }
+    assert!(shown.contains("Text only"), "{shown}");
+    assert!(shown.contains("not included"), "{shown}");
+    assert!(shown.contains("/tmp/matrix-rat-never-written"), "{shown}");
+    assert!(shown.contains("never overwritten"), "{shown}");
+
+    // Esc: nothing happened.
+    app.on_event(key(KeyCode::Esc));
+    assert!(app.modal.is_none());
+    assert!(asked(&mut commands).is_empty());
+}
+
+#[test]
+fn enter_starts_the_archive_of_the_chosen_stretch_and_shows_how_far_it_is() {
+    let (mut app, mut commands) = app();
+    app.perform(Action::ArchiveRoom);
+    app.on_event(key(KeyCode::Down));
+    app.on_event(key(KeyCode::Down));
+    app.on_event(key(KeyCode::Up));
+    app.on_event(key(KeyCode::Enter));
+    let sent = commands.try_recv().unwrap();
+    assert_eq!(
+        sent.describe(),
+        "Collect(Archive(request 1, !a:example.org, Days(7)))"
+    );
+    assert!(
+        matches!(
+            &sent,
+            MatrixCmd::Collect(CollectCmd::Archive {
+                to: SaveTo::Dir(dir),
+                ..
+            }) if dir == &app.download_dir()
+        ),
+        "terminal archive must target download_dir, got {}",
+        sent.describe()
+    );
+    assert!(asked(&mut commands).is_empty());
+    // A second Enter starts nothing more.
+    app.on_event(key(KeyCode::Enter));
+    assert!(asked(&mut commands).is_empty());
+
+    app.on_matrix(crate::matrix::MatrixEvent::Collect(
+        CollectEvent::Progress {
+            request: 1,
+            loaded: 300,
+        },
+    ));
+    let shown = flat(&screen(&mut app));
+    assert!(shown.contains("300"), "{shown}");
+    assert!(shown.contains("Esc"), "{shown}");
+
+    app.on_matrix(crate::matrix::MatrixEvent::Collect(
+        CollectEvent::Archived {
+            request: 1,
+            result: Ok(Archived {
+                saved: Saved::Path(
+                    "/tmp/matrix-rat-never-written/Alpha-Plans-2026-11-20.md".into(),
+                ),
+                messages: 280,
+                cut: Some(Cut::Limit),
+            }),
+        },
+    ));
+    let shown = flat(&screen(&mut app));
+    assert!(shown.contains("280 messages"), "{shown}");
+    assert!(shown.contains("Alpha-Plans-2026-11-20.md"), "{shown}");
+    assert!(shown.contains("the room has more"), "{shown}");
+    app.on_event(key(KeyCode::Enter));
+    assert!(app.modal.is_none());
+}
+
+#[test]
+fn esc_gives_a_running_archive_up_and_a_late_answer_is_dropped() {
+    let (mut app, mut commands) = app();
+    app.perform(Action::ArchiveRoom);
+    app.on_event(key(KeyCode::Enter));
+    app.on_event(key(KeyCode::Esc));
+    assert!(app.modal.is_none());
+    assert_eq!(
+        asked(&mut commands),
+        [
+            "Collect(Archive(request 1, !a:example.org, Loaded))",
+            "Collect(Cancel)"
+        ]
+    );
+    app.toast = None;
+    app.on_matrix(crate::matrix::MatrixEvent::Collect(
+        CollectEvent::Archived {
+            request: 1,
+            result: Err("late".into()),
+        },
+    ));
+    assert!(app.toast.is_none());
+}
+
+#[test]
+fn a_file_that_was_written_before_the_archive_was_given_up_is_still_told() {
+    let (mut app, _commands) = app();
+    app.perform(Action::ArchiveRoom);
+    app.on_event(key(KeyCode::Enter));
+    app.on_event(key(KeyCode::Esc));
+    assert_eq!(app.toast.clone().unwrap().0, "The archive was given up");
+    // The worker had published the file already: it is there, so its place is said.
+    app.on_matrix(crate::matrix::MatrixEvent::Collect(
+        CollectEvent::Archived {
+            request: 1,
+            result: Ok(Archived {
+                saved: Saved::Path("/tmp/matrix-rat-never-written/Alpha.md".into()),
+                messages: 4,
+                cut: None,
+            }),
+        },
+    ));
+    assert_eq!(
+        app.toast.clone().unwrap().0,
+        "Archived 4 messages to /tmp/matrix-rat-never-written/Alpha.md"
+    );
+    assert!(app.modal.is_none());
+}
+
+#[test]
+fn what_is_loaded_is_offered_for_the_open_room_only_and_says_how_much_that_is() {
+    let (mut app, mut commands) = app();
+    app.rooms[0].messages = vec![
+        crate::model::Message::default(),
+        crate::model::Message {
+            kind: MsgKind::ReadMarker,
+            ..Default::default()
+        },
+        crate::model::Message::default(),
+    ];
+    app.perform(Action::ArchiveRoom);
+    app.on_event(key(KeyCode::Enter));
+    let sent = commands.try_recv().unwrap();
+    assert!(
+        matches!(
+            sent,
+            MatrixCmd::Collect(CollectCmd::Archive {
+                span: Span::Loaded,
+                ..
+            })
+        ),
+        "{}",
+        sent.describe()
+    );
+    app.on_event(key(KeyCode::Esc));
+
+    // A room that is not on screen has nothing "loaded now" to see.
+    to_beta(&mut app);
+    app.perform(Action::ArchiveRoom);
+    let shown = flat(&screen(&mut app));
+    assert!(!shown.contains("What is loaded now"), "{shown}");
+    assert!(shown.contains("● The last 7 days"), "{shown}");
+    for _ in 0..5 {
+        app.on_event(key(KeyCode::Down));
+    }
+    let Some(Modal::Collect(Popup::Archive(popup))) = &app.modal else {
+        panic!("no archive popup");
+    };
+    assert!(popup.span() == Span::Everything);
+}
+
+#[test]
+fn while_an_archive_runs_without_its_popup_nothing_else_is_collected() {
+    let (mut app, mut commands) = app();
+    with_command(&mut app);
+    app.perform(Action::ArchiveRoom);
+    app.on_event(key(KeyCode::Enter));
+    asked(&mut commands);
+    // Another popup took its place; the worker is still at it.
+    app.modal = None;
+    to_beta(&mut app);
+    for action in [Action::CatchUp, Action::ArchiveRoom] {
+        app.toast = None;
+        app.perform(action);
+        assert!(app.modal.is_none());
+        assert!(app.toast.clone().unwrap().0.contains("still being written"));
+    }
+    // Nothing reached the worker, which would have ended the archive for it.
+    assert!(asked(&mut commands).is_empty());
+    // No request was counted for what did not start.
+    app.on_matrix(crate::matrix::MatrixEvent::Collect(
+        CollectEvent::Archived {
+            request: 1,
+            result: Err("no space".into()),
+        },
+    ));
+    assert!(app.toast.clone().unwrap().0.contains("no space"));
+    app.perform(Action::ArchiveRoom);
+    app.on_event(key(KeyCode::Enter));
+    assert_eq!(
+        asked(&mut commands),
+        ["Collect(Archive(request 2, !b:example.org, Days(7)))"]
+    );
+}
+
+#[test]
+fn an_archive_whose_popup_made_way_still_tells_its_end_and_a_failure_is_shown() {
+    let (mut app, _commands) = app();
+    app.perform(Action::ArchiveRoom);
+    app.on_event(key(KeyCode::Enter));
+    app.modal = None;
+    app.on_matrix(crate::matrix::MatrixEvent::Collect(
+        CollectEvent::Archived {
+            request: 1,
+            result: Ok(Archived {
+                saved: Saved::Path("/tmp/matrix-rat-never-written/Alpha.md".into()),
+                messages: 1,
+                cut: None,
+            }),
+        },
+    ));
+    let toast = app.toast.clone().unwrap().0;
+    assert_eq!(
+        toast,
+        "Archived 1 message to /tmp/matrix-rat-never-written/Alpha.md"
+    );
+
+    app.perform(Action::ArchiveRoom);
+    app.on_event(key(KeyCode::Enter));
+    app.on_matrix(crate::matrix::MatrixEvent::Collect(
+        CollectEvent::Archived {
+            request: 2,
+            result: Err("could not write the file: no space".into()),
+        },
+    ));
+    assert!(matches!(archive_stage(&app), ArchiveStage::Failed(_)));
+    assert!(flat(&screen(&mut app)).contains("no space"));
+}
+
+#[test]
+fn the_archive_is_of_the_room_under_the_cursor_in_the_room_list() {
+    let (mut app, mut commands) = app();
+    to_beta(&mut app);
+    let target = app.rooms[app.cursor_room().unwrap()].id.clone();
+    app.perform(Action::ArchiveRoom);
+    app.on_event(key(KeyCode::Enter));
+    assert_eq!(
+        asked(&mut commands),
+        [format!("Collect(Archive(request 1, {target}, Days(7)))")]
+    );
+}
+
+#[test]
+fn browser_archives_into_memory_and_emits_a_download() {
+    let (mut app, mut commands) = app();
+    app.set_platform(crate::platform::Platform::Browser);
+
+    app.perform(Action::ArchiveRoom);
+    let shown = flat(&screen(&mut app));
+    assert!(shown.contains("Downloaded as Markdown"), "{shown}");
+    assert!(shown.contains("Download archive"), "{shown}");
+    assert!(!shown.contains("readable only by you"), "{shown}");
+    // Browser download names include local HHMM (`<room>-<YYYY-MM-DD>-<HHMM>.md`),
+    // whereas terminal archives keep `<room>-<YYYY-MM-DD>.md` (with ` (1)` dedup).
+    let browser_name = match &app.modal {
+        Some(Modal::Collect(Popup::Archive(p))) => p.file_name.clone(),
+        other => panic!("expected archive popup, got {other:?}"),
+    };
+    assert!(
+        browser_name.starts_with("Alpha-Plans-")
+            && browser_name.ends_with(".md")
+            && browser_name.len() == "Alpha-Plans-2026-11-28-1405.md".len(),
+        "browser archive name must include -HHMM: {browser_name}"
+    );
+    let (mut term_app, _) = self::app();
+    term_app.perform(Action::ArchiveRoom);
+    let term_name = match &term_app.modal {
+        Some(Modal::Collect(Popup::Archive(p))) => p.file_name.clone(),
+        other => panic!("expected terminal archive popup, got {other:?}"),
+    };
+    assert!(
+        term_name.starts_with("Alpha-Plans-")
+            && term_name.ends_with(".md")
+            && term_name.len() == "Alpha-Plans-2026-11-28.md".len(),
+        "terminal archive name must keep YYYY-MM-DD: {term_name}"
+    );
+
+    // Dialog's exact file_name goes to the worker (single source of truth even if
+    // the clock ticks across a minute boundary before Enter is pressed).
+    let dialog_file_name = "Alpha-Plans-2026-11-29-1405.md";
+    if let Some(Modal::Collect(Popup::Archive(p))) = &mut app.modal {
+        p.file_name = dialog_file_name.into();
+    }
+    app.on_event(key(KeyCode::Enter));
+    let sent = commands.try_recv().unwrap();
+    assert!(
+        matches!(
+            &sent,
+            MatrixCmd::Collect(CollectCmd::Archive {
+                request: 1,
+                to: SaveTo::Download,
+                file_name,
+                ..
+            }) if file_name == dialog_file_name
+        ),
+        "{}",
+        sent.describe()
+    );
+    let running = flat(&screen(&mut app));
+    assert!(
+        running.contains("download starts when they are all there"),
+        "{running}"
+    );
+
+    let markdown = b"# Alpha\n\nhello\n".to_vec();
+    app.on_matrix(crate::matrix::MatrixEvent::Collect(
+        CollectEvent::Archived {
+            request: 1,
+            result: Ok(Archived {
+                saved: Saved::Bytes {
+                    name: "../Alpha-2026-11-28.md".into(),
+                    mime: "text/markdown".into(),
+                    data: markdown.clone().into(),
+                },
+                messages: 2,
+                cut: Some(Cut::Size),
+            }),
+        },
+    ));
+    assert_eq!(
+        app.take_os_requests(),
+        [OsRequest::Download {
+            name: "Alpha-2026-11-28.md".into(),
+            mime: "text/markdown".into(),
+            content: markdown.clone().into(),
+        }]
+    );
+    let done = flat(&screen(&mut app));
+    assert!(
+        done.contains("Archived 2 messages") && done.contains("Alpha-2026-11-28.md"),
+        "{done}"
+    );
+    // Cut by its size: said so, and not as the limit on events.
+    assert!(
+        done.contains(
+            "Not complete: an archive in the browser holds at most 100 MB; these are the \
+             newest."
+        ),
+        "{done}"
+    );
+    assert!(!done.contains("One archive takes"), "{done}");
+    app.on_event(key(KeyCode::Enter));
+    assert!(app.modal.is_none());
+
+    // Popup made way while running: still starts the download and shows a toast.
+    app.perform(Action::ArchiveRoom);
+    app.after_a_pause();
+    app.on_event(key(KeyCode::Enter));
+    let _ = commands.try_recv();
+    app.modal = None;
+    app.on_matrix(crate::matrix::MatrixEvent::Collect(
+        CollectEvent::Archived {
+            request: 2,
+            result: Ok(Archived {
+                saved: Saved::Bytes {
+                    name: "Alpha-2026-11-28.md".into(),
+                    mime: "text/markdown".into(),
+                    data: markdown.clone().into(),
+                },
+                messages: 1,
+                cut: None,
+            }),
+        },
+    ));
+    assert_eq!(
+        app.take_os_requests(),
+        [OsRequest::Download {
+            name: "Alpha-2026-11-28.md".into(),
+            mime: "text/markdown".into(),
+            content: markdown.clone().into(),
+        }]
+    );
+    assert_eq!(
+        app.toast.clone().unwrap().0,
+        "Archived 1 message — downloading Alpha-2026-11-28.md"
+    );
+
+    // Esc gives up a running archive: late bytes are dropped without starting a download.
+    app.perform(Action::ArchiveRoom);
+    app.on_event(key(KeyCode::Enter));
+    let _ = commands.try_recv();
+    app.on_event(key(KeyCode::Esc));
+    let _ = commands.try_recv();
+    app.toast = None;
+    app.on_matrix(crate::matrix::MatrixEvent::Collect(
+        CollectEvent::Archived {
+            request: 3,
+            result: Ok(Archived {
+                saved: Saved::Bytes {
+                    name: "Alpha-2026-11-28.md".into(),
+                    mime: "text/markdown".into(),
+                    data: markdown.clone().into(),
+                },
+                messages: 1,
+                cut: None,
+            }),
+        },
+    ));
+    assert!(app.take_os_requests().is_empty());
+    assert!(app.toast.is_none());
+
+    // Logging out while an archive is running closes its popup and drops its late
+    // bytes too.
+    app.perform(Action::ArchiveRoom);
+    app.on_event(key(KeyCode::Enter));
+    let _ = commands.try_recv();
+    app.reset_session();
+    assert!(app.modal.is_none());
+    let _ = app.take_os_requests();
+    app.toast = None;
+    app.on_matrix(crate::matrix::MatrixEvent::Collect(
+        CollectEvent::Archived {
+            request: 4,
+            result: Ok(Archived {
+                saved: Saved::Bytes {
+                    name: "Alpha-2026-11-28.md".into(),
+                    mime: "text/markdown".into(),
+                    data: markdown.into(),
+                },
+                messages: 1,
+                cut: None,
+            }),
+        },
+    ));
+    assert!(app.take_os_requests().is_empty());
+    assert!(app.toast.is_none());
+}
+
+#[test]
+fn an_invitation_and_the_demo_have_nothing_to_archive_or_catch_up_on() {
+    let (mut app, mut commands) = app();
+    with_command(&mut app);
+    app.rooms[0].kind = RoomKind::Invite;
+    app.perform(Action::ArchiveRoom);
+    app.perform(Action::CatchUp);
+    assert!(app.modal.is_none());
+    assert!(asked(&mut commands).is_empty());
+
+    let mut demo = App::demo();
+    with_command(&mut demo);
+    demo.perform(Action::ArchiveRoom);
+    assert!(demo.modal.is_none());
+    assert_eq!(demo.toast.clone().unwrap().0, "Not connected to an account");
+}
+
+#[test]
+fn catching_up_is_not_offered_without_a_summary_command() {
+    let (mut app, mut commands) = app();
+    to_beta(&mut app);
+    app.perform(Action::CatchUp);
+    assert!(app.modal.is_none());
+    assert!(asked(&mut commands).is_empty());
+    assert!(app.toast.clone().unwrap().0.contains("summary_command"));
+
+    app.collect
+        .set_summary_setting("no-such-summary-program-anywhere", app.probes.as_ref());
+    app.perform(Action::CatchUp);
+    assert!(app.modal.is_none());
+    assert!(app.toast.clone().unwrap().0.contains("was not found"));
+    assert!(asked(&mut commands).is_empty());
+}
+
+#[test]
+fn nothing_is_collected_where_nothing_is_unread() {
+    let (mut app, mut commands) = app();
+    with_command(&mut app);
+    app.perform(Action::CatchUp);
+    assert!(app.modal.is_none());
+    assert_eq!(
+        app.toast.clone().unwrap().0,
+        "Nothing is unread in Alpha Plans"
+    );
+    assert!(asked(&mut commands).is_empty());
+}
+
+/// The cursor of the room list on the room that is not open.
+fn to_beta(app: &mut App) {
+    app.focus = Pane::Sidebar;
+    let at = app
+        .visible_rooms()
+        .iter()
+        .position(|index| app.rooms[*index].id == "!b:example.org")
+        .unwrap();
+    app.sidebar.cursor = at;
+}
+
+/// Opens the catch-up of the unread room under the cursor.
+fn catching_up() -> (App, UnboundedReceiver<MatrixCmd>) {
+    let (mut app, mut commands) = app();
+    with_command(&mut app);
+    to_beta(&mut app);
+    app.perform(Action::CatchUp);
+    assert_eq!(
+        asked(&mut commands),
+        ["Collect(Unread(request 1, !b:example.org, from: false))"]
+    );
+    (app, commands)
+}
+
+fn unread(app: &mut App, request: u64, messages: usize, cut: bool) {
+    unread_of(app, request, messages, cut, true);
+}
+
+fn unread_of(app: &mut App, request: u64, messages: usize, cut: bool, known: bool) {
+    app.on_matrix(crate::matrix::MatrixEvent::Collect(CollectEvent::Unread {
+        request,
+        result: Ok(UnreadText {
+            text: "[2026-11-20 14:03] Ann: the secret plan\n".repeat(messages),
+            messages,
+            cut,
+            known,
+            stopped: None,
+        }),
+    }));
+}
+
+/// Types `text` into the composer and presses Enter.
+fn run(app: &mut App, text: &str) {
+    app.perform(Action::Focus(Pane::Composer));
+    app.composer.set_text(text);
+    app.perform(Action::Send);
+}
+
+/// The answer of the worker to `/catchup N`: `messages` of the last ones.
+fn last_of(app: &mut App, request: u64, messages: usize, cut: bool, stopped: Option<Cut>) {
+    app.on_matrix(crate::matrix::MatrixEvent::Collect(CollectEvent::Unread {
+        request,
+        result: Ok(UnreadText {
+            text: "[2026-11-20 14:03] Ann: the secret plan\n".repeat(messages),
+            messages,
+            cut,
+            known: false,
+            stopped,
+        }),
+    }));
+}
+
+/// `/catchup 5` in the open room, where nothing is unread, through to its summary.
+#[test]
+fn catchup_with_a_number_summarises_the_last_messages_read_or_not() {
+    let (mut app, mut commands) = app();
+    with_command(&mut app);
+    // Nothing is unread in the open room: `/catchup` alone says so, as before.
+    run(&mut app, "/catchup");
+    assert!(app.modal.is_none());
+    assert_eq!(
+        app.toast.clone().unwrap().0,
+        "Nothing is unread in Alpha Plans"
+    );
+    assert!(asked(&mut commands).is_empty());
+
+    run(&mut app, "/catchup 5");
+    assert!(app.composer.is_empty());
+    assert_eq!(
+        asked(&mut commands),
+        ["Collect(Last(request 1, !a:example.org, 5 messages))"]
+    );
+    assert!(matches!(
+        &app.modal,
+        Some(Modal::Collect(Popup::CatchUp(CatchUpPopup {
+            last: Some(5),
+            stage: CatchUpStage::Collecting { request: 1, .. },
+            ..
+        })))
+    ));
+    let shown = flat(&screen(&mut app));
+    assert!(
+        shown.contains("Loading the last 5 messages… 0 messages looked at."),
+        "{shown}"
+    );
+    assert!(shown.contains("Their text is then given"), "{shown}");
+
+    // The answer goes to the command at once: no question, as they were asked for.
+    last_of(&mut app, 1, 5, false, None);
+    let request = app.take_summary_start().expect("started at once");
+    assert_eq!(request.input.lines().count(), 5);
+    assert!(matches!(
+        catch_up_stage(&app),
+        CatchUpStage::Summarising {
+            messages: 5,
+            of: Of::Last { asked: 5, .. },
+            ..
+        }
+    ));
+    app.on_summary(catchup::Done {
+        id: request.id,
+        outcome: Outcome::Summary("Ann has a plan.".to_owned()),
+    });
+    let shown = flat(&screen(&mut app));
+    assert!(
+        shown.contains("Summary of the last 5 messages, by sh."),
+        "{shown}"
+    );
+    assert!(shown.contains("Ann has a plan."), "{shown}");
+    assert!(shown.contains("Only you see this"), "{shown}");
+    // Nothing was sent to the room, and nothing marked as read.
+    assert!(asked(&mut commands).is_empty());
+}
+
+/// The summary of the last messages says when it holds fewer than were asked for,
+/// and why.
+#[test]
+fn fewer_last_messages_than_asked_for_are_summarised_and_it_says_why() {
+    let done = |messages: usize, cut: bool, stopped: Option<Cut>| {
+        let (mut app, mut commands) = app();
+        with_command(&mut app);
+        run(&mut app, "/catchup 50");
+        assert_eq!(asked(&mut commands).len(), 1);
+        last_of(&mut app, 1, messages, cut, stopped);
+        let request = app.take_summary_start().expect("started");
+        assert_eq!(request.input.lines().count(), messages);
+        app.on_summary(catchup::Done {
+            id: request.id,
+            outcome: Outcome::Summary("Ann has a plan.".to_owned()),
+        });
+        flat(&screen(&mut app))
+    };
+    let shown = done(12, false, None);
+    assert!(
+        shown.contains("Summary of the last 12 messages (the room has no more), by sh."),
+        "{shown}"
+    );
+    let shown = done(12, false, Some(Cut::LoadFailed));
+    assert!(
+        shown.contains("Summary of the last 12 messages (older ones could not be loaded)"),
+        "{shown}"
+    );
+    // Loading stopped at its bound: nothing failed, and whether the room has more
+    // is not known.
+    let shown = done(12, false, Some(Cut::Limit));
+    assert!(
+        shown.contains(&format!(
+            "Summary of the last 12 messages (catching up looks no further back than \
+             the room's newest {} events), by sh.",
+            thousands(LAST_EVENTS)
+        )),
+        "{shown}"
+    );
+    assert!(!shown.contains("could not be loaded"), "{shown}");
+    assert!(!shown.contains("has more"), "{shown}");
+    // More text than a summary takes: the newest of them, and it says so.
+    let shown = done(40, true, None);
+    assert!(
+        shown.contains(
+            "Summary of the newest 40 messages (the text of more is too long for one \
+             summary), by sh."
+        ),
+        "{shown}"
+    );
+    assert!(!shown.contains("the room has no more"), "{shown}");
+}
+
+/// None of the last messages at all: nothing is started, and it says whether the
+/// room has none, or loading failed or stopped at its bound before the room's
+/// first message.
+#[test]
+fn no_last_messages_say_whether_the_room_has_none_or_loading_ended_first() {
+    let nothing = |stopped: Option<Cut>| {
+        let (mut app, mut commands) = app();
+        with_command(&mut app);
+        run(&mut app, "/catchup 50");
+        assert_eq!(asked(&mut commands).len(), 1);
+        last_of(&mut app, 1, 0, false, stopped);
+        assert!(app.take_summary_start().is_none());
+        let stage = catch_up_stage(&app).clone();
+        let shown = flat(&screen(&mut app));
+        // Enter closes the popup.
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        (stage, shown)
+    };
+    let (stage, shown) = nothing(None);
+    assert!(stage == CatchUpStage::Nothing);
+    assert!(
+        shown.contains("No messages were found in this room."),
+        "{shown}"
+    );
+
+    let (stage, shown) = nothing(Some(Cut::LoadFailed));
+    assert!(stage == CatchUpStage::Failed("Could not load the messages.".to_owned()));
+    assert!(shown.contains("Could not load the messages."), "{shown}");
+    assert!(!shown.contains("No messages were found"), "{shown}");
+
+    let (stage, shown) = nothing(Some(Cut::Limit));
+    assert!(stage == CatchUpStage::NothingInNewest);
+    assert!(
+        shown.contains(&format!(
+            "No messages were found in the newest {} events of this room; catching up \
+             looks no further back.",
+            thousands(LAST_EVENTS)
+        )),
+        "{shown}"
+    );
+    assert!(!shown.contains("in this room."), "{shown}");
+
+    // What is unread is as before: nothing unread is nothing unread.
+    for stopped in [Some(Cut::LoadFailed), Some(Cut::Limit)] {
+        let (mut app, _commands) = catching_up();
+        app.on_matrix(crate::matrix::MatrixEvent::Collect(CollectEvent::Unread {
+            request: 1,
+            result: Ok(UnreadText {
+                text: String::new(),
+                messages: 0,
+                cut: false,
+                known: true,
+                stopped,
+            }),
+        }));
+        assert!(*catch_up_stage(&app) == CatchUpStage::Nothing);
+        assert!(flat(&screen(&mut app)).contains("Nothing is unread"));
+    }
+}
+
+/// Anything after `/catchup` but a whole number from 1 to 300 is refused with one
+/// line that says what it takes; the draft stays to be fixed, nothing is asked.
+#[test]
+fn catchup_refuses_anything_but_a_number_of_last_messages_from_1_to_300() {
+    let (mut app, mut commands) = app();
+    with_command(&mut app);
+    let usage =
+        "/catchup takes nothing (what is unread) or a number of last messages from 1 to 300";
+    for text in [
+        "/catchup 0",
+        "/catchup 301",
+        "/catchup 99999999999999999999999",
+        "/catchup word",
+        "/catchup -3",
+        "/catchup +5",
+        "/catchup 1.5",
+        "/catchup 5 more",
+        "/catchup ５",
+    ] {
+        app.toast = None;
+        run(&mut app, text);
+        assert_eq!(app.toast.clone().unwrap().0, usage, "{text}");
+        assert_eq!(app.composer.text(), text);
+        assert!(app.modal.is_none(), "{text}");
+    }
+    assert!(asked(&mut commands).is_empty());
+    // The ends of the range are taken, spaces around the number too.
+    for (text, count) in [("/catchup 1", 1), ("/catchup  300 ", 300)] {
+        app.modal = None;
+        run(&mut app, text);
+        let sent = asked(&mut commands);
+        assert_eq!(sent.len(), 1, "{text}");
+        assert!(
+            sent[0].ends_with(&format!(", {count} messages))")),
+            "{sent:?}"
+        );
+        // One message is "it".
+        let shown = flat(&screen(&mut app));
+        let (what, its) = match count {
+            1 => ("the last message", "Its text"),
+            _ => ("the last 300 messages", "Their text"),
+        };
+        assert!(shown.contains(&format!("Loading {what}…")), "{shown}");
+        assert!(shown.contains(its), "{shown}");
+    }
+}
+
+#[test]
+fn catchup_with_a_number_needs_a_summary_command_and_a_room_too() {
+    let (mut app, mut commands) = app();
+    run(&mut app, "/catchup 5");
+    assert!(app.modal.is_none());
+    assert!(app.toast.clone().unwrap().0.contains("summary_command"));
+    assert!(asked(&mut commands).is_empty());
+
+    with_command(&mut app);
+    app.rooms[0].kind = RoomKind::Invite;
+    app.toast = None;
+    run(&mut app, "/catchup 5");
+    assert!(app.modal.is_none());
+    assert!(app.toast.is_some());
+    assert!(asked(&mut commands).is_empty());
+}
+
+#[test]
+fn the_unread_text_goes_to_the_command_and_the_summary_is_shown_to_the_user_only() {
+    let (mut app, mut commands) = catching_up();
+    assert!(matches!(
+        catch_up_stage(&app),
+        CatchUpStage::Collecting { .. }
+    ));
+    // Nothing is started before the text is there.
+    assert!(app.take_summary_start().is_none());
+    let shown = flat(&screen(&mut app));
+    assert!(shown.contains("Catch up on Beta"), "{shown}");
+    assert!(shown.contains("sh"), "{shown}");
+
+    unread(&mut app, 1, 2, true);
+    let request = app
+        .take_summary_start()
+        .expect("the command is to be started");
+    assert_eq!(request.input.lines().count(), 2);
+    assert!(app.take_summary_start().is_none(), "once");
+    assert!(flat(&screen(&mut app)).contains("2 messages"));
+
+    app.on_summary(catchup::Done {
+        id: request.id,
+        outcome: Outcome::Summary("Ann has a plan.\nBob agrees.".to_owned()),
+    });
+    let shown = flat(&screen(&mut app));
+    assert!(shown.contains("Ann has a plan."), "{shown}");
+    assert!(shown.contains("Bob agrees."), "{shown}");
+    assert!(
+        shown.contains("newest 2 unread messages (there are more)"),
+        "{shown}"
+    );
+    assert!(shown.contains("Only you see this"), "{shown}");
+    // Nothing was sent to the room, or anywhere.
+    assert!(asked(&mut commands).is_empty());
+
+    app.on_event(key(KeyCode::Char('c')));
+    assert_eq!(
+        app.pending_copy.as_deref().map(String::as_str),
+        Some("Ann has a plan.\nBob agrees.")
+    );
+    app.on_event(key(KeyCode::Esc));
+    assert!(app.modal.is_none());
+}
+
+#[test]
+fn where_reading_stopped_is_not_found_nothing_is_started_until_the_user_says_so() {
+    let (mut app, mut commands) = catching_up();
+    unread_of(&mut app, 1, 3, false, false);
+    assert!(matches!(
+        catch_up_stage(&app),
+        CatchUpStage::Asking { messages: 3, .. }
+    ));
+    // The text has gone nowhere.
+    assert!(app.take_summary_start().is_none());
+    let shown = flat(&screen(&mut app));
+    assert!(shown.contains("was not found"), "{shown}");
+    assert!(
+        shown.contains("Summarise the newest 3 messages instead?"),
+        "{shown}"
+    );
+    assert!(shown.contains("Enter summarise"), "{shown}");
+
+    // Esc: it never does.
+    let (mut left, _other) = catching_up();
+    unread_of(&mut left, 1, 3, false, false);
+    left.on_event(key(KeyCode::Esc));
+    assert!(left.modal.is_none());
+    assert!(left.take_summary_start().is_none());
+
+    // Enter: the newest go to the command, and the result says what they were.
+    app.on_event(key(KeyCode::Enter));
+    let request = app.take_summary_start().expect("started now");
+    assert_eq!(request.input.lines().count(), 3);
+    // A second Enter starts nothing more.
+    app.on_event(key(KeyCode::Enter));
+    assert!(app.take_summary_start().is_none());
+    app.on_summary(catchup::Done {
+        id: request.id,
+        outcome: Outcome::Summary("Ann has a plan.".to_owned()),
+    });
+    let shown = flat(&screen(&mut app));
+    assert!(
+        shown.contains("Summary of the newest 3 messages, read or not"),
+        "{shown}"
+    );
+    assert!(!shown.contains("unread messages"), "{shown}");
+    assert!(asked(&mut commands).is_empty());
+}
+
+#[test]
+fn the_worker_is_told_how_many_of_the_newest_to_take_if_need_be() {
+    // The room counts 3 as unread.
+    let (mut app, mut commands) = app();
+    with_command(&mut app);
+    to_beta(&mut app);
+    app.perform(Action::CatchUp);
+    let sent = commands.try_recv().unwrap();
+    assert!(
+        matches!(
+            sent,
+            MatrixCmd::Collect(CollectCmd::Unread { newest: 3, .. })
+        ),
+        "{}",
+        sent.describe()
+    );
+    // Unread without a count (marked so by hand): a handful.
+    app.modal = None;
+    let other = app.cursor_room().unwrap();
+    app.rooms[other].unread = 0;
+    app.rooms[other].marked_unread = true;
+    app.perform(Action::CatchUp);
+    let sent = commands.try_recv().unwrap();
+    assert!(
+        matches!(
+            sent,
+            MatrixCmd::Collect(CollectCmd::Unread { newest: 50, .. })
+        ),
+        "{}",
+        sent.describe()
+    );
+    // More than a summary takes: no more than that.
+    app.modal = None;
+    app.rooms[other].unread = 5000;
+    app.perform(Action::CatchUp);
+    let sent = commands.try_recv().unwrap();
+    assert!(
+        matches!(
+            sent,
+            MatrixCmd::Collect(CollectCmd::Unread { newest: 300, .. })
+        ),
+        "{}",
+        sent.describe()
+    );
+}
+
+#[test]
+fn a_summary_of_all_that_is_unread_says_so() {
+    let (mut app, _commands) = catching_up();
+    unread(&mut app, 1, 2, false);
+    let request = app.take_summary_start().unwrap();
+    // The collection was request 1; the command is counted when it starts.
+    assert_eq!(request.id, 2);
+    app.on_summary(catchup::Done {
+        id: request.id,
+        outcome: Outcome::Summary("Ann has a plan.".to_owned()),
+    });
+    let shown = flat(&screen(&mut app));
+    assert!(
+        shown.contains("Summary of 2 unread messages, by sh."),
+        "{shown}"
+    );
+}
+
+#[test]
+fn closing_the_popup_stops_the_command_and_its_answer_is_dropped() {
+    let (mut app, mut commands) = catching_up();
+    unread(&mut app, 1, 1, false);
+    let mut request = app.take_summary_start().unwrap();
+    assert!(request.stop.try_recv().is_err(), "still wanted");
+    app.on_event(key(KeyCode::Esc));
+    assert!(app.modal.is_none());
+    // Its end of the channel is closed: the task kills the command.
+    assert_eq!(
+        request.stop.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    );
+    app.on_summary(catchup::Done {
+        id: request.id,
+        outcome: Outcome::Summary("late".to_owned()),
+    });
+    assert!(app.modal.is_none());
+    assert!(asked(&mut commands).is_empty());
+}
+
+#[test]
+fn a_command_whose_popup_made_way_is_stopped_too() {
+    let (mut app, _commands) = catching_up();
+    unread(&mut app, 1, 1, false);
+    let mut request = app.take_summary_start().unwrap();
+    // Another popup takes the place.
+    app.modal = None;
+    app.perform(Action::OpenSettings);
+    assert!(app.take_summary_start().is_none());
+    assert_eq!(
+        request.stop.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    );
+}
+
+#[test]
+fn giving_up_while_the_messages_load_cancels_the_collection() {
+    let (mut app, mut commands) = catching_up();
+    app.on_event(key(KeyCode::Esc));
+    assert_eq!(asked(&mut commands), ["Collect(Cancel)"]);
+    unread(&mut app, 1, 1, false);
+    assert!(app.take_summary_start().is_none());
+}
+
+#[test]
+fn nothing_unread_a_failed_load_and_a_failed_command_say_so() {
+    let (mut app, _commands) = catching_up();
+    unread(&mut app, 1, 0, false);
+    assert!(*catch_up_stage(&app) == CatchUpStage::Nothing);
+    assert!(app.take_summary_start().is_none());
+    assert!(flat(&screen(&mut app)).contains("Nothing is unread"));
+
+    let (mut app, _commands) = catching_up();
+    app.on_matrix(crate::matrix::MatrixEvent::Collect(CollectEvent::Unread {
+        request: 1,
+        result: Err("the account is not in this room".into()),
+    }));
+    assert!(flat(&screen(&mut app)).contains("not in this room"));
+    assert!(app.take_summary_start().is_none());
+
+    let (mut app, _commands) = catching_up();
+    unread(&mut app, 1, 1, false);
+    let request = app.take_summary_start().unwrap();
+    app.on_summary(catchup::Done {
+        id: request.id,
+        outcome: Outcome::Failed(catchup::Failure::TimedOut),
+    });
+    assert!(flat(&screen(&mut app)).contains("took too long"));
+}
+
+#[test]
+fn a_long_summary_scrolls() {
+    let (mut app, _commands) = catching_up();
+    unread(&mut app, 1, 1, false);
+    let request = app.take_summary_start().unwrap();
+    let summary: Vec<String> = (1..=60).map(|n| format!("point {n}")).collect();
+    app.on_summary(catchup::Done {
+        id: request.id,
+        outcome: Outcome::Summary(summary.join("\n")),
+    });
+    let shown = screen(&mut app);
+    assert!(
+        shown.contains("point 1") && !shown.contains("point 60"),
+        "{shown}"
+    );
+    app.on_event(key(KeyCode::End));
+    let shown = screen(&mut app);
+    assert!(
+        shown.contains("point 60") && !shown.contains("point 1 "),
+        "{shown}"
+    );
+    app.on_event(key(KeyCode::Home));
+    app.on_event(key(KeyCode::PageDown));
+    assert!(!screen(&mut app).contains("point 1 "));
+}
+
+#[test]
+fn the_open_room_is_caught_up_on_from_its_new_line() {
+    let (mut app, mut commands) = app();
+    with_command(&mut app);
+    // As after opening an unread room: the line stands above this message.
+    app.set_unread_line_for_test("$first-unread:example.org");
+    app.perform(Action::CatchUp);
+    assert_eq!(
+        asked(&mut commands),
+        ["Collect(Unread(request 1, !a:example.org, from: true))"]
+    );
+}
+
+#[test]
+fn the_setting_is_kept_and_says_what_it_found() {
+    let (mut app, _commands) = app();
+    assert_eq!(app.summary_setting_text(), "not set");
+    app.set_summary_command("  /bin/sh -c cat ");
+    assert_eq!(app.collect.summary_setting(), "/bin/sh -c cat");
+    assert_eq!(app.summary_setting_text(), "/bin/sh -c cat");
+    assert!(app.toast.clone().unwrap().0.contains("to sh"));
+    assert!(app.toast.clone().unwrap().0.contains("(/catchup N)"));
+    app.set_summary_command("no-such-summary-program-anywhere");
+    assert!(app.summary_setting_text().ends_with("(not found)"));
+    app.set_summary_command("");
+    assert_eq!(app.summary_setting_text(), "not set");
+    assert!(app.toast.clone().unwrap().0.contains("off"));
+}
+
+#[test]
+fn the_debug_output_of_the_popups_and_the_state_holds_nothing_private() {
+    let (mut app, _commands) = catching_up();
+    app.collect.summary_setting = "/home/alice/bin/summarise --key=hunter2".to_owned();
+    app.collect.command = Ok(catchup::Command::for_test(
+        "/home/alice/bin/summarise".into(),
+        vec!["--key=hunter2".to_owned()],
+    ));
+    unread(&mut app, 1, 1, false);
+    let mut shown = vec![format!("{app:?}")];
+    let request = app.take_summary_start();
+    if let Some(request) = &request {
+        shown.push(format!("{request:?}"));
+        app.on_summary(catchup::Done {
+            id: request.id,
+            outcome: Outcome::Summary("the hushed summary".to_owned()),
+        });
+    }
+    shown.push(format!("{app:?}"));
+    app.modal = None;
+    app.focus = Pane::Timeline;
+    app.perform(Action::ArchiveRoom);
+    shown.push(format!("{app:?}"));
+    let all = shown.join("\n");
+    assert!(
+        all.contains("Collect(CatchUp(") && all.contains("Collect(Archive("),
+        "{all}"
+    );
+    for private in [
+        "alice",
+        "hunter2",
+        "hushed",
+        "secret plan",
+        "Beta",
+        "Alpha",
+        "never-written",
+        "example.org",
+    ] {
+        assert!(!all.contains(private), "{private} in {all}");
+    }
+}
