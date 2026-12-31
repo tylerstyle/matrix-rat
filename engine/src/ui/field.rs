@@ -29,6 +29,8 @@ pub(super) struct Field<'a> {
     masked: bool,
     waiting: bool,
     picker: bool,
+    /// Stands before what is typed.
+    mark: &'a str,
     hint: &'a str,
 }
 
@@ -42,6 +44,7 @@ impl<'a> Field<'a> {
             masked: false,
             waiting: false,
             picker: false,
+            mark: "",
             hint: "",
         }
     }
@@ -68,6 +71,11 @@ impl<'a> Field<'a> {
         Self { picker, ..self }
     }
 
+    /// What belongs before that which is typed, and is not typed: the `#` of an address.
+    pub(super) fn mark(self, mark: &'a str) -> Self {
+        Self { mark, ..self }
+    }
+
     /// What stands in it while it is empty and has not the focus.
     pub(super) fn hint(self, hint: &'a str) -> Self {
         Self { hint, ..self }
@@ -91,7 +99,8 @@ pub(super) fn form_field(
         return;
     }
     let focused = field.has_focus();
-    let room = usize::from(row.width).saturating_sub(FIELD_LABEL + 1);
+    let before = FIELD_LABEL + width(field.mark);
+    let room = usize::from(row.width).saturating_sub(before + 1);
     let view = field.value.view(room, field.masked);
     let hint = match field.value.is_empty() && !focused {
         true => truncate(field.hint, room),
@@ -105,6 +114,7 @@ pub(super) fn form_field(
     });
     let line = Line::from(vec![
         Span::styled(format!("{:<FIELD_LABEL$}", field.label), label),
+        Span::raw(field.mark),
         Span::raw(view.text),
         Span::styled(hint, theme.style(Role::Placeholder)),
         Span::styled(underline, theme.style(Role::Border)),
@@ -117,12 +127,12 @@ pub(super) fn form_field(
         hits.add(row, HitId::Input(field.target));
         return;
     }
-    let beside = (FIELD_LABEL as u16).min(row.width);
+    let beside = (before as u16).min(row.width);
     let value = Rect::new(row.x + beside, row.y, row.width - beside, 1);
     hits.add(row, HitId::InputLabel(field.target));
     hits.add(value, HitId::Input(field.target));
     if focused {
-        let column = (FIELD_LABEL + view.cursor_col).min(usize::from(row.width) - 1);
+        let column = (before + view.cursor_col).min(usize::from(row.width) - 1);
         frame.set_cursor_position(Position::new(row.x + column as u16, row.y));
     }
 }
