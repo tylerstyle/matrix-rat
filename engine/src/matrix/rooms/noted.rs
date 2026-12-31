@@ -195,7 +195,7 @@ impl Noted {
 }
 
 async fn watch(client: Client, went: Went, mut told: UnboundedReceiver<Told>) {
-    let mut watched: Vec<Box<Watched>> = Vec::new();
+    let mut watched: Vec<Watched> = Vec::new();
     let mut pause = SOON;
     loop {
         let news = tokio::select! {
@@ -230,19 +230,19 @@ async fn watch(client: Client, went: Went, mut told: UnboundedReceiver<Told>) {
     }
 }
 
-fn hears(watched: &mut Vec<Box<Watched>>, news: Told, went: &Went) {
+fn hears(watched: &mut Vec<Watched>, news: Told, went: &Went) {
     match news {
         Told::Watch(one) => {
             // (The app may ask twice for the same one.)
             watched.retain(|other| other.send.is_none() || other.send != one.send);
-            watched.push(one);
+            watched.push(*one);
         }
         Told::Over(message) => watched.retain(|one| !one.is_of(&message, went)),
     }
 }
 
 /// Tells what became of `one`. Gives it back while that is not known.
-fn tell(one: Box<Watched>) -> Option<Box<Watched>> {
+fn tell(one: Watched) -> Option<Watched> {
     match one.became {
         None => return Some(one),
         Some(Became::Queued) => match one.send {
