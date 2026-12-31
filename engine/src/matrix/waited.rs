@@ -145,10 +145,12 @@ impl std::fmt::Debug for Waited {
     }
 }
 
-/// How much waited that did not come back.
+/// How much waited that did not come back: what an old store has of it, and what the app had as the
+/// session ended ([`super::MatrixCmd::KeepDrafts`]).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Unsent {
+    pub voice: usize,
     pub files: usize,
     pub changes: usize,
     pub deletions: usize,
@@ -182,8 +184,9 @@ impl Unsent {
         *count = count.saturating_add(1);
     }
 
-    fn add(&mut self, other: &Self) {
+    pub(crate) fn add(&mut self, other: &Self) {
         for (count, more) in [
+            (&mut self.voice, other.voice),
             (&mut self.files, other.files),
             (&mut self.changes, other.changes),
             (&mut self.deletions, other.deletions),
@@ -631,6 +634,31 @@ pub(super) fn fenced(fence: &AtomicBool) -> bool {
     fence.load(Ordering::SeqCst) || super::is_browser_write_fenced_any()
 }
 
+/// The session whose `store` this is has ended, and so much of what the app had is `unsent`: the
+/// next one tells it with what waited in the queue. Whether that is noted now.
+pub(super) async fn note_unsent(
+    store: &DynStateStore,
+    unsent: &Unsent,
+    fenced: impl Fn() -> bool,
+) -> Result<bool> {
+    if unsent.is_empty() {
+        return Ok(false);
+    }
+    let mut note = read_note(store).await?;
+    note.untold.get_or_insert_default().unsent.add(unsent);
+    if fenced() {
+        return Ok(false);
+    }
+    write_note(store, &note).await?;
+    Ok(true)
+}
+
+#[cfg(test)]
+pub(super) async fn unsent_in(store: &DynStateStore) -> Unsent {
+    let note = read_note(store).await.unwrap();
+    note.untold.unwrap_or_default().unsent
+}
+
 /// The app has said it: no start says it again. Which stores were taken stays in the note.
 pub(super) async fn told(client: &Client, fence: &AtomicBool) {
     let store = client.state_store();
@@ -646,9 +674,27 @@ pub(super) async fn told(client: &Client, fence: &AtomicBool) {
     }
 }
 
-/// Tells the app what waited, once the first answer of the server is in. The room list may
-/// still be coming then: of a room that is not in it, the server is asked.
-pub(super) async fn tell(client: Client, untold: Untold, events: MatrixEventTx) {
+/// Once the first answer of the server is in: tells the app what waited, by one of `tasks`, or that
+/// nothing did.
+pub(super) fn tell_in(
+    tasks: &mut rt::JoinSet<()>,
+    client: &Client,
+    untold: Option<Untold>,
+    events: &MatrixEventTx,
+) {
+    match untold {
+        Some(untold) => {
+            tasks.spawn(tell(client.clone(), untold, events.clone()));
+        }
+        None => {
+            let _ = events.send(MatrixEvent::NothingWaited);
+        }
+    }
+}
+
+/// Tells the app what waited. The room list may still be coming: of a room that is not in it, the
+/// server is asked.
+async fn tell(client: Client, untold: Untold, events: MatrixEventTx) {
     let joined = |room: &str| {
         left::known_room(&client, room).is_ok_and(|room| room.state() == RoomState::Joined)
     };
@@ -1046,6 +1092,9 @@ async fn read(store: &Arc<DynStateStore>, ask: Option<Ask<'_>>, until: Instant) 
             one.goes_into(room.as_str(), &mut found);
         }
     }
+    // (Of the browser: no start of this session tells them any more.)
+    let uploads = super::big_upload::notes::left::left_in(store).await?;
+    found.unsent.files = found.unsent.files.saturating_add(uploads);
     let note = read_note(store).await?;
     match ask {
         Some(ask) => {

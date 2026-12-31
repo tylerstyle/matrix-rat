@@ -1,13 +1,15 @@
-//! Poll creation/editing form and voting chooser popups.
+//! Poll creation/editing form and voting chooser popups. Their answers are a list that scrolls,
+//! so they lay themselves out.
 
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use super::field::{FIELD_LABEL, Field, form_field};
 use super::hit::{HitId, InputTarget};
-use super::modal::{FIELD_LABEL, button, centered, field, popup, row};
+use super::modal::{button, centered, popup, row};
 use crate::app::App;
 use crate::modal::{
     MAX_POLL_ANSWERS, MIN_POLL_ANSWERS, PollFormPopup, PollFormSlot, PollVotePopup,
@@ -73,7 +75,6 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
             row(inner, 0),
         );
     }
-    let mut cursor: Option<Position> = None;
     let can_remove = form.answers.len() > MIN_POLL_ANSWERS;
 
     for row_idx in 0..body_h {
@@ -90,22 +91,9 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
         match slot {
             PollFormSlot::Question => {
                 app.hits.add(r, HitId::PollFormSlot(slot_idx));
-                let (pos, input_rect) = field(
-                    frame,
-                    theme,
-                    r,
-                    "Question",
-                    &mut form.question,
-                    false,
-                    focused,
-                );
-                app.hits
-                    .add(r, HitId::InputLabel(InputTarget::PollQuestion));
-                app.hits
-                    .add(input_rect, HitId::Input(InputTarget::PollQuestion));
-                if pos.is_some() {
-                    cursor = pos;
-                }
+                let question =
+                    Field::new("Question", &mut form.question, InputTarget::PollQuestion);
+                form_field(frame, &mut app.hits, theme, r, question.focused(focused));
             }
             PollFormSlot::Answer(i) => {
                 let label = format!("Answer {}", i + 1);
@@ -117,15 +105,14 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
                 let field_rect = Rect::new(r.x, r.y, field_w, 1);
                 app.hits.add(field_rect, HitId::PollFormSlot(slot_idx));
                 if let Some(edit) = form.answers.get_mut(i) {
-                    let (pos, input_rect) =
-                        field(frame, theme, field_rect, &label, edit, false, focused);
-                    app.hits
-                        .add(field_rect, HitId::InputLabel(InputTarget::PollAnswer(i)));
-                    app.hits
-                        .add(input_rect, HitId::Input(InputTarget::PollAnswer(i)));
-                    if pos.is_some() {
-                        cursor = pos;
-                    }
+                    let answer = Field::new(&label, edit, InputTarget::PollAnswer(i));
+                    form_field(
+                        frame,
+                        &mut app.hits,
+                        theme,
+                        field_rect,
+                        answer.focused(focused),
+                    );
                 }
                 if can_remove && r.width > field_w + 3 {
                     let rm_rect = Rect::new(r.x + field_w + 1, r.y, 3, 1);
@@ -318,10 +305,6 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
             )),
             note_rect,
         );
-    }
-
-    if let Some(pos) = cursor {
-        frame.set_cursor_position(pos);
     }
 }
 

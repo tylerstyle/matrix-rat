@@ -2884,15 +2884,6 @@ fn is_allowed_parent_child_hit(
     }
     match (parent, child) {
         (HitId::InputLabel(t1), HitId::Input(t2)) => t1 == t2,
-        (HitId::Field(n), HitId::Input(InputTarget::Login(m))) => n == m && n <= 2,
-        (
-            HitId::Field(0),
-            HitId::Input(
-                InputTarget::ReasonConfirm
-                | InputTarget::ReportReason
-                | InputTarget::VerifyPassword,
-            ),
-        ) => true,
         (
             HitId::Do(Action::Manage(Click::Slot(n))),
             HitId::InputLabel(InputTarget::NewField(m)),

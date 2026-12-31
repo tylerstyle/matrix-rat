@@ -106,6 +106,7 @@ impl App {
                 self.composer.set_selection(None);
                 let untold = self.qr_login_to_tell();
                 let last = self.stash_for_session_reset(false);
+                self.count_what_ends();
                 self.tell_last_drafts(last);
                 self.offline_drafts.a_new_store_comes();
                 self.reset_session();
@@ -128,6 +129,7 @@ impl App {
                 self.composer.set_selection(None);
                 let untold = self.qr_login_to_tell();
                 self.stash_for_session_reset(true);
+                self.count_what_ends();
                 self.reset_session();
                 let mut form = LoginForm::blocked(hold, reason)
                     .browser_login(self.browser_login)
@@ -145,17 +147,20 @@ impl App {
                 let shown_key = self.take_shown_recovery_key();
                 let room_open = self.open_room_id().is_some();
                 let last = self.stash_for_session_reset(true);
+                self.count_what_ends();
                 self.tell_last_drafts(last);
                 self.reset_session();
                 self.first_room.login_again_asked(room_open);
                 self.devices.pending_key = shown_key;
                 self.note_whose_login_ended(&target.user_id);
+                self.count_saved_at_login(&target.user_id);
                 let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
             }
             MatrixEvent::LoggedOut => {
                 self.composer.set_selection(None);
                 self.caught_up = false;
+                self.forget_what_ended();
                 self.forget_what_the_account_kept();
                 // The SDK holds the stores open until the page goes: the next start
                 // deletes them.
@@ -183,7 +188,16 @@ impl App {
             }
             MatrixEvent::EarlierStores(count) => self.earlier_stores = count,
             MatrixEvent::DraftsCameBack { places, note } => self.on_drafts_came_back(places, note),
-            MatrixEvent::DraftsKept { user_id, places } => self.on_drafts_kept(&user_id, places),
+            MatrixEvent::DraftsKept {
+                user_id,
+                places,
+                noted,
+            } => {
+                if noted {
+                    self.ended.take(&user_id);
+                }
+                self.on_drafts_kept(&user_id, places);
+            }
             MatrixEvent::Queued {
                 request,
                 queued,
@@ -324,6 +338,7 @@ impl App {
             }
             MatrixEvent::CaughtUp => {
                 self.caught_up = true;
+                self.ended.caught_up();
                 self.unread.caught_up();
                 self.follow_first_room();
             }
@@ -642,9 +657,15 @@ impl App {
             }
             MatrixEvent::FilesSent(send) => self.on_files_sent(send),
             MatrixEvent::FilesPartlySent { send, from, reason } => {
-                self.on_files_partly_sent(send, from, &reason);
+                self.send_is_cut(send, from, |app| {
+                    app.on_files_partly_sent(send, from, &reason);
+                });
             }
-            MatrixEvent::FilesUnsure { send, from } => self.on_files_unsure(send, from),
+            // (They all come back into the message box.)
+            MatrixEvent::FilesUnsure { send, from: 0 } => self.on_files_unsure(send, 0),
+            MatrixEvent::FilesUnsure { send, from } => {
+                self.send_is_cut(send, from, |app| app.on_files_unsure(send, from));
+            }
             MatrixEvent::TextQueued(send) => self.draft_queued(drafts::Hand::Text(send)),
             // While the worker crashes, the crash's rescue gives it back with the others.
             MatrixEvent::TextNotSent { .. } if self.worker_crashing => {}
@@ -671,6 +692,7 @@ impl App {
                 self.on_big_uploads_interrupted(uploads, more);
             }
             MatrixEvent::Waited(waited) => self.on_waited(waited),
+            MatrixEvent::NothingWaited => self.tell_what_ended(),
             MatrixEvent::RoomMembers {
                 room_id,
                 members,

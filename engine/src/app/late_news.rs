@@ -411,6 +411,7 @@ fn by_hand(generation: u64) -> Vec<MatrixEvent> {
             rooms: vec![(a(), 1)],
             ..Default::default()
         }),
+        MatrixEvent::NothingWaited,
         MatrixEvent::RoomMembers {
             room_id: a(),
             members: vec![crate::complete::Member {
@@ -1018,6 +1019,7 @@ fn what_a_login_needs_is_heard_after_a_session_has_ended() {
             MatrixEvent::DraftsKept {
                 user_id: "@me:example.org".into(),
                 places: vec![("!a".into(), None)],
+                noted: true,
             },
             |app| app.drafts_here(Some("@me:example.org")).is_empty(),
         ),

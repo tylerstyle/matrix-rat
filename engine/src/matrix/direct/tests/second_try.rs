@@ -13,7 +13,7 @@ use super::stage::*;
 use crate::action::Action;
 use crate::app::App;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crate::matrix::verify::tests::wait_for;
+use crate::matrix::testing::wait_for;
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixEventRx};
 use crate::menu::Run;
 use crate::modal::Modal;

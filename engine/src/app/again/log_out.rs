@@ -493,21 +493,23 @@ fn log_out_stays_in_sight_with_its_question_when_the_window_gets_low() {
 }
 
 /// What a logout loses: messages that wait to be sent, two files and a voice message in the
-/// message box, drafts, the keys without a backup, and the stores of earlier logins.
+/// message box, drafts, saved messages, the keys without a backup, and the stores of earlier logins.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Loses {
     unsent: Queued,
     in_the_box: bool,
     drafts: usize,
+    saved: usize,
     keys: bool,
     stores: usize,
 }
 
-pub(super) const LOSES: [Loses; 13] = {
+pub(super) const LOSES: [Loses; 15] = {
     let nothing = Loses {
         unsent: Queued::Nothing,
         in_the_box: false,
         drafts: 0,
+        saved: 0,
         keys: false,
         stores: 0,
     };
@@ -557,6 +559,7 @@ pub(super) const LOSES: [Loses; 13] = {
             unsent: Queued::Something(12),
             in_the_box: false,
             drafts: 12,
+            saved: 0,
             keys: true,
             stores: 2,
         },
@@ -564,6 +567,7 @@ pub(super) const LOSES: [Loses; 13] = {
             unsent: Queued::Unknown,
             in_the_box: false,
             drafts: 2,
+            saved: 0,
             keys: true,
             stores: 2,
         },
@@ -575,8 +579,21 @@ pub(super) const LOSES: [Loses; 13] = {
             unsent: Queued::Something(12),
             in_the_box: true,
             drafts: 12,
+            saved: 0,
             keys: true,
             stores: 2,
+        },
+        Loses {
+            saved: 12,
+            ..nothing
+        },
+        Loses {
+            unsent: Queued::Unknown,
+            in_the_box: true,
+            drafts: 12,
+            saved: 123,
+            keys: true,
+            stores: 12,
         },
     ]
 };
@@ -592,6 +609,22 @@ fn fills_the_box(app: &mut App) {
     app.attach.pending.insert(scope.clone(), vec![file; 2]);
     let voice = VoiceNote::from_bytes(b"OggS".to_vec(), Duration::from_secs(3), vec![1]);
     app.attach.add_voice(scope, voice, 4);
+}
+
+/// So many messages are saved, and no others.
+fn saves(app: &mut App, count: usize) {
+    app.bookmarks.store = crate::saved::SavedStore::default();
+    for n in 0..count {
+        let item = crate::saved::SavedItem {
+            room_id: "!saved:example.org".to_owned(),
+            event_id: format!("$saved{n}"),
+            thread: None,
+            saved_at: 1_700_000_000,
+            remind_at: None,
+            done: false,
+        };
+        assert!(app.bookmarks.store.add(item).is_ok());
+    }
 }
 
 /// The settings at `setting` in a window of this size, for an account that has all that to lose.
@@ -611,6 +644,7 @@ pub(super) fn with_losses(size: (u16, u16), bar: bool, setting: Setting, loses: 
     if loses.in_the_box {
         fills_the_box(&mut screen.app);
     }
+    saves(&mut screen.app, loses.saved);
     screen.app.on_matrix(MatrixEvent::Security(Security {
         backup: match loses.keys {
             true => BackupStatus::Inactive,
@@ -781,14 +815,17 @@ fn log_out_can_be_answered_over_a_phones_keyboard_whatever_is_lost() {
                 .into_iter()
                 .flat_map(|unsent| [(unsent, false), (unsent, true)])
                 {
-                    let loses = Loses {
-                        unsent,
-                        in_the_box,
-                        drafts,
-                        keys,
-                        stores,
-                    };
-                    asks_and_logs_out(size, true, loses, tapped);
+                    for saved in [0, 12] {
+                        let loses = Loses {
+                            unsent,
+                            in_the_box,
+                            drafts,
+                            saved,
+                            keys,
+                            stores,
+                        };
+                        asks_and_logs_out(size, true, loses, tapped);
+                    }
                 }
             }
         }
@@ -803,10 +840,11 @@ fn log_out_can_be_answered_in_three_rows_where_one_thing_is_lost() {
         unsent: Queued::Nothing,
         in_the_box: false,
         drafts: 0,
+        saved: 0,
         keys: false,
         stores: 0,
     };
-    let one_thing = [0, 1, 2, 5, 6, 8].map(|at| LOSES[at]);
+    let one_thing = [0, 1, 2, 5, 6, 8, 13].map(|at| LOSES[at]);
     for loses in [nothing].into_iter().chain(one_thing) {
         for width in [34, 36, 38, 40, 41] {
             for height in [8, 11, 13, 14, 15] {
@@ -825,6 +863,7 @@ fn what_a_logout_loses_is_said_in_few_words_too() {
             unsent,
             in_the_box,
             drafts,
+            saved: 0,
             keys,
             stores,
         };

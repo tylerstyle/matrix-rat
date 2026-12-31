@@ -26,6 +26,7 @@ impl App {
         self.older_retry_tick(crate::time::Instant::now());
         self.verify_tick();
         self.tell_later_tick();
+        self.ended_tick();
         self.waited_tick();
         self.queued_tick();
         self.made_chat_tick();

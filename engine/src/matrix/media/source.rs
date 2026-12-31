@@ -1,6 +1,11 @@
 //! A file by its `mxc://` address, wherever it is: in the SDK's store, or on the homeserver at
 //! the address that wants our access token or at the older one. What comes from the server is
 //! decrypted, and small ones are kept in the store, encrypted ones under a name of our own.
+//!
+//! A server can answer with success and with nothing: for a preview that another client asked for
+//! a moment before and that is only being made, say. That is a failed download of anything that has
+//! content ([`Wanted`]), and an empty file is never kept, nor taken from the store. A picture that
+//! came and is damaged is not kept either ([`drawn`]): the next time it is asked for on the server.
 
 use std::time::Duration;
 
@@ -17,6 +22,7 @@ use super::decrypt::decrypt_media;
 use super::http::{Refused, Thumb, bounded_get_idle, media_url, open_get};
 use super::{IDLE, pieces};
 use crate::files::{Content, HeldDownload};
+use crate::images;
 use crate::matrix::media::pieces::Checked;
 
 /// Server name `matrix-sdk`'s send queue uses for locally cached media before upload
@@ -85,7 +91,47 @@ fn verified_media_cache_request(
     })
 }
 
-/// Fetches a file (or, for an unencrypted one, a thumbnail of `thumbnail` pixels) of
+/// What is asked for, by which one knows whether it can be empty; with the size that its sender
+/// says it has, if he does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::matrix) enum Wanted {
+    /// A picture or a preview of one: it has content, whatever its sender says.
+    Picture(Option<u64>),
+    /// Any file: it has content if its sender says that it has more than 0 bytes.
+    File(Option<u64>),
+}
+
+impl Wanted {
+    pub(super) fn declared(self) -> Option<u64> {
+        let (Self::Picture(declared) | Self::File(declared)) = self;
+        declared
+    }
+
+    /// The same, for a download that reserves no more than `most` for what its sender says.
+    pub(super) fn reserving(self, most: u64) -> Self {
+        let less = |declared: Option<u64>| declared.map(|size| size.min(most));
+        match self {
+            Self::Picture(declared) => Self::Picture(less(declared)),
+            Self::File(declared) => Self::File(less(declared)),
+        }
+    }
+
+    /// Refuses a download of `source` that brought nothing (`size` bytes) where there is
+    /// something. Of an encrypted file the check sum says whether all of it came.
+    pub(super) fn came(self, source: &MediaSource, size: u64) -> Result<(), Refused> {
+        let has_content = match self {
+            Self::Picture(_) => true,
+            Self::File(declared) => declared.is_some_and(|declared| declared > 0),
+        };
+        if size == 0 && has_content && matches!(source, MediaSource::Plain(_)) {
+            tracing::debug!("a media download brought nothing");
+            return Err(Refused::Failed);
+        }
+        Ok(())
+    }
+}
+
+/// Fetches a picture (or, of an unencrypted one, a thumbnail of `thumbnail` pixels) of
 /// at most `limit` bytes. The SDK's own download reads a body of any size into memory
 /// and into its cache before we get to see it, so the transfer is done here; only
 /// what passed the limit is put into the SDK's cache afterwards.
@@ -95,7 +141,15 @@ pub(super) async fn get(
     thumbnail: Option<Thumb>,
     limit: u64,
 ) -> Result<Vec<u8>, Refused> {
-    get_with_cache_hint(client, source, thumbnail, limit, None, true).await
+    get_with_cache_hint(
+        client,
+        source,
+        thumbnail,
+        limit,
+        Wanted::Picture(None),
+        true,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -106,11 +160,19 @@ async fn get_with_cache(
     limit: u64,
     cache: bool,
 ) -> Result<Vec<u8>, Refused> {
-    get_with_cache_hint(client, source, thumbnail, limit, None, cache).await
+    get_with_cache_hint(
+        client,
+        source,
+        thumbnail,
+        limit,
+        Wanted::Picture(None),
+        cache,
+    )
+    .await
 }
 
-/// Like [`get`], letting callers pass an optional declared-size hint (for pre-reservation
-/// when `Content-Length` is missing) and opt out of cloning downloaded bytes into the SDK
+/// Like [`get`], letting callers say what is `wanted` (its declared size is reserved when
+/// `Content-Length` is missing) and opt out of cloning downloaded bytes into the SDK
 /// media store (used for large browser videos/saves/forwards; existing store entries such
 /// as local send-queue echoes are still read first).
 pub(super) async fn get_with_cache_hint(
@@ -118,10 +180,10 @@ pub(super) async fn get_with_cache_hint(
     source: &MediaSource,
     thumbnail: Option<Thumb>,
     limit: u64,
-    size_hint: Option<u64>,
+    wanted: Wanted,
     cache: bool,
 ) -> Result<Vec<u8>, Refused> {
-    get_within(client, source, thumbnail, limit, size_hint, cache, IDLE).await
+    get_within(client, source, thumbnail, limit, wanted, cache, IDLE).await
 }
 
 /// The `mxc://` address of `source`.
@@ -154,8 +216,43 @@ where
     Err(Refused::Failed)
 }
 
+/// The name by which the SDK's store has `source`, or a thumbnail of it.
+///
+/// The SDK media store keys raw entries only by `(mxc_uri, MediaFormat)`. Remote
+/// encrypted sources use a synthetic key bound to `(url, ciphertext_sha256, key, iv)`
+/// populated only after decryption and SHA-256 verification succeed; local send-queue
+/// echoes exist only in the store under their `send-queue.localhost` URI.
+fn name_in_store(source: &MediaSource, thumbnail: Option<Thumb>) -> Option<MediaRequestParameters> {
+    if is_local_send_queue_uri(address(source)) {
+        return Some(MediaRequestParameters {
+            source: source.clone(),
+            format: MediaFormat::File,
+        });
+    }
+    match source {
+        MediaSource::Plain(_) => Some(MediaRequestParameters {
+            source: source.clone(),
+            format: match thumbnail {
+                Some(thumb) => MediaFormat::Thumbnail(MediaThumbnailSettings::with_method(
+                    if thumb.crop {
+                        Method::Crop
+                    } else {
+                        Method::Scale
+                    },
+                    UInt::from(thumb.width),
+                    UInt::from(thumb.height),
+                )),
+                None => MediaFormat::File,
+            },
+        }),
+        MediaSource::Encrypted(file) => verified_media_cache_request(file),
+    }
+}
+
 /// What the SDK's store has of `source` (of at most `limit` bytes), if anything, and the
 /// name it is kept there by. Refused where it is not to be asked for on the server either.
+/// An empty entry of an unencrypted file on the server is none: the download that follows
+/// says whether the file is empty, and puts what it has in its place.
 pub(super) async fn from_store(
     client: &Client,
     source: &MediaSource,
@@ -167,38 +264,11 @@ pub(super) async fn from_store(
         return Err(Refused::Failed);
     }
     let local = is_local_send_queue_uri(uri);
-    // The SDK media store keys raw entries only by `(mxc_uri, MediaFormat)`. Remote
-    // encrypted sources use a synthetic key bound to `(url, ciphertext_sha256, key, iv)`
-    // populated only after decryption and SHA-256 verification succeed; local send-queue
-    // echoes exist only in the store under their `send-queue.localhost` URI.
-    let cache_request = if local {
-        Some(MediaRequestParameters {
-            source: source.clone(),
-            format: MediaFormat::File,
-        })
-    } else {
-        match source {
-            MediaSource::Plain(_) => Some(MediaRequestParameters {
-                source: source.clone(),
-                format: match thumbnail {
-                    Some(thumb) => MediaFormat::Thumbnail(MediaThumbnailSettings::with_method(
-                        if thumb.crop {
-                            Method::Crop
-                        } else {
-                            Method::Scale
-                        },
-                        UInt::from(thumb.width),
-                        UInt::from(thumb.height),
-                    )),
-                    None => MediaFormat::File,
-                },
-            }),
-            MediaSource::Encrypted(file) => verified_media_cache_request(file),
-        }
-    };
+    let cache_request = name_in_store(source, thumbnail);
     if let Some(request) = &cache_request
         && let Ok(store) = client.media_store().lock().await
         && let Ok(Some(bytes)) = store.get_media_content(request).await
+        && (local || matches!(source, MediaSource::Encrypted(_)) || !bytes.is_empty())
     {
         return if bytes.len() as u64 > limit {
             Err(Refused::TooLarge(Some(bytes.len() as u64)))
@@ -214,13 +284,34 @@ pub(super) async fn from_store(
     Ok((None, cache_request))
 }
 
+/// Hands on what was `made` of a picture: of `source`, or a thumbnail of it. If its file is
+/// damaged, the SDK's store does not keep it: the server's may be whole, and is asked for the next
+/// time, not what lies here. An encrypted file stays, since its check sum fitted, and so does one
+/// that is still to be sent, which is nowhere else.
+pub(super) async fn drawn<T>(
+    client: &Client,
+    source: &MediaSource,
+    thumbnail: Option<Thumb>,
+    made: Result<T, String>,
+) -> Result<T, String> {
+    let damaged = made.as_ref().is_err_and(|why| why == images::DAMAGED);
+    if damaged
+        && matches!(source, MediaSource::Plain(uri) if !is_local_send_queue_uri(uri))
+        && let Some(request) = name_in_store(source, thumbnail)
+        && let Ok(store) = client.media_store().lock().await
+    {
+        let _ = store.remove_media_content(&request).await;
+    }
+    made
+}
+
 /// [`get_with_cache_hint`], given up after `idle` without progress.
 pub(super) async fn get_within(
     client: &Client,
     source: &MediaSource,
     thumbnail: Option<Thumb>,
     limit: u64,
-    size_hint: Option<u64>,
+    wanted: Wanted,
     cache: bool,
     idle: Duration,
 ) -> Result<Vec<u8>, Refused> {
@@ -228,9 +319,11 @@ pub(super) async fn get_within(
     if let Some(bytes) = kept {
         return Ok(bytes);
     }
+    let hint = wanted.declared();
     let download =
-        |url, authenticated| bounded_get_idle(client, url, authenticated, limit, size_hint, idle);
+        |url, authenticated| bounded_get_idle(client, url, authenticated, limit, hint, idle);
     let bytes = at_either_address(client, address(source), thumbnail, download).await?;
+    wanted.came(source, bytes.len() as u64)?;
     let bytes = match source {
         MediaSource::Plain(_) => bytes,
         // As large as the encrypted file; the hash is checked at the end.
@@ -240,6 +333,7 @@ pub(super) async fn get_within(
         }
     };
     if cache
+        && !bytes.is_empty()
         && cacheable(bytes.len())
         && let Some(request) = &cache_request
         && let Ok(store) = client.media_store().lock().await
@@ -289,11 +383,12 @@ impl From<Downloaded> for Content {
 /// [`get`] does, but not into the app's memory: it goes through it in pieces, which wait
 /// outside until all came and the check sum of an encrypted one fitted
 /// ([`pieces::pass`]). What the SDK's store has is taken from there; nothing is added to
-/// it. Given up after `idle` without progress. `first`: how many of its first bytes the
-/// caller goes by.
+/// it. Given up after `idle` without progress. `declared`: how many bytes it has, says its
+/// sender. `first`: how many of its first bytes the caller goes by.
 pub(super) async fn get_outside(
     client: &Client,
     source: &MediaSource,
+    declared: Option<u64>,
     limit: u64,
     idle: Duration,
     first: usize,
@@ -311,9 +406,9 @@ pub(super) async fn get_outside(
         MediaSource::Plain(_) => None,
         MediaSource::Encrypted(file) => Some(MediaEncryptionInfo::from((**file).clone())),
     };
-    pieces::pass(incoming, outside, key, limit, idle, first)
-        .await
-        .map(Downloaded::Checked)
+    let checked = pieces::pass(incoming, outside, key, limit, idle, first).await?;
+    Wanted::File(declared).came(source, checked.size())?;
+    Ok(Downloaded::Checked(checked))
 }
 
 /// The file of an encrypted message, for the agent channel: at most `limit` bytes,

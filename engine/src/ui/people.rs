@@ -5,9 +5,10 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
+use super::field::{Field, form_field};
 use super::hit::{HitId, InputTarget};
 use super::image::{Avatar, avatar_tile, draw_avatar};
-use super::modal::{button, centered, field, popup, row};
+use super::modal::{button, centered, popup, row};
 use super::roominfo::{
     BAN_PROMPT_ROWS, RoleQuestion, RoleRows, Words, ask, at_stake, draw_ban_prompt,
     draw_role_chooser, draw_words, more_after, title_naming, title_room,
@@ -479,6 +480,8 @@ fn fact(theme: &Theme, label: &str, value: String, role: Role, room: usize) -> E
     ]))
 }
 
+/// It lays itself out, and not as a [`super::form`]: each of its two fields has its buttons below
+/// what is typed.
 pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut OwnProfilePopup) {
     let Some(rect) = centered(area, 66, area.height.saturating_sub(2).clamp(5, 14)) else {
         return;
@@ -563,25 +566,12 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
         }
     }
 
-    let mut cursor = None;
-
     // Row 2: Display name input.
-    let (at, name_rect) = field(
-        frame,
-        &theme,
-        r2,
-        "Display name",
-        &mut form.display_name,
-        false,
-        !busy && form.focus == OwnProfilePopup::NAME_INPUT,
-    );
-    cursor = at.or(cursor);
-    if !busy {
-        app.hits
-            .add(r2, HitId::InputLabel(InputTarget::OwnProfileName));
-        app.hits
-            .add(name_rect, HitId::Input(InputTarget::OwnProfileName));
-    }
+    let target = InputTarget::OwnProfileName;
+    let name = Field::new("Display name", &mut form.display_name, target)
+        .focused(form.focus == OwnProfilePopup::NAME_INPUT)
+        .waiting(busy);
+    form_field(frame, &mut app.hits, &theme, r2, name);
 
     // Row 3: Save name button.
     if r3.width > 14 {
@@ -604,27 +594,12 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
     // Row 5: Avatar file path input; in the browser the file picker's field, which a
     // tap or Enter opens and nothing is typed into.
     let browser = app.platform.is_browser();
-    let (at, path_rect) = field(
-        frame,
-        &theme,
-        r5,
-        "Avatar file",
-        &mut form.avatar_path,
-        false,
-        !busy && form.focus == OwnProfilePopup::AVATAR_PATH,
-    );
-    cursor = at.filter(|_| !browser).or(cursor);
-    if !busy {
-        // In the browser the whole row, its label too, as the hint below says; the
-        // terminal's field is its value, where a click places the cursor.
-        let target = if browser { r5 } else { path_rect };
-        if !browser {
-            app.hits
-                .add(r5, HitId::InputLabel(InputTarget::OwnProfileAvatar));
-        }
-        app.hits
-            .add(target, HitId::Input(InputTarget::OwnProfileAvatar));
-    }
+    let target = InputTarget::OwnProfileAvatar;
+    let path = Field::new("Avatar file", &mut form.avatar_path, target)
+        .focused(form.focus == OwnProfilePopup::AVATAR_PATH)
+        .waiting(busy)
+        .picker(browser);
+    form_field(frame, &mut app.hits, &theme, r5, path);
 
     // Row 6: Set avatar & optional Remove avatar buttons.
     if r6.width > 14 {
@@ -730,9 +705,5 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
             Line::from(Span::styled(truncate(&msg, room), theme.style(role))),
             status_rect,
         );
-    }
-
-    if let Some(at) = cursor {
-        frame.set_cursor_position(at);
     }
 }

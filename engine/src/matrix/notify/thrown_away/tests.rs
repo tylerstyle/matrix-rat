@@ -17,7 +17,7 @@ use crate::matrix::left::LeftRooms;
 use crate::matrix::left::testing::BOB;
 use crate::matrix::notify::tests::{now_ms, timeline_message_json};
 use crate::matrix::spaces::fake;
-use crate::matrix::verify::tests::worker_paths;
+use crate::matrix::testing::worker_paths;
 use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, RoomCategory, SecretStoreMode,
     WorkerOptions, matrix_event_channel, spawn_with,

@@ -4,7 +4,8 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 
-use super::devices::{Dialog, draw_dialog};
+use super::devices::pills;
+use super::dialog::{Dialog, draw_dialog};
 use super::grant::{CodeWords, digits_dialog, draw_code_step};
 use crate::app::App;
 use crate::devices::Click;
@@ -85,11 +86,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, login: &mut QrL
         title: TITLE,
         footer,
         body,
-        fields: Vec::new(),
-        buttons,
-        disabled: &[],
-        note: None,
-        paste_text: false,
+        buttons: pills(buttons),
+        ..Dialog::default()
     };
     draw_dialog(frame, app, area, dialog);
 }

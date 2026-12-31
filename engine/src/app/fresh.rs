@@ -412,6 +412,7 @@ fields!(App {
     drafts,
     offline_drafts,
     waited,
+    ended,
     quitting,
     queued,
     sends_wait,
@@ -505,6 +506,7 @@ fields!(SavedState {
     waiting,
     notices,
     confirm,
+    at_login,
 });
 
 fields!(Found {
@@ -1790,6 +1792,11 @@ const STAYS: &[Stays] = &[
     },
     Stays {
         when: When::ForItsAccount,
+        why: "how many files, voice messages and changes went with its session, until it is told",
+        fields: &["ended.by_account"],
+    },
+    Stays {
+        when: When::ForItsAccount,
         why: "what the store that this run began with held, as long as the account's drafts \
               file may still be read: a text that is in both was stored before",
         fields: &["offline_drafts.first_told"],
@@ -1988,6 +1995,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "audio.record_start",
             "audio.shown",
             "audio.start",
+            "bookmarks.at_login",
             "bookmarks.confirm",
             "bookmarks.notices",
             "bookmarks.store.announced",
@@ -2016,6 +2024,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "devices.retried",
             "drafts.late",
             "drafts.unseen_elsewhere",
+            "ended.cut",
             "fs_queries.avatar_prepare",
             "fs_queries.default_export",
             "fs_queries.drop_single_file",

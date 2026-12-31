@@ -39,7 +39,7 @@ use crate::storage::{Key, MemStorage, Storage};
 use crate::theme::{ColorScheme, Role, Theme};
 use crate::ui;
 use crate::ui::Mic;
-use crate::ui::hit::HitId;
+use crate::ui::hit::{HitId, InputTarget};
 
 fn render(app: &mut App, width: u16, height: u16) -> (Terminal<TestBackend>, String) {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -2545,7 +2545,7 @@ fn a_blocked_start_shows_every_button_whole_and_each_one_focused() {
             LoginForm::PASSWORD_BUTTON => app.hits.rect_of(HitId::Do(Action::LoginSubmit)),
             LoginForm::BROWSER_BUTTON => app.hits.rect_of(HitId::Do(Action::LoginBrowser)),
             LoginForm::CODE_BUTTON => app.hits.rect_of(HitId::Do(Action::LoginQr)),
-            field => app.hits.rect_of(HitId::Field(field)),
+            field => app.hits.rect_of(HitId::Input(InputTarget::Login(field))),
         };
         assert!(shown.is_some(), "the focus {focus} is not shown");
         focused.insert(focus);

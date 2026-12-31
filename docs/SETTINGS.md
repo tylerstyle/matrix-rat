@@ -267,9 +267,13 @@ It asks once more before it does so, and says what you would lose:
   file only waits for its turn to be sent, it is counted as a message. A voice message that you have recorded, or are recording, is
   named as well.
 - **"2 drafts are not sent yet: logging out drops them."** These are texts that you have begun, in every room and thread, also one you
-  have not opened since the start. With both it says "3 messages and 2 drafts". A message that you are editing is not counted.
+  have not opened since the start, or to somebody you have no chat with yet. With both it says "3 messages and 2 drafts". A message that you are editing is not counted.
 - **Encrypted messages may not open again**, because key backup is not on. [Set it up](ENCRYPTION.md#recovery-key-and-key-backup) first.
+- **"Logging out also deletes 12 saved messages."** That [list](GUIDE.md#saved-messages-and-reminders) and its reminders are on this
+  device only, and the next login does not bring them back.
 - **Earlier logins** of the same account that are [kept here](#getting-an-earlier-login-back) go as well.
+
+The emoji you used last and the transcripts and translations kept on this device are deleted, too. The question does not name them.
 
 A logout at the login screen says the same.
 

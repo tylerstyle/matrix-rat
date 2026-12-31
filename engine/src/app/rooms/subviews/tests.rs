@@ -159,14 +159,20 @@ fn the_upgrade_confirmation_can_be_read_whole_at_any_size() {
     // The marks that say there is more are not of the text.
     let words = |rows: &[String]| {
         rows.iter()
-            .map(|row| row.replace(['▲', '▼'], " "))
+            .map(|row| row.replace(['▲', '▼', '↕'], " "))
             .collect::<Vec<_>>()
             .join(" ")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
     };
-    for (width, height, scrolls) in [(80, 24, false), (41, 24, false), (41, 14, true)] {
+    for (width, height, scrolls) in [
+        (80, 24, false),
+        (41, 24, false),
+        (41, 14, true),
+        // One row for the text.
+        (41, 7, true),
+    ] {
         let (mut app, _, mut commands) = connected();
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         app.open_room(0);
@@ -197,19 +203,22 @@ fn the_upgrade_confirmation_can_be_read_whole_at_any_size() {
             (41, 24) => insta::assert_snapshot!("room_settings_upgrade_confirm_phone", first),
             _ => {}
         }
-        // Walked down a row at a time: each step shows one more row of the text.
+        // Walked down a row at a time: each step shows one more row of the text. Where it scrolls,
+        // no row is blank below it.
         let mut rows = upgrade_rows(&first);
-        let shown = rows.len() - 4;
+        let buttons = rows.iter().position(|row| row.contains("[Upgrade room]"));
+        let buttons = buttons.expect("the buttons are drawn");
+        let shown = if scrolls { buttons } else { buttons - 1 };
         let mut read = rows[..shown].to_vec();
         let mut steps = 0;
         loop {
-            assert!(rows[shown + 1].contains("[Upgrade room]"), "{size}");
-            assert!(rows[shown + 1].contains("[Cancel]"), "{size}");
+            assert!(rows[buttons].contains("[Upgrade room]"), "{size}");
+            assert!(rows[buttons].contains("[Cancel]"), "{size}");
             assert!(
-                rows[shown + 3].contains("The new room opens when"),
+                rows.last().unwrap().contains("The new room opens when"),
                 "{size}"
             );
-            if !rows[shown - 1].contains('▼') {
+            if !rows[shown - 1].contains(['▼', '↕']) {
                 break;
             }
             app.on_event(key(KeyCode::Down));
@@ -244,7 +253,7 @@ fn the_upgrade_confirmation_can_be_read_whole_at_any_size() {
             app.on_event(key(KeyCode::PageUp));
             let back = upgrade_rows(&screen(&mut app, &mut terminal));
             assert!(back[0].contains("This makes a new room"), "{size}");
-            assert!(!back[0].contains('▲'), "{size}");
+            assert!(!back[0].contains(['▲', '↕']), "{size}");
         }
     }
 }
@@ -601,6 +610,42 @@ fn guest_access_is_chosen_from_the_two_there_are() {
     tell(&mut app, weak);
     assert!(info(&app).on_top.page().is_none());
     assert!(info(&app).error.is_some());
+}
+
+/// What became of one setting is not said on the page of the next, where something is asked.
+#[test]
+fn a_page_opened_after_another_setting_was_changed_says_how_it_is_used() {
+    let (mut app, mut terminal, mut commands) = connected();
+    let mut room = open_to_change();
+    room.encrypted = Some(false);
+    room.settings_power.can_encrypt = true;
+    room.settings_power.can_upgrade = true;
+    let request = open_settings(&mut app, &mut commands, room);
+    let guests = Ok(RoomGuestAccess::Forbidden);
+    answer(&mut app, access(ROOM, request, Ok(false), guests));
+    for (setting, hint) in [
+        (RoomSetting::Encryption, "Type ENCRYPT in capitals"),
+        (RoomSetting::Upgrade, "The new room opens when ready."),
+        (RoomSetting::Directory, "It can be taken off again later."),
+    ] {
+        let other = match info(&app).guests.known() {
+            Some(RoomGuestAccess::Forbidden) => (KeyCode::Down, RoomGuestAccess::CanJoin),
+            _ => (KeyCode::Up, RoomGuestAccess::Forbidden),
+        };
+        select(&mut app, InfoRow::Setting(RoomSetting::GuestAccess));
+        later_enter(&mut app);
+        app.on_event(key(other.0));
+        later_enter(&mut app);
+        changed(&mut app, Change::GuestAccess(other.1), Ok(()));
+        let news = "Guest access updated";
+        assert_eq!(info(&app).notice.as_deref(), Some(news));
+        select(&mut app, InfoRow::Setting(setting));
+        later_enter(&mut app);
+        assert!(info(&app).on_top.page().is_some(), "{hint}");
+        let text = screen(&mut app, &mut terminal);
+        find(&text, hint);
+        app.on_event(key(KeyCode::Esc));
+    }
 }
 
 /// The ids of the spaces the command lets in and no longer lets in.

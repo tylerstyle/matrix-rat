@@ -147,6 +147,8 @@ impl App {
         }
         popup.error = None;
         if pressed == Pressed::Asks {
+            // Scrolled away from: which one it is about comes into view with the question.
+            popup.place.reveal = true;
             return;
         }
         if demo {
@@ -242,6 +244,7 @@ mod tests {
     use crate::modal::{Modal, Setting};
     use crate::time::given::GivenClock;
     use crate::ui;
+    use crate::ui::hit::HitId;
 
     fn key(code: KeyCode) -> InputEvent {
         InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -542,6 +545,80 @@ mod tests {
         let (col, row) = find(&screen(&mut app, &mut terminal), "alpha");
         app.on_event(click(col, row));
         assert_eq!(popup(&app).selected_keyword(), Some("alpha"));
+    }
+
+    /// Twenty keywords on a screen of this size, the first one highlighted, and the list
+    /// scrolled away from it as far as it goes. `None` where the screen has no room for a list.
+    fn scrolled_away(width: u16, height: u16) -> Option<(App, Terminal<TestBackend>)> {
+        let names: Vec<String> = (0..20).map(|n| format!("word{n:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (mut app, _, _commands) = with_list(&names);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        screen(&mut app, &mut terminal);
+        if rows_in_view(&app).is_empty() {
+            return None;
+        }
+        scroll(&mut app, 99);
+        Some((app, terminal))
+    }
+
+    fn scroll(app: &mut App, lines: i16) {
+        let list = app.hits.rect_of(HitId::Overlay).expect("the window");
+        app.on_event(InputEvent::Scroll {
+            column: list.x + list.width / 2,
+            row: list.y + list.height / 2,
+            lines,
+        });
+    }
+
+    fn rows_in_view(app: &App) -> Vec<usize> {
+        let row = |&(_, target): &(_, HitId)| match target {
+            HitId::KeywordRow(index) => Some(index),
+            _ => None,
+        };
+        app.hits.entries().iter().filter_map(row).collect()
+    }
+
+    #[test]
+    fn the_keyword_that_del_asks_about_comes_into_view_with_the_question() {
+        let (mut app, mut terminal) = scrolled_away(80, 24).expect("room for a list");
+        let text = screen(&mut app, &mut terminal);
+        assert!(!text.contains("word00"), "{text}");
+        app.on_event(key(KeyCode::Delete));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "› word00");
+        find(&text, "Del again removes, Esc keeps · “word00”");
+    }
+
+    /// The question about a keyword leaves the list a row, the one it is about where that is in
+    /// view, in every window that is high enough to ask at all.
+    #[test]
+    fn the_question_about_a_keyword_leaves_a_row_of_the_list_in_a_low_window() {
+        for width in [24, 30, 41, 80] {
+            let mut asked = 0;
+            for height in 5..=24 {
+                let Some((mut app, mut terminal)) = scrolled_away(width, height) else {
+                    continue;
+                };
+                screen(&mut app, &mut terminal);
+                app.on_event(key(KeyCode::Delete));
+                let text = screen(&mut app, &mut terminal);
+                if app.window_asks().is_none() {
+                    continue;
+                }
+                asked += 1;
+                let rows = rows_in_view(&app);
+                assert!(rows.contains(&0), "{width}x{height}: {rows:?}\n{text}");
+                // Scrolled away from again, while it asks.
+                scroll(&mut app, 99);
+                let text = screen(&mut app, &mut terminal);
+                assert!(app.window_asks().is_some(), "{width}x{height}\n{text}");
+                let rows = rows_in_view(&app);
+                assert!(!rows.is_empty(), "{width}x{height}\n{text}");
+                assert!(!rows.contains(&0), "{width}x{height}: {rows:?}\n{text}");
+            }
+            assert!(asked >= 10, "asked in {asked} windows of {width} columns");
+        }
     }
 
     /// The list cannot be followed any more: that is said, and the question is over.

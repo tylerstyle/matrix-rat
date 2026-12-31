@@ -2,6 +2,7 @@
 //! at a stand-in for a server with the sliding sync.
 
 mod drafts;
+mod ended;
 mod leaving;
 mod old_token;
 mod on_a_server;
@@ -27,7 +28,7 @@ use crate::app::App;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::keyring::SecretStoreMode;
 use crate::matrix::spaces::fake::{self, Reply};
-use crate::matrix::verify::tests::worker_paths;
+use crate::matrix::testing::worker_paths;
 use crate::matrix::waited::Place;
 use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, WorkerOptions, spawn_with,
@@ -41,9 +42,11 @@ const OTHER: &str = "!other:localhost";
 const WRITTEN: &str = "meet me at eight";
 const AFTER_IT: &str = "written after the login";
 const ROUNDS: usize = 10;
+/// So long a server is silent that answers late ([`Turns::answers_late`]).
+const SILENT: Duration = Duration::from_secs(1);
 
 /// What the server says of the session it has made.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Ended {
     /// Its device was signed out, from another client say: a login makes a new one.
     ForGood,
@@ -66,6 +69,9 @@ struct Turns {
     refuses_one: Mutex<Option<u16>>,
     /// The messages it took, in order.
     taken: Mutex<Vec<String>>,
+    /// It takes a message at once and says so only later. Until then the message is in the send
+    /// queue as well: should the session end first, nobody knows that it went.
+    answers_late: AtomicBool,
 }
 
 struct Stage {
@@ -173,8 +179,17 @@ impl Stage {
             if is_message(request) {
                 let next = next();
                 now.taken.lock().unwrap().push(request.body.clone());
-                let taken = json!({ "event_id": format!("$sent{next}:localhost") });
-                return Some(Reply::Json(taken.to_string()));
+                let taken = json!({ "event_id": format!("$sent{next}:localhost") }).to_string();
+                if !now.answers_late.load(Ordering::SeqCst) {
+                    return Some(Reply::Json(taken));
+                }
+                let says_so = Arc::new(tokio::sync::Semaphore::new(0));
+                let later = says_so.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(SILENT).await;
+                    later.add_permits(1);
+                });
+                return Some(Reply::Held(says_so, taken));
             }
             sync(request)
         };
@@ -210,6 +225,9 @@ struct Person {
     events: MatrixEventRx,
     /// Where the worker said that there are drafts again, each time it did.
     came_back: Vec<Option<Vec<Place>>>,
+    /// Whether the worker has said in this session what of earlier ones is to be told, or that
+    /// nothing is.
+    has_told: bool,
 }
 
 impl Person {
@@ -232,12 +250,16 @@ impl Person {
             worker,
             events,
             came_back: Vec::new(),
+            has_told: false,
         }
     }
 
     fn takes(&mut self, event: MatrixEvent) {
-        if let MatrixEvent::DraftsCameBack { places, .. } = &event {
-            self.came_back.push(places.clone());
+        match &event {
+            MatrixEvent::DraftsCameBack { places, .. } => self.came_back.push(places.clone()),
+            MatrixEvent::LoggedIn { .. } => self.has_told = false,
+            MatrixEvent::Waited(_) | MatrixEvent::NothingWaited => self.has_told = true,
+            _ => {}
         }
         self.app.on_matrix(event);
     }
@@ -301,6 +323,16 @@ impl Person {
         self.app.on_event(key(KeyCode::Enter));
         self.until("the empty composer", |app| app.composer.text().is_empty())
             .await;
+    }
+
+    /// The same with [`WRITTEN`], until it is sent. That the server has it is not enough: as long as
+    /// its answer is not there the text waits in the send queue, and would come back from there.
+    async fn sends_it(&mut self, stage: &Stage) {
+        stage.turns.answers_late.store(true, Ordering::SeqCst);
+        self.sends().await;
+        self.until("it to go out", |app| is_sent(app, WRITTEN))
+            .await;
+        stage.turns.answers_late.store(false, Ordering::SeqCst);
     }
 
     /// The message is in the composer of its room, and was not sent by itself.
@@ -394,6 +426,14 @@ fn said(app: &App) -> &str {
 fn waits(app: &App) -> bool {
     let mut messages = app.rooms.iter().flat_map(|room| &room.messages);
     messages.any(|message| message.body == WRITTEN && message.state == SendState::Sending)
+}
+
+/// `text` is on the screen as sent, so it is no longer in the send queue; and the app has heard that
+/// it was there, so it is no draft either.
+fn is_sent(app: &App, text: &str) -> bool {
+    let mut messages = app.rooms.iter().flat_map(|room| &room.messages);
+    messages.any(|message| message.body == text && message.state == SendState::Sent)
+        && !app.texts_out()
 }
 
 /// What became of [`WRITTEN`], which waited when the session ended.
@@ -622,8 +662,7 @@ async fn what_waited_is_there_after_a_restart_and_a_login_that_failed() {
     let mut alice = Person::starts(&stage.root);
     alice.until("the rooms", has_rooms).await;
     alice.has_it_back(&stage).await;
-    alice.sends().await;
-    alice.until("it to go out", |_| stage.has(WRITTEN)).await;
+    alice.sends_it(&stage).await;
     assert!(!said(&alice.app).contains("waiting"));
     alice.quits().await;
 }
@@ -659,13 +698,15 @@ async fn a_third_login_brings_only_what_was_not_sent() {
         alice.told().await;
         if sent {
             alice.has_it_back(&stage).await;
-            alice.sends().await;
-            alice.until("it to go out", |_| stage.has(WRITTEN)).await;
+            alice.sends_it(&stage).await;
         }
         alice.is_logged_out(&stage).await;
         alice.logs_in(&stage.server).await;
         if sent {
+            let told = |app: &App| has_rooms(app) && app.has_heard_what_ended();
+            alice.until("what the worker has to tell", told).await;
             alice.opens(ROOM);
+            assert_eq!(alice.app.composer.text(), "", "it was sent");
             alice.writes(AFTER_IT);
             alice
                 .until("the next to go out", |_| stage.has(AFTER_IT))

@@ -474,7 +474,7 @@ impl App {
         match result {
             Ok(archived) => {
                 let place = match archived.saved {
-                    Saved::Path(path) => ArchivePlace::Path(path),
+                    Saved::Path(path) | Saved::Empty(path) => ArchivePlace::Path(path),
                     Saved::Bytes { name, mime, data } => {
                         // An in-memory archive that was given up or belongs to an ended
                         // session leaves no file on disk: drop it rather than triggering

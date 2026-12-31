@@ -8,7 +8,7 @@ use futures::future::join_all;
 use super::*;
 use crate::matrix::agent::AgentCmd;
 use crate::matrix::rooms::tests::timeline_where;
-use crate::matrix::verify::tests::{wait_for, worker_paths};
+use crate::matrix::testing::{wait_for, worker_paths};
 use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, SecretStoreMode, SyncStatus,
     WorkerOptions, spawn_with,

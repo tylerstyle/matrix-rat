@@ -4,8 +4,9 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
+use super::field::{Field, form_field};
 use super::hit::{HitId, InputTarget};
-use super::modal::{centered, field, popup, row};
+use super::modal::{centered, popup, row};
 use crate::app::App;
 use crate::modal::StickerPicker;
 use crate::text::{truncate, width};
@@ -27,19 +28,14 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut St
     let inner = popup(frame, app, area, rect, "Stickers", footer);
     let theme = app.theme.clone();
     let filter_row = row(inner, 0);
-    let (cursor, filter_rect) = field(
+    let filter = Field::new("Filter", &mut picker.filter, InputTarget::StickerFilter);
+    form_field(
         frame,
+        &mut app.hits,
         &theme,
         filter_row,
-        "Filter",
-        &mut picker.filter,
-        false,
-        true,
+        filter.focused(true),
     );
-    app.hits
-        .add(filter_row, HitId::InputLabel(InputTarget::StickerFilter));
-    app.hits
-        .add(filter_rect, HitId::Input(InputTarget::StickerFilter));
 
     let count_line = if picker.loading && picker.all.is_empty() {
         "Loading sticker packs…".to_owned()
@@ -154,9 +150,5 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut St
             );
             app.hits.add(rect, HitId::StickerRow(index));
         }
-    }
-
-    if let Some(cursor) = cursor {
-        frame.set_cursor_position(cursor);
     }
 }

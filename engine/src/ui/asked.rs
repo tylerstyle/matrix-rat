@@ -2,7 +2,7 @@
 //! (`crate::app::random`).
 
 use super::hit::HitId;
-use super::{modal, roominfo};
+use super::{login, roominfo, settings};
 use crate::app::App;
 use crate::app::question::About;
 use crate::keywords;
@@ -29,12 +29,12 @@ pub(crate) fn question_words(app: &App) -> Option<String> {
                 [(area, HitId::Backdrop), (_, HitId::Overlay)] => Some(*area),
                 _ => None,
             })?;
-            modal::logout_question(app, form, area)
+            login::logout_question(app, form, area)
         }
         Modal::Settings(_) => {
             app.question()?;
             // (What it says in the narrowest window, and in every other one.)
-            Some(modal::logout_again(touch, 0).to_owned())
+            Some(settings::logout_again(touch, 0).to_owned())
         }
         Modal::Keywords(_) => {
             let About::Keyword(keyword) = app.question()? else {

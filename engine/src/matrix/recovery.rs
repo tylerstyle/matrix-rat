@@ -1533,14 +1533,12 @@ pub(super) mod tests {
     //
     // Start one with `scripts/dev-homeserver.sh`; then
     // `cargo test recovery::tests -- --ignored --nocapture --test-threads=1`. Every test
-    // makes its own account (see `verify::tests::new_account`).
+    // makes its own account (see `testing::new_account`).
 
     use matrix_sdk::config::SyncSettings;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 
-    use crate::matrix::verify::tests::{
-        came, homeserver, new_account, trace, wait_for, worker_paths,
-    };
+    use crate::matrix::testing::{came, homeserver, new_account, trace, wait_for, worker_paths};
     use crate::matrix::{
         BackupStatus, DevicesCmd, DevicesEvent, Identity, MatrixCmd, MatrixEvent, MatrixHandle,
         RecoveryStatus, SecretStoreMode, Security, WorkerOptions, spawn_with,

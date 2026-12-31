@@ -1,10 +1,13 @@
 //! Drawing the room popups: "New chat or room" (join, direct chat, create, invite) and
 //! "Room info" with its member list. Also the two small ways in for the mouse.
 
+mod confirm;
 mod moderation;
 mod new_room;
+mod picture;
 mod subviews;
 
+use super::form::News;
 use super::hit::{HitId, InputTarget};
 use super::modal::{centered, popup, row};
 use super::pills::{Pill, pill_row};
@@ -2165,19 +2168,19 @@ fn draw_slot_buttons(
     busy: bool,
     buttons: &[(usize, &str)],
 ) {
-    let pills: Vec<Pill> = buttons
-        .iter()
-        .map(|&(slot, label)| Pill {
-            label,
-            role: if focus == slot {
-                Role::Pill
-            } else {
-                Role::StatusKey
-            },
-            hit: (!busy).then(|| hit(Click::SettingSlot(slot))),
-        })
-        .collect();
+    let pills = slot_pills(focus, busy, buttons);
     pill_row(frame, &mut app.hits, theme, rect, &pills);
+}
+
+fn slot_pills<'a>(focus: usize, busy: bool, buttons: &[(usize, &'a str)]) -> Vec<Pill<'a>> {
+    let pill = |&(slot, label): &(usize, &'a str)| {
+        let pill = Pill::with_focus(label, hit(Click::SettingSlot(slot)), focus == slot);
+        Pill {
+            hit: pill.hit.filter(|_| !busy),
+            ..pill
+        }
+    };
+    buttons.iter().map(pill).collect()
 }
 
 fn draw_subview_status(
@@ -2189,15 +2192,7 @@ fn draw_subview_status(
     notice: Option<&str>,
     default_hint: &str,
 ) {
-    let (text, role) = if let Some(busy) = busy {
-        (busy.to_owned(), Role::Muted)
-    } else if let Some(err) = error {
-        (sanitize_line(err), Role::Error)
-    } else if let Some(ok) = notice {
-        (sanitize_line(ok), Role::StatusOk)
-    } else {
-        (default_hint.to_owned(), Role::Muted)
-    };
+    let (text, role) = subview_status(busy, error, notice, default_hint);
     frame.render_widget(
         Line::from(Span::styled(
             fit(&text, rect.width as usize),
@@ -2205,6 +2200,42 @@ fn draw_subview_status(
         )),
         rect,
     );
+}
+
+/// What the last line of a setting's page says: what is being done, what became of it, or how the
+/// page is used.
+fn subview_status(
+    busy: Option<&str>,
+    error: Option<&str>,
+    notice: Option<&str>,
+    default_hint: &str,
+) -> (String, Role) {
+    if let Some(busy) = busy {
+        (busy.to_owned(), Role::Muted)
+    } else if let Some(err) = error {
+        (sanitize_line(err), Role::Error)
+    } else if let Some(ok) = notice {
+        (sanitize_line(ok), Role::StatusOk)
+    } else {
+        (default_hint.to_owned(), Role::Muted)
+    }
+}
+
+/// The same for a page that is laid out as a form; `error` is that of the page. What became of
+/// another setting (the notice of `info`) is only told where the page gives it as its `notice`.
+fn subview_news(
+    info: &InfoPopup,
+    error: Option<&str>,
+    notice: Option<&str>,
+    default_hint: &str,
+) -> News {
+    let error = error.or(info.error.as_deref());
+    let (text, role) = subview_status(info.busy, error, notice, default_hint);
+    News {
+        text,
+        role,
+        kept: 1,
+    }
 }
 
 #[cfg(test)]

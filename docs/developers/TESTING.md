@@ -122,7 +122,8 @@ MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
   row. A test that waits for something then runs out of time. Run it again; any other failure has a
   cause that you look for.
 
-A server test is `#[ignore = "needs a local homeserver"]` and stands with the code it tests. To see what
+A server test is `#[ignore = "needs a local homeserver"]` and stands with the code it tests. It makes
+its own accounts: `matrix/testing.rs` has that, and the waiting for what the worker tells. To see what
 the app does when the network or the server is in trouble, put the proxy of `matrix/chaos.rs` between
 them: it answers the requests you name with an error, cuts the answer off, slows it down or never
 finishes it.

@@ -598,7 +598,7 @@ fn login_and_reauth_inputs_edit_mid_text_and_place_cursor_by_click() {
         other => panic!("unexpected modal: {other:?}"),
     }
 
-    // Click "Password" label (HitId::Field(2)) then type password with skin-tone emoji.
+    // Click the label "Password", then type password with skin-tone emoji.
     let (pw_label_col, pw_row) = find(&terminal, "Password");
     app.on_event(click(pw_label_col, pw_row));
     type_text(&mut app, "pa👍🏽ss");

@@ -1,10 +1,26 @@
+use std::collections::BTreeMap;
+
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
-use super::{Pill, pill_row, places, rows_of};
+use super::{Pill, close_rows_of, in_one_row, pill_row, places, rows_of};
 use crate::theme::{Role, Theme};
 use crate::ui::hit::{HitId, HitMap};
+
+/// What stands on the rows of a screen that have these buttons, from the first of them in a row to
+/// the last: one row where all of them stand beside each other.
+pub(in crate::ui) fn rows_with(screen: &Buffer, hits: &HitMap, buttons: &[HitId]) -> Vec<String> {
+    let mut rows = BTreeMap::new();
+    for button in buttons {
+        let at = hits.rect_of(*button).expect("a button to click");
+        let (from, to) = rows.entry(at.y).or_insert((at.x, at.right()));
+        (*from, *to) = ((*from).min(at.x), (*to).max(at.right()));
+    }
+    let row = |(y, (from, to))| (from..to).map(|x| screen[(x, y)].symbol()).collect();
+    rows.into_iter().map(row).collect()
+}
 
 const LABELS: [&str; 3] = [" Copy ", " Hide ", " Clear "];
 const HITS: [HitId; 3] = [
@@ -39,8 +55,12 @@ fn buttons_stand_apart_then_closer_then_are_cut() {
         (23, " Copy    Hide    Clear "),
         (22, " Copy   Hide   Clear  "),
         (21, " Copy   Hide   Clear "),
-        (20, " Copy   Hide   Clea…"),
-        (14, " Co…  Hi…  Cl…"),
+        // The blanks around its words go before a letter of them does.
+        (20, " Copy   Hide   Clear"),
+        (19, " Copy   Hide  Clear"),
+        (17, " Copy  Hide Clear"),
+        (14, "Copy Hide Cle…"),
+        (11, "Co… Hi… Cl…"),
     ] {
         assert_eq!(drawn(width, 1).0, [row], "{width} columns");
     }
@@ -51,6 +71,8 @@ fn buttons_take_the_rows_there_are_before_one_is_cut() {
     assert_eq!(rows_of(&LABELS, 23), 1);
     assert_eq!(rows_of(&LABELS, 22), 2);
     assert_eq!(rows_of(&LABELS, 13), 3);
+    assert_eq!(close_rows_of(&LABELS, 21), 1);
+    assert_eq!(close_rows_of(&LABELS, 20), 2);
     assert_eq!(
         drawn(22, 2).0,
         [" Copy    Hide         ", " Clear                "]
@@ -59,6 +81,23 @@ fn buttons_take_the_rows_there_are_before_one_is_cut() {
         drawn(13, 3).0,
         [" Copy        ", " Hide        ", " Clear       "]
     );
+}
+
+#[test]
+fn buttons_have_the_longest_words_that_stand_in_one_row() {
+    let ways = || {
+        [
+            vec![(1, "[Remove it]"), (2, "[Back]")],
+            vec![(1, "[Remove]"), (2, "[Back]")],
+        ]
+    };
+    // Two columns apart: they are drawn like that where the window has a row more to give.
+    assert_eq!(in_one_row(ways(), 19), ways()[0]);
+    assert_eq!(in_one_row(ways(), 18), ways()[1]);
+    assert_eq!(in_one_row(ways(), 16), ways()[1]);
+    // Nothing shorter is left to say: they stand closer, and then they are cut.
+    assert_eq!(in_one_row(ways(), 15), ways()[1]);
+    assert_eq!(in_one_row(ways(), 5), ways()[1]);
 }
 
 /// A button that is not there leaves a phone without the way to what it does.
@@ -85,6 +124,7 @@ fn a_button_that_does_nothing_now_is_not_clicked() {
     let pill = Pill {
         label: "[Save]",
         role: Role::StatusKey,
+        focused: false,
         hit: None,
     };
     let mut terminal = Terminal::new(TestBackend::new(20, 1)).unwrap();

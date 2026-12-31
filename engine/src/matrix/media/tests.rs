@@ -147,6 +147,88 @@ pub(super) async fn serve_on(
     builder.build().await.unwrap()
 }
 
+/// A web server for one test, whose files can be changed while it runs, and which notes what it is
+/// asked for. It sends them as homeservers do: in chunks, without their length, with a proper end
+/// also where there is nothing. A file it does not have is a 404.
+#[derive(Clone, Default)]
+pub(super) struct Files {
+    has: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Files {
+    /// `name`: `download/<id>`, or `thumbnail/<id>` for a preview, of whatever size.
+    pub(super) fn put(&self, name: &str, bytes: &[u8]) {
+        let mut has = self.has.lock().unwrap();
+        has.insert(name.to_owned(), bytes.to_vec());
+    }
+
+    pub(super) fn remove(&self, name: &str) {
+        self.has.lock().unwrap().remove(name);
+    }
+
+    /// What was asked for since the last time, by name, with an `old/` in front at the address
+    /// that wants no token.
+    pub(super) fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut *self.asked.lock().unwrap())
+    }
+
+    pub(super) async fn serve(&self) -> Client {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let files = self.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let files = files.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut chunk).await {
+                            Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    let path = request.split([' ', '?']).nth(1).unwrap_or("");
+                    let kind = if path.contains("/thumbnail/") {
+                        "thumbnail"
+                    } else {
+                        "download"
+                    };
+                    let name = format!("{kind}/{}", path.rsplit('/').next().unwrap_or(""));
+                    let old = if path.contains("/media/v3/") {
+                        "old/"
+                    } else {
+                        ""
+                    };
+                    files.asked.lock().unwrap().push(format!("{old}{name}"));
+                    let body = files.has.lock().unwrap().get(&name).cloned();
+                    let status = if body.is_some() {
+                        "200 OK"
+                    } else {
+                        "404 Not Found"
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    );
+                    let mut answer = head.into_bytes();
+                    if let Some(body) = body.filter(|body| !body.is_empty()) {
+                        answer.extend(format!("{:x}\r\n", body.len()).into_bytes());
+                        answer.extend(body);
+                        answer.extend(b"\r\n");
+                    }
+                    answer.extend(b"0\r\n\r\n");
+                    let _ = socket.write_all(&answer).await;
+                });
+            }
+        });
+        let builder = Client::builder().homeserver_url(format!("http://{address}"));
+        builder.build().await.unwrap()
+    }
+}
+
 /// Discriminates `downloads N2`: native `download_for_forward` (`max_bytes = None`)
 /// accepts a transfer whose declared size exceeds 100 MB and whose real body exceeds
 /// `BIG_FILE` (20 MB), counting real bytes without applying the browser cap.
@@ -162,7 +244,7 @@ async fn native_download_for_forward_is_unbounded_and_counts_real_bytes() {
     let got = download_for_forward(
         &client,
         &src,
-        Some(150_000_000),
+        Wanted::File(Some(150_000_000)),
         None,
         Duration::from_secs(10),
         IDLE,
@@ -178,7 +260,7 @@ async fn native_download_for_forward_is_unbounded_and_counts_real_bytes() {
         download_for_forward(
             &client,
             &src,
-            None,
+            Wanted::File(None),
             Some(files::BIG_FILE),
             Duration::from_secs(10),
             IDLE,

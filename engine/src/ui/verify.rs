@@ -4,8 +4,9 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
+use super::field::{Field, form_field};
 use super::hit::{HitId, InputTarget};
-use super::modal::{button, centered, draw_paste_text, field, popup, row};
+use super::modal::{button, centered, draw_paste_text, popup, row};
 use crate::action::Action;
 use crate::app::App;
 use crate::matrix::{DeviceTrust, SasEmoji, VerifyStage, VerifyUpdate};
@@ -74,6 +75,8 @@ fn wrap_text(text: &str, room: usize) -> Vec<String> {
         .collect()
 }
 
+/// It lays itself out, and not as a [`super::form`]: the emoji to compare stand in columns, and
+/// they are all in sight or none of them is.
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut VerifyPopup) {
     let state = &app.verify;
     let (title, footer, rows) = match popup_state.kind {
@@ -204,14 +207,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
         let at = row(inner, field_y);
         let focused_field = popup_state.field_focused;
         if let Some(password) = popup_state.password.as_mut() {
-            let (cursor, value_rect) =
-                field(frame, theme, at, "Password", password, true, focused_field);
-            app.hits.add(at, HitId::Field(0));
-            app.hits
-                .add(value_rect, HitId::Input(InputTarget::VerifyPassword));
-            if let Some(cursor) = cursor {
-                frame.set_cursor_position(cursor);
-            }
+            let password = Field::new("Password", password, InputTarget::VerifyPassword);
+            let password = password.masked(true).focused(focused_field);
+            form_field(frame, &mut app.hits, theme, at, password);
         }
     }
 

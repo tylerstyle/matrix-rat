@@ -79,8 +79,6 @@ pub enum HitId {
     /// Message index and link index within it.
     Link(usize, usize),
     ComposerText,
-    /// A text field or button slot in a form.
-    Field(usize),
     /// Clickable value region of a one-line text input (`rect.x` is column 0 of the viewport).
     Input(InputTarget),
     /// The label of a one-line text input: a tap or click on it focuses the input (and
@@ -285,7 +283,6 @@ impl HitId {
             | HitId::Pane(_)
             | HitId::RoomFilter
             | HitId::ComposerText
-            | HitId::Field(_)
             | HitId::Input(_)
             | HitId::InputLabel(_)
             | HitId::Emoji(_)

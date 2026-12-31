@@ -24,7 +24,7 @@ use super::limits::AVATAR_PIXELS;
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 use super::limits::{DecodeLimits, MAX_DECODE_SIDE, fit_within};
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
-use super::{Decoded, animation};
+use super::{DAMAGED, Decoded, animation};
 #[cfg(all(target_family = "wasm", any(test, feature = "bench-pictures")))]
 use crate::time::Instant;
 
@@ -350,13 +350,13 @@ fn decode_with_limits_within(
                 TIMED_OUT_REASON.to_owned()
             }
             _ if deadline_expired(deadline) => TIMED_OUT_REASON.to_owned(),
-            _ => "the file is damaged".to_owned(),
+            _ => DAMAGED.to_owned(),
         }
     };
     if reader.format() == Some(ImageFormat::Jpeg) {
         let scan_bytes = match jpeg_scan_bytes(bytes, MAX_JPEG_SCANS) {
             Ok(Some(scan_bytes)) => Some(scan_bytes),
-            Ok(None) => return Err("the file is damaged".to_owned()),
+            Ok(None) => return Err(DAMAGED.to_owned()),
             // A malformed or truncated marker segment skips `jpeg-decoder` and lets
             // `ImageReader` (whose decoder enforces its own 100-scan limit) decide.
             Err(()) => None,
@@ -383,7 +383,7 @@ fn decode_with_limits_within(
                         Ok(decoded) => return Ok(decoded),
                         Err(JpegScaledError::TooLarge) => return Err(too_large.to_owned()),
                         Err(JpegScaledError::Damaged) => {
-                            return Err("the file is damaged".to_owned());
+                            return Err(DAMAGED.to_owned());
                         }
                         Err(JpegScaledError::TimedOut) => return Err(TIMED_OUT_REASON.to_owned()),
                         Err(JpegScaledError::Fallback) => {
@@ -417,7 +417,7 @@ fn decode_with_limits_within(
     image.apply_orientation(orientation);
     let original = (image.width(), image.height());
     if original.0 == 0 || original.1 == 0 {
-        return Err("the file is damaged".to_owned());
+        return Err(DAMAGED.to_owned());
     }
     let image = if original.0 > max.0 || original.1 > max.1 {
         // `thumbnail` is the fast way down; quality matters little at this size.

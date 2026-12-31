@@ -37,7 +37,7 @@ file name. So you can paste it into a bug report.
 | **`matrix-rat is already running with profile …`** | It is open in another window, or `matrix-rat serve` runs on that profile. For a second account use [another profile](SETTINGS.md#several-accounts). |
 | **A message cannot be decrypted** | It says why. See [Encryption](ENCRYPTION.md#in-place-of-a-message). |
 | **A message says `✕ not sent`** | Select it: `Enter` tries again, `Del` discards it and gives you its text back. See [When a message does not go out](GUIDE.md#when-a-message-does-not-go-out). |
-| **I was logged out** | Your session ended, on your server or from another device of yours. Log in again with the same account. Your [drafts](GUIDE.md#drafts) are there again. Texts that still waited to be sent go out then, or come back as drafts. |
+| **I was logged out** | Your session ended, on your server or from another device of yours. Log in again with the same account. Your [drafts](GUIDE.md#drafts) are there again. If the session had only expired, whatever still waited to be sent goes out then. If it ended for good, texts that waited come back as drafts, and files and the like are lost. In both cases a file or a voice message in a message box is lost, and so is a change to a message that was not done. After the login the app tells you once how many there were. More in [When a message does not go out](GUIDE.md#when-a-message-does-not-go-out). |
 
 ## When it is stuck
 
@@ -65,6 +65,9 @@ the connection say `trying again` and go out once the server answers.
 - **A change that got no answer in time** (a room setting, an invitation) may have been made all the same. matrix-rat says when it does not
   know. Look before you repeat it.
 - **Downloads** that hardly move are given up. One saved to your download folder goes on as long as data comes, up to 4 GB and one day.
+- **`The file is empty`** after you saved one: nothing came, and the message does not say that there is more. Your server can answer so
+  for a moment. Save it again; if it stays empty, so is the file.
+- **`could not be loaded` in place of a picture:** click it, and matrix-rat asks your server once more.
 - **`session not saved: trying again`**: your login could not be written to the disk, which may be full. Mend that before you quit, or the
   next start may ask you to log in.
 

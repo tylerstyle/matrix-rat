@@ -215,8 +215,7 @@ impl<'a> Names<'a> {
             | HitId::BarRoom(_) => None,
             // The number stands for the same thing as long as the window is open, or until the
             // user changes the form themselves.
-            HitId::Field(_)
-            | HitId::Input(_)
+            HitId::Input(_)
             | HitId::InputLabel(_)
             | HitId::Setting(..)
             | HitId::KeybindRow(_)

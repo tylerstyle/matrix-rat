@@ -1000,3 +1000,167 @@ async fn no_file_is_forwarded_to_a_room_that_nobody_can_say_is_not_encrypted() {
         }
     }
 }
+
+/// A picture or a sticker has content, whatever its sender says of its size: one that comes without
+/// a byte is not sent on as an empty one, and the user hears of it. Another file may be empty.
+#[tokio::test]
+async fn a_picture_that_comes_empty_is_not_sent_on_and_the_user_hears_of_it() {
+    use crate::matrix::search::testing::Came::InTheClear;
+    use crate::matrix::search::testing::{event, keep, message};
+    use crate::matrix::spaces::fake;
+    use matrix_sdk::ruma::room_id;
+    use serde_json::json;
+
+    let failed = "Could not forward media: downloading failed or took too long.";
+    for (kind, msgtype, size, expected) in [
+        ("m.room.message", "m.image", None, Err(failed.to_owned())),
+        ("m.room.message", "m.image", Some(0), Err(failed.to_owned())),
+        ("m.sticker", "m.image", None, Err(failed.to_owned())),
+        ("m.sticker", "m.image", Some(0), Err(failed.to_owned())),
+        ("m.room.message", "m.file", None, Ok(())),
+    ] {
+        let server = fake::Server::answering(
+            json!({ "join": {
+                "!from:localhost": fake::joined(false, vec![]),
+                "!to:localhost": fake::joined(false, vec![]),
+            } }),
+            Box::new(|request| {
+                let path = request.path.as_str();
+                let reply = if path.contains("/download/") {
+                    ""
+                } else if fake::asks_for_the_limit(request) {
+                    fake::UPLOADS
+                } else if path.ends_with("/media/v3/upload") {
+                    r#"{"content_uri":"mxc://localhost/uploaded"}"#
+                } else if path.contains("/send/") {
+                    r#"{"event_id":"$sent"}"#
+                } else if path.contains("/state/m.room.encryption") {
+                    // So the file is fetched, to be encrypted for that room.
+                    r#"{"algorithm":"m.megolm.v1.aes-sha2"}"#
+                } else if path.ends_with("/members") {
+                    r#"{"chunk":[]}"#
+                } else if path.ends_with("/keys/query") {
+                    return Some(fake::nobody_has_a_device(request));
+                } else {
+                    return None;
+                };
+                Some(fake::Reply::Json(reply.to_owned()))
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let from = client.get_room(room_id!("!from:localhost")).unwrap();
+        let to = client.get_room(room_id!("!to:localhost")).unwrap();
+        let mut info = json!({ "mimetype": "image/png", "w": 1, "h": 1 });
+        if let Some(size) = size {
+            info["size"] = json!(size);
+        }
+        let mut sent = message(
+            "$empty",
+            json!({ "msgtype": msgtype, "body": "a", "url": "mxc://localhost/a", "info": info }),
+        );
+        sent["type"] = json!(kind);
+        keep(&from, &[event(&sent, InTheClear)]).await;
+
+        let what = format!("{kind}, {msgtype}, {size:?}");
+        assert_eq!(
+            forward(&client, &from, &to, "$empty").await,
+            expected,
+            "{what}"
+        );
+        let asked = |part: &str| {
+            let requests = server.requests();
+            requests.iter().filter(|r| r.path.contains(part)).count()
+        };
+        let went = usize::from(expected.is_ok());
+        assert_eq!(asked("/download/"), 1, "{what}");
+        assert_eq!(
+            (asked("/media/v3/upload"), asked("/send/")),
+            (went, went),
+            "{what}"
+        );
+    }
+}
+
+/// The preview of a file that is fetched to be sent on can come without a byte, while the server
+/// makes it, and an encrypted one can be empty and whole: the file goes without one then, not with
+/// an empty one.
+#[tokio::test]
+async fn a_file_goes_on_without_the_preview_that_came_empty() {
+    use crate::matrix::spaces::fake;
+    use matrix_sdk::attachment::{AttachmentInfo, BaseImageInfo};
+    use matrix_sdk::ruma::events::room::EncryptedFile;
+    use matrix_sdk::ruma::{UInt, mxc_uri, room_id};
+    use matrix_sdk_base::crypto::AttachmentEncryptor;
+    use serde_json::json;
+    use std::io::Read;
+
+    let address = mxc_uri!("mxc://localhost/preview");
+    let mut nothing = std::io::empty();
+    let mut encryptor = AttachmentEncryptor::new(&mut nothing);
+    encryptor.read_to_end(&mut Vec::new()).unwrap();
+    let keys = encryptor.finish();
+    let empty = EncryptedFile::new(address.to_owned(), keys.encryption_info, keys.hashes);
+    let empty = super::MediaSource::Encrypted(Box::new(empty));
+    let plain = super::MediaSource::Plain(address.to_owned());
+    for (source, preview, goes_with_it) in [
+        (&plain, "a preview", true),
+        (&plain, "", false),
+        (&empty, "", false),
+    ] {
+        let server = fake::Server::answering(
+            json!({ "join": { "!to:localhost": fake::joined(false, vec![]) } }),
+            Box::new(move |request| {
+                let path = request.path.as_str();
+                let reply = if path.ends_with("/localhost/file") {
+                    "a picture"
+                } else if path.ends_with("/localhost/preview") {
+                    preview
+                } else if fake::asks_for_the_limit(request) {
+                    fake::UPLOADS
+                } else if path.ends_with("/media/v3/upload") {
+                    r#"{"content_uri":"mxc://localhost/uploaded"}"#
+                } else if path.contains("/send/") {
+                    r#"{"event_id":"$sent"}"#
+                } else if path.contains("/state/m.room.encryption") {
+                    let none = r#"{"errcode":"M_NOT_FOUND","error":"none"}"#;
+                    return Some(fake::Reply::Status(404, none.to_owned()));
+                } else {
+                    return None;
+                };
+                Some(fake::Reply::Json(reply.to_owned()))
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let to = client.get_room(room_id!("!to:localhost")).unwrap();
+        let media = super::MediaForward {
+            source: super::MediaSource::Plain("mxc://localhost/file".into()),
+            filename: "a.png".to_owned(),
+            body: "a.png".to_owned(),
+            formatted: None,
+            mimetype: Some("image/png".to_owned()),
+            info: AttachmentInfo::Image(BaseImageInfo {
+                size: Some(UInt::from(9u32)),
+                ..Default::default()
+            }),
+            thumbnail_source: Some(source.clone()),
+            thumbnail_size: Some((UInt::from(4u32), UInt::from(3u32), "image/png".to_owned())),
+        };
+        let sent = super::forward_media_reupload(&client, &to, media, None, way()).await;
+        assert!(sent.is_ok(), "{preview:?}");
+        let requests = server.requests();
+        let uploads = requests
+            .iter()
+            .filter(|r| r.path.ends_with("/media/v3/upload"));
+        assert_eq!(
+            uploads.count(),
+            1 + usize::from(goes_with_it),
+            "{preview:?}"
+        );
+        let message = requests.iter().find(|r| r.path.contains("/send/")).unwrap();
+        let content: serde_json::Value = serde_json::from_str(&message.body).unwrap();
+        let has_one = content["info"].get("thumbnail_url").is_some();
+        assert_eq!(has_one, goes_with_it, "{content}");
+    }
+}

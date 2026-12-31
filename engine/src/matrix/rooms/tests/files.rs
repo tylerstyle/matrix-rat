@@ -831,9 +831,9 @@ async fn a_big_upload_is_noted_under_a_clean_name_before_it_starts() {
 /// of it has gone (what the line under it is made from), and nothing of its message
 /// goes out before the file is up. The stand-in server takes the upload and never
 /// answers, so the file stays on its way for as long as the test looks.
-/// (`upload::tests::files_are_sent_and_arrive` cannot ask this of a real server: a
-/// small file can be up and its message sent between two looks at the room, and
-/// the interface is only shown the room as it is at each look.)
+/// (`upload::tests::on_a_server::files_are_sent_and_arrive` cannot ask this of a real
+/// server: a small file can be up and its message sent between two looks at the room,
+/// and the interface is only shown the room as it is at each look.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_on_its_way_shows_as_being_sent_with_how_much_has_gone() {
     use crate::matrix::left::LeftRooms;

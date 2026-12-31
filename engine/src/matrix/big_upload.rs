@@ -36,7 +36,7 @@
 #[cfg(target_family = "wasm")]
 mod browser;
 mod control;
-mod notes;
+pub(in crate::matrix) mod notes;
 mod sending;
 #[cfg(any(target_family = "wasm", test))]
 mod server_answer;

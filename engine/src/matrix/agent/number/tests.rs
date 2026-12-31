@@ -234,7 +234,7 @@ async fn a_server_has_what_came_twice_with_one_key_once() {
     use crate::agent::client::{Conn, With, give};
     use crate::agent::serve::{Limits, Served};
     use crate::agent::take::Taken;
-    use crate::matrix::verify::tests::{
+    use crate::matrix::testing::{
         accept_invitations, first_device, new_account, plain_login, worker_paths,
     };
     use crate::matrix::{MatrixCmd, SecretStoreMode};

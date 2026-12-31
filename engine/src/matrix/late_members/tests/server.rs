@@ -3,7 +3,7 @@
 //! timeline alone, Tuwunel among the room's state too, so these are for both.
 //!
 //! `cargo test late_members::tests::server -- --ignored --nocapture --test-threads=1`. Every
-//! test makes its own accounts (see `verify::tests::new_account`).
+//! test makes its own accounts (see `testing::new_account`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -23,7 +23,7 @@ use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use matrix_sdk::{Client, Room};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-use crate::matrix::verify::tests::{
+use crate::matrix::testing::{
     another_login, homeserver, new_account, plain_login, trace, wait_for, worker_paths,
 };
 use crate::matrix::{

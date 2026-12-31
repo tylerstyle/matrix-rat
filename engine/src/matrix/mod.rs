@@ -104,6 +104,8 @@ mod sync_retry;
 mod sync_start_stop;
 mod sync_state;
 mod terminal_or_browser;
+#[cfg(test)]
+mod testing;
 mod threads;
 mod unwedge;
 mod upload;
@@ -928,15 +930,28 @@ impl Worker {
                     refuse_send(events, &command, NOT_CONNECTED);
                     continue;
                 }
-                MatrixCmd::KeepDrafts { user_id, drafts } => {
-                    let places = ended.keep(paths, &user_id, drafts, fenced).await;
-                    if places.is_empty() {
+                MatrixCmd::KeepDrafts {
+                    user_id,
+                    drafts,
+                    unsent,
+                } => {
+                    let fence = || waited::fenced(fenced);
+                    let kept = ended.keep(paths, &user_id, drafts, &unsent, fence).await;
+                    let ended::Kept { places, noted } = kept;
+                    if places.is_empty() && !noted {
                         continue;
                     }
-                    let _ = events.send(MatrixEvent::DraftsKept { user_id, places });
+                    let has_drafts = !places.is_empty();
+                    let kept = MatrixEvent::DraftsKept {
+                        user_id,
+                        places,
+                        noted,
+                    };
+                    let _ = events.send(kept);
                     // What the form's "Log out" loses was counted before the store had these.
-                    if let Some((_, passphrase, ..)) =
-                        reauth.as_ref().filter(|_| options.take_waited)
+                    if let Some((_, passphrase, ..)) = reauth
+                        .as_ref()
+                        .filter(|_| options.take_waited && has_drafts)
                     {
                         Queued::tell_of_ended(paths, passphrase, fenced, events).await;
                     }
@@ -1679,10 +1694,7 @@ impl Worker {
         let mut session_tasks = rt::JoinSet::new();
         if caught_up_at_start {
             session_tasks.spawn(latest::make_up(client.clone()));
-            if let Some(untold) = waited.take() {
-                let events = self.events.clone();
-                session_tasks.spawn(waited::tell(client.clone(), untold, events));
-            }
+            waited::tell_in(&mut session_tasks, client, waited.take(), &self.events);
         }
         // Once a session: whether the server has this device's keys, and they are signed
         // ([`own_keys::after_start`]), and in the browser the old logins (`auth::old_logins`).
@@ -2191,10 +2203,12 @@ impl Worker {
                             calls.set_caught_up();
                             session_tasks.spawn(latest::make_up(client.clone()));
                             self.emit(MatrixEvent::CaughtUp);
-                            if let Some(untold) = waited.take() {
-                                let events = self.events.clone();
-                                session_tasks.spawn(waited::tell(client.clone(), untold, events));
-                            }
+                            waited::tell_in(
+                                &mut session_tasks,
+                                client,
+                                waited.take(),
+                                &self.events,
+                            );
                         }
                     }
                     report = history.next() => history.on_report(report),

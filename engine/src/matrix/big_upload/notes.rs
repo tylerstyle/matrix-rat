@@ -1,6 +1,9 @@
 //! The uploads under way, noted in the store of the login: a page can be closed or killed at any
 //! moment, and the next start tells what did not finish.
 
+pub(in crate::matrix) mod left;
+mod together;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -364,23 +367,16 @@ pub async fn take_interrupted(client: &Client, fence: &AtomicBool) -> (Vec<Inter
     if fenced(fence) {
         return (Vec::new(), 0);
     }
-    let (mut all, mut more) = read_note(client, UNTOLD).await;
-    let (cut, cut_more) = read_note(client, UNDER_WAY).await;
-    if !cut.is_empty() || cut_more > 0 {
-        more = more.saturating_add(cut_more);
-        for noted in cut {
-            // Kept as untold already, by a start whose page closed before the note under
-            // way was removed: told once.
-            if all.contains(&noted) {
-                continue;
-            }
-            if all.len() < MAX_NOTED {
-                all.push(noted);
-            } else {
-                more = more.saturating_add(1);
-            }
-        }
-        more = more.min(MAX_UNNOTED);
+    let untold = read_note(client, UNTOLD).await;
+    let cut = read_note(client, UNDER_WAY).await;
+    let some_were_cut = !cut.0.is_empty() || cut.1 > 0;
+    // (Some may be kept as untold already, by a start whose page closed before the note under
+    // way was removed: told once.)
+    let (mut all, mut more) = together::together(untold, cut);
+    more = more.saturating_add(all.len().saturating_sub(MAX_NOTED));
+    more = more.min(MAX_UNNOTED);
+    all.truncate(MAX_NOTED);
+    if some_were_cut {
         let store = client.state_store();
         let kept = store.set_custom_value(UNTOLD, encode(&all, more)).await;
         if let Err(err) = &kept {

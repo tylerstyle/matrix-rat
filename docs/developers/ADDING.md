@@ -73,10 +73,15 @@ Read `doctor.rs`, `app/doctor.rs` and `ui/doctor.rs` for a small one, and the th
 1. `modal.rs`: a variant of `Modal`. What the window holds is a type of its own, in `<subject>.rs` or in
    `modal/<subject>.rs`.
 2. `app/<subject>.rs`: open it with `App::open_modal`, handle its keys, take its answers.
-3. `ui/<subject>.rs`: a `draw` function. Use `centered` and `popup` from `ui/modal.rs`: they draw the
-   frame and the hint line, whose `Esc` can be tapped. A window that only scrolls a text is drawn by
-   `text_popup` (`ui/text_popup.rs`), and a row of buttons by `pill_row` (`ui/pills.rs`): it leaves none
-   out where it is narrow. What can be clicked gets a `HitId`.
+3. `ui/<subject>.rs`: a `draw` function. What can be clicked gets a `HitId`.
+   - Words, fields and buttons: a list of these parts for `draw_form` (`ui/form.rs`), or a `Dialog`
+     (`ui/dialog.rs`) where they stand in the usual order. The window is as high as they are, and what
+     gives way on a low screen is the same in all of them. `ui/report.rs` is a small one.
+   - Only a text that scrolls: `text_popup` (`ui/text_popup.rs`).
+   - Anything else, a list for example: `centered` and `popup` from `ui/modal.rs` draw the frame and the
+     hint line, whose `Esc` can be tapped. A text field is drawn by `form_field` (`ui/field.rs`), which
+     takes its clicks and sets the cursor, and a row of buttons by `pill_row` (`ui/pills.rs`): it leaves
+     none out where it is narrow. If they have shorter words for that, `in_one_row` picks them.
 
 A window scrolls when it does not fit, keeps its hint line, and works at 80x24 and in the 40 columns of
 a phone.

@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::matrix::recovery::{RecoveryOutcome, set_up};
-use crate::matrix::verify::tests::came;
+use crate::matrix::testing::came;
 use crate::matrix::{
     BackupStatus, DeviceTrust, Left, QrLoginEnd, QrLoginStep, RecoveryStatus, SecretStoreMode,
     WorkerOptions, spawn_with,

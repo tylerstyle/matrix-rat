@@ -20,8 +20,8 @@ use crate::matrix::manage::{ManageCmd, ManageEvent};
 use crate::matrix::outbox;
 use crate::matrix::rooms::tests::timeline_where;
 use crate::matrix::spaces::fake::{self, ME, Reply, Request, Server};
+use crate::matrix::testing::wait_for;
 use crate::matrix::verify::know_member;
-use crate::matrix::verify::tests::wait_for;
 use crate::matrix::{
     IdentityCmd, IdentityWatch, MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, test_folder,
 };

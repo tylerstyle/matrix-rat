@@ -20,6 +20,7 @@ use crate::matrix::push::PushCmd;
 use crate::matrix::saved::SavedCmd;
 use crate::matrix::upload::OutgoingFile;
 use crate::matrix::verify::VerifyCmd;
+use crate::matrix::waited::Unsent;
 use crate::model::ItemRef;
 use crate::picture_metadata::Metadata;
 
@@ -449,11 +450,13 @@ pub enum MatrixCmd {
     /// The server has ended the session of `user_id` ([`MatrixEvent::NeedLogin`],
     /// [`MatrixEvent::NeedReauth`]): the last the app has of the drafts it knows, for the
     /// store of that session, which may lack what was typed or sent just before. From there
-    /// they come back after a login on a new device ([`MatrixEvent::DraftsCameBack`]). Answered
-    /// with [`MatrixEvent::DraftsKept`], before the next login.
+    /// they come back after a login on a new device ([`MatrixEvent::DraftsCameBack`]). With it
+    /// goes how much else the app had that does not come back, for the next login to tell
+    /// ([`MatrixEvent::Waited`]). Answered with [`MatrixEvent::DraftsKept`], before the next login.
     KeepDrafts {
         user_id: String,
         drafts: Vec<LastDraft>,
+        unsent: Unsent,
     },
     /// The room is gone from the room list: remove its stored draft and those of
     /// these threads (by the event they start at), unless the account is still in

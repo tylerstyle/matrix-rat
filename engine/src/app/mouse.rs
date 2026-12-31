@@ -77,13 +77,6 @@ impl App {
             | HitId::Overlay
             | HitId::SavedGap
             | HitId::Message(_) => CursorHint::Default,
-            HitId::Field(_) => {
-                if matches!(&self.modal, Some(Modal::Login(form)) if form.busy.is_some()) {
-                    CursorHint::Default
-                } else {
-                    CursorHint::Pointer
-                }
-            }
             HitId::Room(_)
             | HitId::BarRoom(_)
             | HitId::Reaction(_, _)
@@ -274,24 +267,6 @@ impl App {
                             self.close_viewer();
                         }
                     }
-                    Some(HitId::Field(slot)) => match &mut self.modal {
-                        Some(Modal::Login(_)) => {
-                            self.move_login_focus(|form| form.focus_slot(slot));
-                        }
-                        Some(Modal::Verify(popup)) => {
-                            popup.field_focused = true;
-                            popup.focus = None;
-                        }
-                        Some(Modal::Report(form)) if slot < form.slots() => {
-                            form.focus = slot;
-                        }
-                        Some(Modal::ReasonConfirm(popup))
-                            if slot == crate::modal::ReasonConfirmPopup::REASON =>
-                        {
-                            popup.focus_reason();
-                        }
-                        _ => {}
-                    },
                     Some(HitId::Input(target)) => {
                         let rel_col = hit_rect
                             .map_or(0, |(rect, _)| mouse.column.saturating_sub(rect.x) as usize);

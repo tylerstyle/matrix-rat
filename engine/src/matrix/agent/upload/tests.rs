@@ -324,7 +324,7 @@ async fn a_picture_of_an_agent_that_cannot_be_cleaned_is_not_uploaded() {
 /// the agent's folder is not sent.
 ///
 /// `cargo test matrix::agent -- --ignored --test-threads=1`; makes its own accounts (see
-/// `verify::tests::new_account`).
+/// `testing::new_account`).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a local homeserver"]
 async fn a_verified_user_reads_the_files_that_an_agent_sends() {
@@ -340,9 +340,10 @@ async fn a_verified_user_reads_the_files_that_an_agent_sends() {
     use crate::agent::mcp::{Config, Server};
     use crate::agent::proto::Trust;
     use crate::agent::serve::{Limits, Served};
-    use crate::matrix::verify::tests::{
-        accept_invitations, first_device, new_account, plain_login, verify_each_other, worker_paths,
+    use crate::matrix::testing::{
+        accept_invitations, first_device, new_account, plain_login, worker_paths,
     };
+    use crate::matrix::verify::on_a_server::verify_each_other;
     use crate::matrix::{MatrixCmd, SecretStoreMode};
 
     // The account that `serve` runs as, and the person, who verify each other.

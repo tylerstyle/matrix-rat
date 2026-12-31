@@ -10,7 +10,11 @@ pub(crate) mod composer;
 mod crash;
 mod details;
 mod devices;
+mod dialog;
 mod doctor;
+mod emoji;
+mod field;
+mod form;
 mod gallery;
 mod global_search;
 mod grant;
@@ -22,31 +26,39 @@ pub mod hit;
 #[cfg(test)]
 mod html_cells;
 mod identity;
+mod ignored_users;
 pub(crate) mod image;
 pub(crate) mod jumbo;
 mod keybar;
 mod keybinds;
 mod keywords;
+mod login;
 mod menu;
 mod modal;
 mod nochat;
 mod palette;
 mod people;
 mod pills;
+mod pinned;
 mod poll;
 mod qr_login;
+mod reason_confirm;
+mod recovery;
+mod report;
 mod roominfo;
 mod rooms_bar;
 #[cfg(test)]
 pub(crate) mod rows_in_view;
 mod saved;
 mod search;
+mod settings;
 mod sidebar;
 mod status;
 mod stickers;
 mod text_popup;
 mod threads;
 mod timeline;
+mod toast;
 mod verify;
 
 pub use composer::Mic;
@@ -553,6 +565,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         complete::draw(frame, app, area, composer_area.y, keybar_top);
     }
     status::draw(frame, app, status_area);
+    let cut_send = app.cut_send_is_to_be_read();
+    let cut_send = cut_send.then(|| status::written(frame, status_area));
     let pinned_status_hits = [
         (HitId::UpdateReload, app.hits.rect_of(HitId::UpdateReload)),
         (HitId::WorkerRestart, app.hits.rect_of(HitId::WorkerRestart)),
@@ -670,6 +684,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     image::verify(frame, app);
     app.question_frame_done();
     app.notice_is_drawn();
+    // (A high window may be above the line.)
+    if let Some(line) = cut_send
+        && !line.is_empty()
+        && line == status::written(frame, status_area)
+    {
+        app.cut_send_is_drawn();
+    }
     app.rows_are_drawn();
 }
 

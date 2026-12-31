@@ -7,8 +7,9 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
+use super::field::{Field, form_field};
 use super::hit::{HitId, InputTarget};
-use super::modal::{centered, field, popup, row};
+use super::modal::{centered, popup, row};
 use crate::app::App;
 use crate::app::question::About;
 use crate::keywords::{KeywordsPopup, Pending, confirm_prompt};
@@ -60,18 +61,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
     }
     let input_y = y;
     let input_row = row(inner, input_y);
-    let (cursor, input_rect) = field(
-        frame,
-        &theme,
-        input_row,
-        "Add",
-        &mut state.input,
-        false,
-        true,
-    );
-    app.hits
-        .add(input_row, HitId::InputLabel(InputTarget::Keyword));
-    app.hits.add(input_rect, HitId::Input(InputTarget::Keyword));
+    let add = Field::new("Add", &mut state.input, InputTarget::Keyword).focused(true);
+    form_field(frame, &mut app.hits, &theme, input_row, add);
     let list_top = if inner.height >= input_y + 4 {
         input_y + 2
     } else {
@@ -103,20 +94,14 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
             let offset = idx.checked_sub(state.place.scroll)?;
             (offset < rows).then_some(list_top + offset as u16)
         });
-        // Keep the Add input row (FocusShown) and the confirmed keyword row
-        // (AskedAgainInPlace) uncovered so neither focus nor repeat-tap shifts.
+        // The field stays uncovered, and the row that is asked about, so that a second tap
+        // meets what the first one did. Where that row is scrolled out of view, the first one
+        // in view does: a list that shows none of its rows looks empty.
         let free_start = input_y + 1;
         let area_h = inner.height.saturating_sub(free_start);
-        let q_rows = match pressed.map(|p| p.saturating_sub(free_start)) {
-            Some(rel) => {
-                let range = scroll::question_rows(area_h, rel..rel + 1, lines.len());
-                (free_start + range.start)..(free_start + range.end)
-            }
-            None => {
-                let take = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(area_h);
-                inner.height.saturating_sub(take)..inner.height
-            }
-        };
+        let kept = pressed.unwrap_or(list_top).saturating_sub(free_start);
+        let range = scroll::question_rows(area_h, kept..kept + 1, lines.len());
+        let q_rows = (free_start + range.start)..(free_start + range.end);
         // A question stays open only while its key instruction can be read.
         (q_rows.len() >= keys_rows).then_some((lines, q_rows))
     });
@@ -146,9 +131,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
             )),
             row(inner, status_y),
         );
-    }
-    if let Some(cursor) = cursor {
-        frame.set_cursor_position(cursor);
     }
 }
 

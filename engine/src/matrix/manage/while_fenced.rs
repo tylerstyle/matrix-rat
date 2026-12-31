@@ -16,7 +16,7 @@ use crate::matrix::left::LeftRooms;
 use crate::matrix::manage::tests::{commands, next_manage};
 use crate::matrix::manage::{Change, ManageCmd, ManageEvent, Manager, head};
 use crate::matrix::spaces::fake::{self, Reply, Request, Server};
-use crate::matrix::verify::tests::worker_paths;
+use crate::matrix::testing::worker_paths;
 use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixEventRx, PastMessages, PastShared, SecretStoreMode, SyncStatus,
     WorkerOptions, spawn_with,
