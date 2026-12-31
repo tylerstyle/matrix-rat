@@ -7,6 +7,7 @@
 //! nobody sees it. So its place is looked up in the store, and the message box can say it and lead there.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use matrix_sdk::Client;
 use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
@@ -17,10 +18,13 @@ use matrix_sdk_base::store::{
 };
 use serde::Deserialize;
 
-use super::outbox::{Outbox, Why};
+use super::outbox::{Outbox, Why, WhyNow};
 use super::{MatrixEvent, MatrixEventTx};
-use crate::logsafe;
 use crate::model::ItemRef;
+use crate::{logsafe, rt};
+
+/// After this long it is looked up once more what was refused, if the store did not say it.
+const AGAIN: Duration = Duration::from_secs(5);
 
 /// Why nothing goes out of the send queue of a room now, where the user is told.
 #[derive(Clone, PartialEq, Eq)]
@@ -31,7 +35,8 @@ pub enum HeldUp {
     /// Before anything goes out it is looked up who is to be able to read it.
     Checking,
     /// Something was refused, and goes out only if the user tries it again. `None`: the store does not
-    /// say what. The user has just decided about it, say, and the owner of the queues has not looked yet.
+    /// say what. It could not be read, or the user has just decided about it and the owner of the queues
+    /// has not looked yet. It is looked up again then.
     NotSent(Option<NotSent>),
 }
 
@@ -72,7 +77,7 @@ impl std::fmt::Debug for NotSent {
 /// Tells the app of each room why nothing goes out of it, for as long as it is let.
 pub(super) async fn tells(client: Client, outbox: Outbox, events: MatrixEventTx) {
     let mut reasons = outbox.all_reasons();
-    let mut told = BTreeMap::new();
+    let mut told: BTreeMap<OwnedRoomId, (WhyNow, HeldUp)> = BTreeMap::new();
     let tell = |room: &OwnedRoomId, held_up| {
         let _ = events.send(MatrixEvent::QueueWaits {
             room_id: room.to_string(),
@@ -90,7 +95,10 @@ pub(super) async fn tells(client: Client, outbox: Outbox, events: MatrixEventTx)
         });
         for (room, reason) in now {
             let before = told.get(&room);
-            if before.is_some_and(|(was, _)| *was == reason) {
+            let is_known = |(was, held_up): &(WhyNow, HeldUp)| {
+                *was == reason && *held_up != HeldUp::NotSent(None)
+            };
+            if before.is_some_and(is_known) {
                 continue;
             }
             let held_up = match reason.why {
@@ -104,7 +112,11 @@ pub(super) async fn tells(client: Client, outbox: Outbox, events: MatrixEventTx)
             }
             told.insert(room, (reason, held_up));
         }
-        reasons.changed().await;
+        let is_unknown = |(_, held_up): &(WhyNow, HeldUp)| *held_up == HeldUp::NotSent(None);
+        tokio::select! {
+            () = reasons.changed() => {}
+            () = rt::sleep(AGAIN), if told.values().any(is_unknown) => {}
+        }
     }
 }
 
@@ -206,4 +218,52 @@ async fn thread_of(client: &Client, room: &RoomId, event: &EventId) -> Option<St
     (relation.rel_type.as_deref() == Some("m.thread"))
         .then_some(relation.event_id)?
         .map(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+    use matrix_sdk_base::store::{QueueWedgeError, SerializableEventContent};
+
+    use super::*;
+    use crate::matrix::matrix_event_channel;
+    use crate::matrix::outbox::{ByHand, Input};
+
+    const ROOM: &str = "!room:localhost";
+
+    /// The store did not say it at first, as if it could not be read. Nothing else happens in the room
+    /// that would have anybody look again.
+    #[tokio::test(start_paused = true)]
+    async fn what_was_refused_is_looked_up_again_if_the_store_did_not_say_it() {
+        let nowhere = Client::builder().homeserver_url("http://127.0.0.1:1");
+        let client = nowhere.build().await.unwrap();
+        let session = ByHand::quick();
+        session.comes_back();
+        let room: OwnedRoomId = ROOM.try_into().unwrap();
+        session.hears(Input::Refused(room.clone()));
+        let (tells, mut told) = matrix_event_channel();
+        let telling = rt::spawn(super::tells(client.clone(), session.outbox(), tells));
+        let mut next = async || match told.recv().await.unwrap() {
+            MatrixEvent::QueueWaits { held_up, .. } => held_up,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(next().await, Some(HeldUp::NotSent(None)));
+
+        let words = RoomMessageEventContent::text_plain("hello");
+        let words = SerializableEventContent::new(&words.into()).unwrap();
+        let store = client.state_store();
+        let now = matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now();
+        let writes = store.save_send_queue_request(&room, "1".into(), now, words.into(), 0);
+        writes.await.unwrap();
+        let wrong = QueueWedgeError::GenericApiError { msg: String::new() };
+        let marks = store.update_send_queue_request_status(&room, "1".into(), Some(wrong));
+        marks.await.unwrap();
+        let there = NotSent {
+            thread: None,
+            item: ItemRef::Transaction("1".to_owned()),
+        };
+        let found = rt::timeout(Duration::from_secs(60), next()).await;
+        assert_eq!(found.unwrap(), Some(HeldUp::NotSent(Some(there))));
+        telling.abort();
+    }
 }

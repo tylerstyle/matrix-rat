@@ -95,7 +95,7 @@ mod worker_tests;
 pub(super) use gate::Shut;
 pub(super) use handle::{BROKEN, Keeper, Manner, Outbox, is_up_to_date};
 pub(super) use looks::People;
-pub(super) use reasons::ReasonHere;
+pub(super) use reasons::{ReasonHere, WhyNow};
 pub(super) use rules::PAUSES;
 pub(super) use seen::SyncSeen;
 #[cfg(all(test, not(target_family = "wasm")))]
