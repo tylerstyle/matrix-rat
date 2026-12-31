@@ -27,6 +27,7 @@ use super::older_messages::{PageEffectFence, first_event_id, page_back, start_lo
 use super::to_show::prepare_messages;
 use super::{DetachedForward, is_joined, polls, to_send};
 use crate::logsafe;
+use crate::matrix::held_up::RefusedHere;
 use crate::matrix::outbox::ReasonHere;
 use crate::matrix::safety::{IgnoredSet, is_ignored_in};
 use crate::matrix::{DetachedTimeline, MatrixEvent, threads};
@@ -727,6 +728,7 @@ struct RoomForwardHooks {
     ended_polls: polls::EndedRx,
     /// Why something waits in the room's send queue.
     reason: ReasonHere,
+    refused: RefusedHere,
     found: to_send::Found,
     read_threads: threads::ReadThreads,
     asked: HashSet<OwnedEventId>,
@@ -894,6 +896,7 @@ impl RoomForwardHooks {
             &mut self.reuse,
             &mut self.requests,
             self.reason.now().is_some(),
+            self.refused.now(),
         )
         .await;
         self.ended_polls.mark(&mut messages);
@@ -999,6 +1002,7 @@ impl ForwardHooks for RoomForwardHooks {
             () = self.requests.found() => {}
             () = self.ended_polls.changed() => {}
             () = self.reason.changed() => {}
+            () = self.refused.changed() => {}
         }
     }
 
@@ -1071,6 +1075,7 @@ pub(super) async fn forward(
     left: crate::matrix::left::LeftRooms,
     ended_polls: polls::EndedRx,
     reason: ReasonHere,
+    refused: RefusedHere,
     ctl: UnboundedReceiver<ForwardCtl>,
 ) {
     if !is_joined(&room, &left) {
@@ -1121,6 +1126,7 @@ pub(super) async fn forward(
         requests: crate::matrix::asked::Requests::default(),
         ended_polls,
         reason,
+        refused,
         found: to_send::Found::default(),
         read_threads: threads::ReadThreads::default(),
         asked: HashSet::new(),

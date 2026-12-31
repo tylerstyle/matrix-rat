@@ -381,6 +381,9 @@ pub enum MatrixEvent {
     },
     /// The session ended while it was being put into the send queue: it may go out all the same.
     EditUnsure(u64),
+    /// The deletion of a [`MatrixCmd::Redact`] is not in the send queue, and the message still there. An
+    /// [`Self::ActionFailed`] says why, unless the session ended.
+    NotDeleted(ItemRef),
     /// A message of ours, known by its `number` in the send queue until then, is with the server,
     /// which calls it `event_id`.
     MessageWent {
@@ -899,6 +902,8 @@ impl MatrixEvent {
                 vec![Some(format!("send {send}")), text(reason)],
             ),
             Self::EditUnsure(send) => ("EditUnsure", vec![Some(format!("send {send}"))]),
+            // (Its `Debug` has no id.)
+            Self::NotDeleted(item) => ("NotDeleted", vec![Some(format!("{item:?}"))]),
             Self::MessageWent { number, event_id } => {
                 ("MessageWent", vec![id(number), id(event_id)])
             }

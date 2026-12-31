@@ -11,7 +11,7 @@ use crate::model::{Message, MsgKind, Reaction, SendState};
 
 impl App {
     /// Whether something of the selected message could not be sent: the message itself
-    /// (one of ours), or a change of ours to it (an edit, a deletion, a reaction).
+    /// (one of ours), or a change of ours to it (an edit, a deletion, a reaction, a vote).
     pub(crate) fn selected_failed(&self) -> bool {
         self.timeline
             .selected
@@ -114,6 +114,7 @@ impl App {
                 if message.state == SendState::Sent && message.failed_change().is_some() =>
             {
                 let (item, is_edit) = (message.item.clone(), message.edit_error.is_some());
+                let is_deletion = message.delete_error.is_some();
                 if !self.is_demo() {
                     if !self.worker_live() {
                         self.show_toast("Not connected; cannot discard failed change right now");
@@ -122,6 +123,9 @@ impl App {
                     if let (Some(item), Some(room_id)) = (item, self.room_id()) {
                         if is_edit {
                             self.edits.thrown_away(&item);
+                        }
+                        if is_deletion {
+                            self.on_not_deleted(&item);
                         }
                         self.send_matrix(MatrixCmd::Discard { room_id, item });
                     }
@@ -169,7 +173,7 @@ impl App {
                 // Del again on it before the timeline shows it gone puts nothing back
                 // a second time.
                 let first = self.drafts.discard_once(&item);
-                self.edits.forget(&item);
+                self.edits.is_deleted(&item);
                 self.send_matrix(MatrixCmd::Redact {
                     room_id,
                     item,

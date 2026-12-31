@@ -106,6 +106,7 @@ fn parts(m: &Message) -> [(&'static str, usize); 12] {
         + m.edit_error.as_ref().map_or(0, s)
         + m.delete_error.as_ref().map_or(0, s)
         + m.reaction_error.as_ref().map_or(0, s)
+        + m.vote_error.as_ref().map_or(0, s)
         + m.thread.as_ref().map_or(0, |thread| {
             thread
                 .latest
@@ -267,10 +268,11 @@ async fn measure_bytes_per_message() {
             std::mem::size_of_val(&m.upload) + std::mem::size_of_val(&m.send_error),
         ),
         (
-            "edit_error + delete_error + reaction_error + waits + held",
+            "edit_error + delete_error + reaction_error + vote_error + waits + held",
             std::mem::size_of_val(&m.edit_error)
                 + std::mem::size_of_val(&m.delete_error)
                 + std::mem::size_of_val(&m.reaction_error)
+                + std::mem::size_of_val(&m.vote_error)
                 + std::mem::size_of_val(&m.waits)
                 + std::mem::size_of_val(&m.held),
         ),

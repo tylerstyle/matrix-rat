@@ -88,6 +88,7 @@ Send nothing to `matrix-rust-sdk` that an AI wrote ([DECISIONS.md](DECISIONS.md#
 | `refused_token.rs` | A message that was refused because the session was over blocks its room after the next login. | the SDK takes the mark off after any login |
 | `rooms/as_written.rs` | In a room that is opened anew, texts that wait stand above the photos that were sent before them. | the SDK lists both in one order |
 | `rooms/noted.rs` | A change of a message that is just being sent waits beside the queue. The SDK makes the edit once the message has arrived. If it has not got the message in its cache then, it asks the server, and if that gives nothing it drops the change with a line in its log. | the SDK keeps the change, or tells of it |
+| `rooms/refused.rs`, `held_up/refused.rs`, `convert/unsent_edit.rs` | The server refuses an edit of a message that was just being sent, a reaction to one (if a sync brings the message before the answer to the request), or a vote. The timeline does not know it, so there is no mark, the chat shows the old text, nothing can be tried again or thrown away, and all that is sent in the room later waits behind it. | the timeline tells of all that was refused, and of votes too |
 | `rooms/polls.rs` | A poll is ended by the time of this computer's clock, and votes are missing or too many. | the SDK takes the server's time |
 
 ## Streams, wakers and errors

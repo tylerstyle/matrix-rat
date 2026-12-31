@@ -67,6 +67,9 @@ pub(super) fn marker(message: &Message, repeated_shield: bool) -> Vec<(String, R
     if let Some(why) = &message.reaction_error {
         parts.push((not_sent("reaction", why), Role::Error));
     }
+    if let Some(why) = &message.vote_error {
+        parts.push((not_sent("vote", why), Role::Error));
+    }
     let waiting = message.waits.labels();
     parts.extend(waiting.map(|label| (label.to_owned(), Role::Muted)));
     parts

@@ -51,6 +51,10 @@ const HEARD: &[(&str, &str)] = &[
     ),
     ("JumpFailed", "a toast, instead of the jump"),
     (
+        "NotDeleted",
+        "the changes of the message: they are there again",
+    ),
+    (
         "OwnProfileResult",
         "the window of the own profile, or a toast",
     ),

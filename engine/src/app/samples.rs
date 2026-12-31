@@ -602,6 +602,7 @@ samples! {
         reason: text("Could not edit"),
     }];
     EditUnsure => |asked| vec![MatrixEvent::EditUnsure(edited(asked))];
+    NotDeleted => |asked| vec![MatrixEvent::NotDeleted(deleted(asked))];
     MessageWent => |_| vec![MatrixEvent::MessageWent {
         number: text("number"),
         event_id: text("$went:localhost"),
@@ -1057,6 +1058,15 @@ fn edited(asked: &Asked) -> u64 {
         MatrixCmd::Edit { send, .. } => Some(*send),
         _ => None,
     })
+}
+
+/// The last message that was to be deleted.
+fn deleted(asked: &Asked) -> crate::model::ItemRef {
+    let last = asked.last(|command| match command {
+        MatrixCmd::Redact { item, .. } => Some(item.clone()),
+        _ => None,
+    });
+    last.unwrap_or_else(|| crate::model::ItemRef::Event(text("$event")))
 }
 
 fn directory(asked: &Asked) -> u64 {

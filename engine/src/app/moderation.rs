@@ -211,7 +211,7 @@ impl App {
     }
 
     /// `own`: it is our own message, which needs no permission.
-    fn delete_for_a_reason(
+    pub(super) fn delete_for_a_reason(
         &mut self,
         room_id: String,
         item: ItemRef,
@@ -239,7 +239,7 @@ impl App {
             return self.reason_refused(self.offline_or_demo_reason().to_owned());
         }
         self.modal = None;
-        self.edits.forget(&item);
+        self.edits.is_deleted(&item);
         self.send_matrix(MatrixCmd::Redact {
             room_id,
             item,

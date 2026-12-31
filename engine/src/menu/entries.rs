@@ -333,6 +333,7 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
             FailedChange::Edit => "Discard edit",
             FailedChange::Deletion => "Keep the message",
             FailedChange::Reaction => "Remove the reaction",
+            FailedChange::Vote => "Discard vote",
             FailedChange::Several => "Discard what was not sent",
         };
         items.push(Item::action(keys, label, Timeline, Action::Delete));

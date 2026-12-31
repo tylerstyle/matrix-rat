@@ -658,6 +658,7 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
         edit_error,
         delete_error,
         reaction_error,
+        vote_error,
         waits,
         held,
         shield,
@@ -778,6 +779,7 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
     edit_error.hash(h);
     delete_error.hash(h);
     reaction_error.hash(h);
+    vote_error.hash(h);
     waits.hash(h);
     held.hash(h);
     shield.map(|shield| discriminant(&shield)).hash(h);

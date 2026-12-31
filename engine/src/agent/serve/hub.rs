@@ -268,6 +268,7 @@ impl Hub {
             | MatrixEvent::EditNoted(_)
             | MatrixEvent::EditNotSent { .. }
             | MatrixEvent::EditUnsure(_)
+            | MatrixEvent::NotDeleted(_)
             | MatrixEvent::MessageWent { .. }
             | MatrixEvent::MessagesFound(_)
             | MatrixEvent::FilesUnsure { .. }

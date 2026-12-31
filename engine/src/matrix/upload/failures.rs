@@ -31,19 +31,56 @@ pub fn failure_reason(error: &matrix_sdk::Error) -> String {
     if file_gone(error) {
         return FILE_GONE.to_owned();
     }
+    if let Some(answer) = kept(error) {
+        return in_words(answer.status, answer.is_too_large, answer.said);
+    }
     let matrix_sdk::Error::Http(http) = error else {
         return short(&error.to_string());
     };
-    if matches!(http.client_api_error_kind(), Some(ErrorKind::TooLarge)) {
-        return "too large for the server".to_owned();
-    }
     match http.as_client_api_error() {
-        Some(api) if api.status_code.as_u16() == 413 => "too large for the server".to_owned(),
-        Some(api) if api.status_code.as_u16() == 403 => "not allowed in this room".to_owned(),
-        Some(api) if api.status_code.as_u16() == 429 => "the server asks to slow down".to_owned(),
-        Some(api) => short(&format!("the server said: {api}")),
+        Some(api) => {
+            let is_too_large = matches!(http.client_api_error_kind(), Some(ErrorKind::TooLarge));
+            in_words(api.status_code.as_u16(), is_too_large, api)
+        }
         None => "the server could not be reached".to_owned(),
     }
+}
+
+/// What the server answered with `status`, which `said` says in its own words.
+fn in_words(status: u16, is_too_large: bool, said: impl std::fmt::Display) -> String {
+    match status {
+        _ if is_too_large => "too large for the server".to_owned(),
+        413 => "too large for the server".to_owned(),
+        403 => "not allowed in this room".to_owned(),
+        429 => "the server asks to slow down".to_owned(),
+        _ => short(&format!("the server said: {said}")),
+    }
+}
+
+/// An answer of the server as the send queue keeps it in the store.
+struct Kept<'a> {
+    status: u16,
+    is_too_large: bool,
+    said: &'a str,
+}
+
+/// The answer that `error` was, if it is one that the send queue kept. That is only a text then, such as
+/// "the server returned an error: [403 / M_FORBIDDEN] You may not" (ruma-common 0.21.0, `api::error`).
+fn kept(error: &matrix_sdk::Error) -> Option<Kept<'_>> {
+    let matrix_sdk::Error::SendQueueWedgeError(wedge) = error else {
+        return None;
+    };
+    let QueueWedgeError::GenericApiError { msg } = &**wedge else {
+        return None;
+    };
+    let said = msg.strip_prefix("the server returned an error: ")?;
+    let (code, _) = said.strip_prefix('[')?.split_once(']')?;
+    let (status, kind) = code.split_once(" / ").unwrap_or((code, ""));
+    Some(Kept {
+        status: status.parse().ok()?,
+        is_too_large: kind == "M_TOO_LARGE",
+        said,
+    })
 }
 
 /// One line of bounded length without control characters: the text may come from the
@@ -55,6 +92,48 @@ pub(super) fn short(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After a restart, and where only the store knows that something was refused.
+    #[test]
+    fn an_answer_that_the_send_queue_kept_is_said_like_a_fresh_one() {
+        use matrix_sdk::HttpError;
+        use matrix_sdk::ruma::api::client::uiaa::UiaaResponse;
+        use matrix_sdk::ruma::api::error::{ErrorBody, FromHttpResponseError, StandardErrorBody};
+
+        for (status, kind, words) in [
+            (403, ErrorKind::Forbidden, "not allowed in this room"),
+            (413, ErrorKind::Unknown, "too large for the server"),
+            (400, ErrorKind::TooLarge, "too large for the server"),
+            (429, ErrorKind::Unknown, "the server asks to slow down"),
+            (
+                500,
+                ErrorKind::Unknown,
+                "the server said: [500 / M_UNKNOWN] no",
+            ),
+        ] {
+            let body = ErrorBody::Standard(StandardErrorBody::new(kind, "no".to_owned()));
+            let answer = body.into_error(status.try_into().unwrap());
+            let answer = FromHttpResponseError::Server(UiaaResponse::MatrixError(answer));
+            let fresh = matrix_sdk::Error::from(HttpError::from(answer));
+            assert_eq!(failure_reason(&fresh), words);
+            let kept = QueueWedgeError::from(&fresh);
+            assert_eq!(failure_reason(&kept.into()), words);
+        }
+        // The last ones say something in brackets, but are no answers of the server.
+        for other in [
+            "",
+            "no answer",
+            "the server returned an error: [no number] no",
+            "the server returned an error: [403",
+            "[403 / M_FORBIDDEN] no",
+            "error 7 [429] while reading",
+        ] {
+            let msg = other.to_owned();
+            let kept = QueueWedgeError::GenericApiError { msg };
+            let words = short(&kept.to_string());
+            assert_eq!(failure_reason(&kept.into()), words);
+        }
+    }
 
     #[test]
     fn a_file_gone_before_its_upload_says_so() {

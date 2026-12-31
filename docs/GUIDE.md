@@ -253,8 +253,9 @@ come from the server within 10 seconds. What is behind them goes on.
 
 A change of a message that could not be sent comes back into the message box as a change, once the box is empty and
 the message is on the screen. Until then only the running matrix-rat has it: it is gone when you close it, when
-your session ends, when you leave the room, or when the message is deleted. There is room for 20 changes that are
-on their way or wait for you. One more stays in the message box.
+your session ends, when you leave the room, or when the message is deleted. If you deleted the message yourself and
+that fails, the change comes back. There is room for 20 changes that are on their way or wait for you. One more
+stays in the message box.
 
 If the connection stops while something is being sent, matrix-rat may not know whether it went, and says so: look
 in the chat before you send it again. You get a text back, and files if none of them went. If some did, attach the
@@ -292,15 +293,17 @@ way as the one before you log out. If the window is too small to show that, matr
 and does not leave.
 
 On a `✕`, press `Enter` to try again or `Del` to throw it away. `Del` puts the text of a message back into
-the message box, but not a file, a sticker, a poll or an edit. **Until you have dealt with it, what you
-send after it in that room waits.**
+the message box, but not a file, a sticker, a poll or an edit. A message whose edit was not sent shows you the
+new text, or the new poll, until then: `Enter` sends it, `Del` brings the old one back. **Until you have dealt
+with it, what you send after it in that room waits.**
 
 `Del` on a file that is still on its way cancels it, also while matrix-rat reads it or prepares a picture. In the
 moment in which it is handed over for sending you are told to press it again.
 
-An edit, a deletion or a reaction can fail in the same way, also on somebody else's message. While one waits, for
-the connection or behind something with a `✕`, it says so (`◌ deletion waiting`): you see it already, the others do
-not. The `✕` may be in another conversation of the room, a thread, say: they share one line.
+An edit, a deletion, a reaction or a vote can fail in the same way, also on somebody else's message. While an edit,
+a deletion or a reaction waits, for the connection or behind something with a `✕`, it says so (`◌ deletion
+waiting`): you see it already, the others do not. The `✕` may be in another conversation of the room, a thread, say:
+they share one line.
 
 If your session ends for good while messages wait, because you signed it out from another device, say, they
 are not sent. After the next login with the same account, each text is a draft in its room or thread again.

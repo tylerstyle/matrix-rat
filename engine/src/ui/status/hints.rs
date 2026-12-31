@@ -124,6 +124,7 @@ fn timeline(hints: &mut Hints) {
             Some(FailedChange::Edit) => "discard edit",
             Some(FailedChange::Deletion) => "keep message",
             Some(FailedChange::Reaction) => "remove reaction",
+            Some(FailedChange::Vote) => "discard vote",
             Some(FailedChange::Several) | None => "discard",
         };
         hints.add(Action::Delete, discard);
