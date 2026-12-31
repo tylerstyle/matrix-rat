@@ -425,6 +425,7 @@ impl Timelines {
         mut self,
         late_members: super::late_members::LateMembers,
     ) -> Self {
+        self.lanes.set_late_members(late_members.clone());
         self.late_members = late_members;
         self
     }

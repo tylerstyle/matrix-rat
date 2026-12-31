@@ -17,8 +17,8 @@
 //! taken, the room is not done either ([`super::on_its_way`]).
 //!
 //! When it is looked at: before the sync begins ([`LateMembers::begin`]), with every sync answer
-//! ([`LateMembers::see_who_is_encrypted`]), when a room is opened, before something goes out past the
-//! send queues ([`LateMembers::see_to`]), and as soon as the user has turned encryption
+//! ([`LateMembers::see_who_is_encrypted`]), when a room is opened, before something goes into a send queue
+//! (`Turn::write`) or out past it ([`LateMembers::see_to`]), and as soon as the user has turned encryption
 //! on (`Door::turned_encryption_on`). While it is not known whether a room is encrypted, nothing is
 //! done: who comes and goes is looked at there as in an encrypted one. Reactions need none of it: the
 //! SDK does not encrypt them.

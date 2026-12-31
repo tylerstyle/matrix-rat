@@ -30,7 +30,8 @@
 //!
 //! When somebody may have been missed is not known here. Whoever sends says so ([`LateMembers::see_to`]):
 //! the owner of the send queues (`outbox`) before it lets a room go on, and the door (`direct`) before
-//! something goes out past them. While all is well nobody looks at a room for a message.
+//! something goes out past them. While all is well nobody holds the counts against the list for a
+//! message. Only whether the list was given up since the room is encrypted is asked before each.
 //!
 //! In rooms that are not encrypted the list stays as it was when it was fetched, on a server that
 //! tells of the members in the timeline only.

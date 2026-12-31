@@ -184,6 +184,41 @@ async fn what_is_sent_before_anybody_told_of_the_encryption_is_for_who_is_there_
     }
 }
 
+/// A message is written in the moment in which the store has the room as encrypted, and nobody has
+/// looked at that answer yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_written_before_anybody_told_of_the_encryption_is_for_who_is_there_now() {
+    let (server, room, late) = a_clear_room_in_a_session().await;
+    let (timelines, mut events, _watches) = live_timelines_of(room.client(), &LeftRooms::default());
+    let mut timelines = timelines.with_late_members(late);
+    timelines
+        .handle(MatrixCmd::OpenRoom {
+            room_id: ROOM.to_owned(),
+            generation: 1,
+        })
+        .await;
+    timeline_where(&mut events, ROOM, 1, |_| true).await;
+    encryption_is(&room, Some(encryption())).await;
+    timelines
+        .handle(MatrixCmd::Send {
+            send: 1,
+            room_id: ROOM.to_owned(),
+            message: crate::format::parse("hello"),
+            reply_to: None,
+        })
+        .await;
+    for _ in 0..1000 {
+        if sent_as(&server, "m.room.encrypted") > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(sent_as(&server, "m.room.encrypted"), 1);
+    assert_eq!(lists_asked_for(&server), 2);
+    bob_came_and_eve_went(&room).await;
+    assert_eq!(done(&room.client()).await, only_this());
+}
+
 /// The task that follows the answers ended by a crash and was started again.
 #[tokio::test]
 async fn a_room_encrypted_while_nobody_followed_the_answers_has_its_list_given_up() {
