@@ -12,7 +12,7 @@ use crate::input::{InputEvent, KeyCode, KeyModifiers};
 use crate::keymap::{self, Context, Keymap};
 use crate::matrix::{MatrixCmd, MatrixHandle};
 use crate::modal::Modal;
-use crate::model::{ItemRef, MsgKind, SendState};
+use crate::model::{ItemRef, Message, MsgKind, SendState};
 
 #[test]
 fn typing_and_sending() {
@@ -169,6 +169,101 @@ fn edit_last_leaves_a_message_that_was_not_sent_to_the_messages_pane() {
     assert_eq!(app.compose_mode, ComposeMode::Normal);
     assert_eq!(app.focus, Pane::Timeline);
     assert_eq!(app.timeline.selected, Some(1));
+}
+
+/// It waits like one that was not tried yet, and nobody has to decide about it.
+#[test]
+fn edit_last_edits_a_message_that_is_tried_again_by_itself() {
+    let failed: [fn(&mut Message); 2] = [
+        |message| {
+            message.state = SendState::Failed;
+            message.tried_again.message = true;
+        },
+        |message| {
+            message.edit_error = Some("trying again".into());
+            message.tried_again.changes.edit = true;
+        },
+    ];
+    for fails in failed {
+        let mut app = with_messages(&[(true, "sent"), (true, "tried again")]);
+        fails(&mut app.rooms[0].messages[1]);
+        app.perform(Action::EditLast);
+        assert_eq!(app.compose_mode, ComposeMode::Edit(1));
+        assert_eq!(app.composer.text(), "tried again");
+    }
+}
+
+/// However far a message is: whoever may edit it with the key finds it in the menu and in the palette, too.
+#[test]
+fn the_menu_and_the_palette_offer_edit_exactly_where_the_key_does_it() {
+    type Change = fn(&mut Message);
+    let poll = || crate::model::PollInfo {
+        editable: true,
+        ..Default::default()
+    };
+    let file = || crate::gallery::testing::attachment("a.txt", crate::model::MediaKind::File);
+    let changes: [(&str, bool, Change); 12] = [
+        ("sent", true, |_| {}),
+        ("an action", true, |it| it.kind = MsgKind::Emote),
+        ("waits", true, |it| {
+            (it.state, it.held) = (SendState::Sending, true);
+        }),
+        ("tried again", true, |it| {
+            it.state = SendState::Failed;
+            it.tried_again.message = true;
+        }),
+        ("refused", true, |it| it.state = SendState::Failed),
+        ("its edit was refused", true, |it| {
+            it.edit_error = Some("no".into());
+        }),
+        ("a poll", true, |it| it.poll = Some(Default::default())),
+        ("a poll that has ended", false, |it| {
+            it.poll = Some(crate::model::PollInfo {
+                ended: true,
+                ..Default::default()
+            });
+        }),
+        ("a file that was lost", false, |it| {
+            (it.state, it.send_lost) = (SendState::Failed, true);
+        }),
+        ("deleted", false, |it| it.kind = MsgKind::Redacted),
+        ("a deleted poll", false, |it| {
+            it.kind = MsgKind::Redacted;
+            it.poll = Some(Default::default());
+        }),
+        ("of somebody else", false, |it| it.own = false),
+    ];
+    for (which, can_be, change) in changes {
+        let mut app = with_messages(&[(true, "mine")]);
+        let message = &mut app.rooms[0].messages[0];
+        change(message);
+        if let Some(it) = message.poll.as_mut().filter(|it| !it.ended) {
+            *it = poll();
+        }
+        if message.send_lost {
+            message.file = Some(file());
+        }
+        let number = ItemRef::Transaction("1".into());
+        let event = ItemRef::Event("$1:example.org".into());
+        let is_sent = message.state == SendState::Sent;
+        message.item = Some(if is_sent { event } else { number });
+        for connected in [true, false] {
+            let facts = crate::menu::MessageFacts {
+                connected,
+                ..Default::default()
+            };
+            let items = crate::menu::message_items(&app.messages()[0], facts, &app.keymap);
+            let offers = items.iter().any(|item| item.label == "Edit");
+            assert_eq!(offers, can_be, "the menu: {which}");
+        }
+        app.set_focus(Pane::Timeline);
+        app.timeline.selected = Some(0);
+        assert_eq!(app.palette_context().selection.can_edit, can_be, "{which}");
+        app.perform(Action::Edit);
+        let edits = app.compose_mode == ComposeMode::Edit(0)
+            || matches!(app.modal, Some(Modal::PollForm(_)));
+        assert_eq!(edits, can_be, "the key: {which}");
+    }
 }
 
 #[test]

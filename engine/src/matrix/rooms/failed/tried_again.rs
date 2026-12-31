@@ -44,6 +44,7 @@ async fn only_what_is_tried_again_by_itself_still_waits_after_it_has_failed() {
                 .find(|message| message.failed_any())
                 .unwrap();
             assert_eq!(failed.tried_again, is_known, "{status}");
+            assert_eq!(failed.failed_for_good(), status == 403);
             let waits = usize::from(failed.is_waiting()) + failed.changes_waiting();
             assert_eq!(waits, usize::from(status == CUT));
             assert!(

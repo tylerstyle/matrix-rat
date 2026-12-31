@@ -275,6 +275,9 @@ of one. It says so before you write anything there, as that would wait as well.
 
 If you are offline, messages wait and go out once you are back, even after a restart.
 
+You can still change a message or a poll that has not gone out: with `e`, or with **Edit** in its menu. It goes out
+as if you had written it that way. One with a `✕` is sent again with the new text. A file cannot be changed.
+
 After an outage, a pause or a sleep the first message in an encrypted room waits a moment more, four seconds at
 most: matrix-rat asks who is in the room, and with which devices, so that new ones can read it, too. If messages
 could go out but nothing new comes in, they wait ten seconds, once for each outage.

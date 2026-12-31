@@ -9,7 +9,7 @@
 //! ([`TriedAgain`]). At the message it is said to have failed, with the reason. But whoever counts what
 //! waits counts it, too ([`Message::is_waiting`], [`Message::changes_waiting`]).
 
-use super::Message;
+use super::{Message, SendState};
 
 const EDIT: &str = "◌ edit waiting";
 const DELETION: &str = "◌ deletion waiting";
@@ -64,6 +64,18 @@ impl Message {
     /// Whether it is a message of ours that waits, also after a try that failed.
     pub fn is_waiting(&self) -> bool {
         self.held || self.tried_again.message
+    }
+
+    /// Whether something of it could not be sent ([`Self::failed_any`]) and is not tried again by itself: the
+    /// user decides about it.
+    pub fn failed_for_good(&self) -> bool {
+        let TriedAgain { message, changes } = self.tried_again;
+        let for_good = |failed: bool, again: bool| failed && !again;
+        for_good(self.state == SendState::Failed, message)
+            || for_good(self.edit_error.is_some(), changes.edit)
+            || for_good(self.delete_error.is_some(), changes.deletion)
+            || for_good(self.reactions.iter().any(|it| it.failed), changes.reaction)
+            || self.vote_error.is_some()
     }
 
     /// How many changes of ours to it wait, also after a try that failed: one of each kind at most.

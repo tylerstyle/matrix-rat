@@ -272,7 +272,10 @@ fn a_message_that_was_sent_meanwhile_is_not_discarded_or_replied_to() {
     let (mut app, mut terminal, mut commands) = connected(vec![first.clone(), sending]);
     sent(&mut commands);
     right_click(&mut app, &mut terminal, "on its way");
-    assert_eq!(labels(&app), ["Copy text", "Message details", "Discard"]);
+    assert_eq!(
+        labels(&app),
+        ["Edit", "Copy text", "Message details", "Discard"]
+    );
     // The server confirms it while the menu is open: same id, now an event.
     // The menu, made for something unsent, closes.
     timeline(
@@ -301,6 +304,7 @@ fn a_message_that_was_sent_meanwhile_is_not_discarded_or_replied_to() {
         labels(&app),
         [
             "Try sending again",
+            "Edit",
             "Copy text",
             "Message details",
             "Discard"
