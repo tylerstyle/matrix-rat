@@ -1,5 +1,5 @@
-//! Text typed and pasted into the fields of these windows: moved in and clicked into, no longer
-//! than a server takes, and made safe before it is drawn or sent.
+//! Text typed and pasted into the fields of these windows: moved in and clicked into, kept to a
+//! length, and made safe before it is drawn or sent.
 
 use super::*;
 
