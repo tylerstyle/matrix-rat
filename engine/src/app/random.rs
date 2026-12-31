@@ -463,7 +463,17 @@ impl<'a> Run<'a> {
             .set_key_bar(self.app.platform.is_browser() && phone);
     }
 
+    /// What the user has in front of them now. Where a frame has found out something that only the
+    /// next one tells (a question had no room), the app draws that at once.
     fn draw(&mut self) {
+        self.app.take_dirty();
+        self.draw_frame();
+        if self.app.take_dirty() {
+            self.draw_frame();
+        }
+    }
+
+    fn draw_frame(&mut self) {
         let app = &mut self.app;
         #[cfg_attr(
             not(test),
@@ -1744,6 +1754,10 @@ mod tests {
         ("whether to leave a room whose details did not come", &[
             "181818684b0b519ef1b005b6962c84ee",
         ]),
+        ("why the details of a room did not come, once there was no room to ask", &[
+            "1b8b0a0697bfe284eecf5e83acc0e800",
+        ]),
+        ("why a verification ended, below words that were scrolled", &["0d59f3fd62ade93ed2d9"]),
         ("the way out of the new recovery key, its buttons, its file", &[
             "42010200", "42010300", "45010300",
         ]),

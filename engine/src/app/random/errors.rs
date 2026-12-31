@@ -288,12 +288,14 @@ pub(super) fn put(app: &mut App) {
         },
         Modal::Recovery(form) => form.error = error(),
         Modal::Verify(popup) if popup.has_field(&app.verify) => popup.say_why_not(ERROR),
-        Modal::Verify(_) => {
+        Modal::Verify(popup) if popup.kind == PopupKind::Flow => {
             if let Some(flow) = &mut app.verify.flow {
                 let reason = ERROR.to_owned();
                 flow.stage = VerifyStage::Cancelled { reason };
+                popup.rearm();
             }
         }
+        Modal::Verify(_) => {}
         Modal::New(form) => match form.stage {
             Stage::Browse => form.dir_error = error(),
             Stage::Choose
@@ -334,14 +336,20 @@ pub(super) fn put(app: &mut App) {
                 Some(save) => save.error = error(),
                 None => shown.old_key_left = true,
             },
-            KeysStage::SetUp(form) => match &mut form.step {
-                SetUpStep::Password { rejected, .. } => *rejected = true,
-                step => *step = SetUpStep::Failed(ERROR.to_owned()),
-            },
-            KeysStage::Catch(form) => match &mut form.step {
-                CatchStep::Key { rejected, .. } => *rejected = true,
-                step => *step = CatchStep::Failed(ERROR.to_owned()),
-            },
+            KeysStage::SetUp(form) => {
+                if let SetUpStep::Password { rejected, .. } = &mut form.step {
+                    *rejected = true;
+                } else {
+                    form.show(SetUpStep::Failed(ERROR.to_owned()));
+                }
+            }
+            KeysStage::Catch(form) => {
+                if let CatchStep::Key { rejected, .. } = &mut form.step {
+                    *rejected = true;
+                } else {
+                    form.show(CatchStep::Failed(ERROR.to_owned()));
+                }
+            }
             KeysStage::Status => {}
         },
         Modal::Saved(popup) => match &mut popup.stage {
