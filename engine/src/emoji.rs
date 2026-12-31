@@ -371,7 +371,7 @@ impl RecentEmoji {
     }
 
     /// Loads recent emoji for `owner` from `storage`; missing, unreadable or other-account
-    /// data falls back cleanly to an empty list for `owner`. As `saved.rs` does with its
+    /// data falls back cleanly to an empty list for `owner`. As `saved/store.rs` does with its
     /// list: a damaged file (oversized, not text, unreadable, not ours, of an older
     /// version) is set aside
     /// (`recent-emoji.json.damaged`), and one a newer matrix-rat wrote stays as it is
