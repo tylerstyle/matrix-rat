@@ -24,7 +24,8 @@ const IN_NO_MENU: &str = "\
     cycle_theme toggle_sidebar search search_all space_next space_prev filter_unread \
     filter_people room_active last_room jump_to_date send_notice settings new_room \
     invite_user accept_invite decline_invite withdraw_knock start_verification close_thread \
-    context_menu jump_to_unread toggle_unread mark_all_read close_chat doctor decline_call \
+    context_menu jump_to_unread go_to_not_sent toggle_unread mark_all_read close_chat doctor \
+    decline_call \
     identity_changes accept_identity withdraw_verification sidebar_top sidebar_bottom \
     open_call go_to_new_room go_to_old_room saved_messages create_poll stickers open_pinned \
     jump_to_newest jump_to_oldest pause_audio cancel_compose compose_in_editor paste_picture \
@@ -37,7 +38,8 @@ const IN_BOTH_APPS: &str = "\
     toggle_sidebar emoji attach search space_next space_prev space_info filter_unread \
     filter_people room_active last_room jump_to_date send_notice settings new_room room_info \
     leave_room invite_user accept_invite decline_invite withdraw_knock start_verification \
-    close_thread context_menu jump_to_unread toggle_unread mark_all_read close_chat doctor \
+    close_thread context_menu jump_to_unread go_to_not_sent toggle_unread mark_all_read \
+    close_chat doctor \
     archive_room decline_call identity_changes accept_identity withdraw_verification \
     sidebar_top sidebar_bottom reply edit react delete delete_with_reason copy copy_code \
     save open open_call go_to_new_room go_to_old_room open_thread jump_to_reply pin_message \

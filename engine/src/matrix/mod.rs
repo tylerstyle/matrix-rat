@@ -36,6 +36,7 @@ mod first_room;
 pub(crate) mod fuzzing;
 mod grant;
 mod handle;
+mod held_up;
 mod home;
 mod identity;
 mod invite;
@@ -163,6 +164,7 @@ use fence::Unfenced;
 #[cfg(any(test, feature = "fuzzing"))]
 pub use grant::CodeData;
 pub use grant::{GrantEnd, GrantStep, GrantSupport};
+pub use held_up::{HeldUp, NotSent};
 pub use identity::{IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch};
 #[cfg(test)]
 pub use invite::IdentityKey;
@@ -193,6 +195,7 @@ pub use people::{
     Membership, OwnProfile, OwnProfileAction, UserProfile, UserSharedRoom, UserVerifyStatus,
     fallback_localpart,
 };
+pub use rooms::noted::NotedEdit;
 pub use saved::{MAX_FETCH as SAVED_MAX_FETCH, SavedCmd, SavedEvent};
 #[cfg(target_family = "wasm")]
 pub(crate) use sdk_error::CopiedError;
@@ -1301,11 +1304,14 @@ impl Worker {
         };
         let mut entries = room_list_entries(&room_list);
 
+        let fenced = || waited::fenced(&self.fenced);
+        // Before anything else comes into the drafts: only what stands at the top of one is seen.
+        Box::pin(waited::taken_out(client, &fenced)).await;
+
         // What still waited when an earlier session ended comes back as drafts, before the app
         // or the first answer has anything to do with the store.
         // (On the heap: see `the_future_of_the_session_loop_stays_small`.)
         let mut waited = None;
-        let fenced = || waited::fenced(&self.fenced);
         if self.options.take_waited {
             let taken = Box::pin(waited::take(client, &self.paths, &user_id, &fenced)).await;
             if taken

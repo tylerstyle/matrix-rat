@@ -3,6 +3,7 @@
 //! SDK would ask for it itself, in the middle of the queueing.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,10 +34,10 @@ use crate::model::ItemRef;
 use crate::rt;
 
 /// How often it is looked whether it was heard that a message went out.
-const HEARD_LOOK: Duration = Duration::from_millis(50);
+pub(super) const HEARD_LOOK: Duration = Duration::from_millis(50);
 /// How often at most, for one that is not there any more. It leaves the send queue a moment before
 /// that is heard.
-const HEARD_LOOKS: usize = 20;
+pub(super) const HEARD_LOOKS: usize = 20;
 /// Where the content of a message says which other one it belongs to.
 const RELATES_TO: &str = "m.relates_to";
 /// Of how many messages that went out it is kept what became of them.
@@ -53,6 +54,8 @@ const LOOKED_AT: usize = 50;
 #[derive(Clone)]
 pub(super) struct Went {
     lately: Arc<Mutex<VecDeque<(OwnedTransactionId, OwnedEventId)>>>,
+    /// How often news were missed.
+    missed: Arc<AtomicUsize>,
     events: MatrixEventTx,
 }
 
@@ -61,6 +64,7 @@ impl Went {
     pub(super) fn listen(client: &Client, events: MatrixEventTx) -> (Self, rt::JoinHandle<()>) {
         let went = Self {
             lately: Arc::default(),
+            missed: Arc::default(),
             events,
         };
         let mut news = client.send_queue().subscribe();
@@ -80,14 +84,17 @@ impl Went {
                     },
                 ..
             }) => self.tell(transaction_id, event_id),
+            Ok(_) => {}
             // More may be sent at once than the send queue keeps the news of.
-            Ok(_) | Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Lagged(_)) => {
+                self.missed.fetch_add(1, Ordering::Relaxed);
+            }
             Err(RecvError::Closed) => return false,
         }
         true
     }
 
-    fn tell(&self, number: OwnedTransactionId, sent: OwnedEventId) {
+    pub(super) fn tell(&self, number: OwnedTransactionId, sent: OwnedEventId) {
         let _ = self.events.send(MatrixEvent::MessageWent {
             number: number.to_string(),
             event_id: sent.to_string(),
@@ -97,6 +104,11 @@ impl Went {
             lately.pop_front();
         }
         lately.push_back((number, sent));
+    }
+
+    /// Counts how often news were missed: a message may have gone out in between without a word.
+    pub(super) fn missed(&self) -> usize {
+        self.missed.load(Ordering::Relaxed)
     }
 
     /// The id from the server of the message with this `number`, if it went out lately.

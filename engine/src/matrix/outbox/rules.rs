@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 
+use super::reasons::WhyNow;
 use super::{Devices, Hold, Input, Question, Queue, Why};
 use crate::matrix::late_devices::ANSWER;
 use crate::matrix::sync_retry::GRACE;
@@ -419,15 +420,22 @@ impl Rules {
         rooms.map(|(id, _)| id.clone()).collect()
     }
 
+    /// What [`Self::waits_for`] says of all rooms, without those of which there is nothing to say.
+    pub(super) fn reasons(&self, now: Instant, fenced: bool) -> BTreeMap<OwnedRoomId, WhyNow> {
+        let rooms = self.rooms.iter();
+        let reasons = rooms.filter_map(|(id, room)| {
+            let why = self.waits_for(id, now, fenced)?;
+            let news = if why == Why::Earlier { room.news } else { 0 };
+            Some((id.clone(), WhyNow { why, news }))
+        });
+        reasons.collect()
+    }
+
     /// What to tell the user of a message that waits in `room` at `now`. `None` as well while the
     /// app is paused, the store is fenced or the session is over.
     ///
     /// The order is another than that of the holds. Without a connection it is no use to know that a
     /// message is tried again in ten seconds.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "nobody tells the user of it yet")
-    )]
     pub(super) fn waits_for(&self, room: &RoomId, now: Instant, fenced: bool) -> Option<Why> {
         let room = self.rooms.get(room)?;
         if self.session.held_with_all(fenced).is_some() || room.on.is_some() {

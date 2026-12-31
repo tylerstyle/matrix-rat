@@ -416,6 +416,7 @@ impl App {
     /// Re-opens the active room/thread with a fresh generation, flushes any unsent draft,
     /// and asks again what the open window waits for, after a session or worker restart.
     pub(super) fn resume_after_restart(&mut self) {
+        self.watch_edits_again();
         self.ask_emotes_again();
         if !self.chat_closed && self.room().is_some_and(|room| !room.is_pending()) {
             if let Some(root) = self.threads.open_root().map(str::to_owned) {

@@ -1,5 +1,6 @@
 //! Changes of ours to a message (an edit, its deletion, a reaction to it) that are shown already,
-//! while they still wait behind something in the room that could not be sent.
+//! while they still wait in the room's send queue: there is no connection, or something before them
+//! could not be sent.
 //!
 //! The others see the message as it was, for as long as that takes. So it is said next to it.
 //! What could not be sent itself is another matter ([`super::Message::failed_change`]).

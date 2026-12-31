@@ -263,10 +263,14 @@ others again. A sticker, a poll or a vote does not come back. A big file in the 
 
 | Behind the message | Means |
 |---|---|
-| `◌ sending`, `◌ waiting` | It is on its way, or waits for one before it |
+| `◌ sending`, `◌ waiting` | It is on its way, or waits: for the connection, or for one before it |
 | `◌ encrypting…`, `◌ uploading…` | A file on its way, with the percentage where it is known |
 | `✕ not sent: … · trying again` | The network or the server had trouble. It goes out by itself |
 | `✕ not sent: …` | It failed, for the reason that stands there. You decide |
+
+While something waits, the lower edge of the message box says why, too: `2 messages wait: no connection`. If it says
+that something was not sent, a click on these words or `Alt-X` leads there, also into a thread of the room or out
+of one. It says so before you write anything there, as that would wait as well.
 
 If you are offline, messages wait and go out once you are back, even after a restart.
 
@@ -294,8 +298,9 @@ send after it in that room waits.**
 `Del` on a file that is still on its way cancels it, also while matrix-rat reads it or prepares a picture. In the
 moment in which it is handed over for sending you are told to press it again.
 
-An edit, a deletion or a reaction can fail in the same way, also on somebody else's message. While one waits behind
-something with a `✕`, it says so (`◌ deletion waiting`): you see it already, the others do not.
+An edit, a deletion or a reaction can fail in the same way, also on somebody else's message. While one waits, for
+the connection or behind something with a `✕`, it says so (`◌ deletion waiting`): you see it already, the others do
+not. The `✕` may be in another conversation of the room, a thread, say: they share one line.
 
 If your session ends for good while messages wait, because you signed it out from another device, say, they
 are not sent. After the next login with the same account, each text is a draft in its room or thread again.

@@ -50,8 +50,8 @@ use crate::keybar::BarKey;
 use crate::keymap::{ACTIONS, Keymap, Preset};
 use crate::keywords::KeywordsState;
 use crate::matrix::{
-    BigUploadState, BigUploadUpdate, Interrupted, MatrixCmd, MatrixEvent, MatrixHandle,
-    RecoveryStatus, RoomCategory, SyncStatus,
+    BigUploadState, BigUploadUpdate, Interrupted, KeywordsEvent, MatrixCmd, MatrixEvent,
+    MatrixHandle, RecoveryStatus, RoomCategory, SyncStatus,
 };
 use crate::menu::Run;
 use crate::modal::{LoginForm, Modal, Setting, SettingKind};
@@ -721,6 +721,18 @@ const BEGUN: &[Begun] = &[
         let delete = About::Entry(Run::Do(Action::Delete));
         stage.app.set_window_asks(Some(delete));
     }),
+    ("a word that is to notify", BOTH, |stage| {
+        stage.app.open_keywords();
+        stage.hear(MatrixEvent::Keywords(KeywordsEvent::List {
+            watch: stage.app.keywords.next_watch,
+            keywords: vec!["lunch".to_owned()],
+            total: 1,
+        }));
+        for letter in "tea".chars() {
+            stage.press(KeyCode::Char(letter));
+        }
+        stage.press(KeyCode::Enter);
+    }),
     ("a message that is being written", BOTH, |stage| {
         for letter in "Hello @bo".chars() {
             stage.press(KeyCode::Char(letter));
@@ -1066,6 +1078,8 @@ impl Stage {
         app.images.take_redraw();
         app.take_dirty();
         app.take_notices_with_icons();
+        // (Where the user wants no notices, the pictures are asked for with the next tick.)
+        app.send_avatar_requests();
         app.take_worker_restart_request();
         app.take_pending_drafts_load_user();
         app.take_pending_drafts_remove_request();
@@ -1606,6 +1620,7 @@ const STAYS: &[Stays] = &[
             "images.playing.next_anim_id",
             "images.spinner",
             "images.viewer_seq",
+            "keywords.next_request",
             "keywords.next_watch",
             "manage.requests",
             "modal_gen",
@@ -1911,7 +1926,6 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
         "counters: they count on, and nothing here counts them",
         &[
             "bookmarks.next_request",
-            "keywords.next_request",
             "notes.next_id",
             "notes.notes.next_seq",
         ],

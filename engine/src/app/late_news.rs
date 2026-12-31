@@ -371,6 +371,12 @@ fn by_hand(generation: u64) -> Vec<MatrixEvent> {
         },
         MatrixEvent::TextUnsure(1),
         MatrixEvent::EditQueued(1),
+        MatrixEvent::EditNoted(crate::matrix::NotedEdit {
+            send: 1,
+            room_id: "!a".into(),
+            message: "1".into(),
+            change: "2".into(),
+        }),
         MatrixEvent::EditNotSent {
             send: 1,
             reason: "the session ended".into(),
@@ -391,6 +397,10 @@ fn by_hand(generation: u64) -> Vec<MatrixEvent> {
                 first: None,
                 step: crate::matrix::LaneStep::Earlier,
             }),
+        },
+        MatrixEvent::QueueWaits {
+            room_id: a(),
+            held_up: Some(crate::matrix::HeldUp::NoConnection),
         },
         MatrixEvent::BigUpload(BigUploadUpdate {
             upload: 1,

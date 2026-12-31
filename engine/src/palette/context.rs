@@ -301,6 +301,8 @@ pub struct PaletteContext {
     pub has_successor: bool,
     /// Whether the open room continues an older room (it was made by an upgrade).
     pub has_predecessor: bool,
+    /// Whether something in the open room was not sent, and holds up what was written after it.
+    pub has_not_sent: bool,
     /// Effective keymap for displaying dynamic shortcuts.
     pub keymap: keymap::Keymap,
 }
@@ -367,6 +369,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("has_last_room", &self.has_last_room)
             .field("has_successor", &self.has_successor)
             .field("has_predecessor", &self.has_predecessor)
+            .field("has_not_sent", &self.has_not_sent)
             .finish_non_exhaustive()
     }
 }
