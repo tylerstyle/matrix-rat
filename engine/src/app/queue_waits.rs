@@ -5,6 +5,8 @@
 //! What was not sent and is among the loaded messages of the open conversation counts as shown
 //! ([`Place::Shown`]), also if the user has scrolled away from it: it is marked there, and as nothing
 //! waits for it yet, the box is silent. Once something does, the box says so and leads there.
+//!
+//! What failed and is tried again by itself waits like the rest, and is counted with it.
 
 use super::App;
 use super::sends_wait::Said;
@@ -147,8 +149,8 @@ impl App {
         let held_up = self.held_up_here()?;
         let (mut messages, mut changes) = (0, 0);
         for message in self.messages() {
-            messages += usize::from(message.held);
-            changes += message.waits.labels().count();
+            messages += usize::from(message.is_waiting());
+            changes += message.changes_waiting();
         }
         let place = self.not_sent_here().map(|not_sent| self.place_of(not_sent));
         let leads_to = place.is_some().then_some(Action::GoToNotSent);

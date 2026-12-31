@@ -26,10 +26,12 @@ use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent};
 use crate::model::{ChangesWaiting, FailedChange, ItemRef, Message, MsgKind, SendState};
 
+mod changed;
 mod not_loaded;
 mod noted;
 mod on_a_server;
 mod told;
+mod tried_again;
 
 const ROOM: &str = "!failed:localhost";
 /// A message of ours, and one of bob's, on the server from the start.
@@ -37,6 +39,8 @@ const MINE: &str = "$mine:localhost";
 const BOBS: &str = "$bobs:localhost";
 /// How long a failed message waits before it is tried again by itself.
 const PAUSES: &[Duration] = &[Duration::from_secs(3600)];
+/// Instead of a status: the connection ends before there is an answer.
+const CUT: u16 = 1;
 /// What a message says that the server takes and does not answer until it is let.
 const HELD_BACK: &str = "held back";
 /// What the server calls that message then.
@@ -49,6 +53,8 @@ enum Refused {
     Edit,
     /// Our new message saying this.
     Message(&'static str),
+    /// Our new poll.
+    Poll,
     Reaction,
     Vote,
     Deletion,
@@ -68,6 +74,7 @@ impl Refused {
             Self::Message(text) => {
                 message && !edit && request.body.contains(&format!("\"{text}\""))
             }
+            Self::Poll => poll && !edit,
             Self::Reaction => request.path.contains("/send/m.reaction/"),
             Self::Vote => (request.path).contains("/send/org.matrix.msc3381.poll.response/"),
             Self::Deletion => request.path.contains("/redact/"),
@@ -153,6 +160,9 @@ impl Stage {
                     return None;
                 }
                 let status = refusing.load(Ordering::SeqCst);
+                if status == CUT && refused.matches(request) {
+                    return Some(fake::Reply::Cut);
+                }
                 if status != 0 && refused.matches(request) {
                     let errcode = match (status, refused) {
                         (403, _) => "M_FORBIDDEN",

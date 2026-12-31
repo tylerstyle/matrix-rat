@@ -423,6 +423,7 @@ fn unsent_messages_can_be_retried_or_discarded() {
         labels(&message_items(&failed, CONNECTED, &keys())),
         [
             "Try sending again",
+            "Edit",
             "Copy text",
             "Message details",
             "Discard"
@@ -432,14 +433,24 @@ fn unsent_messages_can_be_retried_or_discarded() {
     sending.state = SendState::Sending;
     assert_eq!(
         labels(&message_items(&sending, CONNECTED, &keys())),
-        ["Copy text", "Message details", "Discard"]
+        ["Edit", "Copy text", "Message details", "Discard"]
     );
     // Its file lost (a reload of the page): not tried again, only discarded.
     let mut lost = failed.clone();
     lost.send_lost = true;
+    lost.file = Some(crate::gallery::testing::attachment(
+        "a.txt",
+        crate::model::MediaKind::File,
+    ));
     assert_eq!(
         labels(&message_items(&lost, CONNECTED, &keys())),
-        ["Copy text", "Message details", "Discard"]
+        [
+            "Copy text",
+            "Open file",
+            "Download original",
+            "Message details",
+            "Discard"
+        ]
     );
 }
 

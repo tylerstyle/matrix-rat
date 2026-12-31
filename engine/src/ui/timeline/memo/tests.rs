@@ -939,6 +939,7 @@ fn change(world: &mut World, dice: &mut Dice, made: &mut usize) -> String {
             message.vote_error = why(dice);
             message.send_error = why(dice);
             message.send_lost = dice.below(2) == 0;
+            message.tried_again.message = dice.below(2) == 0;
             for reaction in &mut message.reactions {
                 reaction.failed = !reaction.failed;
             }

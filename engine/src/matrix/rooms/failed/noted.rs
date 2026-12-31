@@ -141,7 +141,7 @@ impl Stage {
     }
 
     /// All that was handed over is in the store.
-    async fn all_is_stored(&mut self) {
+    pub(super) async fn all_is_stored(&mut self) {
         let is_noted = self.timelines.all_queued_so_far(ROOM);
         is_noted.await.unwrap();
         while self.timelines.actions.join_next().await.is_some() {}

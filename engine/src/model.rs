@@ -21,7 +21,7 @@
 //! | `deletion.rs` | who deleted a message, and why |
 //! | `undecrypted.rs` | why a message cannot be read, and what would help |
 //! | `shield.rs` | the doubt about who really sent a message |
-//! | `changes.rs` | which changes of ours to a message still wait to be sent |
+//! | `changes.rs` | which changes of ours to a message still wait to be sent, and what is tried again by itself |
 //! | `names.rs` | people of the same name told apart, and names cut to fit |
 //! | `demo.rs` | the rooms of the demo |
 //!
@@ -44,7 +44,7 @@ mod thread;
 mod undecrypted;
 
 pub use attachment::{Attachment, AudioMeta, ImageInfo, ImageSource, MediaKind, MediaRef};
-pub use changes::ChangesWaiting;
+pub use changes::{ChangesWaiting, TriedAgain};
 pub use deletion::{DeletedBy, Deletion};
 #[cfg(any(test, feature = "fuzzing"))]
 pub use demo::DEMO_IMAGE;

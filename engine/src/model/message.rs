@@ -8,7 +8,7 @@ use std::fmt;
 
 use super::{
     Attachment, ChangesWaiting, Deletion, ImageInfo, MediaKind, PollInfo, ReadBy, Shield,
-    ThreadSummary, UtdWhy, disambiguated,
+    ThreadSummary, TriedAgain, UtdWhy, disambiguated,
 };
 
 #[derive(Clone, Default)]
@@ -91,6 +91,8 @@ pub struct Message {
     pub waits: ChangesWaiting,
     /// A message of ours that waits there, too.
     pub held: bool,
+    /// What failed and is tried again by itself: it still waits, though it has a reason above.
+    pub tried_again: TriedAgain,
     /// A doubt about who really sent this (encrypted rooms only).
     pub shield: Option<Shield>,
     /// Mentions (`m.mentions`) carried by the message, used to preserve them on edit.
@@ -137,6 +139,7 @@ impl fmt::Debug for Message {
             .field("vote_error", &self.vote_error.is_some())
             .field("waits", &self.waits)
             .field("held", &self.held)
+            .field("tried_again", &self.tried_again)
             .field("shield", &self.shield)
             .field("utd", &self.utd)
             .field("deleted", &self.deleted)
@@ -350,15 +353,18 @@ impl Message {
 
     /// Whether the user can change this message: their own text, `/me` action, or an
     /// open unvoted poll, not a file, a picture, or something deleted.
+    ///
+    /// The key, the menu and the palette all ask this. How far the message is does not matter: while the
+    /// server does not have it, the new text takes the place of the old one in the send queue. That is so
+    /// as well after a try that failed. If the server had refused it, it is sent again with the new text.
     pub fn editable(&self) -> bool {
-        if let Some(poll) = &self.poll {
-            return self.own && !poll.ended && poll.editable;
+        if !self.own || !matches!(self.kind, MsgKind::Text | MsgKind::Emote | MsgKind::Notice) {
+            return false;
         }
-        self.own
-            && self.image.is_none()
-            && self.file.is_none()
-            && self.local.is_none()
-            && matches!(self.kind, MsgKind::Text | MsgKind::Emote | MsgKind::Notice)
+        match &self.poll {
+            Some(poll) => poll.editable && !poll.ended,
+            None => self.image.is_none() && self.file.is_none() && self.local.is_none(),
+        }
     }
 
     /// Whether `file` is audio, voice, or video (played rather than opened as a document).
