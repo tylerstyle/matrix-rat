@@ -13,13 +13,19 @@
 //! are not among them, so all of these are the same case.
 //!
 //! First the list is given up and that is saved, then the room is noted as done. If the app ends in
-//! between, it is done once more, which costs nothing.
+//! between, it is done once more, which costs nothing. While a list is on its way that is not to be
+//! taken, the room is not done either ([`super::on_its_way`]).
 //!
 //! When it is looked at: before the sync begins ([`LateMembers::begin`]), with every sync answer
-//! ([`LateMembers::see_who_is_encrypted`]), when a room is opened or something goes out past the send queues
-//! ([`LateMembers::compare`]), and as soon as the user has turned encryption on
-//! (`Door::turned_encryption_on`). While it is not known whether a room is encrypted, nothing is done:
-//! who comes and goes is looked at there as in an encrypted one.
+//! ([`LateMembers::see_who_is_encrypted`]), when a room is opened, before something goes out past the
+//! send queues ([`LateMembers::see_to`]), and as soon as the user has turned encryption
+//! on (`Door::turned_encryption_on`). While it is not known whether a room is encrypted, nothing is
+//! done: who comes and goes is looked at there as in an encrypted one. Reactions need none of it: the
+//! SDK does not encrypt them.
+//!
+//! What stays: what lies in a send queue already as the SDK takes in that the room is encrypted, and goes
+//! out before that answer is looked at here, goes by the old list. A room that was left and joined
+//! again within answers that were missed here counts as done.
 
 use std::collections::HashSet;
 
@@ -87,11 +93,13 @@ impl LateMembers {
     /// anything goes out.
     pub(in crate::matrix) async fn begin(&self, client: &Client) {
         let mut since = self.since_encrypted.lock().await;
+        let (done, damaged) = read(client).await;
         *since = SinceEncrypted {
-            done: Some(read(client).await),
-            ..Default::default()
+            done: Some(done),
+            changed: damaged,
+            unfinished: false,
         };
-        since.keep(|room| client.get_room(room).is_some_and(|room| is_joined(&room)));
+        since.keep(|room| is_in(client, room));
         self.see_to_new_ones(&mut since, client, client.joined_rooms(), true)
             .await;
     }
@@ -110,16 +118,26 @@ impl LateMembers {
         self.see_to_new_ones(&mut since, client, rooms, false).await;
     }
 
-    /// Gives up the list of `room` if it is encrypted and not done yet.
-    pub(in crate::matrix) async fn see_to_if_encrypted(&self, room: &Room) {
-        self.see_to_encrypted(&room.client(), vec![room.clone()])
+    /// Sees to all rooms, and forgets those that the user is not in: answers were missed.
+    pub(super) async fn see_to_all_encrypted(&self, client: &Client) {
+        let mut since = self.since_encrypted.lock().await;
+        since.keep(|room| is_in(client, room));
+        self.see_to_new_ones(&mut since, client, client.joined_rooms(), false)
             .await;
     }
 
-    /// The same for each of `rooms`.
-    pub(super) async fn see_to_encrypted(&self, client: &Client, rooms: Vec<Room>) {
+    /// Gives up the list of `room` if it is encrypted and not done yet.
+    pub(in crate::matrix) async fn see_to_if_encrypted(&self, room: &Room) {
         let mut since = self.since_encrypted.lock().await;
-        self.see_to_new_ones(&mut since, client, rooms, false).await;
+        self.see_to_new_ones(&mut since, &room.client(), vec![room.clone()], false)
+            .await;
+    }
+
+    /// Gives up the list of `room`, which is encrypted by now, whether the store knows that or not.
+    pub(in crate::matrix) async fn give_up_since_encrypted(&self, room: &Room) {
+        self.see_to_if_encrypted(room).await;
+        // (If the store does not know it yet: there was nothing to see to.)
+        self.give_up_list(room).await;
     }
 
     async fn see_to_new_ones(
@@ -152,8 +170,10 @@ impl LateMembers {
         } else {
             let mut all_saved = true;
             for room in new {
+                // Asked first: what is asked for after that is of a time after the encryption.
+                let another_comes = self.comes_unheard(room.room_id());
                 give_up(&room);
-                if self.save_given_up(&room).await {
+                if !another_comes && self.save_given_up(&room).await {
                     since.add(room.room_id().to_owned());
                 } else {
                     all_saved = false;
@@ -195,25 +215,30 @@ fn is_joined(room: &Room) -> bool {
     room.state() == RoomState::Joined
 }
 
-/// The rooms that are done. If that cannot be read, none is: that costs a fetch for each room that is
-/// written in.
-async fn read(client: &Client) -> HashSet<OwnedRoomId> {
+fn is_in(client: &Client, room: &OwnedRoomId) -> bool {
+    client.get_room(room).is_some_and(|room| is_joined(&room))
+}
+
+/// The rooms that are done, and whether the note of them is damaged. If it cannot be read, none is:
+/// that costs a fetch for each room that is written in.
+async fn read(client: &Client) -> (HashSet<OwnedRoomId>, bool) {
     let bytes = match client.state_store().get_custom_value(DONE).await {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return HashSet::new(),
+        Ok(None) => return Default::default(),
         Err(err) => {
             tracing::warn!(
                 why = %logsafe::kind(&err),
                 "could not read whose members were looked at since they are encrypted"
             );
-            return HashSet::new();
+            return Default::default();
         }
     };
     let rooms = (bytes.len() <= MAX_BYTES).then(|| serde_json::from_slice(&bytes).ok());
-    rooms.flatten().unwrap_or_else(|| {
-        tracing::warn!("the note of the encrypted rooms is damaged: it is made anew");
-        HashSet::new()
-    })
+    if let Some(rooms) = rooms.flatten() {
+        return (rooms, false);
+    }
+    tracing::warn!("the note of the encrypted rooms is damaged: it is made anew");
+    (HashSet::new(), true)
 }
 
 /// Whether that could be done.

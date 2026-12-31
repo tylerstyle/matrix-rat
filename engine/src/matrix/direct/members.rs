@@ -61,9 +61,16 @@ impl Door {
     /// it now (`late_members::since_encrypted`). The server took it, though the store may not know of it
     /// yet.
     pub(in crate::matrix) async fn turned_encryption_on(&self, room: &Room) {
-        let late_members = &self.0.late_members;
-        late_members.give_up_list(room).await;
-        late_members.see_to_if_encrypted(room).await;
+        self.0.late_members.give_up_since_encrypted(room).await;
+    }
+
+    /// Does `work`, in the course of which the SDK may load the members of `room` by itself.
+    pub(in crate::matrix) async fn while_a_list_comes<T>(
+        &self,
+        room: &Room,
+        work: impl Future<Output = T>,
+    ) -> T {
+        self.0.late_members.while_a_list_comes(room, work).await
     }
 
     /// Has the store know who is in `room`: `members_no_sync` and `get_member_no_sync` tell it then.
@@ -76,18 +83,11 @@ impl Door {
         if room.are_members_synced() {
             return Ok(());
         }
-        // In a room that is not encrypted nobody looks who comes and goes meanwhile.
-        let was_clear = !may_be_encrypted(room);
         #[expect(clippy::disallowed_methods, reason = "given up at the write fence")]
         let loading = room.sync_members();
-        match self.send(limit, loading).await {
-            Ok(loaded) => {
-                if was_clear && may_be_encrypted(room) {
-                    // The list may be from before the room was encrypted.
-                    self.0.late_members.give_up_list(room).await;
-                }
-                loaded.map_err(Unsaid::Failed)
-            }
+        let loading = self.while_a_list_comes(room, self.send(limit, loading));
+        match loading.await {
+            Ok(loaded) => loaded.map_err(Unsaid::Failed),
             Err(GivenUp::Fenced) => Err(Unsaid::Blocked(Blocked::Fenced)),
             Err(GivenUp::TimedOut) => Err(Unsaid::Late),
         }

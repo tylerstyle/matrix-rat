@@ -107,8 +107,10 @@ impl Flow {
             .check_live(&chat)
             .map_err(|blocked| format!("Could not {ASK}: {blocked}"))?;
         let methods = vec![VerificationMethod::SasV1];
+        // (The SDK looks once more who is in the chat, and loads the list if it is not whole.)
         let asking = identity.request_verification_with_methods(methods);
-        match self.door.send(crate::matrix::manage::STEPS, asking).await {
+        let asking = self.door.send(crate::matrix::manage::STEPS, asking);
+        match self.door.while_a_list_comes(&chat, asking).await {
             Ok(asked) => asked.map_err(|err| could_not(ASK, &err)),
             Err(given_up) => Err(given_up.in_words("the verification request was sent")),
         }

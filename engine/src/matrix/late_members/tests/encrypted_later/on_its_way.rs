@@ -1,0 +1,178 @@
+//! A list of members that was asked for before the room was encrypted, and comes after it.
+
+use super::*;
+use crate::matrix::own_lists::DirectChats;
+
+/// Every list but the first has bob instead of eve, but the second is of a time before that, and on
+/// its `way` until there is a permit.
+fn an_old_one_on_its_way(way: &Arc<Semaphore>) -> impl Fn(usize) -> fake::Reply + use<> {
+    let way = way.clone();
+    move |n| match n {
+        1 => fake::Reply::Held(way.clone(), list(&[(fake::ME, "join"), (EVE, "join")])),
+        n => bob_for_eve(n),
+    }
+}
+
+async fn until_asked(server: &fake::Server, times: usize) {
+    while lists_asked_for(server) < times {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Whatever has the SDK load the list.
+#[derive(Clone, Copy, Debug)]
+enum Loads {
+    Door,
+    /// For the names in the room.
+    OpenRoom,
+    /// As it does by itself when an invitation to a direct chat is accepted.
+    Joining,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_asked_for_before_the_encryption_is_not_taken_as_whole_after_it() {
+    for how in [Loads::Door, Loads::OpenRoom, Loads::Joining] {
+        let way = Arc::new(Semaphore::new(0));
+        let (server, room, late) = stage(false, 2, an_old_one_on_its_way(&way)).await;
+        encryption_is(&room, None).await;
+        late.begin(&room.client()).await;
+        give_up(&room);
+        let (timelines, _events, _watches) =
+            live_timelines_of(room.client(), &LeftRooms::default());
+        let mut timelines = timelines.with_late_members(late.clone());
+        let (loaded, door, late_too) = (room.clone(), door_with(&late), late.clone());
+        match how {
+            Loads::Door => {
+                let limit = Duration::from_secs(20);
+                tokio::spawn(async move { door.load_members(&loaded, limit).await.is_ok() });
+            }
+            Loads::OpenRoom => {
+                timelines
+                    .handle(MatrixCmd::OpenRoom {
+                        room_id: ROOM.to_owned(),
+                        generation: 1,
+                    })
+                    .await;
+            }
+            Loads::Joining => {
+                tokio::spawn(async move {
+                    let direct = DirectChats::default().with_late_members(late_too);
+                    let (client, id) = (loaded.client(), loaded.room_id());
+                    direct
+                        .joining(&client, id, loaded.sync_members())
+                        .await
+                        .is_ok()
+                });
+            }
+        }
+        until_asked(&server, 2).await;
+        becomes_encrypted(&late, &room).await;
+        // Whatever becomes of the app now.
+        assert_eq!(done(&room.client()).await, HashSet::new(), "{how:?}");
+
+        way.add_permits(1);
+        until_done(&room).await;
+        about_to_send(&room).await;
+        bob_came_and_eve_went(&room).await;
+        assert_eq!(lists_asked_for(&server), 3, "{how:?}");
+        assert!(late.known().on_its_way.is_empty());
+    }
+}
+
+/// While it is not known, those who come are looked at. Then it is known for a while that it is not.
+#[tokio::test]
+async fn a_list_asked_for_while_nothing_was_known_of_the_encryption_is_not_taken_either() {
+    let way = Arc::new(Semaphore::new(0));
+    let (server, room, late) = stage(false, 2, an_old_one_on_its_way(&way)).await;
+    late.begin(&room.client()).await;
+    give_up(&room);
+    assert!(room.encryption_state().is_unknown());
+    let loads = tokio::spawn({
+        let (room, door) = (room.clone(), door_with(&late));
+        async move { door.load_members(&room, Duration::from_secs(20)).await }
+    });
+    until_asked(&server, 2).await;
+    encryption_is(&room, None).await;
+    let news = [member_event(BOB, "join"), member_event(EVE, "leave")];
+    answered(&late, &room, answer(&news, &[])).await;
+    becomes_encrypted(&late, &room).await;
+    way.add_permits(1);
+    assert!(loads.await.unwrap().is_ok());
+    about_to_send(&room).await;
+    bob_came_and_eve_went(&room).await;
+}
+
+/// It is known all the time that the room may be encrypted: the list is loaded once.
+#[tokio::test]
+async fn a_list_that_was_on_its_way_while_everybody_was_heard_is_taken() {
+    let way = Arc::new(Semaphore::new(0));
+    let (server, room, late) = stage(false, 2, an_old_one_on_its_way(&way)).await;
+    late.begin(&room.client()).await;
+    give_up(&room);
+    let loads = tokio::spawn({
+        let (room, door) = (room.clone(), door_with(&late));
+        async move { door.load_members(&room, Duration::from_secs(20)).await }
+    });
+    until_asked(&server, 2).await;
+    becomes_encrypted(&late, &room).await;
+    assert_eq!(done(&room.client()).await, only_this());
+    way.add_permits(1);
+    assert!(loads.await.unwrap().is_ok());
+    assert!(room.are_members_synced());
+    assert_eq!(lists_asked_for(&server), 2);
+}
+
+/// The write fence goes up just as the list came: the store has it as whole.
+#[tokio::test]
+async fn a_list_from_before_the_encryption_that_could_not_be_given_up_is_so_with_the_next_look() {
+    let way = Arc::new(Semaphore::new(0));
+    let lists = an_old_one_on_its_way(&way);
+    let kept = Kept::with_lists(move |n| lists(n + 1)).await;
+    let room = kept.room();
+    encryption_is(&room, None).await;
+    let fenced = Arc::new(AtomicBool::new(false));
+    let late = LateMembers::fenced_by(fenced.clone());
+    late.begin(&kept.client).await;
+    give_up(&room);
+    let loads = tokio::spawn({
+        let (room, door) = (room.clone(), door_with(&late));
+        async move { door.load_members(&room, Duration::from_secs(20)).await }
+    });
+    until_asked(&kept.server, 1).await;
+    becomes_encrypted(&late, &room).await;
+    fenced.store(true, Ordering::SeqCst);
+    way.add_permits(1);
+    assert!(loads.await.unwrap().is_ok());
+    assert_eq!(kept.state().await, (HashSet::new(), true));
+
+    fenced.store(false, Ordering::SeqCst);
+    // An answer that is not about this room.
+    let news = RoomUpdates::default();
+    late.see_who_is_encrypted(&kept.client, &news).await;
+    assert_eq!(kept.state().await, (only_this(), false));
+}
+
+/// Whoever asked for it does not wait to the end.
+#[tokio::test]
+async fn a_room_is_done_with_the_next_look_if_nobody_waits_for_its_old_list_any_more() {
+    let way = Arc::new(Semaphore::new(0));
+    let (server, room, late) = stage(false, 2, an_old_one_on_its_way(&way)).await;
+    encryption_is(&room, None).await;
+    late.begin(&room.client()).await;
+    give_up(&room);
+    let loads = tokio::spawn({
+        let (room, door) = (room.clone(), door_with(&late));
+        async move { door.load_members(&room, Duration::from_secs(20)).await }
+    });
+    until_asked(&server, 2).await;
+    becomes_encrypted(&late, &room).await;
+    assert_eq!(done(&room.client()).await, HashSet::new());
+    loads.abort();
+    assert!(loads.await.is_err());
+
+    let news = RoomUpdates::default();
+    late.see_who_is_encrypted(&room.client(), &news).await;
+    assert_eq!(done(&room.client()).await, only_this());
+    about_to_send(&room).await;
+    bob_came_and_eve_went(&room).await;
+}

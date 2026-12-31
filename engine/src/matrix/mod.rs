@@ -1436,7 +1436,8 @@ impl Worker {
         if !uploads.is_empty() || more > 0 {
             self.emit(MatrixEvent::BigUploadsInterrupted { uploads, more });
         }
-        let direct_chats = own_lists::DirectChats::default();
+        let direct_chats =
+            own_lists::DirectChats::default().with_late_members(late_members.clone());
         let timelines = rooms::Timelines::new(
             client.clone(),
             self.events.clone(),

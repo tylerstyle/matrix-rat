@@ -14,6 +14,8 @@ use crate::matrix::left::LeftRooms;
 use crate::matrix::manage::tests::{commands, next_manage};
 use crate::matrix::manage::{ManageCmd, ManageEvent};
 
+mod on_its_way;
+
 fn encryption() -> Value {
     json!({ "algorithm": "m.megolm.v1.aes-sha2" })
 }
@@ -211,7 +213,7 @@ async fn cut_off_after(most: usize, work: impl Future<Output = ()>) -> bool {
 struct Kept {
     client: Client,
     folder: std::path::PathBuf,
-    _server: fake::Server,
+    server: fake::Server,
 }
 
 impl Drop for Kept {
@@ -222,25 +224,39 @@ impl Drop for Kept {
 
 impl Kept {
     async fn new() -> Self {
+        Self::with_lists(bob_for_eve).await
+    }
+
+    /// The list of its members is `lists(n)` the `n`th time it is asked for.
+    async fn with_lists(lists: impl Fn(usize) -> fake::Reply + Send + Sync + 'static) -> Self {
         let folder = crate::matrix::test_folder("since-encrypted");
         let encrypted = fake::state("m.room.encryption", "", encryption());
         let rooms = json!({ "join": { ROOM: fake::joined(false, vec![encrypted]) } });
-        let server = fake::Server::start(rooms).await;
+        let asked = AtomicUsize::new(0);
+        let answer = move |request: &fake::Request| {
+            let is_list = request.path.ends_with("/members");
+            is_list.then(|| lists(asked.fetch_add(1, Ordering::SeqCst)))
+        };
+        let server = fake::Server::answering(rooms, Box::new(answer)).await;
         let kept = Self {
             client: fake::client_with_databases(&server, &folder).await,
             folder,
-            _server: server,
+            server,
         };
         kept.has_it_as_whole().await;
         kept
     }
 
+    fn room(&self) -> Room {
+        self.client.get_room(room_id!("!late:localhost")).unwrap()
+    }
+
     async fn has_it_as_whole(&self) {
-        let room = self.client.get_room(room_id!("!late:localhost")).unwrap();
         let as_whole = |mut info: RoomInfo| {
             info.mark_members_synced();
             (info, RoomInfoNotableUpdateReasons::empty())
         };
+        let room = self.room();
         room.update_and_save_room_info(as_whole).await.unwrap();
     }
 
@@ -306,7 +322,7 @@ async fn what_could_not_be_saved_is_saved_with_the_next_look() {
 #[tokio::test]
 async fn a_room_is_not_done_before_the_store_has_its_list_as_given_up() {
     let kept = Kept::new().await;
-    let room = kept.client.get_room(room_id!("!late:localhost")).unwrap();
+    let room = kept.room();
     encryption_is(&room, None).await;
     let fenced = Arc::new(AtomicBool::new(false));
     let late = LateMembers::fenced_by(fenced.clone());
@@ -358,33 +374,59 @@ async fn a_room_that_was_left_and_joined_again_is_done_anew() {
     assert_eq!(lists_asked_for(&server), 3);
 }
 
-/// A list is on its way that was asked for before bob came. By the time it is here, the room is
-/// encrypted.
+/// The answer that told that the user left was missed, or came while nobody followed them.
 #[tokio::test]
-async fn a_list_asked_for_before_the_encryption_is_not_taken_as_whole_after_it() {
-    let way = Arc::new(Semaphore::new(0));
-    let slow = way.clone();
-    let (server, room, late) = stage(false, 2, move |n| match n {
-        1 => fake::Reply::Held(slow.clone(), list(&[(fake::ME, "join"), (EVE, "join")])),
-        n => bob_for_eve(n),
-    })
-    .await;
-    encryption_is(&room, None).await;
-    late.begin(&room.client()).await;
-    give_up(&room);
-    let door = door_with(&late);
-    let loads = tokio::spawn({
-        let room = room.clone();
-        async move { door.load_members(&room, Duration::from_secs(20)).await }
-    });
-    while lists_asked_for(&server) < 2 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+async fn a_room_that_was_left_in_an_answer_that_was_missed_is_done_anew() {
+    for missed in [false, true] {
+        let (_server, room, late) = stage(true, 2, bob_for_eve).await;
+        let client = room.client();
+        late.begin(&client).await;
+        about_to_send(&room).await;
+        assert_eq!(done(&client).await, only_this());
+
+        let (tell, updates) = tokio::sync::broadcast::channel(1);
+        let mut updates = Some(updates);
+        let mut follow =
+            || tokio::spawn(late.clone().follow(client.clone(), updates.take().unwrap()));
+        let mut follows = None;
+        if missed {
+            follows = Some(follow());
+            tell.send(RoomUpdates::default()).unwrap();
+            while !tell.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        let stands = |joined| {
+            room.update_room_info(move |mut info| {
+                if joined {
+                    info.mark_as_joined();
+                } else {
+                    info.mark_as_left();
+                }
+                (info, RoomInfoNotableUpdateReasons::empty())
+            })
+        };
+        stands(false).await;
+        if missed {
+            for _ in 0..3 {
+                tell.send(RoomUpdates::default()).unwrap();
+            }
+        }
+        let follows = follows.unwrap_or_else(follow);
+        for _ in 0..500 {
+            if done(&client).await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(done(&client).await, HashSet::new(), "missed: {missed}");
+
+        stands(true).await;
+        answered(&late, &room, answer(&[], &[])).await;
+        assert!(!room.are_members_synced());
+        assert_eq!(done(&client).await, only_this());
+        follows.abort();
     }
-    becomes_encrypted(&late, &room).await;
-    way.add_permits(1);
-    assert!(loads.await.unwrap().is_ok());
-    about_to_send(&room).await;
-    bob_came_and_eve_went(&room).await;
 }
 
 /// Who comes and goes is looked at there as in an encrypted room.
@@ -427,6 +469,34 @@ async fn a_damaged_note_of_what_is_done_counts_as_none() {
     late.begin(&client).await;
     assert!(!room.are_members_synced());
     assert_eq!(done(&client).await, only_this());
+}
+
+/// Also where no room is encrypted: it would be found damaged at every start.
+#[tokio::test]
+async fn a_damaged_note_is_made_anew_also_if_no_room_is_encrypted() {
+    let (_server, room, late) = stage(false, 2, bob_for_eve).await;
+    let client = room.client();
+    let store = client.state_store();
+    store
+        .set_custom_value(DONE, b"no list".to_vec())
+        .await
+        .unwrap();
+    late.begin(&client).await;
+    let kept = store.get_custom_value(DONE).await.unwrap();
+    assert_eq!(kept.as_deref(), Some(&b"[]"[..]));
+}
+
+/// The store knows of the encryption by the time the server's answer to it is here.
+#[tokio::test]
+async fn a_room_that_the_user_encrypts_is_saved_once() {
+    let (_server, room, late) = a_clear_room_in_a_session().await;
+    encryption_is(&room, Some(encryption())).await;
+    let mut saves = room.client().room_info_notable_update_receiver();
+    door_with(&late).turned_encryption_on(&room).await;
+    assert!(!room.are_members_synced());
+    assert_eq!(done(&room.client()).await, only_this());
+    assert!(saves.try_recv().is_ok());
+    assert!(saves.try_recv().is_err());
 }
 
 /// The user turns encryption on. Whether that worked.

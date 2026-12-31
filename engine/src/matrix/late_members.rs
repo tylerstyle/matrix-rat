@@ -23,7 +23,8 @@
 //!   server's counts: [`LateMembers::compare`] holds them against the store when a room is opened,
 //!   when an answer brings something of it, and when somebody may have been missed.
 //! - In a room that is known not to be encrypted nobody is given a key, and nothing of this is done.
-//!   So the list of an encrypted room is given up once since it is encrypted: see [`since_encrypted`].
+//!   So the list of an encrypted room is given up once since it is encrypted: see [`since_encrypted`],
+//!   and [`on_its_way`] for one that was asked for before that and comes after it.
 //! - While the sync is down, nobody hears who comes. What goes out then all the same has the list
 //!   asked for first, once for each time the sync is down.
 //!
@@ -65,6 +66,7 @@ use tokio::sync::broadcast::error::RecvError;
 use super::outbox::{Input, Outbox};
 use crate::{logsafe, rt};
 
+mod on_its_way;
 mod since_encrypted;
 
 /// The rooms at a time whose next list is looked at once more, as many as
@@ -119,6 +121,8 @@ struct Known {
     /// The rooms that the user is not in ([`LateMembers::tell_where_the_user_is_again`]). No more than
     /// the SDK knows.
     away: HashSet<OwnedRoomId>,
+    /// The rooms whose list is on its way.
+    on_its_way: HashMap<OwnedRoomId, on_its_way::OnItsWay>,
 }
 
 /// The rooms of which somebody was saved: `rooms`, at most [`ROOMS`] of them, and where that
@@ -335,7 +339,7 @@ impl LateMembers {
         self.known().awaited.clear();
         let mut looking = rt::JoinSet::new();
         // (Where an earlier run ended by a crash, answers were missed since.)
-        self.see_to_encrypted(&client, client.joined_rooms()).await;
+        self.see_to_all_encrypted(&client).await;
         loop {
             tokio::select! {
                 news = updates.recv() => match news {
@@ -362,7 +366,7 @@ impl LateMembers {
                         let forgets = |counts: &mut Option<_>| *counts = None;
                         self.known().compared.values_mut().for_each(forgets);
                         self.missed_some(&client);
-                        self.see_to_encrypted(&client, client.joined_rooms()).await;
+                        self.see_to_all_encrypted(&client).await;
                     }
                     Err(RecvError::Closed) => return,
                 },
@@ -398,6 +402,7 @@ impl LateMembers {
     /// ([`Self::look_again`]) and no task does yet.
     async fn heard(&self, room: &Room, update: &JoinedRoomUpdate) -> bool {
         if !may_be_encrypted(room) {
+            self.nobody_looks(room.room_id());
             return false;
         }
         let (told, in_timeline) = self.told(room, update);

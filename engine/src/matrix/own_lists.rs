@@ -26,6 +26,7 @@ use matrix_sdk::{Client, Room, RoomState};
 use matrix_sdk_base::StateChanges;
 use serde_json::{Map, Value};
 
+use super::late_members::LateMembers;
 use super::manage::{Failed, explain, failed};
 use super::requests::{STEP, TOO_SLOW};
 use crate::{logsafe, rt};
@@ -217,11 +218,20 @@ fn read(content: &str) -> Option<List> {
 /// the list of the server right before. (An answer of the sync that was under way can still put an
 /// older one back, if two changes came from elsewhere at that moment.)
 #[derive(Clone, Default)]
-pub(super) struct DirectChats(Arc<tokio::sync::Mutex<()>>);
+pub(super) struct DirectChats {
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// The SDK loads the members of a direct chat whose invitation is accepted.
+    late_members: LateMembers,
+}
 
 impl DirectChats {
+    pub fn with_late_members(mut self, late_members: LateMembers) -> Self {
+        self.late_members = late_members;
+        self
+    }
+
     async fn turn(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, NotChanged> {
-        let turn = rt::timeout(WAIT, self.0.lock()).await;
+        let turn = rt::timeout(WAIT, self.turn.lock()).await;
         turn.map_err(|_| NotChanged::Busy)
     }
 
@@ -250,13 +260,12 @@ impl DirectChats {
         room: &RoomId,
         join: impl Future<Output = T>,
     ) -> Result<T, NotChanged> {
-        let marks = match client.get_room(room) {
-            // The question that the SDK asks.
-            Some(room) if room.state() == RoomState::Invited => {
-                room.is_direct().await.unwrap_or(false)
-            }
-            Some(_) | None => false,
+        let Some(room) = client.get_room(room) else {
+            return Ok(join.await);
         };
+        // The question that the SDK asks.
+        let marks = room.state() == RoomState::Invited && room.is_direct().await.unwrap_or(false);
+        let join = self.late_members.while_a_list_comes(&room, join);
         self.with_the_list(client, marks, join).await
     }
 
