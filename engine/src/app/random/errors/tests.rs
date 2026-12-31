@@ -250,6 +250,16 @@ fn no_error_is_expected_while_something_else_has_its_place() {
     form.busy = None;
     // As it is drawn: without what a terminal would take for a command.
     assert_eq!(of(&app).as_deref(), Some("No connection."));
+
+    // A file that was dropped on the window is looked for: "Looking…".
+    let mut app = App::demo();
+    app.set_async_fs_queries(true);
+    let window = fixtures().into_iter().find(|it| it.name == "keys import");
+    (window.unwrap().setup)(&mut app);
+    assert!(put(&mut app));
+    app.on_event(crate::input::InputEvent::Paste("/home/me/keys.txt".into()));
+    assert!(app.keys_fs_checking_import_drop());
+    assert!(!put(&mut app));
 }
 
 /// What became of a tap comes while the finger is still over the row: in the lowest window it stands

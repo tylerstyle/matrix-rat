@@ -5014,7 +5014,8 @@ fn why_sharing_was_turned_off_is_on_screen_in_the_lowest_window() {
         app.modal = Some(Modal::New(Box::new(popup)));
         app
     };
-    for (width, height) in [(36, 14), (36, 11), (41, 12), (41, 8), (100, 8)] {
+    // (The first line has every column of the window at 33.)
+    for (width, height) in [(36, 14), (36, 11), (33, 8), (41, 12), (41, 8), (100, 8)] {
         for doubt in [
             Doubt::Changed(IdentityKey::for_test("another key")),
             Doubt::NoLongerVerified,
