@@ -179,8 +179,8 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 
 - `config.rs`: `all_fields_round_trip_through_toml_edit_parser` names every field. Give it a value other
   than the default in `EVERY_SETTING_CHANGED`.
-- `app/fresh.rs`: the field in `fields!` for `App`, which does not compile without it, and its name in
-  the list `STAYS`.
+- `app/fresh/fields.rs`: the field in `fields!` for `App`, which does not compile without it.
+  `app/fresh/stays.rs`: its name in the list `STAYS`.
 - `palette/settings.rs`: its entry in `collect_settings`, with the words it is found by.
 - `app/settings/kept.rs`: that a changed value is there at the next start, so that the name in
   `save_setting` is the one in `Config::parse`, and its row in the table of `docs/SETTINGS.md`.
