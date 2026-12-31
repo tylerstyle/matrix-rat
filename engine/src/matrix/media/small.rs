@@ -10,7 +10,7 @@ use matrix_sdk::ruma::events::room::MediaSource;
 use super::http::{Refused, Thumb};
 #[cfg(not(target_family = "wasm"))]
 use super::picture::spawn_blocking_holding_slot;
-use super::source::get;
+use super::source::{drawn, get};
 use super::{FAILED, Media};
 #[cfg(not(target_family = "wasm"))]
 use crate::images::Decoded;
@@ -174,16 +174,28 @@ impl Small {
     }
 }
 
-/// The bytes of a small picture: a thumbnail of the server's, or the file itself where the
-/// server has none.
-async fn download_small(client: &Client, small: Small, url: &str) -> Result<Vec<u8>, String> {
-    let source = MediaSource::Plain(<&MxcUri>::from(url).to_owned());
-    let got = match get(client, &source, Some(small.thumbnail()), small.limit()).await {
-        Err(Refused::Failed | Refused::Busy) => get(client, &source, None, small.limit()).await,
+/// The bytes of a small picture: a thumbnail of the server's (which one is said with them), or
+/// the file itself where the server has none.
+async fn download_small(
+    client: &Client,
+    small: Small,
+    source: &MediaSource,
+) -> Result<(Vec<u8>, Option<Thumb>), String> {
+    let thumbnail = Some(small.thumbnail());
+    let (got, thumbnail) = match get(client, source, thumbnail, small.limit()).await {
+        Err(Refused::Failed | Refused::Busy) => {
+            (get(client, source, None, small.limit()).await, None)
+        }
         // (A thumbnail over the limit means the file is too: no second try.)
-        got => got,
+        got => (got, thumbnail),
     };
-    got.map_err(|refused| refused.reason())
+    let bytes = got.map_err(|refused| refused.reason())?;
+    Ok((bytes, thumbnail))
+}
+
+/// The source of a small picture, which nobody encrypts.
+fn source_of(url: &str) -> MediaSource {
+    MediaSource::Plain(<&MxcUri>::from(url).to_owned())
 }
 
 /// Keeps `slot` until it is decoded, also if nobody waits any more.
@@ -195,10 +207,12 @@ async fn load_small(
     slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<SmallPicture, String> {
     let deadline = std::time::Instant::now().checked_add(SMALL_TIMEOUT);
-    let bytes = download_small(client, small, url).await?;
-    spawn_blocking_holding_slot(slot, move || small.decode(&bytes, deadline))
+    let source = source_of(url);
+    let (bytes, thumbnail) = download_small(client, small, &source).await?;
+    let decoded = spawn_blocking_holding_slot(slot, move || small.decode(&bytes, deadline))
         .await
-        .map_err(|_| FAILED.to_owned())?
+        .map_err(|_| FAILED.to_owned())?;
+    drawn(client, &source, thumbnail, decoded).await
 }
 
 #[cfg(target_family = "wasm")]
@@ -208,7 +222,9 @@ async fn load_small(
     url: &str,
     _slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<SmallPicture, String> {
-    checked_small(download_small(client, small, url).await?)
+    let source = source_of(url);
+    let (bytes, thumbnail) = download_small(client, small, &source).await?;
+    drawn(client, &source, thumbnail, checked_small(bytes)).await
 }
 
 /// Reads the beginning of a small picture and nothing more of it.

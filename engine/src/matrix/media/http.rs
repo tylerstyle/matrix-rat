@@ -1,6 +1,14 @@
 //! One download from the homeserver, natively by `reqwest` and in the browser by `fetch`: the
 //! address of a file or its thumbnail, a body that is read no further than its limit, and when a
 //! download that brings nothing more is given up. Why one failed is [`Refused`].
+//!
+//! A body that breaks off is an error of `reqwest`'s and `fetch`'s, as far as the answer says where
+//! it ends: by `Content-Length`, or by its last chunk. Two are not told from a whole one: an answer
+//! with neither, whose connection is closed too early; and in Firefox a compressed one that has
+//! fewer bytes than its `Content-Length`. What was read is not compared with `Content-Length`
+//! here: that counts the bytes as they were sent, and the ones read are unpacked, so a compressed
+//! picture that is whole would have fewer. Whether an answer without content will do is for the
+//! caller to say (`Wanted` in `source`).
 
 use std::time::Duration;
 

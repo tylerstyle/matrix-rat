@@ -384,6 +384,8 @@ async fn forward_media_reupload_within(
                 budget,
             )
             .await
+                // A server may answer with nothing for a preview: then the message goes without.
+                && !thumb_bytes.is_empty()
                 && let Ok(content_type) = thumb_mime.parse::<mime::Mime>()
                 && let Ok(size) = matrix_sdk::ruma::UInt::try_from(thumb_bytes.len())
             {

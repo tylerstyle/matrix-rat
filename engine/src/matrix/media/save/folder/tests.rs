@@ -6,6 +6,7 @@ use matrix_sdk::ruma::MxcUri;
 use matrix_sdk::ruma::events::room::MediaSource;
 
 use super::{Piece, Pieces, copy_pieces, save_to_dir, stream_pieces, write_pieces};
+use crate::files::Saved;
 use crate::matrix::media::http::open_get;
 use crate::matrix::media::tests::{serve_on, serve_with};
 
@@ -35,9 +36,9 @@ async fn a_download_that_waits_on_a_slow_disk_is_not_given_up_as_idle() {
         }
         written
     });
-    let streamed = stream_pieces(response, 1 << 20, idle, &pieces).await;
+    let streamed = stream_pieces(response, 1 << 20, idle, &pieces, |_| Ok(())).await;
     drop(pieces);
-    assert_eq!(streamed, Ok(()), "given up while the disk was slow");
+    assert_eq!(streamed, Ok(3 * 8192), "given up while the disk was slow");
     assert_eq!(disk.await.unwrap(), 3 * 8192);
 }
 
@@ -138,6 +139,7 @@ async fn a_folder_that_cannot_be_written_in_is_told_at_once() {
         &source,
         base.join("downloads"),
         "stall.bin".to_owned(),
+        None,
         1_000_000,
         Duration::from_secs(10),
     )
@@ -188,15 +190,15 @@ async fn a_file_saved_into_a_folder_is_capped_checked_and_given_up_when_it_stall
         let client = client.clone();
         let dir = dir.clone();
         let name = name.to_owned();
-        async move { save_to_dir(&client, &source, dir, name, limit, idle).await }
+        async move { save_to_dir(&client, &source, dir, name, None, limit, idle).await }
     };
 
     let small = save(plain_file("mxc://example.org/small"), "note.txt", 1000).await;
-    assert_eq!(small, Ok(dir.join("note.txt")));
+    assert_eq!(small, Ok(Saved::Path(dir.join("note.txt"))));
     assert_eq!(std::fs::read(dir.join("note.txt")).unwrap(), b"hello");
 
     let secret = save(encrypted("mxc://example.org/secret"), "data.bin", 1_000_000).await;
-    assert_eq!(secret, Ok(dir.join("data.bin")));
+    assert_eq!(secret, Ok(Saved::Path(dir.join("data.bin"))));
     assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), plain);
 
     let tampered = save(

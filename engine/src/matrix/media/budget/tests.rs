@@ -319,14 +319,15 @@ async fn all_download_paths_reserve_declared_size_not_full_cap() {
 
     // 6. browser picture full fetch with explicit budget (N5: server thumb reserves 3 MiB <= 4 MiB).
     let mut deadline = TimeoutBudget::new(TIMEOUT);
+    let media = MediaRef {
+        full: src,
+        thumbnail: None,
+    };
     let got = tokio::time::timeout(
         Duration::from_secs(2),
         download_for_budgeted(
             &client,
-            &MediaRef {
-                full: src,
-                thumbnail: None,
-            },
+            &media,
             Some(15_000),
             true,
             true,
@@ -339,7 +340,7 @@ async fn all_download_paths_reserve_declared_size_not_full_cap() {
     .expect("browser picture full fetch blocked")
     .unwrap();
     assert_eq!(got.bytes, png);
-    assert!(!got.from_full);
+    assert!(!got.is_from_full());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1000,3 +1000,70 @@ async fn no_file_is_forwarded_to_a_room_that_nobody_can_say_is_not_encrypted() {
         }
     }
 }
+
+/// The preview of a file that is fetched to be sent on can come without a byte, while the server
+/// makes it: the file goes without one then, not with an empty one.
+#[tokio::test]
+async fn a_file_goes_on_without_the_preview_that_came_empty() {
+    use crate::matrix::spaces::fake;
+    use matrix_sdk::attachment::{AttachmentInfo, BaseImageInfo};
+    use matrix_sdk::ruma::{UInt, room_id};
+    use serde_json::json;
+
+    for (preview, goes_with_it) in [("a preview", true), ("", false)] {
+        let server = fake::Server::answering(
+            json!({ "join": { "!to:localhost": fake::joined(false, vec![]) } }),
+            Box::new(move |request| {
+                let path = request.path.as_str();
+                let reply = if path.ends_with("/localhost/file") {
+                    "a picture"
+                } else if path.ends_with("/localhost/preview") {
+                    preview
+                } else if fake::asks_for_the_limit(request) {
+                    fake::UPLOADS
+                } else if path.ends_with("/media/v3/upload") {
+                    r#"{"content_uri":"mxc://localhost/uploaded"}"#
+                } else if path.contains("/send/") {
+                    r#"{"event_id":"$sent"}"#
+                } else if path.contains("/state/m.room.encryption") {
+                    let none = r#"{"errcode":"M_NOT_FOUND","error":"none"}"#;
+                    return Some(fake::Reply::Status(404, none.to_owned()));
+                } else {
+                    return None;
+                };
+                Some(fake::Reply::Json(reply.to_owned()))
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let to = client.get_room(room_id!("!to:localhost")).unwrap();
+        let media = super::MediaForward {
+            source: super::MediaSource::Plain("mxc://localhost/file".into()),
+            filename: "a.png".to_owned(),
+            body: "a.png".to_owned(),
+            formatted: None,
+            mimetype: Some("image/png".to_owned()),
+            info: AttachmentInfo::Image(BaseImageInfo {
+                size: Some(UInt::from(9u32)),
+                ..Default::default()
+            }),
+            thumbnail_source: Some(super::MediaSource::Plain("mxc://localhost/preview".into())),
+            thumbnail_size: Some((UInt::from(4u32), UInt::from(3u32), "image/png".to_owned())),
+        };
+        let sent = super::forward_media_reupload(&client, &to, media, None, way()).await;
+        assert!(sent.is_ok(), "{preview:?}");
+        let requests = server.requests();
+        let uploads = requests
+            .iter()
+            .filter(|r| r.path.ends_with("/media/v3/upload"));
+        assert_eq!(
+            uploads.count(),
+            1 + usize::from(goes_with_it),
+            "{preview:?}"
+        );
+        let message = requests.iter().find(|r| r.path.contains("/send/")).unwrap();
+        let content: serde_json::Value = serde_json::from_str(&message.body).unwrap();
+        let has_one = content["info"].get("thumbnail_url").is_some();
+        assert_eq!(has_one, goes_with_it, "{content}");
+    }
+}
