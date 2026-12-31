@@ -10,14 +10,16 @@ use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk_base::media::store::IgnoreMediaRetentionPolicy;
 
 use super::{
-    NATIVE_CACHE_MAX_BYTES, VERIFIED_MEDIA_CACHE_SERVER, cacheable, fetch_encrypted, get,
-    get_outside, get_with_cache, get_within, verified_media_cache_request,
+    NATIVE_CACHE_MAX_BYTES, VERIFIED_MEDIA_CACHE_SERVER, Wanted, cacheable, drawn, fetch_encrypted,
+    get, get_outside, get_with_cache, get_within, name_in_store, verified_media_cache_request,
 };
-use crate::files::Content;
+use crate::files::{Content, Saved};
+use crate::images;
 use crate::matrix::media::http::Thumb;
 use crate::matrix::media::save::save_to_dir;
-use crate::matrix::media::tests::{serve, serve_with};
+use crate::matrix::media::tests::{Files, serve, serve_with};
 use crate::matrix::media::{IDLE, Refused};
+use crate::upload::tests::Scratch;
 
 /// The browser's downloads and its player get a file as every other download does:
 /// from the server's new address or the old one, never more than the limit, whatever
@@ -31,9 +33,16 @@ async fn a_file_for_the_browser_comes_from_the_server_with_its_limits() {
     let client = serve(sent.clone()).await;
     let get = async |name: &str, limit: u64| {
         let source = MediaSource::Plain(format!("mxc://example.org/{name}").into());
-        get_outside(&client, &source, limit, Duration::from_millis(400), 64)
-            .await
-            .map(Content::from)
+        get_outside(
+            &client,
+            &source,
+            None,
+            limit,
+            Duration::from_millis(400),
+            64,
+        )
+        .await
+        .map(Content::from)
     };
 
     let small = get("small", 5).await.unwrap();
@@ -74,7 +83,7 @@ async fn a_file_from_the_store_is_handed_out_as_its_bytes() {
             format: MediaFormat::File,
         };
         let get = async |limit: u64| {
-            get_outside(&client, &source, limit, IDLE, 64)
+            get_outside(&client, &source, None, limit, IDLE, 64)
                 .await
                 .map(Content::from)
         };
@@ -382,7 +391,7 @@ async fn encrypted_media_ignores_plain_store_entry_in_get_and_save() {
         &encrypted,
         None,
         10_000,
-        None,
+        Wanted::Picture(None),
         true,
         Duration::from_secs(5),
     )
@@ -401,11 +410,14 @@ async fn encrypted_media_ignores_plain_store_entry_in_get_and_save() {
         &encrypted,
         dir.clone(),
         "secret.bin".to_owned(),
+        None,
         10_000,
         Duration::from_secs(5),
     )
-    .await
-    .unwrap();
+    .await;
+    let Ok(Saved::Path(saved)) = saved else {
+        panic!("not saved");
+    };
     assert_eq!(std::fs::read(&saved).unwrap(), plain);
 
     // The existing plain entry was neither returned nor overwritten.
@@ -448,7 +460,7 @@ async fn encrypted_media_ignores_plain_store_entry_in_get_and_save() {
             &tampered,
             None,
             10_000,
-            None,
+            Wanted::Picture(None),
             true,
             Duration::from_secs(5),
         )
@@ -461,6 +473,7 @@ async fn encrypted_media_ignores_plain_store_entry_in_get_and_save() {
             &tampered,
             dir.clone(),
             "tampered.bin".to_owned(),
+            None,
             10_000,
             Duration::from_secs(5),
         )
@@ -538,7 +551,7 @@ async fn verified_encrypted_media_cache_keys_and_reserved_uri() {
         &encrypted,
         None,
         10_000,
-        None,
+        Wanted::Picture(None),
         false,
         Duration::from_secs(5),
     )
@@ -563,7 +576,7 @@ async fn verified_encrypted_media_cache_keys_and_reserved_uri() {
         &encrypted,
         None,
         10_000,
-        None,
+        Wanted::Picture(None),
         true,
         Duration::from_secs(5),
     )
@@ -577,7 +590,7 @@ async fn verified_encrypted_media_cache_keys_and_reserved_uri() {
         &encrypted,
         None,
         10_000,
-        None,
+        Wanted::Picture(None),
         true,
         Duration::from_secs(5),
     )
@@ -596,11 +609,14 @@ async fn verified_encrypted_media_cache_keys_and_reserved_uri() {
         &encrypted,
         dir.clone(),
         "photo.bin".to_owned(),
+        None,
         10_000,
         Duration::from_secs(5),
     )
-    .await
-    .unwrap();
+    .await;
+    let Ok(Saved::Path(saved)) = saved else {
+        panic!("not saved");
+    };
     assert_eq!(std::fs::read(&saved).unwrap(), plain);
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -666,7 +682,7 @@ async fn verified_encrypted_media_cache_keys_and_reserved_uri() {
             &MediaSource::Encrypted(Box::new(diff_hash)),
             None,
             10_000,
-            None,
+            Wanted::Picture(None),
             true,
             Duration::from_secs(5),
         )
@@ -694,7 +710,7 @@ async fn verified_encrypted_media_cache_keys_and_reserved_uri() {
         &MediaSource::Encrypted(Box::new(diff_key)),
         None,
         10_000,
-        None,
+        Wanted::Picture(None),
         true,
         Duration::from_secs(5),
     )
@@ -709,7 +725,7 @@ async fn verified_encrypted_media_cache_keys_and_reserved_uri() {
         &MediaSource::Encrypted(Box::new(diff_iv)),
         None,
         10_000,
-        None,
+        Wanted::Picture(None),
         true,
         Duration::from_secs(5),
     )
@@ -728,7 +744,7 @@ async fn verified_encrypted_media_cache_keys_and_reserved_uri() {
             &reserved_plain,
             None,
             10_000,
-            None,
+            Wanted::Picture(None),
             true,
             Duration::from_secs(5),
         )
@@ -741,6 +757,7 @@ async fn verified_encrypted_media_cache_keys_and_reserved_uri() {
             &reserved_plain,
             dir.clone(),
             "reserved.bin".to_owned(),
+            None,
             10_000,
             Duration::from_secs(5),
         )
@@ -763,7 +780,7 @@ async fn verified_encrypted_media_cache_keys_and_reserved_uri() {
             &upper_reserved,
             None,
             10_000,
-            None,
+            Wanted::Picture(None),
             true,
             Duration::from_secs(5),
         )
@@ -845,7 +862,7 @@ async fn encrypted_local_send_queue_echo_reads_from_store_in_get_and_save() {
             &encrypted_echo,
             None,
             1024,
-            None,
+            Wanted::Picture(None),
             true,
             Duration::from_secs(5),
         )
@@ -858,7 +875,7 @@ async fn encrypted_local_send_queue_echo_reads_from_store_in_get_and_save() {
             &encrypted_echo,
             Some(Thumb::scale((160, 120))),
             1024,
-            None,
+            Wanted::Picture(None),
             true,
             Duration::from_secs(5),
         )
@@ -878,11 +895,14 @@ async fn encrypted_local_send_queue_echo_reads_from_store_in_get_and_save() {
         &encrypted_echo,
         dir.clone(),
         "echo.bin".to_owned(),
+        None,
         1024,
         Duration::from_secs(5),
     )
-    .await
-    .unwrap();
+    .await;
+    let Ok(Saved::Path(saved)) = saved else {
+        panic!("not saved");
+    };
     assert_eq!(std::fs::read(&saved).unwrap(), local_bytes);
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -891,4 +911,248 @@ async fn encrypted_local_send_queue_echo_reads_from_store_in_get_and_save() {
         0,
         "local send-queue URIs must never trigger HTTP requests"
     );
+}
+
+fn unencrypted(address: &str) -> MediaSource {
+    MediaSource::Plain(address.into())
+}
+
+/// What the SDK's store has of `source` or its thumbnail.
+async fn kept(client: &Client, source: &MediaSource, thumbnail: Option<Thumb>) -> Option<Vec<u8>> {
+    let request = name_in_store(source, thumbnail).unwrap();
+    let store = client.media_store().lock().await.unwrap();
+    store.get_media_content(&request).await.unwrap()
+}
+
+async fn keep(client: &Client, source: &MediaSource, thumbnail: Option<Thumb>, bytes: &[u8]) {
+    let request = name_in_store(source, thumbnail).unwrap();
+    let store = client.media_store().lock().await.unwrap();
+    let policy = IgnoreMediaRetentionPolicy::Yes;
+    let added = store.add_media_content(&request, bytes.to_vec(), policy);
+    added.await.unwrap();
+}
+
+/// The two ways to a picture: a preview that the server makes, and the file itself; each with the
+/// name [`Files`] has for it.
+fn preview_and_file() -> [(Option<Thumb>, &'static str); 2] {
+    [
+        (Some(Thumb::scale((160, 120))), "thumbnail/pic"),
+        (None, "download/pic"),
+    ]
+}
+
+/// A server can answer with success and without a byte, for a preview that it is only making. That
+/// was shown as "the file is damaged", and kept: the picture stayed so for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_that_comes_empty_is_a_failed_download_and_is_not_kept() {
+    use crate::matrix::media::budget::{BROWSER_INFLIGHT_BUDGET_MIB, ByteBudget};
+    use crate::matrix::media::download_for_forward;
+
+    let files = Files::default();
+    let client = files.serve().await;
+    let source = unencrypted("mxc://example.org/pic");
+    for (thumbnail, name) in preview_and_file() {
+        files.put(name, b"");
+        let got = get(&client, &source, thumbnail, 100).await;
+        assert_eq!(got, Err(Refused::Failed), "{name}");
+        // Once: the server knows the address, so it is not asked at the older one.
+        assert_eq!(files.asked(), [name]);
+        assert_eq!(kept(&client, &source, thumbnail).await, None, "{name}");
+
+        files.put(name, b"picture");
+        for asked in [vec![name], vec![]] {
+            let got = get(&client, &source, thumbnail, 100).await;
+            assert_eq!(got, Ok(b"picture".to_vec()), "{name}");
+            assert_eq!(files.asked(), asked);
+        }
+    }
+
+    // To be sent on, in the terminal and in the browser, whatever its sender says of its size.
+    let source = unencrypted("mxc://example.org/other");
+    files.put("download/other", b"");
+    let budget = ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB);
+    let most = Duration::from_secs(10);
+    for declared in [Some(5), Some(0), None] {
+        for (cap, budget) in [(None, None), (Some(100), Some(&budget))] {
+            let wanted = Wanted::Picture(declared);
+            let got = download_for_forward(&client, &source, wanted, cap, most, IDLE, budget).await;
+            assert_eq!(got, Err(Refused::Failed), "{declared:?}, {cap:?}");
+        }
+    }
+}
+
+/// An empty file in the store came from such an answer: it says nothing of the one on the server,
+/// and the next good answer takes its place. One that is still to be sent is nowhere but there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_file_in_the_store_counts_as_none_and_is_replaced() {
+    let files = Files::default();
+    let client = files.serve().await;
+    let source = unencrypted("mxc://example.org/pic");
+    files.put("thumbnail/pic", b"picture");
+    files.put("download/pic", b"picture");
+    for (thumbnail, name) in preview_and_file() {
+        keep(&client, &source, thumbnail, b"").await;
+        let got = get(&client, &source, thumbnail, 100).await;
+        assert_eq!(got, Ok(b"picture".to_vec()), "{name}");
+        assert_eq!(files.asked(), [name]);
+        let now = kept(&client, &source, thumbnail).await;
+        assert_eq!(now, Some(b"picture".to_vec()), "{name}");
+    }
+
+    // The ways that read the store and put nothing into it.
+    keep(&client, &source, None, b"").await;
+    let outside = get_outside(&client, &source, None, 100, IDLE, 64).await;
+    assert_eq!(Content::from(outside.unwrap()).to_vec(), b"picture");
+    let dir = Scratch::new("in-place-of-an-empty-one");
+    let (to, name) = (dir.0.clone(), "a.png".to_owned());
+    let saved = save_to_dir(&client, &source, to, name, None, 100, IDLE).await;
+    assert_eq!(saved, Ok(Saved::Path(dir.0.join("a.png"))));
+    assert_eq!(std::fs::read(dir.0.join("a.png")).unwrap(), b"picture");
+    assert_eq!(files.asked(), ["download/pic", "download/pic"]);
+
+    let echo = unencrypted("mxc://send-queue.localhost/echo");
+    keep(&client, &echo, None, b"").await;
+    let wanted = Wanted::File(Some(0));
+    let got = get_within(&client, &echo, None, 100, wanted, true, IDLE).await;
+    assert_eq!(got, Ok(Vec::new()));
+    assert!(files.asked().is_empty());
+}
+
+/// Whether a file that came without a byte came whole goes by what its sender says: he says that
+/// it has some, that it has none, or nothing. By every way that a file takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_comes_empty_failed_only_if_its_sender_says_that_it_has_content() {
+    use crate::matrix::media::budget::{BROWSER_INFLIGHT_BUDGET_MIB, ByteBudget};
+    use crate::matrix::media::download_for_forward;
+
+    let files = Files::default();
+    files.put("download/file", b"");
+    let client = files.serve().await;
+    let source = unencrypted("mxc://example.org/file");
+    let budget = ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB);
+    for (declared, whole) in [(Some(5), false), (Some(0), true), (None, true)] {
+        let expected = if whole {
+            Ok(Vec::new())
+        } else {
+            Err(Refused::Failed)
+        };
+        let wanted = Wanted::File(declared);
+        let got = get_within(&client, &source, None, 100, wanted, true, IDLE).await;
+        assert_eq!(got, expected, "into memory, {declared:?}");
+
+        let outside = get_outside(&client, &source, declared, 100, IDLE, 64).await;
+        let outside = outside.map(|got| Content::from(got).to_vec());
+        assert_eq!(outside, expected, "out of memory, {declared:?}");
+
+        let dir = Scratch::new("came-empty");
+        let (to, name) = (dir.0.clone(), "a.txt".to_owned());
+        let saved = save_to_dir(&client, &source, to, name, declared, 100, IDLE).await;
+        let file = dir.0.join("a.txt");
+        if whole {
+            assert_eq!(std::fs::read(&file).unwrap(), b"", "{declared:?}");
+            assert_eq!(saved, Ok(Saved::Empty(file)), "{declared:?}");
+        } else {
+            assert_eq!(saved, Err("the download failed".to_owned()));
+            let left = std::fs::read_dir(&dir.0).unwrap().count();
+            assert_eq!(left, 0, "something was left in the folder");
+        }
+
+        // To be sent on, in the terminal and in the browser.
+        let most = Duration::from_secs(10);
+        for (cap, budget) in [(None, None), (Some(100), Some(&budget))] {
+            let got = download_for_forward(
+                &client,
+                &source,
+                Wanted::File(declared),
+                cap,
+                most,
+                IDLE,
+                budget,
+            )
+            .await;
+            assert_eq!(got, expected, "to be sent on, {declared:?}, {cap:?}");
+        }
+        assert_eq!(kept(&client, &source, None).await, None, "{declared:?}");
+        assert_eq!(files.asked(), ["download/file"; 5], "{declared:?}");
+    }
+}
+
+/// Of an encrypted file the check sum says whether all of it came, whatever its sender says of its
+/// size: one without content is whole, and an answer without any is not another file.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_encrypted_file_is_whole_if_its_check_sum_fits() {
+    use matrix_sdk::ruma::events::room::EncryptedFile;
+    use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+    let files = Files::default();
+    files.put("download/secret", b"");
+    let client = files.serve().await;
+    let encrypted = |plain: &[u8]| {
+        let mut input = std::io::Cursor::new(plain.to_vec());
+        let mut encryptor = AttachmentEncryptor::new(&mut input);
+        encryptor.read_to_end(&mut Vec::new()).unwrap();
+        let keys = encryptor.finish();
+        let uri = <&MxcUri>::from("mxc://example.org/secret").to_owned();
+        let file = EncryptedFile::new(uri, keys.encryption_info, keys.hashes);
+        MediaSource::Encrypted(Box::new(file))
+    };
+    for (plain, expected) in [
+        (b"".as_slice(), Ok(Vec::new())),
+        (b"hello".as_slice(), Err(Refused::Failed)),
+    ] {
+        let source = encrypted(plain);
+        let wanted = Wanted::File(Some(5));
+        let got = get_within(&client, &source, None, 100, wanted, false, IDLE).await;
+        assert_eq!(got, expected, "{} bytes", plain.len());
+        let outside = get_outside(&client, &source, Some(5), 100, IDLE, 64).await;
+        let outside = outside.map(|got| Content::from(got).to_vec());
+        assert_eq!(outside, expected, "{} bytes", plain.len());
+    }
+}
+
+/// The store does not keep a picture that is damaged, since the server's may be whole. It keeps
+/// what is no picture to us but came as it is, what is known to be as it was sent, and what is
+/// still to be sent and nowhere else.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_damaged_picture_goes_from_the_store() {
+    use matrix_sdk::ruma::events::room::EncryptedFile;
+    use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+    let client = Files::default().serve().await;
+    let remote = unencrypted("mxc://example.org/pic");
+    let to_send = unencrypted("mxc://send-queue.localhost/pic");
+    let mut input = std::io::Cursor::new(b"half a picture".to_vec());
+    let mut encryptor = AttachmentEncryptor::new(&mut input);
+    encryptor.read_to_end(&mut Vec::new()).unwrap();
+    let keys = encryptor.finish();
+    let uri = <&MxcUri>::from("mxc://example.org/secret").to_owned();
+    let checked = EncryptedFile::new(uri, keys.encryption_info, keys.hashes);
+    let checked = MediaSource::Encrypted(Box::new(checked));
+
+    let damaged = || Err(images::DAMAGED.to_owned());
+    let unknown = || Err("not a picture this app can read".to_owned());
+    let failed = || Err("could not be loaded".to_owned());
+    for (source, made, stays) in [
+        (&remote, damaged(), false),
+        (&remote, unknown(), true),
+        (&remote, failed(), true),
+        (&remote, Ok(()), true),
+        (&checked, damaged(), true),
+        (&to_send, damaged(), true),
+    ] {
+        for (thumbnail, name) in preview_and_file() {
+            keep(&client, source, thumbnail, b"half a picture").await;
+            let told = drawn(&client, source, thumbnail, made.clone()).await;
+            assert_eq!(told, made, "what was made of it is handed on");
+            let is_kept = kept(&client, source, thumbnail).await.is_some();
+            assert_eq!(is_kept, stays, "{name}: {made:?}");
+        }
+    }
+    // Only the preview is damaged: the file itself is another one.
+    let preview = Some(Thumb::scale((160, 120)));
+    keep(&client, &remote, preview, b"half a picture").await;
+    keep(&client, &remote, None, b"a picture").await;
+    let _ = drawn(&client, &remote, preview, damaged()).await;
+    assert_eq!(kept(&client, &remote, preview).await, None);
+    assert_eq!(kept(&client, &remote, None).await.unwrap(), b"a picture");
 }

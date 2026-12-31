@@ -11,7 +11,7 @@ use matrix_sdk::ruma::events::room::MediaSource;
 use super::load_audio;
 use crate::audio::{self, Fetched};
 use crate::matrix::media::Media;
-use crate::matrix::media::tests::serve_with;
+use crate::matrix::media::tests::{Files, serve_with};
 use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
 use crate::model::Attachment;
 use crate::paths::Paths;
@@ -363,4 +363,55 @@ async fn uploaded_audio_is_fetched_into_a_private_file() {
     handle.send(MatrixCmd::Shutdown);
     while events.recv().await.is_some() {}
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// A sound or a video that comes without a byte: the download failed if its sender says that it has
+/// content, and else its file is empty, which is said instead of playing nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sound_or_a_video_that_comes_empty_says_so_or_that_it_failed() {
+    use crate::video::FetchError;
+
+    let files = Files::default();
+    files.put("download/clip", b"");
+    let (events, mut answers) = crate::matrix::matrix_event_channel();
+    let media = Media::new(files.serve().await, events);
+    let mut next = async || {
+        let answer = tokio::time::timeout(Duration::from_secs(10), answers.recv()).await;
+        answer.unwrap().unwrap()
+    };
+    let dir = crate::upload::tests::Scratch::new("empty-sound");
+    for (size, sound, video) in [
+        (Some(5), "the download failed", FetchError::Failed),
+        (Some(0), "the file is empty", FetchError::Empty),
+        (None, "the file is empty", FetchError::Empty),
+    ] {
+        let file = Attachment {
+            key: "clip".to_owned(),
+            name: "clip".to_owned(),
+            size,
+            kind: crate::model::MediaKind::Audio,
+            source: Box::new(MediaSource::Plain("mxc://example.org/clip".into())),
+            audio: None,
+            mime: None,
+            gif_loop: false,
+        };
+        // The terminal has a folder for it, the browser has none.
+        for to in [Some(dir.0.clone()), None] {
+            media.fetch_audio(1, file.clone(), to);
+            let MatrixEvent::AudioFetched { result, .. } = next().await else {
+                panic!("not the answer for a sound");
+            };
+            assert_eq!(result.err().as_deref(), Some(sound), "{size:?}");
+        }
+        media.fetch_speech(2, file.clone(), dir.0.clone());
+        let MatrixEvent::SpeechFetched { result, .. } = next().await else {
+            panic!("not the answer for a sound to write down");
+        };
+        assert_eq!(result.err().as_deref(), Some(sound), "{size:?}");
+        media.fetch_video(3, file, 1000);
+        let MatrixEvent::VideoFetched { result, .. } = next().await else {
+            panic!("not the answer for a video");
+        };
+        assert_eq!(result.err(), Some(video), "{size:?}");
+    }
 }

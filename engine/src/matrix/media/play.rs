@@ -8,7 +8,7 @@ use matrix_sdk::Client;
 
 use super::budget::{BUSY_DOWNLOAD, NotHad, whole_file};
 use super::http::Refused;
-use super::source::{get_outside, get_with_cache_hint};
+use super::source::{Wanted, get_outside, get_with_cache_hint};
 use super::{IDLE, Media};
 use crate::audio::{self, Fetched, TempAudio};
 use crate::files::{self, Content};
@@ -21,6 +21,10 @@ use crate::rt;
 
 /// A sound to play is waited for; a large one may take a while.
 const AUDIO_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Said instead of playing nothing, for a file that came without content and whose sender does not
+/// say that it has any: it may be empty, or the server answered with nothing.
+const EMPTY: &str = "the file is empty";
 
 /// A video played in the browser may be up to 250 MB on desktop.
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -39,11 +43,16 @@ impl Media {
                 return load_audio(&client, &file, dir).await.map(Fetched::File);
             }
             small_enough_to_play(file.size)?;
+            let wanted = Wanted::File(file.size);
             let download =
-                |limit| get_with_cache_hint(&client, &file.source, None, limit, file.size, true);
+                |limit| get_with_cache_hint(&client, &file.source, None, limit, wanted, true);
             let (budget, cap) = (inflight_budget.as_ref(), audio::MAX_FILE);
             let got = whole_file(budget, file.size, cap, true, AUDIO_TIMEOUT, download).await;
-            got.map(Fetched::Bytes).map_err(not_played)
+            let bytes = got.map_err(not_played)?;
+            if bytes.is_empty() {
+                return Err(EMPTY.to_owned());
+            }
+            Ok(Fetched::Bytes(bytes))
         };
         let mut audio = lock_or_recover(&self.audio);
         audio.abort_all();
@@ -72,12 +81,16 @@ impl Media {
         let inflight_budget = self.inflight_budget.clone();
         let work = async move {
             // It is not kept in the SDK's store: that would be another copy.
-            let download =
-                |limit| get_outside(&client, &file.source, limit, IDLE, files::CONTENT_HEAD);
+            let (source, size, first) = (&file.source, file.size, files::CONTENT_HEAD);
+            let download = |limit| get_outside(&client, source, size, limit, IDLE, first);
             let budget = inflight_budget.as_ref();
             let got =
                 whole_file(budget, file.size, max_bytes, false, VIDEO_TIMEOUT, download).await;
-            got.map(Content::from).map_err(FetchError::from)
+            let video = got.map_err(FetchError::from)?;
+            if video.size() == 0 {
+                return Err(FetchError::Empty);
+            }
+            Ok(Content::from(video))
         };
         let mut video = lock_or_recover(&self.video);
         video.abort_all();
@@ -179,8 +192,12 @@ async fn load_audio(client: &Client, file: &Attachment, dir: PathBuf) -> Result<
     let loading = async {
         small_enough_to_play(file.size)?;
         let (source, cap) = (&file.source, audio::MAX_FILE);
-        let bytes = get_with_cache_hint(client, source, None, cap, file.size, true).await;
+        let wanted = Wanted::File(file.size);
+        let bytes = get_with_cache_hint(client, source, None, cap, wanted, true).await;
         let bytes = bytes.map_err(|refused| not_played(NotHad::Refused(refused)))?;
+        if bytes.is_empty() {
+            return Err(EMPTY.to_owned());
+        }
         let mime = file.audio.as_ref().and_then(|meta| meta.mime.clone());
         #[cfg(not(target_family = "wasm"))]
         let created =

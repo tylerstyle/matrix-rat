@@ -65,6 +65,9 @@ the connection say `trying again` and go out once the server answers.
 - **A change that got no answer in time** (a room setting, an invitation) may have been made all the same. matrix-rat says when it does not
   know. Look before you repeat it.
 - **Downloads** that hardly move are given up. One saved to your download folder goes on as long as data comes, up to 4 GB and one day.
+- **`The file is empty`** after you saved one: nothing came, and the message does not say that there is more. Your server can answer so
+  for a moment. Save it again; if it stays empty, so is the file.
+- **`could not be loaded` in place of a picture:** click it, and matrix-rat asks your server once more.
 - **`session not saved: trying again`**: your login could not be written to the disk, which may be full. Mend that before you quit, or the
   next start may ask you to log in.
 

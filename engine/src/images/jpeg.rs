@@ -3,6 +3,7 @@
 
 use image::ImageFormat;
 
+use super::DAMAGED;
 use super::exif::parse_exif_orientation;
 
 /// What a JPEG's header says, read in place: nothing is copied (an image crate decoder
@@ -18,7 +19,7 @@ pub(crate) struct JpegHeader {
 /// [`JpegHeader`] of `bytes`, its segment framing checked up to `SOS` (see
 /// [`jpeg_header_exif_swaps`](super::exif::jpeg_header_exif_swaps)).
 pub(crate) fn jpeg_header(bytes: &[u8]) -> Result<JpegHeader, String> {
-    let damaged = || "the file is damaged".to_owned();
+    let damaged = || DAMAGED.to_owned();
     if bytes.len() < 4 || !bytes.starts_with(&[0xFF, 0xD8]) {
         return Err(damaged());
     }

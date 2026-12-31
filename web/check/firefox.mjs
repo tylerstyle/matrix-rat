@@ -15,8 +15,9 @@ import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join, resolve, sep } from "node:path";
-import { readFile } from "node:fs/promises";
+import { copyFile, readFile } from "node:fs/promises";
 import { promisify } from "node:util";
+import { gzipSync } from "node:zlib";
 
 // --- What is asked for ---
 
@@ -135,6 +136,9 @@ const origin = `http://127.0.0.1:${sitePort}`;
 const pageUrl = origin + base;
 // How the homeserver answers: "well", "gone" (connections break), "silent" (no answer), or
 // "bad" (a proxy without its server: 502). `all`: "gone" stands for no network at all.
+// `instead` changes the answer to the questions that its `which` picks, and counts them (`seen`). `how`: "nothing" is
+// success without a byte; "packed" is what the server sends if it has it, compressed, which here makes it larger, so
+// that its `Content-Length` is more than what the app reads.
 const site = { server: "well", all: "well", cutEnded: 0, badEnded: 0, asked: [], open: new Set() };
 const web = http.createServer(async (ask, answer) => {
   const path = ask.url.split("?")[0];
@@ -164,16 +168,48 @@ const web = http.createServer(async (ask, answer) => {
       else await sleep(slow.ms);
     }
     record.sent = Date.now();
+    const instead = site.instead?.which(ask) ? site.instead : null;
+    if (instead) instead.seen++;
+    if (instead?.how === "nothing") {
+      Object.assign(record, { done: Date.now(), status: 200, type: "image/jpeg", bytes: 0, ended: true });
+      answer.writeHead(200, { "Content-Type": "image/jpeg" });
+      answer.end();
+      return;
+    }
     const on = http.request(
       {
         host: "127.0.0.1",
         port: serverPort,
         path: ask.url,
         method: ask.method,
-        headers: { ...ask.headers, host: `127.0.0.1:${serverPort}` },
+        headers: {
+          ...ask.headers,
+          host: `127.0.0.1:${serverPort}`,
+          ...(instead ? { "accept-encoding": "identity" } : {}),
+        },
       },
       (said) => {
-        record.done = Date.now();
+        Object.assign(record, { done: Date.now(), status: said.statusCode, bytes: 0 });
+        record.type = said.headers["content-type"];
+        const pack = instead && said.statusCode === 200;
+        const parts = [];
+        said.on("data", (part) => {
+          record.bytes += part.length;
+          if (pack) parts.push(part);
+        });
+        said.on("end", () => {
+          record.ended = true;
+          if (!pack) return;
+          const { "transfer-encoding": _, ...heads } = said.headers;
+          const packed = gzipSync(Buffer.concat(parts), { level: 0 });
+          const length = { "content-encoding": "gzip", "content-length": packed.length };
+          answer.writeHead(said.statusCode, { ...heads, ...length });
+          answer.end(packed);
+        });
+        if (pack) {
+          said.on("error", () => answer.destroy());
+          return;
+        }
         answer.writeHead(said.statusCode, said.headers);
         said.pipe(answer);
       },
@@ -1781,10 +1817,13 @@ parts.pictures = async () => {
   const png = await picture("drawing.png", [1200, 600], []);
   const face = await picture("face.png", [400, 200], []);
   // Not encrypted: what the server has can be looked at.
-  const name = `Pics ${run}`;
-  const where = await room(ann.one, name, { members: [bob.one] });
-  for (const { tab } of [ann, bob])
-    if (!(await openRoom(tab, name))) throw new Error(`${tab.name} is not in the room`);
+  let where = null;
+  const together = async (name) => {
+    where = await room(ann.one, name, { members: [bob.one] });
+    for (const { tab } of [ann, bob])
+      if (!(await openRoom(tab, name))) throw new Error(`${tab.name} is not in the room`);
+  };
+  await together(`Pics ${run}`);
   await ann.tab.page.evaluate(watchWorkers);
   const sent = (what) =>
     until(async () => (await history(ann.one, where)).find((e) => e.content?.body === what), 20000);
@@ -1814,6 +1853,40 @@ parts.pictures = async () => {
       10000,
       `${what} waits to be sent`,
     );
+  // What stands there instead of a picture that is not shown: how many pictures there are, what its row says, and what
+  // the pages were answered for it (`from`: from this question on, where nobody can read its addresses). No addresses.
+  const pages = new Map();
+  for (const { tab } of [ann, bob]) pages.set(`Bearer ${(await kept(tab)).token}`, tab.name);
+  const answers = (event, from) => {
+    const end = (uri) => uri?.split("/").pop();
+    const [file, small] = [end(event?.content?.url), end(event?.content?.info?.thumbnail_url)];
+    const about = site.asked.slice(from).filter((ask) => {
+      const media = ask.method === "GET" && /\/media\/(v3\/)?(thumbnail|download)\//.test(ask.path);
+      return media && (!file || [file, small].includes(end(ask.path)));
+    });
+    return about.map((ask) => {
+      const what = ask.path.includes("/thumbnail/") ? "preview" : end(ask.path) === small ? "small version" : "file";
+      const came = `${ask.status ?? "no answer"} ${ask.type ?? "without a type"}, ${ask.bytes ?? 0} bytes`;
+      return `${pages.get(ask.by) ?? "another"}: ${what} ${came}${ask.ended ? "" : ", not to its end"}`;
+    });
+  };
+  const whatStands = async (tab, event, from = 0) => {
+    const all = (await pictures(tab)).filter((p) => !p.viewer);
+    const file = event?.content?.body ?? ".jpg";
+    const row = chatOf(await tab.text())
+      .split("\n")
+      .findLast((l) => l.includes(file));
+    return JSON.stringify({
+      pictures: all.length,
+      newest: all.at(-1),
+      row: row?.trim(),
+      answers: answers(event, from),
+    });
+  };
+  const shows = async (what, tab, event, from) => {
+    const picture = await newest(tab, many);
+    ok(what, picture, picture ? JSON.stringify(picture) : await whatStands(tab, event, from));
+  };
   let many = 0;
   const goes = async (how, file, type) => {
     many++;
@@ -1825,16 +1898,8 @@ parts.pictures = async () => {
       event?.content?.msgtype === "m.image" && about.w === about.h * 2 && about.mimetype === type,
       JSON.stringify({ type: event?.content?.msgtype, ...about, thumbnail_url: undefined }),
     );
-    ok(
-      `${how}: the other side shows it, right way round and not squeezed`,
-      await newest(bob.tab, many),
-      JSON.stringify((await pictures(bob.tab)).at(-1)),
-    );
-    ok(
-      `${how}: and so does the sender`,
-      await newest(ann.tab, many),
-      JSON.stringify((await pictures(ann.tab)).at(-1)),
-    );
+    await shows(`${how}: the other side shows it, right way round and not squeezed`, bob.tab, event);
+    await shows(`${how}: and so does the sender`, ann.tab, event);
     return event;
   };
 
@@ -1894,7 +1959,7 @@ parts.pictures = async () => {
       event?.content?.info?.w === 1200 && event.content.info.h === 600,
       JSON.stringify(event?.content?.info ?? null),
     );
-    ok("and shown on the other side", await newest(bob.tab, many));
+    await shows("and shown on the other side", bob.tab, event);
   }
 
   // Dropped. The drop itself is made up here: no driver can drag a file in from outside.
@@ -1944,17 +2009,60 @@ parts.pictures = async () => {
     ok("Escape closes it", await until(async () => !(await pictures(bob.tab)).some((p) => p.viewer), 5000));
   }
 
+  // A preview that came compressed has fewer bytes than its answer says, and is whole. One that came without a byte, as
+  // servers answer while they make it for someone else, is none: the picture comes another way, and the preview is
+  // asked for again the next time.
+  const name = `Previews ${run}`;
+  await together(name);
+  many = 0;
+  const reader = `Bearer ${(await kept(bob.tab)).token}`;
+  const preview = (ask) =>
+    ask.method === "GET" &&
+    /\/thumbnail\/.*method=scale/.test(ask.url) &&
+    ask.headers.authorization === reader;
+  let last = null;
+  // What Bob is answered: the compressed one and nothing else, or the empty one and then what is shown instead.
+  for (const [how, title, answered] of [
+    ["packed", "a compressed preview", /^bob: preview 200 image\/\w+, [1-9]\d* bytes$/],
+    [
+      "nothing",
+      "a preview without a byte",
+      /^bob: preview 200 image\/jpeg, 0 bytes; bob: (small version|file) 200 image\/\w+, [1-9]\d* bytes$/,
+    ],
+  ]) {
+    const file = `${how}.jpg`;
+    await copyFile(jpeg, join(work, file));
+    await toBox(ann.tab);
+    await drop(join(work, file), "image/jpeg");
+    if (!ok(`${title}: the picture waits to be sent`, await waits(file))) continue;
+    const instead = { which: preview, how, seen: 0 };
+    site.instead = instead;
+    try {
+      last = await goes(title, file, "image/jpeg");
+    } finally {
+      site.instead = null;
+    }
+    const his = answers(last).filter((said) => said.startsWith("bob: "));
+    ok(`${title}: that is what was answered`, instead.seen === 1 && answered.test(his.join("; ")), his.join("; "));
+  }
+  const from = site.asked.length;
+  await bob.tab.page.reload({ waitUntil: "commit" });
+  await bob.tab.wait(synced, 60000);
+  await putAwayOffers(bob.tab, 3000);
+  await openRoom(bob.tab, name);
+  await shows("after a reload the picture whose preview was empty is shown again", bob.tab, last, from);
+  const again = answers(last, from).some((said) => /^bob: preview 200 image\/\w+, \d{4,} bytes$/.test(said));
+  ok("and its preview was asked for again", again, answers(last, from).join("; "));
+
   // In an encrypted room.
   for (const { tab } of [ann, bob]) await openRoom(tab, talkRoom.name);
   await toBox(ann.tab);
   await drop(jpeg, "image/jpeg");
   await waits("photo-of-ann.jpg");
+  const since = site.asked.length;
+  many = 1;
   await ann.tab.press("Enter");
-  ok(
-    "a picture in an encrypted room is shown on the other side",
-    await newest(bob.tab, 1),
-    JSON.stringify((await pictures(bob.tab)).at(-1)),
-  );
+  await shows("a picture in an encrypted room is shown on the other side", bob.tab, null, since);
 
   // A profile picture, set in the app and seen by the other.
   const face64 = await api(

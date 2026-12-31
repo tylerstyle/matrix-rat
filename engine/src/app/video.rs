@@ -521,6 +521,13 @@ impl App {
                 };
                 self.os_requests.push(OsRequest::ReleaseVideo);
             }
+            Err(FetchError::Empty) => {
+                current.stage = Stage::Failed {
+                    reason: "The file of this video is empty.".to_owned(),
+                    can_download: true,
+                };
+                self.os_requests.push(OsRequest::ReleaseVideo);
+            }
             Err(FetchError::Failed) => {
                 current.stage = Stage::Failed {
                     reason:
@@ -1033,6 +1040,23 @@ mod tests {
         assert!(ov.can_download);
         let msg = ov.message.unwrap();
         assert!(msg.contains("Another large download"), "{msg}");
+        assert_eq!(desk_app.take_os_requests(), vec![OsRequest::ReleaseVideo]);
+
+        // One without content says so, and may be tried again.
+        desk_app.click_image(2);
+        desk_app.take_os_requests();
+        video_cmds(&mut desk_cmds);
+        desk_app.on_matrix(MatrixEvent::VideoFetched {
+            id: 6,
+            result: Err(FetchError::Empty),
+        });
+        let ov = desk_app.video_overlay().unwrap();
+        assert_eq!(ov.phase, Phase::Failed);
+        assert!(ov.can_download);
+        assert_eq!(
+            ov.message.as_deref(),
+            Some("The file of this video is empty.")
+        );
         assert_eq!(desk_app.take_os_requests(), vec![OsRequest::ReleaseVideo]);
     }
 
