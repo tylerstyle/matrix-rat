@@ -841,7 +841,7 @@ fn user_info_marks_shared_rooms_maybe_more_when_incomplete() {
 #[test]
 fn the_last_line_of_user_info_comes_into_sight_in_a_low_window() {
     let mut unseen = Vec::new();
-    for (columns, rows) in [(80, 24), (80, 16), (80, 12), (41, 16), (41, 12)] {
+    for (columns, rows) in [(80, 24), (80, 16), (80, 8), (80, 7), (41, 16), (41, 8)] {
         let (mut app, _, mut commands) = connected();
         let mut terminal = Terminal::new(TestBackend::new(columns, rows)).unwrap();
         app.open_user_info(CAROL.into(), Some(ROOM.into()), Some("Carol".into()));
