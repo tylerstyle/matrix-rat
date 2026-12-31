@@ -13,12 +13,13 @@ browser, paging back through a long chat no longer makes the page stand still.
   lower edge of the message box says how much waits and for what: `2 messages wait: no connection`.
 - **One key leads to what was not sent.** If something that failed holds up the rest, the message box says so, and a click there or `Alt-X`
   takes you to it, also into a thread or out of one.
-- **An edit, a vote or a reaction that the server refused** says so on the message, with the reason, and stays there after a restart. Until
-  you try again or discard it, you see the text you wanted.
+- **An edit, a vote or a reaction that the server refused** says so on the message, with the reason, also after a restart. With an edit you
+  see the text you wanted until you try again or discard it.
 - **Room info shows each part as soon as it is there.** A server that is slow with the list of members no longer holds up the rest.
 - **After your session has ended,** the next login tells you once how many files, voice messages and changes were not sent. The question
-  before you log out names your saved messages, too.
-- **Without a connection, matrix-rat says so in the same few words everywhere,** and no longer in those of a program.
+  before you log out names your saved messages, too, and counts drafts to people you have no chat with yet.
+- **If the server cannot be reached, matrix-rat says so in plain words,** in the list of your sessions and the preview of a room, too, where
+  the words of a program stood until now.
 
 ## Fixed
 
@@ -30,18 +31,19 @@ browser, paging back through a long chat no longer makes the page stand still.
 - **A change that is lost on its way comes back into the message box.** If you deleted a message and that failed, an edit of it that was still
   waiting comes back, too.
 - **After matrix-rat was ended by force,** a text no longer stands both in the chat and in the message box.
-- **A message that waits can be edited from its menu,** as with the key, and it counts as waiting for as long as matrix-rat tries again.
+- **A message that waits can be edited from its menu,** as with the key. What matrix-rat tries again by itself still counts as waiting.
 
 ### Pictures and files
 - **A picture is no longer called damaged because the server answered with nothing for a moment.** It comes from its next source, or can be
   asked for again. An empty file says that it is empty.
-- **A picture with a long name says that it could not be loaded.** Until now the name filled the line.
+- **A picture with a long name says that it could not be loaded.** Until now a long name pushed these words off the line.
 
 ### Windows
 - **An error can be read in every window, however small.** Where there is no other room it takes the place of the title or the last line.
 - **"Turning on encryption cannot be undone" stands there whole,** also in a narrow window, and buttons are no longer cut.
-- **Room info keeps saying why it could not be loaded,** and its rows stay where they are when you press one.
-- **A room with more than 50 pinned messages** shows the newest ones.
+- **Room info and user info keep saying why something could not be loaded,** and the rows stay where they are when you press one.
+- **The question before you ban or remove somebody** keeps in sight who it is, also in a small window.
+- **Pinned messages** stay in sight while matrix-rat connects again, and a room with more than 50 of them shows the newest ones.
 - **The question before you remove a keyword for notifications** leaves the keyword in sight.
 
 ### The browser app and the phone
@@ -50,7 +52,8 @@ browser, paging back through a long chat no longer makes the page stand still.
 - **The cross of an attached file** can be touched anywhere on Android, also when the file has a short name.
 - **An arrow in the key bar goes on for as long as you hold it.** Other keys count once.
 - **A tap on the upper edge of a room or a message** takes that one, not the one above it.
-- **"Space info" no longer opens with "Leave space" highlighted.**
+- **"Space info" no longer opens with "Leave space" highlighted,** and without a connection it says why names and members are missing.
+- **The picture viewer** shows the whole reason when a picture cannot be loaded, and touching the key bar no longer moves the picture.
 
 ## For packagers and server operators
 
@@ -60,8 +63,8 @@ browser, paging back through a long chat no longer makes the page stand still.
 
 ## For developers
 
-- The tidying up inside is nearly done: no file of the program is longer than 2,000 lines any more, the head of each folder says what is
-  where, and the links in the comments are checked.
+- The tidying up inside is nearly done: no file of the program is longer than 2,000 lines any more, the heads of the
+  folders that were divided say what is where, and the links in the comments are checked.
 
 ## Good to know
 - **Known:** the first login with thousands of rooms still takes its time, in the browser about 75 seconds for 5,000 rooms on a
