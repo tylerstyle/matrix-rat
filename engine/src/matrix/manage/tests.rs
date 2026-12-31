@@ -212,7 +212,7 @@ async fn a_change_that_was_made_is_told_so_whatever_becomes_of_what_follows_it()
 }
 
 /// The room commands of a session with `client`, and what they answer.
-pub(super) async fn commands(
+pub(in crate::matrix) async fn commands(
     client: &Client,
     left: &LeftRooms,
 ) -> (Manager, crate::matrix::MatrixEventRx) {
@@ -1266,7 +1266,9 @@ fn debug_output_names_nobody() {
     assert!(!format!("{details:?}").contains("secret"));
 }
 
-pub(super) async fn next_manage(events: &mut crate::matrix::MatrixEventRx) -> ManageEvent {
+pub(in crate::matrix) async fn next_manage(
+    events: &mut crate::matrix::MatrixEventRx,
+) -> ManageEvent {
     let wait = async {
         loop {
             match events.recv().await.expect("worker stopped") {

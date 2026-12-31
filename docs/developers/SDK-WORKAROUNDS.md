@@ -51,6 +51,7 @@ Send nothing to `matrix-rust-sdk` that an AI wrote ([DECISIONS.md](DECISIONS.md#
 | File | Without it | Can go when |
 |---|---|---|
 | `late_members.rs` | Somebody who has just joined cannot read what is written next, on a server that tells of them in the timeline only. | the SDK takes member changes from the timeline |
+| `late_members/since_encrypted.rs`, `late_members/on_its_way.rs` | On such a server, when a room becomes encrypted, its messages are encrypted for whoever was in it when its list of members was fetched last. | the same |
 | `late_devices.rs` | What waited during an outage goes out before new devices are known, and these can never read it. | the SDK asks after an outage by itself, with a time limit |
 | `direct/members.rs` | A page of the browser app that was frozen writes a list of members into its stores that it had asked for before. Where it may not write any more, `web/db_gate.js` refuses that, and a page that is still the owner has to load again. (How the two go together: `matrix/fence.rs`.) | the SDK's stores know a write fence |
 | `direct/identities.rs` | The same for who somebody is and which devices they have. | the same |

@@ -195,6 +195,8 @@ impl Worker {
             sync.room_list_service(),
         )
         .telling(keeper.outbox(), client);
+        // (On the heap: see `the_future_of_the_session_loop_stays_small`.)
+        Box::pin(late_members.begin(client)).await;
         let late_devices =
             late_devices::LateDevices::new(active.crypto.clone(), self.fence_is_up.subscribe());
         // What does not go through the send queue asks here before it goes out.
@@ -363,7 +365,8 @@ impl Worker {
         if !uploads.is_empty() || more > 0 {
             self.emit(MatrixEvent::BigUploadsInterrupted { uploads, more });
         }
-        let direct_chats = own_lists::DirectChats::default();
+        let direct_chats =
+            own_lists::DirectChats::default().with_late_members(late_members.clone());
         let timelines = rooms::Timelines::new(
             client.clone(),
             self.events.clone(),

@@ -125,7 +125,8 @@ impl Turn {
 
     /// Waits until something may go into the send queue of `room`: the worker may write, and nobody
     /// holds the store of the queue. `None` as in [`Self::ready`]. (For whom it is encrypted is seen
-    /// to when it goes out: `outbox`.)
+    /// to when it goes out: `outbox`. That happens after an outage. That the room was encrypted a
+    /// moment ago is seen to here, for each message: `late_members::since_encrypted`.)
     ///
     /// The deletion of a message that was on its way holds that store for as long as the server
     /// takes to answer, minutes maybe. Whoever waited for it in the middle of writing could not be
@@ -150,6 +151,7 @@ impl Turn {
                 // has opened this one before. And what goes wrong here goes wrong with the
                 // message, too, and is told there.)
                 let _ = room.send_queue().subscribe().await;
+                lanes.late_members.see_to_if_encrypted(room).await;
             })
             .await?;
             // Nothing is waited for from here to the write.

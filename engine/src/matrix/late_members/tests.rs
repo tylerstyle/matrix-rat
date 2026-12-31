@@ -23,6 +23,7 @@ use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent};
 use crate::time::Instant;
 
+mod encrypted_later;
 mod queues;
 mod server;
 mod worker;

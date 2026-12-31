@@ -29,6 +29,7 @@ use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use matrix_sdk::{BoxFuture, SendOutsideWasm};
 use tokio::sync::{Notify, watch};
 
+use super::late_members::LateMembers;
 use super::left::LeftRooms;
 use super::outbox::Outbox;
 use crate::locks::lock_or_recover;
@@ -92,6 +93,8 @@ pub(super) struct Lanes {
     shared: Arc<Shared>,
     /// It knows whether the worker may write, and whether anything will be sent.
     outbox: Outbox,
+    /// It knows whether the members of a room are to be fetched since it is encrypted.
+    late_members: LateMembers,
     left: LeftRooms,
     limits: Limits,
     events: super::MatrixEventTx,
@@ -187,6 +190,7 @@ impl Lanes {
         Self {
             shared,
             outbox,
+            late_members: LateMembers::default(),
             left,
             limits: Limits::default(),
             events,
@@ -197,6 +201,10 @@ impl Lanes {
 
     pub(super) fn set_outbox(&mut self, outbox: Outbox) {
         self.outbox = outbox;
+    }
+
+    pub(super) fn set_late_members(&mut self, late_members: LateMembers) {
+        self.late_members = late_members;
     }
 
     #[cfg(test)]

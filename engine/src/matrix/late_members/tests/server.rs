@@ -31,6 +31,7 @@ use crate::matrix::{
 };
 
 mod devices;
+mod encrypted_later;
 
 /// The app's folder, gone with the stage, also when a test fails.
 struct Folder(PathBuf);

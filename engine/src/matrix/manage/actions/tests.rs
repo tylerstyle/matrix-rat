@@ -896,3 +896,20 @@ fn permissions_that_have_not_arrived_are_said_in_our_words() {
     );
     assert!(levels_or_why(Ok(levels)).is_ok());
 }
+
+/// A command's future lies on the worker's stack as it begins, more than once. The SDK's joining is
+/// some 5.6 KB, but whatever takes it by value and waits for it holds it twice, and so does the next
+/// one around that: without the heap this one was 22 KB, and with one step more 40 KB.
+#[tokio::test]
+async fn joining_a_room_is_a_small_future() {
+    const BUDGET: usize = 8 * 1024;
+    // Only measured: nothing is polled, so nothing is asked of the server.
+    let client = Client::builder().homeserver_url("http://127.0.0.1:1");
+    let client = client.build().await.unwrap();
+    let (left, direct) = (LeftRooms::default(), DirectChats::default());
+    let size = std::mem::size_of_val(&join(&client, &left, &direct, "!a:localhost", &[]));
+    assert!(
+        size <= BUDGET,
+        "{size} bytes: is the SDK's joining on the heap?"
+    );
+}

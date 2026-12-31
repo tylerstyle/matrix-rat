@@ -425,6 +425,7 @@ impl Timelines {
         mut self,
         late_members: super::late_members::LateMembers,
     ) -> Self {
+        self.lanes.set_late_members(late_members.clone());
         self.late_members = late_members;
         self
     }
@@ -972,6 +973,7 @@ impl Timelines {
         if is_joined(room, &self.left) && !room.are_members_synced() {
             while self.member_fetches.try_join_next().is_some() {}
             let (door, timeline) = (self.door.clone(), Arc::downgrade(timeline));
+            let late_members = self.late_members.clone();
             // Cut short, it leaves the senders waiting for their names: so it is done anew then,
             // unless the timeline is gone by that time.
             self.member_fetches.spawn(async move {
@@ -981,7 +983,10 @@ impl Timelines {
                             clippy::disallowed_methods,
                             reason = "given up at the write fence"
                         )]
-                        timeline.fetch_members().await;
+                        let fetching = timeline.fetch_members();
+                        late_members
+                            .while_a_list_comes(timeline.room(), fetching)
+                            .await;
                     }
                 };
                 door.anew_after_the_fence(load).await;
