@@ -163,7 +163,7 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 1. `config.rs`: the field of `Config` with its default, and its line in `Config::parse`. A value that is
    not understood keeps the default and is told to the user.
 2. `modal/settings.rs`: a line in `settings!`, at its place in the menu, with which of the two apps has it.
-3. `app.rs`: a field of `App`, filled from the config in the constructor.
+3. `app.rs`: a field of `App`. `app/start.rs`: its first value, from the config.
 
 **The compiler asks:**
 
@@ -173,7 +173,7 @@ The example is `typing_notices`, `Setting::TypingNotices`.
 | `group`, `kind`, `label` and `hint_for` in `modal/settings.rs` | its group in the menu, its kind (`SettingKind`: a switch, a choice, a text and others), its name and its hint |
 | `App::setting_value` | what its row shows |
 | `App::change_setting` | how it changes. Save it there with `save_setting`. |
-| `App::reset_session` | that the field of `App` stays when the session ends, as every setting of the device does: it names all fields, and this one with a `_` |
+| `App::reset_session` in `app/reset.rs` | that the field of `App` stays when the session ends, as every setting of the device does: it names all fields, and this one with a `_` |
 
 **The tests ask:**
 

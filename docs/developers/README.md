@@ -62,7 +62,7 @@ leaves out `engine/src/` in front of the engine's files.
 
 | What | Where |
 |---|---|
-| The app's state and what happens on a key or click | `app.rs`, `app/` (a file per feature) |
+| The app's state and what happens on a key or click | `app.rs` (its top lists the files of `app/` by subject), `app/` (a file per feature) |
 | What a user can do, and its keys, menus and palette entries | `action.rs`, with a row for each action in `action/table.rs`; `keymap.rs`, `menu.rs`, `palette.rs` |
 | What the app shows of Matrix (a message, a room, who may do what), in types of our own | `model.rs`, `model/` (a file per subject) |
 | Drawing, and what a click hits | `ui/`, `ui/timeline.rs` and `ui/timeline/` for the messages, `ui/hit.rs` |

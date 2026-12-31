@@ -40,8 +40,8 @@ events, without a screen. A new event has to be placed there, too.
 
 Whatever a user can do is an `Action` (`action.rs`), and what is true of it at any time is in its row in
 `action/table.rs`. A key, a click, an entry of a menu or of the palette all lead to the same action, and
-`App::perform` carries it out. So a second way to do something never gets code of its own, and has the
-same questions and the same check of rights.
+`App::perform` (`app/perform.rs`) carries it out. So a second way to do something never gets code of
+its own, and has the same questions and the same check of rights.
 
 - **Keys** come from the keymap (`keymap.rs`), and so from the user's `[keys]`. Fixed are only the keys
   inside a window (moving in its list, answering, typing, `Esc`), those of the picture viewer and the
@@ -112,7 +112,7 @@ write the rule a second time next to your code.
 
 | What | The owner |
 |---|---|
-| The end of a session in the app | `App::reset_session`. It names every field of `App`, so a new one does not compile until you say what becomes of it. `app/fresh.rs` compares the result with a new app. |
+| The end of a session in the app | `App::reset_session` in `app/reset.rs`. It names every field of `App`, so a new one does not compile until you say what becomes of it. `app/fresh.rs` compares the result with a new app. |
 | Its end in the worker | `matrix/ended.rs`, and `matrix/waited.rs` for what still waited to be sent |
 | What goes with a session that the server ended, told after the next login | `app/ended.rs` counts what the app had, without the files that the store still names (`app/big_upload/still_noted.rs`). `matrix/ended.rs` writes the numbers into the store of that session, and `app/waited.rs` says them with what `matrix/waited.rs` found in its send queue. |
 | Its end in the browser's page, and what a page that stops lets go of | `Shell::let_go_of_session` in `web/src/shell/session.rs`. It names every field of `Shell`. `web/src/held.rs` finds what the page holds outside of it. |

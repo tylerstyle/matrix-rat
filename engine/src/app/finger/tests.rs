@@ -5,6 +5,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::super::samples::room;
 use super::super::*;
 use super::Touched;
+use crate::action::Action;
 use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
 use crate::menu::Target;
