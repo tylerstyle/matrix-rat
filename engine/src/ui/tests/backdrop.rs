@@ -1,6 +1,8 @@
 //! What is dimmed behind an open window. The terminal dims the cells themselves; the browser is
 //! told rectangles to lay a shade over. These do not overlap, and leave out what stays bright: the
-//! window, and what can still be used beside it, such as the key bar.
+//! window, and what can still be used beside it, such as the key bar. In the second test: what lies
+//! over the chat and dims nothing (a toast, say). The browser is told where, and cuts it out of the
+//! pictures that it draws over the grid.
 
 use super::*;
 

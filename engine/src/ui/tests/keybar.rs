@@ -1,5 +1,6 @@
 //! The row of keys that a phone has on screen (Esc, Tab, Ctrl, the arrows, Paste): where it stands,
-//! what of it is left on a low screen, and what a tap on each of its cells does.
+//! what of it is left on a low screen, and that each of its cells takes a tap, and what most of them
+//! do then.
 
 use super::*;
 

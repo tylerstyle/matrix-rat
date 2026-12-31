@@ -12,7 +12,7 @@
 //! | `fetching` | after a login: the stored device is emptied before it is replaced |
 //! | `renewal` | the weekly renewal |
 //! | `elsewhere` | another app changed something meanwhile |
-//! | `new_key` | a new recovery key |
+//! | `new_key` | the recovery key is set up, entered again, or a new one |
 //! | `session` | the rest of a session: the question before a logout, the list of devices, start and end |
 //! | `copies` | which of two copies of one message key stays |
 //! | `start`, `own_keys` | what a session does at its start about its own device |

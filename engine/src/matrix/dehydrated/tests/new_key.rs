@@ -1,6 +1,6 @@
-//! A new recovery key: the feature's secret comes under it, nothing that only the old one opens is
-//! lost without a question, and turning the feature off meanwhile holds. In the second half: the
-//! user has the key before the rest is done.
+//! The recovery key is set up, entered again, or replaced by a new one: the feature's secret comes
+//! under it, nothing that only the old one opens is lost without a question, and turning the feature
+//! off meanwhile holds. In the second half: the user has the key before the rest is done.
 
 use super::*;
 

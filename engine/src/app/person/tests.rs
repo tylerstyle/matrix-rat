@@ -3,7 +3,7 @@
 //!
 //! What the tests share is a [`Seat`]: the app with an account in one room, in a window of a given
 //! size, with the keys and taps of the user, the answers of the worker (made up here), and what was
-//! sent to it. [`Place`] is one of the two windows; nearly every test goes through both. In the
+//! sent to it. [`Place`] is one of the two windows; what holds for both is tried in both. In the
 //! room are we, an admin, and [`bob`].
 //!
 //! | File | About |
