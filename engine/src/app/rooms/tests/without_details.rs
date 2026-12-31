@@ -172,3 +172,27 @@ fn why_there_were_no_details_goes_when_they_come_and_what_else_went_wrong_does_n
     tell(&mut app, details());
     find(&screen(&mut app, &mut terminal), OFFLINE);
 }
+
+/// The screen becomes so small that the question has no room: it is over, and what the window told
+/// before it asked is told again.
+#[test]
+fn a_window_that_can_no_longer_ask_tells_why_there_are_no_details() {
+    let mut over = 0;
+    for size in (22..=60).flat_map(|width| (6..=8).map(move |height| (width, height))) {
+        let (mut app, mut terminal, _commands) = opened();
+        did_not_come(&mut app);
+        press(&mut app, &mut terminal, InfoRow::Leave);
+        find(&screen(&mut app, &mut terminal), "again to leave");
+        app.take_dirty();
+        let mut small = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+        screen(&mut app, &mut small);
+        if app.window_asks().is_some() {
+            continue;
+        }
+        over += 1;
+        assert!(app.take_dirty(), "{size:?}");
+        let text = screen(&mut app, &mut small);
+        assert!(text.contains("Could not"), "{size:?}\n{text}");
+    }
+    assert!(over > 0, "there was room everywhere");
+}
