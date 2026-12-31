@@ -94,7 +94,7 @@ impl Timelines {
                 let on_its_way = self.beside.goes(&room_id);
                 let cache = self.pinned_cache.clone();
                 let (outbox, left) = (self.outbox.clone(), self.left.clone());
-                let went = self.went.clone();
+                let (went, noted) = (self.went.clone(), self.noted.clone());
                 let rid = room_id.clone();
                 let clean_reason = reason
                     .as_deref()
@@ -115,6 +115,7 @@ impl Timelines {
                     delete(&timeline, &went, &target, clean_reason.as_deref())
                         .await
                         .sdk()?;
+                    noted.is_over(&item);
                     match item {
                         // If it failed with an error taken as passing, the room's queue is
                         // stopped: taking it out only wakes the queue, and what was held up behind

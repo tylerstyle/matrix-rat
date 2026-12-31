@@ -2,6 +2,9 @@
 //! was not sent comes back as what it was: a change of that message, never a new one. It goes into
 //! the message box once its conversation is open, the message is shown and the box is free. Until
 //! then it is kept here, for as long as the session lasts.
+//!
+//! A change of a message that was just being sent is in the store, too, but the SDK may still drop it
+//! (see `matrix::rooms::noted`). Its text stays here until it is known what became of it.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
@@ -42,6 +45,8 @@ struct Change {
 pub(crate) struct EditsOut {
     /// With the worker.
     out: BTreeMap<u64, Change>,
+    /// In the store, which would lose none with the session, but the SDK may still drop them.
+    noted: BTreeMap<u64, Change>,
     /// Not sent: of each message one at most.
     kept: BTreeMap<u64, Change>,
     /// Messages that went out: the number in the send queue, and the id from the server. The
@@ -56,14 +61,15 @@ impl std::fmt::Debug for EditsOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EditsOut")
             .field("out", &self.out.len())
+            .field("noted", &self.noted.len())
             .field("kept", &self.kept.len())
             .finish_non_exhaustive()
     }
 }
 
 impl EditsOut {
-    /// How many there are. With the session they go: there is no message left then that they could
-    /// change.
+    /// How many there are beside the store. With the session they go: there is no message left then
+    /// that they could change.
     pub(super) fn count(&self) -> usize {
         self.out.len() + self.kept.len()
     }
@@ -81,15 +87,17 @@ impl EditsOut {
     /// Whether there is no room for a change of `item`. (What is kept of it already makes room.)
     fn full_for(&self, item: &ItemRef) -> bool {
         let item = self.by_its_id(item.clone());
-        let kept = self.kept.values().filter(|kept| kept.item != item);
-        self.out.len() + kept.count() >= MOST
+        let here = self.noted.values().chain(self.kept.values());
+        let here = here.filter(|here| here.item != item);
+        self.out.len() + here.count() >= MOST
     }
 
     /// Keeps `change`, which was sent as number `send`, and says whether it did: a later change of
     /// the same message counts instead, wherever that is.
     fn keep(&mut self, send: u64, change: Change) -> bool {
         let later = |(_, other): (&u64, &Change)| other.item == change.item;
-        if self.out.range(send..).any(later) || self.kept.range(send..).any(later) {
+        let all = [&self.out, &self.noted, &self.kept];
+        if all.iter().any(|all| all.range(send..).any(later)) {
             return false;
         }
         self.kept.retain(|_, kept| kept.item != change.item);
@@ -99,10 +107,18 @@ impl EditsOut {
 
     /// Number `send` is in the send queue. An earlier change of the same message must not undo it.
     fn queued(&mut self, send: u64) {
-        if let Some(queued) = self.out.remove(&send) {
-            let stays = |n: &u64, other: &mut Change| *n > send || other.item != queued.item;
+        self.in_store(send);
+        self.noted.remove(&send);
+    }
+
+    /// Number `send` is in the store: no earlier change of the same message counts any more.
+    fn in_store(&mut self, send: u64) {
+        if let Some(change) = self.out.remove(&send) {
+            let stays = |n: &u64, other: &mut Change| *n > send || other.item != change.item;
             self.out.retain(stays);
+            self.noted.retain(stays);
             self.kept.retain(stays);
+            self.noted.insert(send, change);
         }
     }
 
@@ -111,7 +127,8 @@ impl EditsOut {
     fn follow(&mut self, number: String, event_id: String) {
         let waited = ItemRef::Transaction(number);
         let sent = ItemRef::Event(event_id);
-        for change in self.out.values_mut().filter(|out| out.item == waited) {
+        let out = self.out.values_mut().chain(self.noted.values_mut());
+        for change in out.filter(|out| out.item == waited) {
             change.item = sent.clone();
         }
         let of_it = |_: &u64, kept: &mut Change| kept.item == waited;
@@ -142,6 +159,7 @@ impl EditsOut {
     pub(super) fn forget(&mut self, item: &ItemRef) {
         let item = self.by_its_id(item.clone());
         self.kept.retain(|_, kept| kept.item != item);
+        self.noted.retain(|_, noted| noted.item != item);
         self.out.retain(|_, out| out.item != item);
     }
 
@@ -154,6 +172,7 @@ impl EditsOut {
     /// The room is gone from the list.
     pub(super) fn forget_room(&mut self, room_id: &str) {
         self.kept.retain(|_, kept| kept.scope.0 != room_id);
+        self.noted.retain(|_, noted| noted.scope.0 != room_id);
         self.out.retain(|_, out| out.scope.0 != room_id);
     }
 }
@@ -196,6 +215,13 @@ impl App {
         self.edits.queued(send);
     }
 
+    pub(super) fn on_edit_noted(&mut self, send: u64) {
+        if let Some(change) = self.edits.out.get(&send) {
+            self.queued.went_over(&change.scope.0);
+        }
+        self.edits.in_store(send);
+    }
+
     pub(super) fn on_edit_not_sent(&mut self, send: u64, reason: &str) {
         // While the worker crashes, the crash's rescue keeps it with the others.
         if !self.worker_crashing {
@@ -215,7 +241,9 @@ impl App {
     /// Number `send` was not sent, or may not have been, as `said` says: it comes back. Nothing is
     /// said of one that the user has replaced by a later one since: that one counts.
     fn keep_edit(&mut self, send: u64, said: &str) {
-        let Some(change) = self.edits.out.remove(&send) else {
+        let edits = &mut self.edits;
+        let change = edits.out.remove(&send);
+        let Some(change) = change.or_else(|| edits.noted.remove(&send)) else {
             return;
         };
         // A room that was left meanwhile has no conversation for it to come back to.
@@ -238,6 +266,8 @@ impl App {
 
     /// The worker that had them is gone, and answers nothing any more. True if there were any.
     pub(super) fn keep_edits_on_restart(&mut self) -> bool {
+        // (The next session finds these in the store.)
+        self.edits.noted.clear();
         let out = std::mem::take(&mut self.edits.out);
         let any = !out.is_empty();
         // The later one of two first.

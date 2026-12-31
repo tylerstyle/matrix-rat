@@ -116,6 +116,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::TextNotSent { .. }
         | MatrixEvent::TextUnsure(_)
         | MatrixEvent::EditQueued(_)
+        | MatrixEvent::EditNoted(_)
         | MatrixEvent::EditNotSent { .. }
         | MatrixEvent::EditUnsure(_)
         | MatrixEvent::MessageWent { .. }

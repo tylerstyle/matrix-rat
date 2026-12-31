@@ -591,6 +591,7 @@ samples! {
     }];
     TextUnsure => |asked| vec![MatrixEvent::TextUnsure(sent(asked))];
     EditQueued => |asked| vec![MatrixEvent::EditQueued(edited(asked))];
+    EditNoted => |asked| vec![MatrixEvent::EditNoted(edited(asked))];
     EditNotSent => |asked| vec![MatrixEvent::EditNotSent {
         send: edited(asked),
         reason: text("Could not edit"),

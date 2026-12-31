@@ -367,6 +367,10 @@ pub enum MatrixEvent {
     TextUnsure(u64),
     /// The change of a [`MatrixCmd::Edit`] (by its number) is in the send queue.
     EditQueued(u64),
+    /// It is noted beside the send queue, as its message was just being sent. The store has it, but
+    /// the SDK may still drop it. [`Self::EditQueued`], [`Self::EditNotSent`] or
+    /// [`Self::EditUnsure`] follows, unless the session ends before that is known.
+    EditNoted(u64),
     /// It was not sent, and why: what was written goes back, as a change of that message.
     EditNotSent {
         send: u64,
@@ -880,6 +884,7 @@ impl MatrixEvent {
             ),
             Self::TextUnsure(send) => ("TextUnsure", vec![Some(format!("send {send}"))]),
             Self::EditQueued(send) => ("EditQueued", vec![Some(format!("send {send}"))]),
+            Self::EditNoted(send) => ("EditNoted", vec![Some(format!("send {send}"))]),
             Self::EditNotSent { send, reason } => (
                 "EditNotSent",
                 vec![Some(format!("send {send}")), text(reason)],

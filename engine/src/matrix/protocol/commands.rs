@@ -107,7 +107,8 @@ pub enum MatrixCmd {
         reply_to: Option<String>,
     },
     /// A change of a message of ours. Answered as a [`MatrixCmd::Send`] is, with
-    /// [`MatrixEvent::EditQueued`], [`MatrixEvent::EditNotSent`] or [`MatrixEvent::EditUnsure`].
+    /// [`MatrixEvent::EditQueued`], [`MatrixEvent::EditNotSent`] or [`MatrixEvent::EditUnsure`],
+    /// maybe with a [`MatrixEvent::EditNoted`] before it.
     Edit {
         /// The app's number for this change, among those of its messages.
         send: u64,

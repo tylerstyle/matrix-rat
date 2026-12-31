@@ -221,12 +221,14 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
     assert_eq!(format!("{event:?}"), "FilesPartlySent(from 1)");
     for event in [
         MatrixEvent::EditQueued(3),
+        MatrixEvent::EditNoted(3),
         MatrixEvent::EditUnsure(3),
         MatrixEvent::AloneUnsure("your vote"),
     ] {
         let told = format!("{event:?}");
         let plain = [
             "EditQueued(send 3)",
+            "EditNoted(send 3)",
             "EditUnsure(send 3)",
             "AloneUnsure(your vote)",
         ];

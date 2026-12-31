@@ -371,6 +371,7 @@ fn by_hand(generation: u64) -> Vec<MatrixEvent> {
         },
         MatrixEvent::TextUnsure(1),
         MatrixEvent::EditQueued(1),
+        MatrixEvent::EditNoted(1),
         MatrixEvent::EditNotSent {
             send: 1,
             reason: "the session ended".into(),

@@ -2,7 +2,7 @@
 //! on its way into the send queue: at a stand-in server that notes what comes when.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ mod agent;
 mod alone;
 mod deletion;
 mod files;
+mod noted;
 mod on_a_server;
 mod taken_out;
 mod went;
@@ -66,6 +67,8 @@ struct Stage {
     taken: Arc<Mutex<Vec<String>>>,
     /// Each lets the server answer one message that has [`HELD_BACK`] in it.
     permits: Arc<Semaphore>,
+    /// The server knows none of the messages that it is asked for.
+    forgets: Arc<AtomicBool>,
     /// What the send queue of the SDK could not do.
     errors: broadcast::Receiver<SendQueueRoomError>,
 }
@@ -81,6 +84,8 @@ impl Stage {
         let log = taken.clone();
         let permits = Arc::new(Semaphore::new(0));
         let held = permits.clone();
+        let forgets = Arc::new(AtomicBool::new(false));
+        let is_forgotten = forgets.clone();
         let uploads = AtomicUsize::new(0);
         let answer = move |request: &fake::Request| {
             let path = request.path.as_str();
@@ -104,6 +109,10 @@ impl Stage {
             }
             if path.contains("/relations/") {
                 return Some(fake::Reply::Json(json!({ "chunk": [last] }).to_string()));
+            }
+            if path.contains("/event/") && is_forgotten.load(Ordering::SeqCst) {
+                let none = json!({ "errcode": "M_NOT_FOUND", "error": "not found" });
+                return Some(fake::Reply::Status(404, none.to_string()));
             }
             if path.contains("/event/") {
                 if path.contains("never") {
@@ -170,6 +179,7 @@ impl Stage {
             _watches: watches,
             taken,
             permits,
+            forgets,
             errors,
         }
     }

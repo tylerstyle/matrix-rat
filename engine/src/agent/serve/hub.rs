@@ -265,6 +265,7 @@ impl Hub {
             | MatrixEvent::TextNotSent { .. }
             | MatrixEvent::TextUnsure(_)
             | MatrixEvent::EditQueued(_)
+            | MatrixEvent::EditNoted(_)
             | MatrixEvent::EditNotSent { .. }
             | MatrixEvent::EditUnsure(_)
             | MatrixEvent::MessageWent { .. }

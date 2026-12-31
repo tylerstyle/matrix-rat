@@ -38,6 +38,7 @@ mod forward_changes;
 mod jump_to_date;
 mod message_actions;
 mod message_content;
+mod noted;
 mod older_messages;
 mod polls;
 mod sending;
@@ -306,6 +307,10 @@ pub struct Timelines {
     went: to_send::Went,
     /// Has [`Self::went`] told.
     went_listens: rt::JoinHandle<()>,
+    /// Changes of messages that the SDK may still drop.
+    noted: noted::Noted,
+    /// Watches [`Self::noted`].
+    noted_watches: rt::JoinHandle<()>,
     /// How far the user has read, for what is announced late.
     read_here: super::notify::ReadHere,
     /// Whoever turns the send queues.
@@ -328,6 +333,7 @@ impl Timelines {
         let outbox = Outbox::nobody();
         let lanes = Lanes::new(events.clone(), outbox.clone(), left.clone());
         let (went, went_listens) = to_send::Went::listen(&client, events.clone());
+        let (noted, noted_watches) = noted::Noted::watch(client.clone(), went.clone());
         Self {
             media: super::media::Media::new(client.clone(), events.clone()),
             previews: super::previews::Previews::new(client.clone(), events.clone()),
@@ -335,6 +341,8 @@ impl Timelines {
             uploads: super::upload::Uploads::new(client.clone(), events.clone()),
             went,
             went_listens,
+            noted,
+            noted_watches,
             big_uploads: super::big_upload::BigUploads::new(client.clone(), events.clone()),
             client,
             cache: VecDeque::new(),
@@ -714,6 +722,7 @@ impl Timelines {
         self.actions.abort_all();
         self.lookups.abort_all();
         self.went_listens.abort();
+        self.noted_watches.abort();
         self.unread_flags.stop();
     }
 }
