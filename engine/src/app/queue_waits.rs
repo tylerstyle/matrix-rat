@@ -1,6 +1,10 @@
 //! What waits in the send queue of the open room, and for what, in the words of the message box
 //! ([`HeldUp`]). Each such message is marked in the chat as well. But what holds it up may stand far up,
 //! or in another conversation of the room. So the box says where, and a click or a key leads there.
+//!
+//! What was not sent and is among the loaded messages of the open conversation counts as shown
+//! ([`Place::Shown`]), also if the user has scrolled away from it: it is marked there, and as nothing
+//! waits for it yet, the box is silent. Once something does, the box says so and leads there.
 
 use super::App;
 use super::sends_wait::Said;
@@ -10,8 +14,9 @@ use crate::model::{ItemRef, Message};
 
 /// Where something was not sent, seen from the conversation that is open.
 enum Place {
-    /// It is among the messages that are loaded, and marked there.
+    /// It is among the messages that are loaded, and marked there. (It need not be on the screen.)
     Shown,
+    /// In the open conversation, and not loaded.
     Here,
     Room,
     Thread,
@@ -72,6 +77,7 @@ fn how_much(messages: usize, changes: usize) -> (String, String) {
 
 impl App {
     pub(super) fn on_queue_waits(&mut self, room_id: String, held_up: Option<HeldUp>) {
+        let is_open = self.open_room_id() == Some(room_id.as_str());
         match held_up {
             // As for what waits before it gets into the queue.
             Some(_) if self.worker_crashing => {}
@@ -81,6 +87,25 @@ impl App {
             None => {
                 self.sends_wait.queues.remove(&room_id);
             }
+        }
+        if is_open && !self.leads_somewhere() {
+            self.sends_wait.leads_to = None;
+        }
+    }
+
+    /// False once the message that the user is on the way to went after all, or was thrown away.
+    fn leads_somewhere(&self) -> bool {
+        match self.held_up_here() {
+            None => false,
+            Some(HeldUp::NotSent(Some(it))) => Some(&it.item) == self.sends_wait.leads_to.as_ref(),
+            // It may be there still: only the first reason is told, and what was refused is not always
+            // found at once.
+            Some(
+                HeldUp::NoConnection
+                | HeldUp::TriesAgain
+                | HeldUp::Checking
+                | HeldUp::NotSent(None),
+            ) => true,
         }
     }
 

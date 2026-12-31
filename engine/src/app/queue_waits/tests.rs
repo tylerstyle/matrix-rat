@@ -315,6 +315,36 @@ fn whoever_goes_somewhere_else_meanwhile_stays_there() {
     assert_ne!(seat.selected(), Some(&waiting("1")));
 }
 
+/// The user threw it away on another way, or it went after all.
+#[test]
+fn nothing_leads_to_a_message_that_is_not_held_up_any_more() {
+    let other = || Some(not_sent(None, waiting("2")));
+    let there = || Some(not_sent(None, waiting("1")));
+    for (then, leads) in [
+        (there(), true),
+        // It may be there still.
+        (Some(HeldUp::NotSent(None)), true),
+        (Some(HeldUp::NoConnection), true),
+        (None, false),
+        (other(), false),
+    ] {
+        let mut seat = Seat::of_size(80, 24);
+        seat.app.enter_thread_from_jump(THREAD.to_owned());
+        seat.is_held_up(there());
+        seat.presses_the_key();
+        seat.app.on_matrix(MatrixEvent::QueueWaits {
+            room_id: "!beside:example.org".to_owned(),
+            held_up: None,
+        });
+        assert!(seat.app.sends_wait.leads_to.is_some());
+        seat.is_held_up(then.clone());
+        assert_eq!(seat.app.sends_wait.leads_to.is_some(), leads, "{then:?}");
+        seat.say(vec![ours("1", false)]);
+        let selected = seat.selected() == Some(&waiting("1"));
+        assert_eq!(selected, leads, "{then:?}");
+    }
+}
+
 #[test]
 fn nothing_is_held_up_any_more_once_the_worker_has_crashed_or_the_session_has_ended() {
     let mut seat = Seat::waits((80, 24), 1);
