@@ -16,8 +16,9 @@
 //! 2. `shell/terminal/fs_runner.rs`: the terminal's shell answers these questions. They are short,
 //!    and of one kind only the newest counts.
 //! 3. This module: the Matrix worker reads whole files to send them. Such a read may take minutes:
-//!    it tells how far it is, may wait for its turn, and can be given up. What both runners have to
-//!    know of a path, its mount and its links, is here too.
+//!    it tells how far it is, may wait for its turn, and can be given up. How both runners find the
+//!    mount of a path and follow its links is here too. That is all they share: each has threads of
+//!    its own, and remembers by itself what hangs.
 //!
 //! They are three because the app never waits and also runs in a browser, which has no paths (there
 //! the other two do not exist), and because a short question and a long read need different bounds.

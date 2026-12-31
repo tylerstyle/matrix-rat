@@ -1,6 +1,8 @@
 //! A question about the user's disk got no answer: none came in time ([`App::tick_fs_queries`]), or
-//! the terminal's runner sent it back ([`FsFailureKind`]). Each kind of question is given up here,
-//! and the user is told: in the window where they asked if it is still open, else in a toast.
+//! the terminal's runner sent it back ([`FsFailureKind`]). Each kind of question is given up here.
+//! Who still waits for it is told so: in the window if it was asked there, else in a toast. Who has
+//! typed on or closed the window since then is mostly told nothing; each kind decides that for
+//! itself, as it matters for some and not for others.
 
 use super::FS_QUERY_TIMEOUT;
 use super::question::{DropFileTarget, PathFieldTarget};

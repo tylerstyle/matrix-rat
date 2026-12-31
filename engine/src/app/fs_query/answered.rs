@@ -1,6 +1,6 @@
 //! An answer about the user's disk has come ([`App::on_fs_reply`]). It goes to the one who asked,
-//! if it is still wanted. For the fields that take one file (a picture, a key file) that is found
-//! out here; the others look themselves.
+//! if it is still wanted. For the picture of a profile or a room, and for a file that was dropped
+//! on a window, that is found out here; the others look themselves.
 
 use std::path::PathBuf;
 

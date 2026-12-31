@@ -8,8 +8,10 @@
 //!
 //! - It touches a folder or mount where another thread hangs already, by its path or through a link
 //!   that was walked before: [`FsReply::hung`] at once, of whatever kind it is, and no thread. So a
-//!   share that is gone costs one thread and not all of them.
-//! - It names a file whose read is still going on: [`FsReply::still_reading`] at once.
+//!   share that is gone does not cost all of them. (A thread counts as hanging once it has not come
+//!   back in time. Until then, a question of another kind about the same share may take one more.)
+//! - It names a file that a question of the same kind has open and still reads:
+//!   [`FsReply::still_reading`] at once.
 //! - A thread already works for this kind, on the same folders, and is not stuck anywhere else: the
 //!   question waits there and runs next. The app waits for one answer of a kind, so it takes the
 //!   place of one that already waits.
