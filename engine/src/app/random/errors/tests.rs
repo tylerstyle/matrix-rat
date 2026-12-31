@@ -14,6 +14,7 @@ fn put(app: &mut App) -> bool {
     match &mut app.modal {
         Some(Modal::Login(form)) => form.error = error(),
         Some(Modal::Recovery(form)) => form.error = error(),
+        Some(Modal::Verify(popup)) if popup.has_field(&app.verify) => popup.say_why_not(ERROR),
         Some(Modal::New(form)) => match form.stage {
             Stage::Browse => form.dir_error = error(),
             _ => form.error = error(),
@@ -166,6 +167,43 @@ fn no_error_is_cut_next_to_a_blank_row() {
                     "{name}, {width}x{height}: {:?}",
                     &rows[first..=last]
                 ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// In a low window an error is cut, and says so, or it is scrolled to its end.
+#[test]
+fn an_error_that_is_cut_on_a_low_screen_says_that_it_goes_on() {
+    let letters = |text: &str| text.split_whitespace().collect::<String>();
+    let whole = letters(ERROR);
+    let mut wrong = Vec::new();
+    for window in fixtures().into_iter().chain(extra_sweep_fixtures()) {
+        let mut app = App::demo();
+        (window.setup)(&mut app);
+        if !put(&mut app) {
+            continue;
+        }
+        for (width, height) in [(41, 6), (41, 8), (80, 6), (80, 8)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            for _ in 0..2 {
+                terminal
+                    .draw(|frame| crate::ui::draw(frame, &mut app))
+                    .unwrap();
+            }
+            let frame = app.hits.last_rect_of(HitId::Overlay).unwrap();
+            let buffer = terminal.backend().buffer();
+            let text: String = frame
+                .positions()
+                .map(|at| buffer[at].symbol())
+                .filter(|letter| *letter != "│")
+                .collect();
+            let text = letters(&text);
+            let goes_on = |at| text.contains(&format!("{}…", &whole[..at]));
+            if !text.contains(&whole) && !(3..whole.len()).any(goes_on) && !text.contains("scroll")
+            {
+                wrong.push(format!("{}, {width}x{height}: {text}", window.name));
             }
         }
     }

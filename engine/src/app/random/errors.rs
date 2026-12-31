@@ -62,7 +62,9 @@ pub(super) fn of(app: &App) -> Option<String> {
                 form.error.as_deref().filter(|_| !waits)
             }
             KeysStage::Import(form) => {
-                let waits = form.request.is_some() || app.keys_fs_checking_import();
+                let waits = form.request.is_some()
+                    || app.keys_fs_checking_import()
+                    || app.keys_fs_checking_import_drop();
                 form.error.as_deref().filter(|_| !waits)
             }
             KeysStage::SetUp(form) => match &form.step {

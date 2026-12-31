@@ -241,19 +241,39 @@ fn message_text(form: &NewPopup) -> Option<(String, Role)> {
     }
 }
 
-/// [`message_text`] under a form.
-fn message(frame: &mut Frame, theme: &Theme, form: &NewPopup, inner: Rect, top: u16) {
+/// [`message_text`] under a form, and those of its lines that are shown.
+fn message(
+    frame: &mut Frame,
+    theme: &Theme,
+    form: &NewPopup,
+    inner: Rect,
+    top: u16,
+) -> Vec<String> {
     let Some((text, role)) = message_text(form) else {
-        return;
+        return Vec::new();
     };
     let top = top.min(inner.height);
-    // Wrapped as it is counted, so that what counts as shown is what is shown.
-    let lines = wrap(&text, usize::from(inner.width));
+    let (rows, room) = (inner.height - top, usize::from(inner.width));
+    // Wrapped as it is counted.
+    let mut lines: Vec<(String, ())> = wrap(&text, room).into_iter().map(|it| (it, ())).collect();
+    if form.says_doubt() {
+        // (Why the switch went off has to be there whole: "…" would take letters of it.)
+        lines.truncate(rows.into());
+    } else {
+        lines = fit_lines(lines, rows.into(), room);
+    }
+    let lines: Vec<String> = lines.into_iter().map(|(line, ())| line).collect();
     frame.render_widget(
-        Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>())
-            .style(theme.style(role)),
-        Rect::new(inner.x, inner.y + top, inner.width, inner.height - top),
+        Paragraph::new(
+            lines
+                .iter()
+                .map(|it| Line::from(it.as_str()))
+                .collect::<Vec<_>>(),
+        )
+        .style(theme.style(role)),
+        Rect::new(inner.x, inner.y + top, inner.width, rows),
     );
+    lines
 }
 
 pub(super) fn footer(form: &NewPopup) -> &'static str {
@@ -631,10 +651,8 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         button(frame, &theme, rect, action, true);
         app.hits.add(rect, hit(Click::Submit));
     }
-    message(frame, &theme, form, inner, msg_row);
-    let said = message_text(form).map_or_else(Vec::new, |(text, _)| wrap(&text, inner_w));
-    let rows = usize::from(inner.height.saturating_sub(msg_row)).min(said.len());
-    form.message_drawn(&said[..rows]);
+    let said = message(frame, &theme, form, inner, msg_row);
+    form.message_drawn(&said);
 }
 
 /// `[x] Share past messages`: whether the person invited is sent the keys to them.

@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 
 use super::field::{Field, form_field};
 use super::hit::{HitId, InputTarget};
-use super::modal::{button, centered, draw_paste_text, popup, row};
+use super::modal::{button, centered, draw_paste_text, popup, popup_told, row};
 use crate::action::Action;
 use crate::app::App;
 use crate::matrix::{DeviceTrust, SasEmoji, VerifyStage, VerifyUpdate};
@@ -173,7 +173,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
     popup_state.page = page;
     popup_state.most = lines.len().saturating_sub(page);
     popup_state.scroll = if popup_state.at_the_end {
-        popup_state.most
+        // Why the password was not taken: from its first line on, where not all of it fits.
+        let why = popup_state.password_error;
+        let why = why.map_or(0, |why| wrap_text(why, inner_width.max(1)).len());
+        popup_state.most.min(lines.len().saturating_sub(why))
     } else {
         popup_state.scroll.min(popup_state.most)
     };
@@ -188,7 +191,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
         format!("{keys} scroll · {esc}")
     });
     let footer = scrolling.as_deref().unwrap_or(footer);
-    let inner = popup(frame, app, area, rect, &title, footer);
+    // The field and the buttons may leave the words no row at all.
+    let inner = match popup_state
+        .password_error
+        .filter(|_| has_field && page == 0)
+    {
+        Some(why) => popup_told(frame, app, area, rect, (why, Role::Error), footer),
+        None => popup(frame, app, area, rect, &title, footer),
+    };
     let theme = &app.theme;
     let buttons_row_idx = inner.height.saturating_sub(btn_count + gap + paste_rows);
     let body_stop = buttons_row_idx.saturating_sub(field_rows(gap));

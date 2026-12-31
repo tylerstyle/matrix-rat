@@ -1040,12 +1040,11 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
             Role::Muted,
         ));
     }
-    let note_lines: Vec<Line> = notes
+    let note_lines: Vec<(String, Role)> = notes
         .iter()
         .flat_map(|(text, role)| {
-            wrap(&sanitize_line(text), inner_width.max(1))
-                .into_iter()
-                .map(|part| Line::from(Span::styled(part, theme.style(*role))))
+            let lines = wrap(&sanitize_line(text), inner_width.max(1));
+            lines.into_iter().map(move |line| (line, *role))
         })
         .collect();
     // The rows below the words: the key, a gap, the field, the buttons, the notes.
@@ -1169,7 +1168,8 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
         }
     }
     y += button_count as u16 + note_gap;
-    for line in note_lines.into_iter().take(note_rows) {
+    for (line, role) in fit_lines(note_lines, note_rows, inner_width) {
+        let line = Line::from(Span::styled(line, theme.style(role)));
         crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &line);
         y += 1;
     }

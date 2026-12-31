@@ -765,9 +765,10 @@ impl VerifyPopup {
         self.at_the_end = false;
     }
 
-    /// Says why the password was not taken. That is the last line of the words, so they show
-    /// their end where not all of them fit. They keep to it: how many fit is only known when
-    /// they are drawn, and changes when a phone's keyboard opens for the field.
+    /// Says why the password was not taken. That comes last among the words, so they show their
+    /// end where not all of them fit, or as much of it as there is room for from its beginning
+    /// on. They keep to it: how many fit is only known when they are drawn, and changes when a
+    /// phone's keyboard opens for the field.
     pub fn say_why_not(&mut self, reason: &'static str) {
         self.password_error = Some(reason);
         self.at_the_end = true;
