@@ -166,6 +166,19 @@ pub(super) fn popup(
     title: &str,
     footer: &str,
 ) -> Rect {
+    let title = (title, Role::TitleFocused);
+    popup_titled(frame, app, area, rect, title, footer)
+}
+
+/// [`popup`] with its title in the look of `role`.
+fn popup_titled(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    rect: Rect,
+    (title, role): (&str, Role),
+    footer: &str,
+) -> Rect {
     let (footer_text, esc_span) = popup_footer(footer, rect.width.saturating_sub(2) as usize);
     super::dim_backdrop(frame, app, area, Some(rect));
     app.hits.add(area, HitId::Backdrop);
@@ -182,7 +195,7 @@ pub(super) fn popup(
         .style(theme.style(Role::Text))
         .title(Line::from(Span::styled(
             format!(" {title} "),
-            theme.style(Role::TitleFocused),
+            theme.style(role),
         )))
         .title_bottom(
             Line::from(Span::styled(footer_text, theme.style(Role::Muted))).right_aligned(),
@@ -211,24 +224,19 @@ pub(super) fn popup_told(
     // (The corners, and a space on either side.)
     let room = usize::from(rect.width).saturating_sub(4);
     let title = truncate(&sanitize_line(text), room);
-    let inner = popup(frame, app, area, rect, &title, footer);
-    let at = Rect::new(rect.x + 2, rect.y, width(&title) as u16, 1);
-    frame.buffer_mut().set_style(at, app.theme.style(role));
-    inner
+    popup_titled(frame, app, area, rect, (&title, role), footer)
 }
 
 /// Draws what a window says in its last row, `inner` being its inside. What became of something is
 /// not cut for want of a second row where there is one to spare: it begins in the blank rows right
 /// above, as far up as it needs. So this comes after all else is drawn. A hint (muted) keeps to one.
-pub(super) fn draw_last_row(
-    frame: &mut Frame,
-    theme: &Theme,
-    inner: Rect,
-    (text, role): (&str, Role),
-) {
+/// A row that takes a click is not blank, whatever it shows: a name may be of nothing but spaces.
+pub(super) fn draw_last_row(frame: &mut Frame, app: &App, inner: Rect, (text, role): (&str, Role)) {
     if inner.is_empty() {
         return;
     }
+    let theme = &app.theme;
+    let text = &sanitize_line(text);
     let room = usize::from(inner.width);
     let lines = match role == Role::Muted {
         true => vec![text.to_owned()],
@@ -236,7 +244,14 @@ pub(super) fn draw_last_row(
     };
     let last = inner.bottom() - 1;
     let buffer = frame.buffer_mut();
-    let is_blank = |y: &u16| (inner.x..inner.right()).all(|x| buffer[(x, *y)].symbol() == " ");
+    let targets = app.hits.entries().iter();
+    let targets = targets.filter(|(_, hit)| !matches!(hit, HitId::Backdrop | HitId::Overlay));
+    let is_free = |y: u16| {
+        let row = Rect::new(inner.x, y, inner.width, 1);
+        targets.clone().all(|(at, _)| !at.intersects(row))
+    };
+    let is_blank =
+        |y: &u16| is_free(*y) && (inner.x..inner.right()).all(|x| buffer[(x, *y)].symbol() == " ");
     let above = (inner.y..last).rev().take(lines.len().saturating_sub(1));
     let rows = 1 + above.take_while(is_blank).count();
     let lines = lines.into_iter().map(|line| (line, ())).collect();
@@ -356,18 +371,29 @@ mod tests {
 
     /// The rows of a window of 20 columns with these in it, after this was told in the last one.
     fn told(rows: &[&str], text: &str, role: Role) -> Vec<String> {
+        told_above(rows, None, text, role)
+    }
+
+    /// The same, where the row `target` takes a click.
+    fn told_above(rows: &[&str], target: Option<u16>, text: &str, role: Role) -> Vec<String> {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
-        let theme = Theme::builtin(crate::theme::DEFAULT_THEME).unwrap();
         let area = Rect::new(0, 0, 20, rows.len() as u16);
+        let mut app = App::demo();
+        app.hits.clear();
+        app.hits.add(area, HitId::Backdrop);
+        app.hits.add(area, HitId::Overlay);
+        if let Some(y) = target {
+            app.hits.add(Rect::new(0, y, 20, 1), HitId::KeywordRow(0));
+        }
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
         terminal
             .draw(|frame| {
                 for (text, at) in rows.iter().zip(area.rows()) {
                     frame.render_widget(*text, at);
                 }
-                draw_last_row(frame, &theme, area, (text, role));
+                draw_last_row(frame, &app, area, (text, role));
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -375,6 +401,39 @@ mod tests {
         (0..area.height)
             .map(|y| row(y).collect::<String>().trim_end().to_owned())
             .collect()
+    }
+
+    /// In place of a title: in its own look, and not bold as the title is.
+    #[test]
+    fn what_is_told_in_the_title_looks_as_it_does_in_a_row() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Modifier;
+
+        let mut app = App::demo();
+        let theme = app.theme.clone();
+        let area = Rect::new(0, 0, 30, 5);
+        let mut looks = |role| {
+            let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+            let told = ("Saving…", role);
+            let draw = |frame: &mut Frame| {
+                popup_told(frame, &mut app, area, area, told, "Esc close");
+            };
+            terminal.draw(draw).unwrap();
+            let buffer = terminal.backend().buffer();
+            // With the blank on either side.
+            let cells = (1..10).map(|x| buffer[(x, 0)].clone());
+            cells.collect::<Vec<_>>()
+        };
+        for role in [Role::Muted, Role::Error, Role::StatusOk] {
+            let cells = looks(role);
+            let text: String = cells.iter().map(|cell| cell.symbol()).collect();
+            assert_eq!(text, " Saving… ");
+            for cell in cells {
+                assert_eq!(Some(cell.fg), theme.style(role).fg, "{role:?}");
+                assert!(!cell.modifier.contains(Modifier::BOLD), "{role:?}");
+            }
+        }
     }
 
     #[test]
@@ -400,5 +459,15 @@ mod tests {
             ["a", "", "The server is not t…"]
         );
         assert_eq!(told(&["a", "b"], "", Role::Muted), ["a", ""]);
+        // A row that takes a click stays free, also where it shows nothing.
+        assert_eq!(
+            told_above(&["a", "", ""], Some(1), ERROR, Role::Error),
+            ["a", "", "The server is not…"]
+        );
+        // What a server says stands there as text.
+        assert_eq!(
+            told(&["a", "b"], "No\u{1b}[2J\nway", Role::Error),
+            ["a", "No[2J way"]
+        );
     }
 }

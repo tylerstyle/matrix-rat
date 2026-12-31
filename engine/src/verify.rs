@@ -28,6 +28,10 @@ pub const REQUEST_LASTS: Duration = Duration::from_secs(10 * 60);
 /// does the app say they are missing.
 pub const KEYS_GRACE: Duration = Duration::from_secs(30);
 
+/// What stands in place of the emoji to compare where the window has no room for all of them.
+pub const TOO_SMALL: &str = "The window is too small to show all seven emoji. Make it larger to \
+                             compare them, or cancel.";
+
 #[derive(Debug, Default)]
 pub struct VerifyState {
     /// `None` until the worker reports (and always in demo mode).

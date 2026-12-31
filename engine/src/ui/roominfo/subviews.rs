@@ -6,7 +6,7 @@ use crate::app::App;
 use crate::app::question::About;
 use crate::manage::{
     Click, InfoPopup, OnTop, PermAction, RoomSetting, SettingSubview, SpaceChoice, UNKNOWN_SPACE,
-    address_entries, validate_permissions_draft,
+    address_entries,
 };
 use crate::matrix::{RoomAllow, RoomGuestAccess, RoomHistory, RoomJoinRule};
 use crate::rowguard::{CHOOSE_ANOTHER, RowGuard};
@@ -326,7 +326,7 @@ fn draw_setting_picker<T>(
     }
     draw_subview_status(
         frame,
-        theme,
+        app,
         inner,
         info.busy,
         info.error.as_deref(),
@@ -488,7 +488,7 @@ fn draw_spaces_subview(
     );
     draw_subview_status(
         frame,
-        theme,
+        app,
         inner,
         info.busy,
         error.or(info.error.as_deref()),
@@ -1032,11 +1032,11 @@ fn draw_addresses_subview(
         && notice.or(info.notice.as_deref()).is_none()
         && let Some(err) = details.local_aliases_error.as_deref()
     {
-        draw_last_row(frame, theme, inner, (&sanitize_line(err), Role::Error));
+        draw_last_row(frame, app, inner, (err, Role::Error));
     } else {
         draw_subview_status(
             frame,
-            theme,
+            app,
             inner,
             info.busy,
             error.or(info.error.as_deref()),
@@ -1082,11 +1082,7 @@ fn draw_permissions_subview(
         );
         return;
     };
-    let live_err = if editable {
-        validate_permissions_draft(details, draft).err()
-    } else {
-        None
-    };
+    let live_err = info.levels_refused(draft);
     let status_row = inner.height - 1;
     let full_needed = 2 + PermAction::ALL.len() as u16 + 3;
     let (show_banner, list_y, avail, skip, btn_y) = if inner.height >= full_needed {
@@ -1213,7 +1209,7 @@ fn draw_permissions_subview(
 
     draw_subview_status(
         frame,
-        theme,
+        app,
         inner,
         info.busy,
         error.or(live_err.as_deref()).or(info.error.as_deref()),

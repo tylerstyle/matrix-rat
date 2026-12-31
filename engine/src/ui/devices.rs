@@ -722,10 +722,7 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
                 Role::Text,
             );
             if *rejected {
-                note = Some((
-                    "That password was not accepted. Nothing was changed.".to_owned(),
-                    Role::Error,
-                ));
+                note = Some((crate::recovery::NOT_ACCEPTED.to_owned(), Role::Error));
             }
         }
         SetUpStep::Web { url: Some(url) } => {
@@ -843,10 +840,7 @@ fn draw_catch(frame: &mut Frame, app: &mut App, area: Rect, form: &mut CatchForm
             text("", Role::Text);
             text("The key is used once, and not kept.", Role::Muted);
             if *rejected {
-                note = Some((
-                    "That is not your recovery key. Nothing was changed.".to_owned(),
-                    Role::Error,
-                ));
+                note = Some((crate::catching::NOT_THE_KEY.to_owned(), Role::Error));
             }
         }
         CatchStep::Offer { .. } => {
@@ -1019,12 +1013,7 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
         notes.push((note.clone(), Role::Muted));
     }
     if shown.old_key_left {
-        notes.push((
-            "The copies of your keys locked with the old recovery key could not all be \
-             removed: the old key may still open them. Make a new key again later."
-                .to_owned(),
-            Role::Error,
-        ));
+        notes.push((crate::recovery::OLD_KEY_LEFT.to_owned(), Role::Error));
     }
     let told = !notes.is_empty();
     // What became of saving the file, if anything did yet.

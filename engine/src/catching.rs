@@ -7,6 +7,9 @@ use crate::lineedit::LineEdit;
 use crate::matrix::{Catching, DeviceTrust, RecoveryKey, RecoveryStatus, Security};
 use crate::time::Instant;
 
+/// What the page for the recovery key says when the last one was another.
+pub const NOT_THE_KEY: &str = "That is not your recovery key. Nothing was changed.";
+
 /// Why it cannot be turned on from here right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatchRefusal {

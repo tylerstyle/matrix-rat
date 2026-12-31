@@ -406,6 +406,27 @@ fn a_profile_that_could_not_be_saved_says_why_on_the_lowest_screen() {
     }
 }
 
+/// In the narrowest windows both buttons below the picture have their row: in shorter words.
+#[test]
+fn a_picture_can_be_taken_away_in_the_narrowest_window_too() {
+    use crate::people::OwnProfilePopup as Own;
+    use crate::ui::hit::HitId;
+
+    for width in 22..=41 {
+        for height in 6..=14 {
+            let (text, app) = profile((width, height, false), |form| {
+                form.focus = Own::REMOVE_AVATAR;
+            });
+            assert!(text.contains("[Remove"), "{width}x{height}: {text}");
+            for (slot, least) in [(Own::SET_AVATAR, "[Set]"), (Own::REMOVE_AVATAR, "[Remove]")] {
+                let place = app.hits.rect_of(HitId::OwnProfileSlot(slot));
+                let is_whole = place.is_some_and(|it| usize::from(it.width) >= least.len());
+                assert!(is_whole, "{width}x{height}, {least}: {text}");
+            }
+        }
+    }
+}
+
 /// It was cut in every window of a phone, above it two blank rows.
 #[test]
 fn a_long_error_of_the_own_profile_can_be_read_to_its_end() {

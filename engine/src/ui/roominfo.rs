@@ -410,9 +410,11 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         "Room info"
     };
     // What became of it has the last rows. In the lowest window it stands in the title, so that no
-    // row moves below a finger. Only a title that names somebody stays, for they are at stake.
+    // row moves below a finger. Only a title that names somebody stays, for they are at stake, and
+    // while something is asked nothing older is told.
     let told = status_text(info, None, current, None, app.key_bar);
     let told = Some(told).filter(|(_, role)| info.busy.is_some() || *role != Role::Muted);
+    let told = told.filter(|_| app.question().is_none());
     let has_room = rect.height >= 6;
     let stake = at_stake(app, info.on_top.reason());
     let has_status = has_room || (told.is_some() && stake.is_some());
@@ -2196,7 +2198,7 @@ fn slot_pills<'a>(focus: usize, busy: bool, buttons: &[(usize, &'a str)]) -> Vec
 
 fn draw_subview_status(
     frame: &mut Frame,
-    theme: &Theme,
+    app: &App,
     inner: Rect,
     busy: Option<&str>,
     error: Option<&str>,
@@ -2204,7 +2206,7 @@ fn draw_subview_status(
     default_hint: &str,
 ) {
     let (text, role) = subview_status(busy, error, notice, default_hint);
-    draw_last_row(frame, theme, inner, (&text, role));
+    draw_last_row(frame, app, inner, (&text, role));
 }
 
 /// What the last line of a setting's page says: what is being done, what became of it, or how the

@@ -131,12 +131,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
         && rect.is_some_and(|rect| rect.height == height(&lines, initial_btn_rows));
     if comparing && !shown {
         (lines, _) = layout(
-            vec![Row::Text(
-                "The window is too small to show all seven emoji. Make it larger to \
-                 compare them, or cancel."
-                    .to_owned(),
-                Role::Error,
-            )],
+            vec![Row::Text(crate::verify::TOO_SMALL.to_owned(), Role::Error)],
             theme,
             inner_width,
         );
@@ -174,7 +169,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
     popup_state.most = lines.len().saturating_sub(page);
     popup_state.scroll = if popup_state.at_the_end {
         // Why the password was not taken: from its first line on, where not all of it fits.
-        let why = popup_state.password_error;
+        let why = popup_state.password_error.filter(|_| has_field);
         let why = why.map_or(0, |why| wrap_text(why, inner_width.max(1)).len());
         popup_state.most.min(lines.len().saturating_sub(why))
     } else {

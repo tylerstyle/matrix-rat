@@ -56,9 +56,11 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         "↑↓ select · Enter · c copy ID · Esc close"
     };
     // What became of it has the last row. In the lowest window it stands in the title, so that no
-    // row moves below a finger. Only a title that names somebody stays, for they are at stake.
+    // row moves below a finger. Only a title that names somebody stays, for they are at stake, and
+    // while something is asked nothing older is told.
     let told = user_status_text(info, None, current, &ctx);
     let told = Some(told).filter(|(_, role)| info.busy.is_some() || *role != Role::Muted);
+    let told = told.filter(|_| app.question().is_none());
     let has_room = rect.height >= 6;
     let stake = at_stake(app, info.on_top.reason());
     let status = has_room || (told.is_some() && stake.is_some());
@@ -431,7 +433,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
     }
 
     if status && !asks && words.more.is_empty() {
-        draw_last_row(frame, &theme, inner, (&status_text, status_role));
+        draw_last_row(frame, app, inner, (&status_text, status_role));
     } else {
         draw_words(frame, &theme, inner, &words, status_role);
     }
@@ -493,8 +495,6 @@ fn fact(theme: &Theme, label: &str, value: String, role: Role, room: usize) -> E
     ]))
 }
 
-/// It lays itself out, and not as a [`super::form`]: each of its two fields has its buttons below
-/// what is typed.
 /// The own profile: who one is, the name and the picture with their buttons below them, a hint, and
 /// what became of it. Laid out by [`super::form`], but for the buttons: they stand in the column of
 /// what is typed, so they are drawn here, in the rows left free for them.
@@ -512,6 +512,7 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
 
     let head = own_head(&theme, form, room);
     let status = own_status(form, browser);
+    // (Also while it is being saved: the row of the button that was pressed stays where it is.)
     let own = |slots: &[usize]| Part::Own {
         focused: slots.contains(&focus),
     };
@@ -571,10 +572,11 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
     let (first, second) = [
         (" [Set avatar] ", " [Remove avatar] "),
         (" [Set avatar] ", " [Remove] "),
+        ("[Set avatar]", "[Remove]"),
     ]
     .into_iter()
     .find(|(first, second)| !has_two || width(first) + 1 + width(second) <= set.width.into())
-    .unwrap_or(("[Set avatar]", "[Remove]"));
+    .unwrap_or(("[Set]", "[Remove]"));
     let buttons = [
         (first, OwnProfilePopup::SET_AVATAR),
         (second, OwnProfilePopup::REMOVE_AVATAR),

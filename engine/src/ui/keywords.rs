@@ -124,7 +124,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
         }
     } else {
         let (text, role) = status_text(state);
-        draw_last_row(frame, &theme, inner, (&text, role));
+        draw_last_row(frame, app, inner, (&text, role));
     }
 }
 

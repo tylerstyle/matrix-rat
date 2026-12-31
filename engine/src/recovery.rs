@@ -142,6 +142,14 @@ pub const APPROVE: &str = "Approve your new encryption identity on your account'
 /// The toast once that page was opened.
 pub const APPROVE_OPENED: &str = "Opened in your browser. Approve it there, then choose Try again.";
 
+/// What the page for the account password says when the last one was not accepted.
+pub const NOT_ACCEPTED: &str = "That password was not accepted. Nothing was changed.";
+
+/// What stands beside a new key where the old one may still open something.
+pub const OLD_KEY_LEFT: &str = "The copies of your keys locked with the old recovery key could \
+                                not all be removed: the old key may still open them. Make a new \
+                                key again later.";
+
 /// Where setting up recovery (or making a new key) stands, before the key is shown.
 #[derive(Clone)]
 pub enum SetUpStep {
