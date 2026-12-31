@@ -44,6 +44,8 @@ broken.
 **The demo app:** `App::demo()`, then keys through `on_event`, then look at `app` or draw into ratatui's
 `TestBackend`. With `MatrixHandle::for_test()` the app has a worker that does nothing: you read the
 commands it was sent and answer yourself. The tests of `app/doctor.rs` do all of this in little space.
+Tests that look at the whole screen are in `ui/tests/`; the table at the top of `ui/tests.rs` says which
+file is about what.
 
 **The stand-in for the homeserver** is `fake::Server` in `matrix/spaces.rs`. You give it the answers.
 The SDK really runs against it, so this also shows what the SDK makes of them.
