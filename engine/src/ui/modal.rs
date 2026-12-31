@@ -230,9 +230,9 @@ pub(super) fn draw_last_row(
         return;
     }
     let room = usize::from(inner.width);
-    let lines = match role {
-        Role::Muted => vec![text.to_owned()],
-        _ => wrap_at_spaces(text, room),
+    let lines = match role == Role::Muted {
+        true => vec![text.to_owned()],
+        false => wrap_at_spaces(text, room),
     };
     let last = inner.bottom() - 1;
     let buffer = frame.buffer_mut();
