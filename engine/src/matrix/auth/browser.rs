@@ -44,10 +44,8 @@ use super::record::{self, Login, NotSetAside, Record, Relogin, Saved, Tokens};
 pub use super::{
     ActiveSession, Blocked, Hold, ReauthKind, ReauthOutcome, ReauthTarget, RestoreOutcome,
 };
-use crate::logsafe::Why;
 use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::media_store::LeanMediaStore;
-use crate::matrix::reason::explain;
 use crate::matrix::saving::{NotKept, Saving, password_login};
 use crate::matrix::{Left, MatrixCmd, MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
@@ -809,16 +807,14 @@ async fn finish_reauth(
     }
 }
 
-/// What the login screen says when the server refused a login.
-fn refused(err: &matrix_sdk::Error) -> anyhow::Error {
-    page::log_kind("the login was refused");
-    let why = crate::logsafe::kind(err);
-    match why {
-        Why::Http { status: 403, .. } => anyhow!("The server refused this user name and password."),
-        Why::Network(_) => anyhow!("Could not reach the homeserver."),
-        Why::Http { .. } => anyhow!("The login was refused: {}.", explain(err)),
-        Why::Io(_) | Why::Word(_) => anyhow!("Could not log in: {}.", explain(err)),
-    }
+/// What the login screen says when nothing came of a login by password.
+fn not_logged_in(err: &matrix_sdk::Error) -> anyhow::Error {
+    page::log_kind(if crate::logsafe::kind(err).is_refusal() {
+        "the login was refused"
+    } else {
+        "nothing came of the login"
+    });
+    anyhow!(oauth::not_logged_in(err))
 }
 
 // ----- at start -------------------------------------------------------------------
@@ -1723,7 +1719,7 @@ pub async fn login_password(
     let made = saving
         .ask(&client, None, request)
         .await
-        .map_err(|err| refused(&err))?;
+        .map_err(|err| not_logged_in(&err))?;
     let new = NewSession::of_password_login(&client, &made, Some(homeserver));
     drop(client);
     commit_fresh(&local, new, options, saving).await
@@ -1753,7 +1749,7 @@ pub async fn reauth_password(
     let made = saving
         .ask(&client, Some(renewed), request)
         .await
-        .map_err(|err| refused(&err))?;
+        .map_err(|err| not_logged_in(&err))?;
     let new = NewSession::of_password_login(&client, &made, None);
     drop(client);
     finish_reauth(
@@ -1844,9 +1840,9 @@ async fn register(
     );
     metadata.client_name = Some(Localized::new(CLIENT_NAME.to_owned(), []));
     let metadata = Raw::new(&metadata).map_err(|_| anyhow!("Could not register this page."))?;
-    let registered = service.register_client(&metadata).await.map_err(|_| {
-        page::log_kind("the account service refused to register this page");
-        anyhow!("The account service refused to register this page.")
+    let registered = service.register_client(&metadata).await.map_err(|err| {
+        page::log_kind("the account service did not register this page");
+        anyhow!(oauth::not_registered(&err))
     })?;
     page::log_kind("registered with the account service");
     Ok(registered.client_id.as_str().to_owned())
@@ -1874,12 +1870,16 @@ async fn start_redirect(
     // service names itself in its answers (RFC 9207), which the SDK does not read.
     let no_browser_login = || {
         page::log_kind("no login by the browser here");
-        anyhow!("This homeserver offers no login by the browser; log in with a password.")
+        anyhow!(oauth::NOT_OFFERED)
     };
-    let raw = client
+    let asked = client
         .send(get_authorization_server_metadata::v1::Request::new())
-        .await
-        .map_err(|_| no_browser_login())?
+        .await;
+    let raw = asked
+        .map_err(|err| {
+            page::log_kind("the server named no account service");
+            anyhow!(oauth::no_account_service(&err))
+        })?
         .metadata;
     let iss_required = raw
         .get_field::<bool>("authorization_response_iss_parameter_supported")

@@ -91,11 +91,11 @@ async fn run_oauth_login(
     saving: &Saving,
 ) -> Result<()> {
     client.oauth().server_metadata().await.map_err(|err| {
-        if matches!(crate::logsafe::kind(&err), crate::logsafe::Why::Network(_)) {
+        // Only the server itself can say that it has no such login.
+        if !err.is_not_supported() && !crate::logsafe::kind(&err).is_refusal() {
             return at.not_taken(&err);
         }
-        let not_offered = "this homeserver does not offer browser login; use a password";
-        at.failed(&err, not_offered.to_owned())
+        anyhow!("this homeserver does not offer browser login; use a password")
     })?;
 
     let (redirect_uri, redirect) = LocalServerBuilder::new()

@@ -9,7 +9,6 @@ use matrix_sdk::{Client, reqwest};
 use url::Url;
 
 use super::stores::encryption_settings;
-use crate::logsafe::Why;
 use crate::matrix::reason::explain;
 
 /// Whether what is sent to `homeserver`, as the user typed it or a session was saved with
@@ -68,17 +67,15 @@ impl LoginAt<'_> {
         }
     }
 
-    /// Why the server did not take a login, or was not asked in the end: with `err`, that is
-    /// told apart, as only the first says anything about the name and the password.
+    /// Why no login came of it. Refused it was only if the server said no: nothing else says
+    /// anything about the name and the password.
     pub(super) fn not_taken(&self, err: &(dyn std::error::Error + 'static)) -> anyhow::Error {
-        let why = explain(err);
-        self.failed(
-            err,
-            match crate::logsafe::kind(err) {
-                Why::Http { .. } => format!("login was refused: {why}"),
-                Why::Network(_) | Why::Io(_) | Why::Word(_) => format!("could not log in: {why}"),
-            },
-        )
+        let what = if crate::logsafe::kind(err).is_refusal() {
+            "login was refused"
+        } else {
+            "could not log in"
+        };
+        self.failed(err, format!("{what}: {}", explain(err)))
     }
 
     fn plain_http(&self, at: Option<&Url>) -> PlainHttp {
