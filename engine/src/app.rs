@@ -21,7 +21,7 @@
 //!   key, a click, a menu or the palette asked for it.
 //! - **From the start to the end:** `start.rs`, `login.rs`, `qr_login.rs`, `first_room.rs`,
 //!   `logout.rs`, `reset.rs`, `ended.rs`, `waited.rs`, `quitting.rs`; a crash of the worker in
-//!   `worker_restart.rs`, `unsure.rs` and `crash.rs`.
+//!   `worker_restart.rs` and `unsure.rs`; the note that a crash leaves behind in `crash.rs`.
 //! - **The room list:** `sidebar.rs`, `rooms_bar.rs`, `spaces.rs`, `unread.rs`, `replaced.rs`;
 //!   which chat is open in `open_room.rs`.
 //! - **The messages:** `timeline.rs`, `thread.rs`, `message_actions.rs`, `search.rs`, `links.rs`,

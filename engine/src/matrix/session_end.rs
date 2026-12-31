@@ -1,8 +1,16 @@
 //! How a session ends ([`SessionEnd`]), and what follows. [`Worker::run_active_session`] runs a
-//! session (`session_loop.rs`), and then does what its end asks for. After a logout the server is
-//! told and the session is deleted here. One that the server ended keeps its stores: if softly, for
-//! the same device to log in again, else for what the next login takes out of them. One that failed
-//! is closed, and [`Worker::run`] opens it again after a while.
+//! session (`session_loop.rs`), and then does what its end asks for:
+//!
+//! - The program closes: the search index of every room that we are not in any more is deleted, and
+//!   the worker stops. A page that lost its session to another one, or whose code crashed, stops
+//!   without writing anything.
+//! - The user logs out: the server is told, and the session is deleted.
+//! - The server ended the login: the stores stay, if it ended softly, for the same device to log in
+//!   again, else for what the next login takes out of them.
+//! - The session failed: it stays open for a pause, in which the user can still log out or close
+//!   the program. Then it is closed, and once nothing holds its client any more [`Worker::run`]
+//!   opens it again. If something holds on to it, the worker stops, and the app asks the user to
+//!   start the program anew.
 //!
 //! What is deleted from the disk, and what stays there, is in `session/ending.rs`; what the app is
 //! answered during that while in `between_sessions.rs`.

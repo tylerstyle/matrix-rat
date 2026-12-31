@@ -2,8 +2,13 @@
 //! names every field of [`App`], so that a new one has to be placed: it goes, or it stays in a
 //! group that says why. The test for it is `fresh.rs`.
 //!
-//! What the user is asked before a logout is in `logout.rs`, and what goes with a session that the
-//! server ended is told by `ended.rs`.
+//! This is only what the app holds in memory. So it is also done where the session has not ended
+//! but cannot be used here for now (`MatrixEvent::Blocked`). What was saved for the account goes
+//! with a logout, in `logout.rs` ([`App::forget_what_the_account_kept`]). For a login that the
+//! server ended, `matrix_events.rs` says what is deleted, and `ended.rs` tells the user what is
+//! gone.
+//!
+//! What the user is asked before a logout is in `logout.rs`, too.
 
 use super::{App, ComposeMode, OsRequest, TimelineState, WorkerState, bump_search_gen};
 use crate::matrix::SyncStatus;

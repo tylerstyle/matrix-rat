@@ -34,7 +34,7 @@ The example is `Action::Doctor`, which opens "What the app found here".
 | Where | What you decide |
 |---|---|
 | `action/table.rs` | the row. An action that no key can be bound to is named in the second half of the table. |
-| `App::carry_out` | which function does it |
+| `App::carry_out` in `app/perform.rs` | which function does it |
 | `action_enabled` in `palette/actions.rs` | when the palette greys it |
 
 **The tests ask:**
@@ -94,7 +94,7 @@ a phone.
 | `App::on_modal_key` | its keys |
 | `App::close_modal` | what `Esc` does: close it, or go one step back in it |
 | `App::binds` | which chords it takes for itself. The browser keeps the others. |
-| `App::closes_with_the_session` | whether it goes when the session ends. What shows rooms or messages does. |
+| `App::closes_with_the_session` in `app/reset.rs` | whether it goes when the session ends. What shows rooms or messages does. |
 | `App::clear_in_flight_for_restart` | what it waits for. After a restart of the worker that answer never comes, so let go of it here. |
 | `list_keys` in `app/lists.rs` | which keys move in its list |
 | `page_of` in `app/held.rs` | whether it has pages, each as good as a window of its own |

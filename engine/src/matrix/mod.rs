@@ -15,8 +15,8 @@
 //!   takes time, above all an answer of the server, is not waited for in it: it is started beside
 //!   it, and what it finds is sent to the app or comes back to the loop.
 //! - The app waits for the answer to what it asked for. So work that owes one gives it whatever
-//!   happens: `answer.rs` sees to it if the work panics, `owed.rs` if a message is stopped on its
-//!   way.
+//!   happens: `answer.rs` sees to it if the work panics, `owed.rs` if a message or a file is
+//!   stopped on its way.
 //!
 //! The files, by what they are about:
 //!
@@ -40,7 +40,8 @@
 //! - **Searching and collecting:** `search.rs`, `search_history.rs`, `collect.rs`.
 //! - **Sending:** `outbox/` says when a room may send, `lanes.rs` in which order; `direct.rs`,
 //!   `upload.rs`, `big_upload.rs`, `drafts.rs`, `held_up.rs`, `refused_token.rs`; who gets the key
-//!   of a message in `late_members.rs`, `late_devices.rs` and `unwedge.rs`.
+//!   of a message in `late_members.rs` and `late_devices.rs`; `unwedge.rs` mends a broken
+//!   encryption with a single device, which lets keys arrive again.
 //! - **Managing rooms:** `manage.rs`, `access.rs`, `levels.rs`, `creators.rs`, `invite.rs`,
 //!   `directory.rs`, `bridge.rs`, `on_server.rs`.
 //! - **The account and other people:** `people.rs`, `safety.rs`, `own_lists.rs`, `keywords.rs`,

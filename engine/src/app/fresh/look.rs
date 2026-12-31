@@ -4,7 +4,7 @@
 //! How a field is compared goes by its type: by its own fields ([`Fields`]), else by `==`, else by
 //! its `Debug` text, else by the number of what it holds ([`Holds`]). A field of a type that has
 //! none of these counts as different. A new state whose fields are to be seen one by one gets a
-//! `fields!` line, here in `fields.rs` or, where its fields are private, in its own file.
+//! `fields!` line, in `fields.rs` or, where its fields are private, in its own file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
