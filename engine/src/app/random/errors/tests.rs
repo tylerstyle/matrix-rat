@@ -701,3 +701,44 @@ fn that_there_is_no_connection_is_whole_in_every_window_of_a_phone() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Room info and user info, of which a low screen shows a part: what went wrong takes rows from the
+/// list, and the highlighted row stays in sight.
+#[test]
+fn an_error_has_its_rows_beside_the_sign_that_the_list_goes_on() {
+    let letters = |text: &str| text.split_whitespace().collect::<String>();
+    let all = || fixtures().into_iter().chain(extra_sweep_fixtures());
+    for name in ["extra: room info populated", "user info idle"] {
+        for (width, height) in [(36, 12), (41, 12), (41, 14), (80, 12), (36, 14)] {
+            let mut app = App::demo();
+            (all().find(|it| it.name == name).unwrap().setup)(&mut app);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut draw = |app: &mut App| {
+                terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+                let frame = app.hits.last_rect_of(HitId::Overlay).unwrap();
+                let buffer = terminal.backend().buffer();
+                let row =
+                    |y| (frame.x + 1..frame.right() - 1).map(move |x| buffer[(x, y)].symbol());
+                let rows = (frame.y + 1..frame.bottom() - 1).map(|y| row(y).collect::<String>());
+                rows.collect::<Vec<String>>()
+            };
+            let before = draw(&mut app);
+            assert!(
+                before.concat().contains("↓ more"),
+                "{name}, {width}x{height}: {before:#?}"
+            );
+            put(&mut app);
+            for _ in 0..2 {
+                let rows = draw(&mut app);
+                let text = rows.concat().replace("↓ more", "");
+                let what = format!("{name}, {width}x{height}: {rows:#?}");
+                assert!(
+                    rows.last().unwrap().trim_end().ends_with("↓ more"),
+                    "{what}"
+                );
+                assert!(letters(&text).contains(&letters(ERROR)), "{what}");
+                assert!(text.contains("› "), "{what}");
+            }
+        }
+    }
+}
