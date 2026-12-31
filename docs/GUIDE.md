@@ -268,6 +268,10 @@ others again. A sticker, a poll or a vote does not come back. A big file in the 
 | `✕ not sent: … · trying again` | The network or the server had trouble. It goes out by itself |
 | `✕ not sent: …` | It failed, for the reason that stands there. You decide |
 
+While something waits, the lower edge of the message box says why, too: `2 messages wait: no connection`. If it says
+that something was not sent, a click on these words or `Alt-X` leads there, also into a thread of the room or out
+of one. It says so before you write anything there, as that would wait as well.
+
 If you are offline, messages wait and go out once you are back, even after a restart.
 
 After an outage, a pause or a sleep the first message in an encrypted room waits a moment more, four seconds at

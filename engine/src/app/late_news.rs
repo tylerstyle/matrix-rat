@@ -393,6 +393,10 @@ fn by_hand(generation: u64) -> Vec<MatrixEvent> {
                 step: crate::matrix::LaneStep::Earlier,
             }),
         },
+        MatrixEvent::QueueWaits {
+            room_id: a(),
+            held_up: Some(crate::matrix::HeldUp::NoConnection),
+        },
         MatrixEvent::BigUpload(BigUploadUpdate {
             upload: 1,
             attempt: 1,

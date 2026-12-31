@@ -342,6 +342,7 @@ impl App {
 
     /// Aborts any in-flight event jump without disturbing the currently visible view.
     pub(super) fn cancel_pending_jump(&mut self) {
+        self.sends_wait.leads_to = None;
         if let Some(pending) = self.pending_jump.take() {
             self.send_matrix(MatrixCmd::CancelOpenEvent {
                 generation: pending.generation,

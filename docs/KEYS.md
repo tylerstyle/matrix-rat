@@ -39,6 +39,7 @@ In the tables below, the last column is the action's name in the config file. Yo
 | `Alt-N` | room with the newest notifications; again for the next one | `room_active` |
 | `Alt-P` | the room you were in before | `last_room` |
 | `Alt-U` | first unread message | `jump_to_unread` |
+| `Alt-X` | what was not sent in this room and holds up the rest | `go_to_not_sent` |
 | `Alt-O` | show only unread rooms | `filter_unread` |
 | `Alt-D` | show only people | `filter_people` |
 | `Alt-S` | next space, then all rooms | `space_next` |

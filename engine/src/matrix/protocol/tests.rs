@@ -19,6 +19,7 @@ use crate::matrix::emotes::EmoteCatalog;
 #[cfg(any(test, feature = "fuzzing"))]
 use crate::matrix::grant::CodeData;
 use crate::matrix::grant::{GrantEnd, GrantStep, GrantSupport};
+use crate::matrix::held_up::{HeldUp, NotSent};
 use crate::matrix::identity::{IdentityCmd, IdentityEvent, Watch as IdentityWatch};
 use crate::matrix::lanes::{Step as LaneStep, Waiting};
 use crate::matrix::manage::{Change, ManageCmd, ManageEvent, RoomJoinRule};
@@ -246,6 +247,18 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
     };
     let shown = format!("{event:?}");
     assert!(shown.contains("3 for Reading"), "{shown}");
+    assert!(!shown.contains("secret"), "{shown}");
+    let not_sent = NotSent {
+        thread: Some("$secret".to_owned()),
+        item: crate::model::ItemRef::Transaction("secret".to_owned()),
+    };
+    assert!(!format!("{not_sent:?}").contains("secret"));
+    let event = MatrixEvent::QueueWaits {
+        room_id: "!secret:example.org".to_owned(),
+        held_up: Some(HeldUp::NotSent(Some(not_sent))),
+    };
+    let shown = format!("{event:?}");
+    assert!(shown.contains("NotSent(in a thread)"), "{shown}");
     assert!(!shown.contains("secret"), "{shown}");
     // One file of a send: which place, and whether it goes, never its name.
     for (result, told) in [

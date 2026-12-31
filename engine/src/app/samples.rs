@@ -615,6 +615,13 @@ samples! {
             step: crate::matrix::LaneStep::Reading(text("holiday.jpg")),
         }),
     }];
+    QueueWaits => |asked| vec![MatrixEvent::QueueWaits {
+        room_id: draft_scope(asked).0,
+        held_up: Some(crate::matrix::HeldUp::NotSent(Some(crate::matrix::NotSent {
+            thread: Some(text("$thread:localhost")),
+            item: crate::model::ItemRef::Transaction(text("number")),
+        }))),
+    }];
     BigUpload => |asked| {
         let (upload, attempt) = asked
             .last(|command| match command {

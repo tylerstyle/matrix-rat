@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 
+use super::reasons::WhyNow;
 use super::{Devices, Hold, Input, Question, Queue, Why};
 use crate::matrix::late_devices::ANSWER;
 use crate::matrix::sync_retry::GRACE;
@@ -420,11 +421,14 @@ impl Rules {
     }
 
     /// What [`Self::waits_for`] says of all rooms, without those of which there is nothing to say.
-    pub(super) fn reasons(&self, now: Instant, fenced: bool) -> BTreeMap<OwnedRoomId, Why> {
-        let rooms = self.rooms.keys();
-        rooms
-            .filter_map(|room| Some((room.clone(), self.waits_for(room, now, fenced)?)))
-            .collect()
+    pub(super) fn reasons(&self, now: Instant, fenced: bool) -> BTreeMap<OwnedRoomId, WhyNow> {
+        let rooms = self.rooms.iter();
+        let reasons = rooms.filter_map(|(id, room)| {
+            let why = self.waits_for(id, now, fenced)?;
+            let news = if why == Why::Earlier { room.news } else { 0 };
+            Some((id.clone(), WhyNow { why, news }))
+        });
+        reasons.collect()
     }
 
     /// What to tell the user of a message that waits in `room` at `now`. `None` as well while the

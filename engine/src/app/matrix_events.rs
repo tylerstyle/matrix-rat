@@ -451,6 +451,7 @@ impl App {
                             self.timeline.want_newer = false;
                         }
                     }
+                    self.follow_lead();
                 }
             }
             MatrixEvent::TimelineReset {
@@ -688,6 +689,7 @@ impl App {
             MatrixEvent::NotSent(said) => self.show_toast(said),
             MatrixEvent::AloneUnsure(what) => self.on_alone_unsure(what),
             MatrixEvent::SendsWait { room_id, waiting } => self.on_sends_wait(room_id, waiting),
+            MatrixEvent::QueueWaits { room_id, held_up } => self.on_queue_waits(room_id, held_up),
             MatrixEvent::BigUpload(update) => self.on_big_upload(update),
             MatrixEvent::BigUploadsInterrupted { uploads, more } => {
                 self.on_big_uploads_interrupted(uploads, more);

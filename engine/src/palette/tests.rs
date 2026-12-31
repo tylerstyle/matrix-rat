@@ -84,6 +84,7 @@ fn sample_context() -> PaletteContext {
         has_last_room: false,
         has_successor: false,
         has_predecessor: false,
+        has_not_sent: false,
         wanted_theme: "rat-dark".to_owned(),
         theme_dark: None,
         theme_light: None,
@@ -1019,6 +1020,7 @@ fn states_with_all_on_offer() -> [PaletteContext; 2] {
     ctx.identity = Some(crate::identity::Offer::Many(2));
     ctx.has_successor = true;
     ctx.has_predecessor = true;
+    ctx.has_not_sent = true;
     let mut invited = ctx.clone();
     invited.in_invite = true;
     invited.in_knock = true;

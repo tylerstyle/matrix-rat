@@ -25,6 +25,7 @@ use crate::matrix::{MatrixCmd, MatrixEvent};
 use crate::model::{ChangesWaiting, ItemRef, Message, MsgKind, SendState};
 
 mod not_loaded;
+mod told;
 
 const ROOM: &str = "!failed:localhost";
 /// A message of ours, and one of bob's, on the server from the start.
@@ -42,6 +43,8 @@ enum Refused {
     Message(&'static str),
     Reaction,
     Deletion,
+    /// What a file is made of, before there is a message about it.
+    File,
 }
 
 impl Refused {
@@ -55,6 +58,7 @@ impl Refused {
             }
             Self::Reaction => request.path.contains("/send/m.reaction/"),
             Self::Deletion => request.path.contains("/redact/"),
+            Self::File => request.path.ends_with("/upload"),
         }
     }
 }
@@ -114,9 +118,11 @@ impl Stage {
                     let bobs = said(ROOM, BOBS, "@bob:localhost", "from bob", None);
                     return Some(fake::Reply::Json(bobs.to_string()));
                 }
-                if request.method != "PUT"
-                    || !(path.contains("/send/") || path.contains("/redact/"))
-                {
+                if fake::asks_for_the_limit(request) {
+                    return Some(fake::Reply::Json(fake::UPLOADS.to_owned()));
+                }
+                let changes = path.contains("/send/") || path.contains("/redact/");
+                if !(request.method == "PUT" && changes || path.ends_with("/upload")) {
                     return None;
                 }
                 let status = refusing.load(Ordering::SeqCst);

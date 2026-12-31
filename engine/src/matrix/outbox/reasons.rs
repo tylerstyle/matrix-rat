@@ -1,7 +1,8 @@
 //! Why something waits in a room, for whoever shows the room.
 //!
 //! [`Rules::waits_for`] works it out. The owner says it here for all rooms at the end of each turn. An
-//! open chat looks up its own room, and hears when the answer for that one changes.
+//! open chat looks up its own room, and hears when the answer for that one changes. Who tells the app
+//! ([`crate::matrix::held_up`]) looks at all of them.
 
 use std::collections::BTreeMap;
 
@@ -14,11 +15,20 @@ use super::owner::moves;
 use super::rules::Rules;
 use crate::time::Instant;
 
+/// Why something waits in a room.
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::matrix) struct WhyNow {
+    pub(in crate::matrix) why: Why,
+    /// Rises where something was refused ([`Why::Earlier`]) with whatever happens to what waits there:
+    /// it may be something else by now that was refused.
+    pub(super) news: u64,
+}
+
 /// For each room where something waits that the user is told of.
 ///
 /// It has no `Debug` on purpose, like [`Rules`]: it names the rooms.
 #[derive(Default, PartialEq)]
-pub(super) struct Reasons(BTreeMap<OwnedRoomId, Why>);
+pub(super) struct Reasons(BTreeMap<OwnedRoomId, WhyNow>);
 
 /// Has everybody see what the `rules` tell of the rooms at `now`, if that is new.
 pub(super) fn tell_of_the_rooms(
@@ -56,9 +66,30 @@ impl Outbox {
     }
 }
 
+/// Why something waits, in every room.
+pub(in crate::matrix) struct AllReasons(watch::Receiver<Reasons>);
+
+impl Outbox {
+    pub(in crate::matrix) fn all_reasons(&self) -> AllReasons {
+        AllReasons(self.0.reasons.clone())
+    }
+}
+
+impl AllReasons {
+    pub(in crate::matrix) fn now(&mut self) -> BTreeMap<OwnedRoomId, WhyNow> {
+        self.0.borrow_and_update().0.clone()
+    }
+
+    /// Ends when [`Self::now`] says something else than it did last, maybe at once.
+    pub(in crate::matrix) async fn changed(&mut self) {
+        moves(&mut self.0).await;
+    }
+}
+
 impl ReasonHere {
     pub(in crate::matrix) fn now(&mut self) -> Option<Why> {
-        self.said = self.all.borrow_and_update().0.get(&self.room).copied();
+        let all = self.all.borrow_and_update();
+        self.said = all.0.get(&self.room).map(|reason| reason.why);
         self.said
     }
 

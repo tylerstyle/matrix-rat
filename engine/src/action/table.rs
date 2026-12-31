@@ -231,6 +231,8 @@ action_table! {
         Action::ContextMenu             => ("context_menu",          Global,   App,     Once,    Listed,  "Menu for what has the focus", []),
         Action::JumpToUnread            => ("jump_to_unread",        Global,   Chat,    Once,    Listed,  "Jump to first unread",
             ["new messages", "unread line", "first new message"]),
+        Action::GoToNotSent             => ("go_to_not_sent",        Global,   Chat,    Once,    Listed,  "Go to what was not sent",
+            ["not sent", "failed", "waiting", "stuck", "error", "try again"]),
         Action::ToggleUnread            => ("toggle_unread",         Global,   Chat,    Once,    Own,     "Mark room as read or unread",
             ["mark as read", "mark as unread", "mark read", "mark unread"]),
         Action::MarkAllRead             => ("mark_all_read",         Global,   App,     Once,    Own,     "Mark all rooms as read",

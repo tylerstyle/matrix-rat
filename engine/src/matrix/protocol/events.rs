@@ -22,6 +22,7 @@ use crate::matrix::devices::DevicesEvent;
 use crate::matrix::direct::Attempt;
 use crate::matrix::directory::DirectoryPage;
 use crate::matrix::emotes::EmoteCatalog;
+use crate::matrix::held_up::HeldUp;
 use crate::matrix::identity::IdentityEvent;
 use crate::matrix::keywords::KeywordsEvent;
 use crate::matrix::lanes::Waiting;
@@ -405,6 +406,12 @@ pub enum MatrixEvent {
     SendsWait {
         room_id: String,
         waiting: Option<Waiting>,
+    },
+    /// Why nothing goes out of the send queue of a room, or (`None`) that this is over. The last one
+    /// counts.
+    QueueWaits {
+        room_id: String,
+        held_up: Option<HeldUp>,
     },
     /// How a [`MatrixCmd::BigUpload`] goes.
     BigUpload(BigUploadUpdate),
@@ -903,6 +910,10 @@ impl MatrixEvent {
             Self::SendsWait { room_id, waiting } => {
                 ("SendsWait", vec![id(room_id), Some(format!("{waiting:?}"))])
             }
+            Self::QueueWaits { room_id, held_up } => (
+                "QueueWaits",
+                vec![id(room_id), Some(format!("{held_up:?}"))],
+            ),
             // A failure's reason may be the server's words: its `Debug` leaves it out.
             Self::BigUpload(update) => ("BigUpload", vec![Some(format!("{update:?}"))]),
             // The rooms and the names are the user's.

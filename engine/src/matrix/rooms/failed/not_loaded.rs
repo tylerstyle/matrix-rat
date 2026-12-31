@@ -4,19 +4,19 @@
 use super::*;
 
 /// Longer than any test runs.
-const LONG: Duration = Duration::from_secs(3600);
+pub(super) const LONG: Duration = Duration::from_secs(3600);
 /// The number of the thread's timeline, and of the room's once it is shown again.
-const THREAD: u64 = 2;
+pub(super) const THREAD: u64 = 2;
 const ROOM_AGAIN: u64 = 3;
 
 impl Stage {
-    fn hears(&self, all: impl IntoIterator<Item = Input>) {
+    pub(super) fn hears(&self, all: impl IntoIterator<Item = Input>) {
         for input in all {
             self.keeper.outbox().tell(input);
         }
     }
 
-    async fn until_in(
+    pub(super) async fn until_in(
         &mut self,
         generation: u64,
         ready: impl Fn(&[Message]) -> bool,
@@ -25,7 +25,7 @@ impl Stage {
     }
 
     /// The thread below bob's message, in place of the room.
-    async fn opens_the_thread(&mut self) {
+    pub(super) async fn opens_the_thread(&mut self) {
         self.handle(MatrixCmd::OpenThread {
             room_id: ROOM.to_owned(),
             root: BOBS.to_owned(),
@@ -36,7 +36,7 @@ impl Stage {
         self.until_in(THREAD, is_there).await;
     }
 
-    async fn sends_in_the_thread(&mut self, text: &str) {
+    pub(super) async fn sends_in_the_thread(&mut self, text: &str) {
         self.handle(MatrixCmd::InThread {
             root: BOBS.to_owned(),
             command: Box::new(MatrixCmd::Send {

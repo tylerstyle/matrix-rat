@@ -36,6 +36,7 @@ mod first_room;
 pub(crate) mod fuzzing;
 mod grant;
 mod handle;
+mod held_up;
 mod home;
 mod identity;
 mod invite;
@@ -163,6 +164,7 @@ use fence::Unfenced;
 #[cfg(any(test, feature = "fuzzing"))]
 pub use grant::CodeData;
 pub use grant::{GrantEnd, GrantStep, GrantSupport};
+pub use held_up::{HeldUp, NotSent};
 pub use identity::{IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch};
 #[cfg(test)]
 pub use invite::IdentityKey;

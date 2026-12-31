@@ -85,6 +85,7 @@ mod previews;
 mod push;
 mod qr_login;
 pub(crate) mod question;
+mod queue_waits;
 mod queued;
 mod quitting;
 #[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
@@ -2137,6 +2138,7 @@ impl App {
             Action::ApplyUpdate => self.apply_update(),
             Action::OpenCall => self.open_call(),
             Action::GoToNewRoom => self.go_to_new_room(),
+            Action::GoToNotSent => self.go_to_not_sent(),
             Action::GoToOldRoom => self.go_to_old_room(),
             Action::DeclineCall => self.decline_call(),
             Action::IdentityChanges => self.open_identities(),

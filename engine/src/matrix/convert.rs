@@ -38,7 +38,7 @@ use crate::model::{ItemRef, Message, MsgKind, SendState, Shield, UtdWhy, disambi
 use crate::text::sanitize_line;
 use crate::time::Zone;
 
-pub(super) use deleted::{Because, Deleter, deleter, redacted_because};
+pub(super) use deleted::{Because, Deleter, deleter, is_gone, redacted_because};
 pub(super) use media::location_label;
 #[cfg(any(test, feature = "fuzzing"))]
 pub(super) use media::{audio_meta, format_location, image_info, sticker_parts};
