@@ -53,13 +53,13 @@ impl std::fmt::Debug for Said {
 }
 
 /// After "3 messages wait: ", and after "3 wait: " where that has no room: a phone's Send button
-/// takes some of the width, so the short words have 17 columns at most. Only a file's name is cut.
+/// takes some of the width, so the short words have 16 columns at most. Only a file's name is cut.
 fn step_words(step: &Step) -> (String, String) {
     let (wide, narrow) = match step {
         Step::Opening => ("opening the conversation", "opening the chat"),
-        Step::Loading(what) => return (format!("for {what}"), "loading a message".to_owned()),
-        Step::Limit => ("asking for the size limit", "checking the size"),
-        Step::Metadata => ("looking at the pictures", "checking pictures"),
+        Step::Loading(what) => return (format!("for {what}"), "loading message".to_owned()),
+        Step::Limit => ("asking for the size limit", "checking size"),
+        Step::Metadata => ("looking at the pictures", "reading pictures"),
         Step::Reading(name) => {
             let words = format!("reading {}", sanitize_line(name));
             return (words.clone(), words);
@@ -103,7 +103,7 @@ impl App {
             (first, here) if first == here => ("", narrow_step),
             (None, _) => ("in the room, ", "for the room".to_owned()),
             (Some(_), None) => ("in a thread, ", "for a thread".to_owned()),
-            (Some(_), Some(_)) => ("in another thread, ", "for other threads".to_owned()),
+            (Some(_), Some(_)) => ("in another thread, ", "for other thread".to_owned()),
         };
         let (wide, narrow) = match n {
             1 => ("1 message waits".to_owned(), "1 waits".to_owned()),
@@ -173,7 +173,8 @@ mod tests {
         assert!(output.contains(rooms), "{output}");
     }
 
-    /// Beside the Send button, and also in a small phone's 37 columns. Only a file's name is ever cut.
+    /// Beside the Send button, which takes the most of a small phone's width where that has 36 columns.
+    /// Only a file's name is ever cut.
     #[test]
     fn each_reason_can_be_read_whole_on_a_phone() {
         let steps = [
@@ -186,7 +187,13 @@ mod tests {
             Step::Writing,
         ];
         let says = |step: &Step, first: Option<&str>, here: Option<&str>, words: &str| {
-            for (width, n, in_few) in [(41, 12, "12 wait"), (37, 1, "1 waits")] {
+            for (width, n, in_few) in [
+                (36, 1, "1 waits"),
+                (36, 12, "12 wait"),
+                (37, 1, "1 waits"),
+                (37, 12, "12 wait"),
+                (41, 12, "12 wait"),
+            ] {
                 let mut app = App::demo();
                 app.key_bar = true;
                 if let Some(root) = here {
@@ -212,7 +219,7 @@ mod tests {
             &Step::Limit,
             Some("$other"),
             Some(THREAD),
-            "for other threads",
+            "for other thread",
         );
     }
 

@@ -111,7 +111,7 @@ fn the_message_box_says_why_nothing_goes_out() {
     let here = || not_sent(None, waiting("0"));
     for (held_up, wide, narrow) in [
         (HeldUp::NoConnection, "no connection", "no connection"),
-        (HeldUp::TriesAgain, "trying again soon", "trying again soon"),
+        (HeldUp::TriesAgain, "trying again soon", "retrying soon"),
         (
             HeldUp::Checking,
             "looking who is in the room",
@@ -124,16 +124,14 @@ fn the_message_box_says_why_nothing_goes_out() {
             "for one not sent",
         ),
     ] {
-        for (size, words) in [((80, 24), wide), ((41, 12), narrow)] {
+        let few = format!(" 2 wait: {narrow} ");
+        let said = [format!(" 2 messages wait: {wide} "), few];
+        for (size, any_of) in [((80, 24), &said[..1]), ((41, 12), &said)] {
             let mut seat = Seat::waits(size, 2);
             let before = seat.drawn();
             seat.is_held_up(Some(held_up.clone()));
             let with = seat.drawn();
-            let said = [
-                format!(" 2 messages wait: {words} "),
-                format!(" 2 wait: {words} "),
-            ];
-            assert!(said.iter().any(|said| with.contains(said)), "{with}");
+            assert!(any_of.iter().any(|said| with.contains(said)), "{with}");
             let differ = before.lines().zip(with.lines()).filter(|(a, b)| a != b);
             assert_eq!(differ.count(), 1, "{before}\n{with}");
             seat.is_held_up(None);
@@ -142,47 +140,66 @@ fn the_message_box_says_why_nothing_goes_out() {
     }
 }
 
-/// A small phone has 37 columns, of which the Send button takes some.
+/// The Send button takes some of a phone's width: the more of it from 36 columns on.
 #[test]
-fn where_something_was_not_sent_can_be_read_whole_on_a_phone() {
+fn why_nothing_goes_out_can_be_read_whole_on_a_phone() {
+    let refused = |there: Option<&str>| not_sent(there, waiting("far away"));
+    // In which thread the user is, what is told, and the short words: alone, and behind a number.
     let all = [
+        (None, HeldUp::NoConnection, None, "no connection"),
+        (None, HeldUp::TriesAgain, None, "retrying soon"),
+        (None, HeldUp::Checking, None, "checking members"),
+        (None, HeldUp::NotSent(None), None, "for one not sent"),
         (
             None,
+            refused(None),
+            Some("✕ one was not sent"),
+            "for one not sent",
+        ),
+        (
             Some(THREAD),
-            "✕ not sent in the room",
+            refused(None),
+            Some("✕ not sent in the room"),
             "✕ in the room",
         ),
         (
-            Some(THREAD),
             None,
-            "✕ not sent in a thread",
+            refused(Some(THREAD)),
+            Some("✕ not sent in a thread"),
             "✕ in a thread",
         ),
         (
-            Some(OTHER_THREAD),
             Some(THREAD),
-            "✕ in another thread",
-            "✕ in other thread",
+            refused(Some(OTHER_THREAD)),
+            Some("✕ in another thread"),
+            "✕ other thread",
         ),
-        (None, None, "✕ one was not sent", "for one not sent"),
     ];
-    for (there, here, alone, behind) in all {
-        for waits in [0, 12] {
-            let mut seat = Seat::of_size(37, 30);
+    for (here, held_up, alone, behind) in all {
+        for (width, waits) in [36, 37, 41]
+            .into_iter()
+            .flat_map(|w| [(w, 0), (w, 1), (w, 12)])
+        {
+            let mut seat = Seat::of_size(width, 30);
             seat.app.key_bar = true;
             if let Some(root) = here {
                 seat.app.enter_thread_from_jump(root.to_owned());
             }
             seat.say((0..waits).map(|n| ours(&n.to_string(), true)).collect());
-            seat.is_held_up(Some(not_sent(there, waiting("far away"))));
+            seat.is_held_up(Some(held_up.clone()));
             let words = match waits {
-                0 => alone.to_owned(),
-                n => format!("{n} wait: {behind}"),
+                0 => alone.map(ToOwned::to_owned),
+                1 => Some(format!("1 waits: {behind}")),
+                n => Some(format!("{n} wait: {behind}")),
             };
-            assert_eq!(seat.says().unwrap().1, words);
+            let said = seat.says();
+            assert_eq!(said.as_ref().map(|said| &said.1), words.as_ref());
             let screen = seat.drawn();
             assert!(screen.contains('➤'), "{screen}");
-            assert!(screen.contains(&format!(" {words} ")), "{screen}");
+            if let Some((wide, narrow)) = said {
+                let whole = [wide, narrow].map(|words| format!(" {words} "));
+                assert!(whole.iter().any(|line| screen.contains(line)), "{screen}");
+            }
         }
     }
 }

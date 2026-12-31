@@ -19,14 +19,14 @@ enum Place {
 }
 
 impl Place {
-    /// After "2 messages wait: ", and after "2 wait: " where that has no room: 17 columns at most, as in
+    /// After "2 messages wait: ", and after "2 wait: " where that has no room: 16 columns at most, as in
     /// [`super::sends_wait`].
     fn behind(&self) -> (&'static str, &'static str) {
         match self {
             Self::Shown | Self::Here => ("for one not sent", "for one not sent"),
             Self::Room => ("for one not sent in the room", "✕ in the room"),
             Self::Thread => ("for one not sent in a thread", "✕ in a thread"),
-            Self::OtherThread => ("for one not sent in another thread", "✕ in other thread"),
+            Self::OtherThread => ("for one not sent in another thread", "✕ other thread"),
         }
     }
 
@@ -137,7 +137,7 @@ impl App {
         }
         let (wide_step, narrow_step) = match (held_up, place) {
             (HeldUp::NoConnection, _) => ("no connection", "no connection"),
-            (HeldUp::TriesAgain, _) => ("trying again soon", "trying again soon"),
+            (HeldUp::TriesAgain, _) => ("trying again soon", "retrying soon"),
             (HeldUp::Checking, _) => ("looking who is in the room", "checking members"),
             (HeldUp::NotSent(_), place) => place.unwrap_or(Place::Here).behind(),
         };
