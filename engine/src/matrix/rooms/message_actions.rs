@@ -11,13 +11,16 @@ use anyhow::{Result, anyhow, bail};
 use futures::{StreamExt, pin_mut};
 use matrix_sdk::Room;
 use matrix_sdk::ruma::{EventId, OwnedTransactionId};
+use matrix_sdk::send_queue::SendHandle;
 use matrix_sdk_ui::timeline::{
     self, EventSendState, EventTimelineItem, RedactError, SendTarget, Timeline, TimelineEventItemId,
 };
 
 use super::to_send::Went;
-use super::{NOT_IN_THIS_ROOM, Timelines, is_joined};
+use super::{NOT_IN_THIS_ROOM, Timelines, is_joined, refused};
 use crate::locks::lock_or_recover;
+use crate::matrix::direct::{Blocked, Door};
+use crate::matrix::held_up::Kind;
 use crate::matrix::outbox::Outbox;
 use crate::matrix::{MatrixCmd, SdkResult};
 use crate::model::ItemRef;
@@ -66,15 +69,20 @@ impl Timelines {
                 let door = self.door.clone();
                 self.spawn(what, async move {
                     let _on_its_way = on_its_way;
+                    let target = target?;
                     // (It is not given up halfway: the SDK would not put it back then.)
                     if ours == Some(false) {
                         door.check_live(timeline.room())
                             .map_err(|blocked| anyhow!(blocked))?;
                     } else if ours.is_none() {
+                        if takes_back_unknown(&timeline, &target, &key, &door).await? {
+                            tried(&outbox, timeline.room());
+                            return Ok(());
+                        }
                         would_go(timeline.room(), &left, &outbox)?;
                     }
                     timeline
-                        .toggle_reaction_with_extra_content(&target?, &key, extra)
+                        .toggle_reaction_with_extra_content(&target, &key, extra)
                         .await
                         .sdk()?;
                     if ours == Some(true) {
@@ -136,6 +144,7 @@ impl Timelines {
             }
             MatrixCmd::Retry { room_id, item } => {
                 let (outbox, left) = (self.outbox.clone(), self.left.clone());
+                let door = self.door.clone();
                 self.with_active_timeline(
                     &room_id,
                     "Could not retry",
@@ -143,8 +152,15 @@ impl Timelines {
                         let wanted = item_id(&item)?;
                         would_go(timeline.room(), &left, &outbox)?;
                         let mut waits = false;
-                        for target in failed_parts(&timeline, &wanted, true).await {
+                        let parts = failed_parts(&timeline, &wanted, true).await;
+                        let unknown = unknown_parts(&timeline, &wanted, &parts).await?;
+                        for target in parts {
                             waits |= timeline.retry_send(&wanted, target).await.sdk()?;
+                        }
+                        for (_, request) in unknown {
+                            check_fence(&door)?;
+                            request.unwedge().await.sdk()?;
+                            waits = true;
                         }
                         if !waits {
                             bail!(NOTHING_WAITS);
@@ -160,16 +176,27 @@ impl Timelines {
             }
             MatrixCmd::Discard { room_id, item } => {
                 let (outbox, noted) = (self.outbox.clone(), self.noted.clone());
+                let door = self.door.clone();
                 self.with_active_timeline(
                     &room_id,
                     "Could not discard",
                     move |timeline| async move {
                         let wanted = item_id(&item)?;
                         let mut dropped = false;
-                        for target in failed_parts(&timeline, &wanted, false).await {
+                        let parts = failed_parts(&timeline, &wanted, false).await;
+                        let unknown = unknown_parts(&timeline, &wanted, &parts).await?;
+                        for target in parts {
                             let is_change = matches!(target, SendTarget::Edit);
                             let is_out = timeline.abort_send(&wanted, target).await.sdk()?;
                             if is_change && is_out {
+                                noted.is_over(&item);
+                            }
+                            dropped |= is_out;
+                        }
+                        for (kind, request) in unknown {
+                            check_fence(&door)?;
+                            let is_out = request.abort().await.sdk()?;
+                            if kind == Kind::Edit && is_out {
                                 noted.is_over(&item);
                             }
                             dropped |= is_out;
@@ -235,6 +262,53 @@ async fn failed_parts(
         }
     }
     parts
+}
+
+/// What of the message `wanted` was refused and is in the send queue, without the timeline knowing it:
+/// all that is not among `parts`, which that says ([`failed_parts`]).
+async fn unknown_parts(
+    timeline: &Timeline,
+    wanted: &TimelineEventItemId,
+    parts: &[SendTarget],
+) -> Result<Vec<(Kind, SendHandle)>> {
+    let TimelineEventItemId::EventId(event) = wanted else {
+        return Ok(Vec::new());
+    };
+    let mut refused = refused::in_the_queue(timeline.room(), event).await?;
+    refused.retain(|(kind, _)| {
+        let is_it = |part: &SendTarget| match (part, kind) {
+            (SendTarget::Edit, Kind::Edit) | (SendTarget::Redaction, Kind::Deletion) => true,
+            (SendTarget::Reaction { key }, Kind::Reaction(wanted)) => key == wanted,
+            _ => false,
+        };
+        !parts.iter().any(is_it)
+    });
+    Ok(refused)
+}
+
+/// Takes back our reaction with `key` to `target`, if it was refused and the timeline does not know that.
+/// Says whether it did.
+async fn takes_back_unknown(
+    timeline: &Timeline,
+    target: &TimelineEventItemId,
+    key: &str,
+    door: &Door,
+) -> Result<bool> {
+    let refused = unknown_parts(timeline, target, &[]).await?;
+    let is_it = |(kind, _): &(Kind, SendHandle)| *kind == Kind::Reaction(key.to_owned());
+    let Some((_, request)) = refused.into_iter().find(is_it) else {
+        return Ok(false);
+    };
+    check_fence(door)?;
+    request.abort().await.sdk()
+}
+
+/// Before something is changed in the send queue past the timeline.
+fn check_fence(door: &Door) -> Result<()> {
+    if door.is_fenced() {
+        bail!(Blocked::Fenced);
+    }
+    Ok(())
 }
 
 /// Our reaction with `key` to the item `target`, as far as the timeline shows: `None`

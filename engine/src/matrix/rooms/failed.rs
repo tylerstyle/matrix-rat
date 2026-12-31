@@ -8,11 +8,13 @@
 //! ("wedged") and blocks the room's queue. Whoever turns the queues (`outbox`) is at work here, with
 //! a pause after a failure that no test waits for.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
+use tokio::sync::Semaphore;
 
 use super::NOT_IN_THIS_ROOM;
 use super::tests::{fake_client_with_cache, live_timelines_of, message_of, said, timeline_where};
@@ -25,6 +27,7 @@ use crate::matrix::{MatrixCmd, MatrixEvent};
 use crate::model::{ChangesWaiting, ItemRef, Message, MsgKind, SendState};
 
 mod not_loaded;
+mod noted;
 mod told;
 
 const ROOM: &str = "!failed:localhost";
@@ -33,6 +36,10 @@ const MINE: &str = "$mine:localhost";
 const BOBS: &str = "$bobs:localhost";
 /// How long a failed message waits before it is tried again by itself.
 const PAUSES: &[Duration] = &[Duration::from_secs(3600)];
+/// What a message says that the server takes and does not answer until it is let.
+const HELD_BACK: &str = "held back";
+/// What the server calls that message then.
+const HELD: &str = "$held:localhost";
 
 /// What the stand-in server refuses, while it refuses.
 #[derive(Clone, Copy)]
@@ -50,9 +57,12 @@ enum Refused {
 impl Refused {
     fn matches(self, request: &fake::Request) -> bool {
         let message = request.path.contains("/send/m.room.message/");
+        let poll = request
+            .path
+            .contains("/send/org.matrix.msc3381.poll.start/");
         let edit = request.body.contains("m.new_content");
         match self {
-            Self::Edit => message && edit,
+            Self::Edit => (message || poll) && edit,
             Self::Message(text) => {
                 message && !edit && request.body.contains(&format!("\"{text}\""))
             }
@@ -77,6 +87,10 @@ struct Stage {
     ),
     /// The status what is refused gets; 0 while nothing is.
     status: Arc<AtomicU16>,
+    /// Each lets the server answer one message that says [`HELD_BACK`].
+    permits: Arc<Semaphore>,
+    /// What the next syncs bring of the room, each once.
+    syncs: Arc<Mutex<VecDeque<serde_json::Value>>>,
 }
 
 impl Stage {
@@ -94,10 +108,20 @@ impl Stage {
         let status = Arc::new(AtomicU16::new(status));
         let refusing = status.clone();
         let sent = AtomicU64::new(0);
+        let permits = Arc::new(Semaphore::new(0));
+        let held_back = permits.clone();
+        let syncs: Arc<Mutex<VecDeque<serde_json::Value>>> = Arc::default();
+        let brings = syncs.clone();
         let server = fake::Server::answering(
             json!({ "join": { ROOM: joined } }),
             Box::new(move |request| {
                 let path = request.path.as_str();
+                if path.ends_with("/sync")
+                    && let Some(room) = brings.lock().unwrap().pop_front()
+                {
+                    let sync = json!({ "next_batch": "s2", "rooms": { "join": { ROOM: room } } });
+                    return Some(fake::Reply::Json(sync.to_string()));
+                }
                 // The room is not encrypted: sending asks before it sends.
                 if request.method == "GET" && path.contains("/state/m.room.encryption") {
                     return Some(fake::Reply::Status(
@@ -137,6 +161,10 @@ impl Stage {
                         json!({ "errcode": errcode, "error": "no" }).to_string(),
                     ));
                 }
+                if request.body.contains(HELD_BACK) {
+                    let taken = json!({ "event_id": HELD }).to_string();
+                    return Some(fake::Reply::Held(held_back.clone(), taken));
+                }
                 let n = sent.fetch_add(1, Ordering::SeqCst);
                 Some(fake::Reply::Json(
                     json!({ "event_id": format!("$sent{n}:localhost") }).to_string(),
@@ -174,6 +202,8 @@ impl Stage {
             keeper,
             _watches: watches,
             status,
+            permits,
+            syncs,
         }
     }
 

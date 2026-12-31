@@ -13,10 +13,12 @@ use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::timeline::TimelineItem;
 use tokio::sync::watch;
 
-use super::as_written;
+use super::{as_written, refused};
+use crate::matrix::held_up::RefusedChange;
 use crate::matrix::safety::IgnoredSet;
 
 /// `queue_waits`: the user is told that nothing goes out of the room's send queue now.
+/// `refused_changes`: those in it that the server refused.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_messages(
     room: &Room,
@@ -31,6 +33,7 @@ pub(super) async fn prepare_messages(
     reuse: &mut crate::matrix::convert::Reuse,
     requests: &mut crate::matrix::asked::Requests,
     queue_waits: bool,
+    refused_changes: &[RefusedChange],
 ) -> Vec<crate::model::Message> {
     // The set is taken out of the channel first: holding the borrow over a conversion of
     // the whole room would hold the channel's lock, and a change of the list would wait.
@@ -38,6 +41,7 @@ pub(super) async fn prepare_messages(
     let mut messages = reuse.convert(items, own, &ignored);
     crate::matrix::bridge::clear_known_bridge_shields(room, &mut messages, items, bridge, bridges)
         .await;
+    refused::mark(&mut messages, refused_changes);
     mark_held(&mut messages, queue_waits);
     let own_name = crate::matrix::people::room_own_display_name(room, own_room_names).await;
     crate::matrix::convert::apply_own_display_name(&mut messages, own_name.as_deref());

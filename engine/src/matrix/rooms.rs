@@ -42,6 +42,7 @@ mod message_content;
 pub(super) mod noted;
 mod older_messages;
 mod polls;
+mod refused;
 mod sending;
 pub(super) mod to_send;
 mod to_show;
@@ -314,6 +315,8 @@ pub struct Timelines {
     noted_watches: rt::JoinHandle<()>,
     /// Tells the app why nothing goes out of a room. `None` while nobody turns the send queues.
     held_up: Option<rt::JoinHandle<()>>,
+    /// The changes of messages that the server refused, as far as [`Self::held_up`] knows them.
+    refused: super::held_up::RefusedChanges,
     /// How far the user has read, for what is announced late.
     read_here: super::notify::ReadHere,
     /// Whoever turns the send queues.
@@ -354,6 +357,7 @@ impl Timelines {
             noted,
             noted_watches,
             held_up: None,
+            refused: Default::default(),
             big_uploads: super::big_upload::BigUploads::new(client.clone(), events.clone()),
             client,
             cache: VecDeque::new(),
@@ -436,7 +440,12 @@ impl Timelines {
 
     pub(super) fn with_outbox(mut self, outbox: Outbox) -> Self {
         self.lanes.set_outbox(outbox.clone());
-        let tells = super::held_up::tells(self.client.clone(), outbox.clone(), self.events.clone());
+        let tells = super::held_up::tells(
+            self.client.clone(),
+            outbox.clone(),
+            self.events.clone(),
+            self.refused.clone(),
+        );
         if let Some(before) = self.held_up.replace(rt::spawn(tells)) {
             before.abort();
         }
@@ -639,6 +648,7 @@ impl Timelines {
         let (ctl_tx, ctl_rx) = unbounded_channel();
         self.forward_ctl = Some(ctl_tx);
         let reason = self.outbox.reason_in(room.room_id());
+        let refused = self.refused.in_room(room.room_id());
         self.forwarder = Some(rt::spawn(forward(
             room,
             timeline,
@@ -656,6 +666,7 @@ impl Timelines {
             self.left.clone(),
             self.ended_polls.subscribe(),
             reason,
+            refused,
             ctl_rx,
         )));
     }
