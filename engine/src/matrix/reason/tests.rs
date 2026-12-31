@@ -113,6 +113,12 @@ async fn a_server_nobody_reaches_is_told_so_wherever_the_error_of_the_request_is
             Box::new(PaginatorError::SdkError(sdk().await.into())),
         ),
         ("an answer", Box::new(ReplyError::Fetch(boxed().await))),
+        (
+            "an answer in the SDK's",
+            Box::new(matrix_sdk::Error::ReplyError(ReplyError::Fetch(
+                boxed().await,
+            ))),
+        ),
         ("an edit", Box::new(edit::EditError::Fetch(boxed().await))),
         (
             "an edit in the queue",

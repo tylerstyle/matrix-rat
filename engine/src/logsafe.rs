@@ -305,11 +305,13 @@ pub(crate) fn request<'a>(err: &'a (dyn Error + 'static)) -> Option<&'a HttpErro
     {
         err
     } else {
+        #[expect(clippy::wildcard_enum_match_arm, reason = "foreign matrix_sdk::Error")]
         match sdk_error(err)? {
             matrix_sdk::Error::Http(err) => err,
-            // (The event cache asks the server as well, and so does a login.)
+            // (These ask the server as well.)
             matrix_sdk::Error::EventCache(err) => return request(&**err),
             matrix_sdk::Error::OAuth(err) => return request(&**err),
+            matrix_sdk::Error::ReplyError(err) => return request(err),
             _ => return None,
         }
     };
@@ -760,10 +762,8 @@ const REFUSED_LOGIN: Why = Why::Word("OAuth: refused");
 /// A request to the server that logs in: the request itself failed, which one of the causes says,
 /// or the server said no, and then there is none.
 fn token_request(err: &(dyn Error + 'static)) -> Why {
-    match kind(err) {
-        OTHER => REFUSED_LOGIN,
-        why => why,
-    }
+    let why = kind(err);
+    if why == OTHER { REFUSED_LOGIN } else { why }
 }
 
 /// D-Bus errors can carry the bus address and the other side's own words.
