@@ -2,7 +2,7 @@
 source: engine/src/ui/tests/help.rs
 expression: "render(&mut app, 100, 30)"
 ---
-"╭ ╭ Keys · 1–28 of 58 ───────────────────────────────────────────────────────── matrix-rat 1.9.6 ╮─╮"
+"╭ ╭ Keys · 1–28 of 58 ───────────────────────────────────────────────────────── matrix-rat 1.9.7 ╮─╮"
 "│ │ Everywhere                                    Room list (continued)                          │ │"
 "│ │  Tab         Next pane                         Enter       Open room and start typing        │ │"
 "│ │  Shift-Tab   Previous pane                     ?           This help                         │ │"

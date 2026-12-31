@@ -30,7 +30,7 @@ For Linux with glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later
 [GitHub](https://github.com/tylerstyle/matrix-rat/releases)). Then, in the download folder:
 
 ```sh
-f=matrix-rat-1.9.6-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
+f=matrix-rat-1.9.7-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
 sha256sum -c $f.tar.gz.sha256                 # the file is the one that was built
 tar -xzf $f.tar.gz
 install -Dm755 $f/matrix-rat ~/.local/bin/matrix-rat
