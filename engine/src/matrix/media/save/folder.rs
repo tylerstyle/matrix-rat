@@ -11,10 +11,11 @@ use matrix_sdk::encryption::MediaEncryptionInfo;
 use matrix_sdk::reqwest;
 use matrix_sdk::ruma::events::room::MediaSource;
 
+use crate::files::{self, Saved};
 use crate::matrix::media::decrypt::decrypt_to_writer;
 use crate::matrix::media::http::{Progress, Refused, download_failed, open_get, stalled};
-use crate::matrix::media::source::{address, at_either_address, from_store};
-use crate::{files, rt};
+use crate::matrix::media::source::{Wanted, address, at_either_address, from_store};
+use crate::rt;
 
 /// Pieces of a download on their way to the thread that writes them.
 enum Piece {
@@ -29,15 +30,17 @@ enum Piece {
 /// if it was encrypted, its hash checked); one given up leaves nothing behind. An unencrypted
 /// file in the SDK's media store, a local send-queue echo, or a verified encrypted entry
 /// (keyed by address, ciphertext hash, key, and IV) is taken from there; otherwise the
-/// remote file is streamed, decrypted, and hash-checked.
+/// remote file is streamed, decrypted, and hash-checked. One that comes empty is a failed
+/// download if it has `declared` bytes, and else said to be so ([`Saved::Empty`]).
 pub(in crate::matrix::media) async fn save_to_dir(
     client: &Client,
     source: &MediaSource,
     dir: PathBuf,
     name: String,
+    declared: Option<u64>,
     limit: u64,
     idle: Duration,
-) -> Result<PathBuf, String> {
+) -> Result<Saved, String> {
     const FAILED_DOWNLOAD: &str = "the download failed";
     const FAILED_WRITE: &str = "writing the file failed";
     let clean = files::safe_name(&name);
@@ -51,10 +54,19 @@ pub(in crate::matrix::media) async fn save_to_dir(
     let (kept, _) = from_store(client, source, None, limit)
         .await
         .map_err(refused)?;
+    let at = |path, size: u64| {
+        if size == 0 {
+            Saved::Empty(path)
+        } else {
+            Saved::Path(path)
+        }
+    };
     if let Some(bytes) = kept {
+        let size = bytes.len() as u64;
         return tokio::task::spawn_blocking(move || files::write_new(&dir, &name, &bytes))
             .await
             .map_err(|_| FAILED_WRITE.to_owned())?
+            .map(|path| at(path, size))
             .map_err(|err| format!("{err}"));
     }
     let open = |url, authenticated| open_get(client, url, authenticated, limit, idle);
@@ -77,7 +89,8 @@ pub(in crate::matrix::media) async fn save_to_dir(
             write_pieces(Pieces::new(received), info, &dir, &name, limit, &given_up)
         })
     };
-    let streamed = stream_pieces(response, limit, idle, &pieces).await;
+    let whole = |size| Wanted::File(declared).came(source, size);
+    let streamed = stream_pieces(response, limit, idle, &pieces, whole).await;
     if streamed.is_ok() {
         let _ = pieces.send(Piece::End).await;
     }
@@ -86,8 +99,8 @@ pub(in crate::matrix::media) async fn save_to_dir(
     let written = writer.await.map_err(|_| FAILED_WRITE.to_owned());
     given_up.disarm();
     let written = written?;
-    streamed.map_err(refused)?;
-    written
+    let size = streamed.map_err(refused)?;
+    written.map(|path| at(path, size))
 }
 
 /// Tells the writer of a save that it was given up, when dropped before [`Self::disarm`].
@@ -115,25 +128,27 @@ impl Drop for GivenUp {
     }
 }
 
-/// Sends the body of `response` to the writer piece by piece: given up when it passes
-/// `limit`, when it made no progress for `idle`, or when the writer stopped.
+/// Sends the body of `response` to the writer piece by piece, and says how many bytes it had:
+/// given up when it passes `limit`, when it made no progress for `idle`, when `whole` refuses
+/// what came to its end, or when the writer stopped.
 async fn stream_pieces(
     mut response: reqwest::Response,
     limit: u64,
     idle: Duration,
     pieces: &tokio::sync::mpsc::Sender<Piece>,
-) -> Result<(), Refused> {
+    whole: impl Fn(u64) -> Result<(), Refused>,
+) -> Result<u64, Refused> {
     let mut length: u64 = 0;
     let mut progress = Progress::new(idle);
     loop {
         let next = tokio::select! {
             // The writer ended (it could not write: a folder it may not write in, a full
             // disk): it says why, at once, not when the next piece comes.
-            () = pieces.closed() => return Ok(()),
+            () = pieces.closed() => return Ok(length),
             next = rt::timeout_at(progress.deadline(), response.chunk()) => next,
         };
         let Some(chunk) = next.map_err(|_| stalled())?.map_err(download_failed)? else {
-            return Ok(());
+            return whole(length).map(|()| length);
         };
         let bytes = chunk.len();
         length = length.saturating_add(bytes as u64);
@@ -142,7 +157,7 @@ async fn stream_pieces(
         }
         let handed = crate::time::Instant::now();
         if pieces.send(Piece::Bytes(chunk)).await.is_err() {
-            return Ok(());
+            return Ok(length);
         }
         let now = crate::time::Instant::now();
         progress.held(now.saturating_duration_since(handed));

@@ -138,6 +138,10 @@ pub struct Graphics {
 
 const NOMINAL_FONT: (u16, u16) = (10, 20);
 
+/// Why a picture is not shown whose file says of itself that it is one, and is not whole or not
+/// right. The worker does not keep such a file (`matrix::media::source`).
+pub(crate) const DAMAGED: &str = "the file is damaged";
+
 impl Graphics {
     pub fn off() -> Self {
         Self {

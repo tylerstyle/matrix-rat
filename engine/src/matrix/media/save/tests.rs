@@ -14,7 +14,7 @@ use crate::matrix::media::Media;
 use crate::matrix::media::decrypt::DECRYPT_CHUNK;
 use crate::matrix::media::pieces::Checked;
 use crate::matrix::media::source::Downloaded;
-use crate::matrix::media::tests::serve_with;
+use crate::matrix::media::tests::{Files, serve_with};
 use crate::model::Attachment;
 
 /// An encrypted file is saved and played only with its check sum, and says what it
@@ -655,4 +655,46 @@ async fn panicked_media_save_clears_busy_and_sends_failure() {
         lock_or_recover(&media.busy).is_empty(),
         "Media::busy must clear before FileSaved failure arrives"
     );
+}
+
+/// The app hears of a file that was saved without content, into a folder or for the browser's
+/// downloads, unless its sender says that it has some: then the save failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_saved_without_content_is_told_apart_and_one_that_has_some_failed() {
+    let server = Files::default();
+    server.put("download/note", b"");
+    let (tx, mut rx) = crate::matrix::matrix_event_channel();
+    let media = Media::new(server.serve().await, tx);
+    let dir = crate::upload::tests::Scratch::new("saved-empty");
+    for (size, whole) in [(Some(5), false), (Some(0), true), (None, true)] {
+        for to in [SaveTo::Dir(dir.0.clone()), SaveTo::Download] {
+            let file = Attachment {
+                key: "note".to_owned(),
+                name: "note.txt".to_owned(),
+                kind: crate::model::MediaKind::File,
+                source: Box::new(MediaSource::Plain("mxc://example.org/note".into())),
+                size,
+                mime: None,
+                audio: None,
+                gif_loop: false,
+            };
+            media.save(file, to.clone(), false, None);
+            let answer = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+            let Some(MatrixEvent::FileSaved { result, .. }) = answer.unwrap() else {
+                panic!("not the answer to a save");
+            };
+            match result {
+                Err(why) => assert_eq!((whole, why.as_str()), (false, "the download failed")),
+                Ok(Saved::Empty(path)) => {
+                    assert!(whole && to != SaveTo::Download, "{size:?}");
+                    assert_eq!(std::fs::read(path).unwrap(), b"");
+                }
+                Ok(Saved::Bytes { data, .. }) => {
+                    assert!(whole && to == SaveTo::Download, "{size:?}");
+                    assert_eq!(data.size(), 0);
+                }
+                Ok(Saved::Path(_)) => panic!("not said to be empty ({size:?})"),
+            }
+        }
+    }
 }
