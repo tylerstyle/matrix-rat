@@ -30,17 +30,13 @@
     )
 )]
 
-#[cfg(test)]
 mod closing;
 #[cfg(test)]
 mod every_page;
 mod filled_windows;
 mod hits;
-#[cfg(test)]
 mod phone_ways;
-#[cfg(test)]
 mod small_screens;
-#[cfg(test)]
 mod told_to_browser;
 mod windows;
 

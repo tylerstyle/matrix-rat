@@ -14,6 +14,7 @@ use crate::app::App;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::keymap::{Editor, EditorStage};
 use crate::modal::Modal;
+#[cfg(test)]
 use crate::modal::tests::KINDS;
 use crate::platform::Platform;
 use crate::ui::hit::HitId;
