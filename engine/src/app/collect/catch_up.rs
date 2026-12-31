@@ -326,7 +326,7 @@ impl App {
     }
 
     /// Stops the summary command, if one runs or is about to.
-    pub(in crate::app) fn stop_summary(&mut self) {
+    pub(super) fn stop_summary(&mut self) {
         self.collect.start = None;
         // Dropped: the task sees its end of it close, and kills the command.
         self.collect.running = None;
