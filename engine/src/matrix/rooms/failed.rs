@@ -26,6 +26,7 @@ use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent};
 use crate::model::{ChangesWaiting, FailedChange, ItemRef, Message, MsgKind, SendState};
 
+mod changed;
 mod not_loaded;
 mod noted;
 mod on_a_server;
@@ -52,6 +53,8 @@ enum Refused {
     Edit,
     /// Our new message saying this.
     Message(&'static str),
+    /// Our new poll.
+    Poll,
     Reaction,
     Vote,
     Deletion,
@@ -71,6 +74,7 @@ impl Refused {
             Self::Message(text) => {
                 message && !edit && request.body.contains(&format!("\"{text}\""))
             }
+            Self::Poll => poll && !edit,
             Self::Reaction => request.path.contains("/send/m.reaction/"),
             Self::Vote => (request.path).contains("/send/org.matrix.msc3381.poll.response/"),
             Self::Deletion => request.path.contains("/redact/"),
