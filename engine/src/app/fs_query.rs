@@ -6,7 +6,9 @@
 //! is for (one of the `Pending..` in [`FsQueryState`]) and hands over a question
 //! ([`App::dispatch_fs_query`]). The answer comes back through [`App::on_fs_reply`]. By then the
 //! user may have typed on or closed the window: an answer that nobody waits for any more is
-//! dropped. If none comes within [`FS_QUERY_TIMEOUT`], the user is told so.
+//! dropped. If none comes within [`FS_QUERY_TIMEOUT`], the question is given up, and the user is
+//! told so where they still wait for it. (A picture for a profile or a room has longer, once its
+//! file is open and being read.)
 //!
 //! In the terminal the shell takes the questions ([`App::take_fs_queries`]) and answers them on
 //! threads of their own (`shell/terminal/fs_runner.rs`; why not on Tokio's, and in which order to
@@ -24,7 +26,7 @@
 //!
 //! The windows and fields that ask have their own part in this: they put the question, and finish
 //! what they began once they are given the answer (`finish_..`, in the files of the attachments,
-//! the keys, the profile and the room).
+//! the keys, the profile, the room, and the files that were saved).
 
 mod answer;
 mod answered;

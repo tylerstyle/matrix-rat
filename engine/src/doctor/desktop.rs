@@ -1,6 +1,6 @@
 //! The section "Desktop" of the doctor's report: the services and programs outside the app that it
-//! uses, for notifications, the clipboard, sound, videos, transcripts, translations and the key of
-//! the store.
+//! uses, for notifications, the clipboard, opening files and links, sound, videos, transcripts,
+//! translations, the summary of a room, the editor and the key of the store.
 //!
 //! What does not work is told with the reason, or with what to install. Where the app does without
 //! (nothing is set up to translate, say) that is a remark; what a desktop should have, and what is
