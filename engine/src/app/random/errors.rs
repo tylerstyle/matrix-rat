@@ -4,40 +4,89 @@
 
 use crate::app::App;
 use crate::app::collect::{ArchiveStage, CatchUpStage, Popup as Collect};
-use crate::catching::CatchStep;
+use crate::catching::{CatchStep, NOT_THE_KEY};
 use crate::devices::{KeysStage, SessionStage};
-use crate::grant::Step as GrantStep;
+use crate::grant::{Digits, Step as GrantStep};
+use crate::keymap::EditorStage;
 use crate::manage::{NewPopup, SettingSubview, Stage};
-use crate::modal::Modal;
-use crate::recovery::SetUpStep;
-use crate::text::sanitize_line;
+use crate::matrix::VerifyStage;
+use crate::modal::{Modal, ThreadsLoad};
+use crate::qr_login::Step as CodeStep;
+use crate::recovery::{NOT_ACCEPTED, OLD_KEY_LEFT, SetUpStep};
+use crate::text::{is_blank, sanitize_line};
+use crate::verify::{PopupKind, TOO_SMALL};
 
 /// So much of an error is its beginning, blanks not counted.
 const BEGINNING: usize = 12;
 
-/// The error that the open window has to show. None while something is being done or asked: that
-/// stands in its place.
+/// The error that the open window has to show: what it draws in the look of one because something
+/// did not work or cannot be done. None while something is being done or asked: that stands in its
+/// place.
 ///
-/// Not among them is what a window says in words of its own (a list of threads that could not be
-/// loaded), and what is missing of something it shows all the same.
+/// Not among them, though in the same look:
+/// - what is missing of a list that is shown all the same: the members of a room or its other
+///   addresses that did not come (`members_error`, `local_aliases_error`), older files. It has the
+///   row of a hint, and gives way to what is told of an action;
+/// - how something stands (the encryption, a session, a reminder that is due), and the lines of a
+///   report;
+/// - what is lost by a yes. While that is asked, the rule for questions holds; else it warns of
+///   what is typed or set (an address without `https`), as long as there is room.
 pub(super) fn of(app: &App) -> Option<String> {
     if app.question().is_some() {
         return None;
     }
     let error: &str = match app.modal.as_ref()? {
-        Modal::Login(form) => {
-            let waits = form.busy.is_some() || form.browser_url.is_some() || form.code.is_some();
-            form.error.as_deref().filter(|_| !waits)
-        }
+        Modal::Login(form) => match &form.code {
+            Some(code) => match &code.step {
+                CodeStep::Digits(digits) => of_digits(digits),
+                CodeStep::Ended { end, .. } => Some(crate::qr_login::end_words(*end)),
+                CodeStep::Making
+                | CodeStep::Code(_)
+                | CodeStep::Approve { .. }
+                | CodeStep::Keys { .. }
+                | CodeStep::Stopping { .. } => None,
+            },
+            None => {
+                let waits = form.busy.is_some() || form.browser_url.is_some();
+                form.error.as_deref().filter(|_| !waits)
+            }
+        },
         Modal::Recovery(form) => form.error.as_deref().filter(|_| !form.busy),
+        Modal::Verify(popup) if popup.kind == PopupKind::Flow => {
+            match &app.verify.flow.as_ref()?.stage {
+                VerifyStage::Cancelled { reason } => Some(reason.as_str()),
+                VerifyStage::Compare { .. } => (!popup.compare_shown).then_some(TOO_SMALL),
+                VerifyStage::Requested
+                | VerifyStage::Invited
+                | VerifyStage::Waiting
+                | VerifyStage::Ready
+                | VerifyStage::Starting
+                | VerifyStage::Confirmed
+                | VerifyStage::Saving
+                | VerifyStage::Done
+                | VerifyStage::Unsigned
+                | VerifyStage::Unconfirmed => None,
+            }
+        }
         Modal::Verify(popup) => popup
             .password_error
             .filter(|_| popup.has_field(&app.verify)),
         Modal::New(form) => of_new(form),
         Modal::RoomInfo(info) => {
-            let page = info.on_top.page().and_then(of_page);
-            let error = page.or(info.error.as_deref());
-            error.filter(|_| info.busy.is_none())
+            let page = info.on_top.page();
+            // (A page of a room whose details have not come is "Loading…".)
+            if info.busy.is_some() || page.is_some() && info.details.is_none() {
+                return None;
+            }
+            let error = page.and_then(of_page);
+            // (Its own error first, then what is wrong with the levels that are picked.)
+            if error.is_none()
+                && let Some(SettingSubview::Permissions { draft, .. }) = page
+                && let Some(refused) = info.levels_refused(draft)
+            {
+                return as_drawn(&refused);
+            }
+            error.or(info.error.as_deref())
         }
         Modal::UserInfo(info) => info.error.as_deref().filter(|_| info.busy.is_none()),
         Modal::OwnProfile(form) => form.error.as_deref().filter(|_| form.busy.is_none()),
@@ -52,8 +101,16 @@ pub(super) fn of(app: &App) -> Option<String> {
             SessionStage::Rename(form) => form.error.as_deref().filter(|_| form.request.is_none()),
             SessionStage::SignOut(form) => form.error.as_deref().filter(|_| form.request.is_none()),
             SessionStage::Grant(grant) => match &grant.step {
-                GrantStep::Digits(digits) => digits.error,
-                _ => None,
+                GrantStep::Digits(digits) => of_digits(digits),
+                GrantStep::Ended(end) => Some(crate::grant::end_words(*end)),
+                GrantStep::Asking
+                | GrantStep::Refused(_)
+                | GrantStep::Making
+                | GrantStep::Code(_)
+                | GrantStep::Approve { .. }
+                | GrantStep::Keys
+                | GrantStep::Done
+                | GrantStep::Left => None,
             },
         },
         Modal::Keys(popup) => match &popup.stage {
@@ -67,17 +124,32 @@ pub(super) fn of(app: &App) -> Option<String> {
                     || app.keys_fs_checking_import_drop();
                 form.error.as_deref().filter(|_| !waits)
             }
+            KeysStage::SetUp(form) if form.request.is_some() => None,
             KeysStage::SetUp(form) => match &form.step {
-                SetUpStep::Failed(error) if form.request.is_none() => Some(error.as_str()),
-                _ => None,
+                SetUpStep::Failed(error) => Some(error.as_str()),
+                SetUpStep::Password { rejected, .. } => rejected.then_some(NOT_ACCEPTED),
+                SetUpStep::Ask
+                | SetUpStep::Sure
+                | SetUpStep::Web { .. }
+                | SetUpStep::BackupExists
+                | SetUpStep::LosesCaught => None,
             },
-            KeysStage::Key(shown) => {
-                let save = shown.save.as_ref()?;
-                save.error.as_deref().filter(|_| save.request.is_none())
-            }
+            KeysStage::Key(shown) => match &shown.save {
+                Some(save) if save.request.is_some() => None,
+                Some(save) if save.error.is_some() => save.error.as_deref(),
+                // What became of the last button comes first.
+                None if shown.note.is_some() => None,
+                _ => shown.old_key_left.then_some(OLD_KEY_LEFT),
+            },
+            KeysStage::Catch(form) if form.request.is_some() => None,
             KeysStage::Catch(form) => match &form.step {
-                CatchStep::Failed(error) if form.request.is_none() => Some(error.as_str()),
-                _ => None,
+                CatchStep::Failed(error) => Some(error.as_str()),
+                CatchStep::Key { rejected, .. } => rejected.then_some(NOT_THE_KEY),
+                CatchStep::Asking
+                | CatchStep::Offer { .. }
+                | CatchStep::On(_)
+                | CatchStep::TurnOff { .. }
+                | CatchStep::Loses { .. } => None,
             },
             KeysStage::Status => None,
         },
@@ -96,6 +168,17 @@ pub(super) fn of(app: &App) -> Option<String> {
             CatchUpStage::Failed(error) => Some(error.as_str()),
             _ => None,
         },
+        Modal::Keybinds(editor) => match editor.stage {
+            // (Whether another action gives up its key is a question.)
+            EditorStage::Conflict { .. } => None,
+            EditorStage::Browse | EditorStage::Capture => {
+                let told = editor.feedback.as_ref();
+                told.and_then(|(text, is_error)| is_error.then_some(text.as_str()))
+            }
+        },
+        Modal::Threads(list) => {
+            (list.load == ThreadsLoad::Failed).then_some(crate::modal::THREADS_NOT_LOADED)
+        }
         Modal::Emoji(_)
         | Modal::QuickReact(_)
         | Modal::Settings(_)
@@ -103,18 +186,27 @@ pub(super) fn of(app: &App) -> Option<String> {
         | Modal::Search(_)
         | Modal::GlobalSearch(_)
         | Modal::Menu(_)
-        | Modal::Keybinds(_)
         | Modal::IgnoredUsers(_)
         | Modal::Stickers(_)
         | Modal::Details(_)
-        | Modal::Threads(_)
         | Modal::Identities(_)
         | Modal::Doctor(_)
         | Modal::CrashNote(_)
         | Modal::Gallery(_)
         | Modal::Toast(_) => None,
     }?;
-    Some(sanitize_line(error))
+    as_drawn(error)
+}
+
+/// An error as a window draws it. None where nothing is seen of it.
+fn as_drawn(error: &str) -> Option<String> {
+    Some(sanitize_line(error)).filter(|error| !is_blank(error))
+}
+
+/// The digits of a login by QR code, on either of the two devices. Once they are sent, the other
+/// device is waited for.
+fn of_digits(digits: &Digits) -> Option<&str> {
+    digits.error.filter(|_| !digits.sent)
 }
 
 fn of_new(form: &NewPopup) -> Option<&str> {
@@ -146,9 +238,12 @@ fn of_page(page: &SettingSubview) -> Option<&str> {
 }
 
 /// Whether `text`, what stands in a window, has the beginning of `error`: all of a short one,
-/// the first letters of a long one, or in a narrow window its first word and "…".
+/// the first letters of a long one, or in a narrow window its first word (but three letters at
+/// least) and "…".
 pub(super) fn begins_in(text: &str, error: &str) -> bool {
-    let letters = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
+    // (The window's sides, and the marks that there is more, stand between two of its lines.)
+    let is_letter = |c: &char| !c.is_whitespace() && !matches!(c, '│' | '▲' | '▼' | '↕');
+    let letters = |text: &str| -> String { text.chars().filter(is_letter).collect() };
     let (text, whole) = (letters(text), letters(error));
     let beginning: String = whole.chars().take(BEGINNING).collect();
     if text.contains(&beginning) {
@@ -157,9 +252,9 @@ pub(super) fn begins_in(text: &str, error: &str) -> bool {
     // An address that has no room is wrapped after its "https://".
     let mut words = error
         .split_whitespace()
-        .flat_map(|word| word.split_inclusive("//"));
+        .flat_map(|word| word.split_inclusive("://"));
     let word = words.next().unwrap_or_default();
-    let least = word.chars().count().min(BEGINNING);
+    let least = word.chars().count().clamp(3, BEGINNING);
     let cuts = whole.char_indices().map(|(at, _)| at).skip(least);
     cuts.take(BEGINNING)
         .any(|at| text.contains(&format!("{}…", &whole[..at])))

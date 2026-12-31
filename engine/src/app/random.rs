@@ -1099,9 +1099,7 @@ impl<'a> Run<'a> {
             let mut x = frame.left();
             while let Some(cell) = buffer.cell((x, y)).filter(|_| x < frame.right()) {
                 let letter = cell.symbol();
-                if !matches!(letter, "│" | "▲" | "▼") {
-                    text.push_str(letter);
-                }
+                text.push_str(letter);
                 // The cell behind a wide letter still has what stood there before.
                 x += crate::text::width(letter).max(1) as u16;
             }
