@@ -137,8 +137,8 @@ const pageUrl = origin + base;
 // How the homeserver answers: "well", "gone" (connections break), "silent" (no answer), or
 // "bad" (a proxy without its server: 502). `all`: "gone" stands for no network at all.
 // `instead` changes the answer to the questions that its `which` picks, and counts them (`seen`). `how`: "nothing" is
-// success without a byte; "packed" is what the server says, compressed, which here makes it larger, so that its
-// `Content-Length` is more than what the app reads.
+// success without a byte; "packed" is what the server sends if it has it, compressed, which here makes it larger, so
+// that its `Content-Length` is more than what the app reads.
 const site = { server: "well", all: "well", cutEnded: 0, badEnded: 0, asked: [], open: new Set() };
 const web = http.createServer(async (ask, answer) => {
   const path = ask.url.split("?")[0];
@@ -191,21 +191,25 @@ const web = http.createServer(async (ask, answer) => {
       (said) => {
         Object.assign(record, { done: Date.now(), status: said.statusCode, bytes: 0 });
         record.type = said.headers["content-type"];
+        const pack = instead && said.statusCode === 200;
         const parts = [];
         said.on("data", (part) => {
           record.bytes += part.length;
-          if (instead) parts.push(part);
+          if (pack) parts.push(part);
         });
         said.on("end", () => {
           record.ended = true;
-          if (!instead) return;
+          if (!pack) return;
           const { "transfer-encoding": _, ...heads } = said.headers;
           const packed = gzipSync(Buffer.concat(parts), { level: 0 });
           const length = { "content-encoding": "gzip", "content-length": packed.length };
           answer.writeHead(said.statusCode, { ...heads, ...length });
           answer.end(packed);
         });
-        if (instead) return;
+        if (pack) {
+          said.on("error", () => answer.destroy());
+          return;
+        }
         answer.writeHead(said.statusCode, said.headers);
         said.pipe(answer);
       },
@@ -2017,19 +2021,29 @@ parts.pictures = async () => {
     /\/thumbnail\/.*method=scale/.test(ask.url) &&
     ask.headers.authorization === reader;
   let last = null;
-  for (const [how, title] of [
-    ["packed", "a compressed preview"],
-    ["nothing", "a preview without a byte"],
+  // What Bob is answered: the compressed one and nothing else, or the empty one and then what is shown instead.
+  for (const [how, title, answered] of [
+    ["packed", "a compressed preview", /^bob: preview 200 image\/\w+, [1-9]\d* bytes$/],
+    [
+      "nothing",
+      "a preview without a byte",
+      /^bob: preview 200 image\/jpeg, 0 bytes; bob: (small version|file) 200 image\/\w+, [1-9]\d* bytes$/,
+    ],
   ]) {
     const file = `${how}.jpg`;
     await copyFile(jpeg, join(work, file));
     await toBox(ann.tab);
     await drop(join(work, file), "image/jpeg");
     if (!ok(`${title}: the picture waits to be sent`, await waits(file))) continue;
-    site.instead = { which: preview, how, seen: 0 };
-    last = await goes(title, file, "image/jpeg");
-    ok(`${title}: that was the answer, once`, site.instead.seen === 1, answers(last).join("; "));
-    site.instead = null;
+    const instead = { which: preview, how, seen: 0 };
+    site.instead = instead;
+    try {
+      last = await goes(title, file, "image/jpeg");
+    } finally {
+      site.instead = null;
+    }
+    const his = answers(last).filter((said) => said.startsWith("bob: "));
+    ok(`${title}: that is what was answered`, instead.seen === 1 && answered.test(his.join("; ")), his.join("; "));
   }
   const from = site.asked.length;
   await bob.tab.page.reload({ waitUntil: "commit" });
@@ -2037,7 +2051,7 @@ parts.pictures = async () => {
   await putAwayOffers(bob.tab, 3000);
   await openRoom(bob.tab, name);
   await shows("after a reload the picture whose preview was empty is shown again", bob.tab, last, from);
-  const again = answers(last, from).some((said) => /^bob: preview 200 image\/jpeg, \d{4,} bytes$/.test(said));
+  const again = answers(last, from).some((said) => /^bob: preview 200 image\/\w+, \d{4,} bytes$/.test(said));
   ok("and its preview was asked for again", again, answers(last, from).join("; "));
 
   // In an encrypted room.
