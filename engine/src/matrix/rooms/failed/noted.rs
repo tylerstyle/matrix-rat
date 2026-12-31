@@ -322,3 +322,38 @@ async fn a_refused_deletion_of_a_message_that_was_being_sent_holds_up_nothing() 
     stage.send("after").await;
     stage.goes_on().await;
 }
+
+/// The app gives a change of the message back then. One that is in the queue is answered with nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_that_does_not_get_into_the_queue_says_that_the_message_is_there() {
+    let mut stage = Stage::new(Refused::Deletion, 0).await;
+    stage.delete(ItemRef::Event(MINE.to_owned())).await;
+    stage.all_is_stored().await;
+    stage.left.mark(<_>::try_from(ROOM).unwrap());
+    // (The timeline of the second room cannot even be had.)
+    for (room, event) in [(ROOM, BOBS), ("!unknown:localhost", "$unknown:localhost")] {
+        let item = ItemRef::Event(event.to_owned());
+        let deletes = MatrixCmd::Redact {
+            room_id: room.to_owned(),
+            item: item.clone(),
+            reason: None,
+        };
+        stage.handle(deletes).await;
+        // (They are said in either order.)
+        let both = async {
+            let (mut there, mut said) = (None, None);
+            while there.is_none() || said.is_none() {
+                match stage.events.recv().await.unwrap() {
+                    MatrixEvent::NotDeleted(item) => there = there.or(Some(item)),
+                    MatrixEvent::ActionFailed(why) => said = Some(why),
+                    _ => {}
+                }
+            }
+            (there.unwrap(), said.unwrap())
+        };
+        let both = tokio::time::timeout(Duration::from_secs(15), both).await;
+        let (there, said) = both.expect("the app is not told");
+        assert!(said.starts_with("Could not delete: "), "{said}");
+        assert_eq!(there, item);
+    }
+}

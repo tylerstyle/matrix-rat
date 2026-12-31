@@ -275,7 +275,8 @@ fn hears(watched: &mut Vec<Watched>, deleted: &mut VecDeque<ItemRef>, news: Told
         Told::Watch(one) => {
             // The app may ask twice for the same one. What was seen of it so far still holds.
             let is_known = one.send.is_some() && watched.iter().any(|it| it.send == one.send);
-            let is_deleted = deleted.iter().any(|message| one.is_of(message, went));
+            // (The app asks anew for one if the message was not deleted after all.)
+            let is_deleted = one.was_here && deleted.iter().any(|it| one.is_of(it, went));
             if !is_known && !is_deleted {
                 watched.push(*one);
             }

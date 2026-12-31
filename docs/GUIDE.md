@@ -253,8 +253,9 @@ come from the server within 10 seconds. What is behind them goes on.
 
 A change of a message that could not be sent comes back into the message box as a change, once the box is empty and
 the message is on the screen. Until then only the running matrix-rat has it: it is gone when you close it, when
-your session ends, when you leave the room, or when the message is deleted. There is room for 20 changes that are
-on their way or wait for you. One more stays in the message box.
+your session ends, when you leave the room, or when the message is deleted. If you deleted the message yourself and
+that fails, the change comes back. There is room for 20 changes that are on their way or wait for you. One more
+stays in the message box.
 
 If the connection stops while something is being sent, matrix-rat may not know whether it went, and says so: look
 in the chat before you send it again. You get a text back, and files if none of them went. If some did, attach the

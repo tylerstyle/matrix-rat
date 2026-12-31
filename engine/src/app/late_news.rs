@@ -382,6 +382,7 @@ fn by_hand(generation: u64) -> Vec<MatrixEvent> {
             reason: "the session ended".into(),
         },
         MatrixEvent::EditUnsure(1),
+        MatrixEvent::NotDeleted(crate::model::ItemRef::Event("$1".into())),
         MatrixEvent::MessageWent {
             number: "1".into(),
             event_id: "$1".into(),

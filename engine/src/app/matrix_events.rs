@@ -678,6 +678,7 @@ impl App {
             MatrixEvent::EditNoted(edit) => self.on_edit_noted(edit),
             MatrixEvent::EditNotSent { send, reason } => self.on_edit_not_sent(send, &reason),
             MatrixEvent::EditUnsure(send) => self.on_edit_unsure(send),
+            MatrixEvent::NotDeleted(item) => self.on_not_deleted(&item),
             MatrixEvent::MessageWent { number, event_id } => {
                 self.on_message_went(number, event_id);
             }

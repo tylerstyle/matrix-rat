@@ -237,6 +237,7 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
         MatrixEvent::EditQueued(3),
         MatrixEvent::EditNoted(noted()),
         MatrixEvent::EditUnsure(3),
+        MatrixEvent::NotDeleted(crate::model::ItemRef::Event("$secret".to_owned())),
         MatrixEvent::AloneUnsure("your vote"),
     ] {
         let told = format!("{event:?}");
@@ -244,6 +245,7 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
             "EditQueued(send 3)",
             "EditNoted(send 3)",
             "EditUnsure(send 3)",
+            "NotDeleted(ItemRef::Event)",
             "AloneUnsure(your vote)",
         ];
         assert!(plain.contains(&told.as_str()), "{told}");

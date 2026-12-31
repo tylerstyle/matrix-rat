@@ -22,7 +22,7 @@ use crate::locks::lock_or_recover;
 use crate::matrix::direct::{Blocked, Door};
 use crate::matrix::held_up::Kind;
 use crate::matrix::outbox::Outbox;
-use crate::matrix::{MatrixCmd, SdkResult};
+use crate::matrix::{MatrixCmd, MatrixEvent, Owed, SdkResult};
 use crate::model::ItemRef;
 use crate::rt;
 use crate::time::Instant;
@@ -112,6 +112,8 @@ impl Timelines {
                 // just gone to an older part of the room.
                 let is_on_its_way = matches!(item, ItemRef::Transaction(_));
                 let what = "Could not delete";
+                let answer = MatrixEvent::NotDeleted(item.clone());
+                let mut unless_deleted = Owed::new(self.events.clone(), answer);
                 let work = move |timeline: Arc<Timeline>| async move {
                     let _on_its_way = on_its_way;
                     let target = item_id(&item)?;
@@ -123,6 +125,7 @@ impl Timelines {
                     delete(&timeline, &went, &target, clean_reason.as_deref())
                         .await
                         .sdk()?;
+                    unless_deleted.owe_nothing();
                     noted.is_deleted(&item);
                     match item {
                         // If it failed with an error taken as passing, the room's queue is
