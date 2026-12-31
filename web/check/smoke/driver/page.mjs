@@ -4,7 +4,7 @@
 
 import { writeFileSync } from "node:fs";
 import { downloadsDir, info, pageUrl, shots, sleep } from "./run.mjs";
-import { send } from "./devtools.mjs";
+import { send, waitEvent } from "./devtools.mjs";
 import { responses } from "./network.mjs";
 
 // Run before a page's own scripts: keeps the page's close watchers, so that a check can ask the
@@ -71,8 +71,14 @@ export class Page {
     this.sessionId = sessionId;
     this.browserContextId = browserContextId;
   }
-  close() {
-    return send("Target.closeTarget", { targetId: this.targetId });
+  // Closes the tab, and comes back when the browser has let go of it. The answer to the closing
+  // alone comes too early: lines about requests that failed just before can follow it, and would
+  // count for the next check. Once the tab is let go, none come any more.
+  async close() {
+    const letGo = waitEvent("Target.detachedFromTarget", ({ params }) => params.sessionId === this.sessionId)
+      .then(() => true, () => false);
+    await send("Target.closeTarget", { targetId: this.targetId });
+    if (!(await letGo)) info(`[${this.name}] the browser did not let go of the closed tab`);
   }
   cmd(method, params = {}) {
     return send(method, params, this.sessionId);

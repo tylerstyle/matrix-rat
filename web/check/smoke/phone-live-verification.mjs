@@ -530,6 +530,8 @@ export async function typingOn({ cPage, cTmp, cUser, phPass }) {
       const lines = (await dPage.text()).split("\n").filter((l) => /meet me|xwxw/.test(l)).map((l) => l.trim());
       info(`[phone-d] left: screen=${JSON.stringify(lines)} fields=${JSON.stringify(seen.slice(-16))}`);
     }
+    // What the ended login still asks for is refused, too, and is expected only until the check is said.
+    await dPage.close();
     ok("phone-live: a message does not go on in the login form that opens as the session ends, and the page's field holds nothing of it",
       ended.room && ended.focused && ended.written && phones.length === 1 && ended.removed && ended.moved &&
       ended.goesOn && ended.nothingLeft && (!ended.asksAgain || ended.dots === 1) && ended.sent === 0,
