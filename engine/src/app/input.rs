@@ -144,6 +144,13 @@ impl App {
         self.asking.by_held_key =
             matches!(&event, InputEvent::Key(key) if key.kind == KeyEventKind::Repeat);
         self.asking.stays = false;
+        if matches!(
+            event,
+            InputEvent::Key(_) | InputEvent::Paste(_) | InputEvent::Edit { .. }
+        ) {
+            // It is for the field or the button with the focus.
+            self.controls.reveal();
+        }
         match event {
             _ if along == typed::Along::NewLine => {
                 self.perform(Action::Newline);

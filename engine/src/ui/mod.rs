@@ -389,6 +389,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.overlay_cutouts.clear();
     app.browser_quick_react = None;
     app.images.begin_frame();
+    app.controls.frame_begins();
     // The composer says where it is when it is drawn. In a frame without it (the room
     // list alone, or too little room) what it said for an earlier, perhaps larger,
     // window must not place the emoji picker or a menu.

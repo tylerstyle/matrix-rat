@@ -46,6 +46,7 @@ fields!(App {
     rows_seen,
     touched,
     asking,
+    controls,
     pending_pastes,
     next_paste_id,
     rooms,

@@ -12,6 +12,7 @@ use crate::manage::{
 };
 use crate::matrix::{RoomAllow, RoomGuestAccess, RoomHistory, RoomJoinRule};
 use crate::rowguard::{CHOOSE_ANOTHER, RowGuard};
+use crate::scroll::controls::Listed;
 use crate::text::{sanitize_line, truncate, width, wrap, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 use crate::ui::field::{Field, form_field};
@@ -691,13 +692,23 @@ fn draw_addresses_subview(
                     draw_addr_field(frame, app, input, 0);
                     draw_slot_buttons(frame, app, theme, row(inner, 1), focus, busy, &buttons);
                     y = 2;
-                } else if focus == 0 {
-                    field_y = Some(0);
-                    draw_addr_field(frame, app, input, 0);
-                    y = 1;
                 } else {
-                    buttons_y = Some(0);
-                    draw_slot_buttons(frame, app, theme, row(inner, 0), focus, busy, &buttons);
+                    // The field or its buttons: those with the focus, or what a swipe went to.
+                    let at = usize::from(focus != 0);
+                    let scrolled = app.controls.drawn(&Listed {
+                        window: "Room addresses",
+                        focus: Some(at),
+                        first: at,
+                        rows: 1,
+                        total: 2,
+                    });
+                    if scrolled.unwrap_or(at) == 0 {
+                        field_y = Some(0);
+                        draw_addr_field(frame, app, input, 0);
+                    } else {
+                        buttons_y = Some(0);
+                        draw_slot_buttons(frame, app, theme, row(inner, 0), focus, busy, &buttons);
+                    }
                     y = 1;
                 }
             }
@@ -1092,8 +1103,16 @@ fn draw_permissions_subview(
         let show_banner = btn_y >= 3;
         let list_y = u16::from(show_banner);
         let avail = usize::from(btn_y.saturating_sub(list_y));
-        let sel_row = selected.min(PermAction::ALL.len().saturating_sub(1));
-        let skip = (sel_row + 1).saturating_sub(avail);
+        let total = PermAction::ALL.len();
+        let first = (selected.min(total - 1) + 1).saturating_sub(avail);
+        let scrolled = app.controls.drawn(&Listed {
+            window: "Room permissions",
+            focus: Some(selected).filter(|row| *row < total),
+            first,
+            rows: avail,
+            total,
+        });
+        let skip = scrolled.unwrap_or(first);
         (show_banner, list_y, avail, skip, btn_y)
     };
 

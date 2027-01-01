@@ -18,6 +18,7 @@ use crate::app::question::About;
 use crate::keymap::Context;
 use crate::matrix::ReauthKind;
 use crate::modal::LoginForm;
+use crate::scroll::{controls::Listed, to_show};
 use crate::text::{sanitize, sanitize_line, truncate, width};
 use crate::theme::{Role, Theme};
 
@@ -402,6 +403,116 @@ fn login_field(frame: &mut Frame, app: &mut App, row: Rect, form: &mut LoginForm
     form_field(frame, &mut app.hits, &app.theme, row, field);
 }
 
+/// A row of the fields and buttons of the login window, where each has one of its own.
+enum LoginRow {
+    Field(usize),
+    /// The buttons beside each other in it, and where each of them begins.
+    Buttons(Vec<(u16, LoginBtn)>),
+}
+
+/// The fields and buttons of `form` that can be used, on `columns` columns.
+fn login_rows(app: &App, form: &LoginForm, columns: usize) -> Vec<LoginRow> {
+    let (fields, buttons) = match &form.reauth {
+        Some(reauth) => {
+            let password = match reauth.kind {
+                ReauthKind::Password => 2..3,
+                ReauthKind::Browser => 0..0,
+            };
+            (password, vec![login_again(reauth.kind), LOG_OUT])
+        }
+        None if form.offers_login() => (0..3, ways_in(app, form)),
+        None => (0..0, ways_in(app, form)),
+    };
+    let mut rows: Vec<LoginRow> = fields.map(LoginRow::Field).collect();
+    let labels: Vec<&str> = buttons.iter().map(|(label, ..)| *label).collect();
+    let mut last = None;
+    for (button, (row, x)) in buttons
+        .into_iter()
+        .zip(super::pills::button_rows(&labels, columns))
+    {
+        if let Some(LoginRow::Buttons(beside)) = rows.last_mut()
+            && last == Some(row)
+        {
+            beside.push((x, button));
+        } else {
+            rows.push(LoginRow::Buttons(vec![(x, button)]));
+        }
+        last = Some(row);
+    }
+    rows
+}
+
+/// What is said below the fields and buttons of a low login window.
+struct Said<'a> {
+    /// What went wrong.
+    urgent: &'a [(String, Role)],
+    notes: &'a [(String, Role)],
+    /// Whether there is a button that pastes.
+    paste: bool,
+}
+
+/// The fields and buttons of a low login window one below the other, and below them what is said:
+/// once the user has scrolled in it, from the one they scrolled to. So they are as well where all
+/// have a row and there are more buttons than [`login_short`] can show. Whether it is drawn so.
+fn login_in_rows(
+    frame: &mut Frame,
+    app: &mut App,
+    inner: Rect,
+    form: &mut LoginForm,
+    said: &Said,
+) -> bool {
+    let columns = usize::from(inner.width);
+    let controls = login_rows(app, form, columns);
+    let has_focus = |control: &LoginRow| match control {
+        LoginRow::Field(slot) => *slot == form.focus,
+        LoginRow::Buttons(beside) => beside.iter().any(|(_, (_, slot, _))| *slot == form.focus),
+    };
+    let focus = controls.iter().position(has_focus);
+    let at = focus.unwrap_or(0);
+    let rows = usize::from(inner.height).saturating_sub(said.urgent.len());
+    let rows = rows.max(1);
+    let scrolled = app.controls.drawn(&Listed {
+        window: "login",
+        focus,
+        first: to_show(0, at..at + 1, rows, controls.len()),
+        rows,
+        total: controls.len(),
+    });
+    let many = form.reauth.is_none() && ways_in(app, form).len() > 2;
+    let Some(first) = scrolled.or((many && controls.len() <= rows).then_some(0)) else {
+        return false;
+    };
+    let mut y = 0;
+    for control in controls.into_iter().skip(first).take(rows) {
+        let at = row(inner, y);
+        y += 1;
+        match control {
+            LoginRow::Field(slot) => login_field(frame, app, at, form, slot),
+            LoginRow::Buttons(beside) => {
+                for (x, (label, slot, action)) in beside {
+                    let x = at.x.saturating_add(x);
+                    let place = Rect::new(x, at.y, at.right().saturating_sub(x), at.height);
+                    login_button(frame, app, place, label, slot, action, form);
+                }
+            }
+        }
+    }
+    let free = |y: u16| usize::from(inner.height.saturating_sub(y));
+    let mut lines = fit_lines(said.urgent.to_vec(), free(y), columns);
+    let paste = said.paste && lines.len() < free(y);
+    let notes = free(y) - lines.len() - usize::from(paste);
+    lines.extend(said.notes.iter().take(notes).cloned());
+    for (line, role) in lines {
+        let line = Line::from(Span::styled(line, app.theme.style(role)));
+        frame.render_widget(line, row(inner, y));
+        y += 1;
+    }
+    if paste {
+        draw_paste_text(frame, app, row(inner, inner.height - 1));
+    }
+    true
+}
+
 /// Priority-based short-screen layout for [`login`]: keeps the focused field (never
 /// hidden), then errors/status, then the primary button, then the other fields, then the
 /// secondary button and notes. Where it `asks` whether to log out, all of that and "Log out"
@@ -442,6 +553,14 @@ fn login_short(
         && !busy
         && form.offers_login()
         && !matches!(&form.reauth, Some(r) if r.kind == ReauthKind::Browser);
+    let said = Said {
+        urgent: &wrapped_urgent,
+        notes: &wrapped_notes,
+        paste: show_paste,
+    };
+    if !busy && !asks && login_in_rows(frame, app, inner, form, &said) {
+        return;
+    }
     let try_again: LoginBtn = (TRY_AGAIN, LoginForm::TRY_AGAIN_BUTTON, Action::LoginRetry);
     let (fields, primary, secondary): (Vec<FieldSlot>, LoginBtn, Option<LoginBtn>) =
         if !form.offers_login() {

@@ -47,6 +47,7 @@ impl App {
             compose_mode,
             modal,
             asking,
+            controls,
             matrix,
             sync,
             sync_trouble,
@@ -333,6 +334,7 @@ impl App {
         saved.clear();
         *confirm_large = None;
         *asking = Default::default();
+        *controls = Default::default();
         images.clear();
         previews.clear();
         attach.clear();

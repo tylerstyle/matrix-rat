@@ -14,6 +14,7 @@ use crate::app::App;
 use crate::modal::{
     MAX_POLL_ANSWERS, MIN_POLL_ANSWERS, PollFormPopup, PollFormSlot, PollVotePopup,
 };
+use crate::scroll::{controls::Listed, to_show};
 use crate::text::{truncate, width, wrap};
 use crate::theme::Role;
 
@@ -54,16 +55,19 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
     } else {
         inner.height.saturating_sub(3) as usize
     };
-    let focused_body = form.focus.min(body_slots_len);
-    if focused_body < body_slots_len {
-        if focused_body < form.scroll {
-            form.scroll = focused_body;
-        } else if body_h > 0 && focused_body >= form.scroll + body_h {
-            form.scroll = focused_body + 1 - body_h;
-        }
-    }
-    let max_scroll = body_slots_len.saturating_sub(body_h);
-    form.scroll = form.scroll.min(max_scroll);
+    let focus = Some(form.focus).filter(|focus| *focus < body_slots_len);
+    let first = match focus {
+        Some(at) if body_h > 0 => to_show(form.scroll, at..at + 1, body_h, body_slots_len),
+        _ => form.scroll.min(body_slots_len.saturating_sub(body_h)),
+    };
+    let scrolled = app.controls.drawn(&Listed {
+        window: title,
+        focus,
+        first,
+        rows: body_h,
+        total: body_slots_len,
+    });
+    form.scroll = scrolled.unwrap_or(first);
 
     let theme = &app.theme;
     if compact_error && let Some(err) = &form.error {

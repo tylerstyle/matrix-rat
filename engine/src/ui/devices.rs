@@ -20,6 +20,7 @@ use crate::devices::{
 };
 use crate::matrix::{Identity, Session};
 use crate::recovery::{KEY_BUTTONS, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey, key_rows};
+use crate::scroll::controls::Listed;
 use crate::text::{is_blank, sanitize_line, split_at_width, truncate, width, wrap};
 use crate::theme::Role;
 
@@ -1061,8 +1062,25 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
         fewer_buttons(&labels, focus, inner_width)
     };
     let rows_of = |placed: &[(u16, u16)]| placed.last().map_or(0, |(row, _)| *row as usize + 1);
+    // What has a row in any case: the button with the focus, or what a swipe went to. `None`: the
+    // field, which comes before them.
+    let mut kept = focus;
+    if buttons.len() < labels.len() || saving && !fits(field_rows + rows_of(&placed)) {
+        let begin = focus.map_or(0, |at| field_rows + at);
+        let scrolled = app.controls.drawn(&Listed {
+            window: "recovery key",
+            focus: Some(begin),
+            first: begin,
+            rows: 1,
+            total: field_rows + labels.len(),
+        });
+        if let Some(at) = scrolled {
+            kept = at.checked_sub(field_rows);
+            (buttons, placed) = fewer_buttons(&labels, kept, inner_width);
+        }
+    }
     if saving && !fits(field_rows + rows_of(&placed)) {
-        if focus.is_some() {
+        if kept.is_some() {
             field_rows = 0;
         } else {
             (buttons, placed) = (Vec::new(), Vec::new());

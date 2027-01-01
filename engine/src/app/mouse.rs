@@ -208,6 +208,12 @@ impl App {
         {
             return self.click_is_refused();
         }
+        if matches!(hit, Some(HitId::Input(_) | HitId::InputLabel(_)))
+            && matches!(mouse.kind, MouseEventKind::Down(_))
+        {
+            // A phone's keyboard opens for it, and takes the rows it needs.
+            self.controls.reveal();
+        }
         if self.menu_mouse(&mouse, hit) {
             return;
         }

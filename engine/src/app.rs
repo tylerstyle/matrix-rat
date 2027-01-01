@@ -232,6 +232,7 @@ use crate::matrix::{MatrixCmd, MatrixHandle, SyncStatus};
 use crate::modal::Modal;
 use crate::model::{Message, Room};
 use crate::probes::Probes;
+use crate::scroll::controls::Controls;
 use crate::storage::Storage;
 use crate::theme::{ColorScheme, Theme};
 use crate::time::Instant;
@@ -312,6 +313,8 @@ pub struct App {
     touched: Option<finger::Touched>,
     /// What the open window asks to be pressed again (see `question`).
     asking: question::Asking,
+    /// Which fields and buttons of the open window have a row, where not all of them have.
+    pub(crate) controls: Controls,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -711,6 +714,7 @@ impl std::fmt::Debug for App {
             .field("help_open", &self.help_open)
             .field("modal", &self.modal)
             .field("asking", &self.asking)
+            .field("controls", &self.controls)
             .field("gallery_behind", &self.gallery_behind)
             .field("timeline_viewer", &self.timeline_viewer)
             .field("connected", &self.worker_live())

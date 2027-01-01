@@ -10,6 +10,9 @@ use crate::matrix::{DirectoryPage, ManageCmd, ManageEvent, MatrixCmd, MatrixEven
 use crate::modal::Modal;
 use crate::model::RoomKind;
 use crate::time::Instant;
+use crate::ui::hit::{HitId, InputTarget};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -1145,4 +1148,56 @@ fn wheel_in_browse_respects_busy() {
         all_commands(&mut commands).as_slice(),
         [MatrixCmd::DirectoryNextPage { generation }] if *generation == g
     ));
+}
+
+/// A phone on its side has no row for the button of a new room while the name has the focus. A swipe
+/// brings it into sight, and there it stays as it is pressed and refused. The name comes back with
+/// another swipe, or as something is typed.
+#[test]
+fn a_swipe_brings_the_button_of_a_new_room_into_sight() {
+    const CREATE: HitId = HitId::Do(Action::Manage(Click::Submit));
+    const NAME: HitId = HitId::Input(InputTarget::NewField(NewPopup::NAME));
+    const REASON: &str = "The server refused it.";
+    let is_seen = |app: &App, hit| app.hits.rect_of(hit).is_some();
+    let mut out_of_sight = 0;
+    for height in 7..=16 {
+        let (mut app, _, mut commands) = connected();
+        let mut terminal = Terminal::new(TestBackend::new(100, height)).unwrap();
+        let swipe = |app: &mut App, terminal: &mut Terminal<TestBackend>, lines| {
+            for _ in 0..NewPopup::BUTTON {
+                let (column, row) = (50, height / 2);
+                app.on_event(InputEvent::Scroll { column, row, lines });
+            }
+            screen(app, terminal)
+        };
+        app.perform(Action::Manage(Click::Stage(Stage::Create)));
+        type_text(&mut app, "Rat plans");
+        for refused in [false, true] {
+            let text = screen(&mut app, &mut terminal);
+            assert!(is_seen(&app, NAME), "{height} rows:\n{text}");
+            assert_eq!(text.contains(REASON), refused, "{text}");
+            if !is_seen(&app, CREATE) {
+                out_of_sight += 1;
+                let text = swipe(&mut app, &mut terminal, 1);
+                assert!(is_seen(&app, CREATE), "{height} rows:\n{text}");
+            }
+            click_on(&mut app, &mut terminal, " Create room ");
+            let asked = sent(&mut commands);
+            assert!(matches!(asked.as_slice(), [ManageCmd::Create { .. }]));
+            screen(&mut app, &mut terminal);
+            answer_opened(&mut app, Err(REASON.into()));
+            let text = screen(&mut app, &mut terminal);
+            find(&text, REASON);
+            assert!(is_seen(&app, CREATE), "{height} rows:\n{text}");
+            // Back to the name, to write another one.
+            swipe(&mut app, &mut terminal, -1);
+            click_on(&mut app, &mut terminal, "Rat plans");
+            assert_eq!(new_popup(&app).focus, NewPopup::NAME);
+        }
+        swipe(&mut app, &mut terminal, 1);
+        type_text(&mut app, "s");
+        let text = screen(&mut app, &mut terminal);
+        assert!(is_seen(&app, NAME), "{height} rows:\n{text}");
+    }
+    assert!(out_of_sight > 1, "no window was low enough");
 }

@@ -11,6 +11,7 @@ use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 use crate::lineedit::EditKeys;
 use crate::matrix::MatrixCmd;
 use crate::modal::{LoginForm, Modal, SettingKind};
+use crate::scroll::controls::Controls;
 use crate::time::Instant;
 use crate::ui::hit::InputTarget;
 
@@ -77,6 +78,7 @@ impl App {
     /// before, or is looked up for it, has nothing to do with it.
     pub(crate) fn bump_modal_gen(&mut self) {
         self.modal_gen = self.modal_gen.wrapping_add(1);
+        self.controls = Controls::default();
     }
 
     /// Single step-back/close path for popups, shared by `Esc`, a tap on the footer's

@@ -1158,7 +1158,12 @@ impl<'a> Run<'a> {
         self.broken(Rule::ErrorShown, "the error".to_owned(), at)
     }
 
+    /// The rule for what has the focus: it is in sight, unless the user has just scrolled it out of
+    /// a low window.
     fn focus_rule(&self, targets: &[(Rect, HitId)]) -> Result<(), Broken> {
+        if self.app.controls.is_away() {
+            return Ok(());
+        }
         if let Some(focused) = focused_button(&self.app)
             && !targets.iter().any(|(_, id)| *id == focused)
         {

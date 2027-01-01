@@ -11,7 +11,8 @@
 //!    into sight. A hint has this line where there is no news,
 //! 3. the other fields and buttons, the buttons one column apart. Where they have no room, the
 //!    buttons are cut to fit into fewer rows; where that does not do, all of them scroll to the
-//!    one with the focus,
+//!    one with the focus, and a swipe or the wheel brings the others into sight
+//!    ([`crate::scroll::controls`]): what it left there has the first claim then,
 //! 4. a line of words that scroll: in one line all of them can still be read,
 //! 5. beside news, the button that pastes: whoever pasted something wrong pastes again,
 //! 6. the rest of the news: what the window is for its title says, too, but not what went wrong,
@@ -41,7 +42,7 @@ use super::modal::{centered, draw_paste_text, popup};
 use super::pills::{Pill, close_rows_of, pill_row, rows_of};
 use super::text_popup::room_for_text;
 use crate::app::App;
-use crate::scroll;
+use crate::scroll::{self, controls::Listed};
 use crate::text::{is_blank, sanitize_line, truncate, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 
@@ -176,7 +177,9 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: Form
     let Some(rect) = centered(area, form.width, height) else {
         return Vec::new();
     };
-    let shares = share(&needs, usize::from(rect.height - FRAME));
+    let rows = usize::from(rect.height - FRAME);
+    let scrolled = app.controls.drawn(&listed(form.title, &needs, rows));
+    let shares = share(&needs, rows, scrolled);
     let mut scrolls = written.iter().zip(&needs).zip(&shares);
     let scrolls = scrolls
         .any(|((part, need), rows)| matches!(part, Written::Scrolled(..)) && need.lines > *rows);
@@ -300,12 +303,35 @@ impl<'a> Written<'a> {
     }
 }
 
+/// The fields and buttons among these parts.
+fn controls(needs: &[Need]) -> impl Iterator<Item = (usize, &Need)> {
+    let parts = needs.iter().enumerate();
+    parts.filter(|(_, need)| need.kind == Kind::Control && need.lines > 0)
+}
+
+/// What the window called `window` has of those, and how many of them get a row where it has `room`
+/// rows, beside a line of the news or the hint.
+fn listed<'a>(window: &'a str, needs: &[Need], room: usize) -> Listed<'a> {
+    let is_told = |need: &Need| matches!(need.kind, Kind::News | Kind::Hint) && need.lines > 0;
+    let rows = room.saturating_sub(needs.iter().any(is_told).into());
+    let total = controls(needs).count();
+    let focus = controls(needs).position(|(_, need)| need.focused);
+    let at = focus.unwrap_or(0);
+    Listed {
+        window,
+        focus,
+        first: scroll::to_show(0, at..at + 1, rows.min(total), total),
+        rows,
+        total,
+    }
+}
+
 /// The rows each part gets in a window that has `room` of them, by the rule at the head of this
-/// file.
-fn share(needs: &[Need], room: usize) -> Vec<usize> {
+/// file. `scrolled`: the field or button that the user has scrolled to, if they have.
+fn share(needs: &[Need], room: usize, scrolled: Option<usize>) -> Vec<usize> {
     let mut shares = vec![0; needs.len()];
     let mut left = room;
-    for (part, rows) in claims(needs, room) {
+    for (part, rows) in claims(needs, room, scrolled) {
         let more = rows.saturating_sub(shares[part]).min(left);
         shares[part] += more;
         left -= more;
@@ -314,7 +340,7 @@ fn share(needs: &[Need], room: usize) -> Vec<usize> {
 }
 
 /// Which part is to have how many rows, all in all, the first claim first.
-fn claims(needs: &[Need], room: usize) -> Vec<(usize, usize)> {
+fn claims(needs: &[Need], room: usize, scrolled: Option<usize>) -> Vec<(usize, usize)> {
     let of = |kind: Kind| {
         let parts = needs.iter().enumerate();
         parts.filter(move |(_, need)| need.kind == kind)
@@ -323,22 +349,18 @@ fn claims(needs: &[Need], room: usize) -> Vec<(usize, usize)> {
     let lines = |(part, need): (usize, &Need)| (part, need.lines);
     let rows = |(part, need): (usize, &Need)| (part, need.rows);
 
-    let controls: Vec<_> = of(Kind::Control)
-        .filter(|(_, need)| need.lines > 0)
-        .collect();
-    let focus = controls.iter().position(|(_, need)| need.focused);
-    let focus = focus.unwrap_or(0);
-    let said = |kind: Kind| of(kind).any(|(_, need)| need.lines > 0);
-    let (news, hint) = (said(Kind::News), said(Kind::Hint));
-    let shown = room.saturating_sub((news || hint).into());
-    let shown = shown.min(controls.len());
-    let first = scroll::to_show(0, focus..focus + 1, shown, controls.len());
+    let controls: Vec<_> = controls(needs).collect();
+    let listed = listed("", needs, room);
+    let begin = scrolled.or(listed.focus).unwrap_or(0);
+    let first = scrolled.unwrap_or(listed.first);
+    let news = of(Kind::News).any(|(_, need)| need.lines > 0);
 
     let mut claims = Vec::new();
-    claims.extend(controls.get(focus).copied().map(line));
+    claims.extend(controls.get(begin).copied().map(line));
     let told = [Kind::News, Kind::Hint];
     claims.extend(told.into_iter().flat_map(of).map(line));
-    claims.extend(controls.iter().copied().skip(first).take(shown).map(line));
+    let shown = controls.iter().copied().skip(first).take(listed.rows);
+    claims.extend(shown.map(line));
     claims.extend(controls.iter().copied().map(lines));
     claims.extend(of(Kind::Scrolled).map(line));
     claims.extend(of(Kind::Paste).filter(|_| news).map(line));
