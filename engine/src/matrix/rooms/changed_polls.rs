@@ -95,3 +95,52 @@ impl ChangedPollsRx {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use matrix_sdk::ruma::events::poll::unstable_start::{UnstablePollAnswer, UnstablePollAnswers};
+    use matrix_sdk::ruma::user_id;
+
+    use super::*;
+    use crate::model::PollInfo;
+
+    /// A poll of ours. The server has it already, and no sync has brought it.
+    fn poll(id: &str, body: &str, edited: bool) -> Message {
+        Message {
+            item: Some(ItemRef::Event(id.to_owned())),
+            body: body.to_owned(),
+            own: true,
+            edited,
+            poll: Some(PollInfo::default()),
+            ..Message::default()
+        }
+    }
+
+    /// Both were changed while they waited. The second one was changed again once it was sent, which the
+    /// timeline shows by itself.
+    #[test]
+    fn what_a_poll_was_changed_into_while_it_waited_is_not_laid_over_a_later_change() {
+        let answers = [UnstablePollAnswer::new("a1", "Here")];
+        let answers = UnstablePollAnswers::try_from(answers.to_vec()).unwrap();
+        let block = UnstablePollStartContentBlock::new("When?", answers);
+        let polls = ChangedPolls::default();
+        let ids = [("1", "$first:localhost"), ("2", "$second:localhost")];
+        polls.0.send_modify(|polls| {
+            polls.extend(ids.map(|(number, _)| (number.into(), block.clone())));
+        });
+        let mut messages = [
+            poll(ids[0].1, "Where?", false),
+            poll(ids[1].1, "Why?", true),
+        ];
+        let numbers = ids.map(|(number, id)| {
+            let id = TimelineEventItemId::EventId(id.try_into().unwrap());
+            (number.into(), id)
+        });
+        let me = user_id!("@me:localhost");
+        let chat = polls.subscribe();
+        chat.mark(&mut messages, numbers.into_iter(), me, &HashSet::new());
+        assert!(messages[0].body.contains("When?") && !messages[0].edited);
+        assert_eq!(messages[1].body, "Why?");
+        assert!(messages[1].edited);
+    }
+}
