@@ -277,7 +277,7 @@ pub use verify::{
 pub use waited::{Queued, Unsent, Waited};
 
 #[cfg(test)]
-pub(crate) use between_sessions::{RESTARTING, refuse_command_during_restart};
+pub(crate) use between_sessions::{RESTARTING, RESTARTS, refuse_command_during_restart};
 #[cfg(not(target_family = "wasm"))]
 pub use handle::ActiveClientSlot;
 use handle::LIST_PATIENCE;

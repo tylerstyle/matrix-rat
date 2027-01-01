@@ -61,6 +61,8 @@ impl App {
             return;
         };
         popup.preview_request = Some(request);
+        // (Another worker asks: whether anybody is there is open again.)
+        popup.preview_unreached = false;
         // (That is over. What came of a button is not.)
         if popup.error.as_deref() == Some(nobody_to_ask) {
             popup.error = None;
