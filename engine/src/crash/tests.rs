@@ -519,7 +519,10 @@ fn panic_hook_redacts_payloads_across_all_modes() {
     //     write `last-crash.txt` or latch `FATAL_PANIC_RECORDED`; a subsequent real fatal
     //     panic writes its own exact line.
     {
-        let dir = std::env::temp_dir().join(format!("mr-crash-child-mcpn1-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "mr-crash-child-mcp-survived-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let out = run_child("mcp-survivable-then-fatal", &dir);
@@ -535,7 +538,10 @@ fn panic_hook_redacts_payloads_across_all_modes() {
             "only the real fatal panic prints stopped unexpectedly: {stderr}"
         );
         for secret in forbidden {
-            assert!(!stderr.contains(secret), "mcp-n1 stderr leaked {secret}");
+            assert!(
+                !stderr.contains(secret),
+                "the stderr of a survived MCP task leaked {secret}"
+            );
         }
         let parsed = read_note_file(&dir.join("log").join("last-crash.txt"))
             .expect("fatal panic after survived task must write last-crash.txt");

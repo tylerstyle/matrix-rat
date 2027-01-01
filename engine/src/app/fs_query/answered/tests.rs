@@ -519,7 +519,7 @@ async fn send_attachments_allows_reply_index_remap_for_same_event_id() {
     assert_eq!(
         sent_reply_to.as_deref(),
         Some("$target"),
-        "SendFiles must proceed when Reply(0) remapped to Reply(1) for the same event ID (N8)"
+        "SendFiles must proceed when Reply(0) remapped to Reply(1) for the same event ID"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

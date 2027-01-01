@@ -323,7 +323,7 @@ fn every_settings_hint_is_whole_in_its_two_lines() {
 }
 
 #[test]
-fn phone_preview4_help_and_settings_wrapping() {
+fn phone_help_and_settings_wrapping() {
     use super::HitId;
     use crate::matrix::{BackupStatus, DeviceTrust, Identity, RecoveryStatus, Security};
     use crate::modal::{Modal, Setting, SettingsMenu};

@@ -1140,7 +1140,7 @@ export async function avatars() {
         }
       }
     }
-    await avPage.screenshot("14-avatars-phone-l4.png");
+    await avPage.screenshot("14-avatars-phone-popup.png");
     await avPage.key("Escape", "Escape", 27);
     await sleep(100);
     await avPage.key("c", "KeyC", 67, 2);

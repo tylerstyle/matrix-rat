@@ -313,7 +313,7 @@ fn later_send_picked_upload_does_not_overtake_earlier_send_blocked_picked_upload
         .expect("p2 must dispatch after V1");
     assert!(
         starts(&after_v1).is_empty(),
-        "R3-3: V4 must not start while earlier V3 in the same scope waits on p2"
+        "V4 must not start while earlier V3 in the same scope waits on p2"
     );
 
     // p2 finishes -> V3 starts BEFORE V4!
@@ -321,7 +321,7 @@ fn later_send_picked_upload_does_not_overtake_earlier_send_blocked_picked_upload
     let after_p2 = starts(&commands(&mut receiver));
     assert_eq!(after_p2.len(), 1);
     let v3_id = after_p2[0].0;
-    assert_eq!(v3_id, 2, "R3-3: V3 (id=2) must start before V4 (id=3)");
+    assert_eq!(v3_id, 2, "V3 (id=2) must start before V4 (id=3)");
 
     // V3 finishes -> now V4 starts!
     app.on_matrix(update(v3_id, 1, BigUploadState::Sent));
@@ -383,7 +383,7 @@ fn cancelling_queued_upload_repoints_deferred_followers_to_earlier_running_uploa
         !cmds_after_del
             .iter()
             .any(|c| matches!(c, MatrixCmd::SendFiles { .. })),
-        "R3-4: cancelling queued V1 must not dispatch p2 ahead of active V0"
+        "cancelling queued V1 must not dispatch p2 ahead of active V0"
     );
     assert!(
         waiting_stand_in(&app, 1).is_some(),

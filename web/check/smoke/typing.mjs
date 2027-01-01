@@ -45,9 +45,9 @@ export async function kb() {
     await sleep(100);
   };
   await tapComposer(61);
-  const d5Default = await kb.fieldState();
-  await kb.cmd("Input.insertText", { text: "d5-default" });
-  await kb.waitText("d5-default", 5000);
+  const byDefault = await kb.fieldState();
+  await kb.cmd("Input.insertText", { text: "ret-default" });
+  await kb.waitText("ret-default", 5000);
   const defaultBreakPrevented = await lineBreak();
   const defaultKeyPrevented = await kb.eval(`(() => {
     const ta = document.getElementById('field-text');
@@ -58,29 +58,29 @@ export async function kb() {
   const defaultValue = (await kb.fieldState()).ta?.value;
   await clearField();
   ok("Enter on phones, default new line: Return says \"enter\" and the soft keyboard's line break is left to the box",
-    d5Default.ta?.enterHint === "enter" && defaultBreakPrevented === false && defaultKeyPrevented === false &&
-    defaultValue === "d5-default",
-    `hint=${d5Default.ta?.enterHint}, beforeinput=${defaultBreakPrevented}, keydown=${defaultKeyPrevented}`);
+    byDefault.ta?.enterHint === "enter" && defaultBreakPrevented === false && defaultKeyPrevented === false &&
+    defaultValue === "ret-default",
+    `hint=${byDefault.ta?.enterHint}, beforeinput=${defaultBreakPrevented}, keydown=${defaultKeyPrevented}`);
 
   const toastSend = await flipSetting(62, "Enter on phones: send");
   await tapComposer(63);
   const sendField = await kb.fieldState();
   const emptyPrevented = await lineBreak();
   const emptyValue = (await kb.fieldState()).ta?.value;
-  await kb.cmd("Input.insertText", { text: "d5-beforeinput-send" });
-  await kb.waitText("d5-beforeinput-send", 5000);
+  await kb.cmd("Input.insertText", { text: "ret-beforeinput-send" });
+  await kb.waitText("ret-beforeinput-send", 5000);
   const sendPrevented = await lineBreak();
-  const sentByBeforeInput = await kb.waitFor((t) => t.split("3 Message")[0].includes("d5-beforeinput-send"), "message sent by Return", 5000);
+  const sentByBeforeInput = await kb.waitFor((t) => t.split("3 Message")[0].includes("ret-beforeinput-send"), "message sent by Return", 5000);
   const afterBeforeInput = await kb.fieldState();
-  await kb.cmd("Input.insertText", { text: "d5-keydown-send" });
-  await kb.waitText("d5-keydown-send", 5000);
+  await kb.cmd("Input.insertText", { text: "ret-keydown-send" });
+  await kb.waitText("ret-keydown-send", 5000);
   const keydownPrevented = await kb.eval(`(() => {
     const ta = document.getElementById('field-text');
     const ev = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, cancelable: true, bubbles: true });
     ta.dispatchEvent(ev);
     return ev.defaultPrevented;
   })()`);
-  const sentByKeydown = await kb.waitFor((t) => t.split("3 Message")[0].includes("d5-keydown-send"), "message sent by keydown Return", 5000);
+  const sentByKeydown = await kb.waitFor((t) => t.split("3 Message")[0].includes("ret-keydown-send"), "message sent by keydown Return", 5000);
   const afterKeydown = await kb.fieldState();
   ok("Enter on phones, set to send at run time: enterkeyhint is \"send\", Return sends (beforeinput and keydown), an empty box stays empty, the keyboard stays",
     toastSend && sendField.ta?.enterHint === "send" &&
@@ -90,21 +90,21 @@ export async function kb() {
     `hint=${sendField.ta?.enterHint}, empty=${emptyPrevented}/${JSON.stringify(emptyValue)}, beforeinput=${sendPrevented}/${sentByBeforeInput}, keydown=${keydownPrevented}/${sentByKeydown}, active=${afterKeydown.activeId}`);
 
   // A latched Alt goes with the Return: a line break, nothing sent.
-  await kb.cmd("Input.insertText", { text: "d5-line1" });
-  await kb.waitText("d5-line1", 5000);
+  await kb.cmd("Input.insertText", { text: "ret-line1" });
+  await kb.waitText("ret-line1", 5000);
   await kb.pressBar("alt", 64);
   await sleep(80);
   const altLatched = await kb.keybarState();
   const altPrevented = await lineBreak();
   await sleep(120);
   const altSpent = await kb.keybarState();
-  await kb.cmd("Input.insertText", { text: "d5-line2" });
-  await kb.waitText("d5-line2", 5000);
+  await kb.cmd("Input.insertText", { text: "ret-line2" });
+  await kb.waitText("ret-line2", 5000);
   const twoLines = await kb.fieldState();
-  const notSent = !(await kb.text()).split("3 Message")[0].includes("d5-line1");
+  const notSent = !(await kb.text()).split("3 Message")[0].includes("ret-line1");
   ok("Enter on phones: the key bar's Alt before Return gives a line break while the setting sends",
     altLatched.alt?.state === "latched" && altPrevented === true && altSpent.alt?.state === "off" &&
-    twoLines.ta?.value === "d5-line1\nd5-line2" && notSent && twoLines.activeId === "field-text",
+    twoLines.ta?.value === "ret-line1\nret-line2" && notSent && twoLines.activeId === "field-text",
     `alt=${altLatched.alt?.state}->${altSpent.alt?.state}, prevented=${altPrevented}, value=${JSON.stringify(twoLines.ta?.value)}, notSent=${notSent}`);
   await clearField();
 

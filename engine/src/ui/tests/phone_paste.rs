@@ -7,7 +7,7 @@
 use super::*;
 
 #[test]
-fn phone_round3_clipboard_guard_anchored_menu_and_paste_nits() {
+fn phone_clipboard_guard_anchored_menu_and_paste() {
     use crate::input::{MouseButton, MouseEvent, MouseEventKind, ShellCommand};
     use crate::modal::{LoginForm, Modal, RecoveryForm};
     use crate::ui::hit::HitId;
@@ -195,7 +195,7 @@ fn phone_round3_clipboard_guard_anchored_menu_and_paste_nits() {
 }
 
 #[test]
-fn phone_round4_dimmed_paste_placeholders_paste_queue_and_dynamic_popups() {
+fn phone_dimmed_paste_placeholders_paste_queue_and_dynamic_popups() {
     use std::sync::Arc;
 
     use crate::files::{Picked, Source};
@@ -452,7 +452,7 @@ fn phone_round4_dimmed_paste_placeholders_paste_queue_and_dynamic_popups() {
 }
 
 #[test]
-fn phone_round5_paste_request_ids_short_login_and_popup_nits() {
+fn phone_paste_request_ids_short_login_and_popups() {
     use crate::input::ShellCommand;
     use crate::manage::{NewPopup, Stage};
     use crate::matrix::{MatrixEvent, ReauthKind, ReauthTarget, UserMatch};

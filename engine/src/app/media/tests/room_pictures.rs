@@ -321,6 +321,6 @@ fn avatar_downscale_overflow_retries_at_app_level_after_backoff() {
     assert_eq!(
         avatar_fetches(&mut commands),
         vec![url.to_owned()],
-        "R3-2: overflow/timeout avatar must be fetched again after backoff"
+        "an overflow/timeout avatar must be fetched again after backoff"
     );
 }

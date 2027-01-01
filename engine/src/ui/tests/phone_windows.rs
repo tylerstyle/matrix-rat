@@ -225,7 +225,7 @@ fn phone_narrow_popups_failed_send_toast_and_room_info_snapshots() {
 }
 
 #[test]
-fn phone_round2_short_popups_keybar_paste_toast_popup_and_room_info_scroll() {
+fn phone_short_popups_keybar_paste_toast_popup_and_room_info_scroll() {
     use super::HitId;
     use crate::devices::{ImportForm, KeysPopup, KeysStage, SessionStage, SessionsPopup, SignOut};
     use crate::input::{
@@ -521,7 +521,7 @@ fn phone_round2_short_popups_keybar_paste_toast_popup_and_room_info_scroll() {
 }
 
 #[test]
-fn phone_round5_choice_wrapping_and_toast_lifetimes() {
+fn phone_choice_wrapping_and_toast_lifetimes() {
     use std::path::PathBuf;
     use std::time::Duration;
 

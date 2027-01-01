@@ -125,7 +125,7 @@ fn the_help_pages_by_what_is_in_sight_and_its_title_says_where_it_is() {
 }
 
 #[test]
-fn phone_round5_review_help_keybar_and_short_new_chooser() {
+fn phone_help_keybar_and_short_new_chooser() {
     use crate::manage::{NewPopup, Stage};
     use crate::modal::Modal;
 

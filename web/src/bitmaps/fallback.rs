@@ -221,7 +221,7 @@ mod tests {
         assert!(second.as_mut().poll(&mut cx).is_pending());
         assert!(
             !second_deadline_started.get(),
-            "R3-5: fallback deadline must not start before FallbackAcquire succeeds"
+            "the fallback deadline must not start before FallbackAcquire succeeds"
         );
 
         // 2. Deadline fires -> first returns Err("took too long to load") and releases gate!
@@ -230,7 +230,7 @@ mod tests {
             first.as_mut().poll(&mut cx),
             Poll::Ready(Err("took too long to load"))
         ));
-        assert!(!gate.busy.get(), "L1: timed-out fallback must release gate");
+        assert!(!gate.busy.get(), "a timed-out fallback must release gate");
 
         // 3. Second acquires gate immediately, starts its deadline, and succeeds.
         match second.as_mut().poll(&mut cx) {
@@ -264,7 +264,7 @@ mod tests {
         ));
         assert!(
             !work_started.get(),
-            "R3-5: expired deadline must never invoke make_work"
+            "an expired deadline must never invoke make_work"
         );
         assert!(!gate.busy.get());
 

@@ -1751,7 +1751,10 @@ mod tests {
             .iter()
             .position(|r| *r == OsRequest::UnlockVideo)
             .expect("UnlockVideo emitted");
-        assert!(stop_rec_pos < unlock_pos, "M1 ordering: {reqs:?}");
+        assert!(
+            stop_rec_pos < unlock_pos,
+            "must stop before UnlockVideo: {reqs:?}"
+        );
 
         // Deliver finished voice draft while video overlay is still open.
         let mut ogg = b"OggS".to_vec();
@@ -1809,7 +1812,10 @@ mod tests {
             .iter()
             .position(|r| *r == OsRequest::UnlockVideo)
             .expect("UnlockVideo emitted");
-        assert!(stop_audio_pos < unlock_pos2, "M1 ordering: {reqs:?}");
+        assert!(
+            stop_audio_pos < unlock_pos2,
+            "must stop before UnlockVideo: {reqs:?}"
+        );
 
         // 4. Direct Action::RecordVoice while a video overlay is open (e.g. phone key
         //    bar Rec tap) does NOT kill the video or start recording behind it; closing
@@ -1856,7 +1862,10 @@ mod tests {
             .iter()
             .position(|r| *r == OsRequest::UnlockVideo)
             .expect("UnlockVideo emitted");
-        assert!(stop_rec2_pos < unlock_gal_pos, "M1 ordering: {reqs:?}");
+        assert!(
+            stop_rec2_pos < unlock_gal_pos,
+            "must stop before UnlockVideo: {reqs:?}"
+        );
 
         // Finish the stopped recording so `audio.take` clears before starting draft playback.
         app.on_recording(RecordUpdate {

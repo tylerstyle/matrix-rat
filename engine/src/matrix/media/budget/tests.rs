@@ -597,7 +597,7 @@ async fn picture_budget_wait_is_outside_deadline_and_multi_step_shares_one_deadl
     });
     let start = tokio::time::Instant::now();
     media.fetch(
-        "m1-fast".to_owned(),
+        "fast".to_owned(),
         MediaRef {
             full: MediaSource::Plain(mxc_uri!("mxc://example.org/fast").to_owned()),
             thumbnail: None,
@@ -613,10 +613,10 @@ async fn picture_budget_wait_is_outside_deadline_and_multi_step_shares_one_deadl
             full: true,
             result,
         } => {
-            assert_eq!(key, "m1-fast");
+            assert_eq!(key, "fast");
             assert!(
                 result.is_ok(),
-                "M-1 violated: budget wait tripped timeout: {:?}",
+                "the wait for the budget ran into the timeout: {:?}",
                 result.err()
             );
         }
@@ -662,7 +662,7 @@ async fn picture_budget_wait_is_outside_deadline_and_multi_step_shares_one_deadl
     let long_exclusive = budget.acquire(250_000_000).await.unwrap();
     let busy_start = tokio::time::Instant::now();
     media.fetch(
-        "r3-1-busy".to_owned(),
+        "busy".to_owned(),
         MediaRef {
             full: MediaSource::Plain(mxc_uri!("mxc://example.org/fast").to_owned()),
             thumbnail: None,
@@ -682,7 +682,7 @@ async fn picture_budget_wait_is_outside_deadline_and_multi_step_shares_one_deadl
             full: true,
             result,
         } => {
-            assert_eq!(key, "r3-1-busy");
+            assert_eq!(key, "busy");
             assert_eq!(result.err().as_deref(), Some(BUSY_DOWNLOAD));
         }
         other => panic!("unexpected busy event: {other:?}"),
@@ -700,7 +700,7 @@ async fn picture_budget_wait_is_outside_deadline_and_multi_step_shares_one_deadl
 
     // Once the budget is free again, the same picture key can be retried and succeeds.
     media.fetch(
-        "r3-1-busy".to_owned(),
+        "busy".to_owned(),
         MediaRef {
             full: MediaSource::Plain(mxc_uri!("mxc://example.org/fast").to_owned()),
             thumbnail: None,
@@ -716,7 +716,7 @@ async fn picture_budget_wait_is_outside_deadline_and_multi_step_shares_one_deadl
             full: true,
             result,
         } => {
-            assert_eq!(key, "r3-1-busy");
+            assert_eq!(key, "busy");
             assert!(result.is_ok(), "retry after budget release must succeed");
         }
         other => panic!("unexpected retry event: {other:?}"),

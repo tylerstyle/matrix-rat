@@ -171,7 +171,7 @@ mod tests {
         assert_eq!(err, Err("could not be loaded"));
         assert!(
             resize_supported,
-            "M1: single decode error must NOT flip resize_supported to false"
+            "a single decode error must NOT flip resize_supported to false"
         );
 
         // Normal honoured resize -> returns Ok, keeps resize_supported == true.
