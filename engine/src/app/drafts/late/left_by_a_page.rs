@@ -365,13 +365,17 @@ fn the_terminal_app_leaves_nothing_that_way() {
     assert!(run.app.offline_drafts.file_waits.is_empty());
 }
 
+/// A draft that the worker is to store: its text, whether it goes below the one that is there, and its
+/// number.
+type Saved = (String, bool, u64);
+
 /// A page that goes again and again, and a worker that is done or not, by the dice. The user never
 /// loses a word, sees none twice, and none that was deleted comes back. (For those twice see [`Pages::unsure`].)
 struct Pages {
     dice: super::super::orders::Dice,
     run: Run,
     found: Option<String>,
-    queue: VecDeque<(Scope, Option<(String, bool, u64)>)>,
+    queue: VecDeque<(Scope, Option<Saved>)>,
     events: VecDeque<MatrixEvent>,
     /// The conversations whose stored draft this page was told, or has written over.
     told: HashSet<Scope>,
