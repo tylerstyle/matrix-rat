@@ -177,6 +177,58 @@ export async function plain() {
   await page.eval("(() => { localStorage.removeItem('mr.session'); return true; })()");
   after = await page.eval(KEPT);
   ok("nothing of a login that is not kept stays in the page", !after.record && !after.passphrase && !after.pending);
+  await registers(page);
+}
+
+// What the login screen says where the account service does not register this page (all of it
+// faked): refused it has only where it says so, and not while it has a problem of its own.
+async function registers(page) {
+  const [homeserver, service] = ["https://matrix.example.org", "https://account.example.org"];
+  const metadata = {
+    issuer: `${service}/`, authorization_endpoint: `${service}/authorize`, token_endpoint: `${service}/token`,
+    registration_endpoint: `${service}/register`, revocation_endpoint: `${service}/revoke`,
+    response_types_supported: ["code"], response_modes_supported: ["query", "fragment"],
+    grant_types_supported: ["authorization_code", "refresh_token"], code_challenge_methods_supported: ["S256"],
+  };
+  const versions = { versions: ["v1.15"], unstable_features: { "org.matrix.simplified_msc3575": true } };
+  for (const [what, status, body, said] of [
+    ["is down", 503, "<html>Service Unavailable</html>", "Could not log in: the server's answer could not be read."],
+    ["has a problem", 500, '{"error":"server_error"}', "Could not log in: the server has a problem; try again later."],
+    ["says no", 400, '{"error":"invalid_client_metadata"}', "The account service refused to register this page."],
+  ]) {
+    const script = await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+      const origFetch = window.fetch;
+      window.__asked = 0;
+      window.fetch = async function (input, init) {
+        const url = typeof input === 'string' ? input : (input && input.url) || '';
+        const at = [${JSON.stringify(homeserver)}, ${JSON.stringify(service)}].find((it) => url.startsWith(it));
+        if (!at) return origFetch(input, init);
+        const path = url.slice(at.length);
+        let [status, body] = [404, '{"errcode":"M_NOT_FOUND","error":"faked"}'];
+        if (path === '/_matrix/client/versions') [status, body] = [200, ${JSON.stringify(JSON.stringify(versions))}];
+        if (path.endsWith('/auth_metadata')) [status, body] = [200, ${JSON.stringify(JSON.stringify(metadata))}];
+        if (path === '/register') {
+          window.__asked += 1;
+          [status, body] = [${status}, ${JSON.stringify(body)}];
+        }
+        const answer = new Response(body, { status, headers: { 'Content-Type': 'application/json' } });
+        Object.defineProperty(answer, 'url', { value: url });
+        return answer;
+      }; })()` });
+    await page.eval("(() => { localStorage.removeItem('mr.oauth.clients'); return true; })()");
+    await page.navigate(pageUrl);
+    await page.waitText("Log in to Matrix");
+    await page.clearField();
+    await page.type(homeserver);
+    const button = await page.find("Log in with browser");
+    if (button) await page.click(button[0], button[1]);
+    const there = await page.waitFor((text) => timesSaid(text, said) > 0, JSON.stringify(said), 15000);
+    const asked = await page.eval("window.__asked");
+    await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: script.identifier });
+    ok(`an account service that ${what} (${status}) is said to have refused the page only if it did`,
+      there && asked === 1, JSON.stringify({ button: button !== null, asked }));
+  }
+  await page.screenshot("1-not-registered.png");
 }
 
 // --- The test build's leftovers: offline / refused / corrupt -------------------------
