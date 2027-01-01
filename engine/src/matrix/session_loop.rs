@@ -245,15 +245,8 @@ impl Worker {
         let mut waited = None;
         if self.options.take_waited {
             let taken = Box::pin(waited::take(client, &self.paths, &user_id, &fenced)).await;
-            if taken
-                .came_back
-                .as_ref()
-                .is_none_or(|places| !places.is_empty())
-            {
-                self.emit(MatrixEvent::DraftsCameBack {
-                    places: taken.came_back,
-                    note: taken.note,
-                });
+            for waited::CameBack { places, note } in taken.came_back {
+                self.emit(MatrixEvent::DraftsCameBack { places, note });
             }
             waited = taken.untold;
         }

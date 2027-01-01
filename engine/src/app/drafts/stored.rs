@@ -112,7 +112,8 @@ impl App {
     /// has there any more: it tells again, and until then whatever is written goes below it.
     /// (None: nobody knows where, so it is as with a new store.) By a `note` that the app has
     /// heard, a worker that began anew only says the same once more. The store has got nothing
-    /// since: were it told anew, a draft that the user has just sent or deleted would be back.
+    /// since: were it told anew, a draft that the user has just sent or deleted would be back, and
+    /// one they have written on would be there twice.
     ///
     /// [`MatrixEvent::DraftsCameBack`]: crate::matrix::MatrixEvent::DraftsCameBack
     pub(in crate::app) fn on_drafts_came_back(
@@ -125,7 +126,8 @@ impl App {
             self.offline_drafts.drafts_came_back_somewhere();
             return;
         };
-        if std::mem::replace(&mut self.offline_drafts.note_heard, note) == note && note.is_some() {
+        // (What no note names is news, and that of an older one stays heard.)
+        if note.is_some() && std::mem::replace(&mut self.offline_drafts.note_heard, note) == note {
             return;
         }
         for scope in &places {

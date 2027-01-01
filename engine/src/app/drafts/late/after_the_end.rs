@@ -524,6 +524,53 @@ fn a_draft_that_was_deleted_after_it_came_back_is_not_told_anew() {
     }
 }
 
+/// Each time the store has got drafts it says so by itself. So what the user has heard of already
+/// is no news because of something that came back elsewhere, be it that no note names that: what
+/// they have written on there since is there once.
+#[test]
+fn what_came_back_elsewhere_makes_no_news_of_what_was_heard() {
+    let (here, elsewhere): (&[&str], &[&str]) = (&["!a:x"], &["!b:x"]);
+    let both: &[&str] = &["!a:x", "!b:x"];
+    // What two more starts of the worker say, if the store could note it, and if not.
+    for starts in [
+        [
+            &[(here, Some(1)), (elsewhere, Some(2))][..],
+            &[(both, Some(2))],
+        ],
+        [
+            &[(here, Some(1)), (elsewhere, None)],
+            &[(here, Some(1)), (elsewhere, None)],
+        ],
+    ] {
+        let came = |run: &mut Run, rooms: &[&str], note| {
+            let places = rooms.iter().map(|room| ((*room).to_owned(), None));
+            run.app.on_matrix(MatrixEvent::DraftsCameBack {
+                places: Some(places.collect()),
+                note,
+            });
+        };
+        let mut run = Run::new(false);
+        run.crash();
+        came(&mut run, here, Some(1));
+        run.worker_is_back();
+        run.answer();
+        run.type_text(", longer");
+        run.pause();
+        for says in starts {
+            run.crash();
+            run.type_text("!");
+            for (rooms, note) in says {
+                came(&mut run, rooms, *note);
+            }
+            run.worker_is_back();
+            run.answer();
+            run.pause();
+        }
+        let now = format!("{OLD}, longer!!");
+        assert_eq!((run.composer(), run.held()), (&*now, &*now), "{starts:?}");
+    }
+}
+
 /// The store has kept that a draft was deleted. That is not in the file's own text, and nothing is
 /// taken away from it, be it only the empty lines at its end.
 #[test]

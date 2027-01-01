@@ -145,8 +145,9 @@ impl World {
     pub(super) fn beside_what_came_back(&mut self, scope: &Scope, gone: &[String]) {
         let app = &self.app;
         let unheard = self.events.iter().any(|event| {
-            matches!(event, MatrixEvent::DraftsCameBack { places, .. }
-                if places.as_ref().is_none_or(|places| places.contains(scope)))
+            matches!(event, MatrixEvent::DraftsCameBack { places, note }
+                if self.is_news(*note)
+                    && places.as_ref().is_none_or(|places| places.contains(scope)))
         });
         let untold = app.offline_drafts.is_new(scope) && !app.drafts.told.contains(scope);
         if self.waiting.is_none() || !(unheard || untold) {

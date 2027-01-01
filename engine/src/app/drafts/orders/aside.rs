@@ -9,7 +9,7 @@ use futures::FutureExt as _;
 
 use super::{Dice, Fate, World, listing, words_of};
 use crate::app::drafts::{PendingDraftsLoad, Scope};
-use crate::matrix::waited::{Found, Look, Note, Place, Stores, bring_back};
+use crate::matrix::waited::{CameBack, Found, Look, Note, Place, Stores, bring_back};
 use crate::matrix::{MatrixEvent, below_stored};
 
 /// The store of a session that has ended for good, set aside at the next login.
@@ -258,25 +258,32 @@ impl World {
         };
         let taken = bring_back(&shelf).now_or_never();
         let taken = taken.expect("nothing here waits");
-        let (came_back, note) = (taken.came_back, taken.note);
         let (unreadable, found) = (shelf.unreadable.take(), shelf.found.take());
         self.waiting = Some(dice);
-        // (None: it cannot say where.)
-        let places = came_back.clone().unwrap_or_else(|| Self::scopes().into());
-        if !places.is_empty() {
-            self.come_above_what_is_kept(&places);
-            self.events.push_back(MatrixEvent::DraftsCameBack {
-                places: came_back.clone(),
-                note,
-            });
+        let mut said = Vec::new();
+        for CameBack { places, note } in taken.came_back {
+            said.push(places.clone());
+            // (None: it cannot say where.)
+            let anywhere = || Self::scopes().into();
+            if self.is_news(note) {
+                self.come_above_what_is_kept(&places.clone().unwrap_or_else(anywhere));
+            }
+            self.events
+                .push_back(MatrixEvent::DraftsCameBack { places, note });
         }
         self.come_again(&unreadable, &found);
         let left: Vec<_> = self.left_aside().map(|aside| &aside.name).collect();
         let said = format!(
-            "  drafts came back: {came_back:?}, taken {:?}, left {left:?}, the store {:?}",
+            "  drafts came back: {said:?}, taken {:?}, left {left:?}, the store {:?}",
             self.note.taken, self.store
         );
         self.steps.push(said);
+    }
+
+    /// Whether a start says by `note` what the app has not heard: else all it knows of the drafts
+    /// there holds on.
+    pub(super) fn is_news(&self, note: Option<u64>) -> bool {
+        note.is_none() || note != self.app.offline_drafts.note_heard
     }
 
     /// The notice of what waited is on the screen, some time after the app has its rooms, and no

@@ -233,7 +233,8 @@ pub(crate) struct Note {
     /// Of these stores, though they are among `taken`, the rooms after that one could not be
     /// asked in time whether they have a draft ([`list::Ask::After`]): they get no mark yet.
     pub(crate) rest: BTreeMap<String, String>,
-    /// Another one whenever something was written here from an older store ([`by_chance`]).
+    /// Another one whenever something came here from an older store ([`by_chance`]), and only then:
+    /// where a look into the rest of one has found nothing, what the app has heard is no news.
     pub(crate) number: u64,
 }
 
@@ -359,13 +360,21 @@ pub(crate) enum Look {
     TookTooLong,
 }
 
-/// What the start of a session has brought back.
-pub(crate) struct Taken {
-    /// Where the store has drafts that nobody knows of ([`MatrixEvent::DraftsCameBack`]). None
-    /// if that cannot be told: there may be some anywhere.
-    pub(crate) came_back: Option<Vec<Place>>,
+/// Where the store of a session has drafts that nobody knows of
+/// ([`MatrixEvent::DraftsCameBack`]).
+pub(crate) struct CameBack {
+    /// None if that cannot be told: there may be some anywhere.
+    pub(crate) places: Option<Vec<Place>>,
     /// [`Note::number`] of the note that names all of these, if one does.
     pub(crate) note: Option<u64>,
+}
+
+/// What the start of a session has brought back.
+pub(crate) struct Taken {
+    /// What the note had of it already, if anything, and then what came from each old store now:
+    /// each by itself, so that the app, which may have heard of the one, takes only the other
+    /// for news.
+    pub(crate) came_back: Vec<CameBack>,
     /// What the user is to be told ([`tell`]).
     pub(crate) untold: Option<Untold>,
 }
@@ -397,15 +406,26 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
         // Without it nobody knows what was taken already, nor whether anybody saw it.
         Err(err) => {
             tracing::warn!(why = %logsafe::kind_any(&err), "could not read the note of what waited");
-            return Taken {
-                came_back: None,
+            let anywhere = CameBack {
+                places: None,
                 note: None,
+            };
+            return Taken {
+                came_back: vec![anywhere],
                 untold: None,
             };
         }
     };
     let mut came_back = Vec::new();
-    let mut noted = true;
+    // (An earlier start has put them there. It may have ended before anybody saw them.)
+    if let Some(untold) = &note.untold {
+        let texts = untold.texts.iter().map(|(place, _)| place);
+        let places = texts.chain(&untold.drafts).cloned().collect();
+        came_back.push(CameBack {
+            places: Some(places),
+            note: Some(note.number),
+        });
+    }
     // From the newest to the oldest, each above what is there: so the texts stand in the order
     // they were written, and what the user has begun since stands below them.
     for aside in stores.asides().await.into_iter().rev() {
@@ -423,23 +443,30 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
             };
             // Until the note is written the store counts as not looked into: the next start
             // does all of it again.
-            noted = false;
-            let next = match put_all(stores, &note, name, found, &mut came_back).await {
-                Ok(next) => next,
+            let mut places = Vec::new();
+            let next = put_all(stores, &note, name, found, &mut places).await;
+            let noted = match next {
+                Ok(next) if !stores.fenced() => match stores.write_note(&next).await {
+                    Ok(()) => Some(next),
+                    Err(err) => {
+                        tracing::warn!(why = %logsafe::kind_any(&err), "could not note what waited");
+                        None
+                    }
+                },
+                Ok(_) => None,
                 Err(err) => {
                     tracing::warn!(why = %logsafe::kind_any(&err), "could not store what waited as drafts");
-                    break;
+                    None
                 }
             };
-            if stores.fenced() {
+            came_back.push(CameBack {
+                places: Some(places),
+                note: noted.as_ref().map(|note| note.number),
+            });
+            let Some(next) = noted else {
                 break;
-            }
-            if let Err(err) = stores.write_note(&next).await {
-                tracing::warn!(why = %logsafe::kind_any(&err), "could not note what waited");
-                break;
-            }
+            };
             note = next;
-            noted = true;
         }
         if stores.fenced() {
             break;
@@ -448,27 +475,22 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
             stores.mark(&aside).await;
         }
     }
-    let number = noted.then_some(note.number);
     let untold = note
         .untold
         .filter(|untold| !untold.is_empty() && !stores.fenced());
-    // (Also where an earlier start has put them there, and ended before anybody saw them.)
-    let earlier = untold.iter().flat_map(|untold| {
-        let texts = untold.texts.iter().map(|(place, _)| place);
-        texts.chain(&untold.drafts)
-    });
-    came_back.extend(earlier.cloned());
-    came_back.sort_unstable();
-    came_back.dedup();
-    Taken {
-        came_back: Some(came_back),
-        note: number,
-        untold,
+    for it in &mut came_back {
+        if let Some(places) = &mut it.places {
+            places.sort_unstable();
+            places.dedup();
+        }
     }
+    came_back.retain(|it| it.places.as_ref().is_none_or(|places| !places.is_empty()));
+    Taken { came_back, untold }
 }
 
 /// Puts what `found` has into the session's store, each text above what is there. The note as
-/// it is to be then; into `came_back` goes where one is written.
+/// it is to be then; into `came_back` goes where one is written, or was by a start that could not
+/// note it.
 async fn put_all(
     stores: &impl Stores,
     note: &Note,
@@ -519,6 +541,11 @@ async fn put_all(
         return Err(anyhow!("another page has the session"));
     }
     let places: Vec<&Place> = writes.iter().map(|(place, ..)| place).collect();
+    let there_already = writes.iter().filter(|(_, whole, there)| whole == there);
+    came_back.extend(there_already.map(|(place, ..)| place.clone()));
+    if !places.is_empty() {
+        next.number = by_chance();
+    }
     stores.list(&places).await?;
     for (place, whole, there) in writes {
         if whole != there {
@@ -532,7 +559,6 @@ async fn put_all(
     if !untold.is_empty() {
         next.untold.get_or_insert_default().add(untold);
     }
-    next.number = by_chance();
     Ok(next)
 }
 
