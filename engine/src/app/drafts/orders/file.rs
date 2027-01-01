@@ -149,7 +149,7 @@ impl World {
                 if self.is_news(*note)
                     && places.as_ref().is_none_or(|places| places.contains(scope)))
         });
-        let untold = app.offline_drafts.is_new(scope) && !app.drafts.told.contains(scope);
+        let untold = app.offline_drafts.may_have_its_own(scope) && !app.drafts.told.contains(scope);
         if self.waiting.is_none() || !(unheard || untold) {
             return;
         }
