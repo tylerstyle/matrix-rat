@@ -32,9 +32,9 @@ pub(super) fn sync_why(err: &matrix_sdk_ui::sync_service::Error) -> crate::logsa
 /// Whether the sync failed in the event cache. matrix-sdk 0.21.0 puts a room's new events
 /// into its chain in memory before it stores them (`handle_sync` in its room event cache's
 /// state) and keeps them there when the store fails; every later sync of that room then fails
-/// against the store ("item not found"), until the event cache starts anew. On an iPhone a
-/// reload of the page did that (2026-12-03, agy's Task 211: one aborted IndexedDB
-/// transaction was enough).
+/// against the store ("item not found"), until the event cache starts anew. On an iPhone,
+/// where one aborted IndexedDB transaction was enough for it, a reload of the page did
+/// that.
 pub(super) fn event_cache_failed(err: &matrix_sdk_ui::sync_service::Error) -> bool {
     use matrix_sdk_ui::sync_service::Error;
     use matrix_sdk_ui::{encryption_sync_service, room_list_service};
