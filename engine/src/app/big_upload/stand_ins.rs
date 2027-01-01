@@ -1,12 +1,12 @@
 //! What the conversation shows of files that are not there yet: a line for each at its end, with how far
 //! it is. And the bar in the status line.
 
-use super::{BigUpload, Phase};
+use super::{BigUpload, BigUploads, Phase};
 use crate::app::App;
 use crate::app::unsure::MAYBE_SENT;
 use crate::format::Outgoing;
 use crate::images::human_size;
-use crate::model::{LocalUpload, Message, SendState};
+use crate::model::{LocalUpload, Message, SendState, time_and_day};
 
 /// What a failure adds: how to try again, and what a reload does.
 const AGAIN: &str = "try again while this page is open; after a reload, attach the file again";
@@ -59,6 +59,26 @@ impl BigUpload {
                 unsure: self.phase == Phase::Unsure,
             }),
             ..Message::default()
+        }
+    }
+}
+
+impl BigUploads {
+    /// Writes the times of the stand-ins again: the user's time zone is another one.
+    pub(in crate::app) fn tell_times(&mut self, now: &jiff::ZonedDateTime) {
+        let large = (self.list.iter_mut())
+            .map(|upload| (upload.sent_at, &mut upload.time, &mut upload.date));
+        let small =
+            (self.deferred.iter_mut()).map(|send| (send.sent_at, &mut send.time, &mut send.date));
+        for (sent_at, time, date) in large.chain(small) {
+            if let Some(when) = sent_at.and_then(time_and_day) {
+                (*time, *date) = when;
+            }
+        }
+        for read in &mut self.read_now {
+            for file in &mut read.files {
+                file.message.tell_times(now);
+            }
         }
     }
 }

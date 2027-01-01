@@ -100,6 +100,11 @@ impl ThreadView {
     pub(super) fn room_messages(&self) -> &[Message] {
         &self.room_messages
     }
+
+    /// The messages it has besides those on the screen: the room's, and its first one.
+    pub(super) fn put_by(&mut self) -> impl Iterator<Item = &mut Message> {
+        (self.room_messages.iter_mut()).chain(std::iter::once(&mut self.root_message))
+    }
 }
 
 /// Hand-written: the thread's id, the room's draft and its put-aside messages stay

@@ -73,6 +73,7 @@ pub(super) const NEVER_FILLED: &[(&str, &[&str])] = &[
             "push.wanted",
             "quick_reactions_config",
             "theme_names",
+            "time_zone",
             "truecolor",
             "update_banner",
             "video.browser",

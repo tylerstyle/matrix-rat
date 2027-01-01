@@ -23,6 +23,7 @@ use super::words::{sanitize_query, window_snippet};
 use crate::matrix::left::LeftRooms;
 use crate::matrix::safety::{IgnoredSet, is_ignored_in};
 use crate::matrix::{MatrixEvent, convert};
+use crate::time::Zone;
 
 #[cfg(any(not(target_family = "wasm"), test))]
 const SEARCH_BATCH_SIZE: usize = 16;
@@ -191,7 +192,7 @@ async fn resolve_hit(
     let sender = cached_sender_name(&room, &sender_id, sender_names).await;
     let date = event
         .timestamp()
-        .and_then(convert::local_time)
+        .and_then(|at| Zone::Local.at_millis(u64::from(at.get())))
         .map(|when| convert::day_label(&when, now))
         .unwrap_or_default();
 

@@ -27,7 +27,7 @@ use jiff::ZonedDateTime;
 use matrix_sdk::ruma::events::StateEventContentChange;
 use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::message::MessageType;
-use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedUserId, UserId};
+use matrix_sdk::ruma::{OwnedUserId, UserId};
 use matrix_sdk_base::crypto::types::events::UtdCause;
 use matrix_sdk_ui::timeline::{
     EventSendState, EventTimelineItem, MsgLikeKind, Profile, TimelineDetails, TimelineEventItemId,
@@ -37,7 +37,6 @@ use says::continues_older;
 
 use crate::model::{ItemRef, Message, MsgKind, SendState, Shield, UtdWhy, disambiguated};
 use crate::text::sanitize_line;
-use crate::time::Zone;
 
 pub(super) use deleted::{Because, Deleter, deleter, is_gone, redacted_because};
 pub(super) use media::location_label;
@@ -175,10 +174,6 @@ pub(super) fn shown_name(profile: &TimelineDetails<Profile>, user: &UserId) -> S
     } else {
         name
     }
-}
-
-pub(super) fn local_time(timestamp: MilliSecondsSinceUnixEpoch) -> Option<ZonedDateTime> {
-    Zone::Local.at_millis(u64::from(timestamp.get()))
 }
 
 /// "Today", "Yesterday", or a date.

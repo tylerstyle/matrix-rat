@@ -800,6 +800,7 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
         name,
         id,
         ambiguous,
+        at: _, // (The rows have it in words.)
         time,
     } in readers
     {

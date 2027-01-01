@@ -21,6 +21,7 @@ impl App {
             self.clock_tick(Instant::now(), crate::time::SystemTime::now());
         }
         self.date_tick();
+        self.time_zone_tick();
         self.tick_fs_queries();
         self.files_out_tick();
         self.older_retry_tick(crate::time::Instant::now());

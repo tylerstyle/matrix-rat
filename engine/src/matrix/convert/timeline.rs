@@ -13,7 +13,7 @@ use matrix_sdk_ui::timeline::{TimelineItem, VirtualTimelineItem};
 
 use super::event_message;
 use crate::model::{Message, MsgKind};
-use crate::time::Zone;
+use crate::time::{Offsets, Zone};
 
 /// The messages of `items`, every one made afresh: what [`Reuse::convert`] gives too,
 /// which the worker uses. For tests and measurements.
@@ -78,7 +78,7 @@ fn read_marker(item: &TimelineItem, last: bool) -> Option<Message> {
 ///   so that no other item can be put at that address while it is kept: the same
 ///   address is the same item, unchanged.
 /// - whose account it is, whom the user ignores (hidden senders, reaction counts,
-///   votes, quoted replies), and today's date and the local time's offset ("Today",
+///   votes, quoted replies), and today's date and the user's time zone ("Today",
 ///   "Yesterday", the time). These are the same for every message; when one of them
 ///   changes, everything is made again.
 /// - for a virtual item, whether it is the last one. Virtual items are not kept: a
@@ -116,8 +116,7 @@ struct With {
     own: OwnedUserId,
     ignored: HashSet<OwnedUserId>,
     day: jiff::civil::Date,
-    /// Seconds east of UTC.
-    offset: i32,
+    zone: Offsets,
 }
 
 impl Reuse {
@@ -145,11 +144,12 @@ impl Reuse {
         ignored: &HashSet<OwnedUserId>,
         now: &ZonedDateTime,
     ) -> Vec<Message> {
+        let zone = Zone::Local.offsets(now);
         let same = self.with.as_ref().is_some_and(|with| {
             *with.own == *own
                 && with.ignored == *ignored
                 && with.day == now.date()
-                && with.offset == now.offset().seconds()
+                && with.zone == zone
         });
         if !same {
             self.made.clear();
@@ -157,7 +157,7 @@ impl Reuse {
                 own: own.to_owned(),
                 ignored: ignored.clone(),
                 day: now.date(),
-                offset: now.offset().seconds(),
+                zone,
             });
         }
         self.pass = self.pass.wrapping_add(1);

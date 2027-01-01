@@ -153,6 +153,7 @@ impl App {
             notification_permission: _,
             today: _,
             date_clock: _,
+            time_zone: _,
             screen: _,
             truecolor: _,
             no_color: _,

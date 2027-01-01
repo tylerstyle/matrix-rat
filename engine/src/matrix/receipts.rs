@@ -15,10 +15,10 @@ use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedUserId, UserId};
 use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::timeline::{EventTimelineItem, TimelineItem, TimelineItemContent};
 
-use super::convert::{Deleter, ambiguous, day_label, deleter, display_name};
+use super::convert::{Deleter, ambiguous, deleter, display_name};
 use crate::model::{DeletedBy, Deletion, Message, ReadBy, Reader, disambiguated};
 use crate::text::{is_blank, sanitize_line, truncate};
-use crate::time::Zone;
+use crate::time::{Offsets, Zone};
 
 /// Names looked up in the member list are remembered up to this many; beyond that
 /// the ones looked up longest ago go first.
@@ -65,6 +65,9 @@ pub struct Names {
     /// Who deleted a message and their name as shown, by message id, from the last pass.
     deleters: HashMap<String, (OwnedUserId, String)>,
     digest: Option<u64>,
+    /// The day and the time zone that the words of the last pass are for ("14:05", and the day
+    /// with it where it is not today).
+    seen_on: Option<(jiff::civil::Date, Offsets)>,
     /// A digest of the timeline's changes of membership and profile at the last pass.
     /// A new one may have changed anyone's name, or who shares it: what was looked
     /// up is looked up again, and those who wrote something are named anew.
@@ -115,6 +118,8 @@ impl Names {
                 })
             })
             .collect();
+        let now = Zone::Local.now();
+        self.see_at(&now);
         if let Some(needed) = self.plan(&picked, room.are_members_synced(), members.finish()) {
             // Whoever wrote something loaded is named by it, the newest first.
             let mut speakers: HashMap<&UserId, (String, bool)> = HashMap::new();
@@ -138,7 +143,7 @@ impl Names {
                 };
                 self.learn(user, name.as_deref(), ambiguous);
             }
-            self.make(&picked, &speakers, &Zone::Local.now());
+            self.make(&picked, &speakers, &now);
         }
         for message in messages {
             message.read_by = self
@@ -156,6 +161,15 @@ impl Names {
             {
                 name.clone_from(shown);
             }
+        }
+    }
+
+    /// It is `now`: what was made on another day, or in another time zone, is made again.
+    fn see_at(&mut self, now: &ZonedDateTime) {
+        let seen_on = Some((now.date(), Zone::Local.offsets(now)));
+        if self.seen_on != seen_on {
+            self.seen_on = seen_on;
+            self.digest = None;
         }
     }
 
@@ -287,15 +301,15 @@ impl Names {
                             (None, Some(known)) => (known.name.clone(), known.ambiguous),
                             (None, None) => (clean_name(None, user), false),
                         };
-                        Reader {
+                        let mut reader = Reader {
                             name,
                             id: Some(user.to_string()),
                             ambiguous,
-                            time: stamp
-                                .and_then(local_time)
-                                .map(|when| time_label(&when, now))
-                                .unwrap_or_default(),
-                        }
+                            at: stamp.map(|at| u64::from(at.get())),
+                            time: String::new(),
+                        };
+                        reader.tell_time(now);
+                        reader
                     })
                     .collect();
                 let read_by = ReadBy {
@@ -346,22 +360,8 @@ fn clean_name(name: Option<&str>, user: &UserId) -> String {
     truncate(&name, NAME_WIDTH)
 }
 
-fn local_time(timestamp: MilliSecondsSinceUnixEpoch) -> Option<ZonedDateTime> {
-    Zone::Local.at_millis(u64::from(timestamp.get()))
-}
-
-/// "14:05" today, otherwise with the day.
-fn time_label(when: &ZonedDateTime, now: &ZonedDateTime) -> String {
-    let time = when.strftime("%H:%M");
-    match day_label(when, now).as_str() {
-        "Today" => time.to_string(),
-        day => format!("{day} {time}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use jiff::SignedDuration;
     use matrix_sdk::ruma::{UInt, user_id};
 
     use super::*;
@@ -516,6 +516,29 @@ mod tests {
         // Nobody reads anything any more.
         assert_eq!(pass(&mut names, &[], &speakers, &members, true), Some(0));
         assert!(names.made.is_empty());
+    }
+
+    /// The words say when somebody read it on the day and in the time zone they were made in.
+    #[test]
+    fn when_somebody_read_it_is_told_anew_in_another_time_zone_and_on_another_day() {
+        let zone = crate::time::given::GivenZone::hours_east(1);
+        let clock = crate::time::given::GivenClock::start();
+        let bob = user_id!("@bob:example.org");
+        let read_at = Zone::Local.now().timestamp().as_millisecond();
+        let mut item = picked("m1", &[bob]);
+        item.readers[0].1 = UInt::new(read_at as u64).map(MilliSecondsSinceUnixEpoch);
+        let (items, mut names) = ([item], Names::default());
+        let mut told = || {
+            names.see_at(&Zone::Local.now());
+            let again = pass(&mut names, &items, &HashMap::new(), &HashMap::new(), true);
+            (again, names.made["m1"].readers[0].time.clone())
+        };
+        assert_eq!(told(), (Some(1), "13:00".to_owned()));
+        assert_eq!(told(), (None, "13:00".to_owned()));
+        zone.goes(9);
+        assert_eq!(told(), (Some(0), "21:00".to_owned()));
+        clock.pass(std::time::Duration::from_secs(24 * 3600));
+        assert_eq!(told(), (Some(0), "Yesterday 21:00".to_owned()));
     }
 
     /// Two readers of the same name (here without display names, as the SDK counts
@@ -702,17 +725,6 @@ mod tests {
             Some(0)
         );
         assert_eq!(names.deleters["m2"].1, "carol (@carol:example.org)");
-    }
-
-    #[test]
-    fn times_name_the_day_unless_it_is_today() {
-        let now = Zone::Local
-            .earliest(jiff::civil::date(2026, 11, 12).at(15, 0, 0, 0))
-            .unwrap();
-        let before = |hours| Zone::Local.at(now - SignedDuration::from_hours(hours));
-        let now = Zone::Local.at(now);
-        assert_eq!(time_label(&before(1), &now), "14:00");
-        assert_eq!(time_label(&before(20), &now), "Yesterday 19:00");
     }
 
     /// Bob reads a message of the test user with a plain SDK client; the worker then

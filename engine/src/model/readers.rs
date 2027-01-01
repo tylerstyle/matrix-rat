@@ -32,7 +32,10 @@ pub struct Reader {
     pub id: Option<String>,
     /// Someone else in the room goes by the same name (see [`Reader::shown_name`]).
     pub ambiguous: bool,
-    /// When they read it ("14:05", or with the day when it was not today); empty if
+    /// When they read it, in milliseconds since 1970; `None` if the receipt does not say, and
+    /// for demo data.
+    pub at: Option<u64>,
+    /// The same in words ("14:05", or with the day when it was not today); empty if
     /// the receipt does not say.
     pub time: String,
 }

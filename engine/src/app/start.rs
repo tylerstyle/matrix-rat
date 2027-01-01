@@ -295,6 +295,7 @@ impl App {
             quick_reactions_config: config.quick_reactions.clone(),
             today: crate::dates::Clock::System.today(),
             date_clock: crate::dates::Clock::System,
+            time_zone: crate::time::Zone::Local.offsets(&crate::time::Zone::Local.now()),
             phone_enter: config.phone_enter,
             text_size: config
                 .text_size
