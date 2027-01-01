@@ -230,10 +230,18 @@ impl OfflineDrafts {
         self.file_due = Some(user_id.to_owned());
     }
 
-    /// The store told `text` for `scope`. What it tells later, or a new one, is not from before.
-    pub(super) fn told_first(&mut self, scope: &Scope, text: &str) {
-        if let Some(owner) = self.file_due.as_ref().filter(|_| !self.is_new(scope)) {
-            let first = self.first_told.entry(owner.clone()).or_default();
+    /// `owner`, who is logged in, if their file is still to be read. Another account's may be due as
+    /// well, which was here before, and whatever the store tells now is not of that one.
+    fn whose_file_is_due<'a>(&self, owner: Option<&'a str>) -> Option<&'a str> {
+        owner.filter(|owner| self.file_due.as_deref() == Some(*owner))
+    }
+
+    /// The store told `owner` `text` for `scope`. What it tells later, or a new one, is not from
+    /// before.
+    pub(super) fn told_first(&mut self, owner: Option<&str>, scope: &Scope, text: &str) {
+        let owner = self.whose_file_is_due(owner);
+        if let Some(owner) = owner.filter(|_| !self.is_new(scope)) {
+            let first = self.first_told.entry(owner.to_owned()).or_default();
             first
                 .entry(scope.clone())
                 .or_insert_with(|| text.to_owned());
@@ -245,11 +253,15 @@ impl OfflineDrafts {
         self.first_told.get(owner)?.get(scope)
     }
 
-    /// The session ends, and this run has written the drafts of `scopes`: what the next one
-    /// tells of them is no draft from before, unless this one was told that already.
-    fn written_before_the_file<'a>(&mut self, scopes: impl Iterator<Item = &'a Scope>) {
+    /// The session of `owner` ends, and this run has written the drafts of `scopes`: what the next
+    /// one tells of them is no draft from before, unless this one was told that already.
+    fn written_before_the_file<'a>(
+        &mut self,
+        owner: Option<&str>,
+        scopes: impl Iterator<Item = &'a Scope>,
+    ) {
         for scope in scopes {
-            self.told_first(scope, "");
+            self.told_first(owner, scope, "");
         }
     }
 
@@ -663,11 +675,17 @@ impl OfflineDrafts {
         }
     }
 
-    /// The store told `text` for `scope`, and of that only `unseen` counts as told: the user had
-    /// written the rest before they saw it. The drafts file may have both as one text.
-    pub(super) fn told_with_written(&mut self, scope: &Scope, text: &str, unseen: &str) {
-        if let Some(owner) = self.file_due.as_ref().filter(|_| text != unseen) {
-            let store = self.new_stores.entry(owner.clone()).or_default();
+    /// The store told `owner` `text` for `scope`, and of that only `unseen` counts as told: the user
+    /// had written the rest before they saw it. The drafts file may have both as one text.
+    pub(super) fn told_with_written(
+        &mut self,
+        owner: Option<&str>,
+        scope: &Scope,
+        text: &str,
+        unseen: &str,
+    ) {
+        if let Some(owner) = self.whose_file_is_due(owner).filter(|_| text != unseen) {
+            let store = self.new_stores.entry(owner.to_owned()).or_default();
             let shown = store.shown.entry(scope.clone()).or_default();
             shown.push(text.to_owned());
         }
@@ -766,7 +784,7 @@ impl App {
             return;
         }
         self.offline_drafts
-            .written_before_the_file(self.drafts.sent_by_us.keys());
+            .written_before_the_file(owner, self.drafts.sent_by_us.keys());
         for (scope, sent_at) in std::mem::take(&mut self.drafts.sent_by_us) {
             if let Some(text) = self.drafts.stored.remove(&scope) {
                 let draft = OfflineDraft {

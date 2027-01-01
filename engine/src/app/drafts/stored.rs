@@ -199,16 +199,17 @@ impl App {
         // have had it: then it is there twice.)
         let written = self.drafts.stored.remove(&scope).unwrap_or_default();
         let unseen = without_written(&text, &written);
+        let owner = self.user_id.as_deref();
         // (What an older session of this run was given at its end is in there, too, and is not
         // from before.)
-        self.offline_drafts.told_first(&scope, unseen);
-        self.offline_drafts.told_with_written(&scope, &text, unseen);
+        self.offline_drafts.told_first(owner, &scope, unseen);
+        self.offline_drafts
+            .told_with_written(owner, &scope, &text, unseen);
         let open = self.draft_scope().as_ref() == Some(&scope);
         let here = match open {
             true => self.draft_text(&scope),
             false => self.waiting_draft(&scope).unwrap_or_default(),
         };
-        let owner = self.user_id.as_deref();
         self.offline_drafts
             .told_by_new_store(owner, &scope, unseen, &here);
         self.drafts

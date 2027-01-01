@@ -1005,6 +1005,52 @@ fn what_was_typed_and_taken_back_before_the_store_told_deletes_nothing() {
     }
 }
 
+/// The drafts file of one account is read, and its session ends for good; so does that of a second
+/// one, before its file is read. Then the first is here again, and a draft of it is told of which
+/// the user has just written the last again. The second has the same words in its file, for the same
+/// room: they are its own draft still.
+#[test]
+fn what_one_account_is_told_says_nothing_of_the_drafts_file_of_another() {
+    const BOB: &str = "@bob:x";
+    let ends = |run: &mut Run| {
+        run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        run.app.modal = None;
+        run.store = Store::default();
+    };
+    let bob_logs_in = |run: &mut Run| {
+        run.app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: BOB.to_owned(),
+        });
+        let rooms = vec![listed("!a:x"), listed("!b:x")];
+        run.app.on_matrix(MatrixEvent::Rooms(rooms));
+    };
+    let mut run = Run::not_logged_in(Store::default(), ("!b:x".to_owned(), None));
+    bob_logs_in(&mut run);
+    assert!(run.app.restore_and_flush_pending_drafts(BOB, Vec::new()));
+    ends(&mut run);
+    run.log_in();
+    ends(&mut run);
+
+    bob_logs_in(&mut run);
+    let his = format!("{OLD}\n\nand the last");
+    run.store.held.insert(run.scope.clone(), his.clone());
+    run.app.perform(Action::OpenRoom(1));
+    run.app.perform(Action::Focus(Pane::Composer));
+    run.type_text("and the last");
+    run.app.perform(Action::OpenRoom(0));
+    run.work();
+    run.app.perform(Action::OpenRoom(1));
+    run.answer();
+    run.pause();
+    assert_eq!((run.composer(), run.held()), (&*his, &*his));
+    ends(&mut run);
+
+    run.log_in();
+    run.read_file("and the last", false);
+    run.work();
+    assert_eq!(run.held(), "and the last");
+}
+
 /// The drafts file is looked for, and the session ends for good; another account logs in before
 /// the answer comes. That there is none for the first says nothing of the file of the second:
 /// it is still to be read, and what was stored as its session began is known until then.
