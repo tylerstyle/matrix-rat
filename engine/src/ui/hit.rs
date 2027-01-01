@@ -255,7 +255,7 @@ pub enum HitId {
     /// (`UpdateBanner::Offer`) or the sync's (`UpdateBanner::SyncReload`).
     UpdateReload,
     /// " Restart " pill on the fail-visible status line when the Matrix worker stopped
-    /// after exhausting its automatic restart budget (`A4-1`).
+    /// after exhausting its automatic restart budget.
     WorkerRestart,
     /// A key on the phone grid key bar (`☰`, `Esc`, `Tab`, `Ctrl`, `Alt`, `↵`, arrows, `Paste`).
     KeyBar(crate::keybar::BarKey),

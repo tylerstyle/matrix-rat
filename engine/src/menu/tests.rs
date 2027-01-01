@@ -709,7 +709,7 @@ fn rooms_invitations_links_and_the_composer() {
         )),
         ["Stop recording", "Emoji…", "Line break"]
     );
-    // Waiting voice draft exposes Listen/Stop in the composer menu (L7) and respects
+    // Waiting voice draft exposes Listen/Stop in the composer menu and respects
     // browser voice opt-in filtering.
     let mut waiting = composer_items(true, true, false, ComposerVoiceNote::Waiting, true, &keys());
     assert_eq!(

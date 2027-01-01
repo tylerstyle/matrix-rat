@@ -247,7 +247,7 @@ pub enum FetchError {
     Empty,
     /// Download hit the worker timeout.
     TimedOut,
-    /// Shared browser download budget stayed busy past the wait bound (`R3-1`).
+    /// Shared browser download budget stayed busy past the wait bound.
     Busy,
 }
 
