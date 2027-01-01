@@ -23,6 +23,7 @@ use tokio::sync::watch;
 mod new_below;
 
 use self::new_below::{Entry, NewBelow};
+use super::changed_polls::ChangedPollsRx;
 use super::older_messages::{PageEffectFence, first_event_id, page_back, start_loaded};
 use super::to_show::prepare_messages;
 use super::{DetachedForward, is_joined, polls, to_send};
@@ -726,6 +727,7 @@ struct RoomForwardHooks {
     reuse: crate::matrix::convert::Reuse,
     requests: crate::matrix::asked::Requests,
     ended_polls: polls::EndedRx,
+    changed_polls: ChangedPollsRx,
     /// Why something waits in the room's send queue.
     reason: ReasonHere,
     refused: RefusedHere,
@@ -903,6 +905,13 @@ impl RoomForwardHooks {
         )
         .await;
         self.ended_polls.mark(&mut messages);
+        let on_their_way = items.iter().filter_map(|item| {
+            let event = item.as_event()?;
+            Some((event.transaction_id()?.to_owned(), event.identifier()))
+        });
+        let ignored = IgnoredSet::clone(&self.ignored.borrow());
+        self.changed_polls
+            .mark(&mut messages, on_their_way, &self.own, &ignored);
         let found = self.found.look(items);
         // (The timeline first: from then on the app calls none of them by its number.)
         events.send(self.snapshot(items, marks, messages)).is_ok()
@@ -1004,6 +1013,7 @@ impl ForwardHooks for RoomForwardHooks {
         tokio::select! {
             () = self.requests.found() => {}
             () = self.ended_polls.changed() => {}
+            () = self.changed_polls.changed() => {}
             () = self.reason.changed() => {}
             () = self.refused.changed() => {}
         }
@@ -1077,6 +1087,7 @@ pub(super) async fn forward(
     bridge_fetcher: Option<crate::matrix::bridge::BridgeFetcher>,
     left: crate::matrix::left::LeftRooms,
     ended_polls: polls::EndedRx,
+    changed_polls: ChangedPollsRx,
     reason: ReasonHere,
     refused: RefusedHere,
     ctl: UnboundedReceiver<ForwardCtl>,
@@ -1128,6 +1139,7 @@ pub(super) async fn forward(
         reuse: crate::matrix::convert::Reuse::default(),
         requests: crate::matrix::asked::Requests::default(),
         ended_polls,
+        changed_polls,
         reason,
         refused,
         deletions: super::refused::Deletions::default(),

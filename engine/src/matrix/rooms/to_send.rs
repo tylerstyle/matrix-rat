@@ -23,7 +23,9 @@ use matrix_sdk::ruma::events::{AnyMessageLikeEventContent, Mentions};
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedTransactionId};
 use matrix_sdk::send_queue::{RoomSendQueueUpdate, SendHandle, SendQueueUpdate};
 use matrix_sdk_ui::eyeball_im::Vector;
-use matrix_sdk_ui::timeline::{EventTimelineItem, Timeline, TimelineItem, TimelineItemContent};
+use matrix_sdk_ui::timeline::{
+    EventSendState, EventTimelineItem, Timeline, TimelineItem, TimelineItemContent,
+};
 use tokio::sync::broadcast::error::RecvError;
 
 use super::content_without_relation;
@@ -247,7 +249,12 @@ pub(super) enum Change {
     /// The message is with the server: this goes there, too.
     Sent(AnyMessageLikeEventContent),
     /// The message waits to be sent: this takes its place.
-    Waits(SendHandle, AnyMessageLikeEventContent),
+    Waits {
+        handle: SendHandle,
+        content: AnyMessageLikeEventContent,
+        /// The chat shows it as one that could not be sent.
+        failed: bool,
+    },
 }
 
 /// What changes `item`, a message of ours that `timeline` shows, into `new`. One that is with the
@@ -277,8 +284,12 @@ pub(super) async fn change(
                         if let Some(handle) = item.local_echo_send_handle()
                             && !gone
                         {
-                            let new = in_place_of(timeline, item.content(), new).await?;
-                            return Ok(Change::Waits(handle, new));
+                            let state = item.send_state();
+                            return Ok(Change::Waits {
+                                handle,
+                                content: in_place_of(timeline, item.content(), new).await?,
+                                failed: matches!(state, Some(EventSendState::SendingFailed { .. })),
+                            });
                         }
                     }
                     None if looks == HEARD_LOOKS => bail!("that message is not here any more"),

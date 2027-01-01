@@ -1,9 +1,6 @@
 //! A message of ours is changed before the server has it: while it waits, after a try that failed, and once
-//! the server has refused it. The change takes its place in the send queue, and the server gets it as if it
-//! had been written so.
-//!
-//! The chat shows a text changed at once. A poll it goes on showing as it was until a sync brings it, as the
-//! timeline of the SDK takes in only the change of a text (matrix-sdk-ui 0.21.0, `replace_local_echo`).
+//! the server has refused it. The change takes its place in the send queue. The chat shows it changed at
+//! once, and the server gets it as if it had been written so.
 
 use super::not_loaded::LONG;
 use super::*;
@@ -70,11 +67,12 @@ impl What {
         }
     }
 
-    /// What the chat shows before the change.
-    fn shown(self) -> String {
-        match self {
-            Self::Text => BEFORE.to_owned(),
-            Self::Poll => format!("📊 {BEFORE} (here / there)"),
+    /// What the chat shows of it while it says `text`.
+    fn shown(self, text: &str) -> String {
+        match (self, text) {
+            (Self::Text, text) => text.to_owned(),
+            (Self::Poll, BEFORE) => format!("📊 {BEFORE} (here / there)"),
+            (Self::Poll, text) => format!("📊 {text} (left / right)"),
         }
     }
 }
@@ -106,12 +104,12 @@ fn ours<'a>(messages: &'a [Message], shown: &str) -> Option<&'a Message> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn whatever_the_server_does_not_have_yet_can_be_changed_and_is_sent_so() {
+async fn whatever_the_server_does_not_have_yet_can_be_changed_and_is_shown_and_sent_so() {
     for what in [What::Text, What::Poll] {
         for state in [State::Waits, State::TriedAgain, State::Refused] {
             let mut stage = state.stage(what).await;
             stage.handle(what.is_sent()).await;
-            let before = what.shown();
+            let (before, after) = (what.shown(BEFORE), what.shown(AFTER));
             let is_there =
                 |messages: &[Message]| ours(messages, &before).is_some_and(|it| state.is(it));
             let messages = stage.until(is_there).await;
@@ -122,25 +120,65 @@ async fn whatever_the_server_does_not_have_yet_can_be_changed_and_is_sent_so() {
             stage.accept();
             stage.handle(what.is_changed(item)).await;
             stage.all_is_stored().await;
-            if what == What::Text {
-                // Nothing of its failure is left. If it was refused it goes out at once, else it waits.
-                let is_changed = |messages: &[Message]| {
-                    ours(messages, AFTER).is_some_and(|message| {
-                        let is_on_its_way = message.held || state == State::Refused;
-                        is_on_its_way && !message.failed_any() && !message.edited
-                    })
-                };
-                let messages = stage.until(is_changed).await;
-                assert!(ours(&messages, BEFORE).is_none(), "{state:?}");
-            }
+            // Nothing of its failure is left. If it was refused it goes out at once, else it waits.
+            let is_changed = |messages: &[Message]| {
+                ours(messages, &after).is_some_and(|message| {
+                    let is_on_its_way = message.held || state == State::Refused;
+                    is_on_its_way && !message.failed_any() && !message.edited
+                })
+            };
+            let messages = stage.until(is_changed).await;
+            assert!(ours(&messages, &before).is_none(), "{what:?} {state:?}");
 
             if state != State::Refused {
                 stage.hears([Input::Restarts, Input::Began, Input::Answered]);
             }
             let taken = stage.is_taken(AFTER).await;
             assert_eq!(taken, 1, "{what:?} {state:?}");
+            // (It may have been out as it was first shown changed. Then nothing more is said.)
+            if !gone_out(&messages, &after) {
+                stage.until(|messages| gone_out(messages, &after)).await;
+            }
         }
     }
+}
+
+/// Twice while it waits, and once more as soon as it is out.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_several_changes_of_a_poll_the_last_is_shown() {
+    let into = |item: ItemRef, text: &str| {
+        let mut change = What::Poll.is_changed(item);
+        if let MatrixCmd::EditPoll { question, .. } = &mut change {
+            text.clone_into(question);
+        }
+        change
+    };
+    let mut stage = State::Waits.stage(What::Poll).await;
+    stage.handle(What::Poll.is_sent()).await;
+    let before = What::Poll.shown(BEFORE);
+    let is_there = |messages: &[Message]| ours(messages, &before).is_some();
+    let messages = stage.until(is_there).await;
+    let item = ours(&messages, &before).unwrap().item.clone().unwrap();
+    for text in [AFTER, "When?"] {
+        stage.handle(into(item.clone(), text)).await;
+        let shown = What::Poll.shown(text);
+        let is_changed = |messages: &[Message]| ours(messages, &shown).is_some_and(|it| it.held);
+        stage.until(is_changed).await;
+    }
+    stage.hears([Input::Restarts, Input::Began, Input::Answered]);
+    let shown = What::Poll.shown("When?");
+    let messages = stage.until(|messages| gone_out(messages, &shown)).await;
+    let requests = stage.server.requests();
+    let polls = requests.iter().filter(|it| Refused::Poll.matches(it));
+    let polls: Vec<_> = polls.map(|it| it.body.contains("When?")).collect();
+    assert_eq!(polls, [true]);
+
+    // It is with the server now, and no sync has brought it. The next change is one that the others see.
+    let sent = ours(&messages, &shown).unwrap().item.clone().unwrap();
+    stage.handle(into(sent, "Why?")).await;
+    let last = What::Poll.shown("Why?");
+    let is_changed = |messages: &[Message]| ours(messages, &last).is_some_and(|it| it.edited);
+    stage.until(is_changed).await;
 }
 
 impl Stage {

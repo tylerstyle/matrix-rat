@@ -36,6 +36,7 @@ use crate::time::Instant;
 mod as_written;
 mod beside;
 mod building;
+mod changed_polls;
 mod commands;
 mod forward_changes;
 mod jump_to_date;
@@ -325,6 +326,8 @@ pub struct Timelines {
     outbox: Outbox,
     /// Polls that were ended here.
     ended_polls: polls::Ended,
+    /// Polls that were changed while they waited to be sent.
+    changed_polls: changed_polls::ChangedPolls,
 }
 
 impl Timelines {
@@ -403,6 +406,7 @@ impl Timelines {
             read_here: Default::default(),
             outbox,
             ended_polls: polls::Ended::default(),
+            changed_polls: Default::default(),
             events,
         }
     }
@@ -668,6 +672,7 @@ impl Timelines {
             self.bridge_fetcher.clone(),
             self.left.clone(),
             self.ended_polls.subscribe(),
+            self.changed_polls.subscribe(),
             reason,
             refused,
             ctl_rx,
