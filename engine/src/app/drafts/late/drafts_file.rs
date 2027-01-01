@@ -911,6 +911,44 @@ fn what_was_deleted_in_a_session_that_ended_does_not_come_back_with_the_drafts_f
     }
 }
 
+/// The user writes the last of a stored draft once more before that is told. Then they see all of it,
+/// and delete it. An earlier run has left more than they wrote of it in the drafts file, which is read
+/// only now, or at a quit: that does not come back, either.
+#[test]
+fn a_draft_written_again_and_deleted_does_not_come_back_with_the_drafts_file() {
+    let again = "more\n\nand the last";
+    for (file, is_left) in [(again, ""), ("another draft", "another draft")] {
+        for quits in [false, true] {
+            let mut run = super::another_room();
+            let all = format!("{OLD}\n\n{again}");
+            run.store.held.insert(run.scope.clone(), all.clone());
+            run.app.perform(Action::OpenRoom(1));
+            run.app.perform(Action::Focus(Pane::Composer));
+            run.type_text("and the last");
+            run.app.perform(Action::OpenRoom(0));
+            run.work();
+            run.app.perform(Action::OpenRoom(1));
+            run.answer();
+            run.pause();
+            assert_eq!((run.composer(), run.held()), (&*all, &*all));
+            run.app.perform(Action::Focus(Pane::Composer));
+            run.clear();
+            run.pause();
+            assert_eq!((run.composer(), run.held()), ("", ""));
+            if quits {
+                run.must_log_in_again();
+                let left = run.quit_before_the_file_is_read(&[(file, true)]);
+                let left = left.into_iter().map(|(text, _)| text);
+                assert_eq!(left.collect::<String>(), is_left);
+            } else {
+                run.read_file(file, true);
+                run.work();
+                assert_eq!(run.held(), is_left);
+            }
+        }
+    }
+}
+
 /// The stored draft went on to the next session, with what had waited above it. Before that is told
 /// the user types something there, and takes it back; and that session ends for good as well. They
 /// have deleted nothing by that: the text of the drafts file still takes the place of the draft there

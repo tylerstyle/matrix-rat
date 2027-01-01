@@ -202,6 +202,7 @@ impl App {
         // (What an older session of this run was given at its end is in there, too, and is not
         // from before.)
         self.offline_drafts.told_first(&scope, unseen);
+        self.offline_drafts.told_with_written(&scope, &text, unseen);
         let open = self.draft_scope().as_ref() == Some(&scope);
         let here = match open {
             true => self.draft_text(&scope),

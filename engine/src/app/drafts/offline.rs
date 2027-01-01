@@ -62,10 +62,10 @@ struct NewStore {
     held: HashMap<Scope, String>,
     /// The conversations whose draft in the one there is now was told.
     told: HashSet<Scope>,
-    /// What had been told for a conversation, be it by the first store, whose draft the user had
-    /// sent or deleted as the next one ended. Nothing of it is there any more, and the store that
-    /// knew is gone: a text of the drafts file that is in one of these is none, either.
-    gone: HashMap<Scope, Vec<String>>,
+    /// What else the user was shown for a conversation, be it by the first store: a draft that they
+    /// had sent or deleted as the store ended that knew, and one whose last part they had written
+    /// before it was told. A text of the drafts file that is in one of these does not come back.
+    shown: HashMap<Scope, Vec<String>>,
 }
 
 /// Where a new store has drafts that this run did not put there, as far as it has said so.
@@ -273,9 +273,9 @@ impl OfflineDrafts {
         let first = self.first(owner, scope).map_or("", String::as_str);
         let held = self.held_by_new_stores(owner, scope);
         let store = self.new_stores.get(owner);
-        let gone = store.and_then(|store| store.gone.get(scope));
-        let gone = gone.into_iter().flatten().map(String::as_str);
-        let mut told = [first, held].into_iter().chain(gone);
+        let shown = store.and_then(|store| store.shown.get(scope));
+        let shown = shown.into_iter().flatten().map(String::as_str);
+        let mut told = [first, held].into_iter().chain(shown);
         !text.trim().is_empty() && told.any(|told| holds(told, text))
     }
 
@@ -659,7 +659,17 @@ impl OfflineDrafts {
         if !told.is_empty() {
             let store = self.new_stores.entry(owner.to_owned()).or_default();
             store.held.remove(&scope);
-            store.gone.entry(scope).or_default().push(told);
+            store.shown.entry(scope).or_default().push(told);
+        }
+    }
+
+    /// The store told `text` for `scope`, and of that only `unseen` counts as told: the user had
+    /// written the rest before they saw it. The drafts file may have both as one text.
+    pub(super) fn told_with_written(&mut self, scope: &Scope, text: &str, unseen: &str) {
+        if let Some(owner) = self.file_due.as_ref().filter(|_| text != unseen) {
+            let store = self.new_stores.entry(owner.clone()).or_default();
+            let shown = store.shown.entry(scope.clone()).or_default();
+            shown.push(text.to_owned());
         }
     }
 
