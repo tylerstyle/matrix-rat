@@ -81,9 +81,9 @@ pub(crate) fn set_aside(kv: &dyn Kv, now: Option<u64>) -> Result<Option<usize>, 
     };
     let (record_key, passphrase_key) = previous_keys(n);
     let written = kv
-        .set(&record_key, &record)
+        .set_of_login(&record_key, &record)
         .and_then(|()| match &passphrase {
-            Some(passphrase) => kv.set(&passphrase_key, passphrase),
+            Some(passphrase) => kv.set_of_login(&passphrase_key, passphrase),
             None => Ok(()),
         });
     if written.is_err() {

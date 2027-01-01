@@ -2,6 +2,7 @@ use matrix_sdk::AuthSession;
 
 use super::super::kv::MemoryKv;
 use super::databases::stores_kept;
+use super::logged_out::note_logged_out;
 use super::login_screen::{LAST_HOMESERVER, last_homeserver, remember_homeserver};
 use super::set_aside::{NotSetAside, PREVIOUS_MOST, previous_keys, set_aside};
 use super::{
@@ -376,6 +377,26 @@ fn a_login_is_kept_before_the_drafts_that_a_page_left() {
     kv.set(DRAFTS_LEFT_KEY, "x").unwrap();
     oauth_record().write(&kv).unwrap();
     assert!(kv.get(DRAFTS_LEFT_KEY).is_some());
+
+    // A session that is set aside for a new login is a part of that.
+    kv.hold_at_most(3 * record);
+    let room = 3 * record - kv.get(RECORD).unwrap().len() - "new-passphrase".len();
+    kv.set(DRAFTS_LEFT_KEY, &"x".repeat(room)).unwrap();
+    assert!(set_aside(&kv, None).is_ok_and(|place| place.is_some()));
+    assert_eq!(kv.get(DRAFTS_LEFT_KEY), None);
+}
+
+/// What the next login asks again, or the next start makes anew, is worth no draft.
+#[test]
+fn nothing_but_a_login_takes_the_room_of_the_drafts_that_a_page_left() {
+    let kv = MemoryKv::default();
+    kv.hold_at_most(100);
+    kv.set(DRAFTS_LEFT_KEY, &"x".repeat(100)).unwrap();
+    remember_homeserver(&kv, "matrix.example.org");
+    mark_format(&kv);
+    note_logged_out(&kv, &[]);
+    assert_eq!(kv.set("mr.oauth.clients", "{}"), Err(Refused));
+    assert_eq!(kv.get(DRAFTS_LEFT_KEY).map(|left| left.len()), Some(100));
 }
 
 #[test]

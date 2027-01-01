@@ -28,18 +28,17 @@ pub(crate) trait Kv {
         self.read(name).ok().flatten()
     }
     fn set(&self, name: &str, value: &str) -> Result<(), Refused>;
+    /// Keeps a part of a login: its record, its passphrase, or those of a session set aside. Where
+    /// there is no room for it, the drafts that a page left ([`DRAFTS_LEFT_KEY`]) give way: without
+    /// the login nobody could have them. All else that is kept here is not worth a draft.
+    fn set_of_login(&self, name: &str, value: &str) -> Result<(), Refused> {
+        self.set(name, value).or_else(|Refused| {
+            self.remove(DRAFTS_LEFT_KEY);
+            self.set(name, value)
+        })
+    }
     /// Best effort: a value that cannot be removed cannot be read either.
     fn remove(&self, name: &str);
-}
-
-/// Keeps something by `put`. Where there is no room for it, the drafts that a page left
-/// ([`DRAFTS_LEFT_KEY`]) give way: what is kept here is the login, and without that nobody could have
-/// them.
-fn before_drafts(kv: &impl Kv, put: impl Fn() -> Result<(), Refused>) -> Result<(), Refused> {
-    put().or_else(|Refused| {
-        kv.remove(DRAFTS_LEFT_KEY);
-        put()
-    })
 }
 
 /// A [`Kv`] in memory, for the tests.
@@ -81,20 +80,15 @@ impl Kv for MemoryKv {
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), Refused> {
-        before_drafts(self, || {
-            let mut kept = self.kept.borrow_mut();
-            let others = kept.iter().filter(|(other, _)| *other != name);
-            let others: usize = others.map(|(_, value)| value.len()).sum();
-            if self
-                .room
-                .get()
-                .is_some_and(|room| others + value.len() > room)
-            {
-                return Err(Refused);
-            }
-            kept.insert(name.to_owned(), value.to_owned());
-            Ok(())
-        })
+        let mut kept = self.kept.borrow_mut();
+        let others = kept.iter().filter(|(other, _)| *other != name);
+        let others: usize = others.map(|(_, value)| value.len()).sum();
+        let room = self.room.get();
+        if room.is_some_and(|room| others + value.len() > room) {
+            return Err(Refused);
+        }
+        kept.insert(name.to_owned(), value.to_owned());
+        Ok(())
     }
 
     fn remove(&self, name: &str) {
@@ -134,7 +128,7 @@ impl Kv for PageStorage {
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), Refused> {
-        before_drafts(self, || self.0.set_item(name, value).map_err(|_| Refused))
+        self.0.set_item(name, value).map_err(|_| Refused)
     }
 
     fn remove(&self, name: &str) {
