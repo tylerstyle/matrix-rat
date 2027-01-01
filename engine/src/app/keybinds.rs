@@ -141,10 +141,16 @@ impl App {
         editor.rebuild_rows(&self.keymap);
         editor.stage = EditorStage::Browse;
         let label = format_label(code, mods);
-        let desc = keymap::action_spec(target).map_or("action", |s| {
-            crate::platform::action_description(self.platform, target, s.description)
-        });
-        editor.feedback = Some((format!("Bound {label} to {desc}"), false));
+        let says = |action| {
+            keymap::action_spec(action).map_or("action", |s| {
+                crate::platform::action_description(self.platform, action, s.description)
+            })
+        };
+        let mut said = format!("Bound {label} to {}", says(target));
+        if let Some(hidden) = self.keymap.hidden_by(ctx, code, mods) {
+            said.push_str(&format!("; here no longer {}", says(hidden)));
+        }
+        editor.feedback = Some((said, false));
 
         let mut touched = Vec::new();
         if let Some(other) = actual_displaced {
@@ -667,5 +673,45 @@ mod tests {
         assert!(app.modal.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A key of one place hides what it does everywhere else. It was given without a word of that.
+    #[test]
+    fn a_key_for_one_place_says_what_it_no_longer_does_there() {
+        let search = key_mod(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        let free = key(KeyCode::F(9));
+        let hides = "; here no longer Search all rooms";
+        for (context, pressed, before, after) in [
+            (Context::Sidebar, &search, "Bound Ctrl-G to ", hides),
+            (Context::Timeline, &search, "Bound Ctrl-G to ", hides),
+            (Context::Composer, &search, "Bound Ctrl-G to ", hides),
+            (Context::Composer, &free, "Bound F9 to ", ""),
+            // (Here it is asked, as the other one loses the key.)
+            (Context::Global, &search, "Bound Ctrl-G to ", ""),
+        ] {
+            let mut app = App::new(&Config::default(), PathBuf::new(), None);
+            app.toast = None;
+            app.open_keybinds_editor();
+            let Some(Modal::Keybinds(editor)) = &mut app.modal else {
+                panic!("the editor is open");
+            };
+            let mut rows = editor.rows().iter();
+            editor.selected = rows.position(|row| row.context == context).unwrap();
+            app.on_event(key(KeyCode::Enter));
+            app.on_event(pressed.clone());
+            if context == Context::Global {
+                app.on_event(key(KeyCode::Enter));
+            }
+            let Some(Modal::Keybinds(editor)) = &app.modal else {
+                panic!("the editor is open");
+            };
+            let (said, is_error) = editor.feedback.clone().unwrap();
+            assert!(!is_error, "{said}");
+            let bound = said.strip_prefix(before).expect(&said);
+            let bound = bound.strip_suffix(after).expect(&said);
+            assert!(!bound.contains(';'), "{said}");
+            let screen = redraw(&mut app, &mut terminal(100, 34));
+            assert!(screen.contains(&said), "{screen}");
+        }
     }
 }

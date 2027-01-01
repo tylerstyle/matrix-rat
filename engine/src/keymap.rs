@@ -591,6 +591,17 @@ impl Keymap {
         }
     }
 
+    /// What the key does everywhere else, where it has a meaning of its own in `context`: that one
+    /// counts there.
+    pub fn hidden_by(&self, context: Context, code: KeyCode, mods: KeyModifiers) -> Option<Action> {
+        if context == Context::Global {
+            return None;
+        }
+        let own = self.lookup_in(context, code, mods)?;
+        self.lookup_in(Context::Global, code, mods)
+            .filter(|general| *general != own)
+    }
+
     /// Checks whether binding `(code, mods)` to `target` in `context` would displace another
     /// action, and whether doing so is blocked by the `Quit` safety rail.
     pub fn check_rebind(
