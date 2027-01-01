@@ -24,9 +24,9 @@ use crate::platform::Platform;
 pub struct Facts {
     pub platform: Platform,
     pub version: &'static str,
-    /// Optional `<commit> (<profile>)` or browser `<meta name="build">` metadata (`A7-10`).
+    /// Optional `<commit> (<profile>)` or browser `<meta name="build">` metadata.
     pub build: Option<String>,
-    /// Optional Rust target triple (`A7-10`).
+    /// Optional Rust target triple.
     pub target: Option<String>,
     /// Optional sanitized preview commit hash from the browser's `<meta name="preview">`.
     pub preview: Option<String>,

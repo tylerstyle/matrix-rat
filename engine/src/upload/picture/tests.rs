@@ -288,7 +288,7 @@ fn a_jpegs_size_is_read_in_place_as_its_decoder_reads_it() {
     assert_eq!(shown(b"\xff\xd8 not much"), None);
 }
 
-/// Discriminates `uploads N5`: a truncated VP8X extended WebP whose trailing EXIF chunk
+/// A truncated VP8X extended WebP whose trailing EXIF chunk
 /// sits past the 256 KiB prefix returns `HeaderIncomplete` (even though `imagesize`
 /// reads the VP8X canvas dimensions), while already-small images return `FitsBox` and
 /// unsupported/corrupt/oversized files return `Unsupported`.
@@ -372,7 +372,7 @@ fn probe_small_version_box_classifies_vp8x_incomplete_fits_and_unsupported() {
         SmallVersionProbe::NeedsResize(_)
     ));
 
-    // R3-12: PNG with > 256 KiB of ancillary chunks (iTXt/ICC/C2PA) before IDAT returns
+    // A PNG with > 256 KiB of ancillary chunks (iTXt/ICC/C2PA) before IDAT returns
     // HeaderIncomplete on the 256 KiB prefix and NeedsResize on the full file.
     let mut big_png = Vec::new();
     image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(

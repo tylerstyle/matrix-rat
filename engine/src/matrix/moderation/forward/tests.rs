@@ -215,8 +215,7 @@ async fn a_file_to_forward_is_downloaded_as_long_as_data_comes_and_ends_when_it_
     );
 }
 
-/// Discriminates `L-1`, `downloads N2`, and `downloads N3` end-to-end on
-/// `forward_media_reupload` -> `download_for_forward`:
+/// End-to-end on `forward_media_reupload` -> `download_for_forward`:
 /// - browser mode (`Some(budget)`) waits on the shared `ByteBudget`, enforces
 ///   `BIG_FILE`, and reports an honest `"larger than its sender declared"` error;
 /// - native mode (`None`) stays unbounded (accepting declared `150 MB` and real
@@ -405,7 +404,7 @@ async fn forward_media_reupload_enforces_browser_budget_honest_errors_and_keeps_
         thumbnail_size: None,
     };
 
-    // 1. L-1: Browser mode waits on shared ByteBudget while held, then succeeds once released.
+    // 1. Browser mode waits on shared ByteBudget while held, then succeeds once released.
     let budget = crate::matrix::media::ByteBudget::new(128);
     let exclusive = budget.acquire(250_000_000).await.unwrap();
     let c1 = client.clone();
@@ -424,7 +423,7 @@ async fn forward_media_reupload_enforces_browser_budget_honest_errors_and_keeps_
     task.await.unwrap().expect("queued forward must succeed");
     assert_eq!(*uploaded_lens.lock().unwrap(), vec![small_body.len()]);
 
-    // 2. N3: Browser under-declared forward reports honest message (not "up to 20 MB").
+    // 2. Browser under-declared forward reports honest message (not "up to 20 MB").
     let liar_err = super::forward_media_reupload(
         &client,
         &to_room,
@@ -456,7 +455,7 @@ async fn forward_media_reupload_enforces_browser_budget_honest_errors_and_keeps_
         "unexpected browser-cap forward error: {cap_err}"
     );
 
-    // 4. N2 + R3-11: Native mode (budget = None) keeps forwards and their thumbnails
+    // 4. Native mode (budget = None) keeps forwards and their thumbnails
     //    unbounded, ignoring declared > 100 MB and forwarding both the > 20 MB body
     //    and a 1.3 MB sender thumbnail.
     uploaded_lens.lock().unwrap().clear();

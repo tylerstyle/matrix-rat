@@ -654,7 +654,7 @@ pub enum MatrixEvent {
     /// transitions directly to `Stopped` with a single consistent manual-restart message.
     WorkerNeedsRestart,
     /// `run_session` failed and entered its 5-second retry backoff; the worker cannot
-    /// accept room mutations until the next [`Self::LoggedIn`] arrives (`A4-4`).
+    /// accept room mutations until the next [`Self::LoggedIn`] arrives.
     SessionRestarting,
 }
 

@@ -45,7 +45,7 @@ fn places_are_taken_only_for_what_moved_into_them() {
     let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
 }
 
-/// A cache that would not open (C8-7) is set aside, never deleted, and the session
+/// A cache that would not open is set aside, never deleted, and the session
 /// runs on with a notice; when the store does not open without it either, it goes
 /// back as it was. What each try opened is closed before the caches move: the
 /// journal of a cache that opened is written into it and deleted, not moved along

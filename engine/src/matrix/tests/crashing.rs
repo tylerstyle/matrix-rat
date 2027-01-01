@@ -24,7 +24,7 @@ use crate::rt;
 
 /// Unwinding a task that owns session managers and event handler drop guards drops
 /// `Client` (no `Calls` handler `Arc` cycle) and aborts every background task so
-/// `events` closes immediately without calling `.stop()` (`A4-1`).
+/// `events` closes immediately without calling `.stop()`.
 #[tokio::test]
 async fn worker_unwind_drops_client_and_closes_events_without_calling_stop() {
     let client = Client::builder()

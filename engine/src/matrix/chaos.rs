@@ -1888,7 +1888,7 @@ mod tests {
         session.end().await;
     }
 
-    /// 10. A refresh answered with "unknown token, soft logout" (agy's): the app asks to
+    /// 10. A refresh answered with "unknown token, soft logout": the app asks to
     ///     log in again for the same device, after that one refresh, and its local store
     ///     stays.
     #[tokio::test(flavor = "multi_thread")]

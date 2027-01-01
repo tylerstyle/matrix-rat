@@ -141,7 +141,7 @@ pub(super) enum HookAction {
     UiFatal,
     /// Background thread in interactive UI panicked: log validated `place:line` and
     /// stash in `WORKER_PANIC_SLOT` (unless inside `catch_unwind`). Zero stdout/stderr,
-    /// zero `restore()`, zero note file yet (protects `$EDITOR` / `Ctrl-Z`, `A7-2`).
+    /// zero `restore()`, zero note file yet (protects `$EDITOR` / `Ctrl-Z`).
     UiBackground,
     /// Background thread in `serve` or `mcp` panicked: stash in `WORKER_PANIC_SLOT`
     /// (unless inside `catch_unwind`), print one sanitized stderr line (never stdout,
@@ -220,7 +220,7 @@ pub fn install_panic_hook(initial_part: CrashPart) {
         // Panics inside `catch_unwind_future` / `catch_unwind_sync` are caught and
         // handled by the caller (e.g. matrix-sdk `#5416`): log sanitized location only,
         // never touch `WORKER_PANIC_SLOT`, `restore()`, `last-crash.txt`, or the
-        // fatal-panic latch (N1).
+        // fatal-panic latch.
         if slot_suppressed() {
             log_panic(loc.as_str());
             return;
@@ -229,7 +229,7 @@ pub fn install_panic_hook(initial_part: CrashPart) {
         // Spawned tasks caught by a `JoinSet` (e.g. MCP tool calls on a
         // `current_thread` runtime) survive without ending the process: emit a
         // sanitized background warning without writing `last-crash.txt` or latching
-        // `FATAL_PANIC_RECORDED` (N1).
+        // `FATAL_PANIC_RECORDED`.
         if in_survivable_task() {
             write_stderr_background(loc.as_str());
             log_panic(loc.as_str());

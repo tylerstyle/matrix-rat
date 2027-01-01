@@ -281,9 +281,10 @@ fn collect_needed_utd_sessions(events: &[TimelineEvent]) -> HashSet<String> {
 /// falling back to retrying all remaining UTDs if the broadcast stream lagged.
 ///
 /// Waits ONLY when at least one page was fetched from the server (`fetched_any_page`) and
-/// key backups are enabled after paging. When no page was fetched (`Span::Loaded` or the
-/// M3 cache fallback), runs one bounded yielding decrypt pass over cached UTDs without
-/// waiting so events whose keys are already in the crypto store still decrypt cleanly.
+/// key backups are enabled after paging. When no page was fetched (`Span::Loaded`, or the
+/// cache because the first page failed), runs one bounded yielding decrypt pass over cached
+/// UTDs without waiting so events whose keys are already in the crypto store still decrypt
+/// cleanly.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn retry_utd_events<S, E>(
     room: &Room,
@@ -312,7 +313,7 @@ pub(super) async fn retry_utd_events<S, E>(
         return;
     }
 
-    // `Span::Loaded` and the M3 cache fallback never contact `/messages` and never wait
+    // `Span::Loaded` and the fallback to the cache never contact `/messages` and never wait
     // for network backup downloads, but still do one local yielding decrypt pass over
     // cached UTDs whose keys may already be in the store (e.g. missed by R2D2).
     if !fetched_any_page {
@@ -432,7 +433,7 @@ pub(in crate::matrix::collect) async fn decrypt_utd_indices(
 /// retries the rest of that session ONLY if the probe decrypted.
 ///
 /// Keeps decryption attempts — and the SDK's per-UTD background download tasks — at
-/// O(sessions) when keys are missing, across every retry pass (Loaded/M3, lag, post-wait).
+/// O(sessions) when keys are missing, across every retry pass (cached events, lag, post-wait).
 pub(in crate::matrix::collect) async fn decrypt_utd_indices_with<D: UtdDecrypter>(
     events: &mut [TimelineEvent],
     indices: Vec<usize>,

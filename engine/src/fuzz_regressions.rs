@@ -229,13 +229,13 @@ fn the_fuzz_folders_and_the_targets_agree() {
     }
 }
 
-/// C2-2: an ordered list's numbers overflowed u32 (`rich/builder.rs`).
+/// An ordered list's numbers overflowed u32 (`rich/builder.rs`).
 #[test]
 fn an_ordered_list_that_starts_at_the_largest_number_counts_on() {
     replay_case("rich_html", "ol-start-u32-max");
 }
 
-/// C2-1: each `geo:` candidate was scanned to the end of the body (`rich/plain.rs`).
+/// Each `geo:` candidate was scanned to the end of the body (`rich/plain.rs`).
 #[test]
 fn a_body_of_64k_geo_candidates_is_read_in_time() {
     replay_case("rich_plain", "geo-semicolons-64k");
@@ -269,43 +269,44 @@ fn a_large_jpeg_with_hardly_any_data_is_decided_in_time() {
     replay_case("images", "jpeg-85-megapixels-in-811-bytes");
 }
 
-/// C2-3: our width was not the one ratatui draws in (text.rs).
+/// Our width was not the one ratatui draws in (text.rs).
 #[test]
 fn arabic_lam_alef_takes_the_cells_ratatui_draws() {
     replay_case("text", "arabic-lam-alef");
 }
 
-/// C2-3: our width was not the one ratatui draws in (text.rs).
+/// Our width was not the one ratatui draws in (text.rs).
 #[test]
 fn hebrew_with_a_joiner_takes_the_cells_ratatui_draws() {
     replay_case("text", "hebrew-joiner");
 }
 
-/// C2-5: spoilers next to table rows were tightened once per delimiter row (format.rs).
+/// Spoilers next to table rows were tightened once per delimiter row (format.rs).
 #[test]
 fn a_long_table_with_a_spoiler_is_formatted_in_time() {
     replay_case("format", "spoiler-table-rows-48k");
 }
 
-/// S-2: parse_key sliced `alt-ü` inside the ü (keymap.rs).
+/// parse_key sliced `alt-ü` inside the ü (keymap/key_text.rs).
 #[test]
 fn alt_u_umlaut_in_the_key_config_is_read() {
     replay_case("keys", "alt-u-umlaut");
 }
 
-/// S-2: parse_key sliced `strg-ö` inside the ö (keymap.rs).
+/// parse_key sliced `strg-ö` inside the ö (keymap/key_text.rs).
 #[test]
 fn strg_o_umlaut_in_the_key_config_is_refused() {
     replay_case("keys", "strg-o-umlaut");
 }
 
-/// S-2: parse_key sliced `alt-🐀` inside the 🐀 (keymap.rs).
+/// parse_key sliced `alt-🐀` inside the 🐀 (keymap/key_text.rs).
 #[test]
 fn alt_with_an_emoji_in_the_key_config_is_read() {
     replay_case("keys", "alt-rat");
 }
 
-/// S-2, found by the fuzzer: parse_key's `alt-` check sliced `ƹFƹ` inside the second ƹ (keymap.rs).
+/// Found by the fuzzer: parse_key's `alt-` check sliced `ƹFƹ` inside the second ƹ
+/// (keymap/key_text.rs).
 #[test]
 fn a_key_with_a_wide_character_at_its_fifth_byte_is_read() {
     replay_case("keys", "byte-four-inside-a-char");
@@ -317,13 +318,13 @@ fn the_first_line_of_a_body_with_a_tab_fits_its_width() {
     replay_case("text", "first-line-tab");
 }
 
-/// S-3: percent_decode sliced `%aé` inside the é (complete.rs).
+/// percent_decode sliced `%aé` inside the é (complete.rs).
 #[test]
 fn a_matrix_to_link_with_a_percent_before_e_acute_starts_an_edit() {
     replay_case("edit_marks", "matrix-to-percent-e-acute");
 }
 
-/// S-4: the OSC 11 colour `#aéaaa` was sliced inside the é (termquery.rs).
+/// The OSC 11 colour `#aéaaa` was sliced inside the é (termquery.rs).
 #[test]
 fn a_background_colour_with_e_acute_is_refused() {
     replay_case("osc11", "hash-a-e-acute");

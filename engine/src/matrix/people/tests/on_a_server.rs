@@ -11,7 +11,7 @@ use crate::files::Source;
 use crate::matrix::people::{OwnProfileAction, extract_profile};
 use crate::picture_metadata::Metadata;
 
-/// Your avatar from bytes in memory (the browser's, web phase 2 step 8): bytes
+/// Your avatar from bytes in memory (the browser's): bytes
 /// that are no picture are refused by the worker too; a picture is set, the server
 /// holds what was given, and it is removed again.
 #[tokio::test(flavor = "multi_thread")]

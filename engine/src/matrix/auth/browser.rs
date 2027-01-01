@@ -105,17 +105,17 @@ const NOT_CONFIRMED: &str = "The homeserver did not confirm the new login; try a
 /// How long a request of the login's own (the token request, `whoami`, giving tokens
 /// back) may take.
 const WAIT: Duration = Duration::from_secs(30);
-/// Total time budget for best-effort logout of the phase 1 test build's device at first
+/// Total time budget for best-effort logout of the test build's device at first
 /// start: short so an unreachable old homeserver never stalls startup.
 const LEFTOVER_LOGOUT_TIMEOUT: Duration = Duration::from_secs(6);
 
-/// Process-wide write fence for single-tab browser sessions (`H1` / `M1`): once armed
+/// Process-wide write fence for single-tab browser sessions: once armed
 /// (on Page Lifecycle `freeze`, takeover after freeze, or a fatal JS trap before releasing
 /// `mr.worker`), this page never writes to `mr.session` or `mr.passphrase` again until
 /// explicitly disarmed after cleanly re-acquiring `mr.worker` on `resume`.
 static BROWSER_WRITE_FENCED: AtomicBool = AtomicBool::new(false);
 
-/// Arms or disarms the browser session write fence (`H1` / `M1`).
+/// Arms or disarms the browser session write fence.
 pub fn set_browser_write_fenced(fenced: bool) {
     BROWSER_WRITE_FENCED.store(fenced, Ordering::SeqCst);
 }
@@ -860,7 +860,7 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
         page::log_kind("a newer matrix-rat's session and stores: kept, nothing opened");
         return blocked(Hold::Newer, kept, &format::newer_reason(since.as_deref()));
     }
-    // Clean up any leftovers of the phase 1 test build (`mrw.*` and `mrw-*`), before any
+    // Clean up any leftovers of the test build (`mrw.*` and `mrw-*`), before any
     // client opens a database and regardless of `mr.session`'s state.
     let mut changed = clean_leftovers(&local, session_storage.as_ref(), databases.as_deref()).await;
     // Before any client opens a database.
@@ -1095,7 +1095,7 @@ async fn restore_record(
     }
 }
 
-/// Best-effort logout of the phase 1 test build's device, then unconditional deletion of
+/// Best-effort logout of the test build's device, then unconditional deletion of
 /// `mrw.session`, `mrw.passphrase`, `mrw.oauth` and every `mrw-*` IndexedDB database.
 /// Whether it went to delete a database.
 async fn clean_leftovers(

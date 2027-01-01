@@ -14,14 +14,14 @@ use super::record::DeleteOutcome;
 use crate::time::Instant;
 
 /// How long the browser is given to delete a database, or to say whether one is there:
-/// a start never hangs on a wedged IndexedDB (`M2`).
+/// a start never hangs on a wedged IndexedDB.
 pub(crate) const DATABASE_WAIT: Duration = Duration::from_secs(5);
 
 /// Shared Web Lock held for the lifetime of any tab that opened IndexedDB stores
 /// (released automatically by the browser only when the tab closes or navigates away,
 /// matching when the browser closes its IndexedDB connections). Probed exclusively with
 /// `ifAvailable: true` before deleting `{store}::event_cache` so a reset never queues a
-/// permanently blocking `deleteDatabase` behind another open/stopped/crashed tab (`M2`).
+/// permanently blocking `deleteDatabase` behind another open/stopped/crashed tab.
 const IDB_LOCK: &str = "mr.idb";
 
 thread_local! {
@@ -155,7 +155,7 @@ fn resolvable() -> Option<(Promise, Function)> {
 /// Acquires a page-lifetime shared [`IDB_LOCK`] Web Lock before opening IndexedDB stores
 /// (idempotent). Never released while the page stays open, so another tab probing
 /// exclusive [`IDB_LOCK`] with `ifAvailable: true` detects open connections without
-/// queueing a blocking `deleteDatabase` (`M2`).
+/// queueing a blocking `deleteDatabase`.
 pub(crate) async fn hold_idb_shared_lock() {
     if IDB_SHARED_HELD.with(Cell::get) {
         return;
@@ -322,7 +322,7 @@ pub(crate) async fn try_exclusive_idb_lock() -> ExclusiveIdb {
 
 /// Deletes an IndexedDB database within [`DATABASE_WAIT`], reporting the real outcome
 /// (`Deleted`, `Blocked`, `Failed`, or `TimedOut`) so startup never hangs indefinitely
-/// or misreports a failed/blocked delete as succeeded (`M2`).
+/// or misreports a failed/blocked delete as succeeded.
 pub(crate) async fn delete_database(name: &str) -> DeleteOutcome {
     let Some(factory) = web_sys::window().and_then(|window| window.indexed_db().ok().flatten())
     else {

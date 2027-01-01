@@ -33,7 +33,7 @@ use crate::rt;
 pub(super) enum SessionEnd {
     Shutdown,
     /// Session ownership was lost (takeover after freeze or fatal JS trap): exit without
-    /// writing drafts, uploads, tokens, or search-dir pruning (`H1` / `M1`).
+    /// writing drafts, uploads, tokens, or search-dir pruning.
     Abandoned,
     /// The server no longer accepts our token.
     Expired,
@@ -110,7 +110,7 @@ impl Worker {
             Err(err) => {
                 let target = active.target.clone();
                 // Track a weak handle to the outgoing `Client` on BOTH native and wasm32
-                // so the A4-4 retry path never opens a second `Client` over the same
+                // so the retry below never opens a second `Client` over the same
                 // SQLite/IndexedDB stores while a stuck `SyncService` task still holds a
                 // strong clone.
                 let weak_client = active.client.downgrade();
@@ -118,7 +118,7 @@ impl Worker {
                 self.emit(MatrixEvent::SessionRestarting);
                 self.emit(MatrixEvent::Error(explain_any(&err)));
                 // Keep the session on disk: this may be a temporary problem.
-                // Try again shortly, unless told to stop or log out first (`A4-4`). The
+                // Try again shortly, unless told to stop or log out first. The
                 // session is closed once that is known, and always before its stores are
                 // touched again: for good before a logout deletes them, as at any logout.
                 if is_browser_panic_abandoned_any() {

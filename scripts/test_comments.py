@@ -51,7 +51,10 @@ PAGE = re.compile(r"(docs/[\w./-]+\.md),? +(?:[a-z]+ )?([A-Z]\d{1,2})\b")
 """What looks like such a number and is the name of something, wherever it stands."""
 NAMES = {"X11"}
 """The same, in the one file (or folder) that speaks of it."""
-NAMES_IN: dict[str, set[str]] = {}
+NAMES_IN: dict[str, set[str]] = {
+    "engine/src/matrix/source.rs": {"C1"},  # the control characters U+0080 to U+009F
+    "engine/src/upload/file_type.rs": {"P1"},  # how a PBM picture begins
+}
 
 
 def maybe(text: str) -> bool:

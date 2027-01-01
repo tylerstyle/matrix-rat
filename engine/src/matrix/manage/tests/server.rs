@@ -661,7 +661,7 @@ async fn knock_room_bob_knocks_alice_sees_and_accepts() {
     }
 }
 
-/// A room picture from bytes in memory (the browser's, web phase 2 step 8): bytes
+/// A room picture from bytes in memory (the browser's): bytes
 /// that are no picture are refused by the worker too, a picture is set (the
 /// room's details show it, its content is what was given) and removed again.
 /// Setup as for the other end-to-end tests.

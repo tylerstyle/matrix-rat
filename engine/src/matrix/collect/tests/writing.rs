@@ -664,7 +664,7 @@ five
     }
 }
 
-/// End-to-end M3 test through `archive::archive_at`: when `/messages` fails on the
+/// End-to-end test through `archive::archive_at`: when `/messages` fails on the
 /// first page and the room's event cache is empty, `archive_at` returns an error and
 /// leaves ZERO files in the target directory.
 #[tokio::test]

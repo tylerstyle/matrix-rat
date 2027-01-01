@@ -4,7 +4,7 @@
 /// Sanitizes a Rust source path (`Location::file()`) so crash logs and local crash notes
 /// never contain home directories, usernames, `/build/source/`, or `/nix/store/<hash>`.
 ///
-/// Shared by both the terminal and browser panic hooks (`A7-4`).
+/// Shared by both the terminal and browser panic hooks.
 pub fn place(file: &str) -> &str {
     if file.is_empty() {
         return "unknown";
@@ -99,7 +99,7 @@ fn place_raw(file: &str) -> &str {
     //    or when the segment immediately before `/src/` is a versioned crate directory
     //    (`<crate>-<ver>/src/...` without `/target/` or `/out/`). Otherwise fall back to
     //    basename so private repo names like `/home/alice/src/acme-client/lib.rs` or
-    //    `/home/alice/src/acme/benches/x.rs` never leak (N2).
+    //    `/home/alice/src/acme/benches/x.rs` never leak.
     if let Some(idx) = file.rfind("/src/") {
         let after = &file[idx + "/src/".len()..];
         if !after.is_empty() && !after.contains('/') {

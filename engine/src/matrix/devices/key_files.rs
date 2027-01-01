@@ -2,9 +2,8 @@
 //! in a folder that nobody else can look into, and appears under its name only when it is complete;
 //! it never takes the place of one that is there ([`Staging`]).
 //!
-//! The terminal's alone: the browser has no files to write the keys into or read them from (phase 2
-//! gives it downloads and the file picker), and matrix-sdk has no `export_room_keys` or
-//! `import_room_keys` there.
+//! The terminal's alone: in the browser, matrix-sdk has neither `export_room_keys` nor
+//! `import_room_keys`.
 
 #[cfg(not(target_family = "wasm"))]
 use std::ffi::OsStr;
