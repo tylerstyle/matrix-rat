@@ -92,8 +92,8 @@ impl Worker {
         // Supervised in a set that aborts on drop: it holds the client, and a session
         // that fails to start (an early return below) must not leave it running. If it
         // panics, `run_session`'s loop observes it and respawns with bounded backoff,
-        // saving once immediately on recovery so no rotated token is lost, with
-        // the same off-thread save, retry timer, and `SessionSaved` notice.
+        // saving once immediately on recovery so no rotated token is lost. A save
+        // that fails is tried again every `TOKENS_RETRY`, and how it went is told (`SessionSaved`).
         // The write fence, once down, asks it for the save that was put off
         // (`MatrixHandle::disarm_write_fence`): tokens refreshed while the page was frozen
         // were not written.

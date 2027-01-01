@@ -18,8 +18,8 @@
 //! - whether to start the sync sessions anew because the server fails on them
 //!   ([`SERVER_REPAIR_AFTER`]).
 //!
-//! What it was on the iPhone: one write of the event cache to
-//! IndexedDB failed, and matrix-sdk 0.20 kept in memory what it could not store; every later
+//! What it was on the iPhone: one write of the event cache to IndexedDB failed, and matrix-sdk
+//! keeps in memory what it could not store (see `sync_state::event_cache_failed`); every later
 //! sync failed against the store ("item not found"), and only a reload ended it.
 //!
 //! An answer is a response the SDK has taken in (`Client::wait_for_sync`). One alone proves

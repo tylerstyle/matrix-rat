@@ -181,7 +181,7 @@ fn deferred_files_show_waiting_stand_ins_cancel_cleanly_and_preserve_voice_metad
     assert_eq!(
         app.attach.voices.len(),
         1,
-        "deferred voice note was dropped by sweep()"
+        "deferred voice note was dropped by sweep_attachments()"
     );
     let voice_stand_in = waiting_stand_in(&app, 2).expect("deferred voice stand-in");
     assert_eq!(voice_stand_in.sending_label(), "◌ waiting");

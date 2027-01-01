@@ -46,13 +46,13 @@ STRING = re.compile(r"b?r(#*)\".*?\"\1|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\\n])*'|
 
 NUMBER = re.compile(
     r"(?<![\w#/.%\\&+-])(?:"
-    r"(?:[A-Z]{1,2}-)?[A-EG-Z]-?\d{1,2}(?:-\d{1,2})?(?:/[A-Z]\d{1,2}(?:-\d{1,2})?)*"
+    r"(?:[A-Z]{1,2}\d?-)?[A-EG-Z]-?\d{1,2}(?:-\d{1,2})?(?:/[A-Z]\d{1,2}(?:-\d{1,2})?)*"
     r"|F\d{1,2}(?=:)"
-    r"|(?:[Nn]it|[Ff]inding|[Ii]tem|[Rr]eview|[Rr]ound|Task) #?\d+[a-z]?|agy"
+    r"|(?:[Nn]it|[Ff]inding|[Ii]tem|[Rr]eview|[Rr]ound|Task) ?#?\d+[a-z]?|(?:[a-z]+-)?[Aa]gy|[a-z]+-claude"
     r")(?![\w-])"
 )
 """Quicker to look for: a text that has none of these has no such number."""
-MAYBE = re.compile(r"[A-Z]-?\d{1,2}(?!\w)|[NnFfIiRr](?:it|inding|tem|eview|ound) #?\d")
+MAYBE = re.compile(r"[A-Z]-?\d{1,2}(?!\w)|[NnFfIiRr](?:it|inding|tem|eview|ound) ?#?\d")
 PAGE = re.compile(r"(docs/[\w./-]+\.md),? +(?:[a-z]+ )?([A-Z]\d{1,2})\b")
 """What looks like such a number and is the name of something, wherever it stands."""
 NAMES = {"X11"}
@@ -72,7 +72,7 @@ NAMES_IN: dict[str, set[str]] = {
 
 
 def maybe(text: str) -> bool:
-    return "agy" in text or "Task " in text or MAYBE.search(text) is not None
+    return any(word in text for word in ("agy", "Agy", "-claude", "Task")) or MAYBE.search(text) is not None
 
 
 def parts(name: str, text: str) -> Iterator[re.Match[str]]:
@@ -134,7 +134,7 @@ def files() -> list[str]:
     return [
         name
         for name in listed
-        if name.endswith(SLASHES + HASHES + PAGES) and not name.startswith("vendor/") and (ROOT / name).is_file()
+        if name.endswith(SLASHES + HASHES + PAGES) and "/vendor/" not in name and (ROOT / name).is_file()
     ]
 
 
@@ -150,6 +150,8 @@ class Comments(unittest.TestCase):
             ("a.rs", "/* Nit 3: small */", ["Nit 3"]),
             ("a.mjs", "// Finding #2 & N5 / L1\n", ["Finding #2", "N5", "L1"]),
             ("a.rs", "// as agy found it (Task 211)\n", ["agy", "Task 211"]),
+            ("a.rs", "// R2-L1 and R3-N2, Nit5\n", ["R2-L1", "R3-N2", "Nit5"]),
+            ("a.rs", "// Agy saw it, matrix-agy, matrix-claude\n", ["Agy", "matrix-agy", "matrix-claude"]),
             ("a.rs", "// M-1 and Nit 9c\n// F16: as the others\n", ["M-1", "Nit 9c", "F16"]),
             ("a.rs", '// As L1 wants.\nassert!(a, "L1: closed");\n', ["L1"]),
             ("a.html", "<p>L1</p> <!-- as in N2 -->", ["N2"]),

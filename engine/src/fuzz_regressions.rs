@@ -324,7 +324,7 @@ fn a_matrix_to_link_with_a_percent_before_e_acute_starts_an_edit() {
     replay_case("edit_marks", "matrix-to-percent-e-acute");
 }
 
-/// The OSC 11 colour `#aéaaa` was sliced inside the é (termquery.rs).
+/// The OSC 11 colour `#aéaaa` was sliced inside the é (`shell/terminal/termquery.rs`).
 #[test]
 fn a_background_colour_with_e_acute_is_refused() {
     replay_case("osc11", "hash-a-e-acute");
