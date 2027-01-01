@@ -9,15 +9,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use matrix_sdk::Client;
 use matrix_sdk::notification_settings::NotificationSettings;
 use matrix_sdk::ruma::api::client::push::set_pushrule_actions;
 use matrix_sdk::ruma::push::{Action, HighlightTweakValue, RuleKind, SoundTweakValue, Tweak};
-use matrix_sdk::{Client, NotificationSettingsError};
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
 use super::MatrixEvent;
 use super::answer::{self, Listener as _, Missed, caught_within};
+use super::reach::Reach;
+use super::reason::of_push_rules;
 use crate::rt::{self, JoinHandle, JoinSet};
 
 /// The most keywords sent to the popup; the rest are only counted.
@@ -109,6 +111,8 @@ pub struct Keywords {
     /// it hears of the changes other clients make.
     settings: NotificationSettings,
     events: crate::matrix::MatrixEventTx,
+    /// Whether anybody is there, where the SDK does not say why a change failed.
+    reach: Reach,
     watcher: Option<JoinHandle<()>>,
     /// Asks the watcher to look again: a change made here is not announced by the
     /// settings until the server sends it back.
@@ -121,11 +125,13 @@ impl Keywords {
         client: Client,
         settings: NotificationSettings,
         events: crate::matrix::MatrixEventTx,
+        reach: Reach,
     ) -> Self {
         Self {
             client,
             settings,
             events,
+            reach,
             watcher: None,
             refresh: Arc::new(Notify::new()),
             tasks: JoinSet::new(),
@@ -163,7 +169,7 @@ impl Keywords {
                     self.refresh.clone(),
                     request,
                     BUDGET,
-                    add(self.settings.clone(), keyword.clone()),
+                    add(self.settings.clone(), keyword.clone(), self.reach.clone()),
                     mark_as_mention(self.client.clone(), keyword),
                 ));
             }
@@ -173,7 +179,7 @@ impl Keywords {
                     self.refresh.clone(),
                     request,
                     BUDGET,
-                    remove(self.settings.clone(), keyword),
+                    remove(self.settings.clone(), keyword, self.reach.clone()),
                     std::future::ready(Ok(())),
                 ));
             }
@@ -265,10 +271,10 @@ async fn change(
     refresh.notify_one();
 }
 
-async fn add(settings: NotificationSettings, keyword: String) -> Result<(), String> {
+async fn add(settings: NotificationSettings, keyword: String, reach: Reach) -> Result<(), String> {
     settings.add_keyword(keyword).await.map_err(|err| {
         tracing::warn!("a notification keyword could not be added");
-        format!("Could not add the keyword: {}", explain(&err))
+        format!("Could not add the keyword: {}", of_push_rules(&err, &reach))
     })
 }
 
@@ -298,28 +304,18 @@ async fn mark_as_mention(client: Client, keyword: String) -> Result<(), String> 
     })
 }
 
-async fn remove(settings: NotificationSettings, keyword: String) -> Result<(), String> {
+async fn remove(
+    settings: NotificationSettings,
+    keyword: String,
+    reach: Reach,
+) -> Result<(), String> {
     settings.remove_keyword(&keyword).await.map_err(|err| {
         tracing::warn!("a notification keyword could not be removed");
-        format!("Could not remove the keyword: {}", explain(&err))
+        format!(
+            "Could not remove the keyword: {}",
+            of_push_rules(&err, &reach)
+        )
     })
-}
-
-/// The SDK's errors do not say why; none of what they carry is worth quoting.
-fn explain(err: &NotificationSettingsError) -> &'static str {
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "foreign matrix_sdk NotificationSettingsError"
-    )]
-    match err {
-        NotificationSettingsError::UnableToAddPushRule
-        | NotificationSettingsError::UnableToRemovePushRule
-        | NotificationSettingsError::UnableToUpdatePushRule
-        | NotificationSettingsError::UnableToSavePushRules => {
-            "the server did not take the change; try again in a moment"
-        }
-        _ => "the server's notification rules did not allow it",
-    }
 }
 
 #[cfg(test)]

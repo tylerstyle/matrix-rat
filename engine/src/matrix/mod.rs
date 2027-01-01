@@ -125,6 +125,7 @@ mod previews;
 mod protocol;
 mod push;
 mod qr_login;
+mod reach;
 mod reason;
 mod receipts;
 mod recovery;

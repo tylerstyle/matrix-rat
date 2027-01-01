@@ -9,6 +9,7 @@
 //! - [`explain_any`] has it for an [`anyhow::Error`], which often holds sentences of ours as well,
 //!   from the outermost to the cause. Those stay as they are, and the first error of a library ends
 //!   the row.
+//! - [`of_push_rules`] has it for a change of the notification rules, of which the SDK says little.
 //!
 //! What a server says when it refuses something is the one text of others that is passed on: it can
 //! tell more than we know ("You are not invited"). It is made safe and short before. Everything else
@@ -19,9 +20,10 @@
 use std::error::Error;
 
 use matrix_sdk::ruma::api::error::{Error as ServerError, ErrorBody, ErrorKind};
-use matrix_sdk::{HttpError, RefreshTokenError};
+use matrix_sdk::{HttpError, NotificationSettingsError, RefreshTokenError};
 
 use super::paging::PageError;
+use super::reach::Reach;
 use super::requests;
 use crate::logsafe::{self, Why};
 use crate::text::{sanitize_line, truncate};
@@ -37,8 +39,7 @@ pub(super) fn explain(err: &(dyn Error + 'static)) -> String {
     {
         return refusal(kind, server_text(answer), logsafe::kind(err));
     }
-    let renewal = request.and_then(renewal);
-    let why = renewal.unwrap_or_else(|| logsafe::kind(err));
+    let why = kind(err);
     if why.timed_out() {
         requests::TOO_SLOW.to_owned()
     } else {
@@ -64,6 +65,33 @@ pub(super) fn explain_any(err: &anyhow::Error) -> String {
         }
     }
     told
+}
+
+fn kind(err: &(dyn Error + 'static)) -> Why {
+    let renewal = logsafe::request(err).and_then(renewal);
+    renewal.unwrap_or_else(|| logsafe::kind(err))
+}
+
+/// Why a change of the account's notification rules failed. The SDK's error names the step and drops
+/// what the request failed with, so nothing in it tells a refusal from a server that nobody reached.
+/// What is known besides is whether the sync reaches the server (`reach`). Where it does, or has not
+/// noticed yet that it does not, both are said.
+pub(super) fn of_push_rules(err: &NotificationSettingsError, reach: &Reach) -> &'static str {
+    match err {
+        NotificationSettingsError::UnableToAddPushRule
+        | NotificationSettingsError::UnableToRemovePushRule
+        | NotificationSettingsError::UnableToUpdatePushRule
+        | NotificationSettingsError::UnableToSavePushRules => {
+            if reach.is_lost() {
+                logsafe::NOT_REACHED
+            } else {
+                "the server did not answer or did not take it; try again in a moment"
+            }
+        }
+        // (Found out here, before the server is asked. Both hold the name of a rule.)
+        NotificationSettingsError::RuleNotFound(_) => "the rule for it is not there any more",
+        NotificationSettingsError::InvalidParameter(_) => "the rule for it is not valid",
+    }
 }
 
 /// What stands for `err` alone, without its causes, if it is a library's; `None` if its own text is

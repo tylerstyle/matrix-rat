@@ -36,6 +36,7 @@
 
 use std::time::Duration;
 
+use super::reach::Reach;
 use crate::logsafe::{self, Why};
 use crate::time::Instant;
 
@@ -235,6 +236,8 @@ pub(super) struct Retry {
     /// Whether the bar says that no answer comes. Nobody waits for one once the sync has
     /// failed or the network is gone; the next answer or start begins it anew.
     pub silence: Silence,
+    /// Whether anybody was there, for the rest of the worker.
+    reach: Reach,
 }
 
 impl Retry {
@@ -246,9 +249,16 @@ impl Retry {
         }
     }
 
+    /// Where it is noted whether the sync reaches the server.
+    pub(super) fn reach(&self) -> Reach {
+        self.reach.clone()
+    }
+
     /// The sync failed at `now` for `why`.
     pub(super) fn failed(&mut self, why: Why, now: Instant) -> Failed {
         self.silence.over();
+        self.reach
+            .set_lost(self.gone.is_some() || why.nobody_was_reached());
         // Only `due` brings the sync back (and tells the loop); a failure that comes with
         // that timer still finds it down.
         self.steady(now);
@@ -301,6 +311,7 @@ impl Retry {
             Some(_) => self.gone = None,
             None => {}
         }
+        self.reach.set_lost(false);
         self.answered_at.get_or_insert(now);
     }
 
@@ -314,6 +325,7 @@ impl Retry {
     /// failure, once an answer has come and it has held.
     pub(super) fn network_gone(&mut self, now: Instant) -> bool {
         self.gone = Some(now);
+        self.reach.set_lost(true);
         self.silence.over();
         self.answered_at = None;
         self.down_since.get_or_insert(now);
@@ -323,7 +335,12 @@ impl Retry {
     /// The app asks for the sync ([`Self::nudged`]): whether the network was gone before.
     /// What was on its way then may hang, so the sync is started again.
     pub(super) fn network_back(&mut self) -> bool {
-        self.gone.take().is_some()
+        let was_gone = self.gone.take().is_some();
+        if was_gone {
+            // Whether the server can be reached again only the next try tells.
+            self.reach.set_lost(false);
+        }
+        was_gone
     }
 
     /// The loop started the sync (again) at `now`, by itself or for [`Self::nudged`].
@@ -669,6 +686,42 @@ mod tests {
         assert!(!retry.due(answered + SETTLE - ms(1)).came_back);
         assert!(retry.due(answered + SETTLE).came_back);
         assert!(!retry.down() && !retry.offline());
+    }
+
+    /// Others ask whether anybody is there where their own error does not say it: nobody is only
+    /// where a try of the sync found nobody, or the browser says so, and until something is heard.
+    #[test]
+    fn nobody_is_there_only_while_a_try_found_nobody() {
+        let t0 = Instant::now();
+        let mut retry = Retry::default();
+        let reach = retry.reach();
+        assert!(!reach.is_lost(), "nothing was tried yet");
+        retry.failed(NO_ANSWER, t0);
+        assert!(reach.is_lost());
+        retry.started();
+        assert!(reach.is_lost(), "a start alone reaches nobody");
+        retry.answered(t0 + ms(100));
+        assert!(!reach.is_lost());
+
+        // A server that fails is there, and of one that hangs it is not known.
+        for why in [SERVER, logsafe::TIMED_OUT, STORE, logsafe::PLAIN_HTTP] {
+            retry.failed(NO_ANSWER, t0 + ms(200));
+            retry.failed(why, t0 + ms(300));
+            assert!(!reach.is_lost(), "{why}");
+        }
+
+        // What comes right after the network went was on its way before.
+        retry.network_gone(t0 + ms(20_000));
+        assert!(reach.is_lost());
+        retry.answered(t0 + ms(20_100));
+        assert!(reach.is_lost());
+        retry.stalled(t0 + ms(21_000));
+        assert!(reach.is_lost(), "there is still no network");
+        assert!(retry.network_back());
+        assert!(!reach.is_lost(), "the next try tells");
+        retry.failed(NO_ANSWER, t0 + ms(22_000));
+        assert!(!retry.network_back());
+        assert!(reach.is_lost(), "the network was never gone, the server is");
     }
 
     /// The browser can be wrong (a server on this very machine): the answers go on, and the

@@ -431,6 +431,7 @@ impl Worker {
             client.clone(),
             notification_settings.clone(),
             self.events.clone(),
+            retry.reach(),
         );
         let mut pusher = push::Push::new(client.clone(), self.events.clone());
         // Room management asks for the room list to be made again (a room muted here).
@@ -449,6 +450,7 @@ impl Worker {
         .with_crypto(active.crypto.clone())
         .with_bridges(bridges.clone())
         .with_direct_chats(direct_chats)
+        .with_reach(retry.reach())
         .with_door(door.clone());
         let mut devices =
             devices::Devices::new(client.clone(), self.events.clone()).with_door(door.clone());

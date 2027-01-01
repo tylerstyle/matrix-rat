@@ -62,6 +62,9 @@ pub const UNREADABLE_ANSWER: Why = Why::Word("unreadable answer");
 /// A message that something was to be done with is not where it was looked for.
 pub const NOT_THERE: Why = Why::Word("message not there");
 
+/// For the user, where nobody was there to ask ([`Why::nobody_was_reached`]).
+pub const NOT_REACHED: &str = "the server could not be reached";
+
 /// When nothing in the error is known.
 const OTHER: Why = Why::Word("other");
 
@@ -101,7 +104,7 @@ impl Why {
     /// error's text is in them, which is written for programmers.
     pub fn in_words(self) -> &'static str {
         if self.nobody_was_reached() {
-            return "the server could not be reached";
+            return NOT_REACHED;
         }
         match self {
             Self::Http { status: 429, .. } => "the server asks to slow down; try again in a moment",

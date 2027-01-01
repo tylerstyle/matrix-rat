@@ -7,6 +7,8 @@ use super::details::NotifyLevel;
 use super::{Failed, STEPS, UPGRADE_TIMEOUT, VIA_MAX, failed, leaving, room};
 use crate::matrix::invited;
 use crate::matrix::own_lists::DirectChats;
+use crate::matrix::reach::Reach;
+use crate::matrix::reason::of_push_rules;
 use crate::matrix::requests::{self, STEP};
 use crate::rt;
 use crate::text::{sanitize, sanitize_line};
@@ -27,23 +29,6 @@ use matrix_sdk::ruma::{
 };
 use matrix_sdk::{Client, NotificationSettingsError, Room, RoomState};
 use std::time::Duration;
-
-/// Notification settings fail without saying why; none of it is worth quoting.
-pub(super) fn explain_notify(err: &NotificationSettingsError) -> &'static str {
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "foreign matrix_sdk NotificationSettingsError"
-    )]
-    match err {
-        NotificationSettingsError::UnableToAddPushRule
-        | NotificationSettingsError::UnableToRemovePushRule
-        | NotificationSettingsError::UnableToUpdatePushRule
-        | NotificationSettingsError::UnableToSavePushRules => {
-            "the server did not take the change; try again in a moment"
-        }
-        _ => "this room's notification rules could not be read",
-    }
-}
 
 /// Which step of a change of the notifications failed, for the log.
 fn notify_step(err: &NotificationSettingsError) -> &'static str {
@@ -492,6 +477,7 @@ pub(super) async fn set_notify(
     client: &Client,
     room_id: &str,
     level: NotifyLevel,
+    reach: &Reach,
 ) -> Result<(), Failed> {
     let room = room(client, room_id)?;
     let mode = match level {
@@ -511,7 +497,7 @@ pub(super) async fn set_notify(
         Failed {
             text: format!(
                 "Could not change the notifications: {}",
-                explain_notify(&err)
+                of_push_rules(&err, reach)
             ),
             timed_out,
         }

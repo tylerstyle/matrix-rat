@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 
 use super::field::{Field, form_field};
 use super::hit::{HitId, InputTarget};
-use super::modal::{centered, draw_last_row, popup, row};
+use super::modal::{centered, draw_last_row, popup, row, rows_of_error};
 use crate::app::App;
 use crate::app::question::About;
 use crate::keywords::{KeywordsPopup, Pending, confirm_prompt};
@@ -69,12 +69,19 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
         input_y + 1
     };
 
-    let status_y = inner.height - 1;
+    // Why something did not work is there whole: the list gives way to it from below, down to its
+    // last row.
+    let (status, status_role) = status_text(state);
+    let free = inner.height.saturating_sub(list_top);
+    let status_rows = match status_role == Role::Error {
+        true => rows_of_error(&status, inner.width, free),
+        false => 1,
+    };
     let list = Rect::new(
         inner.x,
         inner.y + list_top,
         inner.width,
-        status_y.saturating_sub(list_top),
+        free.saturating_sub(status_rows),
     );
     let rows = list.height as usize;
     state
@@ -123,8 +130,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
             );
         }
     } else {
-        let (text, role) = status_text(state);
-        draw_last_row(frame, app, inner, (&text, role));
+        draw_last_row(frame, app, inner, (&status, status_role));
     }
 }
 
@@ -319,6 +325,46 @@ mod tests {
             }
             assert!(count >= 2, "{width}x{height}");
             assert!(terminal.backend().to_string().contains("The server said"));
+        }
+    }
+
+    /// With three keywords the list had every row above the last line, and the reason was cut: on
+    /// the phone after "the serve…".
+    #[test]
+    fn why_a_keyword_was_not_added_stands_there_whole_below_any_list() {
+        let nobody = "Could not add the keyword: the server could not be reached";
+        let either = "Could not remove the keyword: the server did not answer or did not take \
+                      it; try again in a moment";
+        let keyword = |n: usize| format!("word{n}");
+        for (width, height, phone) in [(41, 23, true), (80, 24, false)] {
+            for (count, error) in [0, 1, 3, 12, 40]
+                .map(|n| [(n, nobody), (n, either)])
+                .concat()
+            {
+                let at = format!("{width}x{height}, {count} keywords");
+                let mut app = App::demo();
+                if phone {
+                    app.set_platform(crate::platform::Platform::Browser);
+                    app.set_key_bar(true);
+                }
+                let list: Vec<_> = (0..count).map(keyword).collect();
+                let popup = KeywordsPopup::new(Some((list, count)));
+                app.modal = Some(Modal::Keywords(popup));
+                let _ = render_keywords(&mut app, width, height);
+                let first = app.hits.rect_of(HitId::KeywordRow(0));
+                let Some(Modal::Keywords(popup)) = &mut app.modal else {
+                    unreachable!()
+                };
+                popup.error = Some(error.to_owned());
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| crate::ui::draw(frame, &mut app))
+                    .unwrap();
+                let shown = crate::app::inventory::words_in_the_window(&app, &terminal);
+                assert!(shown.contains(error), "{at}: {shown}");
+                assert_eq!(app.hits.rect_of(HitId::KeywordRow(0)), first, "{at}");
+                assert_eq!(first.is_some(), count > 0, "{at}");
+            }
         }
     }
 

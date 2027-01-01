@@ -265,6 +265,13 @@ pub(super) fn draw_last_row(frame: &mut Frame, app: &App, inner: Rect, (text, ro
     }
 }
 
+/// How many of the last `free` rows a list leaves to [`draw_last_row`] for `error`, so that it is
+/// there whole. One row at least stays the list's.
+pub(super) fn rows_of_error(error: &str, columns: u16, free: u16) -> u16 {
+    let lines = wrap_at_spaces(&sanitize_line(error), columns.into()).len();
+    (lines as u16).min(free.saturating_sub(1)).max(1)
+}
+
 /// `text` cut or padded to exactly `columns` on screen.
 pub(super) fn fit(text: &str, columns: usize) -> String {
     let mut out = truncate(text, columns);

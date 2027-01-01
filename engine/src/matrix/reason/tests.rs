@@ -181,6 +181,47 @@ async fn a_server_nobody_reaches_is_told_so_wherever_the_error_of_the_request_is
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The SDK does not say why a change of the notification rules failed. "The server did not take it"
+/// was told where nobody had been there to take it.
+#[test]
+fn a_change_of_the_notification_rules_says_what_is_known_and_names_no_rule() {
+    use NotificationSettingsError as E;
+    let reach = Reach::default();
+    let of_a_request = [
+        E::UnableToAddPushRule,
+        E::UnableToRemovePushRule,
+        E::UnableToUpdatePushRule,
+        E::UnableToSavePushRules,
+    ];
+    for err in &of_a_request {
+        reach.set_lost(true);
+        assert_eq!(of_push_rules(err, &reach), NOT_REACHED, "{err}");
+        // It can be either of the two.
+        reach.set_lost(false);
+        let told = of_push_rules(err, &reach);
+        assert!(
+            told.contains("did not answer or did not take it"),
+            "{err}: {told}"
+        );
+    }
+    // These come before the server is asked.
+    for (err, expected) in [
+        (
+            E::RuleNotFound("!secret:example.org".into()),
+            "the rule for it is not there any more",
+        ),
+        (
+            E::InvalidParameter("!secret:example.org".into()),
+            "the rule for it is not valid",
+        ),
+    ] {
+        for lost in [true, false] {
+            reach.set_lost(lost);
+            assert_eq!(of_push_rules(&err, &reach), expected);
+        }
+    }
+}
+
 #[tokio::test]
 async fn sentences_of_ours_stay_before_the_reason_and_nothing_of_a_library_follows_it() {
     let err = anyhow::Error::from(matrix_sdk::Error::from(unreachable().await))
