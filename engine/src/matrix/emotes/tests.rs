@@ -6,6 +6,7 @@ use super::CacheState;
 use super::catalog::EmotePack;
 use super::events::{MAX_IMAGES_PER_PACK, MAX_NAME_WIDTH, MAX_SHORTCODE_LEN, is_valid_mxc};
 use crate::matrix::MatrixEvent;
+use crate::matrix::manage::{ManageEvent, RoomDetails};
 use crate::text::{is_blank, sanitize_line};
 
 /// Nothing in `pack` is over its limit, or could do something on the screen.
@@ -55,6 +56,23 @@ fn packs_wanted_without_a_room_leave_the_last_room_out() {
     assert_eq!(state.active_room, None);
 }
 
+/// The details of `room` that `event` brings, if they name its pack `key`.
+fn details_with_pack(
+    event: &Option<MatrixEvent>,
+    room: &str,
+    key: &str,
+) -> Option<Box<RoomDetails>> {
+    match event {
+        Some(MatrixEvent::Manage(ManageEvent::Info {
+            room_id,
+            result: Ok(details),
+        })) if room_id == room && details.image_packs.iter().any(|p| p.state_key == key) => {
+            Some(details.clone())
+        }
+        _ => None,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a local homeserver"]
 async fn sdk_image_packs_space_inheritance_and_global_toggle_round_trip() {
@@ -65,7 +83,7 @@ async fn sdk_image_packs_space_inheritance_and_global_toggle_round_trip() {
     use matrix_sdk::ruma::events::room::image_pack::{ImagePackImage, RoomImagePackEventContent};
     use matrix_sdk::ruma::{OwnedMxcUri, RoomId};
 
-    use super::super::manage::{ManageCmd, ManageEvent};
+    use super::super::manage::ManageCmd;
     use super::super::spaces::SpaceEdit;
     use super::super::{MatrixCmd, Paths, spawn};
 
@@ -274,16 +292,21 @@ async fn sdk_image_packs_space_inheritance_and_global_toggle_round_trip() {
             .await
             .expect("send room_pack");
 
-        // 4. Request packs for Room A -> verify room_pack then space_pack via SDK.
+        // 4. Request packs for Room A -> verify room_pack then space_pack via SDK. The room's
+        // details are told when they change, and only then: they can come before the catalog.
         handle.send(MatrixCmd::EnsureEmotePacks {
             room_id: Some(room_a.clone()),
         });
+        let mut details_a = None;
         let catalog_a = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                if let Some(MatrixEvent::EmotePacks {
+                let event = events.recv().await;
+                if let Some(details) = details_with_pack(&event, &room_a, "room_pack") {
+                    details_a = Some(details);
+                } else if let Some(MatrixEvent::EmotePacks {
                     room_id: Some(rid),
                     catalog,
-                }) = events.recv().await
+                }) = event
                     && rid == room_a
                 {
                     let has_room = catalog
@@ -321,21 +344,19 @@ async fn sdk_image_packs_space_inheritance_and_global_toggle_round_trip() {
         assert!(!catalog_a.packs[space_pos].is_enabled_globally);
 
         // Also verify ManageCmd::Info on Room A reports room_pack in RoomDetails.image_packs.
-        let details_a = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if let Some(MatrixEvent::Manage(ManageEvent::Info {
-                    room_id,
-                    result: Ok(d),
-                })) = events.recv().await
-                    && room_id == room_a
-                    && d.image_packs.iter().any(|p| p.state_key == "room_pack")
-                {
-                    break d;
+        let details_a = match details_a {
+            Some(details) => details,
+            None => tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let event = events.recv().await;
+                    if let Some(details) = details_with_pack(&event, &room_a, "room_pack") {
+                        break details;
+                    }
                 }
-            }
-        })
-        .await
-        .expect("RoomDetails.image_packs did not report room_pack");
+            })
+            .await
+            .expect("RoomDetails.image_packs did not report room_pack"),
+        };
         let info_pack = details_a
             .image_packs
             .iter()
