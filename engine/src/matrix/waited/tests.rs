@@ -1575,6 +1575,37 @@ async fn a_draft_that_is_gone_leaves_the_whole_note() {
     assert!(note.untold.unwrap().drafts == note.places);
 }
 
+/// As many places as a note can name are in there, and their drafts were sent or deleted since. A
+/// start is cut short once it has put another one there, and the old store is gone: the note names
+/// that one all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_note_has_room_for_what_a_start_is_about_to_write() {
+    let folder = Folder::new("full-note");
+    let client = session_in(&[ROOM]).await;
+    let gone = (0..MAX_NOTED).map(|n| place(&format!("!room{n}:localhost"), None));
+    let gone: Vec<Place> = gone.collect();
+    let note = Note {
+        places: gone.clone(),
+        untold: Some(Untold {
+            drafts: gone,
+            ..Untold::default()
+        }),
+        ..Note::default()
+    };
+    write_note(client.state_store(), &note).await.unwrap();
+    folder.old(1, ME).await.text(ROOM, "one").await;
+    let mut stores = failing(&client, &folder);
+    stores.notes = AtomicUsize::new(1);
+    bring_back(&stores).await;
+    assert_eq!(draft(&client, ROOM, None).await, "one");
+
+    let mut stores = failing(&client, &folder);
+    stores.looks = vec![(1, || Look::Gone)];
+    let came_back = bring_back(&stores).await.came_back;
+    let mut named = came_back.iter().flat_map(|it| it.places.iter().flatten());
+    assert!(named.any(|it| *it == place(ROOM, None)));
+}
+
 /// The longest note there can be is one that is read again: ids are 255 bytes at most, each of
 /// which may be one that JSON writes as six.
 #[tokio::test(flavor = "multi_thread")]

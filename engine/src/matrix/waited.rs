@@ -265,6 +265,8 @@ impl Note {
         note.places.clone_from(&next.places);
         note.number = next.number;
         let untold = note.untold.get_or_insert_default();
+        // (Without those that were sent or deleted since, or there may be no room for these.)
+        untold.drafts.retain(|place| note.places.contains(place));
         for place in places {
             untold.only_a_draft(place);
         }
