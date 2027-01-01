@@ -320,7 +320,8 @@ impl World {
             MatrixCmd::KeepDrafts { drafts, .. } => Some(drafts.clone()),
             _ => None,
         });
-        let last = last.unwrap_or_default();
+        let mut last = last.unwrap_or_default();
+        last.sort_by_cached_key(|draft| (draft.room_id.clone(), draft.thread.clone()));
         self.in_file.clear();
         if !self.app.offline_drafts.is_file_applied_for(ME) {
             let files = self.file.iter().chain(&self.change);

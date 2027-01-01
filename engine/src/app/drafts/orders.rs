@@ -511,6 +511,22 @@ impl World {
 
     // ----- the rest ----------------------------------------------------------------
 
+    fn goes_through(&mut self) {
+        for _ in 0..10 + self.dice.below(50) {
+            self.step();
+        }
+        self.all_is_there();
+    }
+
+    /// What is there in the end, and how the dice lie.
+    fn how_it_ends(&self) -> String {
+        let store: BTreeMap<_, _> = self.store.iter().collect();
+        let fates: BTreeMap<_, _> = self.words.iter().collect();
+        let others = [&self.waiting, &self.devices, &self.cuts];
+        let others = others.map(|dice| dice.as_ref().map(|dice| dice.0));
+        format!("{} {others:?} {store:?} {fates:?}", self.dice.0)
+    }
+
     fn step(&mut self) {
         if self.cut_rolls(24) {
             self.steps.push("killed".to_owned());
@@ -650,13 +666,7 @@ fn what_fails(
     // The shortest of each kind of failure (what, and after which step), and the numbers of all.
     let mut failed: BTreeMap<String, (Vec<u64>, u64, String)> = BTreeMap::new();
     let go = |seed: u64, tell: bool| {
-        std::panic::catch_unwind(|| {
-            let mut world = World::new(seed, tell, field, ends);
-            for _ in 0..10 + world.dice.below(50) {
-                world.step();
-            }
-            world.all_is_there();
-        })
+        std::panic::catch_unwind(|| World::new(seed, tell, field, ends).goes_through())
     };
     for seed in seeds {
         let order = go(seed, false);
@@ -732,6 +742,22 @@ fn a_draft_survives_a_password_that_gives_a_new_device() {
 #[test]
 fn a_draft_survives_a_start_that_is_cut_short() {
     go_through((0..ORDERS).map(u64::from), &[Ends::CutShort]);
+}
+
+/// Each number stands for one order. Else one that fails here may go through at the next run, and
+/// nobody finds out why.
+#[test]
+fn an_order_is_the_same_at_each_run() {
+    for ends in [Ends::WhatWaits, Ends::CutShort] {
+        for (seed, field) in (0..ORDERS).flat_map(|seed| [(seed, false), (seed, true)]) {
+            let [one, other] = [(), ()].map(|()| {
+                let mut world = World::new(u64::from(seed), false, field, ends);
+                world.goes_through();
+                world.how_it_ends()
+            });
+            assert_eq!(one, other, "{seed}, {ends:?}");
+        }
+    }
 }
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
