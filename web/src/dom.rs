@@ -891,6 +891,7 @@ pub(crate) fn keyboard_sample(metrics: VisualViewportMetrics) -> KeyboardSample 
         scroll_y: window()
             .and_then(|window| window.scroll_y().ok())
             .unwrap_or(0.0),
+        at_ms: now_ms(),
     }
 }
 

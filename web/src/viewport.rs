@@ -6,6 +6,10 @@
 //! `--vv-width`, `--vv-height`, `--vv-top`, and `--vv-left` at normal scale (and dropping
 //! them while pinch-zoomed) keeps the grid, composer, and key bar above the keyboard.
 
+mod after_turn;
+
+use after_turn::AfterTurn;
+
 /// Scale deviation from `1.0` beyond which the page counts as pinch-zoomed and keeps its
 /// full layout size instead of shrinking the grid to the zoomed window.
 pub const ZOOM_EPSILON: f64 = 0.01;
@@ -120,6 +124,8 @@ pub struct KeyboardSample {
     /// How far the page is scrolled down (`window.scrollY`). Nothing in it scrolls the page
     /// itself, so only the browser does ([`KeyboardTracker::pushed_up`]).
     pub scroll_y: f64,
+    /// When it was taken (milliseconds, on a clock that only goes on).
+    pub at_ms: f64,
 }
 
 impl KeyboardSample {
@@ -137,12 +143,25 @@ impl KeyboardSample {
     }
 }
 
-/// Tells from one sample to the next whether the on-screen soft keyboard is open.
+/// What [`KeyboardTracker`] has found out about the on-screen soft keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyboardState {
+    /// Whether it is open. While the page is pinch-zoomed, as it was before: its sizes say
+    /// nothing about a keyboard then.
+    pub open: bool,
+    /// How often it was seen to open.
+    pub openings: u32,
+}
+
+/// Tells from one sample to the next whether the on-screen soft keyboard is open. Everything
+/// that goes by the keyboard asks the page's one tracker: the margins at the edge that it
+/// covers, and what Enter does ([`crate::field::HardwareKeyboard`]).
 ///
 /// Where the keyboard covers only the visual viewport, [`soft_keyboard_open`] sees it at
 /// once. Browsers that follow the page's `interactive-widget=resizes-content` (Chrome on
 /// Android, web apps on the iOS home screen) shrink the layout viewport along with it, and
-/// the two heights stay equal; there, the page's own height before is what tells.
+/// the two heights stay equal; there, the page's own height before is what tells. And where iOS
+/// says too little of its keyboard, `after_turn` knows better.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct KeyboardTracker {
     /// The width `full` was seen at.
@@ -151,6 +170,12 @@ pub struct KeyboardTracker {
     full: f64,
     /// The smallest height since the keyboard opened, while it is open.
     low: Option<f64>,
+    /// Whether it is taken for open at a width where the height without it was not seen since.
+    guessed: bool,
+    /// What the last sample at normal scale said.
+    state: KeyboardState,
+    /// What iOS does not say after a turn.
+    after_turn: AfterTurn,
 }
 
 /// Whether `height` misses so much of `full`, which may be the whole screen's, that the
@@ -160,14 +185,63 @@ fn lower_by_a_keyboard(full: f64, height: f64) -> bool {
 }
 
 impl KeyboardTracker {
-    /// Takes the next sample and says whether the keyboard is open. A pinch-zoomed page and
-    /// invalid values never count as open, and leave what is known as it is.
+    /// For a page that has just started, in a browser of iOS or in another one.
+    pub fn new(ios: bool) -> Self {
+        Self {
+            after_turn: AfterTurn::new(ios),
+            ..Self::default()
+        }
+    }
+
+    /// Takes the next sample and says whether the page has to leave its edge to an open
+    /// keyboard. A pinch-zoomed page and invalid values never count as that, and leave what is
+    /// known as it is ([`KeyboardTracker::state`]).
     pub fn update(&mut self, sample: KeyboardSample) -> bool {
         if viewport_pin(sample.metrics).is_none() {
             return false;
         }
         self.follow(sample);
-        self.low.is_some() || soft_keyboard_open(sample.layout_h, sample.metrics)
+        let told = self.low.is_some() || soft_keyboard_open(sample.layout_h, sample.metrics);
+        let left = told.then(|| self.height_left(sample));
+        let hidden = self.after_turn.hides_one(sample, self.state.open, left);
+        let open = told || hidden;
+        if open && !self.state.open {
+            self.state.openings = self.state.openings.wrapping_add(1);
+        }
+        self.state.open = open;
+        open
+    }
+
+    /// What the samples so far say of the keyboard.
+    pub const fn state(&self) -> KeyboardState {
+        self.state
+    }
+
+    /// How the page should be pinned ([`viewport_pin`]), for a sample already taken
+    /// ([`KeyboardTracker::update`]): above the whole keyboard, also where iOS tells only of a
+    /// part of it.
+    pub fn pin(&self, sample: KeyboardSample) -> Option<ViewportPin> {
+        let told = viewport_pin(sample.metrics)?;
+        let height = self.after_turn.height(sample).unwrap_or(told.height);
+        Some(ViewportPin { height, ..told })
+    }
+
+    /// A key was pressed that only a real keyboard has
+    /// ([`crate::keys::only_on_a_real_keyboard`]): what the browser says of the sizes is right
+    /// again, and what looked like the phone's keyboard is the browser's bars and the strip for a
+    /// real one. Returns whether that is news, and the page has to be looked at anew.
+    ///
+    /// Elsewhere than on iOS some keyboards on the screen have arrows, too. There such a key
+    /// speaks only against one that was taken for open by a turn.
+    pub fn real_key(&mut self) -> bool {
+        let doubted = self.after_turn.trust();
+        let taken_for_open = self.low.is_some() && (self.guessed || self.after_turn.on_ios());
+        if taken_for_open {
+            self.low = None;
+            // The next sample says how high the page is without one.
+            self.full = 0.0;
+        }
+        doubted || taken_for_open
     }
 
     /// Whether the browser pushed the page up although the page made room for the keyboard
@@ -207,28 +281,36 @@ impl KeyboardTracker {
         }
     }
 
-    /// Whether `height` says that the keyboard is gone, which left `low` at the least.
+    /// Whether `height` says that the keyboard is gone, which left `low` at the least. More
+    /// height alone does not, while a keyboard's is still missing: a browser may tell of a turn
+    /// in steps, the new width with the old keyboard's height first.
     fn is_back(&self, low: f64, height: f64) -> bool {
-        height - low >= KEYBOARD_OPEN_THRESHOLD_PX
-            || self.full - height < KEYBOARD_OPEN_THRESHOLD_PX
+        self.full - height < KEYBOARD_OPEN_THRESHOLD_PX
+            || (height - low >= KEYBOARD_OPEN_THRESHOLD_PX
+                && !lower_by_a_keyboard(self.full, height))
     }
 
     fn follow(&mut self, sample: KeyboardSample) {
         let height = sample.metrics.height;
         if (sample.metrics.width - self.width).abs() > 0.5 {
-            // Turned, or a window of another size.
+            // Turned, or a window of another size. A keyboard that was closed before is not open
+            // for that, or a real one would pass for it: on a tablet held sideways the browser's
+            // bars and the strip for a real keyboard can take as much as it does. Only what iOS
+            // said of it may have been too little.
+            let may_be_open = self.low.is_some()
+                || (sample.text_focused && (self.width == 0.0 || self.after_turn.doubted()));
             self.width = sample.metrics.width;
             let open = match sample.screen_height() {
                 // As wide as the screen: its height says what is missing.
                 Some(screen) => {
                     self.full = screen;
-                    (sample.text_focused || self.low.is_some())
-                        && lower_by_a_keyboard(screen, height)
+                    may_be_open && lower_by_a_keyboard(screen, height)
                 }
                 // A part of the screen: an open keyboard stays open unless the height is back.
                 None => self.low.is_some_and(|low| !self.is_back(low, height)),
             };
             self.low = open.then(|| self.height_left(sample));
+            self.guessed = open;
             if !open {
                 self.full = height;
             }
@@ -250,6 +332,7 @@ impl KeyboardTracker {
                 self.full = self.full.max(height);
                 if self.full - height >= KEYBOARD_OPEN_THRESHOLD_PX {
                     self.low = Some(self.height_left(sample));
+                    self.guessed = false;
                 }
             }
             // No keyboard without a text field: a window made lower, a split screen.
@@ -751,6 +834,7 @@ mod tests {
             text_focused,
             screen: Some((402.0, 874.0)),
             scroll_y: 0.0,
+            at_ms: 0.0,
         }
     }
 
@@ -953,6 +1037,11 @@ mod tests {
         for _ in 0..3 {
             assert!(!keyboard.update(small(800.0, 260.0)));
         }
+        // Nor after its keyboard was open, and is gone as it is turned.
+        assert!(!keyboard.update(small(360.0, 700.0)));
+        assert!(keyboard.update(small(360.0, 400.0)));
+        assert!(!keyboard.update(small(360.0, 700.0)));
+        assert!(!keyboard.update(small(800.0, 260.0)));
         // A large tablet held upright has a flat keyboard, seen when it is turned.
         let tablet = |width: f64, height: f64| KeyboardSample {
             screen: Some((1024.0, 1366.0)),
@@ -966,6 +1055,79 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_that_the_browser_tells_of_in_steps_keeps_the_keyboard_open() {
+        let mut keyboard = KeyboardTracker::default();
+        keyboard.update(resized(402.0, 812.0, false));
+        assert!(keyboard.update(resized(402.0, 416.0, true)));
+        // Sideways with the keyboard's height from upright, then with its own.
+        assert!(keyboard.update(resized(874.0, 6.0, true)));
+        assert!(keyboard.update(resized(874.0, 150.0, true)));
+        // And upright again with the height from sideways first.
+        assert!(keyboard.update(resized(402.0, 150.0, true)));
+        assert!(keyboard.update(resized(402.0, 416.0, true)));
+        assert_eq!(keyboard.state().openings, 1);
+        assert!(!keyboard.update(resized(402.0, 714.0, true)));
+    }
+
+    #[test]
+    fn a_keyboard_that_gets_much_lower_is_still_open() {
+        // Its emoji with a search field, and its letters again.
+        let mut keyboard = KeyboardTracker::default();
+        keyboard.update(resized(402.0, 812.0, false));
+        assert!(keyboard.update(resized(402.0, 290.0, true)));
+        assert!(keyboard.update(resized(402.0, 430.0, true)));
+        assert!(!keyboard.update(resized(402.0, 812.0, true)));
+    }
+
+    #[test]
+    fn who_types_on_a_real_keyboard_alone_sees_no_other_one_open_by_turning_a_tablet() {
+        // The browser's bars and the strip for a real keyboard together take a good quarter of
+        // the height sideways.
+        let tablet = |width: f64, height: f64| KeyboardSample {
+            screen: Some((800.0, 1280.0)),
+            ..resized(width, height, true)
+        };
+        let mut keyboard = KeyboardTracker::default();
+        for _ in 0..2 {
+            assert!(!keyboard.update(tablet(800.0, 1062.0)));
+            assert!(!keyboard.update(tablet(1280.0, 582.0)));
+        }
+        assert_eq!(keyboard.state(), KeyboardState::default());
+        // The one on the screen is seen as ever when it opens, and is no reason either once it
+        // has gone.
+        assert!(keyboard.update(tablet(1280.0, 330.0)));
+        assert!(keyboard.update(tablet(800.0, 760.0)));
+        assert!(!keyboard.update(tablet(800.0, 1062.0)));
+        assert!(!keyboard.update(tablet(1280.0, 582.0)));
+        assert_eq!(keyboard.state().openings, 1);
+    }
+
+    #[test]
+    fn a_zoomed_page_leaves_what_is_known_of_the_keyboard_and_each_opening_counts() {
+        let zoomed = KeyboardSample {
+            metrics: vv(201.0, 208.0, 0.0, 0.0, 2.0),
+            ..resized(402.0, 416.0, true)
+        };
+        let mut keyboard = KeyboardTracker::default();
+        for openings in 1..=3 {
+            keyboard.update(resized(402.0, 812.0, true));
+            assert!(!keyboard.state().open);
+            keyboard.update(resized(402.0, 416.0, true));
+            keyboard.update(resized(402.0, 372.0, true));
+            let open = KeyboardState {
+                open: true,
+                openings,
+            };
+            assert_eq!(keyboard.state(), open);
+            // The page has its full size then, and its edge to itself.
+            assert!(!keyboard.update(zoomed));
+            assert_eq!(keyboard.state(), open);
+            assert!(keyboard.update(resized(402.0, 416.0, true)));
+            assert_eq!(keyboard.state(), open);
+        }
+    }
+
+    #[test]
     fn a_keyboard_over_the_layout_is_seen_as_before_and_zoom_and_bad_values_change_nothing() {
         let mut keyboard = KeyboardTracker::default();
         let over = |height: f64, scale: f64| KeyboardSample {
@@ -974,6 +1136,7 @@ mod tests {
             text_focused: false,
             screen: None,
             scroll_y: 0.0,
+            at_ms: 0.0,
         };
         assert!(!keyboard.update(over(844.0, 1.0)));
         assert!(keyboard.update(over(440.0, 1.0)));

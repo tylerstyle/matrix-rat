@@ -7,11 +7,7 @@ use matrix_rat_engine::engine::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, T
 use super::composition::CompositionGuard;
 use crate::keybar::{self, ModifierLatch};
 use crate::keys::{self, KeyDown};
-use crate::viewport::ZOOM_EPSILON;
-
-/// Minimum vertical drop (in CSS pixels) below the tallest layout height at the current
-/// width to count a `visualViewport` shrink as the soft keyboard opening.
-pub const SOFT_KEYBOARD_SHRINK_PX: f64 = 120.0;
+use crate::viewport::KeyboardState;
 
 /// Tracks whether a physical hardware keyboard has been observed typing on the native
 /// text field during this page session.
@@ -24,27 +20,25 @@ pub const SOFT_KEYBOARD_SHRINK_PX: f64 = 120.0;
 /// composer stays native (inserting a new line) until a printable hardware keydown (a
 /// single non-control character `key` with `keyCode != 229`) has been seen on the field.
 ///
-/// If a soft-keyboard `visualViewport` shrink later returns after the viewport expanded
-/// (e.g. a Bluetooth keyboard was disconnected and the soft keyboard opened again), the
-/// flag resets so Return inserts a new line again.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// An iPhone's own keyboard sends its letters as a real one does. So while the soft keyboard
+/// is open Enter is its Return, whatever was seen; and when it opens again (e.g. a Bluetooth
+/// keyboard was disconnected), a real one has to be seen anew. Whether it is open is not
+/// judged here ([`crate::viewport::KeyboardTracker`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HardwareKeyboard {
     seen: bool,
-    soft_open: bool,
-    full_height: f64,
-    last_width: f64,
+    soft: KeyboardState,
 }
 
 impl HardwareKeyboard {
     /// Whether a physical hardware keyboard is currently active for composer Enter:
-    /// a printable keydown was observed in the composer AND no soft keyboard is visibly
-    /// open (shrinking `visualViewport`).
+    /// a printable keydown was observed in the composer AND no soft keyboard is open.
     pub const fn is_active(self) -> bool {
-        self.seen && !self.soft_open
+        self.seen && !self.soft.open
     }
 
     /// Whether a physical hardware keyboard has been observed typing in the composer
-    /// since the last soft-keyboard shrink.
+    /// since the soft keyboard opened last.
     pub const fn seen(self) -> bool {
         self.seen
     }
@@ -65,33 +59,13 @@ impl HardwareKeyboard {
         }
     }
 
-    /// Updates soft-keyboard visibility from a `visualViewport` sample (CSS pixels).
-    /// Resets [`Self::seen`] when the soft keyboard re-opens (a shrink transition from
-    /// unshrunk to shrunk by at least [`SOFT_KEYBOARD_SHRINK_PX`] at normal scale).
-    pub fn observe_viewport(&mut self, width: f64, height: f64, scale: f64) {
-        if !width.is_finite()
-            || !height.is_finite()
-            || !scale.is_finite()
-            || width <= 0.0
-            || height <= 0.0
-            || (scale - 1.0).abs() > ZOOM_EPSILON
-        {
-            return;
-        }
-        if self.last_width == 0.0 || (width - self.last_width).abs() > 1.0 {
-            self.last_width = width;
-            self.full_height = height;
-            self.soft_open = false;
-            return;
-        }
-        if height > self.full_height {
-            self.full_height = height;
-        }
-        let shrunk = (self.full_height - height) >= SOFT_KEYBOARD_SHRINK_PX;
-        if shrunk && !self.soft_open {
+    /// Takes over what is known of the soft keyboard now, before a key is judged. Forgets what
+    /// was seen before it opened.
+    pub fn follow(&mut self, soft: KeyboardState) {
+        if soft.openings != self.soft.openings {
             self.seen = false;
         }
-        self.soft_open = shrunk;
+        self.soft = soft;
     }
 }
 
@@ -442,3 +416,5 @@ pub fn beforeinput_action_for(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod turned;

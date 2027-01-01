@@ -386,7 +386,8 @@ pub(crate) struct Shell {
     /// Primary pointer coarseness (`matchMedia("(pointer: coarse)")`) plus the most recent
     /// observed `PointerEvent.pointerType` (`"touch"` vs `"mouse"`).
     pointer_modality: Cell<field::PointerModality>,
-    /// Hardware-keyboard observation state for coarse-pointer composer Enter handling.
+    /// The keys that speak for a real keyboard, for what Enter does in the composer on a phone;
+    /// to be asked through `Shell::hardware_keyboard` (`input.rs`), which knows of the phone's own.
     hardware_keyboard: Cell<field::HardwareKeyboard>,
     /// Whether this shell runs the `?demo` room instead of a real Matrix session.
     demo: bool,
