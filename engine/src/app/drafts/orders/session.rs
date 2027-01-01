@@ -260,18 +260,9 @@ impl World {
         // tells it what became of a draft it has.)
         if !self.app.offline_drafts.is_file_applied_for(ME) {
             let drafts = self.file.iter().flat_map(|file| &file.drafts);
-            let words = drafts.clone().flat_map(|draft| words_of(&draft.text));
+            let words = drafts.flat_map(|draft| words_of(&draft.text));
             let gone = words.filter(|word| self.words[*word].1 != Fate::Written);
             self.may_return.extend(gone.map(str::to_owned));
-            // (Nor does the app know then what the first one was shown before that file: what it
-            // keeps of it is as if it was theirs, and stays beside the file's.)
-            for draft in drafts {
-                let scope = (draft.room_id.clone(), draft.thread.clone());
-                let kept = self.kept_of(&scope);
-                let kept: HashSet<&str> = kept.iter().flat_map(|text| words_of(text)).collect();
-                let twice = words_of(&draft.text).filter(|word| kept.contains(word));
-                self.may_double.extend(twice.map(str::to_owned));
-            }
         }
         self.told(MatrixEvent::LoggedIn {
             user_id: BOB.to_owned(),

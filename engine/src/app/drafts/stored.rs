@@ -204,12 +204,7 @@ impl App {
         };
         // (What an older session of this run was given at its end is in there, too, and is not
         // from before.)
-        if self.offline_drafts.file_due.is_some() && !self.offline_drafts.is_new(&scope) {
-            self.offline_drafts
-                .first_told
-                .entry(scope.clone())
-                .or_insert_with(|| unseen.to_owned());
-        }
+        self.offline_drafts.told_first(&scope, unseen);
         let open = self.draft_scope().as_ref() == Some(&scope);
         let here = match open {
             true => self.draft_text(&scope),

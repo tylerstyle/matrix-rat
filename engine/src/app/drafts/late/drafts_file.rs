@@ -833,6 +833,43 @@ fn a_drafts_file_that_is_left_alone_is_not_changed_for_the_account_before() {
     assert!(run.app.take_pending_drafts_at_close().is_none());
 }
 
+/// The same, and another account has a session in between. It changes nothing in what the first
+/// one was told, whose drafts file is still to be read when it is back: what the user made of the
+/// draft takes its place, or the draft goes if they had deleted it.
+#[test]
+fn what_an_account_was_told_is_known_after_a_session_of_another_one() {
+    for (file, quits) in [
+        (KEPT, false),
+        (KEPT, true),
+        ("another draft", false),
+        ("another draft", true),
+        ("", false),
+        ("", true),
+    ] {
+        let mut run = super::another_room();
+        run.app.perform(Action::OpenRoom(1));
+        run.answer();
+        run.pause();
+        assert_eq!(run.composer(), OLD);
+        run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        run.app.modal = None;
+        run.app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@bob:x".to_owned(),
+        });
+        run.new_device();
+        assert_eq!(run.held(), OLD);
+        if quits {
+            run.must_log_in_again();
+            let left = run.quit_before_the_file_is_read(&[(file, false)]);
+            assert_eq!(left, [(file.to_owned(), false)]);
+        } else {
+            run.read_file(file, false);
+            run.work();
+            assert_eq!(run.held(), file);
+        }
+    }
+}
+
 /// The drafts file is looked for, and the session ends for good; another account logs in before
 /// the answer comes. That there is none for the first says nothing of the file of the second:
 /// it is still to be read, and what was stored as its session began is known until then.
