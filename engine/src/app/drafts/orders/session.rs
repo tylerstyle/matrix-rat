@@ -332,7 +332,7 @@ impl World {
             (true, Some(aside)) => (&mut aside.store, &mut aside.list),
             _ => (&mut self.store, &mut self.list),
         };
-        let mut texts = Vec::new();
+        let (mut texts, mut went_below) = (Vec::new(), Vec::new());
         let mut now = list.clone();
         for draft in last {
             let scope = (draft.room_id.clone(), draft.thread.clone());
@@ -344,6 +344,10 @@ impl World {
                 true => now.remove(&scope),
                 false => now.insert(scope.clone()),
             };
+            if below {
+                let first = first.unwrap_or(&there).clone();
+                went_below.push((first, told.clone()));
+            }
             texts.push((scope, told, text, below));
         }
         let listed = now == *list || !list_fails;
@@ -379,6 +383,9 @@ impl World {
         }
         for (there, told) in not_said {
             self.is_kept_unsaid(&there, &told);
+        }
+        for (first, told) in went_below {
+            self.goes_on_below(&first, &told);
         }
         self.steps.push(format!("  the store has: {confirmed:?}"));
         if !confirmed.is_empty() {

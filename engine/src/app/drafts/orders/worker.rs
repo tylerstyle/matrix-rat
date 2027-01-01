@@ -151,9 +151,10 @@ impl World {
                 if !std::mem::replace(&mut first.below, true) {
                     before.truncate(without_written(&before, &text).len());
                 }
-                let text = below_stored(&before, &text);
-                first.text = Some(before);
-                text
+                let joined = below_stored(&before, &text);
+                first.text = Some(before.clone());
+                self.goes_on_below(&before, &text);
+                joined
             } else {
                 *first = First {
                     told: true,
@@ -162,6 +163,7 @@ impl World {
                 };
                 text
             };
+            let first = self.firsts.entry(scope.clone()).or_default();
             if first.asked
                 && !first.told
                 && let Some(text) = &first.text
@@ -199,15 +201,42 @@ impl World {
         }
     }
 
+    /// `written` goes below `stored`, which nobody has told the app, or not since something came back
+    /// there. If it goes on from a draft that the user had seen before, and the store still ends with
+    /// that, the draft is there twice: the same words may have been written twice, so nobody takes
+    /// one of the two out.
+    pub(super) fn goes_on_below(&mut self, stored: &str, written: &str) {
+        let stored: Vec<&str> = stored.split("\n\n").collect();
+        let written: Vec<&str> = written.split("\n\n").collect();
+        // (All of it is what `below_stored` sees.)
+        let common = (1..written.len()).rev();
+        let mut common = common.filter(|n| stored.ends_with(&written[..*n]));
+        let Some(twice) = common.next() else {
+            return;
+        };
+        let twice = written[..twice].iter().flat_map(|text| words_of(text));
+        let twice: Vec<String> = twice.map(str::to_owned).collect();
+        self.may_return.extend(twice.iter().cloned());
+        self.may_double.extend(twice);
+    }
+
     /// The app hears `event`.
     fn hear(&mut self, event: MatrixEvent) {
         let mut sent = Vec::new();
         match &event {
             // (From here on the store is not the only one that has it.)
             MatrixEvent::Draft {
-                room_id, thread, ..
+                room_id,
+                thread,
+                text,
             } => {
-                self.confirmed.remove(&(room_id.clone(), thread.clone()));
+                let scope = (room_id.clone(), thread.clone());
+                self.confirmed.remove(&scope);
+                if !self.app.drafts.told.contains(&scope) {
+                    for own in self.texts_of(&scope) {
+                        self.goes_on_below(text, &own);
+                    }
+                }
             }
             MatrixEvent::LoggedIn { .. } => return self.logs_in(event),
             MatrixEvent::TextQueued(send) => {

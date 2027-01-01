@@ -751,7 +751,7 @@ fn an_order_is_the_same_at_each_run() {
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 147] = [
+const FAILED_ONCE: [u64; 150] = [
     77,
     109,
     200,
@@ -899,6 +899,9 @@ const FAILED_ONCE: [u64; 147] = [
     13000084293,
     13000093335,
     17000099278,
+    7000003983,
+    7000039795,
+    17000016540,
 ];
 
 #[test]
