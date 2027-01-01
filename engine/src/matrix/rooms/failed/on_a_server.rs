@@ -567,8 +567,12 @@ async fn a_change_that_is_refused_once_its_message_went_out_can_be_retried_or_di
         let messages = messages.await;
         // (That the change is out she hears by a sync, and none comes here.)
         if !retried {
-            assert!(messages.iter().any(|message| message.body == original));
-            assert!(messages.iter().all(|message| message.body != edited));
+            let all: Vec<_> = messages
+                .iter()
+                .map(|m| (&m.body, m.edited, m.state))
+                .collect();
+            assert!(all.iter().any(|(body, ..)| **body == original), "{all:?}");
+            assert!(all.iter().all(|(body, ..)| **body != edited), "{all:?}");
         }
         let seen = bob
             .sees_soon("the next message", |seen| says(seen, &after))
