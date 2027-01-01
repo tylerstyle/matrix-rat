@@ -230,7 +230,8 @@ impl StoredDrafts {
                         text: OnceCell::new_with(Some(before.to_owned())),
                         ..First::default()
                     };
-                    if first.told.load(Ordering::Relaxed) {
+                    // (In one step: who is about to tell the UI the other one does, or this is told.)
+                    if first.told.swap(true, Ordering::Relaxed) {
                         before.is_over();
                     }
                     conversation.replace(before);
