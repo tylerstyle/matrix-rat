@@ -99,7 +99,7 @@ async fn wait_for_room_keys_handles_lag_idle_from_last_fetch_no_wait_and_room_fi
     assert_eq!(lag_count1, 0);
     assert!(utd_indices_to_retry(&evs, &arrived1, lagged1).is_empty());
 
-    // 2. (a) Broadcast lag: stream yields Err(()) without delivering the session ID ->
+    // 2. Broadcast lag: stream yields Err(()) without delivering the session ID ->
     //    `lagged` becomes true and `utd_indices_to_retry` falls back to ALL UTDs.
     let (tx_lag, mut rx_lag) =
         tokio::sync::mpsc::unbounded_channel::<Result<Vec<RoomKeyInfo>, ()>>();
@@ -127,7 +127,7 @@ async fn wait_for_room_keys_handles_lag_idle_from_last_fetch_no_wait_and_room_fi
     assert_eq!(lag_count, 1);
     assert_eq!(utd_indices_to_retry(&evs, &arrived_lag, lagged), vec![0, 1]);
 
-    // 3. (b) Idle clock starts at `last_page_fetch`: if `last_page_fetch` is already
+    // 3. Idle clock starts at `last_page_fetch`: if `last_page_fetch` is already
     //    older than `idle_wait`, `wait_for_room_keys` returns immediately (0 wait).
     let (_tx_old, mut rx_old) =
         tokio::sync::mpsc::unbounded_channel::<Result<Vec<RoomKeyInfo>, ()>>();
@@ -158,7 +158,7 @@ async fn wait_for_room_keys_handles_lag_idle_from_last_fetch_no_wait_and_room_fi
         t_old.elapsed()
     );
 
-    // 4. (c) M3 fallback (`first_page_failed`) sets `fetched_any_page = false` so no
+    // 4. A first page that fails (`first_page_failed`) sets `fetched_any_page = false` so no
     //    server-key wait is triggered at all.
     let failed = page_backward_from(
         &rules(),
@@ -173,7 +173,7 @@ async fn wait_for_room_keys_handles_lag_idle_from_last_fetch_no_wait_and_room_fi
     assert!(!failed.fetched_any_page);
     assert!(failed.last_page_fetch.is_none());
 
-    // 5. (e) Arrived key for `target_room` (backup OR to-device): stops immediately well
+    // 5. Arrived key for `target_room` (backup OR to-device): stops immediately well
     //    before idle_wait and selects ONLY the UTD whose session arrived.
     let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<Result<Vec<RoomKeyInfo>, ()>>();
     let stream2 = futures::stream::poll_fn(move |cx| rx2.poll_recv(cx));

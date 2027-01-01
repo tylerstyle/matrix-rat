@@ -105,7 +105,7 @@ fn read_scoped_header(
     }
 }
 
-/// Streaming WebM/Matroska Opus -> Ogg/Opus remuxer (`A1-6`).
+/// Streaming WebM/Matroska Opus -> Ogg/Opus remuxer.
 ///
 /// Accepts incremental `MediaRecorder` chunks via [`Self::push`], emitting completed Ogg
 /// pages immediately into the output buffer and discarding consumed WebM bytes after each

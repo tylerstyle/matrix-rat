@@ -232,7 +232,7 @@ mod tests {
         assert_eq!(run(sh("exec sleep 600"), true, short).await, None);
     }
 
-    /// A6-13: clicks while a window is being raised start no helpers of their own
+    /// Clicks while a window is being raised start no helpers of their own
     /// (before, each click started a thread and a helper, without bound).
     #[tokio::test]
     async fn one_window_raise_runs_at_a_time() {

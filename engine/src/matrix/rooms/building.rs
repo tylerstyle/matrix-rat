@@ -194,7 +194,7 @@ impl Timelines {
     }
 
     /// Runs `work` against whichever timeline (detached or live) the user currently has
-    /// open for `(room_id, self.thread)`, building off-loop on cache miss (`A4-8`).
+    /// open for `(room_id, self.thread)`, building off-loop on cache miss.
     pub(super) async fn with_active_timeline<F, Fut>(
         &mut self,
         room_id: &str,

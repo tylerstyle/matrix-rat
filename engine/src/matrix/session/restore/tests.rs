@@ -122,8 +122,8 @@ async fn restore_migrates_safely_and_preserves_store_when_keyring_locked() {
 }
 
 /// A store folder without its crypto database (or with an empty one) is not opened:
-/// the SDK would make a new one, with new identity keys for the saved device
-/// (C8-3). The start is blocked, and nothing is made or deleted.
+/// the SDK would make a new one, with new identity keys for the saved
+/// device. The start is blocked, and nothing is made or deleted.
 #[tokio::test]
 async fn a_store_without_its_keys_is_not_opened() {
     let paths = temp_paths("no-crypto");

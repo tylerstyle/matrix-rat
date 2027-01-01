@@ -122,7 +122,7 @@ pub fn read_note_file(path: &Path) -> Option<CrashNote> {
 
 /// Removes `<log_dir>/last-crash.txt` without following symlinks, and sweeps any
 /// orphaned per-PID temp siblings (`last-crash.txt.*.tmp`) that are regular files owned
-/// by our effective UID (N6).
+/// by our effective UID.
 /// Returns `Ok(())` if the file was deleted or already absent; returns `Err` if removal
 /// failed (e.g. read-only directory) or the path is a directory.
 pub fn remove_note_file(path: &Path) -> std::io::Result<()> {

@@ -95,7 +95,7 @@ fn the_title_is_saved_and_put_back_on_the_terminals_title_stack() {
     assert_eq!(POP_TITLE, "\x1b[23;0t");
 }
 
-/// A7-5: `restore()` clears Kitty graphics right before `LeaveAlternateScreen` iff
+/// `restore()` clears Kitty graphics right before `LeaveAlternateScreen` iff
 /// `KITTY_GRAPHICS` is active.
 #[test]
 fn restore_emits_kitty_delete_all_before_leave_alt_screen_only_when_active() {

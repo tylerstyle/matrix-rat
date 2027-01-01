@@ -8,7 +8,7 @@ use crate::matrix::auth::kv::Kv;
 
 /// Every store's name starts so (`mr-` and 24 hex digits), then the SDK's own
 /// (`{prefix}`, `{prefix}::matrix-sdk-crypto`, …; a migration's copy
-/// `backup-{prefix}-{time}`). Not the test build's `mrw-` (step 19).
+/// `backup-{prefix}-{time}`). Not the test build's `mrw-`.
 const STORE_PREFIX: &str = "mr-";
 
 /// Random bytes in a store's name: 24 hex digits.

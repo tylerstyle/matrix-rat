@@ -98,7 +98,7 @@ impl WorkerPanicSlot {
                 // Do not write `self.supervised = false` after resetting `seq` to 0:
                 // a concurrent supervised `store` could already have claimed `seq == 0`
                 // and set `supervised = true`, and every subsequent `store` overwrites
-                // `supervised` before publishing (N4).
+                // `supervised` before publishing.
                 return Some((n, when));
             }
         }

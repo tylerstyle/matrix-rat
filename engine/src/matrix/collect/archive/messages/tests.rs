@@ -305,7 +305,7 @@ async fn thread_replies_ignored_users_out_of_window_replies_and_utd_are_preserve
     let msgs = build_messages(&agg, &profiles, own, &ignored, &now, &mut yielder).await;
     assert_eq!(msgs.len(), 5);
     assert_eq!(msgs[0].body, "thread root");
-    // Nit 3: root carries thread summary with latest replier for Namesakes.
+    // The root carries a thread summary with the latest replier, for `Namesakes`.
     let thread = msgs[0].thread.as_ref().expect("thread summary on root");
     assert_eq!(thread.replies, 1);
     assert_eq!(thread.latest_sender.as_deref(), Some("@bob:example.org"));

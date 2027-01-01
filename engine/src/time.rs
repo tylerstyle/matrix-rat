@@ -543,7 +543,7 @@ mod tests {
     }
 
     /// The end of the list was taken once: with two bans removed before it, a third
-    /// written just after the list was taken as in it (found in review).
+    /// written just after the list was taken as in it.
     #[test]
     fn a_ban_after_the_list_of_banned_methods_does_not_count() {
         let text = "disallowed-methods = [\n\

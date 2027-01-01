@@ -47,7 +47,7 @@ fn at_start_our_databases_not_in_use_are_deleted() {
         &format!("{OTHER}::matrix-sdk-crypto"),
         &format!("{OTHER}::event-cache"),
         &format!("backup-{OTHER}-1764300000000"),
-        // The test build's (step 19), another site's, and look-alikes.
+        // The test build's, another site's, and look-alikes.
         "mrw-0a1b2c3d4e5f",
         "mrw-0a1b2c3d4e5f::matrix-sdk-crypto",
         "keyval-store",

@@ -14,7 +14,7 @@ use crate::keys::{self, KeyDown};
 /// (`"auto"`, `"always"`, or `"never"`).
 pub const STORAGE_KEY: &str = "mr.keybar";
 
-/// When the engine-drawn key bar row is shown (docs/developers/WEB-PHASE-2.md §3, Task 129).
+/// When the engine-drawn key bar row is shown (docs/developers/WEB-PHASE-2.md §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KeyBarMode {
     /// Shown when the primary pointer is coarse (`matchMedia("(pointer: coarse)")`).

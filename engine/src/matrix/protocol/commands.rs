@@ -251,12 +251,12 @@ pub enum MatrixCmd {
     /// The browser has no network (its `offline` event). That can be relied on; that it has
     /// one says nothing of the server, so there is no opposite: a [`Self::NudgeSync`] then.
     NetworkGone,
-    /// Pause the sync service and send queue before the browser freezes the tab (`A1-8`, `A1-9`).
+    /// Pause the sync service and send queue before the browser freezes the tab.
     PauseSync,
-    /// Resume the sync service and send queue after the browser unfreezes the tab (`A1-8`, `A1-9`).
+    /// Resume the sync service and send queue after the browser unfreezes the tab.
     ResumeSync,
-    /// Stop the worker immediately without writing drafts, uploads, or tokens (`H1` / `M1`:
-    /// used after losing `mr.worker` on freeze takeover or fatal JS trap).
+    /// Stop the worker immediately without writing drafts, uploads, or tokens (used
+    /// after losing `mr.worker` on freeze takeover or fatal JS trap).
     Abandon,
     Shutdown,
     /// Fetch and decode a picture; answered with [`MatrixEvent::Image`].

@@ -24,8 +24,8 @@ mod home {
 }
 #[cfg(not(target_family = "wasm"))]
 mod write;
-/// The browser has no folder to write into: every file is refused (phase 2 gives it
-/// downloads).
+/// The browser has no folder to write into: every file is refused. What is
+/// saved there goes out as a download of the browser's (`OsRequest::Download`).
 #[cfg(target_family = "wasm")]
 mod write {
     use std::io;

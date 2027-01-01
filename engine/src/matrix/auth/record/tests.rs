@@ -43,7 +43,7 @@ pub(super) fn read_back(kv: &MemoryKv) -> Record {
     }
 }
 
-/// C8-10: a record the browser would not let be read is no "no session": it is
+/// A record the browser would not let be read is no "no session": it is
 /// held as damaged, no store is taken for unused, it is not set aside (nor written
 /// over), and it counts as something there.
 #[test]

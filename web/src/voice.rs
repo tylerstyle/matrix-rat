@@ -180,8 +180,8 @@ pub fn classify_control(
 }
 
 /// Maximum slice copied at once from a JS `Uint8Array` into wasm scratch memory when
-/// feeding recorded WebM chunks into [`matrix_rat_engine::engine::WebmOpusStream`]
-/// (`images N4`). Bounds both `scratch` and `remuxer`'s rolling EBML buffer to <= 64 KiB
+/// feeding recorded WebM chunks into [`matrix_rat_engine::engine::WebmOpusStream`].
+/// Bounds both `scratch` and `remuxer`'s rolling EBML buffer to <= 64 KiB
 /// even when a browser ignores the 1 s timeslice and delivers one large 16 MiB chunk.
 pub const STREAM_SLICE_BYTES: usize = 64 * 1024;
 
@@ -224,7 +224,7 @@ pub fn push_chunk_sliced(
 }
 
 /// Validates the `Blob.size()` list collected from `MediaRecorder` before streaming chunks
-/// into [`matrix_rat_engine::engine::WebmOpusStream`] (`A1-6`), returning the exact total
+/// into [`matrix_rat_engine::engine::WebmOpusStream`], returning the exact total
 /// raw byte count to use as the Ogg pre-allocation hint (or `TooShort` / `TooLarge` before
 /// reading a single byte into wasm).
 pub fn plan_chunk_stream(chunk_sizes: &[f64], max_bytes: usize) -> Result<usize, RecordFailure> {
@@ -456,7 +456,7 @@ mod tests {
             ControlDecision::CancelActive
         );
 
-        // N1: spontaneous onstop removed `active` while finalize_take awaits arrayBuffer();
+        // Spontaneous onstop removed `active` while finalize_take awaits arrayBuffer();
         // Stop or Cancel for that finalizing id MUST NOT reply Cancelled.
         assert_eq!(
             classify_control(RecordControl::Stop, None, Some(7), 7),
@@ -475,7 +475,7 @@ mod tests {
             classify_control(RecordControl::Cancel, None, Some(7), 6),
             ControlDecision::ReplyCancelled
         );
-        // No active and no finishing take -> ReplyCancelled (Finding 2).
+        // No active and no finishing take -> ReplyCancelled.
         assert_eq!(
             classify_control(RecordControl::Stop, None, None, 7),
             ControlDecision::ReplyCancelled
@@ -522,7 +522,7 @@ mod tests {
             shortest: Duration::from_millis(200),
             ..limits
         };
-        // N3 + 7(c): cut strictly mid-SimpleBlock inside cluster 3 (bytes 232..261 hold
+        // Cut strictly mid-SimpleBlock inside cluster 3 (bytes 232..261 hold
         // cluster 3 and its 5th 60 ms packet). Normal mode rejects truncation; failsafe
         // salvage keeps the 4 complete 60 ms packets (240 ms exact).
         let mid_block = &webm[..webm.len() - 5];
@@ -546,7 +546,7 @@ mod tests {
             RecordFailure::TooShort
         );
 
-        // Streaming chunk-by-chunk path (`A1-6`) matches `finish_recording` identically and
+        // Streaming chunk-by-chunk path matches `finish_recording` identically and
         // rejects empty / oversized / non-finite chunk lists before allocating.
         assert_eq!(
             plan_chunk_stream(&[], limits.bytes),
@@ -586,7 +586,7 @@ mod tests {
         // Production streaming path (`plan_chunk_stream` + `push_chunk_sliced` +
         // `WebmOpusStream::finish` + `finish_remuxed`) enforces all short / empty /
         // mid-block salvage / header-cut `[..40]` / too-short `[..195]` / garbage /
-        // oversized cases identically to `finish_recording` (`images N5`).
+        // oversized cases identically to `finish_recording`.
         let run_stream = |chunks: &[&[u8]], lim: RecordLimits, salvage: bool| {
             let sizes: Vec<f64> = chunks.iter().map(|c| c.len() as f64).collect();
             let total_hint = plan_chunk_stream(&sizes, lim.bytes)?;
@@ -635,7 +635,7 @@ mod tests {
         );
     }
 
-    /// Discriminates `images N4`: pushing a single 2 MiB WebM chunk (as from a browser
+    /// Pushing a single 2 MiB WebM chunk (as from a browser
     /// that ignores `MediaRecorder.start(1000)`) through `push_chunk_sliced` keeps BOTH
     /// `scratch` and the remuxer's rolling buffer `<= 64 KiB` (+ one partial block) and
     /// produces byte-for-byte identical Ogg output vs `remux_webm_opus`.

@@ -225,7 +225,7 @@ impl App {
     }
 
     /// Stops the worker immediately after losing session ownership (takeover after
-    /// freeze or fatal JS trap, `H1` / `M1`): arms the write fence and sends
+    /// freeze or fatal JS trap): arms the write fence and sends
     /// [`MatrixCmd::Abandon`] WITHOUT saving drafts, uploads, or tokens.
     pub fn abandon_worker(&mut self) {
         if let Some(matrix) = self.matrix.take() {

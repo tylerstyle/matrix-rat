@@ -76,7 +76,7 @@ fn streaming_remux_keeps_scratch_buffer_tiny_on_multi_megabyte_recording() {
     // Build a ~2.5 MiB streaming WebM/Opus recording (2,500 clusters × ~1 KiB each)
     // and stream it in 8 KiB chunks (matching MediaRecorder's 1 s chunks at 64 kbps).
     // The rolling EBML scratch buffer must stay O(one chunk) instead of holding the full
-    // recording alongside the Ogg output (A1-6).
+    // recording alongside the Ogg output.
     let opus_head = [
         b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', 1, 1, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 0,
     ];
@@ -137,7 +137,7 @@ fn streaming_remux_keeps_scratch_buffer_tiny_on_multi_megabyte_recording() {
     );
 }
 
-/// Exhaustive every-cut salvage sweep (`images N5` / remuxer review): cuts every real
+/// Exhaustive every-cut salvage sweep: cuts every real
 /// recording fixture at every single byte offset `0..=len` and verifies `WebmOpusStream`
 /// salvage matches `remux_salvage_bounded` identically (both Ok/Err and byte-for-byte
 /// Ogg output) across multiple chunk sizes.

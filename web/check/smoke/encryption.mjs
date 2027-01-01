@@ -202,6 +202,7 @@ export async function olmUnwedge() {
     const r2Ctx = r2Page.context;
     const r2Unlock = await unlockHistoryOn(r2Page, r1Rec.key);
 
+    // S sends; R1 and R2 are two browsers of the one who receives.
     // 1. Warmup: establish a real Olm session between S and R2 so S uses Existing Olm later.
     await switchToRoom(sPage, R_WARM);
     await switchToRoom(r1Page, R_WARM);
@@ -224,7 +225,7 @@ export async function olmUnwedge() {
     r2Page = null;
     const cleared = await clearOlmSessions(r2Ctx);
 
-    // 3. While R2 is closed, S sends m1 in UnwLost (new Megolm session S1); R1 backs S1 up
+    // 3. While R2 is closed, S sends m1 in UnwLost (new Megolm session); R1 backs it up
     //    and closes so R1 cannot gossip/forward the key.
     await switchToRoom(r1Page, R_LOST);
     await switchToRoom(sPage, R_LOST);

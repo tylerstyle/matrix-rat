@@ -12,7 +12,7 @@ use crate::model::RoomKind;
 use crate::theme::ColorScheme;
 use crate::ui::hit::HitId;
 
-/// A4-4: When the worker restarts a session (emitting `Error` then a second
+/// When the worker restarts a session (here: `Error`, then a second
 /// `LoggedIn` + `Rooms`), `App` clears all in-flight request guards and modal busy
 /// flags, preserves composer drafts and open rooms, emits a fresh `OpenRoom` with a
 /// bumped generation, and re-issues active modal watches (`Manage`, `Devices`,
@@ -317,7 +317,7 @@ fn worker_crash_preserves_draft_surfaces_clickable_pill_and_reattaches_cleanly()
     );
 }
 
-// + M2: a crashed worker or A4-4 5-second `SessionRestarting` backoff
+/// A crashed worker or the 5-second `SessionRestarting` backoff
 /// must NEVER fall into `--demo` mode: Send, SendFiles, Delete/Redact, and Logout
 /// (when worker is down) refuse cleanly with a toast and keep composer/attachments/
 /// timeline intact.
@@ -376,7 +376,7 @@ fn worker_crash_and_session_restarting_never_enter_demo_mode() {
     });
     while cmds.try_recv().is_ok() {}
 
-    // --- Part 1: A4-4 5-second SessionRestarting backoff ---
+    // --- Part 1: 5-second SessionRestarting backoff ---
     app.on_matrix(MatrixEvent::SessionRestarting);
     assert!(!app.is_demo());
     assert!(!app.worker_live());

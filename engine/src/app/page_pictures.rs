@@ -58,7 +58,7 @@ impl App {
     }
 
     /// Whether `id` still corresponds to an active, non-evicted, non-superseded
-    /// [`OsRequest::DownscaleAvatar`](super::OsRequest::DownscaleAvatar) job (`images N1`).
+    /// [`OsRequest::DownscaleAvatar`](super::OsRequest::DownscaleAvatar) job.
     pub fn has_pending_avatar_rescale(&self, id: u64) -> bool {
         self.images.has_pending_avatar_rescale(id)
     }

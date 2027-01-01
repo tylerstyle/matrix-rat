@@ -10,7 +10,7 @@ use crate::matrix::{
 };
 use crate::paths::Paths;
 
-/// The sync keeps failing in the app (on an iPhone, 2026-12-03, the event cache held what
+/// The sync keeps failing in the app (on an iPhone the event cache held what
 /// its store never got; here the server sends what the app cannot read). The SDK's
 /// offline mode started the sync again at once each time, about once a second, and the
 /// bar blinked. Now: a few
@@ -392,7 +392,7 @@ async fn a_server_that_never_answers_the_sync_is_not_called_synced() {
 }
 
 /// A server that fails on the session's position for good (its own error, 500, start
-/// after start: Continuwuity did so on 2026-12-17) gets fresh sync sessions, which it
+/// after start: Continuwuity did so) gets fresh sync sessions, which it
 /// answers, and the sync comes back. Asked from that position again and again, as the
 /// SDK does by itself, it never came back, nor did what changed meanwhile.
 #[tokio::test(flavor = "multi_thread")]

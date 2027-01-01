@@ -23,7 +23,7 @@ fn native_note_file_enforces_0600_refuses_symlinks_fifos_oversize_and_reports_re
     let target = dir.join("target-secret.txt");
     std::fs::write(&target, "DO NOT TOUCH").unwrap();
 
-    // Finding #8: temp siblings include PID and separate hook vs worker writers.
+    // Temp siblings include the PID and keep the hook's writer and the worker's apart.
     let (tmp_hook, tmp_worker) = native::note_tmp_names_for_test(&file).unwrap();
     let pid_str = std::process::id().to_string();
     assert!(tmp_hook.contains(&pid_str), "{tmp_hook}");
@@ -61,7 +61,7 @@ fn native_note_file_enforces_0600_refuses_symlinks_fifos_oversize_and_reports_re
     assert!(read_note_file(&file).is_none());
 
     // Remove cleans up the note, is idempotent on missing files, and sweeps stale
-    // per-PID regular `.tmp` files while leaving symlinks and symlink targets untouched (N6).
+    // per-PID regular `.tmp` files while leaving symlinks and symlink targets untouched.
     let stale_tmp = dir.join("last-crash.txt.99999.hook.tmp");
     let symlink_tmp = dir.join("last-crash.txt.88888.hook.tmp");
     std::fs::write(&stale_tmp, "orphaned").unwrap();
@@ -77,7 +77,7 @@ fn native_note_file_enforces_0600_refuses_symlinks_fifos_oversize_and_reports_re
     let _ = std::fs::remove_file(&symlink_tmp);
     remove_note_file(&file).expect("remove already-missing file is Ok");
 
-    // Finding #7: FIFO at `last-crash.txt` must return `None` immediately (`O_NONBLOCK`),
+    // A FIFO in the note's place must return `None` immediately (`O_NONBLOCK`),
     // never blocking startup or `doctor`.
     let fifo = dir.join("fifo-crash.txt");
     let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
@@ -90,7 +90,7 @@ fn native_note_file_enforces_0600_refuses_symlinks_fifos_oversize_and_reports_re
     );
     let _ = std::fs::remove_file(&fifo);
 
-    // Finding #6: `remove_note_file` returns `Err` when deletion fails (directory path
+    // `remove_note_file` returns `Err` when deletion fails (directory path
     // and read-only parent directory for non-root).
     let subdir = dir.join("is-a-dir");
     std::fs::create_dir_all(&subdir).unwrap();
@@ -110,7 +110,7 @@ fn native_note_file_enforces_0600_refuses_symlinks_fifos_oversize_and_reports_re
         std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    // Finding #8 & #23: concurrent writers with distinct per-process temp tags never
+    // Concurrent writers with distinct per-process temp tags never
     // corrupt the target file and leave zero temp files behind.
     let conc_dir = dir.join("concurrent");
     std::fs::create_dir_all(&conc_dir).unwrap();

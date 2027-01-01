@@ -160,7 +160,7 @@ fn a_failed_sync_is_told_in_a_few_safe_words() {
     let refused = matrix_sdk::Error::from(matrix_sdk::HttpError::from(
         FromHttpResponseError::Server(matrix_sdk::RumaApiError::MatrixError(answer)),
     ));
-    // agy's (Task 211): the browser's event cache holds a chunk its store never got.
+    // As on an iPhone: the browser's event cache holds a chunk its store never got.
     let missed = || {
         matrix_sdk::Error::EventCache(Box::new(matrix_sdk::event_cache::EventCacheError::Storage(
             matrix_sdk_base::event_cache::store::EventCacheStoreError::InvalidData {

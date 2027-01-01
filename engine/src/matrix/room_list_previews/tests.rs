@@ -520,7 +520,7 @@ async fn a_line_hydrated_before_the_sdk_knew_the_latest_message_is_filled_in_onc
     );
 }
 
-/// A4-3: A panicking preview hydration task for `!a:example` caches `(stamp, None)`
+/// A panicking preview hydration task for `!a:example` caches `(stamp, None)`
 /// rather than leaving the room uncached and immediately respawning forever.
 #[tokio::test(flavor = "multi_thread")]
 async fn panicked_preview_hydration_caches_none_and_does_not_respawn() {

@@ -383,7 +383,7 @@ impl BigUploads {
         self.under_way.note_all(noted).await;
     }
 
-    /// The worker's write fence (`H1` / `M1`): while it is up (a frozen page, or one
+    /// The worker's write fence: while it is up (a frozen page, or one
     /// another took the session from), nothing is written to the store. Set before any
     /// upload starts: each takes it along.
     pub(super) fn set_write_fence(&mut self, fence: Arc<AtomicBool>) {

@@ -900,7 +900,7 @@ mod tests {
         files.remove(&Key::Notes, Removal::Value).unwrap();
     }
 
-    /// C8-8: a file a newer matrix-rat wrote survives a save; a damaged one is set aside
+    /// A file a newer matrix-rat wrote survives a save; a damaged one is set aside
     /// (never written over) and the notes start anew; a logout removes them all.
     #[test]
     fn a_newer_or_damaged_file_of_notes_is_not_written_over() {

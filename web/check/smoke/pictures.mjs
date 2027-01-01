@@ -739,7 +739,7 @@ export async function decode() {
     const helpClosed = await decPage.waitGone("This help", 5000);
     await sleep(100);
     const zoomAfterHelp = await decPage.eval(`parseFloat(document.querySelector("#avatars canvas.mr-picture-viewer")?.getAttribute("data-zoom") ?? "0")`);
-    ok("decode (Task 195): Ctrl-P palette and F1 help open over zoomed viewer, hide canvas while covered, and restore exact zoom on Esc",
+    ok("decode: Ctrl-P palette and F1 help open over zoomed viewer, hide canvas while covered, and restore exact zoom on Esc",
       palOverViewer && hiddenUnderPal && palClosed && Math.abs(zoomAfterPal - zoomedState.zoom) < 0.01 &&
       helpOverViewer && hiddenUnderHelp && helpClosed && Math.abs(zoomAfterHelp - zoomedState.zoom) < 0.01,
       `pal=${palOverViewer}/${hiddenUnderPal}/${palClosed} z=${zoomedState.zoom}->${zoomAfterPal}, help=${helpOverViewer}/${hiddenUnderHelp}/${helpClosed} z->${zoomAfterHelp}`);
@@ -1204,7 +1204,7 @@ export async function decode() {
         if (snap.inlineCount >= 1) hugeDecoded = true;
       }
     }
-    ok("decode: undecodable image leaves ImageBitmapOptions resize enabled so a >12 MP photo still decodes (M1)",
+    ok("decode: undecodable image leaves ImageBitmapOptions resize enabled so a >12 MP photo still decodes",
       badRefused && hugeDecoded,
       `badFailed=${badRefused} hugeDecoded=${hugeDecoded} ${fallbackNote}`);
 

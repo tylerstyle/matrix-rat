@@ -29,8 +29,8 @@ fn a_small_picture_of_the_browser_is_checked_by_its_beginning() {
     assert_eq!(ok.original, (96, 96));
     assert_eq!(ok.bytes, hdr);
 
-    // Non-image junk and decompression-bomb headers (e.g. 7000×7000 PNG = 49 MP,
-    // `images H1`) are rejected at the header before any browser decode runs.
+    // Non-image junk and decompression-bomb headers (e.g. 7000×7000 PNG = 49 MP)
+    // are rejected at the header before any browser decode runs.
     assert!(checked_small(b"not an image".to_vec()).is_err());
     let mut bomb = hdr.clone();
     bomb[16..20].copy_from_slice(&7_000u32.to_be_bytes());

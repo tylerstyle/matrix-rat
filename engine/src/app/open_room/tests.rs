@@ -75,7 +75,7 @@ fn a_closed_chat_keeps_its_draft_and_gives_it_back() {
 }
 
 /// A reload of the page opened the room with the newest message, and what was being
-/// written in the other one looked lost (phone finding F16).
+/// written in the other one looked lost.
 #[test]
 fn the_first_list_opens_the_room_that_was_open_before() {
     let list = || {
@@ -965,7 +965,7 @@ fn browser_evicts_inactive_room_messages_beyond_lru_cap() {
     }
 
     // Open room (5) + two most recent (4, 3) stay populated; room 1 drops regular
-    // messages and keeps ONLY its active upload message (`H3-5`); rooms 0 and 2 were
+    // messages and keeps ONLY its active upload message; rooms 0 and 2 were
     // evicted and shrunk to capacity 0.
     assert!(app.rooms[0].messages.is_empty());
     assert_eq!(app.rooms[0].messages.capacity(), 0);
@@ -1000,7 +1000,7 @@ fn browser_evicts_inactive_room_messages_beyond_lru_cap() {
     assert!(!app.rooms[4].messages.is_empty());
     assert!(app.rooms[3].messages.is_empty());
 
-    // Native terminals do NOT evict inactive room messages (`H3-6`).
+    // Native terminals do NOT evict inactive room messages.
     let mut native = App::demo();
     let (nh, _nc) = MatrixHandle::for_test();
     native.matrix = Some(nh);

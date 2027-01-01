@@ -32,7 +32,7 @@ impl ActiveGate {
 }
 
 /// Buffered frame writer whose `Drop`, `write`, and `flush` discard unflushed bytes once
-/// the alternate screen has been restored (`!ACTIVE`) or while unwinding (`A7-1`).
+/// the alternate screen has been restored (`!ACTIVE`) or while unwinding.
 ///
 /// Every complete frame calls [`Write::flush`] explicitly. If `ui::draw` panics mid-frame
 /// (for instance when the cursor is hidden on the room list or timeline), the panic hook

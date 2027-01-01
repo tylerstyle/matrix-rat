@@ -125,7 +125,7 @@ fn worker_down_guards_polls_stickers_read_markers_and_preserves_modal_secrets() 
         "Lunch?"
     );
 
-    // L1: Sticker send keeps picker open with toast.
+    // Sticker send keeps picker open with toast.
     let catalog = crate::matrix::EmoteCatalog {
         packs: vec![crate::matrix::EmotePack {
             id: "p1".to_owned(),
@@ -153,7 +153,7 @@ fn worker_down_guards_polls_stickers_read_markers_and_preserves_modal_secrets() 
         "sticker picker must stay open when worker is down"
     );
 
-    // L2: Read markers refuse without clearing local unread counts.
+    // Read markers refuse without clearing local unread counts.
     assert!(!app.mark_room_read(0));
     assert_eq!(app.rooms[0].unread, 3);
     assert!(!app.mark_room_unread(0));
@@ -161,7 +161,7 @@ fn worker_down_guards_polls_stickers_read_markers_and_preserves_modal_secrets() 
     app.mark_all_read();
     assert_eq!(app.rooms[0].unread, 3);
 
-    // L3: Modal submits preserve typed passwords, passphrases, and recovery keys!
+    // Modal submits preserve typed passwords, passphrases, and recovery keys!
     // 1. Sessions SignOut
     let mut sessions = crate::devices::SessionsPopup::default();
     let mut so = SignOut {

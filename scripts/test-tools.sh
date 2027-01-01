@@ -10,3 +10,4 @@ python3 -I -B .forgejo/test_release.py
 python3 -I -B fuzz/test_run.py
 python3 -I -B scripts/test_typing_latency.py
 python3 -I -B scripts/test_doc_links.py
+python3 -I -B scripts/test_comments.py

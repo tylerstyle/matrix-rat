@@ -15,7 +15,7 @@ use crate::upload;
 
 /// With `async_fs_queries` enabled, `/upload` Tab completion, `/upload <file>` Enter,
 /// and `send_attachments` queue `FsQuery` work off the UI thread and drop stale replies
-/// if the user keeps typing before a reply returns (`A4-9`, `S-8`).
+/// if the user keeps typing before a reply returns.
 #[tokio::test]
 async fn upload_completion_command_and_send_run_off_ui_thread_and_drop_stale_replies() {
     let dir = temp_dir("upload");
@@ -519,7 +519,7 @@ async fn send_attachments_allows_reply_index_remap_for_same_event_id() {
     assert_eq!(
         sent_reply_to.as_deref(),
         Some("$target"),
-        "SendFiles must proceed when Reply(0) remapped to Reply(1) for the same event ID (N8)"
+        "SendFiles must proceed when Reply(0) remapped to Reply(1) for the same event ID"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

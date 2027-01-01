@@ -664,7 +664,7 @@ five
     }
 }
 
-/// End-to-end M3 test through `archive::archive_at`: when `/messages` fails on the
+/// End-to-end test through `archive::archive_at`: when `/messages` fails on the
 /// first page and the room's event cache is empty, `archive_at` returns an error and
 /// leaves ZERO files in the target directory.
 #[tokio::test]
@@ -751,7 +751,7 @@ async fn first_page_failure_empty_cache_through_archive_at_leaves_no_file() {
         .get_room(room_id!("!empty:localhost"))
         .expect("synced empty room");
 
-    let dir = temp("archive-m3-empty");
+    let dir = temp("archive-empty-room");
     let (_ignored_tx, ignored_rx) = watch::channel(IgnoredSet::default());
     let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
     let progress = Progress::new(&ev_tx, 1);
@@ -770,7 +770,7 @@ async fn first_page_failure_empty_cache_through_archive_at_leaves_no_file() {
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_secs(5),
-        "first-page M3 failure test must finish in < 5 s, took {elapsed:?}"
+        "the test of a first page that fails must finish in < 5 s, took {elapsed:?}"
     );
     assert!(!err.to_string().is_empty());
     assert_eq!(

@@ -23,9 +23,9 @@ pub fn check_browser_bitmap_header(bytes: &[u8]) -> Result<BrowserImageHeader, S
 
 /// Reads only the image header (zero pixel allocation) and validates format and
 /// dimensions against [`DecodeLimits::BROWSER_AVATAR`] (`<= 4096 px`, `<= 4 MP`) before
-/// handing compressed avatar bytes to browser `<img>` or `DownscaleAvatar` (`images H1`).
+/// handing compressed avatar bytes to browser `<img>` or `DownscaleAvatar`.
 /// Refuses HEIF avatars because Chrome/Firefox cannot decode HEIC in `<img>`, and refuses
-/// AVIF/HEIF image sequences (`avis` / `msf1` / `moov`; `images N3`).
+/// AVIF/HEIF image sequences (`avis` / `msf1` / `moov`).
 #[cfg(any(target_family = "wasm", test, feature = "fuzzing"))]
 pub fn check_browser_avatar_header(bytes: &[u8]) -> Result<BrowserImageHeader, String> {
     check_browser_header_with_limits(bytes, DecodeLimits::BROWSER_AVATAR, false)
@@ -33,7 +33,7 @@ pub fn check_browser_avatar_header(bytes: &[u8]) -> Result<BrowserImageHeader, S
 
 /// Returns `true` if an ISO-BMFF (HEIF/AVIF) container advertises an image-sequence brand
 /// (`avis` or `msf1`) in its `ftyp` box or carries a top-level `moov` box whose video
-/// track dimensions bypass `meta/iprp/ipco/ispe` size checks (`images N3`, `R3-6`).
+/// track dimensions bypass `meta/iprp/ipco/ispe` size checks.
 fn is_heif_sequence(bytes: &[u8]) -> bool {
     // Strictly advances `pos` by at least 8 bytes each iteration, so the walk is naturally
     // bounded by `bytes.len() / 8` with no fail-open box cap that padding boxes can bypass.
@@ -103,7 +103,7 @@ fn is_heif_sequence(bytes: &[u8]) -> bool {
 }
 
 /// Returns `true` if `bytes` is a PNG containing an `acTL` (APNG animation control) chunk
-/// before `IDAT`. Used to freeze animated PNG avatars to frame 0 (`images L5`).
+/// before `IDAT`. Used to freeze animated PNG avatars to frame 0.
 pub fn is_animated_png(bytes: &[u8]) -> bool {
     const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     if bytes.get(..8) != Some(PNG_SIG.as_slice()) {

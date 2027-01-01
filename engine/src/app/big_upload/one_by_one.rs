@@ -15,8 +15,7 @@ use crate::upload::Chosen;
 impl App {
     /// Queues one big/spilled file to send to `scope` in pick order, returning its
     /// assigned upload id. Callers finish by invoking [`Self::pump_big_uploads`] and
-    /// [`Self::show_big_uploads`] so at most one big upload runs on the worker at a time
-    /// (`H3-1`, `H3-2`).
+    /// [`Self::show_big_uploads`] so at most one big upload runs on the worker at a time.
     pub(in crate::app) fn queue_big_upload(
         &mut self,
         scope: &Scope,
@@ -74,12 +73,12 @@ impl App {
     }
 
     /// Starts the next queued big upload when no other big upload is active on the worker
-    /// (concurrency = 1, FIFO in pick order per scope; `H3-1`, `R3-3`).
+    /// (concurrency = 1, FIFO in pick order per scope).
     pub(in crate::app) fn pump_big_uploads(&mut self) {
         if self.big_uploads.list.iter().any(BigUpload::active) {
             return;
         }
-        // Strictly FIFO per scope (`R3-3`): do not start a later `Queued` upload in a scope
+        // Strictly FIFO per scope: do not start a later `Queued` upload in a scope
         // while an earlier `Queued` upload of that same scope is still waiting on a
         // preceding in-memory `SendFiles` run (`wait_for_send.is_some()`).
         let Some(at) = self
