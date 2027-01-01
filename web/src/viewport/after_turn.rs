@@ -71,6 +71,8 @@ impl AfterTurn {
         left: Option<f64>,
     ) -> bool {
         let Some(screen) = sample.screen_height().filter(|_| self.ios) else {
+            // What comes after a narrower page is no turn of what came before it.
+            self.last = None;
             return false;
         };
         let now = Still {
@@ -99,6 +101,15 @@ impl AfterTurn {
         let missing = whole? - height;
         let too_little = missing > ROUNDING_PX && missing < KEYBOARD_OPEN_THRESHOLD_PX;
         left.filter(|left| self.doubted && sample.text_focused && too_little && *left < height)
+    }
+
+    pub(super) const fn on_ios(&self) -> bool {
+        self.ios
+    }
+
+    /// Whether iOS may say too little of the keyboard.
+    pub(super) const fn doubted(&self) -> bool {
+        self.doubted
     }
 
     /// A real keyboard is there after all. Returns whether that is news.
@@ -135,8 +146,12 @@ impl AfterTurn {
             &mut self.upright
         };
         if !now.focused {
-            // Never less: iOS may forget to say that the keyboard has gone.
-            seen.whole = Some(seen.whole.map_or(now.height, |whole| whole.max(now.height)));
+            // The browser's bars may come and go. But after the turn never less: iOS may still
+            // take the strip for the keyboard off, which has gone. And nothing while it is there.
+            if left.is_none() {
+                let whole = seen.whole.filter(|_| self.doubted).unwrap_or(0.0);
+                seen.whole = Some(whole.max(now.height));
+            }
         } else if let Some(left) = left.filter(|left| *left >= LEAST_LEFT_PX)
             && seen
                 .whole

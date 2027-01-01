@@ -26,10 +26,17 @@ async function phone(name, userAgent = "") {
   await page.waitGeometry((x) => x.rows > 25 && fits(x));
   await sleep(STAYS);
   await focusComposer(page);
-  // What takes the focus from the field closes a phone's keyboard, and giving it back opens it.
+  // What takes the focus from the field closes a phone's keyboard, and giving it back opens it. And
+  // the sizes the field has with the focus: [of the page, its width, its height].
   await page.eval(`(() => {
     window.__lost = 0;
-    document.getElementById("field-text").addEventListener("blur", () => { window.__lost += 1; });
+    window.__sizes = [];
+    const text = document.getElementById("field-text");
+    text.addEventListener("blur", () => { window.__lost += 1; });
+    new ResizeObserver(() => {
+      const at = text.getBoundingClientRect();
+      if (document.activeElement === text) window.__sizes.push([Math.round(document.body.getBoundingClientRect().height), Math.round(at.width), Math.round(at.height)]);
+    }).observe(text);
   })()`);
   return { page, size };
 }
@@ -129,6 +136,9 @@ export async function keyboardOfATurnedIphone() {
     const { page } = turned;
     const seen = await turnedAndBack(turned);
     const at = (what) => seen.find((s) => s.at === what);
+    const sizes = await page.eval("window.__sizes");
+    ok("an iPhone that is turned with its keyboard open: the field over the message box never shrinks to nothing while it has the focus",
+      sizes.length > 2 && sizes.every(([, width, height]) => width > 100 && height > 10), JSON.stringify(sizes));
     const typed = ["open", "sideways", "back, the strip alone", "back", "opened again, the strip alone"].map(at);
     ok("an iPhone that was turned with its keyboard open: Enter is a new line at every moment and at the next opening",
       typed.every((s) => s.text === "a\n" && s.typing && s.open), short(typed));

@@ -33,8 +33,9 @@ pub struct KeyDown<'a> {
     pub repeat: bool,
 }
 
-/// Whether a `keydown` proves a real keyboard: a key or a chord that no phone's own keyboard has.
-/// Letters and Enter prove nothing (an iPhone's keyboard sends them with the same `key`, `code`
+/// Whether a `keydown` proves a real keyboard: a key or a chord that the keyboard on the screen of
+/// an iPhone or iPad does not have. (On other phones some have arrows; who asks has to know where:
+/// [`crate::viewport::KeyboardTracker::real_key`].) Letters and Enter prove nothing (an iPhone's keyboard sends them with the same `key`, `code`
 /// and `keyCode`), Shift neither, nor Tab, which the keyboard of a large iPad has, nor what an
 /// input method is busy with.
 pub fn only_on_a_real_keyboard(down: &KeyDown) -> bool {
@@ -58,6 +59,8 @@ pub fn only_on_a_real_keyboard(down: &KeyDown) -> bool {
                 | "End"
                 | "PageUp"
                 | "PageDown"
+                | "Control"
+                | "Meta"
         )
 }
 

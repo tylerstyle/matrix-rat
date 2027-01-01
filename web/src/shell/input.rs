@@ -11,6 +11,9 @@ use crate::{bitmaps, dom, field_dom};
 use matrix_rat_engine::engine::{App, InputEvent, KeyEvent, LineKind, TextKind, Touched};
 use std::rc::Rc;
 
+/// The rows of the grid that the message box takes at the least, its frame with them.
+const MESSAGE_BOX_ROWS: f64 = 3.0;
+
 impl Shell {
     pub(crate) fn field(&self) -> &field_dom::TextField {
         &self.field
@@ -229,6 +232,11 @@ impl Shell {
                 f64::from(w) * cw,
                 f64::from(h) * ch,
             ),
+            // For a moment of a turn the page can be too low for the message box. The field of a
+            // phone keeps its size then, as it has the focus and the keyboard is there for it.
+            _ if !desktop && tr.height() < MESSAGE_BOX_ROWS * ch && self.field.is_dom_focused() => {
+                return;
+            }
             _ => (
                 origin_x,
                 (tr.bottom() - br.top() - 1.0).max(origin_y),

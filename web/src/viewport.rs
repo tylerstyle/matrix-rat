@@ -170,6 +170,8 @@ pub struct KeyboardTracker {
     full: f64,
     /// The smallest height since the keyboard opened, while it is open.
     low: Option<f64>,
+    /// Whether it is taken for open at a width where the height without it was not seen since.
+    guessed: bool,
     /// What the last sample at normal scale said.
     state: KeyboardState,
     /// What iOS does not say after a turn.
@@ -224,10 +226,22 @@ impl KeyboardTracker {
         Some(ViewportPin { height, ..told })
     }
 
-    /// A key was pressed that only a real keyboard has: what the browser says of the sizes is
-    /// right again. Returns whether it was doubted, and the page has to be looked at anew.
+    /// A key was pressed that only a real keyboard has
+    /// ([`crate::keys::only_on_a_real_keyboard`]): what the browser says of the sizes is right
+    /// again, and what looked like the phone's keyboard is the browser's bars and the strip for a
+    /// real one. Returns whether that is news, and the page has to be looked at anew.
+    ///
+    /// Elsewhere than on iOS some keyboards on the screen have arrows, too. There such a key
+    /// speaks only against one that was taken for open by a turn.
     pub fn real_key(&mut self) -> bool {
-        self.after_turn.trust()
+        let doubted = self.after_turn.trust();
+        let taken_for_open = self.low.is_some() && (self.guessed || self.after_turn.on_ios());
+        if taken_for_open {
+            self.low = None;
+            // The next sample says how high the page is without one.
+            self.full = 0.0;
+        }
+        doubted || taken_for_open
     }
 
     /// Whether the browser pushed the page up although the page made room for the keyboard
@@ -279,11 +293,12 @@ impl KeyboardTracker {
     fn follow(&mut self, sample: KeyboardSample) {
         let height = sample.metrics.height;
         if (sample.metrics.width - self.width).abs() > 0.5 {
-            // Turned, or a window of another size. Who types on a real keyboard alone never saw
-            // this one open, and a turn is no reason to see it: on a tablet held sideways the
-            // browser's bars and the strip for a real keyboard can take as much as it does.
+            // Turned, or a window of another size. A keyboard that was closed before is not open
+            // for that, or a real one would pass for it: on a tablet held sideways the browser's
+            // bars and the strip for a real keyboard can take as much as it does. Only what iOS
+            // said of it may have been too little.
             let may_be_open = self.low.is_some()
-                || (sample.text_focused && (self.width == 0.0 || self.state.openings > 0));
+                || (sample.text_focused && (self.width == 0.0 || self.after_turn.doubted()));
             self.width = sample.metrics.width;
             let open = match sample.screen_height() {
                 // As wide as the screen: its height says what is missing.
@@ -295,6 +310,7 @@ impl KeyboardTracker {
                 None => self.low.is_some_and(|low| !self.is_back(low, height)),
             };
             self.low = open.then(|| self.height_left(sample));
+            self.guessed = open;
             if !open {
                 self.full = height;
             }
@@ -316,6 +332,7 @@ impl KeyboardTracker {
                 self.full = self.full.max(height);
                 if self.full - height >= KEYBOARD_OPEN_THRESHOLD_PX {
                     self.low = Some(self.height_left(sample));
+                    self.guessed = false;
                 }
             }
             // No keyboard without a text field: a window made lower, a split screen.
@@ -1076,9 +1093,12 @@ mod tests {
             assert!(!keyboard.update(tablet(1280.0, 582.0)));
         }
         assert_eq!(keyboard.state(), KeyboardState::default());
-        // The one on the screen is seen as ever when it opens.
+        // The one on the screen is seen as ever when it opens, and is no reason either once it
+        // has gone.
         assert!(keyboard.update(tablet(1280.0, 330.0)));
         assert!(keyboard.update(tablet(800.0, 760.0)));
+        assert!(!keyboard.update(tablet(800.0, 1062.0)));
+        assert!(!keyboard.update(tablet(1280.0, 582.0)));
         assert_eq!(keyboard.state().openings, 1);
     }
 

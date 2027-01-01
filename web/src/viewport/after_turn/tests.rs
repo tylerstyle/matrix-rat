@@ -85,6 +85,11 @@ impl Device {
         self.keyboard.is_active()
     }
 
+    /// An arrow key of a real keyboard, and the look at the page that follows if it is news.
+    fn arrow(&mut self, width: f64, height: f64) -> Option<Found> {
+        self.page.real_key().then(|| self.told(0.0, width, height))
+    }
+
     /// The page with its keyboard closed and then open, long enough to be known.
     fn typing_upright(&mut self) {
         assert_eq!(self.stays(3, 402.0, 812.0), (812.0, false));
@@ -284,8 +289,152 @@ fn another_browser_with_the_same_sizes_is_believed() {
     let mut phone = Device::new(false, PHONE);
     phone.typing_upright();
     assert_eq!(phone.stays(3, 874.0, 334.0), (334.0, false));
+    assert_eq!(phone.told(100.0, 402.0, 812.0), (812.0, false));
     assert_eq!(phone.stays(3, 402.0, 416.0), (416.0, true));
     assert_eq!(phone.told(100.0, 402.0, 744.0), (744.0, false));
+}
+
+#[test]
+fn a_keyboard_that_is_open_when_the_page_is_first_seen_at_a_width_is_known_there() {
+    for ios in [true, false] {
+        // The first look of all, and the first look after a turn with it, both ways.
+        let mut phone = Device::new(ios, PHONE);
+        phone.focus(true);
+        assert_eq!(phone.told(0.0, 874.0, 150.0), (150.0, true), "{ios}");
+        assert_eq!(phone.told(100.0, 402.0, 416.0), (416.0, true), "{ios}");
+        assert_eq!(phone.told(100.0, 874.0, 150.0), (150.0, true), "{ios}");
+        assert!(!phone.enter_sends());
+    }
+    // It had gone before the turn back, which iOS after such a turn may have made up.
+    let mut phone = Device::new(true, PHONE);
+    phone.typing_upright();
+    phone.stays(3, 874.0, 334.0);
+    assert_eq!(phone.told(100.0, 874.0, 402.0), (402.0, false));
+    assert_eq!(phone.stays(3, 402.0, 380.0), (380.0, true));
+    assert!(!phone.enter_sends());
+    // What it leaves now is learned.
+    assert_eq!(phone.told(100.0, 402.0, 744.0), (380.0, true));
+}
+
+#[test]
+fn a_keyboard_that_stays_a_while_after_the_focus_leaves_no_low_page_behind() {
+    let mut phone = Device::new(true, PHONE);
+    phone.typing_upright();
+    phone.focus(false);
+    assert_eq!(phone.stays(4, 402.0, 416.0), (416.0, true));
+    assert_eq!(phone.told(20.0, 402.0, 812.0), (812.0, false));
+    phone.focus(true);
+    assert_eq!(phone.told(20.0, 402.0, 416.0), (416.0, true));
+    phone.turned_and_back();
+    assert_eq!(phone.told(100.0, 402.0, 744.0), (416.0, true));
+}
+
+/// A tablet whose browser has its bars above the page. With a real keyboard the page is 1062 high
+/// upright and 582 sideways, with the one on the screen 760 and 330.
+const TABLET: (f64, f64) = (800.0, 1280.0);
+
+#[test]
+fn a_real_keyboard_that_is_docked_after_the_other_one_was_used_sends_with_enter_after_a_turn() {
+    for ios in [true, false] {
+        let mut tablet = Device::new(ios, TABLET);
+        assert_eq!(tablet.stays(3, 800.0, 1062.0), (1062.0, false));
+        tablet.focus(true);
+        assert_eq!(tablet.stays(3, 800.0, 760.0), (760.0, true));
+        assert!(!tablet.enter_sends());
+        assert_eq!(tablet.stays(3, 800.0, 1062.0), (1062.0, false));
+        assert!(tablet.enter_sends());
+        for (width, height) in [(1280.0, 582.0), (800.0, 1062.0), (1280.0, 582.0)] {
+            assert_eq!(tablet.stays(3, width, height), (height, false), "{ios}");
+            assert!(tablet.enter_sends(), "{ios}");
+        }
+        // The real one goes, and the other one opens.
+        assert_eq!(tablet.stays(3, 1280.0, 330.0), (330.0, true));
+        assert!(!tablet.enter_sends());
+    }
+}
+
+#[test]
+fn an_arrow_key_ends_every_keyboard_that_a_turn_leaves_open_by_mistake() {
+    for ios in [true, false] {
+        // The real one is docked as the tablet is turned, and after it was turned.
+        for turned_first in [false, true] {
+            let mut tablet = Device::new(ios, TABLET);
+            tablet.stays(3, 800.0, 1062.0);
+            tablet.focus(true);
+            assert_eq!(tablet.stays(3, 800.0, 760.0), (760.0, true));
+            if turned_first {
+                assert_eq!(tablet.stays(3, 1280.0, 330.0), (330.0, true));
+            }
+            assert_eq!(tablet.stays(3, 1280.0, 582.0), (582.0, true));
+            assert!(!tablet.enter_sends());
+            assert_eq!(tablet.arrow(1280.0, 582.0), Some((582.0, false)), "{ios}");
+            assert!(tablet.enter_sends());
+            assert_eq!(tablet.arrow(1280.0, 582.0), None);
+            // It stays so, turned or not, and the other one is seen when it opens.
+            assert_eq!(tablet.stays(3, 1280.0, 582.0), (582.0, false));
+            assert_eq!(tablet.stays(3, 800.0, 1062.0), (1062.0, false));
+            assert_eq!(tablet.stays(3, 1280.0, 582.0), (582.0, false));
+            assert_eq!(tablet.stays(3, 1280.0, 330.0), (330.0, true));
+            assert!(!tablet.enter_sends());
+        }
+        // A page that became narrower than the screen with it.
+        let mut tablet = Device::new(ios, TABLET);
+        tablet.stays(3, 800.0, 1062.0);
+        tablet.focus(true);
+        tablet.stays(3, 800.0, 760.0);
+        assert_eq!(tablet.stays(3, 600.0, 582.0), (582.0, true));
+        assert_eq!(tablet.arrow(600.0, 582.0), Some((582.0, false)), "{ios}");
+        assert!(tablet.enter_sends());
+    }
+}
+
+#[test]
+fn an_arrow_key_speaks_against_an_open_keyboard_on_ios_alone() {
+    // A page that got lower in any other way, without a turn: on iOS there is no arrow but a
+    // real one, elsewhere it can come from the keyboard that is open.
+    for ios in [true, false] {
+        let mut phone = Device::new(ios, PHONE);
+        phone.typing_upright();
+        let found = phone.arrow(402.0, 416.0);
+        assert_eq!(found, ios.then_some((416.0, false)));
+        assert_eq!(phone.enter_sends(), ios);
+    }
+    // And elsewhere not once the page was seen without the keyboard after a turn.
+    let mut phone = Device::new(false, PHONE);
+    phone.typing_upright();
+    assert_eq!(phone.told(100.0, 874.0, 150.0), (150.0, true));
+    assert_eq!(phone.told(100.0, 874.0, 340.0), (340.0, false));
+    assert_eq!(phone.told(100.0, 874.0, 150.0), (150.0, true));
+    assert_eq!(phone.arrow(874.0, 150.0), None);
+    assert!(!phone.enter_sends());
+}
+
+#[test]
+fn a_time_beside_another_app_is_no_part_of_a_turn() {
+    let mut tablet = Device::new(true, (820.0, 1180.0));
+    tablet.stays(3, 820.0, 1100.0);
+    tablet.focus(true);
+    assert_eq!(tablet.stays(3, 820.0, 700.0), (700.0, true));
+    // Beside another app it is turned, and then it has the whole screen again.
+    assert_eq!(tablet.stays(3, 400.0, 700.0), (700.0, true));
+    assert_eq!(tablet.stays(3, 580.0, 400.0), (400.0, true));
+    assert_eq!(tablet.stays(3, 1180.0, 400.0), (400.0, true));
+    assert_eq!(tablet.stays(3, 1180.0, 740.0), (740.0, false));
+}
+
+#[test]
+fn a_browser_whose_bars_grew_before_the_turn_has_its_whole_page_without_the_keyboard() {
+    let mut phone = Device::new(true, PHONE);
+    assert_eq!(phone.stays(3, 402.0, 780.0), (780.0, false));
+    assert_eq!(phone.stays(3, 402.0, 734.0), (734.0, false));
+    phone.focus(true);
+    assert_eq!(phone.stays(3, 402.0, 384.0), (384.0, true));
+    assert_eq!(phone.stays(3, 874.0, 272.0), (272.0, true));
+    assert_eq!(phone.stays(3, 402.0, 384.0), (384.0, true));
+    // The keyboard goes and leaves the focus in the field.
+    assert_eq!(phone.stays(3, 402.0, 734.0), (734.0, false));
+    // And the strip alone is still understood.
+    assert_eq!(phone.told(100.0, 402.0, 666.0), (384.0, true));
 }
 
 #[test]
@@ -313,6 +462,9 @@ fn a_phones_own_keyboard_sends_nothing_that_ends_the_doubt() {
     for key in real {
         assert!(only_on_a_real_keyboard(&down(key, key)), "{key}");
     }
+    // Ctrl and Cmd alone, also where the browser does not say with them that they are held.
+    assert!(only_on_a_real_keyboard(&down("Control", "ControlLeft")));
+    assert!(only_on_a_real_keyboard(&down("Meta", "MetaLeft")));
     let chord = |ctrl, meta| KeyDown {
         ctrl,
         meta,
