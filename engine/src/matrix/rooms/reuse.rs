@@ -220,6 +220,14 @@ impl Stage {
             "check {} ({step}): used again is not made afresh",
             self.checks
         );
+        // One used again is of today and of the user's time zone too, and says so.
+        let seen_on = Some((self.now.date(), Zone::Local.offsets(&self.now)));
+        assert!(
+            (reused.iter().filter(|message| message.sent_at.is_some()))
+                .all(|message| message.seen_on == seen_on),
+            "check {} ({step}): what the times are written for",
+            self.checks
+        );
         // The day a message was sent on is the one its time is of, in the user's time
         // zone: the interface writes the date beside the time from it.
         for message in fresh.iter().filter(|message| message.sent_at.is_some()) {
@@ -978,6 +986,8 @@ pub(in crate::matrix) fn whole(message: &Message) -> String {
         day,
         date,
         sent_at,
+        // `Stage::check` looks at it: one made afresh has none.
+        seen_on: _,
         encrypted,
         body,
         own,

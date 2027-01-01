@@ -9,6 +9,9 @@
 //! system's zone is looked up every five minutes at most; in the browser each moment is asked of the
 //! browser.)
 //!
+//! Messages can be on their way from the worker just then, with the times of before. They say what
+//! those were written for ([`Message::seen_on`]), and get new ones as they are taken in.
+//!
 //! An open window keeps the times that it was opened with.
 
 use jiff::ZonedDateTime;
@@ -34,6 +37,17 @@ impl App {
     /// date beside a message and the day lines are made as they are drawn: `dates.rs`.)
     pub(super) fn tell_read_times(&mut self) {
         self.tell_again(&Zone::Local.now(), Message::tell_read_times);
+    }
+
+    /// `messages` just came from the worker: their times are those of the app's day and time zone from
+    /// here on, whatever they were written for.
+    pub(super) fn times_as_here(&self, messages: &mut [Message]) {
+        let here = (self.today, self.time_zone);
+        let other = |message: &&mut Message| message.seen_on.is_some_and(|seen_on| seen_on != here);
+        let now = Zone::Local.now();
+        for message in messages.iter_mut().filter(other) {
+            message.tell_times(&now);
+        }
     }
 
     fn tell_again(&mut self, now: &ZonedDateTime, tell: fn(&mut Message, &ZonedDateTime)) {

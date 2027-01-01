@@ -23,6 +23,12 @@ fn app_with(messages: Vec<Message>) -> App {
         Room::new("!b", "Beta", RoomKind::Room),
     ];
     app.active = 0;
+    arrive(&mut app, messages);
+    app
+}
+
+/// The worker's news of the open room come in.
+fn arrive(app: &mut App, messages: Vec<Message>) {
     app.on_matrix(MatrixEvent::Timeline {
         room_id: "!a".to_owned(),
         generation: app.generation,
@@ -30,17 +36,18 @@ fn app_with(messages: Vec<Message>) -> App {
         reached_start: true,
         detached: None,
     });
-    app
 }
 
-/// A message of `sent_at` as the worker makes it, with somebody who read it a minute later.
+/// A message of `sent_at` as the worker makes it now, with somebody who read it a minute later.
 fn message(id: &str, sent_at: u64) -> Message {
+    let now = Zone::Local.now();
     let mut message = Message {
         id: id.to_owned(),
         item: Some(ItemRef::Event(format!("${id}"))),
         sender: "ann".to_owned(),
         body: "hello".to_owned(),
         sent_at: Some(sent_at),
+        seen_on: Some((now.date(), Zone::Local.offsets(&now))),
         read_by: ReadBy {
             readers: vec![Reader {
                 name: "bob".to_owned(),
@@ -51,7 +58,7 @@ fn message(id: &str, sent_at: u64) -> Message {
         },
         ..Message::default()
     };
-    message.tell_times(&Zone::Local.now());
+    message.tell_times(&now);
     message
 }
 
@@ -143,4 +150,33 @@ fn what_was_read_yesterday_says_so_from_midnight_on_also_in_a_quiet_room() {
     assert_eq!(read(&app.rooms[1].messages), "Yesterday 11:58");
     app.on_tick();
     assert!(!app.take_dirty(), "only once");
+}
+
+/// The worker made them a moment before the app saw the change, and nothing comes after them.
+#[test]
+fn messages_that_were_on_their_way_as_the_time_zone_changed_come_in_with_the_new_times() {
+    let zone = GivenZone::hours_east(1);
+    let mut app = app_with(vec![message("one", LATE)]);
+    let on_their_way = vec![message("one", LATE), message("two", LATE + 20 * MINUTE)];
+    assert_eq!(times(&on_their_way), [("23:50", 16), ("00:10", 17)]);
+    zone.goes(9);
+    app.on_tick();
+    arrive(&mut app, on_their_way);
+    assert_eq!(times(app.messages()), [("07:50", 17), ("08:10", 17)]);
+    let read = &app.messages()[1].read_by.readers[0];
+    assert!(read.time.ends_with("08:11"), "{}", read.time);
+}
+
+#[test]
+fn messages_that_were_on_their_way_at_midnight_say_that_they_were_read_yesterday() {
+    let _zone = GivenZone::hours_east(0);
+    let clock = GivenClock::start();
+    let noon = u64::try_from(Zone::Local.now().timestamp().as_millisecond()).unwrap();
+    let mut app = app_with(Vec::new());
+    let on_their_way = vec![message("one", noon - 5 * MINUTE)];
+    clock.pass(Duration::from_secs(13 * 60 * 60));
+    app.on_tick();
+    arrive(&mut app, on_their_way);
+    let read = &app.messages()[0].read_by.readers[0];
+    assert_eq!(read.time, "Yesterday 11:56");
 }

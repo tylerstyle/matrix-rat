@@ -636,6 +636,8 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
         day,
         date,
         sent_at,
+        // Not shown: what is, is in the times.
+        seen_on: _,
         encrypted,
         body,
         own,

@@ -7,6 +7,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use jiff::ZonedDateTime;
+use jiff::civil::Date;
 use matrix_sdk::ruma::{OwnedUserId, UserId};
 use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::timeline::{TimelineItem, VirtualTimelineItem};
@@ -115,8 +116,8 @@ struct Made {
 struct With {
     own: OwnedUserId,
     ignored: HashSet<OwnedUserId>,
-    day: jiff::civil::Date,
-    zone: Offsets,
+    /// Today, and the user's time zone.
+    seen_on: (Date, Offsets),
 }
 
 impl Reuse {
@@ -144,20 +145,16 @@ impl Reuse {
         ignored: &HashSet<OwnedUserId>,
         now: &ZonedDateTime,
     ) -> Vec<Message> {
-        let zone = Zone::Local.offsets(now);
+        let seen_on = (now.date(), Zone::Local.offsets(now));
         let same = self.with.as_ref().is_some_and(|with| {
-            *with.own == *own
-                && with.ignored == *ignored
-                && with.day == now.date()
-                && with.zone == zone
+            *with.own == *own && with.ignored == *ignored && with.seen_on == seen_on
         });
         if !same {
             self.made.clear();
             self.with = Some(With {
                 own: own.to_owned(),
                 ignored: ignored.clone(),
-                day: now.date(),
-                zone,
+                seen_on,
             });
         }
         self.pass = self.pass.wrapping_add(1);
@@ -191,7 +188,12 @@ impl Reuse {
                         event_message(item.unique_id().0.clone(), event, own, ignored, now);
                     free.insert(Made {
                         item: item.clone(),
-                        message: message.map(Box::new),
+                        message: message.map(|message| {
+                            Box::new(Message {
+                                seen_on: Some(seen_on),
+                                ..message
+                            })
+                        }),
                         pass,
                     })
                 }

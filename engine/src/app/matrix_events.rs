@@ -412,10 +412,11 @@ impl App {
             MatrixEvent::Timeline {
                 room_id,
                 generation,
-                messages,
+                mut messages,
                 reached_start,
                 detached,
             } => {
+                self.times_as_here(&mut messages);
                 if self.pending_jump.as_ref().is_some_and(|pending| {
                     pending.generation == generation && pending.room_id == room_id
                 }) {
