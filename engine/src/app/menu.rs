@@ -58,8 +58,8 @@ impl App {
         {
             return None;
         }
-        if wanted.id.is_empty() {
-            // Demo data has no ids, and does not move either.
+        if wanted.id.is_empty() && wanted.item.is_none() {
+            // Demo data has no ids, and nothing comes there: only the user deletes one.
             return (wanted.index < self.messages().len()).then_some(wanted.index);
         }
         self.message_now(wanted.ids_of, &wanted.id, wanted.item.as_ref())

@@ -190,7 +190,7 @@ pub use drafts::{
 pub use emoji_browser::{
     BrowserDraftLine, BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
 };
-pub use finger::Touched;
+pub use finger::{Touch, Touched};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use fs_query::AVATAR_PREPARE_TIMEOUT;
 #[cfg(not(target_family = "wasm"))]
@@ -310,7 +310,7 @@ pub struct App {
     /// Which entries stand in the rows of the last frame (see `rows_seen`).
     rows_seen: rows_seen::RowsSeen,
     /// What the finger came down on whose touch is handled as a click now (see `finger`).
-    touched: Option<finger::Touched>,
+    touched: Option<finger::Touch>,
     /// What the open window asks to be pressed again (see `question`).
     asking: question::Asking,
     /// Which fields and buttons of the open window have a row, where not all of them have.

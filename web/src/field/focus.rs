@@ -9,7 +9,7 @@
 //! as it was, once it is closed. A key that leads elsewhere, of the key bar or the keyboard's own
 //! (`Go`), goes by the same.
 
-use matrix_rat_engine::engine::{App, EnterHint, TextKind};
+use matrix_rat_engine::engine::{App, EnterHint, TextKind, Touch};
 
 use super::FieldTarget;
 use super::element::attrs_for;
@@ -32,6 +32,34 @@ pub enum GestureFocus {
     /// Mouse click or touch tap on `#term`; `tapped_text_hit` is true when the tap
     /// landed directly on a text input, its label, or the composer.
     GridTap { tapped_text_hit: bool },
+}
+
+impl GestureFocus {
+    /// What a tap at `cell`, which began as `touch`, does, before the app gets it. One that is for
+    /// nothing that is there any more leaves the keyboard as it is, as it does with all else. And one on
+    /// a room or a message is none on the field that may be at its place by now.
+    pub fn of_tap(app: &App, cell: (u16, u16), touch: Option<&Touch>) -> Self {
+        if !app.is_tap_meant(cell, touch) {
+            Self::Preserve
+        } else if touch.is_some_and(|touch| touch.on.is_followed()) {
+            Self::GridTap {
+                tapped_text_hit: false,
+            }
+        } else {
+            Self::of_click(app, cell)
+        }
+    }
+
+    /// What a click at `cell` does.
+    pub fn of_click(app: &App, (column, row): (u16, u16)) -> Self {
+        if app.is_paste_text_hit(column, row) {
+            Self::Preserve
+        } else {
+            Self::GridTap {
+                tapped_text_hit: app.is_text_hit(column, row),
+            }
+        }
+    }
 }
 
 /// Whether the shell should synchronously call `.focus()` on the active native text field

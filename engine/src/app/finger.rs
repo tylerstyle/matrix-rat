@@ -10,6 +10,10 @@
 //! from the others is in [`message`]. (A mouse, a pen and a terminal click as the button goes down.
 //! What changes between a frame and that moment is followed in [`super::drawn`].)
 //!
+//! Everything else that can be tapped stays where it is: a finger that came down on a button means that
+//! one, if it is still there, and not the one that has taken its place. And no finger means anything in
+//! a window that has come meanwhile, or beside one: a tap there would close it unread.
+//!
 //! A swipe is for no message and no room: it scrolls the pane it began on.
 //!
 //! The keys of the key bar and Send the page presses itself: only for a finger that came down on them.
@@ -19,10 +23,20 @@ mod message;
 use std::fmt;
 
 use super::App;
+use super::rows_seen::Seen;
 use crate::action::{Action, Pane};
-use crate::input::{InputEvent, MouseEvent};
+use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crate::ui::hit::HitId;
 use message::TouchedMessage;
+
+/// How a touch began.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Touch {
+    /// What the finger came down on.
+    pub on: Touched,
+    /// The window that was open then, by [`App::modal_gen`].
+    window: Option<u64>,
+}
 
 /// What a finger came down on.
 #[derive(Clone, PartialEq, Eq)]
@@ -40,7 +54,7 @@ pub enum Touched {
     /// Send beside the message box.
     Send,
     /// Anything else, or nothing.
-    Else,
+    Else(Option<Seen>),
 }
 
 impl Touched {
@@ -64,7 +78,7 @@ impl fmt::Debug for Touched {
             Self::Chat => "Chat",
             Self::Key => "Key",
             Self::Send => "Send",
-            Self::Else => "Else",
+            Self::Else(_) => "Else",
         })
     }
 }
@@ -74,8 +88,20 @@ impl fmt::Debug for Touched {
 pub(super) struct NotMeant;
 
 impl App {
-    /// What a finger comes down on at this place.
-    pub fn touched_at(&self, column: u16, row: u16) -> Touched {
+    /// A finger comes down at this place.
+    pub fn touched_at(&self, column: u16, row: u16) -> Touch {
+        Touch {
+            on: self.what_is_touched(column, row),
+            window: self.window_now(),
+        }
+    }
+
+    /// The window that is open.
+    fn window_now(&self) -> Option<u64> {
+        self.modal.is_some().then_some(self.modal_gen)
+    }
+
+    fn what_is_touched(&self, column: u16, row: u16) -> Touched {
         let id = |at: usize| self.rooms.get(at).map(|room| room.id.clone());
         let hit = self.hits.at(column, row);
         let touched = if let Some(HitId::Room(at)) = hit {
@@ -91,57 +117,80 @@ impl App {
         } else {
             self.touched_message(column, row).map(Touched::Message)
         };
-        touched.unwrap_or(Touched::Else)
+        touched.unwrap_or_else(|| Touched::Else(self.seen_at(column, row)))
     }
 
-    /// A click that a touch became, which had begun on `touched`. Where that is not known, the
+    /// A click that a touch became, which had begun as `touch`. Where that is not known, the
     /// click is for what is at its place now, as every other one.
-    pub fn on_touch(&mut self, mouse: MouseEvent, touched: Option<Touched>) {
-        self.touched = touched;
+    pub fn on_touch(&mut self, mouse: MouseEvent, touch: Option<Touch>) {
+        self.touched = touch;
         self.on_event(InputEvent::Mouse(mouse));
         self.touched = None;
     }
 
-    /// What `mouse` is for, with `hit` at its place now. A finger that came down on a room means
-    /// that one, as long as the room list or the rooms bar is still what lies there: not if a window
-    /// has come over it or a chat has taken its place, nor if the room is gone. So it is with a message
-    /// and its chat. One that came down beside the messages means the chat, and no message. One that
-    /// came down on Send or on a key of the bar means nothing else. And one that came down elsewhere
-    /// means no room and no message that has come under it since, nor those two.
+    /// Whether a tap at this place, which began as `touch`, is for anything that is there now.
+    pub fn is_tap_meant(&self, (column, row): (u16, u16), touch: Option<&Touch>) -> bool {
+        let hit = self.hits.at(column, row);
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        self.find_meant(&mouse, hit, touch).is_ok()
+    }
+
+    /// What `mouse` is for, with `hit` at its place now: see [`App::find_meant`].
     pub(super) fn is_meant_for(
         &self,
         mouse: &MouseEvent,
         hit: Option<HitId>,
     ) -> Result<Option<HitId>, NotMeant> {
+        self.find_meant(mouse, hit, self.touched.as_ref())
+    }
+
+    /// What `mouse` is for, which began as `touch`, with `hit` at its place now. A finger that came down
+    /// on a room means that one, as long as the room list or the rooms bar is still what lies there: not
+    /// if a window has come over it or a chat has taken its place, nor if the room is gone. So it is with
+    /// a message and its chat. One that came down beside the messages means the chat, and no message. One
+    /// that came down on Send or on a key of the bar means nothing else. And one that came down elsewhere
+    /// means what it came down on, if that is still what is seen there. None of them means anything
+    /// where another window is open than as it came down.
+    fn find_meant(
+        &self,
+        mouse: &MouseEvent,
+        hit: Option<HitId>,
+        touch: Option<&Touch>,
+    ) -> Result<Option<HitId>, NotMeant> {
+        let Some(touch) = touch else {
+            return Ok(hit);
+        };
+        if touch.window != self.window_now() {
+            return Err(NotMeant);
+        }
         let at = |id: &str| self.rooms.iter().position(|room| room.id == id);
-        let now = match &self.touched {
-            None => return Ok(hit),
-            Some(Touched::Room(id)) => {
+        let now = match &touch.on {
+            Touched::Room(id) => {
                 let is_list = matches!(hit, Some(HitId::Room(_) | HitId::Pane(Pane::Sidebar)));
                 at(id).filter(|_| is_list).map(HitId::Room)
             }
-            Some(Touched::BarRoom(id)) => {
+            Touched::BarRoom(id) => {
                 let is_bar = self.is_rooms_bar(mouse.row, hit);
                 at(id).filter(|_| is_bar).map(HitId::BarRoom)
             }
-            Some(Touched::Message(touched)) => self.find_touched(mouse, touched),
-            Some(Touched::Chat) => {
+            Touched::Message(touched) => self.find_touched(mouse, touched),
+            Touched::Chat => {
                 let chat = HitId::Pane(Pane::Timeline);
                 self.is_chat_at(mouse).then_some(chat)
             }
             // (Those the page presses itself, if they are still there.)
-            Some(Touched::Key | Touched::Send) => None,
-            Some(Touched::Else) => {
-                let has_come = matches!(
-                    hit,
-                    Some(
-                        HitId::Room(_) | HitId::BarRoom(_) | HitId::KeyBar(_) | HitId::ComposerSend
-                    )
-                ) || self.hits.message_at(mouse.column, mouse.row).is_some();
-                if !has_come {
-                    return Ok(hit);
-                }
-                None
+            Touched::Key | Touched::Send => None,
+            Touched::Else(seen) => {
+                return if self.seen_at(mouse.column, mouse.row) == *seen {
+                    Ok(hit)
+                } else {
+                    Err(NotMeant)
+                };
             }
         };
         now.map(Some).ok_or(NotMeant)
@@ -150,7 +199,8 @@ impl App {
     /// Whether the click that is handled now is for a message or the chat that a finger came down on,
     /// and not for what is seen at its place.
     pub(super) fn is_followed_in_chat(&self) -> bool {
-        matches!(self.touched, Some(Touched::Message(_) | Touched::Chat))
+        let on = self.touched.as_ref().map(|touch| &touch.on);
+        matches!(on, Some(Touched::Message(_) | Touched::Chat))
     }
 
     /// Whether the rooms bar is drawn in this row, with nothing over it where `hit` is. (Its way back

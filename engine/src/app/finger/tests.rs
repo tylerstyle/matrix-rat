@@ -4,7 +4,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::super::samples::room;
 use super::super::*;
-use super::Touched;
+use super::{Touch, Touched};
 use crate::action::Action;
 use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
@@ -13,12 +13,24 @@ use crate::rowguard::JUST_CHANGED;
 use crate::ui;
 use crate::ui::hit::HitId;
 
+mod buttons;
 mod messages;
 
 /// A finger on the screen: where it came down, and on what.
 struct Finger {
     at: (u16, u16),
-    touched: Option<Touched>,
+    touched: Option<Touch>,
+}
+
+impl Finger {
+    fn on(&self) -> Option<&Touched> {
+        self.touched.as_ref().map(|touch| &touch.on)
+    }
+}
+
+/// A finger that came down there, with no window open.
+fn touch(on: Touched) -> Option<Touch> {
+    Some(Touch { on, window: None })
 }
 
 struct Seat {
@@ -234,7 +246,7 @@ fn a_tap_in_the_rooms_bar_opens_the_room_that_the_finger_came_down_on() {
     seat.app.open_room(seat.at("Alpha"));
     seat.draw();
     let finger = seat.down(HitId::BarRoom(seat.at("Beta")));
-    assert_eq!(finger.touched, Some(Touched::BarRoom("!Beta".into())));
+    assert_eq!(finger.on(), Some(&Touched::BarRoom("!Beta".into())));
     seat.rooms(&["Delta", "Beta", "Gamma", "Alpha"]);
     seat.draw();
     assert_eq!(seat.under(&finger), Some("Delta"));
@@ -269,7 +281,7 @@ fn a_tap_beside_the_rooms_opens_none_that_has_come_there() {
     let below = seat.down_on_room("Beta").at;
     let at = (below.0, below.1 + 1);
     let finger = seat.down_at(at);
-    assert_eq!(finger.touched, Some(Touched::Else));
+    assert!(matches!(finger.on(), Some(Touched::Else(_))));
     seat.rooms(&["Gamma", "Alpha", "Beta"]);
     seat.draw();
     assert_eq!(seat.under(&finger), Some("Beta"));
@@ -393,11 +405,11 @@ fn send_and_the_bars_keys_are_known_and_only_a_finger_put_on_them_presses_them()
     let enter = HitId::KeyBar(crate::keybar::BarKey::Enter);
     let send = seat.down(HitId::ComposerSend);
     let key = seat.down(enter);
-    assert_eq!(send.touched, Some(Touched::Send));
-    assert_eq!(key.touched, Some(Touched::Key));
+    assert_eq!(send.on(), Some(&Touched::Send));
+    assert_eq!(key.on(), Some(&Touched::Key));
     for at in [send.at, key.at] {
-        for touched in [Touched::Else, Touched::Room("!Beta".into())] {
-            let touched = Some(touched);
+        for on in [Touched::Else(None), Touched::Room("!Beta".into())] {
+            let touched = touch(on);
             seat.tap(&Finger { at, touched });
             assert_eq!(seat.app.composer.text(), "not finished yet", "{at:?}");
             assert_eq!(seat.open(), Some("Alpha"));
@@ -414,16 +426,16 @@ fn send_and_the_bars_keys_are_known_and_only_a_finger_put_on_them_presses_them()
 /// Nor does a finger that was put on them do anything to what is there once they have gone.
 #[test]
 fn a_finger_put_on_send_or_on_a_key_does_nothing_else() {
-    for touched in [Touched::Key, Touched::Send] {
+    for on in [Touched::Key, Touched::Send] {
         let mut seat = Seat::new(&ROOMS);
         let mut finger = seat.down(HitId::RoomFilter);
-        finger.touched = Some(touched);
+        finger.touched = touch(on);
         seat.tap(&finger);
         assert!(!seat.app.sidebar.filter_active, "{:?}", finger.touched);
     }
 }
 
-/// Which room it is stays out of the logs.
+/// Which room it is stays out of the logs, and what was seen there.
 #[test]
 fn what_a_finger_touched_is_not_printed() {
     let touched = [
@@ -432,10 +444,13 @@ fn what_a_finger_touched_is_not_printed() {
         Touched::Chat,
         Touched::Key,
         Touched::Send,
-        Touched::Else,
+        Seat::new(&ROOMS).app.touched_at(0, 0).on,
     ];
     assert_eq!(
         format!("{touched:?}"),
         "[Room, BarRoom, Chat, Key, Send, Else]"
     );
+    let [secret, ..] = touched;
+    let touch = format!("{:?}", touch(secret));
+    assert_eq!(touch, "Some(Touch { on: Room, window: None })");
 }

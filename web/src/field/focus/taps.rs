@@ -3,7 +3,7 @@
 
 use matrix_rat_engine::engine::{
     App, BarKey, ColorScheme, Config, InputEvent, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind, NothingHere, Picked, Platform, ShellCommand, Source, draw,
+    MouseEventKind, NothingHere, Picked, Platform, ShellCommand, Source, Touch, draw,
 };
 use ratzilla::ratatui::{Terminal, backend::TestBackend};
 
@@ -141,12 +141,15 @@ impl Phone {
         found.unwrap_or_else(|| panic!("{words:?} is not on the screen:\n{}", self.screen()))
     }
 
-    fn touch(&mut self, (column, row): (u16, u16), button: MouseButton) {
-        let touched = self.app.touched_at(column, row);
+    fn touch(&mut self, cell: (u16, u16), button: MouseButton) {
+        let touch = self.app.touched_at(cell.0, cell.1);
+        self.lift(cell, touch, button);
+    }
+
+    /// The finger leaves that had come down as `touch`.
+    fn lift(&mut self, (column, row): (u16, u16), touch: Touch, button: MouseButton) {
         let gesture = match button {
-            MouseButton::Left => GestureFocus::GridTap {
-                tapped_text_hit: !touched.is_followed() && self.app.is_text_hit(column, row),
-            },
+            MouseButton::Left => GestureFocus::of_tap(&self.app, (column, row), Some(&touch)),
             MouseButton::Right | MouseButton::Middle => GestureFocus::None,
         };
         let mouse = |kind| MouseEvent {
@@ -156,7 +159,7 @@ impl Phone {
             modifiers: KeyModifiers::NONE,
         };
         let down = mouse(MouseEventKind::Down(button));
-        self.app.on_touch(down, Some(touched));
+        self.app.on_touch(down, Some(touch));
         self.follow(gesture);
         let up = mouse(MouseEventKind::Up(button));
         self.app.on_event(InputEvent::Mouse(up));
@@ -582,6 +585,31 @@ fn a_window_that_is_closed_again_leaves_the_keyboard_as_it_was_before() {
         }
     }
     assert!(wrong.is_empty(), "not as before: {wrong:#?}");
+}
+
+/// A window has come over the message that the finger came down on: the tap is for nothing there, and
+/// what is written in that window goes on.
+#[test]
+fn a_tap_that_is_for_nothing_any_more_leaves_the_keyboard_as_it_is() {
+    for keyboard in [false, true] {
+        let mut phone = Phone::in_room("rust");
+        let at = phone.find(OTHERS, false);
+        let touch = phone.app.touched_at(at.0, at.1);
+        phone.look_up("start a poll");
+        phone.press(BarKey::Enter);
+        if !keyboard {
+            phone.put_away();
+            phone.follow(GestureFocus::None);
+        }
+        assert!(phone.shows("Start a poll"), "{}", phone.screen());
+        let before = phone.screen();
+        phone.lift(at, touch, MouseButton::Left);
+        assert_eq!(phone.keyboard, keyboard);
+        assert_eq!(phone.screen(), before);
+        // (One that is for the window, and not for its fields, closes it.)
+        phone.tap("Start a poll");
+        assert!(!phone.keyboard);
+    }
 }
 
 #[test]

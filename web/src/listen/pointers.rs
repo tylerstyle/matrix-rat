@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use matrix_rat_engine::engine::{
     BarKey, InputEvent, Instant, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-    ShellCommand, Touched, sleep_until,
+    ShellCommand, Touch, sleep_until,
 };
 use web_sys::{Document, Element, Event, PointerEvent, WheelEvent, Window};
 
@@ -55,9 +55,9 @@ pub(super) struct Pointers {
     bar_press_gen: Cell<u64>,
     /// The active touch gesture; other pointers (and mouse) wait until it ends.
     pub(super) touch: RefCell<TouchGesture>,
-    /// What the finger of that gesture came down on, if that is known: something else may be there
-    /// as it leaves.
-    touched: RefCell<Option<Touched>>,
+    /// How that gesture began, and on what, if that is known: something else may be there as the
+    /// finger leaves.
+    touched: RefCell<Option<Touch>>,
     /// Two-pointer / iOS Safari pinch-to-resize state over `#term`.
     pub(super) pinch: RefCell<PinchZoom>,
     wheel: Cell<WheelScroll>,
@@ -146,7 +146,7 @@ fn mouse(kind: MouseEventKind, (column, row): (u16, u16), event: &web_sys::Mouse
 
 /// The click that a touch at `cell` becomes: the button goes down, for what the finger came down
 /// on, and up again. (No keyboard modifiers.)
-fn touch_click(button: MouseButton, cell: (u16, u16), touched: Option<Touched>) -> [Work; 2] {
+fn touch_click(button: MouseButton, cell: (u16, u16), touch: Option<Touch>) -> [Work; 2] {
     let mouse = |kind| MouseEvent {
         kind,
         column: cell.0,
@@ -154,39 +154,16 @@ fn touch_click(button: MouseButton, cell: (u16, u16), touched: Option<Touched>) 
         modifiers: KeyModifiers::NONE,
     };
     [
-        Work::Touch(mouse(MouseEventKind::Down(button)), touched),
+        Work::Touch(mouse(MouseEventKind::Down(button)), touch),
         Work::Input(InputEvent::Mouse(mouse(MouseEventKind::Up(button)))),
     ]
 }
 
-/// What a tap at `cell`, by a finger that came down on `touched`, does with the focus of the page's
-/// text field. (A tap on a room or a message is none on the field that may be at its place by now.)
-fn tap_focus(shell: &Shell, cell: (u16, u16), touched: Option<&Touched>) -> GestureFocus {
-    if touched.is_some_and(Touched::is_followed) {
-        GestureFocus::GridTap {
-            tapped_text_hit: false,
-        }
-    } else {
-        click_focus(shell, cell)
-    }
-}
-
-/// What a click at `cell` does with the focus of the page's text field.
-fn click_focus(shell: &Shell, cell: (u16, u16)) -> GestureFocus {
-    if shell.is_paste_text_hit(cell.0, cell.1) {
-        GestureFocus::Preserve
-    } else {
-        GestureFocus::GridTap {
-            tapped_text_hit: shell.is_text_hit(cell.0, cell.1),
-        }
-    }
-}
-
-/// Whose a touch is that began on `touched` and ends at `cell`.
-fn touch_for(shell: &Shell, cell: (u16, u16), touched: Option<&Touched>) -> TouchFor {
+/// Whose a touch is that began as `touch` and ends at `cell`.
+fn touch_for(shell: &Shell, cell: (u16, u16), touch: Option<&Touch>) -> TouchFor {
     let key = shell.key_bar_hit(cell.0, cell.1);
     let send = shell.is_composer_send_hit(cell.0, cell.1);
-    TouchFor::new(touched, key, send)
+    TouchFor::new(touch.map(|touch| &touch.on), key, send)
 }
 
 pub(super) fn is_touch(event: &PointerEvent) -> bool {
@@ -343,7 +320,8 @@ impl Pointers {
                     TouchFor::Send => shell.press_composer_send(),
                     TouchFor::Nothing => {}
                     TouchFor::App => {
-                        let focus = tap_focus(shell, cell, touched.as_ref());
+                        let touch = touched.as_ref();
+                        let focus = shell.focus_of(|app| GestureFocus::of_tap(app, cell, touch));
                         let [down, up] = touch_click(MouseButton::Left, cell, touched);
                         shell.run_gesture(down, focus);
                         shell.run(up);
@@ -595,7 +573,7 @@ impl Pointers {
         }));
         shell.set_pointer_held(true);
         let gesture = if button == MouseButton::Left {
-            click_focus(shell, cell)
+            shell.focus_of(|app| GestureFocus::of_click(app, cell))
         } else {
             GestureFocus::None
         };

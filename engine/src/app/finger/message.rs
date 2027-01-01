@@ -27,7 +27,8 @@ pub struct TouchedMessage {
     ids_of: u64,
     id: String,
     item: Option<ItemRef>,
-    /// Where it stood. This tells the messages of the demo apart, which have no ids and do not move.
+    /// Where it stood. This tells the messages of the demo apart, which have no ids, and where nothing
+    /// comes: they move only as the user deletes one.
     index: usize,
     /// `None`: what was seen there was no part of the message any more.
     part: Option<Part>,

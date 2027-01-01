@@ -44,7 +44,7 @@ use matrix_rat_engine::engine::{
     FilePlace, HeldEvents, InputEvent, Instant, KeyEventKind, MatrixEvent, MatrixHandle,
     MissedTickBehavior, MouseEvent, NotificationFailure, NotificationPermission, OsRequest, Picked,
     PictureKind, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
-    RecordUpdate, ShellCommand, StorageEstimate, SyncStatus, Touched, UpdateBanner, VideoEvent,
+    RecordUpdate, ShellCommand, StorageEstimate, SyncStatus, Touch, UpdateBanner, VideoEvent,
     VideoUpdate, WorkerStop, Zeroizing, draw, interval, sleep_until,
 };
 use ratzilla::ratatui::Terminal;
@@ -65,8 +65,8 @@ pub(crate) static STOPPED: AtomicBool = AtomicBool::new(false);
 /// Something that happened, for the app.
 pub(crate) enum Work {
     Input(InputEvent),
-    /// The click that a touch became, with what the finger had come down on, if that is known.
-    Touch(MouseEvent, Option<Touched>),
+    /// The click that a touch became, with how that touch began, if that is known.
+    Touch(MouseEvent, Option<Touch>),
     /// Mirrors a non-collapsed DOM selection (or clears it) in the focused composer.
     ComposerSelection(Option<(usize, usize)>),
     /// The shell's native text control lost DOM focus: clear active room-filter focus
@@ -709,7 +709,7 @@ impl Shell {
                         app.on_notification_permission(dom::notification_permission());
                     }
                 }
-                Work::Touch(mouse, touched) => app.on_touch(mouse, touched),
+                Work::Touch(mouse, touch) => app.on_touch(mouse, touch),
                 Work::ComposerSelection(range) => app.set_composer_selection(range),
                 Work::ClearRoomFilterActive => {
                     let _ = app.clear_room_filter_active();

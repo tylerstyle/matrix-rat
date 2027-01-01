@@ -304,6 +304,23 @@ fn a_menu_is_still_its_messages_in_another_timeline() {
     }
 }
 
+/// A message that has no id of the timeline's own is found by its event, and not by its place.
+#[test]
+fn a_menu_stays_with_a_message_that_only_its_event_tells() {
+    let unnamed = |event: &str, body: &str| Message {
+        id: String::new(),
+        ..remote(event, "me", body)
+    };
+    let messages = vec![unnamed("1", "first"), unnamed("2", "second")];
+    let (mut app, mut terminal, _commands) = connected(messages.clone());
+    right_click(&mut app, &mut terminal, "second");
+    let mut more = vec![unnamed("0", "older")];
+    more.extend(messages);
+    timeline(&mut app, more);
+    choose(&mut app, &mut terminal, "Edit");
+    assert_eq!(app.composer.text(), "second");
+}
+
 #[test]
 fn a_room_that_changed_or_left_the_list_closes_its_menu() {
     let (mut app, mut terminal, mut commands) = connected(vec![remote("1", "bob", "hello")]);

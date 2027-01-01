@@ -48,7 +48,7 @@ fn on_its_way(id: &str, body: &str) -> Message {
     }
 }
 
-fn words(ids: &[&str]) -> Vec<Message> {
+pub(super) fn words(ids: &[&str]) -> Vec<Message> {
     ids.iter()
         .map(|id| said(id, &format!("words of {id}")))
         .collect()
@@ -100,7 +100,7 @@ fn sound(id: &str) -> Attachment {
 
 impl Seat {
     /// A chat as a phone shows it, over the whole screen, with these messages and nothing new.
-    fn in_chat(messages: Vec<Message>) -> Self {
+    pub(super) fn in_chat(messages: Vec<Message>) -> Self {
         let mut seat = Self::new(&["Alpha", "Beta"]);
         let rooms = ["Alpha", "Beta"].map(read).into();
         seat.app.on_matrix(MatrixEvent::Rooms(rooms));
@@ -122,20 +122,20 @@ impl Seat {
         });
     }
 
-    fn position(&self, id: &str) -> usize {
+    pub(super) fn position(&self, id: &str) -> usize {
         let item = Some(ItemRef::Event(format!("$ev{id}")));
         let messages = self.app.messages().iter();
         let is_it = |message: &Message| message.item == item;
         messages.clone().position(is_it).expect("it is in the chat")
     }
 
-    fn selected(&self) -> Option<&str> {
+    pub(super) fn selected(&self) -> Option<&str> {
         let at = self.app.timeline.selected?;
         Some(&self.app.messages()[at].id)
     }
 
     /// Whose menu is open, by the message's own id.
-    fn menu_of(&self) -> Option<&str> {
+    pub(super) fn menu_of(&self) -> Option<&str> {
         if let Some(Modal::Menu(menu)) = &self.app.modal
             && let Target::Message(message) | Target::Link { message, .. } = &menu.target
         {
@@ -531,22 +531,58 @@ fn a_part_of_a_message_is_known_by_what_it_is() {
     }
 }
 
-/// A reaction came while nothing was drawn yet: the finger came down on what was seen there, which
-/// is not what has its number by now.
+/// A reaction came while nothing was drawn yet, or the message was changed and has another link or
+/// another block of code first: the finger came down on what was seen there, which is not what has its
+/// number by now. Nor does a click without a finger go there.
 #[test]
-fn a_finger_on_a_reaction_that_has_moved_unseen_presses_no_other_one() {
+fn a_part_of_a_message_that_has_moved_unseen_gives_its_touch_to_no_other_one() {
     let reacted = |keys: &[&str]| Message {
         reactions: keys.iter().map(|key| reaction(key)).collect(),
         ..said("1", "words")
     };
-    let mut seat = Seat::in_chat(vec![reacted(&["👍"])]);
-    let at = seat.down(HitId::Reaction(0, 0)).at;
-    seat.messages(vec![reacted(&["🎉", "👍"])]);
-    let finger = seat.down_at(at);
-    seat.draw();
-    seat.came();
-    seat.tap(&finger);
-    assert_eq!(seat.came(), Came::new());
+    let linked = |ids: &[&str]| {
+        let all = ids.iter().map(|id| format!("https://example.org/{id}"));
+        said("1", &all.collect::<Vec<_>>().join(" "))
+    };
+    let code = |texts: &[&str]| {
+        let blocks = texts
+            .iter()
+            .map(|text| format!("<pre><code>{text}\n</code></pre>"));
+        Message {
+            html: Some(blocks.collect()),
+            ..said("1", "code")
+        }
+    };
+    let cases: [(HitId, Message, Message); 3] = [
+        (
+            HitId::Reaction(0, 0),
+            reacted(&["👍"]),
+            reacted(&["🎉", "👍"]),
+        ),
+        (HitId::Link(0, 0), linked(&["a"]), linked(&["b", "a"])),
+        (HitId::CopyCode(0, 0), code(&["a"]), code(&["b", "a"])),
+    ];
+    for (part, before, after) in cases {
+        let mut seat = Seat::in_chat(vec![before.clone()]);
+        let at = seat.down(part).at;
+        seat.messages(vec![after.clone()]);
+        let finger = seat.down_at(at);
+        seat.draw();
+        seat.came();
+        seat.tap(&finger);
+        assert_eq!(seat.came(), Came::new(), "{part:?}");
+        // (Its message is known all the same.)
+        seat.click(&finger, MouseButton::Right);
+        assert_eq!(seat.menu_of(), Some("1"), "{part:?}");
+
+        let mut seat = Seat::in_chat(vec![before]);
+        seat.messages(vec![after]);
+        seat.came();
+        let touched = None;
+        seat.tap(&Finger { at, touched });
+        assert_eq!(seat.came(), Came::new(), "{part:?}");
+        assert_eq!(seat.toast(), Some(JUST_CHANGED), "{part:?}");
+    }
 }
 
 /// The free space over a short chat, the line "new" and the button to the newest message are no
@@ -710,17 +746,18 @@ fn a_finger_on_the_speed_of_a_sound_is_for_that_sound() {
         seat
     };
     let seat = with_speed(&["1", "2"], "1");
-    let Some(Touched::Message(touched)) = seat.down(HitId::AudioSpeed).touched else {
+    let finger = seat.down(HitId::AudioSpeed);
+    let Some(Touched::Message(touched)) = finger.on() else {
         panic!("it is a part of a message");
     };
     for (sounds, want) in [("1", Some(HitId::AudioSpeed)), ("2", None)] {
         let seat = with_speed(&["1", "2", "3"], sounds);
         let at = seat.down(ON_THE_CHAT).at;
         let tap = click(at, MouseButton::Left);
-        assert_eq!(seat.app.find_touched(&tap, &touched), want);
+        assert_eq!(seat.app.find_touched(&tap, touched), want);
         let long = click(at, MouseButton::Right);
         let menu = want.unwrap_or(HitId::Message(seat.position("1")));
-        assert_eq!(seat.app.find_touched(&long, &touched), Some(menu));
+        assert_eq!(seat.app.find_touched(&long, touched), Some(menu));
     }
 }
 
@@ -790,10 +827,11 @@ fn a_touch_in_the_demo_is_for_the_message_that_is_there() {
 fn what_a_finger_touched_in_a_chat_is_not_printed() {
     for (what, kind, part) in PARTS {
         let seat = Seat::in_chat(vec![kind("secret")]);
-        let touched = seat.down(part(0)).touched;
-        assert_eq!(format!("{touched:?}"), "Some(Message)", "{what}");
+        let touch = seat.down(part(0)).touched.unwrap();
+        let printed = format!("{touch:?}");
+        assert_eq!(printed, "Touch { on: Message, window: None }", "{what}");
     }
     let seat = Seat::in_chat(Vec::new());
-    let touched = seat.app.touched_at(20, 20);
-    assert_eq!(format!("{touched:?}"), "Chat");
+    let touch = seat.app.touched_at(20, 20);
+    assert_eq!(format!("{:?}", touch.on), "Chat");
 }

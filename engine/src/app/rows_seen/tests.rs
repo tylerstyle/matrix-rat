@@ -308,9 +308,20 @@ fn change(app: &mut App, hit: HitId) -> bool {
             let poll = app.rooms[active].messages[at].poll.as_mut().unwrap();
             poll.answers.reverse();
         }
+        // It was changed by who wrote it, and has another one first.
+        (HitId::Link(at, _), _) => begin_with(app, at, "<a href=\"https://example.org/0\">0</a> "),
+        (HitId::CopyCode(at, _), _) => begin_with(app, at, "<pre><code>0\n</code></pre>"),
         _ => return false,
     }
     true
+}
+
+/// The message at this position begins with this by now.
+fn begin_with(app: &mut App, at: usize, html: &str) {
+    let active = app.active;
+    let message = &mut app.rooms[active].messages[at];
+    let was = message.html.as_ref().unwrap_or(&message.body);
+    message.html = Some(format!("{html}{was}"));
 }
 
 fn click(app: &mut App, (column, row): Cell) {

@@ -13,7 +13,7 @@ fn send_and_the_bars_keys_are_pressed_only_by_a_finger_that_came_down_on_them() 
     let enter = Some(BarKey::Enter);
     let room = Touched::Room("!room:example.org".into());
     let in_bar = Touched::BarRoom("!room:example.org".into());
-    for touched in [room, in_bar, Touched::Chat, Touched::Else] {
+    for touched in [room, in_bar, Touched::Chat, Touched::Else(None)] {
         let ends = |key, send| TouchFor::new(Some(&touched), key, send);
         assert_eq!(ends(enter, false), TouchFor::Nothing, "{touched:?}");
         assert_eq!(ends(None, true), TouchFor::Nothing, "{touched:?}");
