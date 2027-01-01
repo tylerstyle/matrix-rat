@@ -1062,29 +1062,40 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
         fewer_buttons(&labels, focus, inner_width)
     };
     let rows_of = |placed: &[(u16, u16)]| placed.last().map_or(0, |(row, _)| *row as usize + 1);
-    // What has a row in any case: the button with the focus, or what a swipe went to. `None`: the
-    // field, which comes before them.
-    let mut kept = focus;
     if buttons.len() < labels.len() || saving && !fits(field_rows + rows_of(&placed)) {
-        let begin = focus.map_or(0, |at| field_rows + at);
+        // What shows with this button, or with the field, which comes before them (`None`): whether
+        // the field does, and the buttons.
+        let with = |kept: Option<usize>| {
+            let (buttons, placed) = fewer_buttons(&labels, kept, inner_width);
+            if !saving || fits(1 + rows_of(&placed)) {
+                (saving, buttons, placed)
+            } else if kept.is_some() {
+                (false, buttons, placed)
+            } else {
+                (true, Vec::new(), Vec::new())
+            }
+        };
+        // One after the other, as a swipe goes through them: what shows nothing new is no step.
+        let kept = saving.then_some(None).into_iter();
+        let kept = kept.chain((0..labels.len()).map(Some));
+        let mut steps = Vec::new();
+        for step in kept.map(with) {
+            if !steps.contains(&step) {
+                steps.push(step);
+            }
+        }
+        let begin = steps.iter().position(|step| *step == with(focus));
+        let begin = begin.unwrap_or_default();
         let scrolled = app.controls.drawn(&Listed {
             window: "recovery key",
             focus: Some(begin),
             first: begin,
             rows: 1,
-            total: field_rows + labels.len(),
+            total: steps.len(),
         });
-        if let Some(at) = scrolled {
-            kept = at.checked_sub(field_rows);
-            (buttons, placed) = fewer_buttons(&labels, kept, inner_width);
-        }
-    }
-    if saving && !fits(field_rows + rows_of(&placed)) {
-        if kept.is_some() {
-            field_rows = 0;
-        } else {
-            (buttons, placed) = (Vec::new(), Vec::new());
-        }
+        let field;
+        (field, buttons, placed) = steps.swap_remove(scrolled.unwrap_or(begin));
+        field_rows = usize::from(field);
     }
     let button_count = rows_of(&placed);
     let mut left = inner_height.saturating_sub(button_count + field_rows);
