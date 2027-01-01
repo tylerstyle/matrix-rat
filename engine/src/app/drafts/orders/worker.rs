@@ -4,7 +4,7 @@
 use super::{Fate, World, words_of};
 use crate::app::drafts::{App, Scope};
 use crate::format::Outgoing;
-use crate::matrix::{MatrixCmd, MatrixEvent, below_stored};
+use crate::matrix::{MatrixCmd, MatrixEvent, below_stored, without_written};
 
 /// What the worker knows of the stored draft of a conversation (`matrix::drafts::First`).
 #[derive(Default)]
@@ -14,6 +14,8 @@ pub(super) struct First {
     pub(super) read: String,
     told: bool,
     asked: bool,
+    /// The app has written something below it.
+    below: bool,
 }
 
 impl First {
@@ -126,7 +128,13 @@ impl World {
             let first = self.firsts.entry(scope.clone()).or_default();
             let text = if below {
                 first.reads(held);
-                below_stored(first.text.as_deref().unwrap_or_default(), &text)
+                let mut before = first.text.take().unwrap_or_default();
+                if !std::mem::replace(&mut first.below, true) {
+                    before.truncate(without_written(&before, &text).len());
+                }
+                let text = below_stored(&before, &text);
+                first.text = Some(before);
+                text
             } else {
                 *first = First {
                     told: true,
