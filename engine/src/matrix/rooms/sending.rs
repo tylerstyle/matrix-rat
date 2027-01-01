@@ -420,15 +420,12 @@ async fn change(
                 let queued = turn.write(timeline.room(), answer, queue).await?;
                 return Some(queued.sdk().map(|_| None));
             }
-            Ok(to_send::Change::Waits {
-                handle,
-                content,
-                failed,
-            }) => {
+            Ok(to_send::Change::Waits { handle, content }) => {
                 let writes = async {
+                    let failed = to_send::failure_in(timeline, item).await;
                     let written = handle.edit(content).await;
                     if matches!(written, Ok(true)) {
-                        polls.is_changed(item, &new, &handle, failed).await;
+                        polls.is_changed(item, &new, failed);
                     }
                     let beside = match item {
                         ItemRef::Transaction(number) if matches!(written, Ok(true)) => {

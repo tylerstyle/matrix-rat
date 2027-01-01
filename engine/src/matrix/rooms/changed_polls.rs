@@ -8,22 +8,43 @@
 //! So what was put into the queue is kept here, by its number there, and laid over the poll for as long as
 //! the timeline shows it as one that is on its way. (A timeline that is opened after the change reads the
 //! queue and has it right by itself.)
+//!
+//! With the change the queue also forgets that the server had refused the poll, and sends it again at once.
+//! Of that the timeline is not told either, and goes on saying that it was not sent. So the failure that the
+//! poll had when it was changed is not shown any more. By the time the chat hears of the change, the server
+//! may have refused it again. That is another failure, and is shown, even if it says the same. (The SDK
+//! can be made to tell the timeline, with `SendHandle::unwedge`. But the poll may be sent or refused again
+//! by then, and it would count as waiting once more, or be sent once more.)
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 
 use matrix_sdk::ruma::events::poll::unstable_start::UnstablePollStartContentBlock;
-use matrix_sdk::ruma::{OwnedTransactionId, OwnedUserId, UserId};
-use matrix_sdk::send_queue::SendHandle;
-use matrix_sdk_ui::timeline::TimelineEventItemId;
+use matrix_sdk::ruma::{OwnedTransactionId, OwnedUserId, TransactionId, UserId};
+use matrix_sdk_ui::eyeball_im::Vector;
+use matrix_sdk_ui::timeline::{TimelineEventItemId, TimelineItem};
 use tokio::sync::watch;
 
-use super::to_send::New;
-use crate::logsafe;
+use super::to_send::{New, failure_of};
 use crate::matrix::convert;
-use crate::model::{ItemRef, Message};
+use crate::model::{ItemRef, Message, SendState};
 
-/// (No `Debug` on purpose: it holds what was asked.)
-type Polls = BTreeMap<OwnedTransactionId, UnstablePollStartContentBlock>;
+/// How many changed polls are remembered, the last ones. An older one is shown as it was once more, until
+/// the server has it.
+const KEPT: usize = 500;
+
+/// A poll that was changed in the send queue. (No `Debug` on purpose: it holds what is asked.)
+struct Changed {
+    /// That of the poll in the queue.
+    number: OwnedTransactionId,
+    into: UnstablePollStartContentBlock,
+    /// Why it had not been sent when it was changed. (It is held here, so no later failure can have the
+    /// same address.)
+    failed: Option<Arc<matrix_sdk::Error>>,
+}
+
+/// The last one at the end, and none twice.
+type Polls = VecDeque<Changed>;
 
 #[derive(Clone, Default)]
 pub(super) struct ChangedPolls(watch::Sender<Polls>);
@@ -32,25 +53,28 @@ pub(super) struct ChangedPolls(watch::Sender<Polls>);
 pub(super) struct ChangedPollsRx(watch::Receiver<Polls>);
 
 impl ChangedPolls {
-    /// `item` says `new` in the send queue from now on, where `handle` leads to it. `failed`: the chat shows
-    /// it as one that could not be sent. (What is not a poll is left to the timeline.)
-    pub(super) async fn is_changed(
+    /// `item` says `new` in the send queue from now on. `failed`: why it could not be sent before, if the
+    /// timeline says so. (What is not a poll is left to the timeline.)
+    pub(super) fn is_changed(
         &self,
         item: &ItemRef,
         new: &New,
-        handle: &SendHandle,
-        failed: bool,
+        failed: Option<Arc<matrix_sdk::Error>>,
     ) {
         let (ItemRef::Transaction(number), New::Poll { block, .. }) = (item, new) else {
             return;
         };
         self.0.send_modify(|polls| {
-            polls.insert(number.as_str().into(), block.clone());
+            polls.retain(|one| one.number.as_str() != number.as_str());
+            if polls.len() == KEPT {
+                polls.pop_front();
+            }
+            polls.push_back(Changed {
+                number: number.as_str().into(),
+                into: block.clone(),
+                failed,
+            });
         });
-        // With the change the queue has forgotten that it was refused. The timeline hears of that only so.
-        if failed && let Err(err) = handle.unwedge().await {
-            tracing::warn!(why = %logsafe::kind(&err), "a changed poll is still shown as not sent");
-        }
     }
 
     pub(super) fn subscribe(&self) -> ChangedPollsRx {
@@ -66,12 +90,12 @@ impl ChangedPollsRx {
         }
     }
 
-    /// Has those of the `messages` say what they were changed into that are still on their way. `numbers`:
-    /// what the timeline shows of what is on its way, and its number in the send queue.
+    /// Has those of the `messages` say what they were changed into that are still on their way
+    /// ([`on_their_way`]).
     pub(super) fn mark<'a>(
         &self,
         messages: &mut [Message],
-        numbers: impl Iterator<Item = (OwnedTransactionId, TimelineEventItemId)> + 'a,
+        on_their_way: impl Iterator<Item = OnItsWay<'a>>,
         own: &UserId,
         ignored: &HashSet<OwnedUserId>,
     ) {
@@ -79,21 +103,49 @@ impl ChangedPollsRx {
         if polls.is_empty() {
             return;
         }
-        for (number, item) in numbers {
-            let Some(new) = polls.get(&number) else {
+        for one in on_their_way {
+            let Some(changed) = polls.iter().find(|changed| *changed.number == *one.number) else {
                 continue;
             };
-            let item = match item {
+            let item = match one.item {
                 TimelineEventItemId::EventId(id) => ItemRef::Event(id.to_string()),
                 TimelineEventItemId::TransactionId(id) => ItemRef::Transaction(id.to_string()),
             };
             let is_it = |message: &&mut Message| message.item.as_ref() == Some(&item);
             // (Once it was sent it can be changed again before a sync brings it. That the timeline shows.)
-            if let Some(message) = messages.iter_mut().find(is_it).filter(|it| !it.edited) {
-                convert::lay_poll_over(message, new.clone(), own, ignored);
+            let Some(message) = messages.iter_mut().find(is_it).filter(|it| !it.edited) else {
+                continue;
+            };
+            convert::lay_poll_over(message, changed.into.clone(), own, ignored);
+            let failures = one.failed.zip(changed.failed.as_ref());
+            if failures.is_some_and(|(now, before)| Arc::ptr_eq(now, before)) {
+                message.state = SendState::Sending;
+                message.send_error = None;
+                message.tried_again.message = false;
             }
         }
     }
+}
+
+/// A message of ours that the timeline still knows by its number in the send queue.
+pub(super) struct OnItsWay<'a> {
+    number: &'a TransactionId,
+    item: TimelineEventItemId,
+    /// Why it could not be sent.
+    failed: Option<&'a Arc<matrix_sdk::Error>>,
+}
+
+pub(super) fn on_their_way(
+    items: &Vector<Arc<TimelineItem>>,
+) -> impl Iterator<Item = OnItsWay<'_>> {
+    items.iter().filter_map(|item| {
+        let event = item.as_event()?;
+        Some(OnItsWay {
+            number: event.transaction_id()?,
+            item: event.identifier(),
+            failed: failure_of(event),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -116,31 +168,61 @@ mod tests {
         }
     }
 
+    fn asks(question: &str) -> New {
+        let answers = [UnstablePollAnswer::new("a1", "Here")];
+        let answers = UnstablePollAnswers::try_from(answers.to_vec()).unwrap();
+        New::Poll {
+            fallback: question.to_owned(),
+            block: UnstablePollStartContentBlock::new(question, answers),
+        }
+    }
+
     /// Both were changed while they waited. The second one was changed again once it was sent, which the
     /// timeline shows by itself.
     #[test]
     fn what_a_poll_was_changed_into_while_it_waited_is_not_laid_over_a_later_change() {
-        let answers = [UnstablePollAnswer::new("a1", "Here")];
-        let answers = UnstablePollAnswers::try_from(answers.to_vec()).unwrap();
-        let block = UnstablePollStartContentBlock::new("When?", answers);
         let polls = ChangedPolls::default();
         let ids = [("1", "$first:localhost"), ("2", "$second:localhost")];
-        polls.0.send_modify(|polls| {
-            polls.extend(ids.map(|(number, _)| (number.into(), block.clone())));
-        });
+        for (number, _) in ids {
+            polls.is_changed(
+                &ItemRef::Transaction(number.to_owned()),
+                &asks("When?"),
+                None,
+            );
+        }
         let mut messages = [
             poll(ids[0].1, "Where?", false),
             poll(ids[1].1, "Why?", true),
         ];
-        let numbers = ids.map(|(number, id)| {
-            let id = TimelineEventItemId::EventId(id.try_into().unwrap());
-            (number.into(), id)
+        let on_their_way = ids.map(|(number, id)| OnItsWay {
+            number: number.into(),
+            item: TimelineEventItemId::EventId(id.try_into().unwrap()),
+            failed: None,
         });
-        let me = user_id!("@me:localhost");
-        let chat = polls.subscribe();
-        chat.mark(&mut messages, numbers.into_iter(), me, &HashSet::new());
+        let (chat, me) = (polls.subscribe(), user_id!("@me:localhost"));
+        chat.mark(&mut messages, on_their_way.into_iter(), me, &HashSet::new());
         assert!(messages[0].body.contains("When?") && !messages[0].edited);
         assert_eq!(messages[1].body, "Why?");
         assert!(messages[1].edited);
+    }
+
+    /// The first poll is changed once more, and so it is not the oldest any more.
+    #[test]
+    fn of_very_many_changed_polls_the_oldest_change_is_forgotten() {
+        let polls = ChangedPolls::default();
+        let is_changed = |n: usize, question| {
+            polls.is_changed(&ItemRef::Transaction(n.to_string()), &asks(question), None);
+        };
+        for n in 0..KEPT {
+            is_changed(n, "When?");
+        }
+        is_changed(0, "Why?");
+        assert_eq!(polls.0.borrow().len(), KEPT);
+        is_changed(KEPT, "When?");
+        let kept = polls.0.borrow();
+        assert_eq!(kept.len(), KEPT);
+        assert!(kept.iter().all(|one| one.number.as_str() != "1"));
+        let first = kept.iter().find(|one| one.number.as_str() == "0");
+        assert_eq!(first.unwrap().into.question.text, "Why?");
     }
 }

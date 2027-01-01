@@ -252,9 +252,27 @@ pub(super) enum Change {
     Waits {
         handle: SendHandle,
         content: AnyMessageLikeEventContent,
-        /// The chat shows it as one that could not be sent.
-        failed: bool,
     },
+}
+
+/// Why `item`, a message of ours that waits, could not be sent, if `timeline` says so now.
+pub(super) async fn failure_in(
+    timeline: &Timeline,
+    item: &ItemRef,
+) -> Option<Arc<matrix_sdk::Error>> {
+    let ItemRef::Transaction(number) = item else {
+        return None;
+    };
+    let item = queued_as(timeline, &number.as_str().into()).await?;
+    failure_of(&item).cloned()
+}
+
+/// The same of what the timeline shows of it.
+pub(super) fn failure_of(item: &EventTimelineItem) -> Option<&Arc<matrix_sdk::Error>> {
+    match item.send_state()? {
+        EventSendState::SendingFailed { error, .. } => Some(error),
+        EventSendState::NotSentYet { .. } | EventSendState::Sent { .. } => None,
+    }
 }
 
 /// What changes `item`, a message of ours that `timeline` shows, into `new`. One that is with the
@@ -284,11 +302,9 @@ pub(super) async fn change(
                         if let Some(handle) = item.local_echo_send_handle()
                             && !gone
                         {
-                            let state = item.send_state();
                             return Ok(Change::Waits {
                                 handle,
                                 content: in_place_of(timeline, item.content(), new).await?,
-                                failed: matches!(state, Some(EventSendState::SendingFailed { .. })),
                             });
                         }
                     }

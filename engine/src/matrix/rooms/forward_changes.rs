@@ -900,6 +900,7 @@ impl RoomForwardHooks {
             &mut self.dedup,
             &mut self.reuse,
             &mut self.requests,
+            &self.changed_polls,
             self.reason.now().is_some(),
             &refused,
             &mut self.deletions,
@@ -907,13 +908,6 @@ impl RoomForwardHooks {
         )
         .await;
         self.ended_polls.mark(&mut messages);
-        let on_their_way = items.iter().filter_map(|item| {
-            let event = item.as_event()?;
-            Some((event.transaction_id()?.to_owned(), event.identifier()))
-        });
-        let ignored = IgnoredSet::clone(&self.ignored.borrow());
-        self.changed_polls
-            .mark(&mut messages, on_their_way, &self.own, &ignored);
         let found = self.found.look(items);
         // (The timeline first: from then on the app calls none of them by its number.)
         events.send(self.snapshot(items, marks, messages)).is_ok()

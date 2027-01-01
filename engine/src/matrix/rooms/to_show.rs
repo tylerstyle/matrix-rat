@@ -13,10 +13,12 @@ use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::timeline::TimelineItem;
 use tokio::sync::watch;
 
+use super::changed_polls::{ChangedPollsRx, on_their_way};
 use super::{as_written, refused, votes};
 use crate::matrix::held_up::Refused;
 use crate::matrix::safety::IgnoredSet;
 
+/// `changed_polls`: ours that were changed while they waited.
 /// `queue_waits`: the user is told that nothing goes out of the room's send queue now.
 /// `refused`: what in it the server refused. `votes`: ours that wait in it.
 #[allow(clippy::too_many_arguments)]
@@ -32,6 +34,7 @@ pub(super) async fn prepare_messages(
     dedup: &mut crate::matrix::convert::EventDedup,
     reuse: &mut crate::matrix::convert::Reuse,
     requests: &mut crate::matrix::asked::Requests,
+    changed_polls: &ChangedPollsRx,
     queue_waits: bool,
     refused: &[Refused],
     deletions: &mut refused::Deletions,
@@ -43,6 +46,7 @@ pub(super) async fn prepare_messages(
     let mut messages = reuse.convert(items, own, &ignored);
     crate::matrix::bridge::clear_known_bridge_shields(room, &mut messages, items, bridge, bridges)
         .await;
+    changed_polls.mark(&mut messages, on_their_way(items), own, &ignored);
     refused::mark(&mut messages, refused, deletions, own, &ignored);
     let waits = mark_held(&mut messages, queue_waits, deletions);
     votes
