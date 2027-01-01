@@ -321,7 +321,7 @@ fn browser_avatar_reencodes_padded_and_animated_formats_to_stay_compact_and_stil
         "compact static PNG should bypass DownscaleAvatar"
     );
 
-    // Padded 1x1 PNG over AVATAR_REENCODE_BYTES routes to DownscaleAvatar (M3).
+    // Padded 1x1 PNG over AVATAR_REENCODE_BYTES routes to DownscaleAvatar.
     let padded_url = "mxc://example.org/padded-1x1";
     store.begin_frame();
     let _ = store.place_avatar(
@@ -343,7 +343,7 @@ fn browser_avatar_reencodes_padded_and_animated_formats_to_stay_compact_and_stil
         [OsRequest::DownscaleAvatar { .. }]
     ));
 
-    // GIF and WebP always route to DownscaleAvatar so animated avatars freeze to frame 0 (L5).
+    // GIF and WebP always route to DownscaleAvatar so animated avatars freeze to frame 0.
     for (url, mime) in [
         ("mxc://example.org/anim-gif", "image/gif"),
         ("mxc://example.org/anim-webp", "image/webp"),
@@ -360,7 +360,7 @@ fn browser_avatar_reencodes_padded_and_animated_formats_to_stay_compact_and_stil
         );
     }
 
-    // APNG (PNG with acTL chunk before IDAT) also routes to DownscaleAvatar (L5).
+    // APNG (PNG with acTL chunk before IDAT) also routes to DownscaleAvatar.
     let mut apng = Vec::new();
     apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     apng.extend_from_slice(&13u32.to_be_bytes());
@@ -423,7 +423,7 @@ fn browser_avatar_cache_enforces_byte_budget_below_entry_cap() {
     assert!(store.avatars.files.is_empty());
 }
 
-/// Discriminates `images N1` store-side cancellation: superseding an avatar rescale or
+/// Superseding an avatar rescale or
 /// evicting a `Loading` avatar removes its old id from the jobs of the page so
 /// `has_pending_avatar_rescale` returns `false` and the browser shell drops the queued job.
 #[test]
@@ -472,7 +472,7 @@ fn superseded_or_evicted_loading_avatar_clears_pending_rescale_id() {
     );
 }
 
-/// Discriminates `R3-2`: an avatar downscale job refused by queue overflow or timeout
+/// An avatar downscale job refused by queue overflow or timeout
 /// (`AvatarScaleError::RetryLater`) stays retryable with exponential backoff instead of
 /// becoming permanently `Failed` for the session, while a permanent decode failure
 /// (`AvatarScaleError::Failed`) still stays `Failed`.

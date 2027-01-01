@@ -238,7 +238,7 @@ mod tests {
         (outcome.unwrap(), asked_to_end, signalled.elapsed(), pid)
     }
 
-    /// A6-10: a `SIGTERM` to the app while the editor is open goes on to the editor,
+    /// A `SIGTERM` to the app while the editor is open goes on to the editor,
     /// which saves and ends, and the app learns it is to end. Before, the editor's round
     /// trip ignored it: the app went on waiting for an editor that was never told.
     #[tokio::test]
@@ -253,7 +253,7 @@ mod tests {
         assert!(crate::child::testing::becomes(pid, |state| state.is_none()).await);
     }
 
-    /// A6-10: an editor that does not end when told to is killed after the grace, so
+    /// An editor that does not end when told to is killed after the grace, so
     /// that the app does end. Its draft is as it was.
     #[tokio::test]
     async fn an_editor_that_does_not_end_when_told_is_killed() {
@@ -267,7 +267,7 @@ mod tests {
         assert!(crate::child::testing::becomes(pid, |state| state.is_none()).await);
     }
 
-    /// Review L3: an editor that was stopped (suspended from within) is woken when
+    /// An editor that was stopped (suspended from within) is woken when
     /// told to end, so that it saves and ends. Before, the signal waited in the
     /// stopped editor until it was killed after the grace, and what it would have
     /// saved was lost.
@@ -284,7 +284,7 @@ mod tests {
         assert!(crate::child::testing::becomes(pid, |state| state.is_none()).await);
     }
 
-    /// Review L3: an editor that ended (or never started) is not looked for again and
+    /// An editor that ended (or never started) is not looked for again and
     /// again: it says so, and the round trip is waited for as it is.
     #[test]
     fn an_editor_says_whether_it_can_still_be_told() {
@@ -304,7 +304,7 @@ mod tests {
         assert_eq!(ended.signal(0), Sent::Never);
     }
 
-    /// Review M2: told to end while the editor was open, the app takes what the editor
+    /// Told to end while the editor was open, the app takes what the editor
     /// gave back and ends, without taking the terminal back (which wrote the TUI's
     /// set-up to a terminal that may have hung up, and cleared one that had not).
     /// Otherwise the terminal is taken back first, and a failure to do so is said.
@@ -348,7 +348,7 @@ mod tests {
         assert_eq!(failed, Err("gone"));
     }
 
-    /// Review M4: a file too long to take leaves the draft as it was, and the user is
+    /// A file too long to take leaves the draft as it was, and the user is
     /// told why and where it is kept; and if it could not be moved to the profile,
     /// that too.
     #[test]

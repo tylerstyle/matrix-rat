@@ -209,7 +209,7 @@ async fn a_request_under_an_id_that_is_still_at_work_is_refused() {
     world.stop().await;
 }
 
-/// Terminal N1: tool calls spawned via `calls.spawn` inside `Server::run` execute inside
+/// Tool calls spawned via `calls.spawn` inside `Server::run` execute inside
 /// `crash::scope_survivable_task` so a survived tool-call panic never latches the process's
 /// fatal crash note.
 #[tokio::test]

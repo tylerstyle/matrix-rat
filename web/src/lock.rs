@@ -11,22 +11,22 @@
 //!   the one it took over from to stop its worker (whose last act saves the session's
 //!   tokens) before its own opens the stores. On Page Lifecycle `freeze`, the frozen tab
 //!   arms the session write fence synchronously, pauses sync, and releases [`WORKER`]
-//!   while keeping [`PAGE`], so another tab's `"Use here"` never deadlocks (`A1-8`,
-//!   `A1-9`, `H1`). Note: Chromium's desktop automatic background-tab `FreezingPolicy`
-//!   ordinarily exempts pages holding Web Locks or blocking IndexedDB locks, though
-//!   explicit freezing (CDP, `chrome://discards`, Android background suspension) can
-//!   still fire `freeze`, and the write fence is required either way. On `resume`, the
+//!   while keeping [`PAGE`], so another tab's `"Use here"` never deadlocks. Note:
+//!   Chromium's desktop automatic background-tab `FreezingPolicy` ordinarily exempts
+//!   pages holding Web Locks or blocking IndexedDB locks, though explicit freezing (CDP,
+//!   `chrome://discards`, Android background suspension) can still fire `freeze`, and the
+//!   write fence is required either way. On `resume`, the
 //!   tab checks [`PAGE`] before disarming the fence; if another tab took over, it
 //!   abandons its worker without touching IndexedDB or `mr.session`.
 //! - Waiting for [`WORKER`] (`Mode::Wait`) is bounded with `AbortController` + timeout,
-//!   offering Retry / Cancel instead of hanging forever (`A1-8`).
+//!   offering Retry / Cancel instead of hanging forever.
 //!
 //! Where `navigator.locks` is unavailable (plain LAN HTTP or restricted WebView), a
 //! lightweight `BroadcastChannel("mr.tab")` (with `storage`-event fallback) peer probe
 //! and takeover handshake coordinates single-tab ownership before opening IndexedDB.
 //!
 //! A page lets go of its locks when its start fails (once its worker has ended), when
-//! it panics, and via pure-JS teardown if Wasm traps (`A7-8`).
+//! it panics, and via pure-JS teardown if Wasm traps.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -93,9 +93,9 @@ thread_local! {
     /// The `release` of every lock this page was granted, for the panic hook
     /// ([`let_go_of_all`]).
     static GRANTED: RefCell<Vec<Function>> = const { RefCell::new(Vec::new()) };
-    /// Active session ownership handle for Page Lifecycle `freeze` / `resume` (`A1-8`, `A1-9`).
+    /// Active session ownership handle for Page Lifecycle `freeze` / `resume`.
     static ACTIVE_SESSION: RefCell<Option<ActiveLock>> = const { RefCell::new(None) };
-    /// JS-callable stop callback registered with `__mrCrashOverlay.registerStop` (`M1`).
+    /// JS-callable stop callback registered with `__mrCrashOverlay.registerStop`.
     static STOP_HANDLER: RefCell<Option<Closure<dyn FnMut() -> JsValue>>> = const { RefCell::new(None) };
     /// Monotonic sequence counter for `localStorage` peer-bus frames.
     static STORAGE_SEQ: Cell<u64> = const { Cell::new(0) };
@@ -357,7 +357,7 @@ async fn take(name: &str, mode: Mode) -> Taken {
 }
 
 /// Waits for `name` (`Mode::Wait`) up to `timeout_ms` using `AbortController` so takeover
-/// can never hang indefinitely if another tab fails to release its worker lock (`A1-8`).
+/// can never hang indefinitely if another tab fails to release its worker lock.
 async fn take_wait_bounded(
     name: &str,
     timeout_ms: u64,
@@ -523,7 +523,7 @@ impl Here {
 
     /// Stops this page cleanly after [`PAGE`] was stolen (idempotent across `watch()` and
     /// `on_resume()`). If this page already gave up `mr.worker` (e.g. on `freeze`), it
-    /// stays write-fenced and abandons its worker WITHOUT saving drafts or tokens (`H1`).
+    /// stays write-fenced and abandons its worker WITHOUT saving drafts or tokens.
     async fn stop_taken_over(&self) {
         self.lost.set(true);
         let prev_state = self.freeze.get().state();
@@ -638,7 +638,7 @@ async fn load_again(shell: Rc<Shell>, active: Option<ActiveLock>) {
     }
 }
 
-/// Called synchronously from `document`'s `"freeze"` listener (`A1-8`, `A1-9`, `H1`).
+/// Called synchronously from `document`'s `"freeze"` listener.
 /// Arms the session write fence synchronously (preventing `token_saver`, `SaveDraft`,
 /// `UnknownToken`, or shutdown from mutating shared `mr.session`/IndexedDB), shuts the gate
 /// before the SDK's own writes, pauses sync, and releases `mr.worker` while keeping `mr.page`
@@ -685,7 +685,7 @@ pub(crate) fn on_freeze(shell: &Rc<Shell>) {
     }
 }
 
-/// Called from `document`'s `"resume"` listener (`A1-8`, `A1-9`).
+/// Called from `document`'s `"resume"` listener.
 /// Checks whether another tab stole `mr.page` while frozen before touching IndexedDB;
 /// only re-acquires `mr.worker` and resumes sync when this tab still owns the session.
 pub(crate) fn on_resume(shell: &Rc<Shell>) {
@@ -983,7 +983,7 @@ async fn watch(page: Held, here: Rc<Here>) {
     here.stop_taken_over().await;
 }
 
-// --- Fallback peer lock when `navigator.locks` is absent (`A1-8`) -----------------------
+// --- Fallback peer lock when `navigator.locks` is absent --------------------------------
 
 fn random_tab_id() -> String {
     let mut bytes = [0u8; 8];
@@ -1157,7 +1157,7 @@ impl PeerSession {
         }
     }
 
-    /// Removes `mr.tab_owner` (if still ours) and `mr.tab_bus` on stop or exit (Nit 5):
+    /// Removes `mr.tab_owner` (if still ours) and `mr.tab_bus` on stop or exit:
     /// what the locks are elsewhere, so not before the gate is shut.
     fn cleanup_storage_keys(&self, _shut: GateShut) {
         if tab_lock::is_own_peer_owner(&self.tab_id, dom::local_get(PEER_STORAGE_OWNER).as_deref())
@@ -1212,7 +1212,7 @@ impl PeerSession {
 
 /// The page goes (`pagehide`), into the back-forward cache with `kept`. There it begins no
 /// other write; nor does one that cleans up its fallback peer-channel `localStorage` keys
-/// (`mr.tab_owner`, `mr.tab_bus`, Nit 5), as another tab may start from then on. The locks go
+/// (`mr.tab_owner`, `mr.tab_bus`), as another tab may start from then on. The locks go
 /// with the page.
 pub(crate) fn on_pagehide(kept: bool) {
     let peer = ACTIVE_SESSION.with(|slot| {
@@ -1233,7 +1233,7 @@ pub(crate) fn on_pagehide(kept: bool) {
 /// The start without Web Locks. With `take_back` the user has said already that the session is
 /// to run here ([`run_here`]).
 async fn run_peer_fallback(fonts: Option<Promise>, take_back: bool) {
-    // Always keep the "one tab only" warning when `navigator.locks` is unavailable (`L1`):
+    // Always keep the "one tab only" warning when `navigator.locks` is unavailable:
     // BroadcastChannel/storage coordination is best-effort, not true mutual exclusion.
     dom::set_text("bar-note", page::ONE_TAB);
     let Some(transport) = PeerTransport::open() else {
@@ -1386,7 +1386,7 @@ fn steal_peer_and_go(tab_id: String, fonts: Option<Promise>) {
         let status = JsFuture::from(done).await.ok().and_then(|v| v.as_string());
         transport.clear_handler();
         // On timeout OR an unacknowledged steal while another tab still has a fresh
-        // heartbeat (`L1`), offer Retry / Cancel rather than starting concurrently!
+        // heartbeat, offer Retry / Cancel rather than starting concurrently!
         let should_retry = status.as_deref() == Some("timeout")
             || (status.as_deref() == Some("gone")
                 && tab_lock::peer_unacked_steal_should_retry(
@@ -1481,7 +1481,7 @@ async fn start_peer_owner(tab_id: String, transport: PeerTransport, fonts: Optio
             ACTIVE_SESSION.with(|slot| {
                 *slot.borrow_mut() = Some(ActiveLock::Peer(session.clone()));
             });
-            // Refresh `mr.tab_owner` heartbeat every few seconds while active (`L1`).
+            // Refresh `mr.tab_owner` heartbeat every few seconds while active.
             let weak = Rc::downgrade(&session);
             wasm_bindgen_futures::spawn_local(async move {
                 loop {

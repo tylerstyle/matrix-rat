@@ -257,7 +257,7 @@ fn without_real_graphics_rooms_keep_their_tiles() {
     }
 }
 
-/// Discriminates `R3-2` at the `App` level: delivering an overflow/timeout
+/// Delivering an overflow/timeout
 /// `AvatarScaleError::RetryLater` via `App::on_browser_avatar_scaled` keeps the room
 /// avatar retryable so drawing after the backoff elapses emits a fresh
 /// `MatrixCmd::FetchAvatar` (instead of staying Failed for the session).
@@ -321,6 +321,6 @@ fn avatar_downscale_overflow_retries_at_app_level_after_backoff() {
     assert_eq!(
         avatar_fetches(&mut commands),
         vec![url.to_owned()],
-        "R3-2: overflow/timeout avatar must be fetched again after backoff"
+        "an overflow/timeout avatar must be fetched again after backoff"
     );
 }

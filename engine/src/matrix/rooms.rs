@@ -74,7 +74,7 @@ use {
 };
 
 /// Returns `(max_timelines, idle_expiry)` for the worker's room-timeline cache. Tighter
-/// on wasm32 so a phone tab keeps fewer SDK room event caches resident at once (`A1-3`).
+/// on wasm32 so a phone tab keeps fewer SDK room event caches resident at once.
 const fn timeline_cache_limits(browser: bool) -> (usize, Duration) {
     if browser {
         (3, Duration::from_secs(5 * 60))
@@ -179,7 +179,7 @@ struct PendingBuild {
     standalone_task: Option<JoinHandle<()>>,
 }
 
-/// An in-flight off-loop `OpenRoom` / `OpenThread` cache-miss timeline build (`A4-8`).
+/// An in-flight off-loop `OpenRoom` / `OpenThread` cache-miss timeline build.
 struct PendingOpenRoom {
     room_id: String,
     thread: Option<String>,
@@ -234,7 +234,7 @@ pub struct Timelines {
     forwarder: Option<JoinHandle<()>>,
     /// Control channel into the active [`forward`] task so pagination answers and
     /// `NudgeSync` flushes drain and emit any held `Timeline` snapshot strictly before
-    /// `Paginated*` (browser refocus nit).
+    /// `Paginated*`.
     forward_ctl: Option<UnboundedSender<ForwardCtl>>,
     /// Number of times the active view's forwarder was restarted after a panic.
     forwarder_restarts: usize,
@@ -252,7 +252,7 @@ pub struct Timelines {
     event_opener: Option<JoinHandle<()>>,
     pending_open_event_gen: Option<u64>,
     /// Background timeline build for cache-miss `OpenRoom`/`OpenThread`, so SQLite
-    /// contention on one room never stalls `Shutdown`/`Send`/`OpenRoom` (`A4-8`).
+    /// contention on one room never stalls `Shutdown`/`Send`/`OpenRoom`.
     room_opener: Option<JoinHandle<()>>,
     pending_open_room: Option<PendingOpenRoom>,
     /// Who waits for an in-flight timeline build, keyed by `threads::key(room_id, thread)`, so
@@ -1029,7 +1029,7 @@ impl Timelines {
 
     /// Tells the UI the stored draft of a room (or of the thread a command is being
     /// handled for) when it is opened for the first time. Runs off the worker loop so
-    /// SQLite draft reads never stall commands (`A4-8`).
+    /// SQLite draft reads never stall commands.
     fn tell_draft(&mut self, room: &Room, room_id: &str) {
         let thread = self.thread.clone();
         self.tell_draft_for(room, room_id, thread.as_deref());

@@ -372,7 +372,7 @@ pub fn edit(
 /// empties; if it cannot be, it stays with its folder, renamed so that no sweep takes
 /// it. The user is told where. An editor that could not be started left nothing to
 /// read. One that ended with an error (or was killed) did: what it saved may be all
-/// there is of what was written (C3-7).
+/// there is of what was written.
 pub fn edit_keeping(
     request: &Request,
     dir: &Path,
@@ -495,7 +495,7 @@ mod tests {
         assert!(other.path().exists());
     }
 
-    /// A6-10: what the editor puts beside the file (vim's swap file, a backup) holds the
+    /// What the editor puts beside the file (vim's swap file, a backup) holds the
     /// draft too, and goes with it. Before, the file lay in the shared folder itself,
     /// where these stayed, and the folder of the fallback was not removed while they
     /// were in it.
@@ -523,7 +523,7 @@ mod tests {
         assert!(!own.exists());
     }
 
-    /// A6-10: a link where the folder should be is not followed: the draft would be
+    /// A link where the folder should be is not followed: the draft would be
     /// written wherever it leads.
     #[test]
     fn a_link_is_not_taken_for_the_folder() {
@@ -538,7 +538,7 @@ mod tests {
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
-    /// A6-10: the folders of a killed run's edits are swept, with what is in them, by
+    /// The folders of a killed run's edits are swept, with what is in them, by
     /// our names only; a link is not followed.
     #[test]
     fn the_leftovers_of_a_killed_run_are_swept_and_nothing_else() {
@@ -572,7 +572,7 @@ mod tests {
         ))
     }
 
-    /// A6-10: what the editor left is read up to a limit: a file grown past it is not
+    /// What the editor left is read up to a limit: a file grown past it is not
     /// read into memory, and the draft stays as it was. Before, all of it was read and
     /// became the draft.
     #[test]
@@ -593,7 +593,7 @@ mod tests {
         fs::remove_file(&file).unwrap();
     }
 
-    /// Review M4: a file grown past the limit is refused with a reason of its own,
+    /// A file grown past the limit is refused with a reason of its own,
     /// and kept, whole and owner-only, in the profile's folder for that, which outlives
     /// a logout and a restart (the runtime folder and the system's temporary one do
     /// not); the draft stays as it was. Before, it was thrown away, and the reason
@@ -641,7 +641,7 @@ mod tests {
         assert!(file.exists());
     }
 
-    /// Review M4: a file that cannot be moved to the profile is left where the editor
+    /// A file that cannot be moved to the profile is left where the editor
     /// had it, its folder renamed so that the sweep does not take it, and the user is
     /// told so. It is never lost.
     #[test]
@@ -674,7 +674,7 @@ mod tests {
         assert_eq!(format!("{:?}", Kept::LeftAt(folder)), "Kept::LeftAt");
     }
 
-    /// Review M4: across file systems the file is copied, whole and written through;
+    /// Across file systems the file is copied, whole and written through;
     /// a copy that fails leaves nothing half-written, and a file that is there is
     /// never replaced.
     #[test]
@@ -707,7 +707,7 @@ mod tests {
         assert!(!dir.0.join("keep").exists());
     }
 
-    /// Review M4: an editor that could not be started left nothing to read, and what
+    /// An editor that could not be started left nothing to read, and what
     /// is in the file is not looked at. (Before, it was read all the same: here it
     /// would have been taken for too long, and kept.)
     #[test]
@@ -727,7 +727,7 @@ mod tests {
         assert_eq!(dir.files(), 0);
     }
 
-    /// Review N2: while an editor can be sent signals, its number is its own: it has
+    /// While an editor can be sent signals, its number is its own: it has
     /// not been waited for, so no other process can have the number. Checked under the
     /// same lock `signal` takes, over many editors that end at once, with signals
     /// being sent all the while.

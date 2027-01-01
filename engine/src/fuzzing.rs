@@ -85,7 +85,7 @@ fn assert_shown(text: &str, what: &str) {
 
 // ----- message text ---------------------------------------------------------------------
 
-/// F1: a message's formatted body, as it comes (older clients' stores, the archive)
+/// A message's formatted body, as it comes (older clients' stores, the archive)
 /// and as the SDK cleans it before the timeline holds it; its code coloured, then
 /// wrapped.
 pub fn rich_html(data: &[u8]) {
@@ -98,7 +98,7 @@ pub fn rich_html(data: &[u8]) {
     check_rich(crate::rich::from_html(&cleaned.body));
 }
 
-/// F2: a message's plain body, its addresses made links.
+/// A message's plain body, its addresses made links.
 pub fn rich_plain(data: &[u8]) {
     let Some(body) = text_of(data) else {
         return;
@@ -217,7 +217,7 @@ fn check_row(row: &WrappedRow, max: usize) {
     );
 }
 
-/// F3: the helpers every piece of text on screen goes through.
+/// The helpers every piece of text on screen goes through.
 pub fn text(data: &[u8]) {
     let Some(raw) = text_of(data) else {
         return;
@@ -309,7 +309,7 @@ fn check_drawn_width(shown: &str) {
     );
 }
 
-/// F4: what the user types, made into a message: its marks (accepted completions) given
+/// What the user types, made into a message: its marks (accepted completions) given
 /// after NUL bytes, each `kind \x01 at \x01 label \x01 target` with the kind `u` (a
 /// person), `r` (a room link), `n` (`@room`) or `e` (a custom emoji).
 pub fn format(data: &[u8]) {
@@ -355,7 +355,7 @@ fn mark(spec: &str) -> Option<MentionMark> {
     Some(mark.with_at(at))
 }
 
-/// F6: a code block in a language that has a grammar (the first byte picks it): its
+/// A code block in a language that has a grammar (the first byte picks it): its
 /// text stays what it was, only marked.
 pub fn highlight(data: &[u8]) {
     let Some((&choice, code)) = data.split_first() else {
@@ -459,14 +459,14 @@ const LANGUAGES: [&str; 64] = [
     "tex",
 ];
 
-/// F7: a syntax pack as the browser fetches it (natively it is read and dropped).
+/// A syntax pack as the browser fetches it (natively it is read and dropped).
 pub fn syntax_pack(data: &[u8]) {
     let _ = crate::highlight::install_syntaxes(data);
 }
 
 // ----- pictures -------------------------------------------------------------------------
 
-/// F5: a picture, its header read as for the browser's decoder, then decoded in the
+/// A picture, its header read as for the browser's decoder, then decoded in the
 /// browser's limits for a message, a custom emoji or the viewer, or (natively) as an
 /// avatar: the first byte picks which.
 pub fn images(data: &[u8]) {
@@ -533,7 +533,7 @@ fn decoded(bytes: &[u8], max: (u32, u32)) {
     }
 }
 
-/// F16: a file made ready to be sent without its metadata (`crate::picture_metadata`).
+/// A file made ready to be sent without its metadata (`crate::picture_metadata`).
 /// What comes back of a picture is that picture still, no longer than it was but for a
 /// small block that says how it is turned, ends where its image does, and has nothing
 /// left to take out: neither for a second round nor for other readers of such blocks.
@@ -761,7 +761,7 @@ fn check_transmission(sequences: &str, action: &str, text: bool) -> (u32, u32) {
     size
 }
 
-/// F15: the blurred preview a sender puts with a picture: what passes is as long as its
+/// The blurred preview a sender puts with a picture: what passes is as long as its
 /// first character says, and decodes at every size to opaque pixels, no more of them
 /// than asked. After a NUL byte, a picture (its width, then its RGBA pixels) of which one
 /// is made, as for a picture we send.
@@ -819,7 +819,7 @@ fn check_blurhash(hash: &BlurHash) {
     }
 }
 
-/// F14: differential check between the streaming WebM/Opus remuxer (`WebmOpusStream`)
+/// Differential check between the streaming WebM/Opus remuxer (`WebmOpusStream`)
 /// and the whole-slice remuxer (`remux_bounded` / `remux_salvage_bounded`) across
 /// fuzzer-chosen input bytes and split points (1-byte, 1–255 B, variable splits,
 /// whole-payload single-chunk, and 512 B–8 KiB multi-slice modes).
@@ -983,7 +983,7 @@ pub fn webm_opus(data: &[u8]) {
 
 // ----- addresses ------------------------------------------------------------------------
 
-/// F8: an address typed, pasted or found in a message: what passes reads again as what
+/// An address typed, pasted or found in a message: what passes reads again as what
 /// it says it is.
 pub fn addresses(data: &[u8]) {
     use crate::manage::{Address, VIA_MAX};
@@ -1050,7 +1050,7 @@ pub fn addresses(data: &[u8]) {
 
 // ----- what servers and programs answer -------------------------------------------------
 
-/// F9: JSON from a server or another program, read by every reader of it: a link
+/// JSON from a server or another program, read by every reader of it: a link
 /// preview, a homeserver's push notification, the agent socket's lines, an event's
 /// source shown, custom emoji packs.
 pub fn json(data: &[u8]) {
@@ -1356,7 +1356,7 @@ fn agent_lines(line: &str) {
     }
 }
 
-/// F10: the content of a message, a sticker or a poll as another client sent it, made
+/// The content of a message, a sticker or a poll as another client sent it, made
 /// into what the timeline shows. A poll is given as `{"question", "answers": [[id,
 /// text], …], "max_selections", "disclosed", "ended", "votes": {id: [user, …]},
 /// "ignored": [user, …]}`, what the SDK's poll state hands over.
@@ -1605,7 +1605,7 @@ mod tests {
 
     /// Two faults that one shared check finds in two places are two findings: the check
     /// panics where it was called, not on its own line, which would make `run.sh` keep
-    /// only the first (agy's review of the harness).
+    /// only the first.
     #[test]
     fn a_shared_check_panics_where_it_was_called() {
         let shown = [

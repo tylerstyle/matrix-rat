@@ -272,9 +272,9 @@ pub struct App {
     /// True when `crash_note` came from a worker crash during this run (rather than a prior run).
     pub(crate) crash_note_this_run: bool,
     /// True only when running in `--demo` mode (no Matrix account/worker); never flips to
-    /// `true` when a live worker crashes or restarts (`H1`).
+    /// `true` when a live worker crashes or restarts.
     is_demo: bool,
-    /// True while the worker is in `run_active_session`'s 5-second error retry backoff (`M2`).
+    /// True while the worker is in `run_active_session`'s 5-second error retry backoff.
     session_restarting: bool,
     /// The worker's session unwinds from a panic (`MatrixEvent::WorkerCrashing`): the
     /// answers that sends were not sent are left to the crash's rescue, which gives all
@@ -284,7 +284,7 @@ pub struct App {
     crash_unsure: Vec<&'static str>,
     /// What went out past the send queue and may be at the server although it failed.
     direct_retries: direct_retry::DirectRetries,
-    /// Current lifecycle state of the background Matrix worker (`A4-1`).
+    /// Current lifecycle state of the background Matrix worker.
     pub(crate) worker_state: WorkerState,
     /// Set once a worker crash occurs so the next `LoggedIn` always runs restart recovery.
     worker_restarted: bool,

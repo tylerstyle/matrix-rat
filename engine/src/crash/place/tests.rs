@@ -52,7 +52,7 @@ fn place_strips_registry_git_checkouts_build_source_nix_store_and_home_paths() {
     );
     assert_eq!(place("../home/alice/secret.rs"), "secret.rs");
     assert_eq!(place(r"C:\Users\alice\secret\foo.rs"), "foo.rs");
-    // Finding #15 & N2: build-script output paths and absolute paths with a higher
+    // Build-script output paths and absolute paths with a higher
     // `/src/` (e.g. `~/src/<private-repo>/...`) must fall back to basename so private
     // repo names never leak, while `<crate>-<ver>/src/...` and `.../src/<file>` stay.
     assert_eq!(

@@ -133,13 +133,13 @@ fn first_diff(old: &str, new: &str) -> String {
     format!("length differs: old={} vs new={}", old.len(), new.len())
 }
 
-/// Differential fidelity test (Task 135 Condition 2): seeds both a rich unencrypted
+/// Differential fidelity test: seeds both a rich unencrypted
 /// room and an encrypted room with edits (incl. edit of a reply, caption edit, and
 /// unauthorized edit by another sender), redactions (of message, edit, and reaction),
 /// duplicate reactions, replies (inside & outside window), thread replies, emote, poll,
 /// media/sticker, membership & display-name changes (incl. namesakes), ignored sender,
 /// and an undecryptable event; then compares the OLD `TimelineFocus::Live` archive
-/// path against the NEW Option A `/messages` path byte-for-byte.
+/// path against the NEW `/messages` path (Option A in here) byte-for-byte.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a local homeserver"]
 async fn archive_option_a_matches_legacy_timeline_byte_for_byte() {
@@ -587,7 +587,7 @@ async fn archive_option_a_matches_legacy_timeline_byte_for_byte() {
         .await
         .unwrap();
 
-    // 11. Cross-page relations (L5): targets placed >200 events (>2 pages of 100)
+    // 11. Cross-page relations: targets placed >200 events (>2 pages of 100)
     // earlier than their edit, reaction, redaction, and reply.
     let cross_edit_target = bob_room
         .send(RoomMessageEventContent::text_plain(
@@ -830,7 +830,7 @@ async fn archive_option_a_matches_legacy_timeline_byte_for_byte() {
         );
         let mut normalized = old_md.replacen(leaked, "*(message deleted)*\n\n", 1);
 
-        // Documented intentional difference #2 (Task 143 L5): for a reply whose target
+        // Documented intentional difference #2: for a reply whose target
         // lies in an older page, the legacy Timeline leaves `↪ an earlier message`,
         // whereas Option A quotes the actual target because all fetched pages are
         // indexed together before rendering.

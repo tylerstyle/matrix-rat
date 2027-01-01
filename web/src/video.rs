@@ -541,7 +541,7 @@ mod tests {
             );
         }
         // Default and custom engine-bound keys (e.g. rebound Save/Help/Palette like `d`,
-        // `h`, `F5`) route to the engine even while a control has focus (M9).
+        // `h`, `F5`) route to the engine even while a control has focus.
         for app_key in ["q", "s", "F1", "?", "d", "h", "F5"] {
             assert_eq!(
                 route_key(app_key, false, false, false, true, false, true),

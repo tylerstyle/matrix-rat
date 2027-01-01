@@ -13,7 +13,7 @@ use crate::model::{LocalUpload, Message, SendState};
 use crate::upload::Chosen;
 
 /// One in-memory file inside a [`DeferredSend`], with its own cancellable `"◌ waiting"`
-/// stand-in id and pick-order sequence number (`uploads N3`).
+/// stand-in id and pick-order sequence number.
 pub(in crate::app) struct DeferredFile {
     pub(super) id: u64,
     pub(super) order: u64,
@@ -23,8 +23,8 @@ pub(in crate::app) struct DeferredFile {
 
 /// A `SendFiles` group with stand-ins. In the browser an in-memory one that appeared *after* a
 /// `Source::Picked` file (in the same mixed send or a later Send in the same scope): it waits
-/// until that preceding big upload finishes, so files arrive in the room in pick order (`H3-2`,
-/// `uploads N1`, `N3`, `N4`). Any other goes to the worker at once.
+/// until that preceding big upload finishes, so files arrive in the room in pick order.
+/// Any other goes to the worker at once.
 pub(in crate::app) struct DeferredSend {
     /// The big upload picked before it, whose end it waits for.
     pub(super) waits_for: Option<u64>,
@@ -37,7 +37,7 @@ pub(in crate::app) struct DeferredSend {
     pub(super) sender: String,
     pub(super) sender_id: Option<String>,
     pub(super) time: String,
-    /// The day the send started on, shared with messages around it (S1 dates).
+    /// The day the send started on, shared with messages around it.
     pub(super) date: jiff::civil::Date,
     pub(super) sent_at: Option<u64>,
     pub(in crate::app) files: Vec<DeferredFile>,
@@ -140,8 +140,7 @@ impl BigUploads {
 
 impl App {
     /// Id of the most recently queued/running big upload in `scope`, so a later Send in
-    /// the same conversation chains behind it instead of overtaking spilled files
-    /// (`uploads N4`).
+    /// the same conversation chains behind it instead of overtaking spilled files.
     pub(in crate::app) fn last_pending_big_upload_in(&self, scope: &Scope) -> Option<u64> {
         self.big_uploads
             .list
@@ -152,7 +151,7 @@ impl App {
     }
 
     /// Id of the last deferred in-memory `SendFiles` run waiting on `upload_id`, so a
-    /// subsequent Send's `Picked` file waits for that deferred run before starting (`R3-3`).
+    /// subsequent Send's `Picked` file waits for that deferred run before starting.
     pub(in crate::app) fn last_deferred_send_after(&self, upload_id: u64) -> Option<u64> {
         self.big_uploads
             .deferred
@@ -163,7 +162,7 @@ impl App {
     }
 
     /// A `SendFiles` run with stand-ins. Behind a big upload (`waits_for`) it waits, and they
-    /// say `"◌ waiting"` and can be cancelled (`H3-2`, `uploads N1`, `N3`); else the worker
+    /// say `"◌ waiting"` and can be cancelled; else the worker
     /// gets it now, and they are shown if that takes long. Its caption's text is held as the
     /// draft (`Hand::Files(send_id)`) by the caller. `noted`: the worker is to know of its files
     /// as waiting, for the next start to tell of them.
@@ -247,8 +246,7 @@ impl App {
 
     /// When a queued or failed upload at `removed_at` is removed, re-points any deferred
     /// in-memory followers to an earlier still-running upload in the same scope (if one
-    /// exists), flushing them immediately only when no earlier running upload remains
-    /// (`R3-4`).
+    /// exists), flushing them immediately only when no earlier running upload remains.
     pub(super) fn repoint_or_flush_deferred_after(
         &mut self,
         removed_at: usize,

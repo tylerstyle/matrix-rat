@@ -283,7 +283,7 @@ mod tests {
         BrowserStorage::new(MemoryStore::default())
     }
 
-    /// C8-10: settings that are not TOML are set aside, not left to fail every change.
+    /// Settings that are not TOML are set aside, not left to fail every change.
     #[test]
     fn settings_that_cannot_be_read_are_set_aside_and_the_next_change_saves() {
         let storage = storage();

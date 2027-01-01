@@ -150,7 +150,7 @@ impl OwnMembers {
         Some(events)
     }
 
-    /// Computes late counts for `room` off the session loop (`A4-8`).
+    /// Computes late counts for `room` off the session loop.
     async fn compute_late_counts(
         room: Room,
         known: HashMap<OwnedEventId, Late>,

@@ -210,7 +210,7 @@ fn a_download_gets_a_clean_name_a_safe_type_and_keeps_the_limit() {
     assert_eq!(data.to_vec(), [0, 1, 2, 3]);
 
     // Active document types are downgraded to application/octet-stream so a download
-    // Blob never holds scriptable HTML/SVG/XML in our origin (M1).
+    // Blob never holds scriptable HTML/SVG/XML in our origin.
     for (raw, body) in [
         (
             "invoice.html",
@@ -225,7 +225,7 @@ fn a_download_gets_a_clean_name_a_safe_type_and_keeps_the_limit() {
         };
         assert_eq!(mime, "application/octet-stream", "{raw}");
     }
-    // A non-audio or wildcard hint from the sender is ignored (M1).
+    // A non-audio or wildcard hint from the sender is ignored.
     let Saved::Bytes { mime, .. } =
         kept("voice", Some("text/html"), vec![0, 1, 2, 3], limit).expect("under limit")
     else {
@@ -257,7 +257,7 @@ fn a_download_gets_a_clean_name_a_safe_type_and_keeps_the_limit() {
     };
     assert_eq!(mime, "audio/ogg");
 
-    // Weak magic-byte prefixes in text files do not win over the extension (L1).
+    // Weak magic-byte prefixes in text files do not win over the extension.
     for (raw, body) in [
         ("priorities.txt", b"P1 - fix login\n".as_slice()),
         ("bmw.txt", b"BMW service log\n".as_slice()),
@@ -623,7 +623,7 @@ async fn encrypted_picture_is_saved_as_exact_original_bytes_and_file() {
     }
 }
 
-/// A4-6: A panic inside a `Media::save` task clears `Media::busy` (allowing immediate
+/// A panic inside a `Media::save` task clears `Media::busy` (allowing immediate
 /// retry) and still delivers `MatrixEvent::FileSaved { result: Err(_) }` so `App::saving`
 /// never stays wedged.
 #[tokio::test]

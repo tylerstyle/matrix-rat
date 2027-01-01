@@ -112,7 +112,7 @@ pub(crate) fn register() {
         return;
     };
     // Track whether this page started controlled (`controller.is_some()`). Even on an
-    // uncontrolled first visit / fresh PWA install (`A1-10`), we still wire the update
+    // uncontrolled first visit / fresh PWA install, we still wire the update
     // listeners and watch `registration`: the initial SW activates straight to `active`
     // (never `waiting`) and `Update::for_page(false)` ignores any initial activation,
     // while any *subsequent* newer build installing into `registration.waiting` surfaces
@@ -204,7 +204,7 @@ pub(crate) fn on_stopped() {
 }
 
 /// Like [`on_stopped`], for the Wasm panic hook: flips `#bar` synchronously without
-/// spawning `register()` into a Wasm module that is about to abort (`A7-9`).
+/// spawning `register()` into a Wasm module that is about to abort.
 pub(crate) fn on_panicked() {
     let prompt = UPDATE.with(|update| {
         let mut update = update.try_borrow_mut().ok()?;

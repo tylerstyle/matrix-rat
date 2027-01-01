@@ -932,7 +932,7 @@ fn setting_picker_keeps_selected_choice_visible_across_heights_and_widths() {
     }
 }
 
-/// R8 #1: tapping [Delete] / [Delete local] twice at the exact same screen coordinates
+/// Tapping [Delete] / [Delete local] twice at the exact same screen coordinates
 /// must confirm and delete the local alias, and the confirmation question must be whole
 /// (not truncated) at upright phone widths (36 and 41 columns) as well as desktop.
 #[test]
@@ -1092,7 +1092,7 @@ fn address_delete_button_stays_under_finger_and_question_is_whole() {
             lines1.join("\n"),
             lines2.join("\n")
         );
-        // L1: the Address field and all three action buttons stay visible and clickable
+        // The Address field and all three action buttons stay visible and clickable
         // while the confirmation is up (even with a 70-character address).
         assert!(
             app.hits
@@ -1110,7 +1110,7 @@ fn address_delete_button_stays_under_finger_and_question_is_whole() {
         }
         assert_subview_hits_inside(&app, inner2, &format!("tap2 {w}x{h} many={many_aliases}"));
 
-        // L2: the action prompt stays whole even with a 70-char address at 36 and 41 columns.
+        // The action prompt stays whole even with a 70-char address at 36 and 41 columns.
         let whole = rejoin(&lines2);
         let expected_short = short_confirm(w < 60);
         assert!(
@@ -1150,7 +1150,7 @@ fn address_delete_button_stays_under_finger_and_question_is_whole() {
         ..full_settings_details()
     };
 
-    // L2 short sideways phone (41x9, 41x10, with/without key bar): the short confirmation
+    // Short sideways phone (41x9, 41x10, with/without key bar): the short confirmation
     // stays whole on the status row without shifting the list.
     for (w, h, key_bar) in [
         (41u16, 9u16, true),
@@ -1280,7 +1280,7 @@ fn address_delete_button_stays_under_finger_and_question_is_whole() {
     }
 }
 
-/// R8 #2 + L3: both irreversible encryption warning sentences must wrap and stay whole at
+/// Both irreversible encryption warning sentences must wrap and stay whole at
 /// upright phone widths (36 and 41 columns), and at short sideways heights (e.g. 41x8)
 /// "cannot be undone." stays whole without being cut off mid-word.
 #[test]
@@ -1368,7 +1368,7 @@ fn encrypt_warning_is_whole_at_phone_width() {
         assert_subview_hits_inside(&app, inner, &format!("EncryptConfirm whole {w}x{h}"));
     }
 
-    // L3: short sideways heights (3..=5 inner rows) keep "cannot be undone." whole.
+    // Short sideways heights (3..=5 inner rows) keep "cannot be undone." whole.
     for (w, h, key_bar) in [
         (41u16, 8u16, true),
         (41, 9, true),

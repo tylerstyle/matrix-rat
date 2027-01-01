@@ -1,4 +1,4 @@
-//! DOM extraction of a video poster frame on upload (Task 199, wasm32 only).
+//! DOM extraction of a video poster frame on upload (wasm32 only).
 //!
 //! Creates a detached `<video>` bound to a temporary `URL.createObjectURL(file)` (zero
 //! extra byte copy of the video), races metadata + seek + first-frame decode + off-screen

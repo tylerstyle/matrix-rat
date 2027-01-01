@@ -1,4 +1,4 @@
-//! One-time cleanup of the phase 1 test build's leftovers on the same origin
+//! One-time cleanup of the test build's leftovers on the same origin
 //! (docs/developers/WEB-PHASE-2.md §2, "The test build's leftovers on the same origin, at the first
 //! start"):
 //!
@@ -95,7 +95,7 @@ pub(crate) struct Leftovers {
     pub(crate) databases: Vec<String>,
 }
 
-/// Inspects storage and IndexedDB names for phase 1 test-build leftovers.
+/// Inspects storage and IndexedDB names for the test build's leftovers.
 ///
 /// Returns `None` when nothing from the test build exists, so normal starts do zero
 /// network or deletion work.
@@ -192,7 +192,7 @@ pub(crate) fn parse_revocation_endpoint(body: &str) -> Option<Url> {
     Some(url)
 }
 
-/// Whether `name` is an IndexedDB database created by the phase 1 test build (`mrw-…` or
+/// Whether `name` is an IndexedDB database created by the test build (`mrw-…` or
 /// a migration copy `backup-mrw-…`). Never matches `mr-…` or `backup-mr-…`.
 pub(crate) fn is_test_build_database(name: &str) -> bool {
     name.strip_prefix(STORE_PREFIX)

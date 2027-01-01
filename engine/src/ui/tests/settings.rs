@@ -323,7 +323,7 @@ fn every_settings_hint_is_whole_in_its_two_lines() {
 }
 
 #[test]
-fn phone_preview4_help_and_settings_wrapping() {
+fn phone_help_and_settings_wrapping() {
     use super::HitId;
     use crate::matrix::{BackupStatus, DeviceTrust, Identity, RecoveryStatus, Security};
     use crate::modal::{Modal, Setting, SettingsMenu};
@@ -363,7 +363,7 @@ fn phone_preview4_help_and_settings_wrapping() {
         out
     };
 
-    // Item 1: Help wraps long descriptions onto indented continuation lines at 41 and
+    // Help wraps long descriptions onto indented continuation lines at 41 and
     // 36 cols so nothing is cut at the right edge while scrolling works as before.
     for width in [41u16, 36] {
         let mut app = make_phone();
@@ -399,7 +399,7 @@ fn phone_preview4_help_and_settings_wrapping() {
         }
     }
 
-    // Item 2: Settings drops inline "Enter to view" when it does not fit and wraps
+    // Settings drops inline "Enter to view" when it does not fit and wraps
     // long values (Theme, Notifications + Allow, Encryption, Key backup, Logout) onto
     // indented continuation lines with nothing cut at 41 and 36 cols.
     for width in [41u16, 36] {

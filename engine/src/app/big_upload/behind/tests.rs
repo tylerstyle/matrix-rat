@@ -60,7 +60,7 @@ fn mixed_batches_preserve_exact_pick_order_across_small_and_spilled_files() {
     assert_eq!(starts(&step3), [(2, 1, "!a".to_owned(), None, false, None)]);
 }
 
-/// Discriminates `uploads N1` (Medium): a room-scope deferred in-memory send must keep
+/// A room-scope deferred in-memory send must keep
 /// its room scope (bare `MatrixCmd::SendFiles`, NEVER wrapped in `InThread`) even if
 /// the user opens a thread while the preceding big upload is running; and a thread-scope
 /// deferred send keeps its original thread even after the user closes the thread.
@@ -119,9 +119,9 @@ fn deferred_in_memory_send_keeps_original_scope_when_thread_changes() {
     );
 }
 
-/// Discriminates `uploads N3`: deferred in-memory files appear as `"◌ waiting"`
-/// stand-ins, `Del` cancels one without stalling a subsequent `Picked` upload, and a
-/// deferred voice note survives `sweep()` and restores as a voice note on `FilesNotSent`.
+/// Deferred in-memory files appear as `"◌ waiting"` stand-ins, `Del` cancels one without
+/// stalling a subsequent `Picked` upload, and a deferred voice note survives
+/// `sweep_attachments()` and restores as a voice note on `FilesNotSent`.
 #[test]
 fn deferred_files_show_waiting_stand_ins_cancel_cleanly_and_preserve_voice_metadata() {
     let today = jiff::civil::date(2026, 12, 16);
@@ -163,8 +163,8 @@ fn deferred_files_show_waiting_stand_ins_cancel_cleanly_and_preserve_voice_metad
     app.on_matrix(update(2, 1, BigUploadState::Sent));
     commands(&mut receiver);
 
-    // Part B: deferred voice note survives `sweep()` and restores with VoiceNote metadata
-    // intact if the worker later answers `FilesNotSent`.
+    // Part B: deferred voice note survives `sweep_attachments()` and restores with VoiceNote
+    // metadata intact if the worker later answers `FilesNotSent`.
     app.on_files(vec![big("lead.mp4")]);
     let scope = app.attach_scope().unwrap();
     let voice = crate::app::voice::VoiceNote::from_bytes(
@@ -177,11 +177,11 @@ fn deferred_files_show_waiting_stand_ins_cancel_cleanly_and_preserve_voice_metad
     key(&mut app, KeyCode::Enter);
     commands(&mut receiver);
 
-    // Voice metadata MUST still be in `attach.voices` after `sweep()`.
+    // Voice metadata MUST still be in `attach.voices` after `sweep_attachments()`.
     assert_eq!(
         app.attach.voices.len(),
         1,
-        "deferred voice note was dropped by sweep()"
+        "deferred voice note was dropped by sweep_attachments()"
     );
     let voice_stand_in = waiting_stand_in(&app, 2).expect("deferred voice stand-in");
     assert_eq!(voice_stand_in.sending_label(), "◌ waiting");
@@ -218,7 +218,7 @@ fn deferred_files_show_waiting_stand_ins_cancel_cleanly_and_preserve_voice_metad
     );
 }
 
-/// Discriminates `uploads N4`: sending a batch whose tail spilled, followed immediately
+/// Sending a batch whose tail spilled, followed immediately
 /// by another small photo in the same scope, defers the later photo behind the spilled
 /// upload so all 6 files land in exact order `1..6`.
 #[test]
@@ -284,7 +284,7 @@ fn later_send_does_not_overtake_earlier_spilled_upload_in_same_scope() {
     );
 }
 
-/// Discriminates `R3-3`: Send 1 = `[V1 (Picked), p2 (in-memory), V3 (Picked)]`, then
+/// Send 1 = `[V1 (Picked), p2 (in-memory), V3 (Picked)]`, then
 /// while V1 uploads, Send 2 = `[V4 (Picked)]`. When V1 finishes, p2 dispatches and
 /// V4 MUST wait for V3 (strictly FIFO per scope) rather than overtaking V3.
 #[test]
@@ -313,7 +313,7 @@ fn later_send_picked_upload_does_not_overtake_earlier_send_blocked_picked_upload
         .expect("p2 must dispatch after V1");
     assert!(
         starts(&after_v1).is_empty(),
-        "R3-3: V4 must not start while earlier V3 in the same scope waits on p2"
+        "V4 must not start while earlier V3 in the same scope waits on p2"
     );
 
     // p2 finishes -> V3 starts BEFORE V4!
@@ -321,7 +321,7 @@ fn later_send_picked_upload_does_not_overtake_earlier_send_blocked_picked_upload
     let after_p2 = starts(&commands(&mut receiver));
     assert_eq!(after_p2.len(), 1);
     let v3_id = after_p2[0].0;
-    assert_eq!(v3_id, 2, "R3-3: V3 (id=2) must start before V4 (id=3)");
+    assert_eq!(v3_id, 2, "V3 (id=2) must start before V4 (id=3)");
 
     // V3 finishes -> now V4 starts!
     app.on_matrix(update(v3_id, 1, BigUploadState::Sent));
@@ -330,7 +330,7 @@ fn later_send_picked_upload_does_not_overtake_earlier_send_blocked_picked_upload
     assert_eq!(after_v3[0].0, 3, "V4 (id=3) starts after V3 finishes");
 }
 
-/// Discriminates `R3-4`: while V0 is uploading, Send 2 queues `[V1 (Picked), p2 (in-memory)]`.
+/// While V0 is uploading, Send 2 queues `[V1 (Picked), p2 (in-memory)]`.
 /// Pressing `Del` on queued V1 must re-point p2 onto V0 (NO `SendFiles` emitted yet!) and
 /// dispatch p2 only once V0 finishes `Sent`.
 #[test]
@@ -376,14 +376,14 @@ fn cancelling_queued_upload_repoints_deferred_followers_to_earlier_running_uploa
     app.timeline.selected = Some(v1_row);
     app.perform(Action::Delete);
 
-    // R3-4: p2 MUST NOT flush ahead of still-active V0! V1 is no longer noted.
+    // p2 MUST NOT flush ahead of still-active V0! V1 is no longer noted.
     let cmds_after_del = commands(&mut receiver);
     assert_eq!(waiting_notes(&cmds_after_del), [(2, None)]);
     assert!(
         !cmds_after_del
             .iter()
             .any(|c| matches!(c, MatrixCmd::SendFiles { .. })),
-        "R3-4: cancelling queued V1 must not dispatch p2 ahead of active V0"
+        "cancelling queued V1 must not dispatch p2 ahead of active V0"
     );
     assert!(
         waiting_stand_in(&app, 1).is_some(),
@@ -401,7 +401,7 @@ fn cancelling_queued_upload_repoints_deferred_followers_to_earlier_running_uploa
     );
 }
 
-/// Discriminates `R3-9` (`attach.rs:347`): `attach_files` includes deferred in-memory
+/// `attach_files` includes deferred in-memory
 /// upload bytes (`pending_browser_bytes()`) in the 32 MiB browser cap, refusing a new
 /// 18 MiB attachment while an 18 MiB deferred file is waiting behind a running big upload.
 #[test]

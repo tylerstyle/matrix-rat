@@ -63,7 +63,7 @@ html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
 }
-/* The bar on top, the grid in the middle, and step 15's text field below it when
+/* The bar on top, the grid in the middle, and the visible text field below it when
    `mr.text_field=always` (on phones by default `#field` is an invisible overlay over the
    focused text cells and the key bar draws inside the grid). Fixed to the visual viewport
    (--vv-width, --vv-height, --vv-top, --vv-left) at normal scale so opening a phone's soft
@@ -451,7 +451,7 @@ body.mr-stopped {
   color: var(--mr-bg) !important;
   border-radius: 1px;
 }
-/* Visible 52 px native text field and Send button below #term (step 15; shown when
+/* Visible 52 px native text field and Send button below #term (shown when
    mr.text_field=always for desktop IME users / fallback). Font size is 16 px so iOS
    Safari never auto-zooms on focus. */
 #field {
@@ -465,7 +465,7 @@ body.mr-stopped {
   background: var(--mr-surface);
   border-top: 1px solid var(--mr-surface-high);
 }
-/* Phone default (Task 129): invisible native <textarea> / <input> placed right over the
+/* Phone default: invisible native <textarea> / <input> placed right over the
    focused text cells (--mr-field-*) so iOS/Android soft keyboards, autocorrect, dictation,
    IME, and native Paste callouts land in the right spot while text and cursor draw in the
    grid. Takes 0 px of flex layout height; pointer-events stay none until focused so taps

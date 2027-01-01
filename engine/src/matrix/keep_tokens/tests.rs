@@ -10,7 +10,7 @@ use super::{
 use crate::matrix::MatrixEvent;
 use crate::matrix::fence::Unfenced;
 
-/// A4-5(b): A panic inside `token_saver` is observed by its supervisor, respawns with
+/// A panic inside `token_saver` is observed by its supervisor, respawns with
 /// backoff, saves immediately on recovery, and continues saving subsequent refreshes.
 #[tokio::test]
 async fn token_saver_panic_triggers_supervised_restart_and_saves_tokens() {
@@ -90,7 +90,7 @@ async fn token_saver_panic_triggers_supervised_restart_and_saves_tokens() {
 }
 
 /// A failed save of refreshed tokens is said, and tried again on a timer until it
-/// works (C3-10); a save that works is said once, and nothing more until the next
+/// works; a save that works is said once, and nothing more until the next
 /// failure.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_token_save_is_said_and_tried_again_until_it_works() {

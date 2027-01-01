@@ -196,14 +196,14 @@ impl App {
     /// Maximum number of rooms whose `Room::messages` vectors stay populated in browser
     /// memory (matching the worker's `KEEP_TIMELINES = 3` on wasm32). Native terminals
     /// retain room messages across switches so reopening a room shows its cached lines
-    /// immediately while the worker refreshes (`H3-6`).
+    /// immediately while the worker refreshes.
     const BROWSER_KEPT_ROOM_MESSAGES: usize = 3;
 
     /// Evicts cached `Room::messages` from least-recently-visited inactive rooms in the
     /// browser when connected to a live worker (never on native terminals or in demo
     /// mode), keeping the currently open room and the most recently visited rooms up to
     /// [`Self::BROWSER_KEPT_ROOM_MESSAGES`]. Inactive rooms left mid-upload drop their
-    /// regular timeline messages and retain only active outgoing upload messages (`H3-5`).
+    /// regular timeline messages and retain only active outgoing upload messages.
     pub(super) fn evict_inactive_room_messages(&mut self) {
         if !self.platform.is_browser() || self.matrix.is_none() {
             return;

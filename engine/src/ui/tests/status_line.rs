@@ -59,8 +59,7 @@ fn status_line_offers_a_reload_when_the_sync_keeps_failing() {
         app.connection_text(),
         "offline · last problem 07:20: store: TransactionInactiveError (4 in a row)"
     );
-    // Settings > Connection shows all of it, wrapped, on phones and on a desktop
-    // (agy, Task 212, M1: it was cut after the time).
+    // Settings > Connection shows all of it, wrapped, on phones and on a desktop.
     for (width, height) in [(36u16, 40u16), (41, 40), (64, 40), (100, 40)] {
         use crate::modal::{Modal, Setting, SettingsMenu};
         app.modal = Some(Modal::Settings(SettingsMenu::select_on(
@@ -115,7 +114,7 @@ fn status_line_offers_a_reload_when_the_sync_keeps_failing() {
 }
 
 /// A failed save of the session's refreshed tokens is said in a toast and then in
-/// the status line, in the terminal and in the browser, until a save works (C3-10).
+/// the status line, in the terminal and in the browser, until a save works.
 #[test]
 fn an_unsaved_session_is_said_in_the_status_line_until_it_is_saved() {
     use crate::matrix::MatrixEvent;

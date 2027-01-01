@@ -121,7 +121,7 @@ fn browser_decode_limits_allow_sender_thumbnails_and_refuse_large_photos() {
         .write_to(&mut Cursor::new(&mut portrait_jpg), ImageFormat::Jpeg)
         .unwrap();
     // Inject minimal big-endian TIFF EXIF APP1 segment with Orientation = 6 (Rotate90)
-    // right after SOI (FF D8).
+    // right after SOI (`0xFF, 0xD8`).
     let exif_app1: &[u8] = &[
         0xFF, 0xE1, 0x00, 0x22, // APP1 marker + length (34)
         b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif\0\0

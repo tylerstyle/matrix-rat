@@ -628,7 +628,7 @@ impl VoiceRecorder {
 }
 
 /// Immediately releases microphone tracks / `AudioContext` and streams `take.chunks`
-/// chunk-by-chunk into [`WebmOpusStream`] (`A1-6`) so neither JS nor wasm ever holds a
+/// chunk-by-chunk into [`WebmOpusStream`] so neither JS nor wasm ever holds a
 /// full-recording concatenated `Blob`, `ArrayBuffer`, or raw WebM `Vec<u8>` alongside the
 /// remuxed Ogg/Opus output. When `from_failsafe` is true and no chunks were captured yet,
 /// reports `RecordFailure::Encoder`.

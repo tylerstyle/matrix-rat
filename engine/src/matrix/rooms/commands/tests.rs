@@ -501,7 +501,7 @@ async fn edit_history_returns_four_versions_newest_first_and_ignores_other_sende
     }
 }
 
-/// Discriminates `L-1` / `R3-9` (`rooms.rs:1478`): `MatrixCmd::ForwardMessage` passes
+/// `MatrixCmd::ForwardMessage` passes
 /// `self.media.budget_handle()` into `moderation::forward_message`, so a cross-boundary
 /// media forward waits on the shared `ByteBudget` until released and then succeeds.
 #[tokio::test(flavor = "multi_thread")]

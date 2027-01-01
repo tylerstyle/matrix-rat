@@ -186,7 +186,7 @@ fn the_browser_shows_the_media_cache_and_says_what_it_cannot_measure() {
         },
     );
     assert_eq!(value_of(&report, "Media cache"), "not available");
-    // N4: browser doctor surfaces video playback and voice recording capabilities
+    // The browser's doctor surfaces video playback and voice recording capabilities
     // without reporting any missing desktop tool.
     let mut cap_facts = Facts::nothing_here();
     cap_facts.browser_video = Some(

@@ -2648,8 +2648,8 @@ class PrecompressTests(unittest.TestCase):
             'ev.error == null &&\n        typeof ev.message === "string" &&\n        ev.message.startsWith("ResizeObserver loop")',
             wrapped,
         )
-        # Pure-JS crash-note scaffold & H4 trap guard wire Copy/Clear, allowlist validation,
-        # trapNote(kind), closed recordTrap(kind) (N3), teardown, SW fallback, and __mrCrashOverlay.
+        # Pure-JS crash-note scaffold & trap guard wire Copy/Clear, allowlist validation,
+        # trapNote(kind), closed recordTrap(kind), teardown, SW fallback, and __mrCrashOverlay.
         for required in (
             "mr.crash_note",
             "mr.crash_loop",
@@ -2685,10 +2685,10 @@ class PrecompressTests(unittest.TestCase):
             "overlay-draft-text",
         ):
             self.assertIn(required, wrapped)
-        # Browser N3: free-text/free-note `recordCrash` must NOT exist on the scaffold.
+        # Free-text/free-note `recordCrash` must NOT exist on the scaffold.
         self.assertIsNone(re.search(r"\brecordCrash\b", wrapped))
 
-        # Finding #20: `node --check` MUST run in the gate (never silently skipped).
+        # `node --check` MUST run in the gate (never silently skipped).
         node = shutil.which("node")
         self.assertIsNotNone(
             node,
@@ -2800,7 +2800,7 @@ class PrecompressTests(unittest.TestCase):
         self.assertIn("\nbody.mr-stopped {", (REPO_ROOT / "web" / "style.css").read_text(encoding="utf-8"))
 
     def test_crash_overlay_scaffold_enforces_allowlist_first_wins_unsaved_hint_and_focus(self) -> None:
-        """Findings #4, #18, #21, A7-8, A7-9, N3/N4: execute web/crash_overlay.js (with db_gate.js) in Node."""
+        """Execute web/crash_overlay.js (with db_gate.js) in Node."""
         node = shutil.which("node")
         self.assertIsNotNone(node, "node must be on PATH")
 
@@ -3125,7 +3125,7 @@ const validNote = [
 ].join("\n") + "\n";
 
 // 1. Validator accepts canonical note and trapNote(closedKind), rejects hostile inputs.
-//    Browser N3 / Nit 1: raw `recordCrash`, `saveNote`, `showNote`, `showStopped` are NOT exported.
+//    Raw `recordCrash`, `saveNote`, `showNote`, `showStopped` are NOT exported.
 {
   const { api, byId, storage } = runScaffold();
   assert.strictEqual(Object.isFrozen(api), true);
@@ -3178,8 +3178,8 @@ const validNote = [
   assert.ok(!storage.get("mr.crash_note").includes("cdn.example.org"));
 }
 
-// 2. First crash note wins, recordTrap uses closed kind & static message, focus uses preventScroll (#21).
-//    Also verifies A1-7 & L5: #overlay-reset-cache revealed ONLY for session crashes with writable
+// 2. First crash note wins, recordTrap uses closed kind & static message, focus uses preventScroll.
+//    Also verifies: #overlay-reset-cache revealed ONLY for session crashes with writable
 //    sessionStorage, kept visible after clicking "Clear note", and mr.crash_loop counts only
 //    wasm-oom-or-trap / stack-overflow (not module-load-failed or js-error).
 {
@@ -3209,7 +3209,7 @@ const validNote = [
   assert.strictEqual(consoleLogs.length, 1);
   assert.strictEqual(getActive().id, "overlay-copy");
 
-  // Clear erases storage, hides note, KEEPS #overlay-reset-cache visible (L5), and focuses Reload (#21).
+  // Clear erases storage, hides note, KEEPS #overlay-reset-cache visible, and focuses Reload.
   byId("overlay-clear").click();
   assert.strictEqual(storage.has("mr.crash_note"), false);
   assert.strictEqual(byId("overlay-note").hidden, true);
@@ -3223,7 +3223,7 @@ const validNote = [
   assert.strictEqual(getReloadCount(), 1);
 }
 
-// 2b. L5 edge cases:
+// 2b. Edge cases of the crash count and the reset button:
 //     - module-load-failed & js-error do NOT count in mr.crash_loop
 //     - #overlay-reset-cache stays hidden for module-load-failed, ?demo, no mr.session, or unwritable sessionStorage
 {
@@ -3481,7 +3481,7 @@ for (const [before, noted] of [
   assert.deepStrictEqual([storage.has("mr.crash_note"), getReloadCount()], [true, 0]);
 }
 
-// 2c. Nit 2 (repeated teardown skips redundant DOM/SW queries) & Nit 3 (throwing err.name getter)
+// 2c. Repeated teardown skips redundant DOM/SW queries, and a throwing `.name` getter is caught.
 {
   const { api, windowObj, storage, getQsaCount, getSwRegCount } = runScaffold({ waitingSw: true });
   let lock1 = 0;
@@ -3503,7 +3503,7 @@ for (const [before, noted] of [
   assert.strictEqual(getQsaCount(), qsa1);
   assert.strictEqual(getSwRegCount(), sw1);
 
-  // Nit 3: rejection value whose `.name` getter throws must NOT make listener throw.
+  // A rejection value whose `.name` getter throws must NOT make listener throw.
   const hostileReason = {};
   Object.defineProperty(hostileReason, "name", { get() { throw new Error("CANARY_THROWING_GETTER"); } });
   windowObj.dispatchEvent("unhandledrejection", { reason: hostileReason });
@@ -3512,7 +3512,7 @@ for (const [before, noted] of [
   assert.ok(!stored.includes("CANARY_THROWING_GETTER"));
 }
 
-// 2d. M1 registerStop: defers lock release until live Rust stop promise settles, and releases
+// 2d. registerStop: defers lock release until live Rust stop promise settles, and releases
 //     synchronously if stopHandler throws (Wasm genuinely dead).
 async function checkRegisterStop() {
   // Async stop handler: locks stay held until stop promise resolves!
@@ -3572,7 +3572,7 @@ async function checkRegisterStop() {
   }
 }
 
-// 3. Teardown runs BEFORE first-note-wins early return (review-crash-note.md carry-over, A7-8, A7-9):
+// 3. Teardown runs BEFORE first-note-wins early return:
 //    even when Rust already set data-crash-recorded="1", JS trap still releases locks, blurs
 //    activeElement, takes all but the bar and the crash window out of the page (with what was typed
 //    into it), pauses media, stops mic tracks, and blocks beforeunload.
@@ -3745,7 +3745,7 @@ async function checkRegisterStop() {
   assert.strictEqual(consoleLogs.length, 0);
 }
 
-// 5. Pure-JS #bar-reload SW activation fallback works when stopped without entering dead Wasm (A7-9).
+// 5. Pure-JS #bar-reload SW activation fallback works when stopped without entering dead Wasm.
 async function checkBarReload() {
   const { api, byId, getSwActivated, getReloadCount } = runScaffold({ waitingSw: true });
   let deadWasmCalled = false;
@@ -3761,7 +3761,7 @@ async function checkBarReload() {
   assert.strictEqual(getReloadCount(), 1);
 }
 
-// 6. Finding #18: failed localStorage.setItem shows honest unsaved hint ("copy it now").
+// 6. Failed localStorage.setItem shows honest unsaved hint ("copy it now").
 {
   const { api, byId } = runScaffold({ failStorage: true });
   assert.strictEqual(api.recordTrap("js-error"), true);
@@ -4470,7 +4470,7 @@ async function start(mark) {
         self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
 
     def test_wrap_loader_catch_unhides_reload_link_and_records_module_load_failed(self) -> None:
-        """A7-9: startup loader catch sets #overlay-link href, unhides it, and calls recordTrap."""
+        """Startup loader catch sets #overlay-link href, unhides it, and calls recordTrap."""
         node = shutil.which("node")
         self.assertIsNotNone(node, "node must be on PATH")
 
@@ -4538,7 +4538,7 @@ async function runLoaderCatch(err) {
 
 (async () => {
   // Generic load error: module-load-failed note + unhidden Reload link pointing to href sans #frag,
-  // and #overlay-reset-cache stays hidden (L5).
+  // and #overlay-reset-cache stays hidden.
   const generic = await runLoaderCatch(new Error("CANARY_NETWORK_URL https://secret.example/x"));
   assert.strictEqual(generic.els.get("overlay").hidden, false);
   assert.strictEqual(generic.els.get("overlay-link").hidden, false);
@@ -4554,7 +4554,7 @@ async function runLoaderCatch(err) {
   assert.ok(!note.includes("CANARY_NETWORK_URL"));
 
   // CompileError (old browser without SIMD): old-browser message + unhidden Reload link,
-  // and #overlay-reset-cache stays hidden (L5).
+  // and #overlay-reset-cache stays hidden.
   const old = await runLoaderCatch(new WebAssembly.CompileError("CANARY_SIMD_ERR"));
   assert.strictEqual(old.els.get("overlay").hidden, false);
   assert.strictEqual(old.els.get("overlay-link").hidden, false);
@@ -4587,7 +4587,7 @@ async function runLoaderCatch(err) {
             for tag, attrs in inspector.events
             if attrs.get("id")
         }
-        # Finding #21: #overlay announces crashes with role="alert".
+        # #overlay announces crashes with role="alert".
         self.assertEqual(by_id["overlay"][0], "div")
         self.assertEqual(by_id["overlay"][1].get("role"), "alert")
         self.assertIn("hidden", by_id["overlay"][1])
@@ -4634,7 +4634,7 @@ async function runLoaderCatch(err) {
         unsent_rs = (REPO_ROOT / "web" / "src" / "unsent.rs").read_text(encoding="utf-8")
         self.assertIn(f'const LABEL: &str = "{post_build.DRAFT_COPY_LABEL}";', unsent_rs)
 
-        # Finding #22: exact single-source-of-truth match across index.html, crash.rs, and post_build.py.
+        # Exact single-source-of-truth match across index.html, crash.rs, and post_build.py.
         hint_match = re.search(r'<p id="overlay-hint"[^>]*>([^<]+)</p>', html)
         self.assertIsNotNone(hint_match, "missing <p id='overlay-hint'> in web/index.html")
         html_hint = hint_match.group(1)

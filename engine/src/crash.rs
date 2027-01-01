@@ -1,4 +1,4 @@
-//! Privacy-safe crash diagnostics and local crash notes (`A7-3`, `A7-4`, `A7-10`, P6).
+//! Privacy-safe crash diagnostics and local crash notes.
 //!
 //! Shared between the terminal binary and the browser shell:
 //! - [`BuildInfo::current`] exposes offline-safe build metadata emitted by `engine/build.rs`.
@@ -52,10 +52,10 @@ pub const NOTE_HEADER: &str = "matrix-rat crash note";
 /// Browser `localStorage` key storing the latest sanitized crash note.
 pub const STORAGE_KEY: &str = "mr.crash_note";
 /// Browser `sessionStorage` key storing recent crash UTC epoch seconds for rapid
-/// crash-loop detection (`A1-7`; tiny bounded comma-separated integer timestamps only).
+/// crash-loop detection (tiny bounded comma-separated integer timestamps only).
 pub const CRASH_LOOP_KEY: &str = "mr.crash_loop";
 /// Browser `sessionStorage` flag set by `#overlay-reset-cache` ("Reload & reset message
-/// cache") to delete ONLY `{store}::event_cache` before IndexedDB opens (`A1-7`).
+/// cache") to delete ONLY `{store}::event_cache` before IndexedDB opens.
 pub const RESET_EVENT_CACHE_KEY: &str = "mr.reset_event_cache";
 /// Sliding window (seconds) in which [`CRASH_LOOP_THRESHOLD`] crashes trigger an
 /// automatic message-cache reset on the next startup.

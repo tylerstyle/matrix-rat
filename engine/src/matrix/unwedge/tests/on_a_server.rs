@@ -49,7 +49,7 @@ async fn register_disposable(homeserver: &str, username: &str, password: &str, r
     }
 }
 
-/// Regression test for Bugs 6-D + 6-E (`matrix-rust-sdk` #7488): an existing Olm
+/// Regression test for `matrix-rust-sdk` #7488: an existing Olm
 /// session older than `UNWEDGING_INTERVAL` (1 h) rolls back and wedges. Stock
 /// `matrix-sdk-crypto 0.21.0` claims and saves a new Olm session `O_new` but never sends
 /// a PreKey `m.dummy` over it, leaving `m1` and `m2` (same outbound Megolm session)
@@ -228,7 +228,7 @@ async fn olm_unwedge_repairs_stale_wedged_session_over_one_hour() {
         panic!("timed out waiting for message {needle:?}");
     };
 
-    // 3. R2: login with unencrypted SQLite store, unlock recovery/backup, warm up Olm O1.
+    // 3. R2: login with unencrypted SQLite store, unlock recovery/backup, warm up Olm.
     let r2 = Client::builder()
         .homeserver_url(&homeserver)
         .sqlite_store(&r2_dir, None)
@@ -310,7 +310,7 @@ async fn olm_unwedge_repairs_stale_wedged_session_over_one_hour() {
         .expect("S curve key")
         .to_base64();
 
-    // 4. Stop R2, snapshot its initial Olm session O1 with S from SQLite.
+    // 4. Stop R2, snapshot its initial Olm session with S from SQLite.
     r2_sync.stop().await;
     drop(r2_sync);
     drop(r2);
@@ -381,7 +381,8 @@ async fn olm_unwedge_repairs_stale_wedged_session_over_one_hour() {
     }
 
     // 6. Roll back R2's Olm session with S AND backdate creation_time by 3601 s (> 1 h)
-    //    so SessionManager::UNWEDGING_INTERVAL allows unwedging (exposing Bugs 6-D + 6-E).
+    //    so SessionManager::UNWEDGING_INTERVAL allows unwedging (which the SDK alone
+    //    does not finish).
     {
         let store = SqliteCryptoStore::open(&r2_dir, None)
             .await
@@ -407,7 +408,7 @@ async fn olm_unwedge_repairs_stale_wedged_session_over_one_hour() {
             .expect("save backdated stale session");
     }
 
-    // 7. While R2 is offline, S sends m1 in UnwWedge (new Megolm session S1); R1 backs S1
+    // 7. While R2 is offline, S sends m1 in UnwWedge (new Megolm session); R1 backs that
     //    up to server key backup and then stops so R1 cannot gossip/forward it.
     let s_wedge = wait_room(s.clone(), wedge_id.clone()).await;
     let r1_wedge = wait_room(r1.clone(), wedge_id.clone()).await;
@@ -448,7 +449,7 @@ async fn olm_unwedge_repairs_stale_wedged_session_over_one_hour() {
     // Give Unwedge's PreKey m.dummy time to reach S and bump olm_wedging_index.
     tokio::time::sleep(Duration::from_secs(4)).await;
 
-    // S sends m2 (same Megolm session S1) without R2 ever writing a message in the room.
+    // S sends m2 (same Megolm session) without R2 ever writing a message in the room.
     s_wedge
         .send(RoomMessageEventContent::text_plain("wedge-m2"))
         .await

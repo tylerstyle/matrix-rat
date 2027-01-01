@@ -261,7 +261,7 @@ async fn fetch_user_profile_excludes_joined_spaces_from_shared_rooms() {
     let cooldown = MemberSyncCooldown::default();
     let checks = SharedRoomChecks::default();
 
-    // M8 Pass 1: cached member in joined space contributes fallback display name,
+    // A cached member in a joined space contributes a fallback display name,
     // while the space itself MUST NOT appear in shared_rooms.
     let profile = fetch_user_profile(
         &client,
@@ -290,7 +290,7 @@ async fn fetch_user_profile_excludes_joined_spaces_from_shared_rooms() {
             .any(|r| r.room_id == "!room:localhost")
     );
 
-    // M8 context_room_info: opening a member from Space Info (`room_id = Some("!space:localhost")`)
+    // Opening a member from Space Info (`room_id = Some("!space:localhost")`)
     // MUST also exclude the space from shared_rooms.
     let from_space = fetch_user_profile(
         &client,

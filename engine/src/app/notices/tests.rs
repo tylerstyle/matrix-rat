@@ -298,7 +298,7 @@ fn opening_a_room_ends_its_notice_cooldown_without_lifting_burst_limit() {
     fresh.on_matrix(make_notice("!a", "after seeing room"));
     assert_eq!(fresh.take_notices().0.len(), 1);
 
-    // 3b. L5: clicking a notification for the already-open room while window_focused
+    // 3b. Clicking a notification for the already-open room while window_focused
     // is true dismisses the covering overlay AND clears `!a`'s cooldown.
     fresh.on_event(InputEvent::FocusGained);
     fresh.help_open = true;

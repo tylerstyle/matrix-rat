@@ -404,7 +404,7 @@ fn browser_focus_lost_keeps_recording_and_pagehide_cancel_never_sticks_in_saving
     app.change_setting(Setting::RecordVoice, 0);
     app.take_os_requests();
 
-    // Finding 1: plain window blur (FocusLost) while Starting (permission prompt open)
+    // Plain window blur (FocusLost) while Starting (permission prompt open)
     // must NOT stop or cancel a browser recording.
     app.perform(Action::RecordVoice);
     let id = match app.take_os_requests().as_slice() {
@@ -448,14 +448,16 @@ fn browser_focus_lost_keeps_recording_and_pagehide_cancel_never_sticks_in_saving
         }]
     );
 
-    // Finding 2 (unknown-id reply): Cancelled clears Saving cleanly so user isn't stuck.
+    // Cancelled, as the page answers for an id it does not know, clears Saving: the user
+    // is not stuck there.
     app.on_recording(RecordUpdate {
         id,
         event: RecordEvent::Cancelled,
     });
     assert!(app.recording_here().is_none());
 
-    // Finding 2 (pagehide sync cancel): clears take without sticking in Saving on Stop.
+    // The page hides (`pagehide`): the take is cleared, and a Stop after it does not get
+    // stuck in Saving.
     app.perform(Action::RecordVoice);
     let id2 = match app.take_os_requests().as_slice() {
         [OsRequest::StartRecording { id, .. }] => *id,
@@ -471,7 +473,7 @@ fn browser_focus_lost_keeps_recording_and_pagehide_cancel_never_sticks_in_saving
     assert!(app.recording_here().is_none());
     assert!(app.take_os_requests().is_empty());
 
-    // Finding 2 + N2: Esc during a fresh browser Saving window does NOT discard a
+    // Esc during a fresh browser Saving window does NOT discard a
     // normal save (e.g. remuxing a 10-minute take); only once Saving stalls past
     // BROWSER_SAVING_ESCAPE_AFTER does Esc discard it with a toast.
     app.perform(Action::RecordVoice);
@@ -515,7 +517,7 @@ fn browser_focus_lost_keeps_recording_and_pagehide_cancel_never_sticks_in_saving
         }]
     );
 
-    // Nit 9c: starting a recording while a preview plays emits AudioControl::Stop
+    // Starting a recording while a preview plays emits AudioControl::Stop
     // strictly BEFORE StartRecording.
     let mut ogg = b"OggS".to_vec();
     ogg.resize(40, 0);
@@ -552,7 +554,7 @@ fn browser_focus_lost_keeps_recording_and_pagehide_cancel_never_sticks_in_saving
     assert!(matches!(ordered[1], OsRequest::StartRecording { .. }));
     app.cancel_browser_recording();
 
-    // Nit 9d: browser failed draft preview uses browser wording, terminal keeps original.
+    // Browser failed draft preview uses browser wording, terminal keeps original.
     app.perform(Action::PlayVoiceNote);
     let preview_id2 = match app.take_os_requests().as_slice() {
         [OsRequest::PlayVoicePreview { id, .. }] => *id,
@@ -613,7 +615,7 @@ fn phone_keybar_stop_works_over_modals_and_phone_hints_use_stop_glyph() {
         event: RecordEvent::Started,
     });
 
-    // L6: phone recording banner, send-refusal toast, and edit-refusal toast say `■`,
+    // Phone recording banner, send-refusal toast, and edit-refusal toast say `■`,
     // not desktop `Alt-M`.
     let rendered = screen(&mut app, 41);
     assert!(rendered.contains("■ stops"), "{rendered}");
@@ -632,7 +634,7 @@ fn phone_keybar_stop_works_over_modals_and_phone_hints_use_stop_glyph() {
     );
     assert!(!toast(&app).contains("Alt-M"), "{}", toast(&app));
 
-    // H3: tapping phone key bar ` ■ ` stops an active recording even while a modal
+    // Tapping phone key bar ` ■ ` stops an active recording even while a modal
     // (e.g. Command Palette) is open on top.
     app.perform(Action::OpenPalette);
     assert!(app.modal.is_some());
@@ -686,7 +688,7 @@ fn record_chip_is_disabled_under_video_overlay_and_during_saving() {
         "idle Rec should be interactive: {idle_style:?}"
     );
 
-    // H2: while a video overlay is open, idle Rec MUST be dimmed and inert (no hit).
+    // While a video overlay is open, idle Rec MUST be dimmed and inert (no hit).
     let vid_file = crate::model::Attachment {
         key: "mxc://example.org/v".to_owned(),
         name: "clip.mp4".to_owned(),
@@ -712,7 +714,7 @@ fn record_chip_is_disabled_under_video_overlay_and_during_saving() {
     app.close_video();
     app.take_os_requests();
 
-    // L8: active recording ` ■ ` is reversed/bright + interactive while Running,
+    // Active recording ` ■ ` is reversed/bright + interactive while Running,
     // then dimmed + inert (no hit) while Saving.
     app.perform(Action::RecordVoice);
     let rec_id = match app.take_os_requests().as_slice() {

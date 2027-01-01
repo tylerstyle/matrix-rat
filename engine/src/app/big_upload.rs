@@ -137,7 +137,7 @@ impl BigUploads {
     }
 
     /// Marks in-flight big uploads as failed (so the user sees they did not complete and
-    /// can retry them) and drops cancelling uploads on a session/worker restart (`A4-1`, `A4-4`).
+    /// can retry them) and drops cancelling uploads on a session/worker restart.
     /// Queued ones fail too: the send they waited for, or the next start, would go to a
     /// worker that is not there.
     pub(super) fn fail_running_on_restart(&mut self) -> bool {
@@ -187,7 +187,7 @@ impl BigUploads {
             .any(|file| file.chosen.path() == Some(path))
     }
 
-    /// Whether any deferred send still holds `voice` (`uploads N3`).
+    /// Whether any deferred send still holds `voice`.
     pub(super) fn holds_deferred_voice(&self, voice: &super::voice::VoiceNote) -> bool {
         self.deferred
             .iter()
@@ -262,7 +262,7 @@ struct BigUpload {
     date: jiff::civil::Date,
     sent_at: Option<u64>,
     /// Optional `SendFiles` id that precedes this upload in the same mixed batch and must
-    /// finish queuing before this upload starts (`H3-2`).
+    /// finish queuing before this upload starts.
     wait_for_send: Option<u64>,
     phase: Phase,
     /// Noted in the worker as waiting its turn (`BigUploadCmd::Waiting`).

@@ -460,7 +460,7 @@ export async function crashNote() {
       await live.key("c", "KeyC", 67, 0, "c");
       await sleep(150);
       const modalClip = await live.eval("navigator.clipboard.readText()");
-      // Also click the modal's `[ Copy ]` button directly via pointer click (Browser #23).
+      // Also click the modal's `[ Copy ]` button directly via pointer click.
       await live.eval("navigator.clipboard.writeText('')");
       const copyBtnPt = await live.find(" Copy ");
       if (copyBtnPt) await live.click(copyBtnPt[0], copyBtnPt[1]);
@@ -772,7 +772,7 @@ export async function crashNotePanic() {
       };
     })()`);
     const logsAfter = consoleLines.filter((l) => /stopped by a panic/.test(l)).length;
-    ok("crash-note-panic: Browser N4 JS-then-Rust preserves first JS-trap note byte-for-byte while still wiping #field-secret",
+    ok("crash-note-panic: JS-then-Rust preserves first JS-trap note byte-for-byte while still wiping #field-secret",
       afterRust.trapped && jsNote.includes("where: js-error\n") &&
       afterRust.stored === jsNote && afterRust.noteText === jsNote &&
       afterRust.fieldGone && afterRust.secretVal === "" &&

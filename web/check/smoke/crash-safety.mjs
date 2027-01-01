@@ -362,7 +362,7 @@ export async function browserCrashSafety() {
       if (timedOut2?.button === "Retry") await takerRetry.clickOverlayButton();
       const startedAfterRetry = await takerRetry.waitText("Log in to Matrix", 15000).then(() => true, () => false);
       const retryOverlayHidden = !(await takerRetry.overlay()).shown;
-      ok("browser-crash-safety: L2/L4 12 s bounded wait offers Retry and Cancel; Cancel stops without reloading; Retry starts once mr.worker frees",
+      ok("browser-crash-safety: 12 s bounded wait offers Retry and Cancel; Cancel stops without reloading; Retry starts once mr.worker frees",
         timedOut1?.button === "Retry" && timedOut1?.secondary === "Cancel" &&
         cancelledState.sameDoc && cancelledState.shown &&
         cancelledState.text.includes("Takeover cancelled") &&
@@ -455,7 +455,7 @@ export async function browserCrashSafety() {
       await afterStart(blockedTab, "bob");
       const skippedLogsAfter = consoleLines.filter((l) => l.includes("message cache reset skipped")).length;
       const reqLogsAfterWait = consoleLines.filter((l) => l.includes("message cache reset as requested")).length;
-      ok("browser-crash-safety: M2 blocked event-cache reset while another tab holds IDB abandons within bound, reports couldn't reset, and continues startup",
+      ok("browser-crash-safety: blocked event-cache reset while another tab holds IDB abandons within bound, reports couldn't reset, and continues startup",
         sawMarkerInitial && !!liveStopped?.shown && blockedStarted && blockedMs < 25000 &&
         skippedLogsAfter > skippedLogsBefore &&
         reqLogsAfterWait === reqLogsBeforeWait &&
@@ -621,7 +621,7 @@ export async function browserCrashSafety() {
       }))()`);
       const loopLogsAfter = consoleLines.filter((l) => l.includes("message cache reset after repeated crash")).length;
       const loopDeletedCleanly = afterLoop.deleteEvents.some((e) => e.name === eventCacheDb && !e.stillExists && e.hasCrypto);
-      ok("browser-crash-safety: A1-7/L4 2nd crash within 60 s deletes {store}::event_cache, keeps crypto DB & session, and reloads known room message",
+      ok("browser-crash-safety: 2nd crash within 60 s deletes {store}::event_cache, keeps crypto DB & session, and reloads known room message",
         syncedFirst && syncedAfterLoop && sawMarkerAfterLoop && recordsBeforeLoop > 0 &&
         loopDeletedCleanly &&
         before.dbs.includes(eventCacheDb) && before.dbs.includes(cryptoDb) &&
@@ -673,7 +673,7 @@ export async function browserCrashSafety() {
       }))()`);
       const reqLogsAfter = consoleLines.filter((l) => l.includes("message cache reset as requested")).length;
       const btnDeletedCleanly = afterBtn.deleteEvents.some((e) => e.name === eventCacheDb && !e.stillExists && e.hasCrypto);
-      ok("browser-crash-safety: A1-7/L4/L5 Clear keeps #overlay-reset-cache visible; clicking it deletes {store}::event_cache and reloads known room message",
+      ok("browser-crash-safety: Clear keeps #overlay-reset-cache visible; clicking it deletes {store}::event_cache and reloads known room message",
         recordsBeforeBtn > 0 && !!resetPosAfterClear && resetReloaded && syncedAfterBtn &&
         sawMarkerAfterBtn && btnDeletedCleanly &&
         afterBtn.rec?.device === before.rec?.device &&
@@ -737,7 +737,7 @@ export async function browserCrashSafety() {
       // Restore original mr.session cleanly.
       await tabB.eval(`localStorage.setItem('mr.session', ${JSON.stringify(originalSessionRaw)})`);
       const resumeLogsAfter = consoleLines.filter((l) => l.includes("page resumed: re-acquired worker lock")).length;
-      ok("browser-crash-safety: H1/A1-8/A1-9 frozen Tab A releases mr.worker so Tab B takes over in <5 s; unfreezing Tab A stops cleanly with mr.session byte-identical",
+      ok("browser-crash-safety: frozen Tab A releases mr.worker so Tab B takes over in <5 s; unfreezing Tab A stops cleanly with mr.session byte-identical",
         freezeLogsAfter > freezeLogsBefore &&
         choiceB?.button === "Use here" &&
         overlayHiddenAt >= 0 && overlayHiddenAt < 5000 &&
@@ -763,7 +763,7 @@ export async function browserCrashSafety() {
       }
       const freeze2After = consoleLines.filter((l) => l.includes("page frozen: paused sync and released worker lock")).length;
       const tabBStillRunning = !(await tabB.overlay()).shown;
-      ok("browser-crash-safety: A1-9 freeze -> unfreeze without takeover re-acquires mr.worker and resumes sync",
+      ok("browser-crash-safety: freeze -> unfreeze without takeover re-acquires mr.worker and resumes sync",
         freeze2After > freeze2Before && resumedOk && tabBStillRunning,
         `freeze=${freeze2After - freeze2Before}, resumed=${resumedOk}, stillRunning=${tabBStillRunning}`);
 
@@ -937,7 +937,7 @@ export async function browserCrashSafety() {
       const tabBReady = await noLockB.waitText("Log in to Matrix", 30000);
       // A normal page exit (`pagehide`) removes mr.tab_owner and mr.tab_bus!
       const keysAfterExit = await exitOf(noLockB, noLockA);
-      ok("browser-crash-safety: A1-8/L1/Nit5 navigator.locks=undefined keeps one-tab warning, heartbeats mr.tab_owner, hands off cleanly, and cleans keys on exit once nothing new is written",
+      ok("browser-crash-safety: navigator.locks=undefined keeps one-tab warning, heartbeats mr.tab_owner, hands off cleanly, and cleans keys on exit once nothing new is written",
         tabAReady && fallbackLogsAfter > fallbackLogsBefore &&
         tabAState.barNote === "Open matrix-rat in one tab only" &&
         /^[0-9a-f]{16}:[0-9]+$/.test(tabAState.owner) &&

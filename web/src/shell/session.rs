@@ -202,7 +202,7 @@ impl Shell {
         }
     }
 
-    /// Arms the browser session write fence synchronously (`H1` / `M1`) so `token_saver`,
+    /// Arms the browser session write fence synchronously so `token_saver`,
     /// `SaveDraft`, `UnknownToken`, and session storage helpers cannot write while this
     /// page has given up `mr.worker`.
     pub(crate) fn arm_write_fence(&self) {
@@ -249,14 +249,14 @@ impl Shell {
         !self.draft_refused.get() && self.app.try_borrow().is_ok_and(|app| app.drafts_stored())
     }
 
-    /// Session ownership was already lost (e.g. taken over while frozen, `H1`): arms the
+    /// Session ownership was already lost (e.g. taken over while frozen): arms the
     /// write fence, abandons the worker WITHOUT saving drafts, uploads, or tokens, and
     /// shows `text` with Reload.
     pub(crate) fn abandon(&self, text: &str) {
         self.end_well(text, true);
     }
 
-    /// Invoked by the pure-JS trap guard before releasing Web Locks (`M1`): arms the
+    /// Invoked by the pure-JS trap guard before releasing Web Locks: arms the
     /// write fence and abandons the worker WITHOUT touching the crash overlay (which JS
     /// owns for the trap note).
     pub(crate) fn abandon_for_trap(&self) {

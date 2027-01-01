@@ -460,7 +460,7 @@ async fn a_member_fetch_the_server_never_answers_gives_its_slot_back() {
     );
 }
 
-/// A4-3: A panicking local membership check for `!a:example` enters cooldown instead
+/// A panicking local membership check for `!a:example` enters cooldown instead
 /// of immediately respawning forever on the next `ensure` call.
 #[tokio::test]
 async fn panicked_own_member_check_backs_off_and_does_not_respawn() {

@@ -96,8 +96,7 @@ pub struct Update {
     /// Whether this page was already controlled by a service worker when loaded
     /// (`navigator.serviceWorker.controller.is_some()`). Uncontrolled pages (first visit /
     /// newly installed PWA) ignore an unsolicited `taken_over` from the initial worker
-    /// activation, while still surfacing and activating any *subsequent* waiting build
-    /// (`A1-10`).
+    /// activation, while still surfacing and activating any *subsequent* waiting build.
     controlled: bool,
     /// A new build's worker waits, while this page runs the old one.
     waiting: bool,
@@ -126,7 +125,7 @@ impl Default for Update {
 impl Update {
     /// Creates an update state machine for a page that was either already controlled by a
     /// service worker at load (`controlled = true`) or loaded uncontrolled from the
-    /// network (`controlled = false`, first visit / fresh PWA install, `A1-10`).
+    /// network (`controlled = false`, first visit / fresh PWA install).
     pub const fn for_page(controlled: bool) -> Self {
         Self {
             controlled,
@@ -140,7 +139,7 @@ impl Update {
         }
     }
 
-    /// Marks whether this page had an initial service-worker controller at load (`A1-10`).
+    /// Marks whether this page had an initial service-worker controller at load.
     pub fn set_controlled(&mut self, controlled: bool) {
         self.controlled = controlled;
     }
@@ -208,7 +207,7 @@ impl Update {
     pub fn taken_over(&mut self) -> Step {
         // On a first visit / fresh PWA install (uncontrolled at load), ignore any initial
         // worker activation/claim that happens when no subsequent build was waiting or
-        // chosen (`A1-10`): only a real update triggers a reload.
+        // chosen: only a real update triggers a reload.
         if !self.controlled && !self.waiting && !self.chosen {
             return Step::Wait;
         }
@@ -475,7 +474,7 @@ mod tests {
         assert_eq!(update.prompt(), Prompt::Nothing);
 
         // First-visit SW activation or claim without a subsequent waiting build must NOT
-        // reload the page or show an update banner (`A1-10`).
+        // reload the page or show an update banner.
         assert_eq!(update.taken_over(), Step::Wait);
         assert_eq!(update.prompt(), Prompt::Nothing);
 

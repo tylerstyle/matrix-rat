@@ -1,7 +1,7 @@
 //! Keeping the sync going when it fails, without a hot loop and without a blinking bar.
 //!
 //! matrix-sdk-ui's own offline mode starts the sync again as soon as the server
-//! answers `/versions`: at once, however often the sync fails. On an iPhone (2026-12-03)
+//! answers `/versions`: at once, however often the sync fails. On an iPhone
 //! the browser could not take in a big batch of the room list; the sync failed, started
 //! again and got the same batch, about once a second until the app was closed, and the bar
 //! said offline and synced as often. So the session loop runs the sync without that mode
@@ -18,8 +18,8 @@
 //! - whether to start the sync sessions anew because the server fails on them
 //!   ([`SERVER_REPAIR_AFTER`]).
 //!
-//! What it was on the iPhone, as agy found it (Task 211): one write of the event cache to
-//! IndexedDB failed, and matrix-sdk 0.20 kept in memory what it could not store; every later
+//! What it was on the iPhone: one write of the event cache to IndexedDB failed, and matrix-sdk
+//! keeps in memory what it could not store (see `sync_state::event_cache_failed`); every later
 //! sync failed against the store ("item not found"), and only a reload ended it.
 //!
 //! An answer is a response the SDK has taken in (`Client::wait_for_sync`). One alone proves
@@ -70,7 +70,7 @@ pub(super) const RELOAD_AFTER: u32 = 3;
 /// Failures in a row that were the server's own error (HTTP 500) after which the session
 /// loop starts both sync sessions anew. A server can fail on one position of a session
 /// for good: Continuwuity did so for every request from a position whose changes it could
-/// not gather (2026-12-17, "pdu should have a shortstatehash", the same position failing
+/// not gather ("pdu should have a shortstatehash", the same position failing
 /// for over a minute until the test gave up). The SDK asks from that position again and
 /// again, so the sync never came back, and what changed meanwhile (a member who joined)
 /// never came; a fresh start asks from no position, and the server answers it. Gateways
@@ -341,7 +341,7 @@ impl Retry {
 
     /// Schedules a start after `pause` if none is already scheduled sooner. Used when
     /// `SyncService` unexpectedly lands in `Idle` or `Terminated` without an `Error`
-    /// (for example after a timed-out nudge stop completes late — `L1`).
+    /// (for example after a timed-out nudge stop completes late).
     pub(super) fn schedule_start(&mut self, now: Instant, pause: Duration) {
         let at = now + pause;
         self.start_at = Some(self.start_at.map_or(at, |existing| existing.min(at)));
@@ -872,7 +872,7 @@ mod tests {
     }
 
     /// Once offered, the reload stays offered through a failure that is not the app's own
-    /// (the network goes too), until the sync holds again (agy, Task 212, L2).
+    /// (the network goes too), until the sync holds again.
     #[test]
     fn the_reload_offer_stays_until_the_sync_holds() {
         let mut retry = Retry::default();

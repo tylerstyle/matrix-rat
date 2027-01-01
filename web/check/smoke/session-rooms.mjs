@@ -685,7 +685,7 @@ export async function sessionRooms(page) {
           pastedVal = await recPhone.eval("document.getElementById('field-secret')?.value ?? ''");
           gridHasKey = (await recPhone.text()).includes("1234 ABCD EFGH");
         }
-        ok("phone Recovery key (Task 144 item 8): Paste key reads clipboard and fills Recovery key field (autocomplete=off, PM-ignore attrs)",
+        ok("phone Recovery key: Paste key reads clipboard and fills Recovery key field (autocomplete=off, PM-ignore attrs)",
           openedRecovery && (recKb.paste?.label === "Pst" || recKb.paste?.label === "Paste") && recKb.pasteGap >= 1 &&
           recKb.arrowWidths.every((w) => w === 3) && recKb.arrowGaps.every((g) => g >= 1) &&
           recField?.mountedCount === 1 && recField?.sec?.type === "text" &&
@@ -738,7 +738,7 @@ export async function sessionRooms(page) {
           }
           await recPhone.eval("window.__mrRecRestoreClip && window.__mrRecRestoreClip(); true");
         }
-        ok("phone Recovery key (Task 181): Paste text button at bottom of popup reads clipboard in gesture, fills field, and keeps #field-secret focused",
+        ok("phone Recovery key: Paste text button at bottom of popup reads clipboard in gesture, fills field, and keeps #field-secret focused",
           openedRecovery && pasteBtnFound && pasteBtnActive && pasteBtnVal === sampleKey2 && pasteBtnGrid &&
           pasteBtnFocusBefore === "field-secret" && pasteBtnFocusAfter === "field-secret",
           `found=${pasteBtnFound}, active=${pasteBtnActive}, matched=${pasteBtnVal === sampleKey2}, grid=${pasteBtnGrid}, focus=${pasteBtnFocusBefore}->${pasteBtnFocusAfter}`);
@@ -766,7 +766,7 @@ export async function sessionRooms(page) {
         }
         await recPhone.waitText("Log in to Matrix", 30000);
       } else {
-        ok("phone Recovery key (Task 144 item 8): Paste key reads clipboard and fills Recovery key field",
+        ok("phone Recovery key: Paste key reads clipboard and fills Recovery key field",
           false, "bob failed to sync");
       }
     } finally {

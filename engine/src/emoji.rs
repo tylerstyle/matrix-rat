@@ -822,7 +822,7 @@ mod tests {
         assert!(search_in_group("banana", Some(Group::Flags)).is_empty());
     }
 
-    /// C8-8: a file a newer matrix-rat wrote survives a save; a damaged one is set aside,
+    /// A file a newer matrix-rat wrote survives a save; a damaged one is set aside,
     /// not written over, and the next save starts anew.
     #[test]
     fn a_newer_or_damaged_recent_emoji_file_is_not_written_over() {

@@ -27,7 +27,7 @@ fn budget_reservation_uses_declared_size_with_slack_and_cap_fallback() {
         budget_reservation(Some(15_000), audio::MAX_FILE),
         (15_000 + mib, 15_000 + mib)
     );
-    // Exact MiB multiple gets a full 1 MiB of slack (downloads N3).
+    // Exact MiB multiple gets a full 1 MiB of slack.
     assert_eq!(
         budget_reservation(Some(mib), audio::MAX_FILE),
         (2 * mib, 2 * mib)
@@ -215,7 +215,7 @@ async fn media_fetch_save_audio_video_and_forward_share_single_byte_budget() {
     assert_eq!(budget.available_permits(), 128);
 }
 
-/// Discriminates `M-2`: holds 124 of 128 permits (leaving only 4 MiB free) and proves
+/// Holds 124 of 128 permits (leaving only 4 MiB free) and proves
 /// every transfer path (`fetch_audio`, `fetch_video`, `save`, `download_for_forward`,
 /// native `fetch`, and browser `download_for_budgeted`) actually reserves its small
 /// declared reservation (2-3 MiB <= 4 MiB) rather than its full cap (20-96 MiB, which
@@ -317,7 +317,8 @@ async fn all_download_paths_reserve_declared_size_not_full_cap() {
         .unwrap();
     assert!(matches!(ev, MatrixEvent::Image { result: Ok(_), .. }));
 
-    // 6. browser picture full fetch with explicit budget (N5: server thumb reserves 3 MiB <= 4 MiB).
+    // 6. browser picture full fetch with explicit budget (the server thumb reserves
+    //    3 MiB <= 4 MiB).
     let mut deadline = TimeoutBudget::new(TIMEOUT);
     let media = MediaRef {
         full: src,
@@ -410,7 +411,7 @@ async fn declared_oversize_and_under_declared_transfers_are_enforced_against_bud
     drop(exclusive);
 
     // 2. Exact MiB declared size (1 MiB declared, 2 MiB actual) fits within the 1 MiB
-    //    slack (`downloads N3`) and succeeds.
+    //    slack and succeeds.
     let exact_mib_plus_slack = download_for_forward(
         &client,
         &src,
@@ -426,8 +427,7 @@ async fn declared_oversize_and_under_declared_transfers_are_enforced_against_bud
 
     // 3. Under-declared transfer (sender claims 15 KiB -> effective limit 15 KiB + 1 MiB,
     //    but server actually sends 2 MiB) fails with an honest "larger than its sender
-    //    declared" reason — never lying "up to 100 MB" / "over 100 MB" / "up to 20 MB"
-    //    (`downloads N3`).
+    //    declared" reason — never lying "up to 100 MB" / "over 100 MB" / "up to 20 MB".
     let liar = |key: &str| Attachment {
         key: key.to_owned(),
         name: "liar.ogg".to_owned(),
@@ -527,7 +527,7 @@ async fn declared_oversize_and_under_declared_transfers_are_enforced_against_bud
     }
 }
 
-/// Discriminates `M-1` and `downloads N1` with paused Tokio time:
+/// With paused Tokio time:
 /// (a) holding `ByteBudget` for 90 s (`> TIMEOUT = 60 s`) still succeeds once released;
 /// (b) 4 slow picture fallback steps (each taking 22 s -> 502) hit the single 60 s
 ///     deadline rather than taking 88+ s.
@@ -584,7 +584,7 @@ async fn picture_budget_wait_is_outside_deadline_and_multi_step_shares_one_deadl
         .await
         .unwrap();
 
-    // (a) M-1 + R3-7: Hold the entire ByteBudget for 90 s (> TIMEOUT = 60 s, < BUDGET_WAIT)
+    // (a) Hold the entire ByteBudget for 90 s (> TIMEOUT = 60 s, < BUDGET_WAIT)
     //     and run through `Media::fetch` so an outer `rt::timeout(TIMEOUT, ..)` in `fetch`
     //     would fail this test.
     let budget = ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB);
@@ -597,7 +597,7 @@ async fn picture_budget_wait_is_outside_deadline_and_multi_step_shares_one_deadl
     });
     let start = tokio::time::Instant::now();
     media.fetch(
-        "m1-fast".to_owned(),
+        "fast".to_owned(),
         MediaRef {
             full: MediaSource::Plain(mxc_uri!("mxc://example.org/fast").to_owned()),
             thumbnail: None,
@@ -613,10 +613,10 @@ async fn picture_budget_wait_is_outside_deadline_and_multi_step_shares_one_deadl
             full: true,
             result,
         } => {
-            assert_eq!(key, "m1-fast");
+            assert_eq!(key, "fast");
             assert!(
                 result.is_ok(),
-                "M-1 violated: budget wait tripped timeout: {:?}",
+                "the wait for the budget ran into the timeout: {:?}",
                 result.err()
             );
         }
@@ -628,7 +628,7 @@ async fn picture_budget_wait_is_outside_deadline_and_multi_step_shares_one_deadl
         start.elapsed()
     );
 
-    // (b) N1: 4 native fallback steps (small direct -> sender thumb -> server thumb -> full),
+    // (b) 4 native fallback steps (small direct -> sender thumb -> server thumb -> full),
     //     each sleeping 22 s before 502, must hit the single 60 s overall deadline during
     //     step 3 (total elapsed ~60 s, <= 3 hits, never reaching step 4 at 88 s).
     let slow_start = tokio::time::Instant::now();
@@ -656,13 +656,13 @@ async fn picture_budget_wait_is_outside_deadline_and_multi_step_shares_one_deadl
         slow_hits.load(Ordering::Relaxed)
     );
 
-    // (c) R3-1: Holding the entire ByteBudget past BUDGET_WAIT (120 s) must fail the
+    // (c) Holding the entire ByteBudget past BUDGET_WAIT (120 s) must fail the
     //     queued picture with BUSY_DOWNLOAD and free its picture slot instead of holding
     //     the slot for up to SAVE_TIMEOUT (30 min).
     let long_exclusive = budget.acquire(250_000_000).await.unwrap();
     let busy_start = tokio::time::Instant::now();
     media.fetch(
-        "r3-1-busy".to_owned(),
+        "busy".to_owned(),
         MediaRef {
             full: MediaSource::Plain(mxc_uri!("mxc://example.org/fast").to_owned()),
             thumbnail: None,
@@ -682,7 +682,7 @@ async fn picture_budget_wait_is_outside_deadline_and_multi_step_shares_one_deadl
             full: true,
             result,
         } => {
-            assert_eq!(key, "r3-1-busy");
+            assert_eq!(key, "busy");
             assert_eq!(result.err().as_deref(), Some(BUSY_DOWNLOAD));
         }
         other => panic!("unexpected busy event: {other:?}"),
@@ -700,7 +700,7 @@ async fn picture_budget_wait_is_outside_deadline_and_multi_step_shares_one_deadl
 
     // Once the budget is free again, the same picture key can be retried and succeeds.
     media.fetch(
-        "r3-1-busy".to_owned(),
+        "busy".to_owned(),
         MediaRef {
             full: MediaSource::Plain(mxc_uri!("mxc://example.org/fast").to_owned()),
             thumbnail: None,
@@ -716,7 +716,7 @@ async fn picture_budget_wait_is_outside_deadline_and_multi_step_shares_one_deadl
             full: true,
             result,
         } => {
-            assert_eq!(key, "r3-1-busy");
+            assert_eq!(key, "busy");
             assert!(result.is_ok(), "retry after budget release must succeed");
         }
         other => panic!("unexpected retry event: {other:?}"),
