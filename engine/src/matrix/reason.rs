@@ -67,6 +67,11 @@ pub(super) fn explain_any(err: &anyhow::Error) -> String {
     told
 }
 
+/// Whether `err`, an error of a library, came because nobody was there to ask.
+pub(super) fn nobody_was_reached(err: &(dyn Error + 'static)) -> bool {
+    kind(err).nobody_was_reached()
+}
+
 fn kind(err: &(dyn Error + 'static)) -> Why {
     let renewal = logsafe::request(err).and_then(renewal);
     renewal.unwrap_or_else(|| logsafe::kind(err))

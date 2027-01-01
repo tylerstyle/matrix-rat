@@ -139,6 +139,57 @@ fn a_room_without_a_preview_can_be_joined_all_the_same_and_a_phone_says_so() {
     }
 }
 
+/// Without a network nobody can join a room, with a preview or without. The line above the reason
+/// said that one should try.
+#[test]
+fn nobody_is_told_to_try_to_join_a_room_while_the_server_cannot_be_reached() {
+    use crate::matrix::{MatrixHandle, NoPreview, SyncStatus};
+
+    let advice = ["try joining anyway", "you can still try"];
+    for (width, height, phone) in [(41, 23, true), (80, 24, false)] {
+        for (sync, unreached, advised) in [
+            // (The app may hear of it later than the one who asked for the preview.)
+            (SyncStatus::Synced, true, false),
+            (SyncStatus::Offline, false, false),
+            (SyncStatus::Stopped, false, false),
+            (SyncStatus::Synced, false, true),
+        ] {
+            let at = format!("{width}x{height}, {sync:?}, unreached: {unreached}");
+            let (handle, _commands) = MatrixHandle::for_test();
+            let config = crate::config::Config::default();
+            let mut app = App::new(&config, std::path::PathBuf::new(), Some(handle));
+            if phone {
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_key_bar(true);
+            }
+            app.sync = Some(sync);
+            let mut form = NewPopup::new(Stage::Preview);
+            form.preview_target = "#tea:example.org".into();
+            form.preview_came(Err(NoPreview {
+                why: "Could not load room preview: it is why".into(),
+                unreached,
+            }));
+            app.modal = Some(Modal::New(Box::new(form)));
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let words = words_in_the_window(&app, &terminal);
+            let is_advised = advice.iter().any(|it| words.contains(it));
+            assert_eq!(is_advised, advised, "{at}: {words}");
+            assert_eq!(
+                words.contains("Preview unavailable."),
+                !advised,
+                "{at}: {words}"
+            );
+            assert!(
+                words.contains("Could not load room preview: it is why"),
+                "{at}: {words}"
+            );
+        }
+    }
+}
+
 /// The screens on which these windows are low: of a terminal, and of a phone with the key bar.
 fn low_screens() -> Vec<(u16, u16, bool)> {
     let terminal = (6..=12).flat_map(|height| [(41, height, false), (100, height, false)]);

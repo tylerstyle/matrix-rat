@@ -575,12 +575,16 @@ impl Manager {
                 self.answer(
                     "manage::preview",
                     Limit::asks(TASK_BUDGET),
-                    move |result| ManageEvent::Preview { request, result },
+                    move |result| ManageEvent::Preview {
+                        request,
+                        result: result.unwrap_or_else(|why| Err(why.into())),
+                    },
                     "Could not load the room preview.",
                     async move {
                         let preview =
                             super::directory::fetch_preview(&client, &left, &door, &target, via);
-                        preview.await.map(Box::new)
+                        // (That there is none is an answer too: more than its words goes along.)
+                        Ok::<_, Failed>(preview.await.map(Box::new))
                     },
                 );
             }

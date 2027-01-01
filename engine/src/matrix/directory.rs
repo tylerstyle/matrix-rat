@@ -17,7 +17,7 @@ use super::direct::Door;
 use super::left::LeftRooms;
 use super::manage::{Failed, failed, failed_saying};
 use super::paging::Paging;
-use super::reason::explain;
+use super::reason::{explain, nobody_was_reached};
 use super::safety::safe_mxc;
 use crate::rt;
 use crate::text::{is_blank, sanitize, sanitize_line};
@@ -158,6 +158,34 @@ impl fmt::Debug for RoomPreview {
             .field("membership", &self.membership)
             .field("via_count", &self.via.len())
             .field("space", &self.space)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why there is no preview of a room.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NoPreview {
+    /// For the user, a whole sentence.
+    pub why: String,
+    /// Nobody was there to ask. Whoever joins the room asks the same server.
+    pub unreached: bool,
+}
+
+/// Words that say nothing of the server.
+impl<T: Into<String>> From<T> for NoPreview {
+    fn from(why: T) -> Self {
+        Self {
+            why: why.into(),
+            unreached: false,
+        }
+    }
+}
+
+/// Hand-written: the server's own words may be in the sentence.
+impl fmt::Debug for NoPreview {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NoPreview")
+            .field("unreached", &self.unreached)
             .finish_non_exhaustive()
     }
 }
@@ -447,7 +475,7 @@ pub(super) async fn fetch_preview(
     door: &Door,
     target: &str,
     via: Vec<String>,
-) -> Result<RoomPreview, String> {
+) -> Result<RoomPreview, NoPreview> {
     let target_id: OwnedRoomOrAliasId = <&RoomOrAliasId>::try_from(target.trim())
         .map(ToOwned::to_owned)
         .map_err(|_| "Enter a valid room address (#room:server or !id:server).".to_owned())?;
@@ -571,14 +599,17 @@ fn friendly_directory_error(err: &matrix_sdk::Error, server: Option<&str>) -> St
 fn friendly_preview_error(
     err: &(dyn std::error::Error + 'static),
     kind: Option<&ErrorKind>,
-) -> String {
+) -> NoPreview {
     match kind {
-        Some(ErrorKind::NotFound) => "Room not found.".to_owned(),
-        Some(ErrorKind::Forbidden) => "You cannot preview this private room.".to_owned(),
-        Some(ErrorKind::Unrecognized) => "That server does not support room previews.".to_owned(),
+        Some(ErrorKind::NotFound) => "Room not found.".into(),
+        Some(ErrorKind::Forbidden) => "You cannot preview this private room.".into(),
+        Some(ErrorKind::Unrecognized) => "That server does not support room previews.".into(),
         _ => {
             tracing::warn!(why = %crate::logsafe::kind(err), "could not load a room's preview");
-            format!("Could not load room preview: {}", explain(err))
+            NoPreview {
+                why: format!("Could not load room preview: {}", explain(err)),
+                unreached: nobody_was_reached(err),
+            }
         }
     }
 }
@@ -659,17 +690,26 @@ mod tests {
             let client = fake::client(&server).await;
             let (left, door) = (LeftRooms::default(), Door::default());
             let preview = fetch_preview(&client, &left, &door, ROOM, Vec::new()).await;
-            assert_eq!(preview.unwrap_err(), expected);
+            // (Somebody is there: one can try to join.)
+            assert!(
+                preview.unwrap_err() == NoPreview::from(expected),
+                "{expected}"
+            );
         }
         let server = fake::Server::start(serde_json::json!({})).await;
         let client = fake::client(&server).await;
         drop(server);
         let (left, door) = (LeftRooms::default(), Door::default());
         let preview = fetch_preview(&client, &left, &door, ROOM, Vec::new()).await;
+        let no_preview = preview.unwrap_err();
         assert_eq!(
-            preview.unwrap_err(),
+            no_preview.why,
             "Could not load room preview: the server could not be reached"
         );
+        assert!(no_preview.unreached);
+        // (The reason may hold what a server says.)
+        let logged = format!("{no_preview:?}");
+        assert_eq!(logged, "NoPreview { unreached: true, .. }");
     }
 
     #[test]

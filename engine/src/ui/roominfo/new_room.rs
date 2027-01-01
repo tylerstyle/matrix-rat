@@ -1015,8 +1015,13 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     let mut parts = if let Some(found) = form.preview.as_ref().filter(|_| !form.preview_loading) {
         room_found(&theme, found, columns)
     } else {
+        // Nobody is there who could let the user in: then it is no advice to try.
+        let in_vain = form.preview_unreached
+            || !app.is_demo() && (!app.worker_live() || app.connection_lost());
         let words = if form.preview_loading {
             "Loading room preview…"
+        } else if in_vain {
+            "Preview unavailable."
         } else {
             no_preview_words(columns)
         };

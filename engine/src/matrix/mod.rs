@@ -207,7 +207,7 @@ pub use devices::{
 pub use direct::{Attempt, DirectSend};
 #[cfg(any(test, feature = "fuzzing"))]
 pub use directory::PreviewJoinRule;
-pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
+pub use directory::{DirectoryPage, NoPreview, PreviewMembership, PublicRoom, RoomPreview};
 pub use drafts::last::LastDraft;
 pub(crate) use drafts::{below_stored, holds};
 #[cfg(any(test, feature = "fuzzing"))]

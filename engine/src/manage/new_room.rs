@@ -219,6 +219,8 @@ pub struct NewPopup {
     pub preview_request: Option<u64>,
     /// Fetched (or directory-seeded) preview summary.
     pub preview: Option<crate::matrix::RoomPreview>,
+    /// There is none because nobody could be reached, who would also be asked to join the room.
+    pub preview_unreached: bool,
     /// Optional knock reason entered on the preview screen.
     pub preview_reason: LineEdit,
     /// True when the preview was opened from `Browse` so Cancel/Esc returns there.
@@ -303,6 +305,7 @@ impl NewPopup {
             preview_loading: false,
             preview_request: None,
             preview: None,
+            preview_unreached: false,
             preview_reason: LineEdit::new().with_max_bytes(FIELD_MAX),
             preview_from_browse: false,
         }
@@ -627,15 +630,19 @@ impl NewPopup {
 
     /// The preview is there, or why there is none. Where the window did not wait for it, somebody
     /// writes the reason by now, stands on a button or has pressed one: that goes on.
-    pub fn preview_came(&mut self, result: Result<crate::matrix::RoomPreview, String>) {
+    pub fn preview_came(
+        &mut self,
+        result: Result<crate::matrix::RoomPreview, crate::matrix::NoPreview>,
+    ) {
         let has_waited = std::mem::take(&mut self.preview_loading);
         let stood_on = self.preview_button_at(self.focus);
         self.preview_request = None;
+        self.preview_unreached = result.as_ref().is_err_and(|none| none.unreached);
         match result {
             Ok(preview) => self.preview = Some(preview),
             // (What came of a button says more.)
             Err(_) if self.busy.is_some() || self.error.is_some() => {}
-            Err(error) => self.error = Some(error),
+            Err(none) => self.error = Some(none.why),
         }
         let has_reason = self.preview_has_reason();
         let same = match stood_on {

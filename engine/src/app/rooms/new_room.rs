@@ -120,6 +120,7 @@ impl App {
         popup.preview_target = target;
         popup.preview_via = via;
         popup.preview = None;
+        popup.preview_unreached = false;
         popup.preview_reason.set("");
         popup.preview_loading = is_asked;
         popup.preview_request = Some(request);
