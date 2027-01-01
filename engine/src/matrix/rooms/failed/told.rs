@@ -50,7 +50,7 @@ impl Stage {
     }
 }
 
-fn in_the_thread(command: MatrixCmd) -> MatrixCmd {
+pub(super) fn in_the_thread(command: MatrixCmd) -> MatrixCmd {
     MatrixCmd::InThread {
         root: BOBS.to_owned(),
         command: Box::new(command),

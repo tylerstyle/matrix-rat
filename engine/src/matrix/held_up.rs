@@ -13,10 +13,11 @@ use matrix_sdk::Client;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{EventId, OwnedRoomId, RoomId};
 
-use self::refused::Refused;
 #[cfg(test)]
 pub(super) use self::refused::UnsentEdit;
-pub(super) use self::refused::{Kind, RefusedChange, RefusedChanges, RefusedHere, change_in};
+pub(super) use self::refused::{
+    AllRefused, Kind, Refused, RefusedChange, RefusedHere, RefusedMessage, change_in,
+};
 use super::outbox::{Outbox, Why, WhyNow};
 use super::{MatrixEvent, MatrixEventTx};
 use crate::model::ItemRef;
@@ -75,13 +76,13 @@ impl std::fmt::Debug for NotSent {
     }
 }
 
-/// Tells the app of each room why nothing goes out of it, and the `chats` which changes were refused there,
-/// for as long as it is let.
+/// Tells the app of each room why nothing goes out of it, and the `chats` what was refused there, for as
+/// long as it is let.
 pub(super) async fn tells(
     client: Client,
     outbox: Outbox,
     events: MatrixEventTx,
-    chats: RefusedChanges,
+    chats: AllRefused,
 ) {
     let mut reasons = outbox.all_reasons();
     let mut told: BTreeMap<OwnedRoomId, (WhyNow, HeldUp)> = BTreeMap::new();
@@ -123,11 +124,7 @@ pub(super) async fn tells(
             };
             // (If the store could not be read, what the chats know stays until it can.)
             if let Some(refused) = refused {
-                let changes = refused.into_iter().filter_map(|one| match one {
-                    Refused::Change(change) => Some(change),
-                    Refused::Message { .. } => None,
-                });
-                chats.tell(&room, changes.collect());
+                chats.tell(&room, refused);
             }
             if before.is_none_or(|(_, was)| *was != held_up) {
                 tell(&room, Some(held_up.clone()));
@@ -145,7 +142,7 @@ pub(super) async fn tells(
 /// The first of what was `refused` in `room`: nothing goes out before the user has decided about it.
 async fn place_of(client: &Client, room: &RoomId, refused: &[Refused]) -> Option<NotSent> {
     Some(match refused.first()? {
-        Refused::Message { number, thread } => NotSent {
+        Refused::Message(RefusedMessage { number, thread, .. }) => NotSent {
             thread: thread.as_ref().map(ToString::to_string),
             item: ItemRef::Transaction(number.to_string()),
         },
@@ -212,8 +209,8 @@ mod tests {
         telling.abort();
     }
 
-    /// Something has happened in the room, and just then the store cannot be read: what the chats show of
-    /// the changes that were refused stays.
+    /// Something has happened in the room, and just then the store cannot be read: what the chats show as
+    /// refused stays.
     #[tokio::test]
     async fn no_mark_goes_as_the_store_cannot_be_read() {
         let folder = crate::matrix::test_folder("no-store");
@@ -237,7 +234,7 @@ mod tests {
         session.comes_back();
         session.hears(Input::Refused(room.clone()));
         let (tells, mut told) = matrix_event_channel();
-        let chats = RefusedChanges::default();
+        let chats = AllRefused::default();
         let telling = super::tells(client.clone(), session.outbox(), tells, chats.clone());
         let telling = rt::spawn(telling);
         let mut next = async || match rt::timeout(Duration::from_secs(15), told.recv()).await {
@@ -246,12 +243,12 @@ mod tests {
         };
         assert!(matches!(next().await, Some(HeldUp::NotSent(Some(_)))));
         let mut here = chats.in_room(&room);
-        assert_eq!(here.now().len(), 1);
+        assert_eq!(here.now(&client).await.len(), 1);
 
         store.close().await.unwrap();
         session.hears(Input::Changed(room.clone()));
         assert_eq!(next().await, Some(HeldUp::NotSent(None)));
-        assert_eq!(here.now().len(), 1);
+        assert_eq!(here.now(&client).await.len(), 1);
         telling.abort();
         drop(client);
         let _ = std::fs::remove_dir_all(&folder);

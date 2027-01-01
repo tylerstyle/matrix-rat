@@ -32,6 +32,7 @@ mod noted;
 mod on_a_server;
 mod told;
 mod tried_again;
+mod unheard;
 
 const ROOM: &str = "!failed:localhost";
 /// A message of ours, and one of bob's, on the server from the start.
@@ -181,9 +182,12 @@ impl Stage {
                     return Some(fake::Reply::Held(held_back.clone(), taken));
                 }
                 let n = sent.fetch_add(1, Ordering::SeqCst);
-                Some(fake::Reply::Json(
-                    json!({ "event_id": format!("$sent{n}:localhost") }).to_string(),
-                ))
+                let (event, file) = (
+                    format!("$sent{n}:localhost"),
+                    format!("mxc://localhost/file{n}"),
+                );
+                let taken = json!({ "event_id": event, "content_uri": file });
+                Some(fake::Reply::Json(taken.to_string()))
             }),
         )
         .await;
@@ -546,10 +550,13 @@ async fn a_refused_deletion_is_kept_back_or_sent_by_retry() {
     };
     stage.handle(delete()).await;
     let messages = stage
-        .until(|messages| message_of(messages, BOBS).is_some_and(|m| m.delete_error.is_some()))
+        .until(|messages| {
+            // (That it was refused may be known a moment before the timeline shows it deleted.)
+            message_of(messages, BOBS)
+                .is_some_and(|m| m.delete_error.is_some() && m.kind == MsgKind::Redacted)
+        })
         .await;
     let bobs = message_of(&messages, BOBS).unwrap();
-    assert_eq!(bobs.kind, MsgKind::Redacted);
     assert_eq!(bobs.body, "Message deleted");
     assert!(!bobs.own && bobs.failed_any());
 

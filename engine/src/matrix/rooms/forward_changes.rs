@@ -883,6 +883,7 @@ impl RoomForwardHooks {
         events: &crate::matrix::MatrixEventTx,
     ) -> bool {
         let marks = self.unread(items).await;
+        let refused = self.refused.now(&self.room.client()).await;
         let mut messages = prepare_messages(
             &self.room,
             items,
@@ -896,7 +897,7 @@ impl RoomForwardHooks {
             &mut self.reuse,
             &mut self.requests,
             self.reason.now().is_some(),
-            self.refused.now(),
+            &refused,
         )
         .await;
         self.ended_polls.mark(&mut messages);

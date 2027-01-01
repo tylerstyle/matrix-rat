@@ -1,54 +1,95 @@
-//! A change of a message that the server refused, where the timeline does not know of it (which ones those
-//! are says [`crate::matrix::held_up`]): it is marked in the chat like any other, an edit is shown over the
+//! A message, or a change of one, that the server refused, where the timeline does not know of it (which ones
+//! those are says `held_up::refused`): it is marked in the chat like any other, an edit is shown over the
 //! message, and the user can try it again or throw it away.
 //!
-//! The mark is what the store said last. `Retry` and `Discard` look into the queue themselves.
+//! `Retry` and `Discard` look into the queue themselves.
 
 use std::collections::HashSet;
 
 use matrix_sdk::Room;
-use matrix_sdk::ruma::{EventId, OwnedUserId, UserId};
+use matrix_sdk::ruma::{OwnedUserId, UserId};
 use matrix_sdk::send_queue::{LocalEchoContent, SendHandle};
+use matrix_sdk_ui::timeline::TimelineEventItemId;
 
 use crate::matrix::SdkResult;
-use crate::matrix::held_up::{Kind, RefusedChange, change_in};
-use crate::model::{ItemRef, Message, Reaction};
+use crate::matrix::held_up::{Kind, Refused, RefusedChange, RefusedMessage, change_in};
+use crate::model::{ItemRef, Message, Reaction, SendState};
 use crate::text::sanitize_line;
 
-/// Marks what was `refused` at the messages it was for, where the timeline has not done that. `own`: who we
-/// are.
+/// Marks what was `refused` in `messages`, where the timeline has not done that. `own`: who we are.
 pub(super) fn mark(
     messages: &mut [Message],
-    refused: &[RefusedChange],
+    refused: &[Refused],
     own: &UserId,
     ignored: &HashSet<OwnedUserId>,
 ) {
-    for change in refused {
-        let is_it = |message: &&mut Message| match &message.item {
-            Some(ItemRef::Event(id)) => *id == change.event.as_str(),
-            Some(ItemRef::Transaction(_)) | None => false,
+    for one in refused {
+        let is_it = |message: &&mut Message| match (&message.item, one) {
+            (Some(ItemRef::Event(id)), Refused::Change(change)) => *id == change.event.as_str(),
+            (Some(ItemRef::Transaction(number)), Refused::Message(refused)) => {
+                *number == refused.number.as_str()
+            }
+            _ => false,
         };
         let Some(message) = messages.iter_mut().find(is_it) else {
             continue;
         };
-        let error = match &change.kind {
-            Kind::Edit => {
-                // (One that the timeline knows it shows itself, and also a later one that waits.)
-                let is_shown = message.edit_error.is_some() || message.waits.edit;
-                let edit = change.edit.as_ref().filter(|_| !is_shown);
-                if let Some(edit) = edit.and_then(|edit| edit.content()) {
-                    crate::matrix::convert::lay_over(message, edit, own, ignored);
-                }
-                &mut message.edit_error
+        match one {
+            Refused::Message(refused) => mark_message(message, refused),
+            Refused::Change(change) => mark_change(message, change, own, ignored),
+        }
+    }
+}
+
+fn mark_message(message: &mut Message, refused: &RefusedMessage) {
+    let is_known = message.state == SendState::Failed && !message.tried_again.message;
+    if is_known {
+        return;
+    }
+    message.state = SendState::Failed;
+    message.tried_again.message = false;
+    message.send_error = Some(refused.why.clone());
+    message.send_lost = refused.is_lost;
+    message.upload = None;
+}
+
+fn mark_change(
+    message: &mut Message,
+    change: &RefusedChange,
+    own: &UserId,
+    ignored: &HashSet<OwnedUserId>,
+) {
+    match &change.kind {
+        Kind::Edit => {
+            // (One that the timeline knows it shows itself, and also a later one that waits.)
+            let is_shown = message.edit_error.is_some() || message.waits.edit;
+            let edit = change.edit.as_ref().filter(|_| !is_shown);
+            if let Some(edit) = edit.and_then(|edit| edit.content()) {
+                crate::matrix::convert::lay_over(message, edit, own, ignored);
             }
-            Kind::Reaction(key) => {
-                mark_reaction(&mut message.reactions, key);
-                &mut message.reaction_error
-            }
-            Kind::Vote => &mut message.vote_error,
-            Kind::Deletion => continue,
-        };
-        error.get_or_insert_with(|| change.why.clone());
+        }
+        Kind::Reaction(key) => mark_reaction(&mut message.reactions, key),
+        Kind::Vote | Kind::Deletion => {}
+    }
+    let (waits, again) = (&mut message.waits, &mut message.tried_again.changes);
+    let (error, waits, again) = match &change.kind {
+        Kind::Edit => (&mut message.edit_error, &mut waits.edit, &mut again.edit),
+        Kind::Reaction(_) => (
+            &mut message.reaction_error,
+            &mut waits.reaction,
+            &mut again.reaction,
+        ),
+        Kind::Vote => (&mut message.vote_error, &mut false, &mut false),
+        Kind::Deletion => (
+            &mut message.delete_error,
+            &mut waits.deletion,
+            &mut again.deletion,
+        ),
+    };
+    *waits &= change.another_waits;
+    // (What the timeline takes for a failure that may pass was refused since.)
+    if error.is_none() || std::mem::take(again) {
+        *error = Some(change.why.clone());
     }
 }
 
@@ -71,24 +112,35 @@ fn mark_reaction(reactions: &mut Vec<Reaction>, key: &str) {
     }
 }
 
-/// The changes of `event` that were refused, in the send queue of `room`.
+/// What was refused of the message `wanted`, in the send queue of `room`: changes of it, or `None` for the
+/// message itself.
 pub(super) async fn in_the_queue(
     room: &Room,
-    event: &EventId,
-) -> anyhow::Result<Vec<(Kind, SendHandle)>> {
+    wanted: &TimelineEventItemId,
+) -> anyhow::Result<Vec<(Option<Kind>, SendHandle)>> {
     let (waiting, _) = room.send_queue().subscribe().await.sdk()?;
-    let refused = waiting.into_iter().filter_map(|one| match one.content {
-        LocalEchoContent::Event {
-            serialized_event,
-            send_handle,
-            send_error: Some(_),
-        } => {
-            let (kind, of) = change_in(&serialized_event)?;
-            (of == event).then_some((kind, send_handle))
-        }
-        LocalEchoContent::Event { .. }
-        | LocalEchoContent::React { .. }
-        | LocalEchoContent::Redaction { .. } => None,
+    let refused = waiting.into_iter().filter_map(|one| {
+        let (change, request) = match one.content {
+            LocalEchoContent::Event {
+                serialized_event,
+                send_handle,
+                send_error: Some(_),
+            } => (change_in(&serialized_event), send_handle),
+            LocalEchoContent::Redaction {
+                redacts,
+                send_handle,
+                send_error: Some(_),
+                ..
+            } => (Some((Kind::Deletion, redacts)), send_handle),
+            LocalEchoContent::Event { .. }
+            | LocalEchoContent::React { .. }
+            | LocalEchoContent::Redaction { .. } => return None,
+        };
+        let (kind, of) = match change {
+            Some((kind, event)) => (Some(kind), TimelineEventItemId::EventId(event)),
+            None => (None, TimelineEventItemId::TransactionId(one.transaction_id)),
+        };
+        (of == *wanted).then_some((kind, request))
     });
     Ok(refused.collect())
 }
@@ -101,7 +153,7 @@ mod tests {
 
     use super::*;
     use crate::matrix::held_up::UnsentEdit;
-    use crate::model::MsgKind;
+    use crate::model::{ChangesWaiting, MsgKind};
 
     fn edited_into(words: &str) -> RefusedChange {
         let event = owned_event_id!("$e:localhost");
@@ -113,6 +165,7 @@ mod tests {
             kind: Kind::Edit,
             edit: Some(UnsentEdit::new(content)),
             why: "too large".to_owned(),
+            another_waits: false,
         }
     }
 
@@ -149,14 +202,117 @@ mod tests {
             changes(&mut message);
             let mut messages = [message];
             let own = user_id!("@me:localhost");
-            mark(
-                &mut messages,
-                &[edited_into("better")],
-                own,
-                &HashSet::new(),
-            );
+            let refused = [Refused::Change(edited_into("better"))];
+            mark(&mut messages, &refused, own, &HashSet::new());
             assert_eq!(messages[0].body, shown, "{what}");
             assert!(messages[0].edit_error.is_some(), "{what}");
+        }
+    }
+
+    /// The timeline still takes each for one that waits, or says that it is tried again.
+    #[test]
+    fn a_refused_change_is_not_said_to_wait_unless_another_one_does() {
+        let all = ChangesWaiting {
+            edit: true,
+            deletion: true,
+            reaction: true,
+        };
+        let kinds = [Kind::Edit, Kind::Deletion, Kind::Reaction("yes".to_owned())];
+        for (n, kind) in kinds.into_iter().enumerate() {
+            for (is_known, another_waits) in [(false, false), (true, false), (false, true)] {
+                let mut message = Message {
+                    item: Some(ItemRef::Event("$e:localhost".to_owned())),
+                    waits: all,
+                    ..Message::default()
+                };
+                if is_known {
+                    message.tried_again.changes = all;
+                    let before = Some("it could not be reached".to_owned());
+                    (message.edit_error, message.delete_error) = (before.clone(), before.clone());
+                    message.reaction_error = before;
+                }
+                let refused = Refused::Change(RefusedChange {
+                    kind: kind.clone(),
+                    another_waits,
+                    ..edited_into("better")
+                });
+                let mut messages = [message];
+                let own = user_id!("@me:localhost");
+                mark(&mut messages, &[refused], own, &HashSet::new());
+                let [message] = messages;
+                let errors = [
+                    message.edit_error,
+                    message.delete_error,
+                    message.reaction_error,
+                ];
+                assert_eq!(errors[n].as_deref(), Some("too large"));
+                let of = |it: ChangesWaiting| [it.edit, it.deletion, it.reaction];
+                assert_eq!(of(message.waits)[n], another_waits);
+                assert!(!of(message.tried_again.changes)[n]);
+                let others = of(message.waits).into_iter().filter(|waits| *waits).count();
+                assert_eq!(others, 2 + usize::from(another_waits));
+            }
+        }
+    }
+
+    /// What the timeline says of a message that was refused for good is the same, and stays.
+    #[test]
+    fn a_refused_message_is_shown_so_whatever_the_timeline_says() {
+        type Changes = fn(&mut Message);
+        let cases: [(&str, Changes, &str, bool); 4] = [
+            ("it waits", |_| {}, "too large", true),
+            (
+                "it is on its way",
+                |message| message.upload = Some((1, 2)),
+                "too large",
+                true,
+            ),
+            (
+                "it is tried again",
+                |message| {
+                    message.state = SendState::Failed;
+                    message.tried_again.message = true;
+                    message.send_error = Some("it could not be reached".to_owned());
+                },
+                "too large",
+                true,
+            ),
+            (
+                "the timeline knows it",
+                |message| {
+                    message.state = SendState::Failed;
+                    message.send_error = Some("no".to_owned());
+                },
+                "no",
+                false,
+            ),
+        ];
+        let refused = [Refused::Message(RefusedMessage {
+            number: "1".into(),
+            thread: None,
+            why: "too large".to_owned(),
+            is_lost: true,
+        })];
+        for (what, changes, why, is_lost) in cases {
+            let mut messages = ["1", "2"].map(|number| {
+                let mut message = Message {
+                    item: Some(ItemRef::Transaction(number.to_owned())),
+                    state: SendState::Sending,
+                    ..Message::default()
+                };
+                changes(&mut message);
+                message
+            });
+            let before = messages[1].clone();
+            let own = user_id!("@me:localhost");
+            mark(&mut messages, &refused, own, &HashSet::new());
+            let [message, other] = messages;
+            assert_eq!(message.send_error.as_deref(), Some(why), "{what}");
+            assert!(message.failed_for_good(), "{what}");
+            assert!(message.upload.is_none(), "{what}");
+            assert_eq!(message.send_lost, is_lost, "{what}");
+            assert_eq!(other.state, before.state, "{what}");
+            assert_eq!(other.send_error, before.send_error, "{what}");
         }
     }
 }

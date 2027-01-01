@@ -1,0 +1,287 @@
+//! The server refused something before the timeline was told that there is anything to send
+//! (`held_up::refused` says how that comes). It is shown as refused all the same, and the user can try it
+//! again or throw it away.
+//!
+//! The SDK is only that slow where much else is going on. So most of this is done without a connection: the
+//! queue is off, and what it holds is marked as refused in the store, as the SDK would do it. The timeline
+//! hears nothing of that.
+
+use matrix_sdk::attachment::{AttachmentConfig, Thumbnail};
+use matrix_sdk::ruma::uint;
+use matrix_sdk_base::store::QueueWedgeError;
+
+use super::not_loaded::{LONG, THREAD};
+use super::told::in_the_thread;
+use super::*;
+use crate::picture_metadata::Metadata;
+use crate::upload::tests::bytes;
+
+const WORDS: &str = "not for this room";
+const FILE: &str = "notes.txt";
+const PICTURE: &str = "picture.png";
+
+/// What is refused.
+#[derive(Clone, Copy, Debug)]
+enum What {
+    Message,
+    InTheThread,
+    File,
+    /// Its small version: that goes first, and the file waits for it.
+    Picture,
+    /// Of our message.
+    Deletion,
+}
+
+const ALL: [What; 5] = [
+    What::Message,
+    What::InTheThread,
+    What::File,
+    What::Picture,
+    What::Deletion,
+];
+
+impl What {
+    /// What the server refuses then.
+    fn refused(self) -> Refused {
+        match self {
+            Self::Message | Self::InTheThread => Refused::Message(WORDS),
+            Self::File | Self::Picture => Refused::File,
+            Self::Deletion => Refused::Deletion,
+        }
+    }
+
+    /// The number of the timeline that shows it.
+    fn timeline(self) -> u64 {
+        match self {
+            Self::InTheThread => THREAD,
+            Self::Message | Self::File | Self::Picture | Self::Deletion => 1,
+        }
+    }
+
+    /// The message that it is, or that it is about, as it is shown.
+    fn of(self, messages: &[Message]) -> Option<&Message> {
+        let says = |word| {
+            let mut ours = messages.iter().filter(|message| message.own);
+            ours.find(|message| message.body.contains(word))
+        };
+        match self {
+            Self::Message | Self::InTheThread => says(WORDS),
+            Self::File => says(FILE),
+            Self::Picture => says(PICTURE),
+            Self::Deletion => message_of(messages, MINE),
+        }
+    }
+}
+
+/// It is shown as if it went, or had to wait.
+fn is_on_its_way(message: &Message) -> bool {
+    let is_shown = message.state == SendState::Sending || message.kind == MsgKind::Redacted;
+    is_shown && !message.failed_any()
+}
+
+/// It is said to be refused, and nothing else.
+fn is_refused(message: &Message) -> bool {
+    let is_waiting = message.is_waiting() || message.changes_waiting() > 0;
+    message.failed_for_good() && !is_waiting && message.upload.is_none()
+}
+
+/// Nothing is said of it any more: the server has it.
+fn is_out(message: &Message) -> bool {
+    message.state == SendState::Sent && !message.failed_any() && message.changes_waiting() == 0
+}
+
+/// What the send queue keeps of an answer of the server.
+fn answer(words: &str) -> QueueWedgeError {
+    let msg = format!("the server returned an error: [400 / M_UNKNOWN] {words}");
+    QueueWedgeError::GenericApiError { msg }
+}
+
+impl Stage {
+    async fn without_a_connection() -> Self {
+        let stage = Self::with_patience(Refused::Poll, 0, LONG).await;
+        stage.hears([Input::NetworkGone]);
+        stage
+    }
+
+    /// Sends it, or deletes ours.
+    async fn does(&mut self, what: What) {
+        match what {
+            What::Message => self.send(WORDS).await,
+            What::InTheThread => self.sends_in_the_thread(WORDS).await,
+            What::File => {
+                let sends = MatrixCmd::SendFiles {
+                    metadata: Metadata::Keep,
+                    send: 1,
+                    room_id: ROOM.to_owned(),
+                    files: vec![bytes(FILE, "text/plain", b"notes").into()],
+                    caption: None,
+                    reply_to: None,
+                    noted: Vec::new(),
+                };
+                self.handle(sends).await;
+            }
+            What::Picture => {
+                let small = Thumbnail {
+                    data: b"the small version".to_vec(),
+                    content_type: mime::IMAGE_PNG,
+                    height: uint!(3),
+                    width: uint!(4),
+                    size: uint!(17),
+                };
+                let config = AttachmentConfig::new().thumbnail(Some(small));
+                let file = b"the whole file".to_vec();
+                let room = self.client.get_room(ROOM.try_into().unwrap()).unwrap();
+                let queue = room.send_queue();
+                let sends = queue.send_attachment(PICTURE, mime::IMAGE_PNG, file, config);
+                sends.await.unwrap();
+            }
+            What::Deletion => self.delete(ItemRef::Event(MINE.to_owned())).await,
+        }
+    }
+
+    /// The user asks for this where `what` is shown.
+    async fn asks(&mut self, what: What, command: MatrixCmd) {
+        self.handle(match what {
+            What::InTheThread => in_the_thread(command),
+            What::Message | What::File | What::Picture | What::Deletion => command,
+        })
+        .await;
+    }
+
+    async fn tries_again(&mut self, what: What, item: ItemRef) {
+        let room_id = ROOM.to_owned();
+        self.asks(what, MatrixCmd::Retry { room_id, item }).await;
+    }
+
+    async fn throws_away(&mut self, what: What, item: ItemRef) {
+        let room_id = ROOM.to_owned();
+        let throws_away = match what {
+            What::Deletion => MatrixCmd::Discard { room_id, item },
+            What::Message | What::InTheThread | What::File | What::Picture => MatrixCmd::Redact {
+                room_id,
+                item,
+                reason: None,
+            },
+        };
+        self.asks(what, throws_away).await;
+    }
+
+    /// Until the chat shows `what` in this way.
+    async fn until_it(&mut self, what: What, ready: fn(&Message) -> bool) -> Message {
+        let is_so = |messages: &[Message]| what.of(messages).is_some_and(ready);
+        let messages = self.until_in(what.timeline(), is_so).await;
+        what.of(&messages).unwrap().clone()
+    }
+
+    /// It waits without a connection, and is refused then. The timeline does not hear of it.
+    async fn refuses_unheard(&mut self, what: What, why: QueueWedgeError) -> Message {
+        self.does(what).await;
+        self.until_it(what, is_on_its_way).await;
+        let room: &matrix_sdk::ruma::RoomId = ROOM.try_into().unwrap();
+        let store = self.client.state_store();
+        let first = store
+            .load_send_queue_requests(room)
+            .await
+            .unwrap()
+            .remove(0);
+        let number = first.transaction_id;
+        let marks = store.update_send_queue_request_status(room, &number, Some(why));
+        marks.await.unwrap();
+        self.hears([Input::Refused(room.to_owned())]);
+        self.until_it(what, is_refused).await
+    }
+
+    /// Of everything in the queue whether it was refused.
+    async fn queue(&self) -> Vec<bool> {
+        let store = self.client.state_store();
+        let queue = store.load_send_queue_requests(ROOM.try_into().unwrap());
+        let queue = queue.await.unwrap();
+        queue.iter().map(|one| one.is_wedged()).collect()
+    }
+
+    async fn until_the_queue_is(&self, wanted: &[bool]) {
+        let is_so = async {
+            while self.queue().await != wanted {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let is_so = tokio::time::timeout(Duration::from_secs(15), is_so).await;
+        is_so.unwrap_or_else(|_| panic!("the queue is never {wanted:?}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_refused_before_the_timeline_knew_of_it_is_shown_so_and_tried_again() {
+    for what in ALL {
+        let mut stage = Stage::without_a_connection().await;
+        if matches!(what, What::InTheThread) {
+            stage.opens_the_thread().await;
+        }
+        let refused = stage.refuses_unheard(what, answer("too long")).await;
+        let why = refused.send_error.or(refused.delete_error);
+        assert!(why.is_some_and(|why| why.contains("too long")), "{what:?}");
+        assert!(!refused.send_lost, "{what:?}");
+
+        stage.tries_again(what, refused.item.unwrap()).await;
+        stage.until_it(what, is_on_its_way).await;
+        assert!(!stage.queue().await.contains(&true), "{what:?}");
+        stage.hears([Input::Restarts, Input::Began, Input::Answered]);
+        stage.until_it(what, is_out).await;
+        stage.until_the_queue_is(&[]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_refused_before_the_timeline_knew_of_it_can_be_thrown_away() {
+    for what in ALL {
+        let mut stage = Stage::without_a_connection().await;
+        if matches!(what, What::InTheThread) {
+            stage.opens_the_thread().await;
+        }
+        let refused = stage.refuses_unheard(what, answer("no")).await;
+        stage.throws_away(what, refused.item.unwrap()).await;
+        if matches!(what, What::Deletion) {
+            assert_eq!(refused.kind, MsgKind::Redacted);
+            let is_back = |message: &Message| message.body == "original" && is_out(message);
+            stage.until_it(what, is_back).await;
+        } else {
+            let is_gone = |messages: &[Message]| what.of(messages).is_none();
+            stage.until_in(what.timeline(), is_gone).await;
+        }
+        stage.until_the_queue_is(&[]).await;
+    }
+}
+
+/// The browser may have lost what was to be sent. To try that again is no use, and it is not offered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_was_lost_before_the_timeline_knew_of_it_is_shown_so() {
+    let mut stage = Stage::without_a_connection().await;
+    let lost = QueueWedgeError::MissingMediaContent;
+    let refused = stage.refuses_unheard(What::File, lost).await;
+    assert!(refused.send_lost);
+}
+
+/// This is where it comes from: the room is on, as a message before it has just gone out, and the SDK
+/// sends the next one while it still has to say that there is one. (Mostly it says it in time. Then this is
+/// what every refusal is like.)
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_refused_right_behind_a_message_that_goes_out_is_shown_so_and_tried_again() {
+    for what in ALL {
+        let mut stage = Stage::new(what.refused(), 403).await;
+        stage.send(HELD_BACK).await;
+        stage.until_sent(Refused::Message(HELD_BACK)).await;
+        if matches!(what, What::InTheThread) {
+            stage.opens_the_thread().await;
+        }
+        stage.does(what).await;
+        stage.until_the_queue_is(&[false, false]).await;
+        stage.permits.add_permits(1);
+        stage.until_the_queue_is(&[true]).await;
+        let refused = stage.until_it(what, is_refused).await;
+
+        stage.accept();
+        stage.tries_again(what, refused.item.unwrap()).await;
+        stage.until_it(what, is_out).await;
+        stage.until_the_queue_is(&[]).await;
+    }
+}
