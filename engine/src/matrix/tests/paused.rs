@@ -743,6 +743,36 @@ async fn worker_refuses_overflow_command_while_frozen_and_preserves_first_32_in_
     .await
     .expect("a message and files past the cap are answered");
     assert_eq!(not_sent, [7, 8]);
+    // So is a draft, of a room or a thread: the app waits for that before it gives the store
+    // a later one of the same conversation.
+    let draft = |save| MatrixCmd::SaveDraft {
+        room_id: "!none:localhost".to_owned(),
+        text: "hello".to_owned(),
+        below_stored: false,
+        save,
+    };
+    handle.send(draft(9));
+    handle.send(MatrixCmd::InThread {
+        root: "$root:localhost".to_owned(),
+        command: Box::new(draft(10)),
+    });
+    let not_saved = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut answered = Vec::new();
+        while answered.len() < 2 {
+            match events.recv().await.expect("worker stopped") {
+                MatrixEvent::DraftNotSaved { thread, save, .. } => answered.push((thread, save)),
+                MatrixEvent::ActionFailed(msg) => panic!("refused, not answered: {msg}"),
+                _ => {}
+            }
+        }
+        answered
+    })
+    .await
+    .expect("a draft past the cap is answered");
+    assert_eq!(
+        not_saved,
+        [(None, 9), (Some("$root:localhost".to_owned()), 10)]
+    );
 
     // Resume: the first 32 commands must execute in exact FIFO order (1..=32), never 33.
     handle.disarm_write_fence();

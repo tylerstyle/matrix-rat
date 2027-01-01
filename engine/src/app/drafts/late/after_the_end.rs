@@ -11,7 +11,7 @@ use crate::matrix::{LastDraft, MatrixCmd, MatrixEvent};
 
 impl Run {
     /// What the worker is asked to write into the store of the session that has just ended.
-    fn last_drafts(&mut self) -> Vec<LastDraft> {
+    pub(super) fn last_drafts(&mut self) -> Vec<LastDraft> {
         let mut last = Vec::new();
         while let Ok(command) = self.commands.try_recv() {
             if let MatrixCmd::KeepDrafts {
@@ -27,7 +27,7 @@ impl Run {
 
     /// The worker writes the last of the drafts into the store of the session that has just
     /// ended, and says so.
-    fn keeps_the_last(&mut self) -> Vec<LastDraft> {
+    pub(super) fn keeps_the_last(&mut self) -> Vec<LastDraft> {
         let last = self.last_drafts();
         for draft in last.clone() {
             let scope = (draft.room_id.clone(), draft.thread.clone());

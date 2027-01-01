@@ -585,6 +585,26 @@ pub(super) fn refuse_send(
     true
 }
 
+/// A draft for which there is no room among what waits for a paused tab: the app hears that it is
+/// not stored, and tries again. Without an answer it would wait for one, and give the store no
+/// later one of that conversation. Whether `command` was one.
+pub(super) fn refuse_draft(events: &crate::matrix::MatrixEventTx, command: &MatrixCmd) -> bool {
+    let (thread, inner) = if let MatrixCmd::InThread { root, command } = command {
+        (Some(root.clone()), command.as_ref())
+    } else {
+        (None, command)
+    };
+    let MatrixCmd::SaveDraft { room_id, save, .. } = inner else {
+        return false;
+    };
+    let _ = events.send(MatrixEvent::DraftNotSaved {
+        room_id: room_id.clone(),
+        thread,
+        save: *save,
+    });
+    true
+}
+
 /// Why a message or files are answered as not sent when there is no session.
 pub(super) const NOT_CONNECTED: &str = "Could not send: not connected";
 

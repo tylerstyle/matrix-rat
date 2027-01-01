@@ -280,6 +280,7 @@ impl App {
                 self.session_restarting = false;
                 self.worker_state = WorkerState::Running;
                 if restarted && !already_cleared {
+                    self.stash_sent_drafts_for_restart();
                     let rescue = self.clear_in_flight_for_restart();
                     match (rescue.returned_files, rescue.restored_text) {
                         (true, true) => {
@@ -329,6 +330,7 @@ impl App {
                 self.session_started = Some(Instant::now());
                 self.unread.session_begins();
                 self.discover_push();
+                self.offline_drafts.no_answers_come();
                 // (Before the rooms and the drafts of the store, which may come right after.)
                 if !self.take_in_what_a_page_left() {
                     self.flush_offline_drafts();

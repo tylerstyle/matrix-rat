@@ -119,7 +119,7 @@ pub(super) async fn catching_panic<T>(app_loop: impl Future<Output = T>) -> std:
 /// The interface's loop panicked: the hook has handed the terminal back and printed the
 /// panic. What was being written goes to the worker, which still runs, and the worker
 /// is given up to `wait` to store it before the app ends (a draft is otherwise saved
-/// only after a pause in typing).
+/// only a moment after it was typed).
 pub(super) async fn save_draft_after_panic(
     app: &mut App,
     matrix: Option<&matrix::MatrixHandle>,

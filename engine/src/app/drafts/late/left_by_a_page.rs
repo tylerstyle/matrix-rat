@@ -4,7 +4,9 @@
 use std::collections::{HashSet, VecDeque};
 
 use super::*;
+use crate::app::drafts::IDLE;
 use crate::platform::Platform;
+use crate::time::given::GivenClock;
 
 /// What a page leaves behind: what the store has by then, and what is in the browser's storage.
 struct Left {
@@ -168,8 +170,9 @@ fn only_the_answer_to_the_last_draft_of_a_conversation_counts() {
     let scope = run.scope.clone();
     run.answer();
     run.app.after_a_pause();
+    // (As the page is hidden: that waits for no answer.)
     let handed = |run: &mut Run| {
-        run.app.save_idle_draft(Duration::ZERO);
+        run.app.flush_draft();
         let commands = std::iter::from_fn(|| run.commands.try_recv().ok());
         let saves = commands.filter_map(|command| match command {
             MatrixCmd::SaveDraft { save, .. } => Some(save),
@@ -369,6 +372,7 @@ type Saved = (String, bool, u64);
 /// A page that goes again and again, and a worker that is done or not, by the dice. The user never
 /// loses a word, sees none twice, and none that was deleted comes back. (For those twice see [`Pages::unsure`].)
 struct Pages {
+    clock: GivenClock,
     dice: super::super::orders::Dice,
     run: Run,
     found: Option<String>,
@@ -410,6 +414,7 @@ impl Pages {
         };
         let left = Left { store, kept: None };
         Self {
+            clock: GivenClock::start(),
             dice: super::super::orders::Dice(seed),
             run: next_page(left, &places()[0]),
             found: None,
@@ -517,6 +522,34 @@ impl Pages {
         }
     }
 
+    /// The user writes on without a pause, for longer than anything waits for one: what they began
+    /// with is with the store by then, or it has still to answer to a draft before that.
+    fn types_on(&mut self) {
+        let (first, scope) = (self.words + 1, self.now().0);
+        for _ in 0..12 {
+            self.types();
+            self.clock.pass(Duration::from_millis(500));
+            self.run.app.save_idle_draft(IDLE);
+            if self.dice.one_in(3) {
+                self.work();
+            }
+            if self.dice.one_in(3) {
+                self.hear();
+            }
+        }
+        // (What the store said last is heard, and its next tick comes.)
+        self.run.app.save_idle_draft(IDLE);
+        let waits = self.run.app.offline_drafts.unanswered_since(&scope);
+        let first = format!("w{first}");
+        let mut held = self.run.store.held(&scope).split_whitespace();
+        let is_there = held.any(|word| word == first);
+        let steps = self.steps.join("\n");
+        assert!(
+            waits.is_some() || is_there,
+            "{first} is not stored\n{steps}"
+        );
+    }
+
     fn deletes(&mut self) {
         self.run.clear();
         let (scope, now) = self.now();
@@ -592,7 +625,7 @@ impl Pages {
     }
 
     fn step(&mut self) {
-        let step = self.dice.below(12);
+        let step = self.dice.below(13);
         let said = match step {
             0..3 => {
                 let is_told = self.dice.one_in(3) || self.is_soon_told();
@@ -620,6 +653,11 @@ impl Pages {
                 let at = self.dice.below(3);
                 self.open(at);
                 format!("opens {at}")
+            }
+            11 => {
+                let is_told = self.dice.one_in(3) || self.is_soon_told();
+                self.types_on();
+                format!("types on, told: {is_told}")
             }
             _ => {
                 self.reload();

@@ -220,6 +220,9 @@ back in the message box, not sent yet.
 What you have not sent stays with its room or thread, also after a restart. A reply comes back as its text
 alone, without what it answered. `Ctrl-C` clears the box.
 
+Your text is saved as soon as you stop typing for a second, and about every 5 seconds while you type on. So if
+matrix-rat crashes, the battery runs out or a phone throws the page away, you lose the last seconds at most.
+
 If your session ends without a logout of yours, because you signed it out from another device, say, your drafts
 are back in their rooms and threads after the next login with the same account. As many as 500 of them come
 back; if there are more, or one is far too long for a message, matrix-rat tells you how many texts are not

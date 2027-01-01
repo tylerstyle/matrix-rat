@@ -240,10 +240,10 @@ impl App {
         let differs = self.is_kept_otherwise(&scope, &kept, false);
         if open {
             self.drafts.seen = Some((scope, now));
-            // Stored at the next pause.
+            // Stored in its time (`due.rs`).
             if differs {
                 self.drafts.touched = true;
-                self.drafts.changed = Some(Instant::now());
+                self.drafts.changed_now();
             }
         } else if differs {
             self.write_draft_of(scope, now);
