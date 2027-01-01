@@ -6,6 +6,10 @@
 //! `--vv-width`, `--vv-height`, `--vv-top`, and `--vv-left` at normal scale (and dropping
 //! them while pinch-zoomed) keeps the grid, composer, and key bar above the keyboard.
 
+mod after_turn;
+
+use after_turn::AfterTurn;
+
 /// Scale deviation from `1.0` beyond which the page counts as pinch-zoomed and keeps its
 /// full layout size instead of shrinking the grid to the zoomed window.
 pub const ZOOM_EPSILON: f64 = 0.01;
@@ -120,6 +124,8 @@ pub struct KeyboardSample {
     /// How far the page is scrolled down (`window.scrollY`). Nothing in it scrolls the page
     /// itself, so only the browser does ([`KeyboardTracker::pushed_up`]).
     pub scroll_y: f64,
+    /// When it was taken (milliseconds, on a clock that only goes on).
+    pub at_ms: f64,
 }
 
 impl KeyboardSample {
@@ -154,7 +160,8 @@ pub struct KeyboardState {
 /// Where the keyboard covers only the visual viewport, [`soft_keyboard_open`] sees it at
 /// once. Browsers that follow the page's `interactive-widget=resizes-content` (Chrome on
 /// Android, web apps on the iOS home screen) shrink the layout viewport along with it, and
-/// the two heights stay equal; there, the page's own height before is what tells.
+/// the two heights stay equal; there, the page's own height before is what tells. And where iOS
+/// says too little of its keyboard, `after_turn` knows better.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct KeyboardTracker {
     /// The width `full` was seen at.
@@ -165,6 +172,8 @@ pub struct KeyboardTracker {
     low: Option<f64>,
     /// What the last sample at normal scale said.
     state: KeyboardState,
+    /// What iOS does not say after a turn.
+    after_turn: AfterTurn,
 }
 
 /// Whether `height` misses so much of `full`, which may be the whole screen's, that the
@@ -174,6 +183,14 @@ fn lower_by_a_keyboard(full: f64, height: f64) -> bool {
 }
 
 impl KeyboardTracker {
+    /// For a page that has just started, in a browser of iOS or in another one.
+    pub fn new(ios: bool) -> Self {
+        Self {
+            after_turn: AfterTurn::new(ios),
+            ..Self::default()
+        }
+    }
+
     /// Takes the next sample and says whether the page has to leave its edge to an open
     /// keyboard. A pinch-zoomed page and invalid values never count as that, and leave what is
     /// known as it is ([`KeyboardTracker::state`]).
@@ -182,7 +199,10 @@ impl KeyboardTracker {
             return false;
         }
         self.follow(sample);
-        let open = self.low.is_some() || soft_keyboard_open(sample.layout_h, sample.metrics);
+        let told = self.low.is_some() || soft_keyboard_open(sample.layout_h, sample.metrics);
+        let left = told.then(|| self.height_left(sample));
+        let hidden = self.after_turn.hides_one(sample, self.state.open, left);
+        let open = told || hidden;
         if open && !self.state.open {
             self.state.openings = self.state.openings.wrapping_add(1);
         }
@@ -193,6 +213,21 @@ impl KeyboardTracker {
     /// What the samples so far say of the keyboard.
     pub const fn state(&self) -> KeyboardState {
         self.state
+    }
+
+    /// How the page should be pinned ([`viewport_pin`]), for a sample already taken
+    /// ([`KeyboardTracker::update`]): above the whole keyboard, also where iOS tells only of a
+    /// part of it.
+    pub fn pin(&self, sample: KeyboardSample) -> Option<ViewportPin> {
+        let told = viewport_pin(sample.metrics)?;
+        let height = self.after_turn.height(sample).unwrap_or(told.height);
+        Some(ViewportPin { height, ..told })
+    }
+
+    /// A key was pressed that only a real keyboard has: what the browser says of the sizes is
+    /// right again. Returns whether it was doubted, and the page has to be looked at anew.
+    pub fn real_key(&mut self) -> bool {
+        self.after_turn.trust()
     }
 
     /// Whether the browser pushed the page up although the page made room for the keyboard
@@ -782,6 +817,7 @@ mod tests {
             text_focused,
             screen: Some((402.0, 874.0)),
             scroll_y: 0.0,
+            at_ms: 0.0,
         }
     }
 
@@ -1080,6 +1116,7 @@ mod tests {
             text_focused: false,
             screen: None,
             scroll_y: 0.0,
+            at_ms: 0.0,
         };
         assert!(!keyboard.update(over(844.0, 1.0)));
         assert!(keyboard.update(over(440.0, 1.0)));

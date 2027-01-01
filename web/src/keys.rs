@@ -33,6 +33,34 @@ pub struct KeyDown<'a> {
     pub repeat: bool,
 }
 
+/// Whether a `keydown` proves a real keyboard: a key or a chord that no phone's own keyboard has.
+/// Letters and Enter prove nothing (an iPhone's keyboard sends them with the same `key`, `code`
+/// and `keyCode`), Shift neither, nor Tab, which the keyboard of a large iPad has, nor what an
+/// input method is busy with.
+pub fn only_on_a_real_keyboard(down: &KeyDown) -> bool {
+    if down.composing || down.key_code == 229 {
+        return false;
+    }
+    let function_key = down.key.strip_prefix('F').is_some_and(|number| {
+        !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit())
+    });
+    down.ctrl
+        || down.meta
+        || function_key
+        || matches!(
+            down.key,
+            "ArrowLeft"
+                | "ArrowRight"
+                | "ArrowUp"
+                | "ArrowDown"
+                | "Escape"
+                | "Home"
+                | "End"
+                | "PageUp"
+                | "PageDown"
+        )
+}
+
 /// The engine's key for a `keydown`, or `None` where the key cannot be an app key (IME
 /// composition, Meta chords, lone modifiers, media keys). Whether the browser's own
 /// action is stopped (`preventDefault`) and the key delivered is decided by [`accepts`]

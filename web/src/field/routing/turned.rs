@@ -44,6 +44,7 @@ impl Touch {
             text_focused: true,
             screen: Some(self.screen),
             scroll_y: 0.0,
+            at_ms: 0.0,
         });
     }
 

@@ -3,7 +3,7 @@
 
 use super::{Shell, Work};
 use crate::{dom, page, viewport};
-use matrix_rat_engine::engine::{Instant, sleep_until};
+use matrix_rat_engine::engine::{Instant, sleep_until, yield_turn};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -101,6 +101,26 @@ impl Shell {
         if watch.recheck() == viewport::PinChange::Moved {
             self.sync_overlay_rect();
         }
+    }
+
+    /// A key that only a real keyboard has: the phone's own is not open then, whatever a turn
+    /// left to doubt, and the page gets the height that the browser tells of.
+    pub(crate) fn real_key(&self) {
+        if self.viewport_watch.as_ref().is_some_and(|w| w.real_key()) {
+            self.recheck_viewport();
+        }
+    }
+
+    /// After a text field got the focus: what the sizes say of the keyboard goes by that, and it
+    /// may be open already. In a turn of its own, as the focus can come from within a sync.
+    pub(crate) fn recheck_viewport_after_focus(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        wasm_bindgen_futures::spawn_local(async move {
+            yield_turn().await;
+            if let Some(shell) = weak.upgrade() {
+                shell.recheck_viewport();
+            }
+        });
     }
 
     /// After `#field-text`, `#field-line`, or `#field-secret` lost the focus: the keyboard goes away, and

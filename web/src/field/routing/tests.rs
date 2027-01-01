@@ -29,6 +29,7 @@ fn sized(
         text_focused: true,
         screen: Some((390.0, 844.0)),
         scroll_y: 0.0,
+        at_ms: 0.0,
     });
     hw.follow(page.state());
 }
