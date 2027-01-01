@@ -1022,7 +1022,9 @@ async fn the_older_stores_wait_for_one_that_took_too_long_and_for_no_other() {
         stores.looks = vec![(2, look)];
         let taken = bring_back(&stores).await;
         assert_eq!(draft(&client, ROOM, None).await, at_once);
-        assert_eq!(taken.came_back.is_empty(), at_once.is_empty());
+        // (What an older build has taken from it may be here, and no note says where.)
+        let waits = taken.came_back.iter().any(|it| it.places.is_none());
+        assert_eq!(waits, at_once.is_empty());
         assert_eq!(folder.session(2).get("queue_taken"), None);
         if at_once.is_empty() {
             takes(&client, &folder).await;
@@ -1128,6 +1130,35 @@ async fn a_start_that_finds_nothing_in_the_rest_of_a_store_has_no_news() {
     assert_eq!(folder.session(1)["queue_taken"], true, "all were asked");
     assert!(matches!(&said[0][..], [(Some(_), Some(_))]), "{said:?}");
     assert!(said.iter().all(|it| *it == said[0]), "{said:?}");
+}
+
+/// Version 1.9.7 was cut short before it could write its note, so nothing says where it has put
+/// drafts. As long as the old store cannot be looked into to the end, or what is here not be read,
+/// there may be some anywhere; then it is known where, and nothing is there twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_older_build_has_put_there_without_a_note_may_be_anywhere() {
+    for too_long in [true, false] {
+        let folder = Folder::new("no-note");
+        let mut old = folder.old(1, ME).await;
+        old.text(ROOM, "one").await;
+        old.text(OTHER, "two").await;
+        let client = session_in(&[ROOM, OTHER]).await;
+        puts(client.state_store(), &place(OTHER, None), "two").await;
+        let mut stores = failing(&client, &folder);
+        match too_long {
+            true => stores.looks = vec![(1, || Look::TookTooLong)],
+            false => stores.unread = Some(ROOM),
+        }
+        for _ in 0..2 {
+            let came_back = bring_back(&stores).await.came_back;
+            let said = came_back.iter().map(|it| (&it.places, it.note));
+            assert_eq!(said.collect::<Vec<_>>(), [(&None, None)]);
+        }
+        let taken = take(&client, &folder.paths, ME, &|| false).await;
+        assert_eq!(places(&taken), [place(OTHER, None), place(ROOM, None)]);
+        assert_eq!(draft(&client, ROOM, None).await, "one");
+        assert_eq!(draft(&client, OTHER, None).await, "two");
+    }
 }
 
 /// The app is told where there are drafts it knows nothing of, as long as nobody was told what

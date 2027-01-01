@@ -26,6 +26,12 @@
 //! the note names is not read again, should the mark be all that is missing. Should the old store
 //! be gone by then, the next start says all the same where drafts came back.
 //!
+//! Version 1.9.7 and those before it wrote the note only after the drafts. Where a start of theirs
+//! was cut short, no note knows of them. This one finds them as it looks into the old store
+//! again; and as long as it cannot do that to the end, they may be anywhere ([`ANYWHERE`]). Only if
+//! that store is gone, or can never be read, nobody hears of them: to say "anywhere" of it at
+//! every start, for good, would cost more than it is worth.
+//!
 //! The app may have kept drafts for the same places, or the drafts file: they were written
 //! before anybody knew of these. So it is told that there is something new
 //! ([`MatrixEvent::DraftsCameBack`]) before it hears of the session.
@@ -385,6 +391,12 @@ pub(crate) struct CameBack {
     pub(crate) note: Option<u64>,
 }
 
+/// What is there may be a draft of the app's own, or one that came back.
+const ANYWHERE: CameBack = CameBack {
+    places: None,
+    note: None,
+};
+
 /// What the start of a session has brought back.
 pub(crate) struct Taken {
     /// What the note had of it already, if anything, and then what came from each old store now:
@@ -422,12 +434,8 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
         // Without it nobody knows what was taken already, nor whether anybody saw it.
         Err(err) => {
             tracing::warn!(why = %logsafe::kind_any(&err), "could not read the note of what waited");
-            let anywhere = CameBack {
-                places: None,
-                note: None,
-            };
             return Taken {
-                came_back: vec![anywhere],
+                came_back: vec![ANYWHERE],
                 untold: None,
             };
         }
@@ -454,15 +462,16 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
                 Look::Found(found) => *found,
                 // One that can never be read must not keep the older ones from being.
                 Look::Gone | Look::Unreadable => continue,
-                // Its texts belong below those of the older ones: these wait with it.
-                Look::TookTooLong => break,
+                // Its texts belong below those of the older ones: these wait with it. Some of them
+                // may be here already.
+                Look::TookTooLong => {
+                    came_back.push(ANYWHERE);
+                    break;
+                }
             };
             // Until the note names it the store counts as not looked into: the next start
             // does all of it again.
-            let mut came = CameBack {
-                places: Some(Vec::new()),
-                note: None,
-            };
+            let mut came = ANYWHERE;
             let next = put_all(stores, &note, name, found, &mut came).await;
             let noted = match next {
                 Ok(next) if !stores.fenced() => match stores.write_note(&next).await {
@@ -505,8 +514,8 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
 }
 
 /// Puts what `found` has into the session's store, each text above what is there. The note as
-/// it is to be then; into `came` goes where one is written, or was by a start that did not come to
-/// its end.
+/// it is to be then; into `came`, which says "anywhere" until all drafts here were read, goes where
+/// one is written, or was by a start that did not come to its end.
 async fn put_all(
     stores: &impl Stores,
     note: &Note,
@@ -553,13 +562,13 @@ async fn put_all(
         }
         writes.push((place, whole, there));
     }
+    let there_already = writes.iter().filter(|(_, whole, there)| whole == there);
+    let there_already = there_already.map(|(place, ..)| place.clone());
+    let came_back = came.places.insert(there_already.collect());
     if stores.fenced() {
         return Err(anyhow!("another page has the session"));
     }
     let places: Vec<&Place> = writes.iter().map(|(place, ..)| place).collect();
-    let there_already = writes.iter().filter(|(_, whole, there)| whole == there);
-    let came_back = came.places.get_or_insert_default();
-    came_back.extend(there_already.map(|(place, ..)| place.clone()));
     if !places.is_empty() {
         next.number = by_chance();
         stores
