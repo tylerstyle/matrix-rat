@@ -34,7 +34,7 @@ use matrix_sdk_ui::sync_service::{State, SyncService};
 use super::agent;
 #[cfg(target_family = "wasm")]
 use super::auth;
-use super::between_sessions::{PAUSED_FULL, refuse_send};
+use super::between_sessions::{PAUSED_FULL, refuse_draft, refuse_send};
 use super::fence::Unfenced;
 use super::home::Home;
 use super::keep_tokens::{
@@ -1242,10 +1242,12 @@ impl Worker {
                         if paused_commands.len() >= MAX_PAUSED_COMMANDS {
                             tracing::warn!("paused worker command buffer full: refusing command");
                             // A message or files go back to their conversation, as not
-                            // sent; what the app says of big uploads waiting or gone it
-                            // says again in full on resume (`App::resume_sync`), nothing
-                            // the user did; anything else is refused with a word.
+                            // sent, and a draft is not stored, to be tried again; what the
+                            // app says of big uploads waiting or gone it says again in full
+                            // on resume (`App::resume_sync`), nothing the user did; anything
+                            // else is refused with a word.
                             if !refuse_send(&self.events, &command, PAUSED_FULL)
+                                && !refuse_draft(&self.events, &command)
                                 && !matches!(
                                     command,
                                     MatrixCmd::BigUpload(
