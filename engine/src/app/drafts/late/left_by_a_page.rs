@@ -320,6 +320,10 @@ fn what_a_page_left_outlives_the_end_of_the_session_in_the_next_page() {
     run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
     run.app.modal = None;
     run.store.held = [(scope.clone(), "what waited".to_owned())].into();
+    run.app.on_matrix(MatrixEvent::DraftsCameBack {
+        places: Some(vec![scope]),
+        note: None,
+    });
     run.log_in();
     run.is_done();
     assert_eq!(run.composer(), "what waited\n\nthe old draft and more");

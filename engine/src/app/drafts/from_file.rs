@@ -66,7 +66,7 @@ impl App {
                 self.merge_file_draft(user_id, scope, draft);
             }
         }
-        self.offline_drafts.no_file_due();
+        self.offline_drafts.no_file_due(user_id);
         let waits = self.offline_drafts.file_waits.len();
         self.offline_drafts.file_changed = waits == 0 || waits < in_file || outdated;
         true
@@ -206,7 +206,7 @@ impl App {
     pub fn no_pending_drafts_file(&mut self, user_id: &str) {
         if self.offline_drafts.file_due.as_deref() == Some(user_id) {
             self.offline_drafts.clear_file_locked();
-            self.offline_drafts.no_file_due();
+            self.offline_drafts.no_file_due(user_id);
         }
     }
 

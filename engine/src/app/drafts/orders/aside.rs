@@ -1,7 +1,7 @@
 //! The store of a session that has ended for good is set aside, and the next one takes what waited in
 //! it (`matrix::waited`). Each part of that may fail here.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
@@ -9,7 +9,7 @@ use futures::FutureExt as _;
 
 use super::{Dice, Fate, World, listing, words_of};
 use crate::app::drafts::{PendingDraftsLoad, Scope};
-use crate::matrix::waited::{Found, Look, Note, Place, Stores, bring_back};
+use crate::matrix::waited::{CameBack, Found, Look, Note, Place, Stores, bring_back};
 use crate::matrix::{MatrixEvent, below_stored};
 
 /// The store of a session that has ended for good, set aside at the next login.
@@ -25,6 +25,8 @@ pub(super) struct Aside {
     /// or that could not be written.)
     gives_drafts: bool,
     marked: bool,
+    /// Its database is not there any more.
+    gone: bool,
 }
 
 impl Aside {
@@ -57,9 +59,22 @@ impl Aside {
     }
 }
 
+/// The words of these stores.
+fn words_in<'a>(asides: impl Iterator<Item = &'a Aside>) -> HashSet<String> {
+    let mut words = HashSet::new();
+    for (_, text) in asides.flat_map(Aside::texts) {
+        words.extend(words_of(&text).map(str::to_owned));
+    }
+    words
+}
+
 /// What the start of a session works on (`matrix::waited`). Each part of that may fail.
 struct Shelf<'a> {
     dice: RefCell<&'a mut Dice>,
+    /// See [`World::cuts`].
+    cuts: RefCell<Option<&'a mut Dice>>,
+    /// This start is over: nothing that it does now comes into the store.
+    over: Cell<bool>,
     calm: bool,
     full: bool,
     asides: RefCell<&'a mut Vec<Aside>>,
@@ -74,6 +89,17 @@ struct Shelf<'a> {
 impl Shelf<'_> {
     fn fails(&self, one_in: usize) -> bool {
         !self.calm && self.dice.borrow_mut().one_in(one_in)
+    }
+
+    fn cut_rolls(&self, one_in: usize) -> bool {
+        let mut cuts = self.cuts.borrow_mut();
+        !self.calm && cuts.as_mut().is_some_and(|dice| dice.one_in(one_in))
+    }
+
+    /// Whether this start was cut short, here or before.
+    fn is_over(&self) -> bool {
+        self.over.set(self.over.get() || self.cut_rolls(16));
+        self.over.get()
     }
 }
 
@@ -94,7 +120,12 @@ impl Stores for Shelf<'_> {
         if self.fails(12) {
             return Look::TookTooLong;
         }
-        let aside = &self.asides.borrow()[*at];
+        let aside = &mut self.asides.borrow_mut()[*at];
+        aside.gone |= self.cut_rolls(8);
+        if aside.gone {
+            self.unreadable.borrow_mut().push(aside.name.clone());
+            return Look::Gone;
+        }
         if self.fails(12) {
             self.unreadable.borrow_mut().push(aside.name.clone());
             return Look::Unreadable;
@@ -127,7 +158,7 @@ impl Stores for Shelf<'_> {
     }
 
     async fn mark(&self, (at, _): &(usize, String)) {
-        if !self.fails(5) {
+        if !self.is_over() && !self.fails(5) {
             self.asides.borrow_mut()[*at].marked = true;
         }
     }
@@ -140,7 +171,17 @@ impl Stores for Shelf<'_> {
     }
 
     async fn write_note(&self, note: &Note) -> Result<()> {
-        if self.fails(5) {
+        // (The one before the drafts says nothing new of the older stores. That it cannot be written
+        // is up to the other dice.)
+        let (taken, rest) = {
+            let before = self.note.borrow();
+            (before.taken == note.taken, before.rest == note.rest)
+        };
+        let fails = match taken && rest {
+            true => self.cut_rolls(5),
+            false => self.fails(5),
+        };
+        if self.is_over() || fails {
             return Err(anyhow!("no"));
         }
         **self.note.borrow_mut() = note.clone();
@@ -148,11 +189,14 @@ impl Stores for Shelf<'_> {
     }
 
     async fn draft(&self, place: &Place) -> Result<String> {
+        if self.cut_rolls(8) {
+            return Err(anyhow!("no"));
+        }
         Ok(self.store.borrow().get(place).cloned().unwrap_or_default())
     }
 
     async fn list(&self, places: &[&Place]) -> Result<()> {
-        if self.full || self.fails(12) {
+        if self.is_over() || self.full || self.fails(12) {
             return Err(anyhow!("no"));
         }
         let places = places.iter().map(|place| (*place).clone());
@@ -161,7 +205,7 @@ impl Stores for Shelf<'_> {
     }
 
     async fn write_draft(&self, place: &Place, text: String) -> Result<()> {
-        if self.full || self.fails(12) {
+        if self.is_over() || self.full || self.fails(12) {
             return Err(anyhow!("no"));
         }
         assert!(self.list.borrow().contains(place), "it is not named yet");
@@ -170,7 +214,7 @@ impl Stores for Shelf<'_> {
     }
 
     fn fenced(&self) -> bool {
-        false
+        self.is_over()
     }
 }
 
@@ -178,6 +222,11 @@ impl World {
     /// Whether one in `n` times; never without [`Self::waiting`].
     pub(super) fn waiting_rolls(&mut self, n: usize) -> bool {
         self.waiting.as_mut().is_some_and(|dice| dice.one_in(n))
+    }
+
+    /// The same of [`Self::cuts`].
+    pub(super) fn cut_rolls(&mut self, n: usize) -> bool {
+        self.cuts.as_mut().is_some_and(|dice| dice.one_in(n))
     }
 
     /// The store of a session that has ended for good is set aside, and messages wait in it.
@@ -214,6 +263,7 @@ impl World {
             note: std::mem::take(&mut self.note),
             gives_drafts,
             marked: false,
+            gone: false,
         };
         let drafts: Vec<(Scope, String)> = aside.drafts().collect();
         self.steps
@@ -240,13 +290,16 @@ impl World {
         self.may_return.extend(both);
     }
 
-    /// The start of a session, before the app hears of it.
-    pub(super) fn what_waited_comes_back(&mut self, calm: bool) {
+    /// The start of a session, before the app hears of it. Whether it came to its end.
+    pub(super) fn what_waited_comes_back(&mut self, calm: bool) -> bool {
         let Some(mut dice) = self.waiting.take() else {
-            return;
+            return true;
         };
+        let gone: Vec<bool> = self.asides.iter().map(|aside| aside.gone).collect();
         let shelf = Shelf {
             dice: RefCell::new(&mut dice),
+            cuts: RefCell::new(self.cuts.as_mut()),
+            over: Cell::new(false),
             calm,
             full: self.full,
             asides: RefCell::new(&mut self.asides),
@@ -258,25 +311,54 @@ impl World {
         };
         let taken = bring_back(&shelf).now_or_never();
         let taken = taken.expect("nothing here waits");
-        let (came_back, note) = (taken.came_back, taken.note);
         let (unreadable, found) = (shelf.unreadable.take(), shelf.found.take());
+        let over = shelf.over.get();
         self.waiting = Some(dice);
-        // (None: it cannot say where.)
-        let places = came_back.clone().unwrap_or_else(|| Self::scopes().into());
-        if !places.is_empty() {
-            self.come_above_what_is_kept(&places);
-            self.events.push_back(MatrixEvent::DraftsCameBack {
-                places: came_back.clone(),
-                note,
-            });
+        let of_asides = words_in(self.asides.iter());
+        let mut said = Vec::new();
+        for CameBack { places, note } in taken.came_back {
+            // (Also what was there already as the start looked for it.)
+            let there = places.iter().flatten();
+            let there = there.filter_map(|scope| self.store.get(scope));
+            let brought = there.flat_map(|text| words_of(text));
+            let brought = brought.filter(|word| of_asides.contains(*word));
+            self.brought.extend(brought.map(str::to_owned));
+            said.push(places.clone());
+            // (None: it cannot say where.)
+            let anywhere = || Self::scopes().into();
+            if self.is_news(note) {
+                self.come_above_what_is_kept(&places.clone().unwrap_or_else(anywhere));
+            }
+            self.events
+                .push_back(MatrixEvent::DraftsCameBack { places, note });
         }
         self.come_again(&unreadable, &found);
         let left: Vec<_> = self.left_aside().map(|aside| &aside.name).collect();
         let said = format!(
-            "  drafts came back: {came_back:?}, taken {:?}, left {left:?}, the store {:?}",
+            "  drafts came back: {said:?}, taken {:?}, left {left:?}, the store {:?}",
             self.note.taken, self.store
         );
         self.steps.push(said);
+        // (What a start has taken from there before is in the store, and stays. What is not may be in
+        // the app still: that lets go of what the older store had, for all it knows.)
+        let asides = self.asides.iter().zip(gone);
+        let gone = asides.filter(|(aside, before)| aside.gone && !before);
+        let gone: Vec<&Aside> = gone.map(|(aside, _)| aside).collect();
+        if !gone.is_empty() {
+            let names: Vec<&str> = gone.iter().map(|aside| aside.name.as_str()).collect();
+            self.steps.push(format!("  gone: {names:?}"));
+            let there = self.in_the_stores();
+            let mut lost = words_in(gone.into_iter());
+            lost.retain(|word| !there.contains(word));
+            self.only_open(|word| lost.contains(word));
+        }
+        !over
+    }
+
+    /// Whether a start says by `note` what the app has not heard: else all it knows of the drafts
+    /// there holds on.
+    pub(super) fn is_news(&self, note: Option<u64>) -> bool {
+        note.is_none() || note != self.app.offline_drafts.note_heard
     }
 
     /// The notice of what waited is on the screen, some time after the app has its rooms, and no
@@ -300,14 +382,18 @@ impl World {
     }
 
     /// The stores that a start still looks into, if nothing is in its way.
+    /// (None of one that is gone.)
     pub(super) fn left_aside(&self) -> impl Iterator<Item = &Aside> {
         let taken = |by: &Note, aside: &Aside| {
             by.taken.contains(&aside.name) && !by.rest.contains_key(&aside.name)
         };
         self.asides.iter().filter(move |aside| {
             let others = self.asides.iter();
-            let mut others = others.filter(|other| !other.marked && !taken(&self.note, other));
-            !aside.marked && !taken(&self.note, aside) && !others.any(|it| taken(&it.note, aside))
+            let mut others = others.filter(|it| !it.marked && !it.gone && !taken(&self.note, it));
+            !aside.marked
+                && !aside.gone
+                && !taken(&self.note, aside)
+                && !others.any(|it| taken(&it.note, aside))
         })
     }
 
@@ -383,7 +469,11 @@ impl World {
         };
         let left = |aside: &&Aside| !aside.marked && !taken(aside);
         for aside in self.asides.iter().filter(left) {
-            for (scope, text) in self.still_to_come(aside) {
+            let still = match aside.gone {
+                true => Vec::new(),
+                false => self.still_to_come(aside),
+            };
+            for (scope, text) in still {
                 let mut here = self.texts_of(&scope);
                 here.extend(self.store.get(&scope).cloned());
                 let files = self.file.iter().chain(&self.change);

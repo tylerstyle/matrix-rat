@@ -121,6 +121,48 @@ impl World {
 
     /// Every word that was neither sent nor deleted is somewhere.
     pub(super) fn nothing_is_lost(&mut self) {
+        let there = self.everywhere();
+        let lost = self
+            .words
+            .iter()
+            .find(|(word, (_, fate))| *fate == Fate::Written && !there.contains(word.as_str()))
+            .map(|(word, _)| word.clone());
+        if let Some(word) = lost {
+            self.fail(&format!("{word} is nowhere"));
+        }
+    }
+
+    /// Of the words `which` that are neither sent nor deleted nobody can tell any more whether they
+    /// are there.
+    pub(super) fn only_open(&mut self, which: impl Fn(&str) -> bool) {
+        for (word, (_, fate)) in &mut self.words {
+            if *fate == Fate::Written && which(word) {
+                *fate = Fate::Open;
+            }
+        }
+    }
+
+    /// The words that the store has, or an older one that a start still looks into.
+    pub(super) fn in_the_stores(&self) -> HashSet<String> {
+        let aside = self.left_aside();
+        let aside = aside.flat_map(|aside| self.still_to_come(aside));
+        let texts = aside.map(|(_, text)| text);
+        let texts: Vec<String> = texts.chain(self.store.values().cloned()).collect();
+        let words = texts.iter().flat_map(|text| words_of(text));
+        words.map(str::to_owned).collect()
+    }
+
+    /// The words that are there without the app and its worker.
+    pub(super) fn on_the_disk(&self) -> HashSet<String> {
+        let files = self.file.iter().flat_map(|file| &file.drafts);
+        let words = files.flat_map(|draft| words_of(&draft.text));
+        let mut there = self.in_the_stores();
+        there.extend(words.map(str::to_owned));
+        there
+    }
+
+    /// All the words that are there.
+    pub(super) fn everywhere(&self) -> HashSet<String> {
         let app = &self.app;
         let mut places: Vec<String> = vec![
             app.composer.text().to_owned(),
@@ -147,20 +189,11 @@ impl World {
         let files = self.file.iter().chain(&self.change);
         let drafts = files.flat_map(|file| &file.drafts).chain(read);
         places.extend(drafts.chain(unmerged).map(|draft| draft.text.clone()));
-        places.extend(self.store.values().cloned());
         places.extend(self.queue.iter().filter_map(saved).map(str::to_owned));
-        let aside = self.left_aside();
-        let aside = aside.flat_map(|aside| self.still_to_come(aside));
-        places.extend(aside.map(|(_, text)| text));
-        let there: HashSet<&str> = places.iter().flat_map(|text| words_of(text)).collect();
-        let lost = self
-            .words
-            .iter()
-            .find(|(word, (_, fate))| *fate == Fate::Written && !there.contains(word.as_str()))
-            .map(|(word, _)| word.clone());
-        if let Some(word) = lost {
-            self.fail(&format!("{word} is nowhere"));
-        }
+        let words = places.iter().flat_map(|text| words_of(text));
+        let mut there = self.on_the_disk();
+        there.extend(words.map(str::to_owned));
+        there
     }
 
     /// What the user finds in each conversation at a start in which all goes well.
@@ -227,11 +260,16 @@ impl World {
         if let Some(aside) = self.left_aside().next() {
             self.fail(&format!("{} was not looked into", aside.name));
         }
-        // (A command that is written beside a draft is not kept.)
+        // (A command that is written beside a draft is not kept, nor is an `/upload` at all: one
+        // may be left of a text that was below it.)
         let again = self.found_at_a_calm_start();
         let words = |found: &[(Scope, String)]| -> Vec<Vec<String>> {
             let written = |word: &&str| self.words[*word].1 == Fate::Written;
-            let each = found.iter().map(|(_, text)| words_of(text).filter(written));
+            let is_kept = |text: &&str| crate::upload::command_argument(text).is_none();
+            let each = found
+                .iter()
+                .map(|(_, text)| Some(text.as_str()).filter(is_kept));
+            let each = each.map(|text| words_of(text.unwrap_or_default()).filter(written));
             each.map(|words| words.map(str::to_owned).collect())
                 .collect()
         };

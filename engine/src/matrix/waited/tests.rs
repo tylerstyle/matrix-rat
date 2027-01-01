@@ -263,6 +263,14 @@ async fn takes(client: &Client, folder: &Folder) -> Option<Untold> {
     take(client, &folder.paths, ME, &|| false).await.untold
 }
 
+/// Everywhere where the app is told that the store has drafts nobody knows of.
+fn places(taken: &Taken) -> Vec<Place> {
+    let each = taken.came_back.iter();
+    let each = each.flat_map(|it| it.places.clone().expect("it can say where"));
+    let places: std::collections::BTreeSet<Place> = each.collect();
+    places.into_iter().collect()
+}
+
 /// Puts `text` above the draft that is there, as a start does.
 async fn puts(store: &DynStateStore, place: &Place, text: &str) {
     let there = read_in(store, place).await.unwrap();
@@ -275,10 +283,12 @@ type Gives = fn() -> Look;
 /// The stores of a start in which something fails.
 struct Failing<'a> {
     all: OfSession<'a>,
-    /// The store cannot take the note.
-    note: bool,
-    /// Nor the draft of this room.
+    /// So many more notes the store takes: one before the drafts of an old store, and one after.
+    notes: AtomicUsize,
+    /// The draft of this room cannot be written.
     draft: Option<&'static str>,
+    /// Nor can that of this one be read.
+    unread: Option<&'static str>,
     /// What the look into the store set aside as number so and so gives.
     looks: Vec<(usize, Gives)>,
     /// After which room it was to go on, with each look.
@@ -294,8 +304,9 @@ fn failing<'a>(client: &'a Client, folder: &'a Folder) -> Failing<'a> {
             fenced: &|| false,
             began: Instant::now(),
         },
-        note: false,
+        notes: AtomicUsize::new(usize::MAX),
         draft: None,
+        unread: None,
         looks: Vec::new(),
         after: std::sync::Mutex::default(),
     }
@@ -325,13 +336,17 @@ impl Stores for Failing<'_> {
         self.all.note().await
     }
     async fn write_note(&self, note: &Note) -> Result<()> {
-        match self.note {
-            true => Err(anyhow!("the disk is full")),
-            false => self.all.write_note(note).await,
-        }
+        let left = self.notes.load(Ordering::Relaxed);
+        let left = left.checked_sub(1);
+        self.notes
+            .store(left.ok_or(anyhow!("the disk is full"))?, Ordering::Relaxed);
+        self.all.write_note(note).await
     }
     async fn draft(&self, place: &Place) -> Result<String> {
-        self.all.draft(place).await
+        match self.unread == Some(place.0.as_str()) {
+            true => Err(anyhow!("it cannot be read")),
+            false => self.all.draft(place).await,
+        }
     }
     async fn list(&self, places: &[&Place]) -> Result<()> {
         self.all.list(places).await
@@ -471,8 +486,7 @@ async fn drafts_of_a_session_that_ended_come_back_once() {
         let client = session_in(&[ROOM, OTHER]).await;
         keeps_draft(&client, OTHER, "since the login").await;
         let taken = take(&client, &folder.paths, ME, &|| false).await;
-        let mut came_back = taken.came_back.unwrap();
-        came_back.sort();
+        let came_back = places(&taken);
         let said = news(&client, taken.untold).await;
         assert_eq!(said.rooms, [(ROOM.to_owned(), 1)], "the message");
         let is = async |room, thread| draft(&client, room, thread).await;
@@ -481,8 +495,8 @@ async fn drafts_of_a_session_that_ended_come_back_once() {
             let other = is(OTHER, None).await;
             assert_eq!(other, "of an older build\n\nsince the login");
             assert_eq!(is(ROOM, Some(ROOT)).await, "begun in the thread");
-            let places = [place(OTHER, None), place(ROOM, None), in_thread.clone()];
-            assert_eq!(came_back, places);
+            let all = [place(OTHER, None), place(ROOM, None), in_thread.clone()];
+            assert_eq!(came_back, all);
             let listed = List::read(client.state_store()).await.unwrap();
             let again = list::those_of(client.state_store(), listed.places()).await;
             assert_eq!(again.unwrap().len(), 3, "they are listed here too");
@@ -519,14 +533,14 @@ async fn drafts_that_come_back_are_no_news_and_stay_with_their_account() {
     // knows nothing of it.
     for _ in 0..2 {
         let taken = take(&client, &folder.paths, ME, &|| false).await;
-        assert_eq!(taken.came_back.unwrap(), [place(ROOM, None)]);
+        assert_eq!(places(&taken), [place(ROOM, None)]);
         let said = news(&client, taken.untold).await;
         assert!(said.is_empty());
         assert_eq!(draft(&client, ROOM, None).await, "mine");
     }
     told(&client, &AtomicBool::new(false)).await;
     let taken = take(&client, &folder.paths, ME, &|| false).await;
-    assert!(taken.untold.is_none() && taken.came_back.unwrap().is_empty());
+    assert!(taken.untold.is_none() && taken.came_back.is_empty());
     assert_eq!(folder.session(1)["queue_taken"], true);
     assert_eq!(folder.session(2)["queue_taken"], false);
     assert_eq!(folder.session(2)["gives_drafts"], true);
@@ -614,7 +628,7 @@ async fn the_rooms_that_could_not_be_asked_in_time_are_asked_at_the_next_start()
         let there = draft(&client, OTHER, None).await;
         match comes_further {
             true => {
-                assert_eq!(taken.came_back.unwrap(), [place(OTHER, None)]);
+                assert_eq!(places(&taken), [place(OTHER, None)]);
                 assert_eq!(there, "of an older build");
                 assert_eq!(draft(&client, ROOM, None).await, "", "it was sent");
             }
@@ -889,36 +903,85 @@ async fn a_store_that_does_not_open_stays_and_stops_nothing() {
     assert_eq!(folder.session(3)["queue_taken"], true);
 }
 
-/// The session's store has the drafts and cannot take the note of them: the old store counts as
-/// not looked into then, for should this session end for good, nothing else knows where they
-/// are. Nor is anything said of it. The next start finds them there already.
+/// The session's store cannot take the note that the drafts are there: the old store counts as not
+/// looked into then, for should this session end for good, nothing else knows where they are. Nor
+/// is the user told of it. The next start finds them there already. If it cannot even take the one
+/// before them, it gets none.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_the_note_the_old_store_is_not_marked() {
-    let folder = Folder::new("note");
-    folder.old(1, ME).await.text(ROOM, "first").await;
-    folder.old(2, ME).await.text(ROOM, "second").await;
-    let client = session_in(&[ROOM]).await;
-    let mut stores = failing(&client, &folder);
-    stores.note = true;
-    let taken = bring_back(&stores).await;
-    assert!(taken.untold.is_none());
-    let there = [place(ROOM, None)];
-    let came_back = taken.came_back.unwrap();
-    assert_eq!(came_back, there, "the app hears of it all the same");
-    assert_eq!(folder.session(2).get("queue_taken"), None);
-    assert_eq!(folder.session(1).get("queue_taken"), None);
-    assert_eq!(
-        draft(&client, ROOM, None).await,
-        "second",
-        "the next one waits"
-    );
+    for notes in [0, 1] {
+        let folder = Folder::new(&format!("note-{notes}"));
+        folder.old(1, ME).await.text(ROOM, "first").await;
+        folder.old(2, ME).await.text(ROOM, "second").await;
+        let client = session_in(&[ROOM]).await;
+        let mut stores = failing(&client, &folder);
+        stores.notes = AtomicUsize::new(notes);
+        let taken = bring_back(&stores).await;
+        assert!(taken.untold.is_none());
+        let (there, text) = match notes {
+            0 => (vec![], ""),
+            _ => (vec![place(ROOM, None)], "second"),
+        };
+        assert_eq!(places(&taken), there, "the app hears of it all the same");
+        assert_eq!(folder.session(2).get("queue_taken"), None);
+        assert_eq!(folder.session(1).get("queue_taken"), None);
+        assert_eq!(draft(&client, ROOM, None).await, text, "the next one waits");
 
-    let taken = takes(&client, &folder).await;
-    assert_eq!(draft(&client, ROOM, None).await, "first\n\nsecond");
-    let said = news(&client, taken).await;
-    assert_eq!(said.rooms, [(ROOM.to_owned(), 2)]);
-    for n in [1, 2] {
-        assert_eq!(folder.session(n)["queue_taken"], true);
+        let taken = takes(&client, &folder).await;
+        assert_eq!(draft(&client, ROOM, None).await, "first\n\nsecond");
+        let said = news(&client, taken).await;
+        assert_eq!(said.rooms, [(ROOM.to_owned(), 2)]);
+        for n in [1, 2] {
+            assert_eq!(folder.session(n)["queue_taken"], true);
+        }
+    }
+}
+
+/// A start is cut short once it has put the draft of one room there, and not yet that of the other.
+/// Whatever becomes of the old store then, each later start says where there is something: nobody has
+/// seen it, and the app would take it for what it has put there itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn where_a_start_that_was_cut_short_has_put_drafts_is_known_to_the_next_one() {
+    let looks: [Option<Gives>; 4] = [
+        Some(|| Look::Gone),
+        Some(|| Look::Unreadable),
+        Some(|| Look::TookTooLong),
+        None,
+    ];
+    let rooms = [place(ROOM, None), place(OTHER, None)];
+    for look in looks {
+        let folder = Folder::new("cut-short");
+        let mut old = folder.old(1, ME).await;
+        old.text(ROOM, "one").await;
+        old.text(OTHER, "two").await;
+        let client = session_in(&[ROOM, OTHER]).await;
+        let mut stores = failing(&client, &folder);
+        stores.draft = Some(ROOM);
+        let taken = bring_back(&stores).await;
+        assert!(taken.untold.is_none(), "the user is not told of a part");
+        assert_eq!(draft(&client, OTHER, None).await, "two");
+        assert_eq!(draft(&client, ROOM, None).await, "");
+
+        // (Nor does it matter that it was the last that could read the store.)
+        let mut stores = failing(&client, &folder);
+        match look {
+            Some(look) => stores.looks = vec![(1, look)],
+            None => stores.unread = Some(OTHER),
+        }
+        for _ in 0..2 {
+            let came_back = bring_back(&stores).await.came_back;
+            let named = came_back.iter().filter(|it| it.note.is_some());
+            let named: Vec<&Place> = named.flat_map(|it| it.places.iter().flatten()).collect();
+            assert!(named.contains(&&rooms[1]), "{named:?}");
+        }
+        assert_eq!(draft(&client, OTHER, None).await, "two");
+
+        // The one that can read it all does the rest, and nothing comes twice.
+        let taken = takes(&client, &folder).await;
+        let said = news(&client, taken).await;
+        assert_eq!(said.rooms, [(OTHER.to_owned(), 1), (ROOM.to_owned(), 1)]);
+        assert_eq!(draft(&client, ROOM, None).await, "one");
+        assert_eq!(draft(&client, OTHER, None).await, "two");
     }
 }
 
@@ -959,7 +1022,9 @@ async fn the_older_stores_wait_for_one_that_took_too_long_and_for_no_other() {
         stores.looks = vec![(2, look)];
         let taken = bring_back(&stores).await;
         assert_eq!(draft(&client, ROOM, None).await, at_once);
-        assert_eq!(taken.came_back.unwrap().is_empty(), at_once.is_empty());
+        // (What an older build has taken from it may be here, and no note says where.)
+        let waits = taken.came_back.iter().any(|it| it.places.is_none());
+        assert_eq!(waits, at_once.is_empty());
         assert_eq!(folder.session(2).get("queue_taken"), None);
         if at_once.is_empty() {
             takes(&client, &folder).await;
@@ -968,36 +1033,132 @@ async fn the_older_stores_wait_for_one_that_took_too_long_and_for_no_other() {
     }
 }
 
-/// Each start says that once more, by the same number. It is another one whenever the store has
-/// got something, also after somebody was told, and in the store of the next session: the app may
-/// have heard of this one's before. And there is none where no note names all of it: the next start
-/// cannot say it by that.
+/// Each start says once more what an earlier one brought, by the same number, and beside it, by
+/// another one, what has come since: also after somebody was told, and in the store of the next
+/// session, where the app may have heard of this one's before. So it does where the note after the
+/// drafts is missing: the one before them names them.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_came_back_has_another_number_once_the_store_has_got_more() {
     let folder = Folder::new("number");
-    let client = session_in(&[ROOM]).await;
-    let start = || async { take(&client, &folder.paths, ME, &|| false).await.note };
+    let client = session_in(&[ROOM, OTHER]).await;
+    let said = |taken: Taken| -> Vec<(Vec<Place>, Option<u64>)> {
+        let each = taken.came_back.into_iter();
+        each.map(|it| (it.places.expect("it can say where"), it.note))
+            .collect()
+    };
+    let start = || async { said(take(&client, &folder.paths, ME, &|| false).await) };
+    let (room, other) = (place(ROOM, None), place(OTHER, None));
     folder.old(1, ME).await.text(ROOM, "one").await;
-    let first = start().await;
-    assert!(first.is_some());
-    assert_eq!(start().await, first);
+    let once = start().await;
+    let [(at, first @ Some(_))] = &once[..] else {
+        panic!("one time: {once:?}");
+    };
+    assert_eq!(*at, vec![room.clone()]);
+    assert_eq!(start().await, once);
 
-    folder.old(2, ME).await.text(ROOM, "two").await;
+    folder.old(2, ME).await.text(OTHER, "two").await;
     let mut stores = failing(&client, &folder);
-    stores.note = true;
-    assert_eq!(bring_back(&stores).await.note, None);
-    let second = start().await;
-    assert!(second.is_some());
+    stores.notes = AtomicUsize::new(1);
+    let not_noted = said(bring_back(&stores).await);
+    let [before, (at, half @ Some(_))] = &not_noted[..] else {
+        panic!("two times: {not_noted:?}");
+    };
+    assert_eq!((before, at), (&once[0], &vec![other.clone()]));
+    let twice = start().await;
+    let [before, (at, second @ Some(_))] = &twice[..] else {
+        panic!("two times: {twice:?}");
+    };
+    let both = vec![other.clone(), room];
+    assert_eq!(before, &(both.clone(), *half));
+    assert_eq!(at, &vec![other]);
+    assert_eq!(start().await, [(both, *second)]);
 
     told(&client, &AtomicBool::new(false)).await;
     folder.old(3, ME).await.text(ROOM, "three").await;
     let third = start().await;
     folder.old(4, ME).await.text(ROOM, "four").await;
     let next = session_in(&[ROOM]).await;
-    let next = take(&next, &folder.paths, ME, &|| false).await.note;
-    assert!(third.is_some() && next.is_some());
-    let all = [first, second, third, next];
+    let next = said(take(&next, &folder.paths, ME, &|| false).await);
+    let [(_, third @ Some(_))] = third[..] else {
+        panic!("one time: {third:?}");
+    };
+    let [(_, next @ Some(_))] = next[..] else {
+        panic!("one time: {next:?}");
+    };
+    let all = [*first, *half, *second, third, next];
     assert_eq!(HashSet::from(all).len(), all.len());
+}
+
+/// The rooms of an old store that no list names are asked bit by bit, a part at each start. One
+/// that finds no more drafts there has no news, also if it cannot note how far it came: what it
+/// says is what the app has heard, by the number it had, and so does the start after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_finds_nothing_in_the_rest_of_a_store_has_no_news() {
+    let folder = Folder::new("no-news");
+    folder.old(1, ME).await.text(ROOM, "one").await;
+    folder.ended(1, true);
+    let client = session_in(&[ROOM]).await;
+    let mut stores = failing(&client, &folder);
+    let first: Gives = || {
+        Look::Found(Box::new(Found {
+            texts: vec![(place(ROOM, None), "one".to_owned())],
+            asked_to: Some("!a:localhost".to_owned()),
+            ..Found::default()
+        }))
+    };
+    let nothing: Gives = || {
+        Look::Found(Box::new(Found {
+            asked_to: Some("!b:localhost".to_owned()),
+            only_drafts: true,
+            ..Found::default()
+        }))
+    };
+    let over: Gives = || Look::Found(Box::default());
+    let mut said = Vec::new();
+    for (look, cannot_note) in [
+        (first, false),
+        (nothing, true),
+        (nothing, false),
+        (over, false),
+    ] {
+        stores.looks = vec![(1, look)];
+        stores.notes = AtomicUsize::new(if cannot_note { 0 } else { usize::MAX });
+        let came_back = bring_back(&stores).await.came_back;
+        let each = came_back.into_iter().map(|it| (it.places, it.note));
+        said.push(each.collect::<Vec<_>>());
+    }
+    assert_eq!(folder.session(1)["queue_taken"], true, "all were asked");
+    assert!(matches!(&said[0][..], [(Some(_), Some(_))]), "{said:?}");
+    assert!(said.iter().all(|it| *it == said[0]), "{said:?}");
+}
+
+/// Version 1.9.7 was cut short before it could write its note, so nothing says where it has put
+/// drafts. As long as the old store cannot be looked into to the end, or what is here not be read,
+/// there may be some anywhere; then it is known where, and nothing is there twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_older_build_has_put_there_without_a_note_may_be_anywhere() {
+    for too_long in [true, false] {
+        let folder = Folder::new("no-note");
+        let mut old = folder.old(1, ME).await;
+        old.text(ROOM, "one").await;
+        old.text(OTHER, "two").await;
+        let client = session_in(&[ROOM, OTHER]).await;
+        puts(client.state_store(), &place(OTHER, None), "two").await;
+        let mut stores = failing(&client, &folder);
+        match too_long {
+            true => stores.looks = vec![(1, || Look::TookTooLong)],
+            false => stores.unread = Some(ROOM),
+        }
+        for _ in 0..2 {
+            let came_back = bring_back(&stores).await.came_back;
+            let said = came_back.iter().map(|it| (&it.places, it.note));
+            assert_eq!(said.collect::<Vec<_>>(), [(&None, None)]);
+        }
+        let taken = take(&client, &folder.paths, ME, &|| false).await;
+        assert_eq!(places(&taken), [place(OTHER, None), place(ROOM, None)]);
+        assert_eq!(draft(&client, ROOM, None).await, "one");
+        assert_eq!(draft(&client, OTHER, None).await, "two");
+    }
 }
 
 /// The app is told where there are drafts it knows nothing of, as long as nobody was told what
@@ -1007,23 +1168,26 @@ async fn the_app_hears_where_drafts_came_back() {
     let folder = Folder::new("came");
     let client = session_in(&[ROOM, OTHER]).await;
     keeps_draft(&client, OTHER, "nothing waited here").await;
-    let start = || async { take(&client, &folder.paths, ME, &|| false).await.came_back };
-    assert_eq!(start().await.unwrap(), [], "there are none");
+    let start = || async { take(&client, &folder.paths, ME, &|| false).await };
+    assert_eq!(places(&start().await), [], "there are none");
     folder.old(1, ME).await.text(ROOM, "hello").await;
     let there = [place(ROOM, None)];
-    assert_eq!(start().await.unwrap(), there);
-    assert_eq!(start().await.unwrap(), there);
+    assert_eq!(places(&start().await), there);
+    assert_eq!(places(&start().await), there);
     let store = client.state_store();
     let note = store.get_custom_value(NOTE).await.unwrap().unwrap();
     store
         .set_custom_value(NOTE, b"no note".to_vec())
         .await
         .unwrap();
-    assert!(start().await.is_none());
+    let [anywhere] = &start().await.came_back[..] else {
+        panic!("it says so once");
+    };
+    assert!(anywhere.places.is_none() && anywhere.note.is_none());
     store.set_custom_value(NOTE, note).await.unwrap();
-    assert_eq!(start().await.unwrap(), there);
+    assert_eq!(places(&start().await), there);
     told(&client, &AtomicBool::new(false)).await;
-    assert_eq!(start().await.unwrap(), []);
+    assert_eq!(places(&start().await), []);
 }
 
 /// Before a logout deletes a store it is looked at. That it cannot be read is not the same
@@ -1411,6 +1575,37 @@ async fn a_draft_that_is_gone_leaves_the_whole_note() {
     assert!(note.untold.unwrap().drafts == note.places);
 }
 
+/// As many places as a note can name are in there, and their drafts were sent or deleted since. A
+/// start is cut short once it has put another one there, and the old store is gone: the note names
+/// that one all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_note_has_room_for_what_a_start_is_about_to_write() {
+    let folder = Folder::new("full-note");
+    let client = session_in(&[ROOM]).await;
+    let gone = (0..MAX_NOTED).map(|n| place(&format!("!room{n}:localhost"), None));
+    let gone: Vec<Place> = gone.collect();
+    let note = Note {
+        places: gone.clone(),
+        untold: Some(Untold {
+            drafts: gone,
+            ..Untold::default()
+        }),
+        ..Note::default()
+    };
+    write_note(client.state_store(), &note).await.unwrap();
+    folder.old(1, ME).await.text(ROOM, "one").await;
+    let mut stores = failing(&client, &folder);
+    stores.notes = AtomicUsize::new(1);
+    bring_back(&stores).await;
+    assert_eq!(draft(&client, ROOM, None).await, "one");
+
+    let mut stores = failing(&client, &folder);
+    stores.looks = vec![(1, || Look::Gone)];
+    let came_back = bring_back(&stores).await.came_back;
+    let mut named = came_back.iter().flat_map(|it| it.places.iter().flatten());
+    assert!(named.any(|it| *it == place(ROOM, None)));
+}
+
 /// The longest note there can be is one that is read again: ids are 255 bytes at most, each of
 /// which may be one that JSON writes as six.
 #[tokio::test(flavor = "multi_thread")]
@@ -1544,7 +1739,7 @@ async fn wherever_a_start_ends_the_next_one_leaves_the_same() {
         let all = asked.load(Ordering::SeqCst) <= writes;
         // (Another page has the session: that one says it.)
         assert_eq!(taken.untold.is_some(), all, "after {writes}");
-        let came_back = taken.came_back.unwrap();
+        let came_back = places(&taken);
         // (The first write is the list.)
         let drafts = writes.saturating_sub(1).min(3);
         assert_eq!(came_back.len(), drafts, "after {writes}");
