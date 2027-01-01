@@ -598,6 +598,7 @@ impl World {
         self.nothing_is_lost();
         self.unseen_is_known();
         self.stored_is_stored();
+        self.who_is_asked_answers();
     }
 
     fn tell_all(&mut self) {

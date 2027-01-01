@@ -102,6 +102,7 @@ fn focused(shell: &Rc<Shell>, _: &Event) {
     if !shell.stopped() && !shell.field().is_desktop() {
         shell.field().set_overlay_focused(true);
         shell.run(Work::Input(InputEvent::Shell(ShellCommand::FocusText)));
+        shell.recheck_viewport_after_focus();
     }
 }
 

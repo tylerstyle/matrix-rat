@@ -185,11 +185,6 @@ impl Shell {
         let jumbo = jumbo_dom::JumboLayer::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let pictures =
             pictures_dom::PictureLayer::new().map_err(|kind| failed(kind, worker.as_ref()))?;
-        let mut initial_hw = field::HardwareKeyboard::default();
-        if let Some(viewport) = dom::window().and_then(|w| w.visual_viewport()) {
-            let m = dom::visual_viewport_metrics(&viewport);
-            initial_hw.observe_viewport(m.width, m.height, m.scale);
-        }
         let initial_room_id = app.open_room_id().map(str::to_owned);
         // The page plays voice and audio messages itself, the kinds its element says.
         let audio = audio_dom::AudioOut::new();
@@ -237,7 +232,7 @@ impl Shell {
             armed: Cell::new(None),
             keybar_mode,
             pointer_modality: Cell::new(modality),
-            hardware_keyboard: Cell::new(initial_hw),
+            hardware_keyboard: Cell::default(),
             demo,
             closed: Cell::new(false),
             draft_refused: Rc::default(),

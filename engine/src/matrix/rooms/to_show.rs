@@ -14,11 +14,11 @@ use matrix_sdk_ui::timeline::TimelineItem;
 use tokio::sync::watch;
 
 use super::{as_written, refused};
-use crate::matrix::held_up::RefusedChange;
+use crate::matrix::held_up::Refused;
 use crate::matrix::safety::IgnoredSet;
 
 /// `queue_waits`: the user is told that nothing goes out of the room's send queue now.
-/// `refused_changes`: those in it that the server refused.
+/// `refused`: what in it the server refused.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_messages(
     room: &Room,
@@ -33,7 +33,8 @@ pub(super) async fn prepare_messages(
     reuse: &mut crate::matrix::convert::Reuse,
     requests: &mut crate::matrix::asked::Requests,
     queue_waits: bool,
-    refused_changes: &[RefusedChange],
+    refused: &[Refused],
+    deletions: &mut refused::Deletions,
 ) -> Vec<crate::model::Message> {
     // The set is taken out of the channel first: holding the borrow over a conversion of
     // the whole room would hold the channel's lock, and a change of the list would wait.
@@ -41,8 +42,8 @@ pub(super) async fn prepare_messages(
     let mut messages = reuse.convert(items, own, &ignored);
     crate::matrix::bridge::clear_known_bridge_shields(room, &mut messages, items, bridge, bridges)
         .await;
-    refused::mark(&mut messages, refused_changes, own, &ignored);
-    mark_held(&mut messages, queue_waits);
+    refused::mark(&mut messages, refused, deletions, own, &ignored);
+    mark_held(&mut messages, queue_waits, deletions);
     let own_name = crate::matrix::people::room_own_display_name(room, own_room_names).await;
     crate::matrix::convert::apply_own_display_name(&mut messages, own_name.as_deref());
     readers
@@ -65,13 +66,21 @@ pub(super) async fn prepare_messages(
 /// Done on the whole list after [`Reuse`](crate::matrix::convert::Reuse): whether a message is held
 /// depends on other items, and a message `Reuse` hands back unchanged must still follow them.
 ///
-/// The same goes for our changes to messages. One that is only on its way is not said to wait.
-pub(super) fn mark_held(messages: &mut [crate::model::Message], queue_waits: bool) {
+/// The same goes for our changes to messages. One that is only on its way is not said to wait, unless it
+/// is one of the `deletions` that were refused.
+pub(super) fn mark_held(
+    messages: &mut [crate::model::Message],
+    queue_waits: bool,
+    deletions: &refused::Deletions,
+) {
     let waits = queue_waits || messages.iter().any(crate::model::Message::failed_any);
     for message in messages {
         message.held = waits && message.own && message.state == crate::model::SendState::Sending;
         if !waits {
-            message.waits = crate::model::ChangesWaiting::default();
+            message.waits = crate::model::ChangesWaiting {
+                deletion: deletions.has(message),
+                ..Default::default()
+            };
         }
     }
 }

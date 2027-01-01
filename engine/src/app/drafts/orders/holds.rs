@@ -5,6 +5,16 @@ use std::collections::HashSet;
 
 use super::{End, Fate, World, listing, saved, words_of};
 use crate::app::drafts::{PendingDraftsLoad, Scope};
+use crate::matrix::{MatrixCmd, MatrixEvent};
+
+/// The number of a draft that is to be stored.
+fn number(command: &MatrixCmd) -> Option<u64> {
+    match command {
+        MatrixCmd::InThread { command, .. } => number(command),
+        MatrixCmd::SaveDraft { save, .. } => Some(*save),
+        _ => None,
+    }
+}
 
 impl World {
     /// Where the app says that all is stored, a start from nothing but the store and the file
@@ -29,6 +39,26 @@ impl World {
             words.find(|(word, (_, fate))| *fate == Fate::Written && !there.contains(&***word));
         if let Some((word, _)) = only_here {
             self.fail(&format!("{word} is said to be stored, and is not"));
+        }
+    }
+
+    /// The app waits for no answer that nobody gives: for each one a draft is still with the worker, or
+    /// what that says of it is on its way.
+    pub(super) fn who_is_asked_answers(&self) {
+        if !self.up || !self.session || !self.app.worker_live() {
+            return;
+        }
+        let asked = self.queue.iter().filter_map(number);
+        let said = self.events.iter().filter_map(|event| match event {
+            MatrixEvent::DraftSaved { save, .. } | MatrixEvent::DraftNotSaved { save, .. } => {
+                Some(*save)
+            }
+            _ => None,
+        });
+        let comes: HashSet<u64> = asked.chain(said).collect();
+        let waits = self.app.offline_drafts.unanswered();
+        if let Some(save) = waits.into_iter().find(|save| !comes.contains(save)) {
+            self.fail(&format!("the app waits for an answer to {save} for ever"));
         }
     }
 

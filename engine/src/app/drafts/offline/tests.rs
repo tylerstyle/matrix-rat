@@ -433,6 +433,12 @@ fn old_session_drafts_stay_out_of_plaintext_quit_file_but_recent_and_offline_per
     ]));
     app1.composer.set_text("old saved draft");
     app1.save_draft();
+    let save = app1.hand_over_for_test("!old:x", None);
+    app1.on_matrix(MatrixEvent::DraftSaved {
+        room_id: "!old:x".to_owned(),
+        thread: None,
+        save,
+    });
     app1.age_sent_draft_for_test("!old:x", Duration::from_secs(60));
     app1.show_room(1);
     app1.composer.set_text("just saved draft");

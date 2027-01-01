@@ -5,6 +5,7 @@ use super::{
     big, commands, connected, file_sends, key, remote, small, timeline, toast, type_text, update,
 };
 use crate::action::Action;
+use crate::app::App;
 use crate::input::KeyCode;
 use crate::matrix::{BigUploadState, MatrixCmd, MatrixEvent};
 
@@ -16,6 +17,16 @@ fn draft_saves(sent: &[MatrixCmd]) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// The store has the draft of the open room as it was last handed over.
+fn taken(app: &mut App) {
+    let save = app.hand_over_for_test("!a", None);
+    app.on_matrix(MatrixEvent::DraftSaved {
+        room_id: "!a".to_owned(),
+        thread: None,
+        save,
+    });
 }
 
 /// A big file's caption is stored as the draft when it is sent, and stays so
@@ -201,6 +212,7 @@ fn what_is_written_beside_a_big_uploads_caption_is_stored_below_it() {
     type_text(&mut app, "A");
     key(&mut app, KeyCode::Enter);
     assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A"]);
+    taken(&mut app);
     type_text(&mut app, "B");
     app.save_idle_draft(std::time::Duration::ZERO);
     assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A\n\nB"]);
@@ -232,6 +244,7 @@ fn what_is_written_beside_a_waiting_files_caption_is_stored_below_it() {
     type_text(&mut app, "A");
     key(&mut app, KeyCode::Enter);
     assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A"]);
+    taken(&mut app);
     type_text(&mut app, "btw");
     app.save_idle_draft(std::time::Duration::ZERO);
     assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A\n\nbtw"]);

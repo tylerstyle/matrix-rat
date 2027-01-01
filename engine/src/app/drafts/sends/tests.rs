@@ -4,7 +4,7 @@ use crate::action::Action;
 use crate::app::App;
 use crate::app::drafts::tests::{
     all_taken, connected, key, listed_room, logged_in_to_a_and_b, nothing_is_written, queued,
-    refused, saves, stored, type_text,
+    refused, saves, stored, taken, type_text,
 };
 use crate::input::KeyCode;
 use crate::matrix::MatrixEvent;
@@ -88,6 +88,7 @@ fn a_sent_message_stays_the_stored_draft_until_the_queue_holds_it() {
     let (mut app, mut commands) = connected();
     type_text(&mut app, "abc");
     app.on_event(key(KeyCode::Enter));
+    taken(&mut app, "!a");
     type_text(&mut app, "next");
     app.save_idle_draft(Duration::ZERO);
     queued(&mut app);

@@ -1,5 +1,5 @@
 //! What is being written in the composer, kept in the page's memory (`written`) for the
-//! stopped page: a draft is stored only after a pause in typing, so a page that stops (a
+//! stopped page: a draft is stored only a moment after it was typed, so a page that stops (a
 //! panic, another tab taking over) may hold text the store has not got. The stopped page
 //! does not show that text: a "Copy unsent draft" button puts it on the clipboard, and
 //! says "Copied"; only where the browser refuses the copy is it shown, selected, for the

@@ -6,6 +6,7 @@ import { demoUrl, fits, GRID, Page, sizeNote } from "./driver/page.mjs";
 import { WINDOW_READ } from "./driver/login.mjs";
 import { ask, needRoom } from "./driver/server.mjs";
 import { need, throwaway } from "./driver/accounts.mjs";
+import { enterOnATurnedPhone, keyboardOfATurnedIphone } from "./turned-phone.mjs";
 
 // --- "Enter on phones", and typing on a phone of a OnePlus's size --------------------
 
@@ -810,6 +811,8 @@ export async function kb() {
     toastBack && backField.ta?.enterHint === "enter" && backPrevented === false,
     `hint=${backField.ta?.enterHint}, beforeinput=${backPrevented}`);
   await kb.close();
+  await enterOnATurnedPhone();
+  await keyboardOfATurnedIphone();
 
   // ↵ (Enter) on the key bar, between Alt and ←. With the keyboard
   // closed, the bar's ↓ reaches a Settings entry and ↵ changes it as Enter does, and the

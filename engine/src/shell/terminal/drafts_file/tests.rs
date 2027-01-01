@@ -821,6 +821,12 @@ async fn a_quit_with_nothing_to_write_removes_the_drafts_file_it_has_read_and_no
         });
         app.composer.set_text("a newer one");
         app.perform(Action::OpenRoom(1));
+        let save = app.hand_over_for_test("!a:x", None);
+        app.on_matrix(MatrixEvent::DraftSaved {
+            room_id: "!a:x".to_owned(),
+            thread: None,
+            save,
+        });
         app.age_sent_draft_for_test("!a:x", Duration::from_secs(60));
         app.on_worker_crashed(false);
 

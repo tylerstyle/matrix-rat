@@ -13,10 +13,11 @@ use matrix_sdk::Client;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{EventId, OwnedRoomId, RoomId};
 
-use self::refused::Refused;
 #[cfg(test)]
 pub(super) use self::refused::UnsentEdit;
-pub(super) use self::refused::{Kind, RefusedChange, RefusedChanges, RefusedHere, change_in};
+pub(super) use self::refused::{
+    AllRefused, Kind, Refused, RefusedChange, RefusedHere, RefusedMessage, change_in,
+};
 use super::outbox::{Outbox, Why, WhyNow};
 use super::{MatrixEvent, MatrixEventTx};
 use crate::model::ItemRef;
@@ -75,13 +76,13 @@ impl std::fmt::Debug for NotSent {
     }
 }
 
-/// Tells the app of each room why nothing goes out of it, and the `chats` which changes were refused there,
-/// for as long as it is let.
+/// Tells the app of each room why nothing goes out of it, and the `chats` what was refused there, for as
+/// long as it is let.
 pub(super) async fn tells(
     client: Client,
     outbox: Outbox,
     events: MatrixEventTx,
-    chats: RefusedChanges,
+    chats: AllRefused,
 ) {
     let mut reasons = outbox.all_reasons();
     let mut told: BTreeMap<OwnedRoomId, (WhyNow, HeldUp)> = BTreeMap::new();
@@ -123,11 +124,7 @@ pub(super) async fn tells(
             };
             // (If the store could not be read, what the chats know stays until it can.)
             if let Some(refused) = refused {
-                let changes = refused.into_iter().filter_map(|one| match one {
-                    Refused::Change(change) => Some(change),
-                    Refused::Message { .. } => None,
-                });
-                chats.tell(&room, changes.collect());
+                chats.tell(&room, refused);
             }
             if before.is_none_or(|(_, was)| *was != held_up) {
                 tell(&room, Some(held_up.clone()));
@@ -145,7 +142,7 @@ pub(super) async fn tells(
 /// The first of what was `refused` in `room`: nothing goes out before the user has decided about it.
 async fn place_of(client: &Client, room: &RoomId, refused: &[Refused]) -> Option<NotSent> {
     Some(match refused.first()? {
-        Refused::Message { number, thread } => NotSent {
+        Refused::Message(RefusedMessage { number, thread, .. }) => NotSent {
             thread: thread.as_ref().map(ToString::to_string),
             item: ItemRef::Transaction(number.to_string()),
         },
@@ -166,6 +163,8 @@ async fn thread_of(client: &Client, room: &RoomId, event: &EventId) -> Option<St
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt;
+    use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
     use matrix_sdk::ruma::events::room::message::{ReplacementMetadata, RoomMessageEventContent};
     use matrix_sdk_base::store::{QueueWedgeError, SerializableEventContent};
 
@@ -174,6 +173,18 @@ mod tests {
     use crate::matrix::outbox::{ByHand, Input};
 
     const ROOM: &str = "!room:localhost";
+
+    /// Puts `content` into the queue of `room`, as something that the server refused.
+    async fn has_refused(client: &Client, room: &RoomId, content: AnyMessageLikeEventContent) {
+        let content = SerializableEventContent::new(&content).unwrap();
+        let store = client.state_store();
+        let now = matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now();
+        let writes = store.save_send_queue_request(room, "1".into(), now, content.into(), 0);
+        writes.await.unwrap();
+        let wrong = QueueWedgeError::GenericApiError { msg: String::new() };
+        let marks = store.update_send_queue_request_status(room, "1".into(), Some(wrong));
+        marks.await.unwrap();
+    }
 
     /// The store did not say it at first, as if it could not be read. Nothing else happens in the room
     /// that would have anybody look again.
@@ -195,14 +206,7 @@ mod tests {
         assert_eq!(next().await, Some(HeldUp::NotSent(None)));
 
         let words = RoomMessageEventContent::text_plain("hello");
-        let words = SerializableEventContent::new(&words.into()).unwrap();
-        let store = client.state_store();
-        let now = matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now();
-        let writes = store.save_send_queue_request(&room, "1".into(), now, words.into(), 0);
-        writes.await.unwrap();
-        let wrong = QueueWedgeError::GenericApiError { msg: String::new() };
-        let marks = store.update_send_queue_request_status(&room, "1".into(), Some(wrong));
-        marks.await.unwrap();
+        has_refused(&client, &room, words.into()).await;
         let there = NotSent {
             thread: None,
             item: ItemRef::Transaction("1".to_owned()),
@@ -212,8 +216,8 @@ mod tests {
         telling.abort();
     }
 
-    /// Something has happened in the room, and just then the store cannot be read: what the chats show of
-    /// the changes that were refused stays.
+    /// Something has happened in the room, and just then the store cannot be read: what the chats show as
+    /// refused stays.
     #[tokio::test]
     async fn no_mark_goes_as_the_store_cannot_be_read() {
         let folder = crate::matrix::test_folder("no-store");
@@ -223,21 +227,13 @@ mod tests {
         let content = RoomMessageEventContent::text_plain("better");
         let of = matrix_sdk::ruma::owned_event_id!("$e:localhost");
         let edit = ReplacementMetadata::new(of, None);
-        let content = SerializableEventContent::new(&content.make_replacement(edit).into());
-        let store = client.state_store();
-        let now = matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now();
-        let content = content.unwrap().into();
-        let writes = store.save_send_queue_request(&room, "1".into(), now, content, 0);
-        writes.await.unwrap();
-        let wrong = QueueWedgeError::GenericApiError { msg: String::new() };
-        let marks = store.update_send_queue_request_status(&room, "1".into(), Some(wrong));
-        marks.await.unwrap();
+        has_refused(&client, &room, content.make_replacement(edit).into()).await;
 
         let session = ByHand::quick();
         session.comes_back();
         session.hears(Input::Refused(room.clone()));
         let (tells, mut told) = matrix_event_channel();
-        let chats = RefusedChanges::default();
+        let chats = AllRefused::default();
         let telling = super::tells(client.clone(), session.outbox(), tells, chats.clone());
         let telling = rt::spawn(telling);
         let mut next = async || match rt::timeout(Duration::from_secs(15), told.recv()).await {
@@ -246,14 +242,42 @@ mod tests {
         };
         assert!(matches!(next().await, Some(HeldUp::NotSent(Some(_)))));
         let mut here = chats.in_room(&room);
-        assert_eq!(here.now().len(), 1);
+        assert_eq!(here.now(&client).await.len(), 1);
 
-        store.close().await.unwrap();
+        client.state_store().close().await.unwrap();
         session.hears(Input::Changed(room.clone()));
         assert_eq!(next().await, Some(HeldUp::NotSent(None)));
-        assert_eq!(here.now().len(), 1);
+        assert_eq!(here.now(&client).await.len(), 1);
         telling.abort();
         drop(client);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The user tried it again, and it was refused again with the same words before anybody here looked. A
+    /// chat may have looked in between.
+    #[tokio::test]
+    async fn what_was_tried_again_and_refused_again_in_one_go_is_told_to_the_chats_again() {
+        let nowhere = Client::builder().homeserver_url("http://127.0.0.1:1");
+        let client = nowhere.build().await.unwrap();
+        let room: OwnedRoomId = ROOM.try_into().unwrap();
+        let words = RoomMessageEventContent::text_plain("hello");
+        has_refused(&client, &room, words.into()).await;
+        let session = ByHand::quick();
+        session.comes_back();
+        session.hears(Input::Refused(room.clone()));
+        let (tells, _told) = matrix_event_channel();
+        let chats = AllRefused::default();
+        let mut here = chats.in_room(&room);
+        let telling = super::tells(client.clone(), session.outbox(), tells, chats.clone());
+        let telling = rt::spawn(telling);
+        for _ in 0..3 {
+            let news = rt::timeout(Duration::from_secs(15), here.changed()).await;
+            news.expect("the chats are told");
+            assert!(here.changed().now_or_never().is_none());
+            // (Nobody else runs until the next wait.)
+            session.hears(Input::TryAgain(room.clone()));
+            session.hears(Input::Refused(room.clone()));
+        }
+        telling.abort();
     }
 }

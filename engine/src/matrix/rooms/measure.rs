@@ -462,6 +462,7 @@ impl Forward {
             &mut self.requests,
             false,
             &[],
+            &mut Default::default(),
         )
         .await
     }

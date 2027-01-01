@@ -301,7 +301,7 @@ impl App {
     }
 
     /// What is in the composer now: for the browser's stopped page, which offers to copy
-    /// it (a draft is stored only after a pause in typing). A message begun in the "New chat"
+    /// it (a draft is stored only a moment after it was typed). A message begun in the "New chat"
     /// window goes before it: that one is stored nowhere, and the draft behind the window is.
     pub fn composer_text(&self) -> &str {
         match &self.modal {

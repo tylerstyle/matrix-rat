@@ -317,8 +317,8 @@ pub struct Timelines {
     noted_watches: rt::JoinHandle<()>,
     /// Tells the app why nothing goes out of a room. `None` while nobody turns the send queues.
     held_up: Option<rt::JoinHandle<()>>,
-    /// The changes of messages that the server refused, as far as [`Self::held_up`] knows them.
-    refused: super::held_up::RefusedChanges,
+    /// What the server refused, as far as [`Self::held_up`] knows it.
+    refused: super::held_up::AllRefused,
     /// How far the user has read, for what is announced late.
     read_here: super::notify::ReadHere,
     /// Whoever turns the send queues.

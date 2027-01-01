@@ -201,6 +201,19 @@ While the page is zoomed by pinching, the pin is dropped and the page keeps its 
 closes the keyboard without a last event; so the pin is also checked on every beat (250 ms), and 150 and
 400 ms after the field loses the focus.
 
+**Whether the phone's keyboard is open** is judged in one place, from the same sizes
+(`KeyboardTracker` in `web/src/viewport.rs`). No browser says it, and an iPhone's keyboard sends its
+letters as a real one does. So Enter in the message box goes by it too: a new line while the phone's
+keyboard is open, also while the phone is turned.
+
+An iPhone that was turned with its keyboard open says too little from then on: only the strip that lies
+beside a real keyboard is taken off the height, and the rest of the keyboard covers the page, until the
+page is loaded anew (seen with iOS 27.4, in the app on the home screen). `web/src/viewport/after_turn.rs`
+knows that from the moment of the turn. While a text field has the focus and anything is missing of the
+height, the keyboard counts as open, and the page gets the height that the keyboard left when it was last
+told right. Where that was never seen, the page keeps the height it is told and its lower edge lies
+behind the keyboard. A key that only a real keyboard has (an arrow, Escape, Ctrl or Cmd) ends it.
+
 **The scroll position is fitted again on every change of height,** in both apps: the selected message
 stays in view, or the newest one at the bottom when it was followed.
 

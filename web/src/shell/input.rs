@@ -11,6 +11,9 @@ use crate::{bitmaps, dom, field_dom};
 use matrix_rat_engine::engine::{App, InputEvent, KeyEvent, LineKind, TextKind, Touched};
 use std::rc::Rc;
 
+/// The rows of the grid that the message box takes at the least, its frame with them.
+const MESSAGE_BOX_ROWS: f64 = 3.0;
+
 impl Shell {
     pub(crate) fn field(&self) -> &field_dom::TextField {
         &self.field
@@ -229,6 +232,11 @@ impl Shell {
                 f64::from(w) * cw,
                 f64::from(h) * ch,
             ),
+            // For a moment of a turn the page can be too low for the message box. The field of a
+            // phone keeps its size then, as it has the focus and the keyboard is there for it.
+            _ if !desktop && tr.height() < MESSAGE_BOX_ROWS * ch && self.field.is_dom_focused() => {
+                return;
+            }
             _ => (
                 origin_x,
                 (tr.bottom() - br.top() - 1.0).max(origin_y),
@@ -274,6 +282,17 @@ impl Shell {
         self.field.cancel_composition_state();
     }
 
+    /// Whether a real keyboard is there, by the keys seen so far and by what the page knows of
+    /// the phone's own keyboard now. Without a visual viewport nothing is known of that, and it
+    /// counts as closed.
+    fn hardware_keyboard(&self) -> field::HardwareKeyboard {
+        let mut keyboard = self.hardware_keyboard.get();
+        if let Some(watch) = &self.viewport_watch {
+            keyboard.follow(watch.keyboard());
+        }
+        keyboard
+    }
+
     /// Routes a `keydown` inside `#field-text`, `#field-line`, or `#field-secret` using the active text
     /// kind, composition state, post-`compositionend` Enter guard, key-bar latch, effective
     /// pointer modality, and hardware-keyboard tracker. Returns `(action, had_bar_modifier)`.
@@ -292,7 +311,7 @@ impl Shell {
             self.app.try_borrow().map_or((false, false), |app| {
                 (app.completion_open(), app.phone_enter_sends())
             });
-        let mut hw = self.hardware_keyboard.get();
+        let mut hw = self.hardware_keyboard();
         let action = field::route_field_key_guarded(
             down,
             &mut latch,
@@ -332,7 +351,7 @@ impl Shell {
             });
         let phone = field::PhoneKeyboard {
             coarse_pointer: self.pointer_modality.get().effective_touch(),
-            hardware_active: self.hardware_keyboard.get().is_active(),
+            hardware_active: self.hardware_keyboard().is_active(),
             enter_sends: phone_enter_sends,
         };
         let action = field::beforeinput_action_for(

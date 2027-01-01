@@ -16,14 +16,6 @@ impl Stage {
         }
     }
 
-    pub(super) async fn until_in(
-        &mut self,
-        generation: u64,
-        ready: impl Fn(&[Message]) -> bool,
-    ) -> Vec<Message> {
-        timeline_where(&mut self.events, ROOM, generation, ready).await
-    }
-
     /// The thread below bob's message, in place of the room.
     pub(super) async fn opens_the_thread(&mut self) {
         self.handle(MatrixCmd::OpenThread {

@@ -1,16 +1,17 @@
 use std::time::Duration;
 
-use super::IDLE;
 use crate::action::{Action, Pane};
 use crate::app::attach::Scope;
+use crate::app::drafts::IDLE;
 use crate::app::drafts::tests::{
-    all_taken, connected, forgotten, key, listed, queued, refused, saves, stored, type_text,
+    all_taken, connected, forgotten, key, listed, queued, refused, saves, stored, taken, type_text,
 };
 use crate::app::{App, ComposeMode};
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::{MatrixEvent, MatrixHandle};
 use crate::model::{ItemRef, Message};
 use crate::time::Instant;
+use crate::time::given::GivenClock;
 
 #[test]
 fn a_room_that_leaves_the_list_takes_its_drafts_along() {
@@ -95,6 +96,7 @@ fn a_pause_in_typing_saves_the_draft_once() {
     app.on_tick();
     assert_eq!(saves(&mut commands), Vec::<String>::new());
 
+    taken(&mut app, "!a");
     type_text(&mut app, "d");
     app.save_idle_draft(Duration::ZERO);
     assert_eq!(saves(&mut commands), ["!a=abcd"]);
@@ -105,11 +107,12 @@ fn a_pause_in_typing_saves_the_draft_once() {
 /// three seconds.
 #[test]
 fn a_second_without_typing_stores_the_draft() {
+    let clock = GivenClock::start();
     let (mut app, mut commands) = connected();
     type_text(&mut app, "abc");
     app.on_tick();
     assert_eq!(saves(&mut commands), Vec::<String>::new());
-    app.drafts.changed = Some(Instant::now() - Duration::from_millis(1500));
+    clock.pass(Duration::from_millis(1500));
     app.on_tick();
     assert_eq!(saves(&mut commands), ["!a=abc"]);
 }
@@ -380,6 +383,7 @@ fn a_draft_the_store_keeps_refusing_is_tried_less_and_less_often() {
         app.save_idle_draft(IDLE);
         assert_eq!(saves(&mut commands), ["!a=abc"], "{refusal}");
     }
+    refused(&mut app, "!a");
     type_text(&mut app, "d");
     app.save_idle_draft(Duration::ZERO);
     assert_eq!(saves(&mut commands), ["!a=abcd"]);
