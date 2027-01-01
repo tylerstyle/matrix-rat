@@ -274,12 +274,16 @@ impl App {
         }
     }
 
-    /// The browser has lost its network: the bar says so at once. What the server answered before
-    /// that says nothing of it any more.
-    pub fn network_gone(&mut self) {
+    /// What the server answered the sync that failed says nothing of it any more.
+    pub(super) fn sync_answer_is_old(&mut self) {
         if let Some(trouble) = &mut self.sync_trouble {
             trouble.answered = false;
         }
+    }
+
+    /// The browser has lost its network: the bar says so at once.
+    pub fn network_gone(&mut self) {
+        self.sync_answer_is_old();
         if !self.logged_out {
             self.send_matrix(MatrixCmd::NetworkGone);
         }

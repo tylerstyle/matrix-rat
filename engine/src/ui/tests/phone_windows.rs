@@ -776,6 +776,22 @@ fn a_phone_says_why_something_failed_however_narrow_it_is() {
             "Could not ignore user: it took too long",
             "It took too long",
         ),
+        // Wide letters take two columns each, and some are read from the right.
+        (
+            41,
+            "Could not ban 漢字漢字漢字漢字: it took too long",
+            "Could not ban 漢…: it took too long",
+        ),
+        (
+            41,
+            "Could not join: 招待された人だけが入れる部屋なので入れません",
+            "招待された人だけが入れる部屋なので…",
+        ),
+        (
+            41,
+            "Could not join: ההזמנה כבר לא תקפה, בקשו הזמנה חדשה מהמארח",
+            "ההזמנה כבר לא תקפה, בקשו הזמנה חדש…",
+        ),
         // What is no failure, or has no reason, is cut at its end as ever.
         (
             41,
@@ -786,6 +802,14 @@ fn a_phone_says_why_something_failed_however_narrow_it_is() {
             41,
             "Could not find the message that this one answers to",
             "Could not find the message that th…",
+        ),
+        // (A reason that shows nothing is none.)
+        (20, "Could not send that: ", "Could not sen…"),
+        (20, "Could not send that: \u{200b} ", "Could not sen…"),
+        (
+            41,
+            "Could not archive the room for everybody: ",
+            "Could not archive the room for eve…",
         ),
     ] {
         let mut app = App::demo();
@@ -799,4 +823,21 @@ fn a_phone_says_why_something_failed_however_narrow_it_is() {
         assert_eq!(whole.is_some(), text != expected, "{columns}, {text:?}");
         assert_eq!(app.toast_truncated, text != expected);
     }
+}
+
+/// This comes by itself, without a tap on anything: what was not done has to be there.
+#[test]
+fn a_phone_says_that_a_draft_was_not_stored() {
+    let mut app = App::demo();
+    app.set_platform(crate::platform::Platform::Browser);
+    app.set_key_bar(true);
+    let save = app.hand_over_for_test("!a", None);
+    app.on_matrix(crate::matrix::MatrixEvent::DraftNotSaved {
+        room_id: "!a".to_owned(),
+        thread: None,
+        save,
+    });
+    let shown = render(&mut app, 41, 23);
+    let expected = "Could not store a draft; it is kep…";
+    assert!(shown.contains(expected), "{shown}");
 }

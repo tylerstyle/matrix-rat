@@ -13,7 +13,7 @@ use super::toast::{OPEN_PILL, Toast, draw_toast, has_toast_room, toast_alone, wr
 use super::update::{Update, update};
 use crate::app::App;
 use crate::matrix::SyncStatus;
-use crate::text::{truncate, width};
+use crate::text::{is_blank, truncate, width};
 use crate::theme::Role;
 use crate::ui::hit::HitId;
 
@@ -212,14 +212,15 @@ fn draw_phone(frame: &mut Frame, app: &mut App, area: Rect) {
 
 /// `text` on the `room` columns of a phone's row. That something came to nothing its user sees, and
 /// wants to know why: where not all of a failure fits, its reason stays, and of what failed the
-/// beginning, if there is room for more than that it could not be done. Anything else is cut at its
-/// end.
+/// beginning, if there is room for more than that it could not be done. Anything else, also a failure
+/// whose reason shows nothing, is cut at its end.
 fn on_one_row(text: &str, room: usize) -> String {
     const COULD_NOT: &str = "Could not ";
     // (Three letters of what, and the "…".)
     const LEAST: usize = COULD_NOT.len() + 4;
     let failed = text.starts_with(COULD_NOT) && width(text) > room;
-    let Some((what, why)) = text.split_once(": ").filter(|_| failed) else {
+    let parts = text.split_once(": ");
+    let Some((what, why)) = parts.filter(|(_, why)| failed && !is_blank(why)) else {
         return truncate(text, room);
     };
     match room.checked_sub(width(why) + 2) {

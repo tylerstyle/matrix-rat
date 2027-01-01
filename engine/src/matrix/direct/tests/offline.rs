@@ -188,6 +188,25 @@ fn a_server_that_answers_the_sync_with_an_error_is_asked_all_the_same() {
     assert!(!opens(&mut app), "the server did not answer");
 }
 
+/// What the server answered before its sync came through again, or before a new session began, says
+/// nothing of a failure that comes after that.
+#[test]
+fn an_answer_of_the_server_is_old_once_the_sync_is_through_or_a_session_begins() {
+    let begins = MatrixEvent::LoggedIn {
+        user_id: fake::ME.to_owned(),
+    };
+    for news in [MatrixEvent::Sync(SyncStatus::Synced), begins] {
+        let (mut app, _commands) = app_at_a_message();
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+        sync_failed(&mut app, true);
+        assert!(!app.connection_lost());
+        let what = format!("{news:?}");
+        app.on_matrix(news);
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+        assert!(app.connection_lost(), "{what}");
+    }
+}
+
 /// Such a server sends no rooms either: nobody waits for them without an end.
 #[test]
 fn an_account_without_rooms_does_not_wait_for_a_server_whose_sync_fails() {
