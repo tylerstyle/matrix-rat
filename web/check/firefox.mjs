@@ -18,6 +18,7 @@ import { extname, join, resolve, sep } from "node:path";
 import { copyFile, readFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
+import { FOUND, HOLD, LEFT, NOTE } from "./held-store.mjs";
 
 // --- What is asked for ---
 
@@ -2772,42 +2773,22 @@ parts.drafts = async () => {
       .trim(),
   );
 
-  // The store is busy as the page goes, and has not taken the draft by then: another write holds it
-  // (as `HOLD` in `smoke/drafts-left.mjs`).
+  // The store is busy as the page goes, and has not taken the draft by then: the page leaves it for
+  // the next one, where it is found before the login.
+  await tab.page.addInitScript(NOTE);
   await tab.type(" and the last words");
   await tab.wait(boxHas("and the last words"), 5000);
-  const held = await tab.page.evaluate(async (ms) => {
-    for (const { name } of await indexedDB.databases()) {
-      const db = await new Promise((done) => {
-        const request = indexedDB.open(name);
-        request.onsuccess = () => done(request.result);
-        request.onerror = () => done(null);
-      });
-      if (!db) continue;
-      db.onversionchange = () => db.close();
-      if (![...db.objectStoreNames].includes("kv")) {
-        db.close();
-        continue;
-      }
-      return new Promise((done) => {
-        const until = performance.now() + ms;
-        const store = db.transaction(["kv"], "readwrite").objectStore("kv");
-        const again = () => {
-          if (performance.now() < until) store.get("-").onsuccess = again;
-        };
-        store.get("-").onsuccess = () => {
-          done(true);
-          again();
-        };
-      });
-    }
-    return false;
-  }, 1500);
+  const held = await tab.page.evaluate(`${HOLD}(1500)`);
   await again();
   const last = await tab.wait(boxHas("a draft with a first line", "and more and the last words"), 30000);
-  ok("what was typed while the store was busy, too", held && last, `held ${held}`);
+  const wasLeft = await tab.page.evaluate(FOUND);
+  ok(
+    "what was typed while the store was busy, too, which the page has left for the next one",
+    held && wasLeft && last,
+    `held=${held}, left=${wasLeft}, there=${last}`,
+  );
   const emptied = await until(
-    () => tab.page.evaluate(() => localStorage.getItem("mr.pending_drafts") === null),
+    () => tab.page.evaluate((left) => localStorage.getItem(left) === null, LEFT),
     15000,
   );
   ok("and nothing is left beside the store once that has it", emptied);

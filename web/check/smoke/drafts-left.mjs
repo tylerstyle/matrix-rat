@@ -6,41 +6,14 @@ import { ok, sessionUrl, sleep } from "./driver/run.mjs";
 import { Page } from "./driver/page.mjs";
 import { afterStart, isSyncedScreen, startAgain } from "./driver/login.mjs";
 import { openRoomOn } from "./driver/chat.mjs";
+import { FOUND, HOLD, LEFT, NOTE } from "../held-store.mjs";
 
-const LEFT = "mr.pending_drafts";
 const leftOn = (page) => page.eval(`localStorage.getItem(${JSON.stringify(LEFT)})`);
-
-// Keeps the store of the rooms busy for so long: a write of its own holds it, and the app's waits for
-// that one. Answers once it holds it.
-const HOLD = `(async (ms) => {
-  for (const { name } of await indexedDB.databases()) {
-    const db = await new Promise((done) => {
-      const request = indexedDB.open(name);
-      request.onsuccess = () => done(request.result);
-      request.onerror = () => done(null);
-    });
-    if (!db) continue;
-    db.onversionchange = () => db.close();
-    if (![...db.objectStoreNames].includes("kv")) { db.close(); continue; }
-    return new Promise((held) => {
-      const until = performance.now() + ms;
-      const store = db.transaction(["kv"], "readwrite").objectStore("kv");
-      const again = () => { if (performance.now() < until) store.get("-").onsuccess = again; };
-      store.get("-").onsuccess = () => { held(true); again(); };
-    });
-  }
-  return false;
-})`;
-
-// Notes in each new document, before the app's own scripts, whether a page has left something.
-const NOTE = `if (top === self) window.__foundLeft = (() => {
-  try { return localStorage.getItem(${JSON.stringify(LEFT)}) !== null; } catch { return false; }
-})();`;
 
 // The session's page with a room of the name `room` in its list, for which the message box is empty.
 export async function draftsLeft(page, room) {
   const { identifier } = await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: NOTE });
-  const found = (on) => on.eval("window.__foundLeft === true");
+  const found = (on) => on.eval(FOUND);
   const typeHeld = async (on, text) => {
     await on.key("3", "Digit3", 51, 1);
     await sleep(50);
