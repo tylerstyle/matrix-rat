@@ -63,9 +63,18 @@ fn a_change_of_a_message_that_is_not_deleted_after_all_comes_back() {
         assert_eq!(kept(&app), ["better"], "{back:?}");
         app.on_tick();
         if matches!(back, Back::UserKeepsIt) {
-            // It is shown as deleted for a moment longer.
-            assert_eq!(box_holds(&app), (ComposeMode::Normal, ""));
-            assert_eq!(toast(&app), "");
+            // It is shown as deleted for a moment longer, with its deletion refused or said to wait.
+            for waits in [false, true] {
+                let message = &mut app.rooms[0].messages[ITS];
+                if waits {
+                    message.delete_error = None;
+                }
+                message.waits.deletion = waits;
+                app.on_tick();
+                assert_eq!(box_holds(&app), (ComposeMode::Normal, ""));
+                assert_eq!(toast(&app), "");
+                assert_eq!(kept(&app), ["better"]);
+            }
             app.rooms[0].messages[ITS] = message(ITS, true);
             app.on_tick();
         }

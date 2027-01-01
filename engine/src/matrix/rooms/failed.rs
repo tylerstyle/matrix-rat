@@ -8,7 +8,7 @@
 //! ("wedged") and blocks the room's queue. Whoever turns the queues (`outbox`) is at work here, with
 //! a pause after a failure that no test waits for.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,6 +32,7 @@ mod noted;
 mod on_a_server;
 mod told;
 mod tried_again;
+mod unheard;
 
 const ROOM: &str = "!failed:localhost";
 /// A message of ours, and one of bob's, on the server from the start.
@@ -78,7 +79,7 @@ impl Refused {
             Self::Reaction => request.path.contains("/send/m.reaction/"),
             Self::Vote => (request.path).contains("/send/org.matrix.msc3381.poll.response/"),
             Self::Deletion => request.path.contains("/redact/"),
-            Self::File => request.path.ends_with("/upload"),
+            Self::File => request.path.ends_with("/media/v3/upload"),
         }
     }
 }
@@ -89,6 +90,8 @@ struct Stage {
     client: matrix_sdk::Client,
     timelines: super::Timelines,
     events: crate::matrix::MatrixEventRx,
+    /// The last timeline of each generation that came while something else was waited for.
+    shown: BTreeMap<u64, Vec<Message>>,
     left: LeftRooms,
     keeper: Keeper,
     _watches: (
@@ -179,9 +182,12 @@ impl Stage {
                     return Some(fake::Reply::Held(held_back.clone(), taken));
                 }
                 let n = sent.fetch_add(1, Ordering::SeqCst);
-                Some(fake::Reply::Json(
-                    json!({ "event_id": format!("$sent{n}:localhost") }).to_string(),
-                ))
+                let (event, file) = (
+                    format!("$sent{n}:localhost"),
+                    format!("mxc://localhost/file{n}"),
+                );
+                let taken = json!({ "event_id": event, "content_uri": file });
+                Some(fake::Reply::Json(taken.to_string()))
             }),
         )
         .await;
@@ -211,6 +217,7 @@ impl Stage {
             client,
             timelines,
             events,
+            shown: BTreeMap::new(),
             left,
             keeper,
             _watches: watches,
@@ -227,7 +234,40 @@ impl Stage {
 
     /// The first messages of the room that `ready` accepts.
     async fn until(&mut self, ready: impl Fn(&[Message]) -> bool) -> Vec<Message> {
-        timeline_where(&mut self.events, ROOM, 1, ready).await
+        self.until_in(1, ready).await
+    }
+
+    /// The same of the timeline with this number. It may have come already, and no other one may follow.
+    async fn until_in(
+        &mut self,
+        generation: u64,
+        ready: impl Fn(&[Message]) -> bool,
+    ) -> Vec<Message> {
+        let comes = async {
+            loop {
+                let shown = self.shown.remove(&generation);
+                if let Some(messages) = shown.filter(|messages| ready(messages)) {
+                    return messages;
+                }
+                self.next().await;
+            }
+        };
+        let comes = tokio::time::timeout(Duration::from_secs(15), comes).await;
+        comes.expect("timed out waiting for the timeline")
+    }
+
+    /// What the worker says next. A timeline is kept for [`Self::until_in`], whoever waits for what.
+    async fn next(&mut self) -> MatrixEvent {
+        let event = self.events.recv().await.expect("the worker goes on");
+        if let MatrixEvent::Timeline {
+            generation,
+            messages,
+            ..
+        } = &event
+        {
+            self.shown.insert(*generation, messages.clone());
+        }
+        event
     }
 
     async fn handle(&mut self, command: MatrixCmd) {
@@ -303,7 +343,7 @@ impl Stage {
     async fn refusal(&mut self) -> String {
         let refused = async {
             loop {
-                if let MatrixEvent::ActionFailed(said) = self.events.recv().await.unwrap() {
+                if let MatrixEvent::ActionFailed(said) = self.next().await {
                     break said;
                 }
             }
@@ -510,10 +550,13 @@ async fn a_refused_deletion_is_kept_back_or_sent_by_retry() {
     };
     stage.handle(delete()).await;
     let messages = stage
-        .until(|messages| message_of(messages, BOBS).is_some_and(|m| m.delete_error.is_some()))
+        .until(|messages| {
+            // (That it was refused may be known a moment before the timeline shows it deleted.)
+            message_of(messages, BOBS)
+                .is_some_and(|m| m.delete_error.is_some() && m.kind == MsgKind::Redacted)
+        })
         .await;
     let bobs = message_of(&messages, BOBS).unwrap();
-    assert_eq!(bobs.kind, MsgKind::Redacted);
     assert_eq!(bobs.body, "Message deleted");
     assert!(!bobs.own && bobs.failed_any());
 
@@ -682,11 +725,11 @@ fn a_change_waits_only_behind_something_that_failed() {
     };
     let mut messages = [Message::default(), mine];
     let mut behind = messages.clone();
-    super::mark_held(&mut messages, false);
+    super::mark_held(&mut messages, false, &Default::default());
     assert_eq!(messages[1].waits, ChangesWaiting::default());
 
     behind[0].edit_error = Some("not allowed in this room".into());
-    super::mark_held(&mut behind, false);
+    super::mark_held(&mut behind, false, &Default::default());
     assert_eq!(behind[1].waits, deletion);
 }
 

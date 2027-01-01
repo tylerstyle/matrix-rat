@@ -166,7 +166,7 @@ impl Timelines {
                         check_fence(&door)?;
                         would_go(timeline.room(), &left, &outbox)?;
                         let parts = failed_parts(&timeline, &wanted, true).await;
-                        let unknown = unknown_parts(&timeline, &wanted, &parts).await?;
+                        let unknown = unknown_parts(&timeline, &wanted, true, &parts).await?;
                         let mut each = Each::default();
                         for target in parts {
                             each.add(timeline.retry_send(&wanted, target).await.sdk());
@@ -192,7 +192,7 @@ impl Timelines {
                         let wanted = item_id(&item)?;
                         check_fence(&door)?;
                         let parts = failed_parts(&timeline, &wanted, false).await;
-                        let unknown = unknown_parts(&timeline, &wanted, &parts).await?;
+                        let unknown = unknown_parts(&timeline, &wanted, false, &parts).await?;
                         let mut each = Each::default();
                         for target in parts {
                             let is_change = matches!(target, SendTarget::Edit);
@@ -203,7 +203,7 @@ impl Timelines {
                         }
                         for (kind, request) in unknown {
                             let is_out = each.add(request.abort().await.sdk());
-                            if kind == Kind::Edit && is_out {
+                            if kind == Some(Kind::Edit) && is_out {
                                 noted.is_over(&item);
                             }
                         }
@@ -303,23 +303,24 @@ async fn failed_parts(
 }
 
 /// What of the message `wanted` was refused and is in the send queue, without the timeline knowing it:
-/// all that is not among `parts`, which that says ([`failed_parts`]).
+/// all that is not among `parts`, which that says ([`failed_parts`]). The message itself, which has no
+/// kind, only with `message`.
 async fn unknown_parts(
     timeline: &Timeline,
     wanted: &TimelineEventItemId,
+    message: bool,
     parts: &[SendTarget],
-) -> Result<Vec<(Kind, SendHandle)>> {
-    let TimelineEventItemId::EventId(event) = wanted else {
-        return Ok(Vec::new());
-    };
-    let mut refused = refused::in_the_queue(timeline.room(), event).await?;
+) -> Result<Vec<(Option<Kind>, SendHandle)>> {
+    let mut refused = refused::in_the_queue(timeline.room(), wanted).await?;
     refused.retain(|(kind, _)| {
         let is_it = |part: &SendTarget| match (part, kind) {
-            (SendTarget::Edit, Kind::Edit) => true,
-            (SendTarget::Reaction { key }, Kind::Reaction(wanted)) => key == wanted,
+            (SendTarget::Event, None)
+            | (SendTarget::Edit, Some(Kind::Edit))
+            | (SendTarget::Redaction, Some(Kind::Deletion)) => true,
+            (SendTarget::Reaction { key }, Some(Kind::Reaction(wanted))) => key == wanted,
             _ => false,
         };
-        !parts.iter().any(is_it)
+        (message || kind.is_some()) && !parts.iter().any(is_it)
     });
     Ok(refused)
 }
@@ -334,8 +335,9 @@ async fn take_back_unknown(
     door: &Door,
 ) -> Result<()> {
     check_fence(door)?;
-    let refused = unknown_parts(timeline, target, &[]).await?;
-    let is_it = |(kind, _): &(Kind, SendHandle)| *kind == Kind::Reaction(key.to_owned());
+    let refused = unknown_parts(timeline, target, false, &[]).await?;
+    let wanted = Some(Kind::Reaction(key.to_owned()));
+    let is_it = |(kind, _): &(Option<Kind>, SendHandle)| *kind == wanted;
     if let Some((_, request)) = refused.into_iter().find(is_it) {
         request.abort().await.sdk()?;
     }
