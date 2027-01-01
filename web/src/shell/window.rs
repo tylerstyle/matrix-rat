@@ -85,14 +85,6 @@ impl Shell {
         }
     }
 
-    /// Feeds a `visualViewport` size sample into the hardware-keyboard tracker so a
-    /// returning soft-keyboard shrink resets coarse-pointer Enter back to newline.
-    pub(crate) fn observe_visual_viewport(&self, metrics: viewport::VisualViewportMetrics) {
-        let mut hw = self.hardware_keyboard.get();
-        hw.observe_viewport(metrics.width, metrics.height, metrics.scale);
-        self.hardware_keyboard.set(hw);
-    }
-
     /// Checks the visual viewport against the pin written last and, if it changed with no
     /// event to say so (iOS standalone web apps sometimes end a keyboard's dismissal without
     /// a last `visualViewport` `resize`, which left a blank band the keyboard's height),

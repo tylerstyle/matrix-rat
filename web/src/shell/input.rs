@@ -274,6 +274,17 @@ impl Shell {
         self.field.cancel_composition_state();
     }
 
+    /// Whether a real keyboard is there, by the keys seen so far and by what the page knows of
+    /// the phone's own keyboard now. Without a visual viewport nothing is known of that, and it
+    /// counts as closed.
+    fn hardware_keyboard(&self) -> field::HardwareKeyboard {
+        let mut keyboard = self.hardware_keyboard.get();
+        if let Some(watch) = &self.viewport_watch {
+            keyboard.follow(watch.keyboard());
+        }
+        keyboard
+    }
+
     /// Routes a `keydown` inside `#field-text`, `#field-line`, or `#field-secret` using the active text
     /// kind, composition state, post-`compositionend` Enter guard, key-bar latch, effective
     /// pointer modality, and hardware-keyboard tracker. Returns `(action, had_bar_modifier)`.
@@ -292,7 +303,7 @@ impl Shell {
             self.app.try_borrow().map_or((false, false), |app| {
                 (app.completion_open(), app.phone_enter_sends())
             });
-        let mut hw = self.hardware_keyboard.get();
+        let mut hw = self.hardware_keyboard();
         let action = field::route_field_key_guarded(
             down,
             &mut latch,
@@ -332,7 +343,7 @@ impl Shell {
             });
         let phone = field::PhoneKeyboard {
             coarse_pointer: self.pointer_modality.get().effective_touch(),
-            hardware_active: self.hardware_keyboard.get().is_active(),
+            hardware_active: self.hardware_keyboard().is_active(),
             enter_sends: phone_enter_sends,
         };
         let action = field::beforeinput_action_for(

@@ -37,6 +37,12 @@ impl ViewportWatch {
         change
     }
 
+    /// What is known of the phone's keyboard, as of the last look at the viewport, by an event
+    /// or without one.
+    pub(crate) fn keyboard(&self) -> viewport::KeyboardState {
+        self.keyboard.get().state()
+    }
+
     /// Updates `body.mr-kbd-open` only when the soft-keyboard-open boolean changes, and
     /// scrolls the page back where the browser pushed it up for nothing
     /// ([`viewport::KeyboardTracker::pushed_up`]); its `scroll` and `resize` bring the pin.
@@ -148,34 +154,26 @@ pub(crate) fn install_viewport() -> Result<Option<Rc<ViewportWatch>>, &'static s
 /// again on a window `resize` (its own listener, added before this one) and builds it in its next
 /// draw.
 pub(super) fn install(shell: &Rc<Shell>, window: &Window) -> Result<(), NotAdded> {
-    on(window, "resize", {
-        let window = window.clone();
-        with(shell, move |shell, _: &Event| {
-            if let Some(viewport) = window.visual_viewport() {
-                shell.observe_visual_viewport(dom::visual_viewport_metrics(&viewport));
-            }
+    on(
+        window,
+        "resize",
+        with(shell, |shell, _: &Event| {
             shell.refresh_cached_grid();
             shell.sync_overlay_rect();
             shell.ask_frame();
-        })
-    })?;
+        }),
+    )?;
     if let Some(viewport) = window.visual_viewport() {
-        on(&viewport, "resize", {
-            let viewport = viewport.clone();
-            with(shell, move |shell, _: &Event| {
-                shell.observe_visual_viewport(dom::visual_viewport_metrics(&viewport));
-                shell.refresh_cached_grid();
-                shell.sync_overlay_rect();
-            })
-        })?;
-        on(
-            &viewport,
-            "scroll",
-            with(shell, |shell, _: &Event| {
-                shell.refresh_cached_grid();
-                shell.sync_overlay_rect();
-            }),
-        )?;
+        for kind in ["resize", "scroll"] {
+            on(
+                &viewport,
+                kind,
+                with(shell, |shell, _: &Event| {
+                    shell.refresh_cached_grid();
+                    shell.sync_overlay_rect();
+                }),
+            )?;
+        }
     }
     Ok(())
 }

@@ -195,6 +195,11 @@ While the page is zoomed by pinching, the pin is dropped and the page keeps its 
 closes the keyboard without a last event; so the pin is also checked on every beat (250 ms), and 150 and
 400 ms after the field loses the focus.
 
+**Whether the phone's keyboard is open** is judged in one place, from the same sizes
+(`KeyboardTracker` in `web/src/viewport.rs`). No browser says it, and an iPhone's keyboard sends its
+letters as a real one does. So Enter in the message box goes by it too: a new line while the phone's
+keyboard is open, also while the phone is turned.
+
 **The scroll position is fitted again on every change of height,** in both apps: the selected message
 stays in view, or the newest one at the bottom when it was followed.
 
