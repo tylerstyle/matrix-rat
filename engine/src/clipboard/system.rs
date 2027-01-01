@@ -287,7 +287,7 @@ mod tests {
         assert!(file.path().starts_with(&inner));
         let mode = fs::metadata(&inner).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700, "{mode:o}");
-        // A link to a folder is not taken for one (A6-14): the picture would be
+        // A link to a folder is not taken for one: the picture would be
         // written wherever it leads.
         let elsewhere = dir.0.join("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
@@ -480,7 +480,7 @@ mod tests {
         assert!(file.path().to_str().unwrap().ends_with(".gif"));
     }
 
-    /// A6-14: the pictures a killed run left are swept, by our names only.
+    /// The pictures a killed run left are swept, by our names only.
     #[test]
     fn leftover_pictures_are_swept_and_nothing_else() {
         let dir = Scratch::new("clip-sweep");

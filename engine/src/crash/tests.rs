@@ -79,7 +79,7 @@ fn child_panic_helper() {
             let _ = handle.join();
         }
         "doctor-reinstall" => {
-            // Finding #11: second `install_panic_hook(Ui)` (as `TerminalGuard::enter`
+            // A second `install_panic_hook(Ui)` (as `TerminalGuard::enter`
             // does during `doctor`) must NOT overwrite `CrashPart::Doctor`.
             std::fs::create_dir_all(&paths.log_dir).unwrap();
             install_panic_hook(CrashPart::Doctor);
@@ -89,7 +89,7 @@ fn child_panic_helper() {
             panic!("{canary}");
         }
         "nested-drop" => {
-            // Finding #3: a second panic inside a `Drop` destructor during unwinding
+            // A second panic inside a `Drop` destructor during unwinding
             // (and Rust's subsequent cleanup abort) must NOT overwrite the first panic's
             // crash note or emit duplicate stderr lines.
             struct PanickingDrop(&'static str);
@@ -105,7 +105,7 @@ fn child_panic_helper() {
             child_trigger_first_panic(canary);
         }
         "restore-aborts" => {
-            // Finding #9: discriminating test proving `last-crash.txt` is written
+            // Proves that `last-crash.txt` is written
             // BEFORE `restore()` runs. If `restore()` aborts/exits immediately (exit 77),
             // the note file must already be durably renamed on disk.
             fn abort_in_restore() {
@@ -119,7 +119,7 @@ fn child_panic_helper() {
             child_trigger_first_panic(canary);
         }
         "mcp-survivable-then-fatal" => {
-            // Terminal N1: on `mcp`'s `current_thread` runtime, a panic inside a
+            // On `mcp`'s `current_thread` runtime, a panic inside a
             // spawned `JoinSet` task wrapped in `scope_survivable_task` (or a caught
             // `catch_unwind_sync`) runs on the interface thread, MUST NOT write
             // `last-crash.txt` or latch `FATAL_PANIC_RECORDED`, so a subsequent real
@@ -155,12 +155,12 @@ fn child_panic_helper() {
             child_trigger_first_panic(canary);
         }
         "tls-teardown" => {
-            // Finding #12: trigger a panic inside a `pthread_key_create` destructor
+            // Triggers a panic inside a `pthread_key_create` destructor
             // deferred to pass 2 of `PTHREAD_DESTRUCTOR_ITERATIONS`, after std's TLS
             // guard key has completed `std::rt::thread_cleanup()` -> `drop_current()`
-            // in pass 1 (regardless of pthread key index order). Under the old hook,
-            // `std::thread::current()` panicked inside the hook ("panicked while
-            // processing panic") and wrote no note; our hook uses `try_with` +
+            // in pass 1 (regardless of pthread key index order). There
+            // `std::thread::current()` panics, and in a hook that calls it ("panicked
+            // while processing panic") no note is written; our hook uses `try_with` +
             // `pthread_self()` fallback and writes the sanitized note cleanly.
             static TLS_MARKER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
             static PTHREAD_KEY: std::sync::OnceLock<libc::pthread_key_t> =
@@ -230,7 +230,7 @@ fn child_panic_helper() {
             let _ = handle.join();
         }
         "raw-panic-optin" => {
-            // Finding #13: opt-in `MATRIX_RAT_RAW_PANIC=1` chains the default hook.
+            // Opt-in `MATRIX_RAT_RAW_PANIC=1` chains the default hook.
             std::fs::create_dir_all(&paths.log_dir).unwrap();
             install_panic_hook(CrashPart::Cli);
             set_note_path(&paths);
@@ -260,7 +260,7 @@ fn child_panic_helper() {
             handle.join().unwrap();
         }
         "worker-supervisor" => {
-            // Finding #14 & #23: distinguish caught `#5416` location vs uncaught worker
+            // Distinguishes the caught matrix-sdk `#5416` location from the uncaught worker
             // location by exact line number, including a caught panic occurring *after*
             // the uncaught worker panic before `record_worker_panic()` runs.
             std::fs::create_dir_all(&paths.log_dir).unwrap();
@@ -284,7 +284,7 @@ fn child_panic_helper() {
                 assert!(!paths.crash_note_file().exists());
                 assert!(native::worker_slot_is_empty_for_test());
 
-                // 2. Finding #14 / N3: an UNSUPERVISED background thread panics FIRST
+                // 2. An UNSUPERVISED background thread panics FIRST
                 //    (un-drained), setting `supervised = false`. Then a SUPERVISED worker
                 //    task panics inside `supervise_worker_task`, which MUST overwrite the
                 //    unsupervised slot and mark `supervised = true`!
@@ -423,7 +423,7 @@ fn panic_hook_redacts_payloads_across_all_modes() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // 2. Finding #3: Nested panic inside Drop during unwinding — FIRST panic wins
+    // 2. Nested panic inside Drop during unwinding — FIRST panic wins
     //    (both in `last-crash.txt` and single stderr banner).
     {
         let dir =
@@ -457,7 +457,7 @@ fn panic_hook_redacts_payloads_across_all_modes() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // 3. Finding #12: Panic inside a post-std `pthread_key_create` destructor (after
+    // 3. Panic inside a post-std `pthread_key_create` destructor (after
     //    `drop_current()` has torn down Rust TLS) does not double-panic on
     //    `std::thread::current()`, writes sanitized crash note with zero canary.
     {
@@ -490,7 +490,7 @@ fn panic_hook_redacts_payloads_across_all_modes() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // 3b. Finding #9: discriminating test — if `restore()` aborts immediately (exit 77),
+    // 3b. If `restore()` aborts immediately (exit 77),
     //     `last-crash.txt` MUST already be durably written before `restore()` ran.
     {
         let dir =
@@ -515,7 +515,7 @@ fn panic_hook_redacts_payloads_across_all_modes() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // 3c. Terminal N1: survived MCP JoinSet task panic + caught main-thread unwind do NOT
+    // 3c. A survived MCP JoinSet task panic and a caught main-thread unwind do NOT
     //     write `last-crash.txt` or latch `FATAL_PANIC_RECORDED`; a subsequent real fatal
     //     panic writes its own exact line.
     {
@@ -550,7 +550,7 @@ fn panic_hook_redacts_payloads_across_all_modes() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // 4. Finding #13: MCP background thread panic prints sanitized stderr line, zero stdout
+    // 4. MCP background thread panic prints sanitized stderr line, zero stdout
     //    leak, zero canary.
     {
         let dir = std::env::temp_dir().join(format!("mr-crash-child-mcpbg-{}", std::process::id()));
@@ -573,7 +573,7 @@ fn panic_hook_redacts_payloads_across_all_modes() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // 5. Finding #13: PushGateway survived handler panic uses survived-handler wording
+    // 5. PushGateway survived handler panic uses survived-handler wording
     //    (never "stopped unexpectedly"), zero canary, NO crash file.
     {
         let dir = std::env::temp_dir().join(format!("mr-crash-child-pg-{}", std::process::id()));
@@ -603,7 +603,7 @@ fn panic_hook_redacts_payloads_across_all_modes() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // 6. Finding #13: Opt-in `MATRIX_RAT_RAW_PANIC=1` chains Rust's default hook (for
+    // 6. Opt-in `MATRIX_RAT_RAW_PANIC=1` chains Rust's default hook (for
     //    developer debugging / RUST_BACKTRACE), whereas default OFF redacts it.
     {
         let dir = std::env::temp_dir().join(format!("mr-crash-child-raw-{}", std::process::id()));
@@ -631,7 +631,7 @@ fn panic_hook_redacts_payloads_across_all_modes() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // 7. Background panic while `$EDITOR` is active (A7-2): zero stderr, zero note file.
+    // 7. Background panic while `$EDITOR` is active: zero stderr, zero note file.
     {
         let dir = std::env::temp_dir().join(format!("mr-crash-child-bg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -650,7 +650,7 @@ fn panic_hook_redacts_payloads_across_all_modes() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // 8. Finding #14 & #23: Worker supervisor P6 — caught `#5416` panic (before OR after
+    // 8. Worker supervisor: a caught `#5416` panic (before OR after
     //    the uncaught panic) AND unsupervised background panics cannot clobber the
     //    supervised worker's exact uncaught location.
     {

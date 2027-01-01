@@ -14,7 +14,7 @@ fn only_a_missing_login_ends_as_one() {
 
 /// A session that could not be opened just now (a keyring still locked after boot, a
 /// store that could not be read) is no missing login: `serve` ends with 75, which a
-/// service that restarts on failure starts again, and says what is in the way (C8-6).
+/// service that restarts on failure starts again, and says what is in the way.
 /// One that cannot be used as it is, or a newer matrix-rat's, still needs a person: 78.
 #[test]
 fn a_session_held_back_for_now_ends_as_a_temporary_failure_that_names_its_cause() {

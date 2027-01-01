@@ -411,7 +411,7 @@ async fn a_serve_that_is_dropped_leaves_nothing_running() {
         .expect("the hub lets go of the worker");
 }
 
-/// Terminal N1: connection tasks spawned via `connections.spawn` inside `accept` execute
+/// Connection tasks spawned via `connections.spawn` inside `accept` execute
 /// inside `crash::scope_survivable_task` so a survived connection panic never latches the
 /// process's fatal crash note.
 #[tokio::test]
@@ -434,7 +434,7 @@ async fn accepted_connections_run_inside_survivable_task_scope() {
 
 /// When the worker crashes (`MatrixEvent::WorkerCrashed`) or its event channel ends
 /// unexpectedly (`None`), `serve` notifies active listeners and pending requests with
-/// `Code::Stopping` (never `Code::TooSlow`) and returns `End::WorkerGone` (`A7-6`, `A4-1`).
+/// `Code::Stopping` (never `Code::TooSlow`) and returns `End::WorkerGone`.
 #[tokio::test]
 async fn worker_crashed_and_eof_refuse_listeners_and_requests_with_stopping() {
     for send_crash_event in [true, false] {
