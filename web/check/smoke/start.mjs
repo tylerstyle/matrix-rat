@@ -82,6 +82,7 @@ export async function plain() {
   // The account service gives tokens, and the homeserver is asked whose they are (all
   // faked: nothing leaves the page). `whoami` is its answer, `revokes` the status of each
   // answer to a revocation. What the page asked for, and what its login screen says then.
+  // (Status 0: nobody answers.)
   noted.secret("token", "smoke-access-1", "smoke-refresh-1");
   const comesBack = async (state, login, whoami, revokes, said) => {
     const script = await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
@@ -103,6 +104,7 @@ export async function plain() {
         }
         if (url === 'https://matrix.example.org/_matrix/client/v3/account/whoami') {
           window.__back.whoami += 1;
+          if (${whoami.status} === 0) throw new TypeError('faked: no answer');
           return answer(url, ${whoami.status}, ${JSON.stringify(whoami.body)});
         }
         if (url === 'https://account.example.org/revoke') {
@@ -121,26 +123,31 @@ export async function plain() {
     await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: script.identifier });
     return { there, asked, text: await page.text() };
   };
-  const unsaid = { status: 500, body: { errcode: "M_UNKNOWN", error: "faked" } };
   const again = { reauth: true, reauth_user: "@me:example.org" };
   const loggedOut = "The login was not kept: its new session was logged out again.";
-  const REFUSED_LOGIN = "The homeserver refused the new login";
-
-  // A login again whose user the homeserver does not say may be of the device whose keys
-  // are here: it is not ended.
-  let came = await comesBack("5tate5", again, unsaid, [200], REFUSED_LOGIN);
-  ok("a login again that the homeserver does not confirm is not revoked: it may be the device in use",
-    came.there && came.asked?.tokens === 1 && came.asked?.whoami === 1 && came.asked?.revoked.length === 0 &&
-      timesSaid(came.text, "The login was not kept") === 0,
-    JSON.stringify({ there: came.there, ...came.asked }));
-  // A new login is: with its refresh token alone, and it is said once. A server may refuse
-  // the second token of a login that is over.
-  came = await comesBack("5tate6", {}, unsaid, [200, 400], REFUSED_LOGIN);
-  ok("a new login that the homeserver does not confirm is revoked with one token, and said to be, once",
-    came.there && came.asked?.revoked.join() === "refresh_token (the refresh token)" &&
-      timesSaid(came.text, loggedOut) === 1 && timesSaid(came.text, "The login was not kept") === 1,
-    JSON.stringify({ there: came.there, ...came.asked, said: timesSaid(came.text, loggedOut) }));
-  await page.screenshot("1-not-confirmed.png");
+  let came;
+  for (const [what, status, errcode, said] of [
+    ["has a problem", 500, "M_UNKNOWN", "Could not log in: the server has a problem; try again later."],
+    ["is not reached", 0, "", "Could not log in: the server could not be reached."],
+    ["says no", 403, "M_FORBIDDEN", "The homeserver refused the new login; try again here."],
+  ]) {
+    const unsaid = { status, body: { errcode, error: "faked" } };
+    // A login again whose user the homeserver does not say may be of the device whose keys
+    // are here: it is not ended.
+    came = await comesBack(`5tate5.${status}`, again, unsaid, [200], said);
+    ok(`a login again that the homeserver does not confirm, as it ${what}, is not revoked: it may be the device in use`,
+      came.there && came.asked?.tokens === 1 && came.asked?.whoami === 1 && came.asked?.revoked.length === 0 &&
+        timesSaid(came.text, "The login was not kept") === 0,
+      JSON.stringify({ there: came.there, ...came.asked }));
+    // A new login is: with its refresh token alone, and it is said once. A server may refuse
+    // the second token of a login that is over.
+    came = await comesBack(`5tate6.${status}`, {}, unsaid, [200, 400], said);
+    ok(`a new login that the homeserver does not confirm, as it ${what}, is revoked with one token, and said to be, once`,
+      came.there && came.asked?.revoked.join() === "refresh_token (the refresh token)" &&
+        timesSaid(came.text, loggedOut) === 1 && timesSaid(came.text, "The login was not kept") === 1,
+      JSON.stringify({ there: came.there, ...came.asked, said: timesSaid(came.text, loggedOut) }));
+    await page.screenshot(`1-not-confirmed-${status}.png`);
+  }
   // A login again as another account, the session gone meanwhile (logged out in another
   // tab), and the account service does not end it: whose list of devices has it, and no
   // word of a "Log out", which this screen has not.

@@ -574,6 +574,13 @@ pub(crate) fn not_registered(err: &OAuthError) -> String {
     came_to_nothing(err, || REFUSED.to_owned())
 }
 
+/// What it says when the homeserver was asked whose a new login by the browser is, and did not say.
+pub(crate) fn not_confirmed(err: &matrix_sdk::reqwest::Error) -> String {
+    came_to_nothing(err, || {
+        "The homeserver refused the new login; try again here.".to_owned()
+    })
+}
+
 /// What the login screen says of a refusal.
 pub(crate) fn refused_note(code: &str) -> String {
     format!("The login was not completed ({code}); try again here.")
@@ -999,6 +1006,41 @@ mod tests {
             not_registered(&OAuthError::ClientRegistration(NoClient::NotSupported)),
             "The account service refused to register this page."
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_login_is_refused_by_the_homeserver_only_where_it_says_so() {
+        use crate::matrix::reason::tests::{broken_off, unanswered, unreachable};
+        let refused = "The homeserver refused the new login; try again here.";
+        let busy = "Could not log in: the server has a problem; try again later.";
+        let slower = "Could not log in: the server asks to slow down; try again in a moment.";
+        for (status, expected) in [
+            (400, refused),
+            (401, refused),
+            (403, refused),
+            (404, refused),
+            (408, "Could not log in: it took too long."),
+            (429, slower),
+            (500, busy),
+            (502, busy),
+            (503, busy),
+        ] {
+            let answer = matrix_sdk::ruma::exports::http::Response::builder().status(status);
+            let answer = matrix_sdk::reqwest::Response::from(answer.body("").unwrap());
+            let err = answer.error_for_status().unwrap_err();
+            assert_eq!(not_confirmed(&err), expected, "{status}");
+        }
+        for (err, expected) in [
+            (unreachable().await, "the server could not be reached"),
+            (unanswered().await, "the server did not answer in time"),
+            (broken_off().await, "the server's answer could not be read"),
+        ] {
+            let HttpError::Reqwest(err) = err else {
+                panic!("none of a request");
+            };
+            let expected = format!("Could not log in: {expected}.");
+            assert_eq!(not_confirmed(&err), expected);
+        }
     }
 
     /// A server that is slow may be there, and has refused nothing either.
