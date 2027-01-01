@@ -3,7 +3,7 @@
 //!
 //! What is true of an action at any time stands in its row of the table (`action::table`), the
 //! words it is found by as well. An action that is `Listed` there needs nothing here but its arm
-//! in `action_enabled`.
+//! in `why_not`.
 
 use super::context::{NoteOffer, PaletteContext};
 use super::{Category, Entry, Target, audio_is_stop, push_entry};
@@ -191,7 +191,7 @@ fn push_called(
         key,
         subject,
         words(action, ctx),
-        action_enabled(action, ctx),
+        why_not(action, ctx),
         group,
     );
 }
@@ -216,129 +216,239 @@ fn words(action: Action, ctx: &PaletteContext) -> &'static [&'static str] {
 }
 
 /// Whether the action can be done now. What cannot is listed greyed.
+pub(super) fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
+    why_not(action, ctx).is_none()
+}
+
+pub(super) const NO_ACCOUNT: &str = "the demo has no account to do this with";
+const NO_ROOM: &str = "no room is open";
+const NO_CHAT: &str = "no chat is open";
+const NOT_IN_IT: &str = "you are not in this room yet";
+const SELECT: &str = "select a message first";
+const NONE_SELECTED: &str = "no message is selected";
+
+/// Why nothing can be done with the room that room info would show, if so.
+pub(super) fn why_not_this_room(ctx: &PaletteContext) -> Option<&'static str> {
+    match &ctx.target {
+        None => Some(NO_ROOM),
+        Some((_, kind)) => kind.is_pending().then_some(NOT_IN_IT),
+    }
+}
+
+/// What is missing on this machine for the action, if something is. Its title says so as well.
+fn not_set_up(action: Action, ctx: &PaletteContext) -> Option<&'static str> {
+    let of_note = |offer: NoteOffer| match offer {
+        NoteOffer::Unavailable(why) => Some(why),
+        NoteOffer::NotThis
+        | NoteOffer::Run
+        | NoteOffer::Stop
+        | NoteOffer::Hide
+        | NoteOffer::Show => None,
+    };
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "few actions need something installed"
+    )]
+    match action {
+        Action::PlaybackSpeed => ctx.audio.speed_refused,
+        Action::CatchUp => ctx.no_summary,
+        // One that runs is stopped, whatever became of the recorder since.
+        Action::RecordVoice if ctx.recording => None,
+        Action::RecordVoice => ctx.record_refused,
+        Action::Transcribe => of_note(ctx.notes.transcribe),
+        Action::Translate => of_note(ctx.notes.translate),
+        Action::TranscribeAgain => of_note(ctx.notes.transcribe_again),
+        Action::TranslateAgain => of_note(ctx.notes.translate_again),
+        _ => None,
+    }
+}
+
+/// Why the action cannot be done now, in a few words as they stand after what it is called; `None`
+/// where it can. What cannot is listed greyed, and says this when it is chosen.
 ///
 /// Every action is named, so that a new one has to be placed.
-pub(super) fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
+pub(super) fn why_not(action: Action, ctx: &PaletteContext) -> Option<&'static str> {
+    if let Some(why) = not_set_up(action, ctx) {
+        return Some(why);
+    }
     let sel = ctx.selection;
     let in_pending = ctx.in_invite || ctx.in_knock;
     // With no chat open, nothing about the open chat would be performed; what the
     // picture viewer shows, or the video that plays over the chat, is not about it.
     let viewer = matches!(action, Action::Save | Action::OpenExternal) && ctx.viewer_saves;
     if ctx.chat_closed && action.needs_open_chat() && !viewer {
-        return false;
+        return Some(NO_CHAT);
     }
+    let unless = |can: bool, why: &'static str| (!can).then_some(why);
+    // Of the selected message. That there is none comes before what is wrong with it.
+    let message = |can: bool, why| unless(can, if sel.has_selection { why } else { SELECT });
+    let in_open_room = || match ctx.has_room {
+        true => in_pending.then_some(NOT_IN_IT),
+        false => Some(NO_ROOM),
+    };
+    let to_write = || {
+        let editing = matches!(ctx.compose_mode, ComposeMode::Edit(_));
+        in_open_room().or(editing.then_some("finish or cancel the edit first"))
+    };
+    let note = |offer: NoteOffer, why| unless(offer.possible(), why);
     match action {
-        Action::Reply => sel.has_selection && !sel.send_lost,
-        Action::Edit => sel.can_edit,
-        Action::React => sel.has_selection,
-        Action::Delete => sel.has_selection && sel.can_redact,
-        // Where Delete is offered, on one's own messages: others' ask for a reason anyway.
-        Action::DeleteWithReason => sel.has_selection && sel.can_redact && sel.own,
-        Action::PinMessage => sel.can_pin,
-        Action::ForwardMessage => sel.can_forward,
-        Action::RetryDecryption => sel.undecryptable,
-        Action::UserInfo => sel.can_user_info,
-        Action::MessageDetails => sel.has_selection,
-        Action::SaveForLater | Action::RemindMe => sel.can_keep,
-        Action::OpenPinned => ctx.has_room && !in_pending,
-        // About the room that room info would show, as in the room's menu.
-        Action::OpenThreads | Action::OpenGallery | Action::InviteUser => {
-            ctx.target
-                .as_ref()
-                .is_some_and(|(_, kind)| !kind.is_pending())
-                && !(action == Action::InviteUser && ctx.may_not_invite)
-        }
-        // About the room that room info would show; a summary needs its command too.
-        Action::ArchiveRoom | Action::CatchUp => {
-            ctx.target
-                .as_ref()
-                .is_some_and(|(_, kind)| !kind.is_pending())
-                && ctx.connected
-                && (action == Action::ArchiveRoom || ctx.no_summary.is_none())
-        }
-        Action::Copy => sel.can_copy,
-        Action::CopyCode => sel.can_copy_code,
-        Action::Save | Action::OpenExternal => sel.can_save || ctx.viewer_saves,
-        Action::PlayAudio => ctx.audio.can_play || ctx.audio.active,
-        Action::PauseAudio => ctx.audio.can_pause,
-        Action::PlaybackSpeed => ctx.audio.speed_refused.is_none(),
-        Action::Transcribe => ctx.notes.transcribe.possible(),
-        Action::TranscribeAgain => ctx.notes.transcribe_again.possible(),
-        Action::TranslateAgain => ctx.notes.translate_again.possible(),
-        Action::Translate => ctx.notes.translate.possible(),
-        Action::Open => sel.can_open,
-        Action::OpenThread => sel.can_open_thread,
-        Action::JumpToReply => sel.can_jump_to_reply,
-        Action::CloseThread => ctx.thread_open,
-        Action::EditLast => ctx.can_edit_last,
-        Action::ToggleUnread => ctx.open_unread.is_some(),
-        Action::Attach | Action::PastePicture | Action::CreatePoll | Action::OpenStickers => {
-            ctx.has_room && !in_pending && !matches!(ctx.compose_mode, ComposeMode::Edit(_))
-        }
-        // As attaching a file, and only where something records — except while one
-        // runs, when it stops it whatever became of the recorder since.
-        Action::RecordVoice => {
-            ctx.recording
-                || (ctx.record_refused.is_none()
-                    && ctx.has_room
-                    && !in_pending
-                    && !matches!(ctx.compose_mode, ComposeMode::Edit(_)))
-        }
-        Action::PlayVoiceNote => ctx.playing_voice_note || ctx.can_play_voice_note,
-        Action::ComposeInEditor => ctx.has_room && !in_pending,
-        Action::JumpToNewest | Action::JumpToOldest | Action::JumpToUnread => {
-            ctx.has_room && ctx.has_messages
-        }
-        Action::CancelCompose => !matches!(ctx.compose_mode, ComposeMode::Normal),
-        // Only where the composer takes the text: it breaks the line there.
-        Action::Newline => {
-            ctx.focus == Pane::Composer && ctx.has_room && !ctx.chat_closed && !in_pending
-        }
-        Action::AcceptInvite | Action::DeclineInvite => ctx.in_invite,
-        Action::WithdrawKnock => ctx.in_knock,
-        Action::RoomInfo | Action::LeaveRoom => ctx.target.is_some(),
-        Action::Search => ctx.has_room && !in_pending,
-        Action::SpaceNext | Action::SpacePrev => !ctx.spaces.is_empty(),
-        Action::ApplyUpdate => ctx.platform.is_browser() && ctx.update_offer,
-        Action::ShowCrashNote => ctx.has_crash_note,
-        Action::ReadNotice => ctx.notice_waits,
-        Action::RestartWorker => ctx.worker_can_restart,
-        Action::OpenCall => ctx.can_open_call,
-        Action::DeclineCall => ctx.ringing_call,
-        Action::IdentityChanges => ctx.identity.is_some(),
-        Action::AcceptIdentity => !matches!(
-            ctx.identity,
-            None | Some(
-                Offer::One {
-                    warning: Warning::VerifiedChanged | Warning::Lapsed,
-                    ..
-                } | Offer::Lapsed(_)
-            )
+        Action::Reply => message(
+            sel.has_selection && !sel.send_lost,
+            "this message was not sent, and its file is gone",
         ),
-        Action::WithdrawVerification => {
-            !ctx.own_replaced
-                && !matches!(
-                    ctx.identity,
-                    None | Some(
-                        Offer::One {
-                            warning: Warning::Changed | Warning::Lapsed,
-                            ..
-                        } | Offer::Lapsed(_)
-                    )
-                )
+        Action::Edit => message(
+            sel.can_edit,
+            match sel.own {
+                true => "this message cannot be edited",
+                false => "you can only edit your own messages",
+            },
+        ),
+        Action::React | Action::MessageDetails => unless(sel.has_selection, SELECT),
+        Action::Delete => message(
+            sel.has_selection && sel.can_redact,
+            "you cannot delete this message",
+        ),
+        // Where Delete is offered, on one's own messages: others' ask for a reason anyway.
+        Action::DeleteWithReason => message(
+            sel.has_selection && sel.can_redact && sel.own,
+            match sel.can_redact {
+                true => "with this message, \"Delete message\" asks for one",
+                false => "you cannot delete this message",
+            },
+        ),
+        Action::PinMessage => message(sel.can_pin, "this message cannot be pinned"),
+        Action::ForwardMessage => message(sel.can_forward, "this message cannot be forwarded"),
+        Action::RetryDecryption => {
+            message(sel.undecryptable, "this message is not waiting for its key")
         }
-        Action::Identity(_) => false,
-        Action::LastRoom => ctx.has_last_room,
-        Action::GoToNewRoom => ctx.has_successor,
-        Action::GoToOldRoom => ctx.has_predecessor,
-        Action::GoToNotSent => ctx.has_not_sent,
+        Action::UserInfo => message(sel.can_user_info, "it is not known who sent this message"),
+        Action::SaveForLater | Action::RemindMe => {
+            message(sel.can_keep, "this message cannot be saved for later")
+        }
+        Action::OpenPinned | Action::Search | Action::ComposeInEditor => in_open_room(),
+        // About the room that room info would show, as in the room's menu.
+        Action::OpenThreads | Action::OpenGallery => why_not_this_room(ctx),
+        Action::InviteUser => why_not_this_room(ctx).or(ctx
+            .may_not_invite
+            .then_some("you are not allowed to invite people here")),
+        // (A summary needs its command too: `not_set_up`.)
+        Action::ArchiveRoom | Action::CatchUp => {
+            why_not_this_room(ctx).or(unless(ctx.connected, NO_ACCOUNT))
+        }
+        Action::Copy => message(sel.can_copy, "there is nothing to copy in this message"),
+        Action::CopyCode => message(sel.can_copy_code, "there is no code in this message"),
+        Action::Save | Action::OpenExternal => message(
+            sel.can_save || ctx.viewer_saves,
+            "there is no picture or file in this message",
+        ),
+        Action::PlayAudio => unless(
+            ctx.audio.can_play || ctx.audio.active,
+            "select a voice or audio message first",
+        ),
+        Action::PauseAudio => unless(
+            ctx.audio.can_pause,
+            match ctx.audio.active {
+                true => "what plays cannot be paused",
+                false => "nothing is playing",
+            },
+        ),
+        Action::Transcribe => note(
+            ctx.notes.transcribe,
+            "select a voice or audio message first",
+        ),
+        Action::TranscribeAgain => note(
+            ctx.notes.transcribe_again,
+            "select a message that has a transcript first",
+        ),
+        Action::Translate => note(ctx.notes.translate, "select a message with text first"),
+        Action::TranslateAgain => note(
+            ctx.notes.translate_again,
+            "select a message that has a translation first",
+        ),
+        Action::Open => message(sel.can_open, "there is nothing to open in this message"),
+        Action::OpenThread => message(
+            sel.can_open_thread,
+            match ctx.thread_open {
+                true => "this is already a thread",
+                false => "this message cannot have a thread now",
+            },
+        ),
+        Action::JumpToReply => message(sel.can_jump_to_reply, "this message is not a reply"),
+        Action::CloseThread => unless(ctx.thread_open, "no thread is open"),
+        Action::EditLast => unless(
+            ctx.can_edit_last,
+            "there is no message of yours to edit here",
+        ),
+        Action::ToggleUnread => match ctx.open_unread {
+            Some(_) => None,
+            None => in_open_room().or(Some(NO_ROOM)),
+        },
+        Action::Attach | Action::PastePicture | Action::CreatePoll | Action::OpenStickers => {
+            to_write()
+        }
+        // As attaching a file, except that one that runs is stopped.
+        Action::RecordVoice => match ctx.recording {
+            true => None,
+            false => to_write(),
+        },
+        Action::PlayVoiceNote => unless(
+            ctx.playing_voice_note || ctx.can_play_voice_note,
+            "no recorded voice message waits here",
+        ),
+        Action::JumpToNewest | Action::JumpToOldest | Action::JumpToUnread => {
+            unless(ctx.has_room, NO_ROOM).or(unless(ctx.has_messages, "there are no messages here"))
+        }
+        Action::CancelCompose => unless(
+            !matches!(ctx.compose_mode, ComposeMode::Normal),
+            "there is no reply or edit to cancel",
+        ),
+        // Only where the composer takes the text: it breaks the line there.
+        Action::Newline => unless(
+            ctx.focus == Pane::Composer && ctx.has_room && !ctx.chat_closed && !in_pending,
+            "only while you write a message",
+        ),
+        Action::AcceptInvite | Action::DeclineInvite => {
+            unless(ctx.in_invite, "no invitation is open")
+        }
+        Action::WithdrawKnock => unless(ctx.in_knock, "no request to join is open"),
+        Action::RoomInfo | Action::LeaveRoom => unless(ctx.target.is_some(), NO_ROOM),
+        Action::SpaceNext | Action::SpacePrev => {
+            unless(!ctx.spaces.is_empty(), "you are not in any space")
+        }
+        Action::ApplyUpdate => unless(
+            ctx.platform.is_browser() && ctx.update_offer,
+            "there is no new build",
+        ),
+        Action::ShowCrashNote => unless(ctx.has_crash_note, "there is no crash note"),
+        Action::ReadNotice => unless(ctx.notice_waits, "no notice is waiting"),
+        Action::RestartWorker => unless(ctx.worker_can_restart, "the connection has not stopped"),
+        Action::OpenCall => unless(ctx.can_open_call, "no call in progress"),
+        Action::DeclineCall => unless(ctx.ringing_call, "no call is ringing"),
+        Action::IdentityChanges | Action::AcceptIdentity | Action::WithdrawVerification => {
+            why_not_identity(action, ctx)
+        }
+        // (Of the window about them, never listed.)
+        Action::Identity(_) => Some(NO_CHANGED_IDENTITY),
+        Action::LastRoom => unless(ctx.has_last_room, "no previous room"),
+        Action::GoToNewRoom => unless(
+            ctx.has_successor,
+            "this room does not continue in another one",
+        ),
+        Action::GoToOldRoom => unless(
+            ctx.has_predecessor,
+            "this room does not continue an older one",
+        ),
+        Action::GoToNotSent => unless(
+            ctx.has_not_sent,
+            "nothing is held up here by something that was not sent",
+        ),
         Action::JumpToDate | Action::SendNotice => {
-            ctx.has_room
-                && !in_pending
-                && !ctx.chat_closed
-                && !matches!(ctx.compose_mode, ComposeMode::Edit(_))
+            to_write().or(ctx.chat_closed.then_some(NO_CHAT))
         }
-        Action::ContextMenu => ctx.focus != Pane::Timeline || sel.has_selection,
+        Action::ContextMenu => unless(
+            ctx.focus != Pane::Timeline || sel.has_selection,
+            NONE_SELECTED,
+        ),
         Action::Quit
         | Action::Suspend
         | Action::FocusNext
@@ -389,7 +499,36 @@ pub(super) fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         | Action::Devices(_)
         | Action::SeekAudio(_)
         | Action::OpenSaved
-        | Action::Doctor => true,
+        | Action::PlaybackSpeed
+        | Action::Doctor => None,
+    }
+}
+
+const NO_CHANGED_IDENTITY: &str = "nobody's identity has changed here";
+
+/// [`why_not`] of what is done about people whose identity changed.
+fn why_not_identity(action: Action, ctx: &PaletteContext) -> Option<&'static str> {
+    // With several of them, a window asks who is meant.
+    let warning = match &ctx.identity {
+        None => return Some(NO_CHANGED_IDENTITY),
+        Some(Offer::One { warning, .. }) => Some(*warning),
+        Some(Offer::Lapsed(_)) => Some(Warning::Lapsed),
+        Some(Offer::Many(_)) => None,
+    };
+    let withdraws = action == Action::WithdrawVerification;
+    if withdraws && ctx.own_replaced {
+        return Some("your own identity has changed: that comes first");
+    }
+    if action == Action::IdentityChanges {
+        return None;
+    }
+    match (warning?, withdraws) {
+        (Warning::VerifiedChanged, false) => {
+            Some("they were verified: withdraw that, or verify them again")
+        }
+        (Warning::Changed, true) => Some("they were not verified"),
+        (Warning::Lapsed, _) => Some("verify them again instead"),
+        (Warning::VerifiedChanged, true) | (Warning::Changed, false) => None,
     }
 }
 
@@ -473,7 +612,7 @@ pub(super) fn title<'a>(
         },
         Action::PlayVoiceNote if ctx.playing_voice_note => "Stop waiting voice message".into(),
         Action::ContextMenu if ctx.focus == Pane::Timeline && !ctx.selection.has_selection => {
-            Cow::Owned(format!("{description} (no message is selected)"))
+            Cow::Owned(format!("{description} ({NONE_SELECTED})"))
         }
         Action::AcceptIdentity => match &ctx.identity {
             Some(Offer::One {

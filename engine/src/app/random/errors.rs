@@ -181,10 +181,10 @@ pub(super) fn of(app: &App) -> Option<String> {
             }
         },
         Modal::Threads(list) => list.failure(),
+        Modal::Palette(palette) => palette.refusal(),
         Modal::Emoji(_)
         | Modal::QuickReact(_)
         | Modal::Settings(_)
-        | Modal::Palette(_)
         | Modal::Search(_)
         | Modal::GlobalSearch(_)
         | Modal::Menu(_)
@@ -327,6 +327,7 @@ fn say(app: &mut App, why: &'static str) {
         Modal::Keywords(popup) => popup.error = error(),
         Modal::Keybinds(editor) => editor.feedback = Some((why.to_owned(), true)),
         Modal::Threads(list) => list.failed(why),
+        Modal::Palette(palette) => palette.say_why_not(why.to_owned()),
         Modal::Sessions(popup) => match &mut popup.stage {
             SessionStage::Rename(form) => form.error = error(),
             SessionStage::SignOut(form) => form.error = error(),
@@ -371,7 +372,6 @@ fn say(app: &mut App, why: &'static str) {
         Modal::Emoji(_)
         | Modal::QuickReact(_)
         | Modal::Settings(_)
-        | Modal::Palette(_)
         | Modal::Search(_)
         | Modal::GlobalSearch(_)
         | Modal::Menu(_)

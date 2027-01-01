@@ -17,8 +17,9 @@
 //! 1. Its variant in [`Action`], and its row here. If it gets a default key: a `bind` in
 //!    `keymap/defaults.rs`.
 //! 2. What it does: an arm in `App::carry_out`.
-//! 3. When it can be done: an arm in `action_enabled` in `palette/actions.rs`. If the palette calls
-//!    it by another name than column 6, or by one that changes: an arm in `title`, there too.
+//! 3. When it can be done, and what is said when it cannot: an arm in `why_not` in
+//!    `palette/actions.rs`. If the palette calls it by another name than column 6, or by one that
+//!    changes: an arm in `title`, there too.
 //!
 //! The compiler asks for these three. Tests ask whether column 3 agrees with what the action does
 //! (`app/needs.rs`), whether the palette lists it as column 5 says, and for a way to it on a phone

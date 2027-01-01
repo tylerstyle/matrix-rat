@@ -305,12 +305,19 @@ impl App {
     }
 
     pub(super) fn run_palette_at(&mut self, filtered_index: usize) {
+        // Before anything of it is taken: it stays open, and the next entry is chosen from it.
+        if let Some(Modal::Palette(palette)) = &mut self.modal
+            && palette.refuses(filtered_index)
+        {
+            self.dirty = true;
+            return;
+        }
         let (entry, pick, message_target, audio_is_stop, changed_person) = match &mut self.modal {
             Some(Modal::Palette(palette)) => {
                 let entry = palette.entry_at(filtered_index).cloned();
                 let pick = entry
                     .as_ref()
-                    .filter(|e| e.enabled && matches!(e.target, Target::Room(_)))
+                    .filter(|e| matches!(e.target, Target::Room(_)))
                     .and_then(|_| palette.pick.take());
                 let message_target = palette.message_target.take();
                 let audio_is_stop = palette.audio_is_stop;
@@ -322,9 +329,6 @@ impl App {
         let Some(entry) = entry else {
             return;
         };
-        if !entry.enabled {
-            return;
-        }
         // Close before dispatching so actions that open another modal (Settings, Emoji,
         // Verify, Logout confirmation) are not blocked by `self.modal.is_none()`.
         self.modal = None;
@@ -548,6 +552,9 @@ fn palette_action_targets_message(action: Action, viewer_saves: bool, focus: Pan
         About::App | About::Chat => action == Action::ContextMenu && focus == Pane::Timeline,
     }
 }
+
+#[cfg(test)]
+mod refused_tests;
 
 #[cfg(test)]
 mod tests {

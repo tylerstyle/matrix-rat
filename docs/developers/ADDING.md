@@ -35,7 +35,7 @@ The example is `Action::Doctor`, which opens "What the app found here".
 |---|---|
 | `action/table.rs` | the row. An action that no key can be bound to is named in the second half of the table. |
 | `App::carry_out` in `app/perform.rs` | which function does it |
-| `action_enabled` in `palette/actions.rs` | when the palette greys it |
+| `why_not` in `palette/actions.rs` | when the palette greys it, and the reason it gives when it is chosen |
 
 **The tests ask:**
 

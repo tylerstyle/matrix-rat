@@ -29,7 +29,7 @@ impl App {
             return Some("browser cannot play audio");
         }
         if self.audio.ssh {
-            return Some("over SSH");
+            return Some("not over SSH");
         }
         match &self.audio.player {
             Ok(player) => match player.speed_support() {

@@ -1,6 +1,7 @@
 //! The palette's entries for the settings: each is called as its row in the settings, says what the
 //! row says, and is found by a few more words.
 
+use super::actions::NO_ACCOUNT;
 use super::context::PaletteContext;
 use super::{Category, Entry, Target, push_entry};
 use crate::action::Action;
@@ -12,8 +13,11 @@ pub(super) fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         title: &'static str,
         hint: Option<String>,
         aliases: &'static [&'static str],
-        enabled: bool,
+        why_not: Option<&'static str>,
     }
+
+    let no_account = (!ctx.connected).then_some(NO_ACCOUNT);
+    let no_key_files = (!ctx.platform.has_key_files()).then_some("not available in the browser");
 
     // The entry of a setting: named as its row in the settings, and saying what it says.
     let row = |setting: Setting, aliases: &'static [&'static str]| SettingItem {
@@ -28,7 +32,7 @@ pub(super) fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             | SettingKind::State => ctx.setting_value(setting),
         },
         aliases,
-        enabled: true,
+        why_not: None,
     };
 
     let items = [
@@ -58,7 +62,7 @@ pub(super) fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         SettingItem {
             // Why it cannot be switched, in fewer words than the row has.
             hint: Some(ctx.push_when_closed.to_owned()),
-            enabled: ctx.push_switchable,
+            why_not: (!ctx.push_switchable).then_some(ctx.push_when_closed),
             ..row(
                 Setting::PushWhenClosed,
                 &[
@@ -175,7 +179,7 @@ pub(super) fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             &["voice messages", "sound", "mpv", "setting"],
         ),
         SettingItem {
-            enabled: ctx.audio.speed_refused.is_none(),
+            why_not: ctx.audio.speed_refused,
             ..row(
                 Setting::PlaybackSpeed,
                 &[
@@ -254,11 +258,11 @@ pub(super) fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             title: "Encryption / Verify device",
             hint: ctx.setting_value(Setting::Encryption),
             aliases: Action::StartVerification.facts().words,
-            enabled: true,
+            why_not: None,
         },
         SettingItem {
             title: "Sessions (devices)",
-            enabled: ctx.connected,
+            why_not: no_account,
             ..row(
                 Setting::Sessions,
                 &[
@@ -283,11 +287,11 @@ pub(super) fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
                 "qr login",
                 "sessions",
             ],
-            enabled: ctx.connected && ctx.add_device_refused.is_none(),
+            why_not: no_account.or(ctx.add_device_refused),
         },
         SettingItem {
             title: "Key backup and recovery",
-            enabled: ctx.connected,
+            why_not: no_account,
             ..row(
                 Setting::KeyBackup,
                 &[
@@ -311,7 +315,7 @@ pub(super) fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
                 "enable backup",
                 "encryption",
             ],
-            enabled: ctx.connected && ctx.recovery_set_up_refused.is_none(),
+            why_not: no_account.or(ctx.recovery_set_up_refused),
         },
         SettingItem {
             target: Target::Action(Action::Devices(crate::devices::Click::ResetRecoveryKey)),
@@ -323,7 +327,7 @@ pub(super) fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
                 "lost recovery key",
                 "encryption",
             ],
-            enabled: ctx.connected && ctx.recovery_reset_refused.is_none(),
+            why_not: no_account.or(ctx.recovery_reset_refused),
         },
         SettingItem {
             target: Target::Action(Action::Devices(crate::devices::Click::Catch)),
@@ -336,37 +340,35 @@ pub(super) fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
                 "logged out",
                 "encryption",
             ],
-            enabled: ctx.connected && ctx.catch_refused.is_none(),
+            why_not: no_account.or(ctx.catch_refused),
         },
         SettingItem {
             target: Target::Action(Action::Devices(crate::devices::Click::Export)),
             title: "Export message keys to a file…",
-            hint: (!ctx.platform.has_key_files())
-                .then(|| "not available in the browser".to_owned()),
+            hint: no_key_files.map(str::to_owned),
             aliases: &["export room keys", "e2e keys", "key file", "encryption"],
-            enabled: ctx.connected && ctx.platform.has_key_files(),
+            why_not: no_account.or(no_key_files),
         },
         SettingItem {
             target: Target::Action(Action::Devices(crate::devices::Click::Import)),
             title: "Import message keys from a file…",
-            hint: (!ctx.platform.has_key_files())
-                .then(|| "not available in the browser".to_owned()),
+            hint: no_key_files.map(str::to_owned),
             aliases: &["import room keys", "e2e keys", "key file", "encryption"],
-            enabled: ctx.connected && ctx.platform.has_key_files(),
+            why_not: no_account.or(no_key_files),
         },
         SettingItem {
             // "none", as the entries around it write.
             hint: ctx
                 .setting_value(Setting::IgnoredUsers)
                 .map(|value| value.to_lowercase()),
-            enabled: ctx.connected,
+            why_not: no_account,
             ..row(
                 Setting::IgnoredUsers,
                 &["blocked users", "mute", "safety", "setting"],
             )
         },
         SettingItem {
-            enabled: ctx.connected,
+            why_not: no_account,
             ..row(
                 Setting::Logout,
                 &["logout", "sign out", "account", "setting"],
@@ -383,7 +385,7 @@ pub(super) fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             item.hint,
             item.title,
             item.aliases,
-            item.enabled,
+            item.why_not,
             3,
         );
     }

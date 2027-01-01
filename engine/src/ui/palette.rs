@@ -5,7 +5,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
 
 use super::hit::{HitId, InputTarget};
-use super::modal::{centered, popup, row};
+use super::modal::{centered, draw_last_row, popup, row, rows_of_error};
 use crate::app::App;
 use crate::palette::{Category, Palette, Pick};
 use crate::text::{truncate, width};
@@ -114,7 +114,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, palette: &mut Palette)
         1
     };
 
-    let list_height = inner.height.saturating_sub(list_y) as usize;
+    // Why an entry cannot be done stands below the list, which gives way to it from below.
+    palette.forget_old_refusal();
+    let refusal = palette.refusal().map(str::to_owned);
+    let free = inner.height.saturating_sub(list_y);
+    let told = refusal
+        .as_ref()
+        .map_or(0, |refusal| rows_of_error(refusal, inner.width, free));
+    let list_height = free.saturating_sub(told) as usize;
     if list_height == 0 {
         return;
     }
@@ -237,5 +244,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, palette: &mut Palette)
             frame.buffer_mut().set_style(rect, theme.style(bg));
         }
         app.hits.add(rect, HitId::Palette(vis));
+    }
+    if let Some(refusal) = refusal {
+        draw_last_row(frame, app, inner, (&refusal, Role::Error));
     }
 }
