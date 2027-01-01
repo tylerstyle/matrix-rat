@@ -74,3 +74,25 @@ async fn a_poll_is_ended_while_the_servers_sync_fails() {
         .await;
     end(&mut app, events).await;
 }
+
+/// What the server answered in one session is no news of the next: before the bar says offline there,
+/// that session has told of a failure of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_does_not_go_by_what_the_server_answered_in_the_one_before() {
+    let stage = Stage::new("unwell-anew", false, false).await;
+    let (mut app, mut events) = open_src_for_forward(&stage).await;
+    stage.turns.broken.store(true, Ordering::SeqCst);
+    goes_offline(&mut app, &mut events).await;
+    let there = |app: &App| !app.connection_lost();
+    pump_until(&mut app, &mut events, "an answer", |_| false, there).await;
+    end(&mut app, events).await;
+
+    stage.turns.gone.store(true, Ordering::SeqCst);
+    app.on_worker_crashed(true);
+    let (handle, mut events) = spawn_worker(&stage.root);
+    app.attach_worker(handle);
+    // (It stops right there, whatever comes next.)
+    goes_offline(&mut app, &mut events).await;
+    assert!(app.connection_lost());
+    end(&mut app, events).await;
+}

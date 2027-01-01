@@ -43,6 +43,8 @@ pub(super) struct Turns {
     pub(super) down: AtomicBool,
     /// Answers everything with HTTP 500: a server that has a problem of its own.
     pub(super) broken: AtomicBool,
+    /// Cuts every connection: nobody is there to ask.
+    pub(super) gone: AtomicBool,
     /// Holds sliding-sync requests open until the client closes them (proves `PauseSync` ran).
     pub(super) hold_sync: AtomicBool,
     /// Number of sliding-sync requests currently held open at the stand-in server.
@@ -74,6 +76,7 @@ impl Turns {
             told_bob: AtomicBool::new(with_bob),
             down: AtomicBool::new(false),
             broken: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
             hold_sync: AtomicBool::new(false),
             held_syncs: Arc::new(AtomicUsize::new(0)),
             late_lists: AtomicBool::new(false),
@@ -378,6 +381,9 @@ impl Stage {
             json!({}),
             Box::new(move |request| {
                 let path = request.path.as_str();
+                if now.gone.load(Ordering::SeqCst) {
+                    return Some(fake::Reply::Cut);
+                }
                 if now.broken.load(Ordering::SeqCst) {
                     let broken = json!({ "errcode": "M_UNKNOWN", "error": "Internal error" });
                     return Some(fake::Reply::Status(500, broken.to_string()));
