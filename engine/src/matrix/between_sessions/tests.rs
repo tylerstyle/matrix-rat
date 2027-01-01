@@ -308,7 +308,7 @@ fn a_refusal_that_is_told_after_a_colon_goes_on_from_there() {
             }) => ("archive", why),
             _ => continue,
         };
-        assert_eq!(reason, RESTARTS, "{kind}");
+        assert_eq!(reason, "the connection restarts", "{kind}");
         told.insert(kind);
     }
     assert_eq!(told.len(), 7, "{told:?}");

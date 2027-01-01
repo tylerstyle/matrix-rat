@@ -27,15 +27,16 @@ fn with_an_account() -> PaletteContext {
 }
 
 fn all_say(cases: &[Case]) {
+    let mut wrong = Vec::new();
     for (arrange, action, expected) in cases {
         let mut ctx = with_an_account();
         arrange(&mut ctx);
-        assert_eq!(
-            said(&ctx, *action).as_deref(),
-            Some(*expected),
-            "{action:?}"
-        );
+        let said = said(&ctx, *action);
+        if said.as_deref() != Some(*expected) {
+            wrong.push(format!("{said:?} instead of {expected:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 fn selected(ctx: &mut PaletteContext) {
