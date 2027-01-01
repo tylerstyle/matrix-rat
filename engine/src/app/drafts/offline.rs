@@ -277,6 +277,11 @@ impl OfflineDrafts {
         !self.last_saves.is_empty()
     }
 
+    /// Whether that is so of the last one of `scope`.
+    pub(super) fn waits_for_an_answer_to(&self, scope: &Scope) -> bool {
+        self.last_saves.contains_key(scope)
+    }
+
     /// The room is gone, and nothing that is said of its drafts counts any more.
     pub(super) fn no_answer_from(&mut self, room_id: &str) {
         self.last_saves.retain(|(room, _), _| room != room_id);

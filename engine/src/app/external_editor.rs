@@ -302,6 +302,12 @@ mod tests {
         app.composer.insert("gone");
         app.save_draft();
         assert_eq!(saves(&mut commands), ["!a=gone"]);
+        let save = app.hand_over_for_test("!a", None);
+        app.on_matrix(crate::matrix::MatrixEvent::DraftSaved {
+            room_id: "!a".to_owned(),
+            thread: None,
+            save,
+        });
         write_in_editor(&mut app, |_| Some(" \n".to_owned()));
         assert_eq!(app.composer.text(), "");
         app.save_idle_draft(Duration::ZERO);

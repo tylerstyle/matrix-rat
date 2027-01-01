@@ -1,6 +1,7 @@
 //! Drafts that survive a restart. Unsent text already stays with its room or thread
 //! while the app runs; here it is also handed to the worker, which keeps it in the
-//! session's store: when a conversation is left, after a pause in typing, and at quit.
+//! session's store: after a pause in typing, every few seconds without one, when a
+//! conversation is left, and at quit.
 //! The worker reports what is stored when a conversation is opened for the first time.
 //! That may take a moment, and the user need not wait for it: a stored draft they have not
 //! seen is never written over ([`Drafts::told`]), but put above what they wrote meanwhile
@@ -16,6 +17,7 @@
 //! | File | Holds |
 //! |---|---|
 //! | `saving.rs` | noticing that it changed, and having it stored |
+//! | `due.rs` | when it is stored by itself while it is being written |
 //! | `stored.rs` | a stored one comes while the user may be writing already |
 //! | `unseen.rs` | it came by itself and must not go out before the user saw it |
 //! | `aside.rs` | it waits behind a command or a message that is being changed |
@@ -35,6 +37,7 @@
 mod accounts;
 mod aside;
 mod closing;
+mod due;
 mod file;
 mod from_file;
 mod known;
@@ -57,6 +60,7 @@ mod orders;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use aside::AsideDraft;
+use due::Changed;
 use sends::Handed;
 use unseen::Unseen;
 
@@ -72,6 +76,7 @@ use crate::time::Instant;
 #[cfg(not(target_family = "wasm"))]
 pub use accounts::bring_back as bring_back_pending_drafts;
 pub(super) use aside::starts_with_slash;
+pub(super) use due::IDLE;
 #[cfg(test)]
 pub use file::PendingDraft;
 #[cfg(not(target_family = "wasm"))]
@@ -82,7 +87,6 @@ pub use file::{
 #[cfg(not(target_family = "wasm"))]
 pub use limits::keep_left_out_drafts;
 pub use offline::OfflineDrafts;
-pub(super) use saving::IDLE;
 pub(super) use sends::Hand;
 pub(super) use unseen::Hold;
 
@@ -95,8 +99,8 @@ pub struct Drafts {
     seen: Option<(Scope, String)>,
     /// The draft changed since that conversation was opened.
     touched: bool,
-    /// When the draft last changed, if that has not been dealt with yet.
-    changed: Option<Instant>,
+    /// Since when the draft has changes that have not been dealt with yet, if it has any.
+    changed: Option<Changed>,
     /// The conversations whose stored draft came here, or gave way to a newer one that
     /// was written with it in view. For all others the store may hold one nobody has seen
     /// yet, and what is written there goes below it (`MatrixCmd::SaveDraft`). Stays over

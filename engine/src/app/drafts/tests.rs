@@ -129,6 +129,16 @@ pub(super) fn refused(app: &mut App, room_id: &str) {
     });
 }
 
+/// The store says it has a conversation's draft, as it was last handed over.
+pub(super) fn taken(app: &mut App, room_id: &str) {
+    let save = app.hand_over_for_test(room_id, None);
+    app.on_matrix(MatrixEvent::DraftSaved {
+        room_id: room_id.to_owned(),
+        thread: None,
+        save,
+    });
+}
+
 /// The store has taken every draft that was handed to it so far.
 pub(super) fn all_taken(app: &mut App, commands: &mut UnboundedReceiver<MatrixCmd>) {
     while let Ok(command) = commands.try_recv() {

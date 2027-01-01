@@ -1,6 +1,6 @@
-//! The draft on its way into the store, which the worker writes: after a pause in typing, when the
-//! conversation is left, and as the app closes. If the store refuses one it is tried again, less and
-//! less often. Those of a room that is gone are forgotten, here and there.
+//! The draft on its way into the store, which the worker writes: while it is being written
+//! (`due.rs`), when the conversation is left, and as the app closes. If the store refuses one it is
+//! tried again, less and less often. Those of a room that is gone are forgotten, here and there.
 //!
 //! While there is no worker to take it, `offline.rs` keeps it.
 
@@ -12,11 +12,6 @@ use crate::app::attach::Scope;
 use crate::app::{App, ComposeMode};
 use crate::matrix::MatrixCmd;
 use crate::time::Instant;
-
-/// How long nothing must be typed before the draft is saved, so that a crash, a kill
-/// or a closed tab loses little: at most what was typed in the last second. (A write
-/// to the store costs little next to that; it was 3 s.)
-pub(in crate::app) const IDLE: Duration = Duration::from_secs(1);
 
 /// How often the user is told at most that a draft could not be stored (it is tried
 /// again after each pause meanwhile).
@@ -50,7 +45,7 @@ impl App {
                 if *last != text {
                     *last = text;
                     self.drafts.touched = true;
-                    self.drafts.changed = Some(Instant::now());
+                    self.drafts.changed_now();
                     // A new draft: the store gets its first try soon again.
                     self.drafts.refusals.remove(&scope);
                 }
@@ -142,7 +137,10 @@ impl App {
             return;
         };
         let text = self.draft_text(&scope);
-        self.drafts.changed = None;
+        if self.drafts.changed.take().is_some() {
+            // What the store has refused since it changed was an older text.
+            self.drafts.refusals.remove(&scope);
+        }
         // What was sent from here stays stored above it until the send queue holds it
         // (`draft_queued`), so that a failure, a crash or a kill meanwhile never loses
         // it, nor what is written meanwhile.
@@ -354,15 +352,6 @@ impl App {
             Some((scope.clone(), text?))
         });
         each.collect()
-    }
-
-    /// Every tick: saves the draft once nothing was typed for `wait`.
-    pub(in crate::app) fn save_idle_draft(&mut self, wait: Duration) {
-        self.note_draft();
-        if self.drafts.changed.is_some_and(|at| at.elapsed() >= wait) {
-            self.save_draft();
-        }
-        self.retry_unsaved_drafts(wait);
     }
 
     /// A room is gone from the list (left, declined, or removed from it): nothing
