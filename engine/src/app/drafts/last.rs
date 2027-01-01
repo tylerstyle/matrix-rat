@@ -50,7 +50,9 @@ impl OfflineDrafts {
                 }
             }
             if let Some(draft) = self.file_waits.get_mut(scope).filter(|_| file)
+                // (Or the store has it with more above it: a draft that was told since.)
                 && let Some(rest) = without(&draft.text, text)
+                    .or_else(|| holds(text, &draft.text).then_some(""))
             {
                 if rest.is_empty() {
                     self.file_waits.remove(scope);

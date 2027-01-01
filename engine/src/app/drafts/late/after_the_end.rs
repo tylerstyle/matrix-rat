@@ -455,6 +455,28 @@ fn a_text_that_only_the_file_had_is_there_once_as_well() {
     }
 }
 
+/// The store tells its draft above what the file waits for, and the session ends before that is
+/// stored as one. The store it had keeps all of it. So the file waits for nothing any more: the next
+/// store would be given a part of the draft once more.
+#[test]
+fn what_the_store_has_kept_below_another_text_leaves_the_file() {
+    let mut run = Run::new(false);
+    run.type_text("mine");
+    run.read_file(OLD, true);
+    assert_eq!(run.composer(), format!("{OLD}\n\nmine"));
+    run.app.on_matrix(MatrixEvent::Draft {
+        room_id: run.scope.0.clone(),
+        thread: None,
+        text: "told".to_owned(),
+    });
+    let whole = format!("told\n\n{OLD}\n\nmine");
+    assert_eq!(run.composer(), whole);
+    run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+    let kept = run.keeps_the_last();
+    assert_eq!(kept.iter().map(|it| &it.text).collect::<Vec<_>>(), [&whole]);
+    assert!(run.quit_file().is_none());
+}
+
 /// A draft came back, and the user has not touched it. Closed at the login screen before it has read
 /// the drafts file, the app leaves there only what that had itself. Until the user was told what
 /// came back the next start says it once more, and then all of the file goes below it.
