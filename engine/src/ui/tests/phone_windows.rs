@@ -726,3 +726,77 @@ fn phone_choice_wrapping_and_toast_lifetimes() {
         assert!(app.toast.is_none(), "truncated toast must expire after 8 s");
     }
 }
+
+/// "Could not report message: the serve…" says nothing that the user does not see already.
+#[test]
+fn a_phone_says_why_something_failed_however_narrow_it_is() {
+    use crate::ui::hit::HitId;
+
+    for (columns, text, expected) in [
+        // All of it fits.
+        (
+            41,
+            "Could not play it: it took too long",
+            "Could not play it: it took too long",
+        ),
+        // Of what failed there is room for the beginning.
+        (
+            41,
+            "Could not archive the room: the server refused",
+            "Could not arch…: the server refused",
+        ),
+        (
+            41,
+            "Could not ignore user: it took too long",
+            "Could not ignore…: it took too long",
+        ),
+        // And here there is none.
+        (
+            41,
+            "Could not report message: the server could not be reached",
+            "The server could not be reached",
+        ),
+        (
+            41,
+            "Could not try again: the server does not allow it",
+            "The server does not allow it",
+        ),
+        (
+            41,
+            "Could not archive the room: the server has a problem; try again later",
+            "The server has a problem; try agai…",
+        ),
+        (
+            41,
+            "Could not send: the server refused: 2 of 3 files were not sent. Attach them again",
+            "The server refused: 2 of 3 files w…",
+        ),
+        (
+            30,
+            "Could not ignore user: it took too long",
+            "It took too long",
+        ),
+        // What is no failure, or has no reason, is cut at its end as ever.
+        (
+            41,
+            "Notifications: blocked by browser; allow them in site settings",
+            "Notifications: blocked by browser;…",
+        ),
+        (
+            41,
+            "Could not find the message that this one answers to",
+            "Could not find the message that th…",
+        ),
+    ] {
+        let mut app = App::demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        app.show_toast(text);
+        let shown = render(&mut app, columns, 23);
+        assert!(shown.contains(expected), "{columns}, {text:?}:\n{shown}");
+        // The whole of it is a tap away.
+        let whole = app.hits.rect_of(HitId::ToastDetails);
+        assert_eq!(whole.is_some(), text != expected, "{columns}, {text:?}");
+        assert_eq!(app.toast_truncated, text != expected);
+    }
+}

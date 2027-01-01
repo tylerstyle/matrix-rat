@@ -177,7 +177,7 @@ fn draw_phone(frame: &mut Frame, app: &mut App, area: Rect) {
         let pill = if open_room { width(OPEN_PILL) + 1 } else { 0 };
         let pad = if room >= 4 { " " } else { "" };
         let left = room.saturating_sub(pill + 2 * pad.len()).max(1);
-        let words = format!("{pad}{}{pad}", truncate(text, left));
+        let words = format!("{pad}{}{pad}", on_one_row(text, left));
         app.toast_truncated = width(text) > left;
         let mut row = Row::new(&app.theme, centred(width(&words) + pill));
         let words = row.write(words, Role::Toast);
@@ -208,6 +208,30 @@ fn draw_phone(frame: &mut Frame, app: &mut App, area: Rect) {
     let pieces = pack(short, room);
     let blank = before(total(&pieces));
     draw_pieces(frame, app, pieces, area, blank);
+}
+
+/// `text` on the `room` columns of a phone's row. That something came to nothing its user sees, and
+/// wants to know why: where not all of a failure fits, its reason stays, and of what failed the
+/// beginning, if there is room for more than that it could not be done. Anything else is cut at its
+/// end.
+fn on_one_row(text: &str, room: usize) -> String {
+    const COULD_NOT: &str = "Could not ";
+    // (Three letters of what, and the "…".)
+    const LEAST: usize = COULD_NOT.len() + 4;
+    let failed = text.starts_with(COULD_NOT) && width(text) > room;
+    let Some((what, why)) = text.split_once(": ").filter(|_| failed) else {
+        return truncate(text, room);
+    };
+    match room.checked_sub(width(why) + 2) {
+        Some(left) if left >= LEAST => format!("{}: {why}", truncate(what, left)),
+        Some(_) | None => truncate(&as_a_sentence(why), room),
+    }
+}
+
+fn as_a_sentence(words: &str) -> String {
+    let mut letters = words.chars();
+    let first = letters.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(letters).collect()
 }
 
 /// `line` without its first `blank` columns.
