@@ -322,14 +322,14 @@ async fn pending_drafts_shell_lifecycle_survives_blocked_reauth_early_quit_and_f
         if let MatrixCmd::SaveDraft {
             room_id,
             text,
-            tell,
+            save,
             ..
         } = cmd
         {
-            assert!(tell, "the worker is to say so");
             app5.on_matrix(MatrixEvent::DraftSaved {
                 room_id: room_id.clone(),
                 thread: None,
+                save,
             });
             alice_drafts.push((room_id, text));
         }
@@ -354,7 +354,7 @@ async fn pending_drafts_shell_lifecycle_survives_blocked_reauth_early_quit_and_f
 async fn a_quit_leaves_the_drafts_file_until_the_store_holds_its_drafts() {
     use super::super::{App, Config};
     use crate::app::PendingDraftsLoad::{Missing, Ready};
-    use crate::matrix::{MatrixEvent, MatrixHandle, matrix_event_channel};
+    use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, matrix_event_channel};
 
     let dir = std::env::temp_dir().join(format!(
         "matrix-rat-pending-drafts-stored-{}",
@@ -369,7 +369,7 @@ async fn a_quit_leaves_the_drafts_file_until_the_store_holds_its_drafts() {
             br#"{"version":1,"owner":"@alice:x","drafts":[{"room_id":"!a:x","thread":null,"text":"kept"}]}"#,
         )
         .unwrap();
-        let (matrix, _commands) = MatrixHandle::for_test();
+        let (matrix, mut commands) = MatrixHandle::for_test();
         let mut app = App::new_in_scheme(
             &Config::default(),
             Box::new(crate::storage::MemStorage::default()),
@@ -386,10 +386,17 @@ async fn a_quit_leaves_the_drafts_file_until_the_store_holds_its_drafts() {
         io.on_loaded(&mut app, loaded);
 
         let (events, received) = matrix_event_channel();
+        let handed = std::iter::from_fn(|| commands.try_recv().ok());
+        let handed = handed.filter_map(|command| match command {
+            MatrixCmd::SaveDraft { save, .. } => Some(save),
+            _ => None,
+        });
+        let save = handed.last().expect("the draft was handed over");
         if stored {
             let _ = events.send(MatrixEvent::DraftSaved {
                 room_id: "!a:x".to_owned(),
                 thread: None,
+                save,
             });
         }
         drop(events);

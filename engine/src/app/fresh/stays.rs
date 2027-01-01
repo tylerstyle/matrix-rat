@@ -76,6 +76,7 @@ pub(super) const STAYS: &[Stays] = &[
             "dir_search_gen",
             "doctor_generation",
             "drafts.sends",
+            "offline_drafts.saves",
             "fs_queries.next_id",
             "generation",
             "identities.last_number",
@@ -297,5 +298,16 @@ pub(super) const STAYS: &[Stays] = &[
         why: "what the store of the session that has just ended was given last: what of it that \
               has kept is said after this",
         fields: &["offline_drafts.given"],
+    },
+    Stays {
+        when: When::ForItsAccount,
+        why: "the drafts that its store has not said it holds, for the next page of the browser \
+              (the terminal app has only those of its file here), and which answer to them counts",
+        fields: &[
+            "offline_drafts.applied_file_owner",
+            "offline_drafts.file_changed",
+            "offline_drafts.file_waits",
+            "offline_drafts.last_saves",
+        ],
     },
 ];

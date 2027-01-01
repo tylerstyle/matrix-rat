@@ -455,6 +455,7 @@ fn by_hand(generation: u64) -> Vec<MatrixEvent> {
         MatrixEvent::DraftNotSaved {
             room_id: a(),
             thread: None,
+            save: 1,
         },
         MatrixEvent::IgnoredUsers(vec!["@spam:example.org".into()]),
         MatrixEvent::IgnoreResult {
@@ -1023,6 +1024,7 @@ fn what_a_login_needs_is_heard_after_a_session_has_ended() {
             MatrixEvent::DraftSaved {
                 room_id: "!a".into(),
                 thread: None,
+                save: 1,
             },
             |app| format!("{:?}", app.offline_drafts).contains("file_waits: 0"),
         ),

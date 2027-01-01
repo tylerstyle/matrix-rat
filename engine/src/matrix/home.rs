@@ -442,7 +442,7 @@ pub(super) mod tests {
             room_id: ROOM.into(),
             text: "hello".into(),
             below_stored: false,
-            tell: true,
+            save: 1,
         },
         MatrixCmd::ForgetDrafts { .. } => MatrixCmd::ForgetDrafts {
             room_id: ROOM.into(),

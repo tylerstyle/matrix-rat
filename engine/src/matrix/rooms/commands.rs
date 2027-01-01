@@ -816,7 +816,7 @@ impl Timelines {
                 room_id,
                 text,
                 below_stored,
-                tell,
+                save,
             } => {
                 // Awaited here, not in a task of its own: drafts reach the store in
                 // the order they were written, and the one the UI sends right before
@@ -840,20 +840,21 @@ impl Timelines {
                     });
                 }
                 let thread = self.thread.clone();
-                match saved {
-                    Ok(()) if tell => {
-                        let _ = self
-                            .events
-                            .send(MatrixEvent::DraftSaved { room_id, thread });
-                    }
-                    Ok(()) => {}
+                let _ = self.events.send(match saved {
+                    Ok(()) => MatrixEvent::DraftSaved {
+                        room_id,
+                        thread,
+                        save,
+                    },
                     Err(err) => {
                         tracing::warn!(why = %logsafe::kind_any(&err), "could not save the draft");
-                        let _ = self
-                            .events
-                            .send(MatrixEvent::DraftNotSaved { room_id, thread });
+                        MatrixEvent::DraftNotSaved {
+                            room_id,
+                            thread,
+                            save,
+                        }
                     }
-                }
+                });
             }
             MatrixCmd::ForgetDrafts { room_id, threads } => {
                 // Told again, should the room come back.

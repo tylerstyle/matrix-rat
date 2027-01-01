@@ -55,7 +55,7 @@ pub(super) async fn has_begun_three(name: &str) -> (Stage, Person) {
             room_id: ROOM.to_owned(),
             text: IN_THREAD.to_owned(),
             below_stored: false,
-            tell: false,
+            save: 1,
         }),
     });
     alice.quits().await;

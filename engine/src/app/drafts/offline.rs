@@ -63,8 +63,9 @@ struct NewStore {
 /// `NeedLogin`, `Blocked`) never discard unsent drafts. Only an explicit user logout
 /// clears them; only a `LoggedIn` for the matching account flushes them into the store.
 ///
-/// The browser shell keeps no on-disk offline-drafts file; `pending-drafts.json` is
-/// persisted only by the terminal shell on quit.
+/// The terminal shell writes them into `pending-drafts.json` on quit. A page of the browser
+/// leaves what its store has not confirmed in the browser's storage (`reload.rs`); what is said
+/// of "the file" here is said of that as well.
 #[derive(Default)]
 pub struct OfflineDrafts {
     /// Most recent account that recorded or restored offline drafts (`@user:server`),
@@ -80,8 +81,16 @@ pub struct OfflineDrafts {
     /// ([`MatrixEvent::DraftSaved`]), with the draft as it is now. Until then the file is
     /// what keeps it, and stays; a quit before then writes these again.
     ///
+    /// In the browser these are all drafts that the store has not said it holds.
+    ///
     /// [`MatrixEvent::DraftSaved`]: crate::matrix::MatrixEvent::DraftSaved
     pub(super) file_waits: HashMap<Scope, OfflineDraft>,
+    /// The drafts handed to a worker so far; kept by `clear`, so that an answer from before a
+    /// logout is never taken for that to a later one.
+    saves: u64,
+    /// The number of the last one of each conversation, until it is answered. What the store
+    /// says of an earlier one tells nothing of the draft as it is now.
+    last_saves: HashMap<Scope, u64>,
     /// The store has taken drafts of that file: it is to hold `file_waits` only, or to go.
     pub(super) file_changed: bool,
     /// The shell has got what the file is to hold and has not asked again, so it may still be
@@ -141,6 +150,8 @@ impl std::fmt::Debug for OfflineDrafts {
             .field("pending_restore", &pending_restore)
             .field("file_applied", &self.applied_file_owner.is_some())
             .field("file_waits", &self.file_waits.len())
+            .field("saves", &self.saves)
+            .field("last_saves", &self.last_saves.len())
             .field("file_changed", &self.file_changed)
             .field("file_is_written", &self.file_is_written)
             .field("file_due", &self.file_due.is_some())
@@ -170,6 +181,7 @@ impl OfflineDrafts {
         self.by_owner.clear();
         self.applied_file_owner = None;
         self.file_waits.clear();
+        self.last_saves.clear();
         self.file_changed = false;
         self.file_is_written = false;
         self.file_is_last = false;
@@ -226,22 +238,43 @@ impl OfflineDrafts {
             && (holds(first, text) || holds(self.held_by_new_stores(owner, scope), text))
     }
 
-    /// `draft` of `scope` goes to the store, or is kept until there is a worker. True if the
-    /// file waits for its being stored.
+    /// `draft` of `scope` goes to the store, or is kept until there is a worker: if the file
+    /// waits for its being stored, it waits for this one now. `every`: it waits for each one.
     pub(super) fn note_in_file(
         &mut self,
         owner: Option<&str>,
         scope: &Scope,
         draft: &OfflineDraft,
-    ) -> bool {
-        if owner.is_none() || owner != self.applied_file_owner.as_deref() {
-            return false;
+        every: bool,
+    ) {
+        if owner.is_some()
+            && owner == self.applied_file_owner.as_deref()
+            && (every || self.file_waits.contains_key(scope))
+        {
+            self.file_waits.insert(scope.clone(), draft.clone());
         }
-        let Some(waiting) = self.file_waits.get_mut(scope) else {
-            return false;
-        };
-        *waiting = draft.clone();
-        true
+    }
+
+    /// The number of a draft of `scope` that is handed to the worker now.
+    pub(super) fn next_save(&mut self, scope: &Scope) -> u64 {
+        self.saves += 1;
+        self.last_saves.insert(scope.clone(), self.saves);
+        self.saves
+    }
+
+    /// Whether the answer to `save` speaks of the draft of `scope` as it is now: no later one
+    /// was handed over, or kept here, since.
+    pub(super) fn was_last_save(&mut self, scope: &Scope, save: u64) -> bool {
+        let is_last = self.last_saves.get(scope) == Some(&save);
+        if is_last {
+            self.last_saves.remove(scope);
+        }
+        is_last
+    }
+
+    /// The room is gone, and nothing that is said of its drafts counts any more.
+    pub(super) fn no_answer_from(&mut self, room_id: &str) {
+        self.last_saves.retain(|(room, _), _| room != room_id);
     }
 
     /// The file is to hold `draft` as well.
@@ -305,7 +338,7 @@ impl OfflineDrafts {
         let Some(owner) = owner.filter(|s| !s.is_empty()) else {
             return;
         };
-        self.note_in_file(Some(owner), &scope, &draft);
+        self.last_saves.remove(&scope);
         let bucket = self.by_owner.entry(owner.to_owned()).or_default();
         bucket.resend_only.remove(&scope);
         bucket.dirty.insert(scope, draft);
@@ -800,6 +833,8 @@ crate::app::fresh::fields!(OfflineDrafts {
     by_owner,
     applied_file_owner,
     file_waits,
+    saves,
+    last_saves,
     file_changed,
     file_is_written,
     file_due,

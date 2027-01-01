@@ -4,6 +4,8 @@
 //! tab only). Behind a small trait, so that what is read and
 //! written there is tested natively over a map.
 
+use crate::storage::DRAFTS_LEFT_KEY;
+
 /// The browser refused to keep a value (storage full or turned off).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Refused;
@@ -30,6 +32,16 @@ pub(crate) trait Kv {
     fn remove(&self, name: &str);
 }
 
+/// Keeps something by `put`. Where there is no room for it, the drafts that a page left
+/// ([`DRAFTS_LEFT_KEY`]) give way: what is kept here is the login, and without that nobody could have
+/// them.
+fn before_drafts(kv: &impl Kv, put: impl Fn() -> Result<(), Refused>) -> Result<(), Refused> {
+    put().or_else(|Refused| {
+        kv.remove(DRAFTS_LEFT_KEY);
+        put()
+    })
+}
+
 /// A [`Kv`] in memory, for the tests.
 #[cfg(test)]
 #[derive(Default)]
@@ -37,6 +49,8 @@ pub(crate) struct MemoryKv {
     kept: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
     /// Names whose reading fails, as a failing browser's would.
     unreadable: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    /// How many bytes of values there is room for, if that is not all there are.
+    room: std::cell::Cell<Option<usize>>,
 }
 
 #[cfg(test)]
@@ -44,6 +58,11 @@ impl MemoryKv {
     /// Reading `name` fails from now on.
     pub(crate) fn fail_reading(&self, name: &str) {
         self.unreadable.borrow_mut().insert(name.to_owned());
+    }
+
+    /// There is room for so many bytes of values.
+    pub(crate) fn hold_at_most(&self, bytes: usize) {
+        self.room.set(Some(bytes));
     }
 
     /// What is kept under `name`, even where reading it fails.
@@ -62,10 +81,20 @@ impl Kv for MemoryKv {
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), Refused> {
-        self.kept
-            .borrow_mut()
-            .insert(name.to_owned(), value.to_owned());
-        Ok(())
+        before_drafts(self, || {
+            let mut kept = self.kept.borrow_mut();
+            let others = kept.iter().filter(|(other, _)| *other != name);
+            let others: usize = others.map(|(_, value)| value.len()).sum();
+            if self
+                .room
+                .get()
+                .is_some_and(|room| others + value.len() > room)
+            {
+                return Err(Refused);
+            }
+            kept.insert(name.to_owned(), value.to_owned());
+            Ok(())
+        })
     }
 
     fn remove(&self, name: &str) {
@@ -105,7 +134,7 @@ impl Kv for PageStorage {
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), Refused> {
-        self.0.set_item(name, value).map_err(|_| Refused)
+        before_drafts(self, || self.0.set_item(name, value).map_err(|_| Refused))
     }
 
     fn remove(&self, name: &str) {

@@ -176,9 +176,11 @@ fn held_texts_are_stored_in_the_order_they_were_written() {
     key(&mut app, KeyCode::Enter);
     commands(&mut receiver);
     // The store refuses the draft: it is written again, the caption first.
+    let save = app.hand_over_for_test("!a", None);
     app.on_matrix(MatrixEvent::DraftNotSaved {
         room_id: "!a".to_owned(),
         thread: None,
+        save,
     });
     app.save_idle_draft(std::time::Duration::ZERO);
     assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A\n\nbtw"]);

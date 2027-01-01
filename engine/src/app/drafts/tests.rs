@@ -119,11 +119,13 @@ pub(super) fn queued(app: &mut App) {
     app.on_matrix(MatrixEvent::TextQueued(send));
 }
 
-/// The store says it could not keep a conversation's draft.
+/// The store says it could not keep a conversation's draft, as it was last handed over.
 pub(super) fn refused(app: &mut App, room_id: &str) {
+    let save = app.hand_over_for_test(room_id, None);
     app.on_matrix(MatrixEvent::DraftNotSaved {
         room_id: room_id.to_owned(),
         thread: None,
+        save,
     });
 }
 
@@ -148,7 +150,7 @@ fn drafts_are_not_printed() {
         room_id: "!a".to_owned(),
         text: "secret".to_owned(),
         below_stored: false,
-        tell: false,
+        save: 1,
     };
     assert_eq!(format!("{command:?}"), "SaveDraft(6 bytes)");
     assert_eq!(format!("{:?}", stored("!a", "secret")), "Draft(6 bytes)");

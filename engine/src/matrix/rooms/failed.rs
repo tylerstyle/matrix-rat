@@ -969,42 +969,57 @@ async fn every_message_is_answered_queued_or_not_sent() {
 
 /// A draft the store does not take (a room it does not know, a thread root that
 /// is no event id) is told to the UI, which keeps the text and tries again. Before, the
-/// failure was only logged. So is one that is stored, where the UI asked for that.
+/// failure was only logged. So is one that is stored. Each answer names the save it is for.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_draft_that_cannot_be_stored_is_told() {
     let mut stage = Stage::new(Refused::Message("never said"), 0).await;
-    let save = |room_id: &str, tell: bool| MatrixCmd::SaveDraft {
+    let save = |room_id: &str, save: u64| MatrixCmd::SaveDraft {
         room_id: room_id.to_owned(),
         text: "kept".to_owned(),
         below_stored: false,
-        tell,
+        save,
     };
-    let in_thread = |root: &str| MatrixCmd::InThread {
+    let in_thread = |root: &str, number: u64| MatrixCmd::InThread {
         root: root.to_owned(),
-        command: Box::new(save(ROOM, true)),
+        command: Box::new(save(ROOM, number)),
     };
-    stage.handle(save("!nowhere:localhost", true)).await;
-    stage.handle(in_thread("no event id")).await;
-    stage.handle(in_thread("$root:localhost")).await;
-    stage.handle(save(ROOM, true)).await;
-    stage.handle(save(ROOM, false)).await;
+    stage.handle(save("!nowhere:localhost", 1)).await;
+    stage.handle(in_thread("no event id", 2)).await;
+    stage.handle(in_thread("$root:localhost", 3)).await;
+    stage.handle(save(ROOM, 4)).await;
+    stage.handle(save(ROOM, 5)).await;
     // Drafts are written in place: the answers are there once the commands return.
     let mut refused = Vec::new();
     let mut stored = Vec::new();
     while let Ok(event) = stage.events.try_recv() {
         match event {
-            MatrixEvent::DraftNotSaved { room_id, thread } => refused.push((room_id, thread)),
-            MatrixEvent::DraftSaved { room_id, thread } => stored.push((room_id, thread)),
+            MatrixEvent::DraftNotSaved {
+                room_id,
+                thread,
+                save,
+            } => refused.push((room_id, thread, save)),
+            MatrixEvent::DraftSaved {
+                room_id,
+                thread,
+                save,
+            } => stored.push((room_id, thread, save)),
             _ => {}
         }
     }
     let root = Some("$root:localhost".to_owned());
-    assert_eq!(stored, [(ROOM.to_owned(), root), (ROOM.to_owned(), None)]);
+    assert_eq!(
+        stored,
+        [
+            (ROOM.to_owned(), root, 3),
+            (ROOM.to_owned(), None, 4),
+            (ROOM.to_owned(), None, 5),
+        ]
+    );
     assert_eq!(
         refused,
         [
-            ("!nowhere:localhost".to_owned(), None),
-            (ROOM.to_owned(), Some("no event id".to_owned())),
+            ("!nowhere:localhost".to_owned(), None, 1),
+            (ROOM.to_owned(), Some("no event id".to_owned()), 2),
         ]
     );
 }
@@ -1044,7 +1059,7 @@ impl Stage {
             room_id: ROOM.to_owned(),
             text: text.to_owned(),
             below_stored: true,
-            tell: false,
+            save: 1,
         })
         .await;
     }

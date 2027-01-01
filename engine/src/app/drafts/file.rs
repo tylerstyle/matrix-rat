@@ -1,6 +1,7 @@
 //! `pending-drafts.json`: the drafts that no worker had taken as the terminal app was closed, for the
 //! next start. What is in the file, writing it, and reading it back, whatever has become of it
-//! meanwhile. (The browser app has no such file.)
+//! meanwhile. (The browser app has no such file, but leaves the same in the browser's
+//! storage: `reload.rs`.)
 //!
 //! How much goes into it is in `limits.rs`, the files of other accounts in `accounts.rs`, and what
 //! the app does with it in `from_file.rs` and `closing.rs`.
@@ -22,6 +23,9 @@ pub(super) const PENDING_DRAFTS_VERSION: u32 = 1;
 /// Label appended when setting aside an unreadable or malformed `pending-drafts.json`.
 #[cfg(not(target_family = "wasm"))]
 const PENDING_DRAFTS_DAMAGED_LABEL: &str = "damaged";
+
+/// The most drafts that it holds: as many as come back from the store of an ended session.
+pub(super) const MAX_DRAFTS: usize = 500;
 
 /// One unsaved conversation draft persisted locally if the user quits while the worker
 /// is down.
@@ -79,6 +83,41 @@ impl PendingDraftsFile {
             drafts,
         }
     }
+
+    /// The drafts that fit into `most` bytes, the `first` one before all others, then the
+    /// shortest, and those that do not. Both in the order they had.
+    pub(super) fn split(
+        &self,
+        most: usize,
+        first: impl Fn(&PendingDraft) -> bool,
+    ) -> serde_json::Result<(Self, Self)> {
+        let part = |drafts: Vec<PendingDraft>| Self {
+            version: self.version,
+            owner: self.owner.clone(),
+            drafts,
+        };
+        let mut by_length = Vec::new();
+        for (at, draft) in self.drafts.iter().enumerate() {
+            by_length.push((!first(draft), serde_json::to_vec(draft)?.len(), at));
+        }
+        by_length.sort_unstable();
+        let without = serde_json::to_vec(&part(Vec::new()))?.len();
+        let mut free = most.saturating_sub(without);
+        let mut fits = vec![false; self.drafts.len()];
+        for (_, length, at) in by_length.into_iter().take(MAX_DRAFTS) {
+            // (Each with the comma after it.)
+            if let Some(left) = free.checked_sub(length + 1) {
+                free = left;
+                fits[at] = true;
+            }
+        }
+        let of = |which: bool| {
+            let drafts = self.drafts.iter().zip(&fits);
+            let drafts = drafts.filter(|(_, fits)| **fits == which);
+            part(drafts.map(|(draft, _)| draft.clone()).collect())
+        };
+        Ok((of(true), of(false)))
+    }
 }
 
 /// Hand-written: never print user IDs, room IDs, thread IDs, or draft text in `Debug`.
@@ -92,7 +131,6 @@ impl std::fmt::Debug for PendingDraftsFile {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 #[derive(Deserialize)]
 struct PendingDraftsVersion {
     version: u32,
@@ -100,7 +138,6 @@ struct PendingDraftsVersion {
 
 /// What the bytes of such a file are. Whoever asks whose it is ([`accounts`]) and whoever reads it
 /// go by this one answer.
-#[cfg(not(target_family = "wasm"))]
 pub(super) enum Content {
     /// The drafts of an account, which it names.
     Whole(PendingDraftsFile),
@@ -108,7 +145,6 @@ pub(super) enum Content {
     Damaged,
 }
 
-#[cfg(not(target_family = "wasm"))]
 pub(super) fn content_of(bytes: &[u8]) -> Content {
     match serde_json::from_slice::<PendingDraftsVersion>(bytes) {
         Ok(found) if found.version > PENDING_DRAFTS_VERSION => return Content::OfALaterVersion,
@@ -272,7 +308,7 @@ pub fn load_pending_drafts_for_user(path: &Path, user_id: &str) -> PendingDrafts
     }
     file.drafts.retain(|d| !d.room_id.is_empty());
     // (1.9.4 and older ones wrote as many as there were.)
-    if file.drafts.len() > limits::MAX_DRAFTS {
+    if file.drafts.len() > MAX_DRAFTS {
         let Ok(fits) = limits::leave_out(path, &file) else {
             return set_aside();
         };

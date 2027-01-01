@@ -242,8 +242,7 @@ impl App {
             should_quit: _,
             suspend_requested: _,
             editor_request: _,
-            #[cfg(not(target_family = "wasm"))]
-                pending_drafts_remove_requested: _,
+            pending_drafts_remove_requested: _,
 
             // Set by a logout and by the worker's end, and taken back by the next login
             // (`explicit_logout`) or by the next worker ([`Self::attach_worker`]).

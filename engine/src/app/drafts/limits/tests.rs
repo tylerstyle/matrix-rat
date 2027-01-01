@@ -1,5 +1,7 @@
 use super::super::file::PENDING_DRAFTS_VERSION;
-use super::super::{PendingDraftsLoad, load_pending_drafts_for_user, write_pending_drafts};
+use super::super::{
+    PendingDraft, PendingDraftsLoad, load_pending_drafts_for_user, write_pending_drafts,
+};
 use super::*;
 use crate::notify::tests::TempDir;
 

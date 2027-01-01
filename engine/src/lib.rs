@@ -268,7 +268,7 @@ pub mod engine {
     #[cfg(target_family = "wasm")]
     pub use crate::rt::yield_turn;
     pub use crate::rt::{MissedTickBehavior, interval, sleep_until, timeout};
-    pub use crate::storage::{Aside, Key, Listing, Removal, Storage};
+    pub use crate::storage::{Aside, DRAFTS_LEFT_KEY, Key, Listing, Removal, Storage};
     pub use crate::text::width as display_width;
     pub use crate::theme::{ColorScheme, PageColors};
     pub use crate::time::Instant;

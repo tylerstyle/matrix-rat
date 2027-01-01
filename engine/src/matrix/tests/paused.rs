@@ -348,7 +348,7 @@ async fn worker_pause_and_abandon_never_writes_session_or_marks_logout() {
         room_id: "!room:localhost".to_owned(),
         text: "kept before freeze".to_owned(),
         below_stored: false,
-        tell: false,
+        save: 1,
     });
     handle.send(MatrixCmd::Paginate {
         room_id: "!none:localhost".to_owned(),
@@ -387,7 +387,7 @@ async fn worker_pause_and_abandon_never_writes_session_or_marks_logout() {
         room_id: "!room:localhost".to_owned(),
         text: "late fenced draft".to_owned(),
         below_stored: false,
-        tell: false,
+        save: 1,
     });
     handle.send(MatrixCmd::ResumeSync);
     tokio::time::sleep(Duration::from_millis(200)).await;

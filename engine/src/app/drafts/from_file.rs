@@ -4,9 +4,7 @@
 
 use super::above;
 use super::aside::starts_with_slash;
-use super::file::PendingDraft;
-#[cfg(not(target_family = "wasm"))]
-use super::file::PendingDraftsFile;
+use super::file::{PendingDraft, PendingDraftsFile};
 use super::offline::OfflineDraft;
 use crate::app::attach::Scope;
 use crate::app::{App, ComposeMode};
@@ -46,11 +44,11 @@ impl App {
             }
             return false;
         }
-        // What this run wrote without a worker goes to that first: the file's go above it.
-        self.flush_offline_drafts();
         self.offline_drafts.unmerged_file = None;
         self.offline_drafts.file_waits.clear();
         self.offline_drafts.applied_file_owner = Some(user_id.to_owned());
+        // What this run wrote without a worker goes to that first: the file's go above it.
+        self.flush_offline_drafts();
         let in_file = drafts.len();
         // It speaks of a store that is gone: a run that is killed before the new one has these
         // must not leave it so to the next.
@@ -217,7 +215,6 @@ impl App {
     /// that stayed there though it is stored would be put over what became of it, if this run
     /// is killed.) Never while the file there is one that is left alone. It is asked for once
     /// the change before is done.
-    #[cfg(not(target_family = "wasm"))]
     pub fn take_pending_drafts_left(&mut self) -> Option<PendingDraftsFile> {
         self.offline_drafts.file_is_written = false;
         let changed = std::mem::take(&mut self.offline_drafts.file_changed);

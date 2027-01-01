@@ -121,9 +121,11 @@ fn a_second_without_typing_stores_the_draft() {
 #[test]
 fn a_draft_the_store_refused_is_written_again_after_a_pause() {
     let refused = |app: &mut App, room_id: &str| {
+        let save = app.hand_over_for_test(room_id, None);
         app.on_matrix(MatrixEvent::DraftNotSaved {
             room_id: room_id.to_owned(),
             thread: None,
+            save,
         });
     };
     let (mut app, mut commands) = connected();
@@ -199,9 +201,11 @@ fn a_draft_that_is_refused_once_its_room_was_replaced_is_not_lost() {
             Some(_) => "!a in $e0=abc",
         };
         assert_eq!(saves(&mut commands), [saved]);
+        let save = app.hand_over_for_test("!a", thread);
         app.on_matrix(MatrixEvent::DraftNotSaved {
             room_id: "!a".to_owned(),
             thread: thread.map(str::to_owned),
+            save,
         });
         let scope: Scope = ("!a".to_owned(), thread.map(str::to_owned));
         assert!(app.drafts_here(None).contains(&(scope, true)), "{saved}");
