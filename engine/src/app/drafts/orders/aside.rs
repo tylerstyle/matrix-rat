@@ -296,6 +296,7 @@ impl World {
             return true;
         };
         let gone: Vec<bool> = self.asides.iter().map(|aside| aside.gone).collect();
+        let before = self.store.clone();
         let shelf = Shelf {
             dice: RefCell::new(&mut dice),
             cuts: RefCell::new(self.cuts.as_mut()),
@@ -314,6 +315,12 @@ impl World {
         let (unreadable, found) = (shelf.unreadable.take(), shelf.found.take());
         let over = shelf.over.get();
         self.waiting = Some(dice);
+        for (scope, text) in &self.store {
+            let before = before.get(scope).map_or("", String::as_str);
+            let before: HashSet<&str> = words_of(before).collect();
+            let brought = words_of(text).filter(|word| !before.contains(word));
+            self.brought.extend(brought.map(str::to_owned));
+        }
         let mut said = Vec::new();
         for CameBack { places, note } in taken.came_back {
             said.push(places.clone());
@@ -372,11 +379,6 @@ impl World {
             true => aside.unnamed(),
             false => aside.texts(),
         }
-    }
-
-    /// The words of all stores that were set aside, whatever became of them.
-    pub(super) fn words_of_asides(&self) -> HashSet<String> {
-        words_in(self.asides.iter())
     }
 
     /// The stores that a start still looks into, if nothing is in its way.

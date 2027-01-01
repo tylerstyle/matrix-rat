@@ -293,21 +293,29 @@ impl World {
         self.begins_anew(false);
     }
 
-    /// The file takes the place of what the store has. That may be older than what this run has
-    /// written there: the run had not read the file yet, or not changed it since. What came back
-    /// from an older store is not of this run, and stays all the same.
+    /// The killed run had not read the file yet, or not changed it since: the store may have newer
+    /// drafts than the file knows of. Its text takes the place of them, or goes below them, where an
+    /// earlier form of it is there already. What a start has brought back from an older store is not
+    /// of that run, and stays all the same.
     fn the_file_is_behind(&mut self) {
-        let of_asides = self.words_of_asides();
         let drafts = self.file.iter().flat_map(|file| &file.drafts);
-        let mut newer = HashSet::new();
-        for draft in drafts.filter(|draft| !draft.below_stored) {
+        let (mut newer, mut twice) = (HashSet::new(), HashSet::new());
+        for draft in drafts {
             let scope = (draft.room_id.clone(), draft.thread.clone());
             let stored = self.store.get(&scope).map_or("", String::as_str);
-            let left: HashSet<&str> = words_of(&draft.text).collect();
-            let gone = words_of(stored).filter(|word| !left.contains(word));
-            newer.extend(gone.map(str::to_owned));
+            let here: HashSet<&str> = words_of(&draft.text).collect();
+            let (both, others): (Vec<&str>, Vec<&str>) =
+                words_of(stored).partition(|word| here.contains(word));
+            if !draft.below_stored {
+                newer.extend(others.into_iter().map(str::to_owned));
+            } else if !crate::app::drafts::holds(stored, &draft.text) {
+                twice.extend(both.into_iter().map(str::to_owned));
+            }
         }
-        self.only_open(|word| newer.contains(word) && !of_asides.contains(word));
+        newer.retain(|word| !self.brought.contains(word));
+        self.only_open(|word| newer.contains(word));
+        self.may_double.extend(twice.iter().cloned());
+        self.may_return.extend(twice);
     }
 
     fn begins_anew(&mut self, calm: bool) {
