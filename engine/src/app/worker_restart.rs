@@ -11,6 +11,20 @@ use crate::modal::Modal;
 pub(crate) struct RestartRescue {
     pub(crate) returned_files: bool,
     pub(crate) restored_text: bool,
+    /// Files that were being saved: whoever fetched them is gone, and they are not saved.
+    pub(crate) unsaved_files: usize,
+}
+
+impl RestartRescue {
+    /// `said`, and that files were not saved.
+    fn with_unsaved(self, said: &str) -> String {
+        let unsaved = match self.unsaved_files {
+            0 => return said.to_owned(),
+            1 => "The file you were saving is not saved; save it again".to_owned(),
+            n => format!("{n} files you were saving are not saved; save them again"),
+        };
+        format!("{}. {unsaved}", said.trim_end_matches(['…', '.']))
+    }
 }
 
 /// What a window says where something needs the worker and none runs: it is started anew, or has
@@ -75,6 +89,14 @@ impl App {
         }
     }
 
+    /// Says what became of the work that was under way: `said` of what came back, and which files
+    /// were not saved, after `began` where nothing came back.
+    pub(super) fn tell_rescue(&mut self, rescue: RestartRescue, said: Option<&str>, began: &str) {
+        if said.is_some() || rescue.unsaved_files > 0 {
+            self.show_toast(rescue.with_unsaved(said.unwrap_or(began)));
+        }
+    }
+
     pub(crate) fn worker_restarting(&self) -> bool {
         self.worker_state == WorkerState::Restarting || self.session_restarting
     }
@@ -127,33 +149,23 @@ impl App {
                 }
                 (false, false) => "Connection stopped unexpectedly; restarting…",
             };
-            if let Some(look) = unsure {
-                self.show_toast(format!(
-                    "Connection stopped unexpectedly; restarting. {look}"
-                ));
-            } else {
-                self.show_toast(msg);
-            }
+            let look =
+                unsure.map(|look| format!("Connection stopped unexpectedly; restarting. {look}"));
+            self.tell_rescue(rescue, look.as_deref().or(Some(msg)), "");
         } else {
             self.worker_state = WorkerState::Stopped;
             self.sync = Some(SyncStatus::Stopped);
-            match (rescue.returned_files, rescue.restored_text) {
-                _ if let Some(look) = &unsure => {
-                    self.show_toast(format!("Connection stopped. {look}"));
-                }
-                (true, true) => {
-                    self.show_toast("Connection stopped; attached files and unsent message kept");
-                }
+            let look = unsure.map(|look| format!("Connection stopped. {look}"));
+            let said = match (rescue.returned_files, rescue.restored_text) {
+                _ if let Some(look) = &look => Some(look.as_str()),
+                (true, true) => Some("Connection stopped; attached files and unsent message kept"),
                 (true, false) => {
-                    self.show_toast(
-                        "Connection stopped; attached files were returned to the composer",
-                    );
+                    Some("Connection stopped; attached files were returned to the composer")
                 }
-                (false, true) => {
-                    self.show_toast("Connection stopped; your unsent message was kept");
-                }
-                (false, false) => {}
-            }
+                (false, true) => Some("Connection stopped; your unsent message was kept"),
+                (false, false) => None,
+            };
+            self.tell_rescue(rescue, said, "Connection stopped");
         }
         self.dirty = true;
     }
@@ -164,18 +176,15 @@ impl App {
         self.matrix = None;
         self.session_restarting = false;
         self.stash_sent_drafts_for_restart();
-        let _ = self.by_itself(Self::clear_in_flight_for_restart);
+        let rescue = self.by_itself(Self::clear_in_flight_for_restart);
         self.worker_crashing = false;
         let unsure = self.take_crash_unsure();
         self.worker_restarted = true;
         self.worker_restart_requested = false;
         self.worker_state = WorkerState::Stopped;
         self.sync = Some(SyncStatus::Stopped);
-        if let Some(look) = unsure {
-            self.show_toast(format!("{toast} {look}"));
-        } else {
-            self.show_toast(toast);
-        }
+        let said = unsure.map_or_else(|| toast.to_owned(), |look| format!("{toast} {look}"));
+        self.tell_rescue(rescue, Some(&said), "");
         self.dirty = true;
     }
 
@@ -245,7 +254,7 @@ impl App {
     /// user-visible UI state (`composer`, `drafts`, `rooms`, `active`, `threads`, open
     /// modals). Returns which unsent work (files and/or text) was rescued.
     pub(crate) fn clear_in_flight_for_restart(&mut self) -> RestartRescue {
-        self.saving.clear();
+        let unsaved_files = std::mem::take(&mut self.saving).len();
         self.sends_wait.clear();
         self.confirm_large = None;
         self.timeline.loading_older = false;
@@ -427,6 +436,7 @@ impl App {
         RestartRescue {
             returned_files,
             restored_text,
+            unsaved_files,
         }
     }
 

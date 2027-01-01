@@ -250,22 +250,17 @@ impl App {
                 self.stash_sent_drafts_for_restart();
                 let rescue = self.clear_in_flight_for_restart();
                 self.sync = Some(SyncStatus::Connecting);
-                match (rescue.returned_files, rescue.restored_text) {
+                let said = match (rescue.returned_files, rescue.restored_text) {
                     (true, true) => {
-                        self.show_toast(
-                            "Connection restarting; attached files and unsent message were kept",
-                        );
+                        Some("Connection restarting; attached files and unsent message were kept")
                     }
                     (true, false) => {
-                        self.show_toast(
-                            "Connection restarting; attached files were returned to the composer",
-                        );
+                        Some("Connection restarting; attached files were returned to the composer")
                     }
-                    (false, true) => {
-                        self.show_toast("Connection restarting; your unsent message was kept");
-                    }
-                    (false, false) => {}
-                }
+                    (false, true) => Some("Connection restarting; your unsent message was kept"),
+                    (false, false) => None,
+                };
+                self.tell_rescue(rescue, said, "Connection restarting");
                 self.dirty = true;
             }
             MatrixEvent::NewLogin => self.first_room.logged_in(),
@@ -283,24 +278,19 @@ impl App {
                 if restarted && !already_cleared {
                     self.stash_sent_drafts_for_restart();
                     let rescue = self.clear_in_flight_for_restart();
-                    match (rescue.returned_files, rescue.restored_text) {
-                        (true, true) => {
-                            self.show_toast(
-                                "Connection restarted; attached files and unsent message were kept",
-                            );
-                        }
-                        (true, false) => {
-                            self.show_toast(
-                                "Connection restarted; attached files were returned to the composer",
-                            );
-                        }
-                        (false, true) => {
-                            self.show_toast(
-                                "Connection restarted; your unsent message was returned to the composer",
-                            );
-                        }
-                        (false, false) => {}
-                    }
+                    let said = match (rescue.returned_files, rescue.restored_text) {
+                        (true, true) => Some(
+                            "Connection restarted; attached files and unsent message were kept",
+                        ),
+                        (true, false) => Some(
+                            "Connection restarted; attached files were returned to the composer",
+                        ),
+                        (false, true) => Some(
+                            "Connection restarted; your unsent message was returned to the composer",
+                        ),
+                        (false, false) => None,
+                    };
+                    self.tell_rescue(rescue, said, "Connection restarted");
                 }
                 if self.login_too_late_to_stop() {
                     self.show_toast("It was too late to stop: this device is logged in");

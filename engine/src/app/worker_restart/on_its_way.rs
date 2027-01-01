@@ -996,3 +996,73 @@ fn the_pinned_messages_stay_where_the_worker_refused_to_look_again() {
     }
     assert!(is_asked(&told(&mut seat)));
 }
+
+/// The worker that fetched a file is gone, and the next one is not told of it. "Saving…" was the
+/// last that the user had read.
+#[test]
+fn files_that_were_being_saved_are_said_to_be_not_saved() {
+    type Ends = fn(&mut Seat);
+    let ways: [(Ends, &str); 5] = [
+        (
+            |seat| seat.app.on_worker_crashed(true),
+            "Connection stopped unexpectedly; restarting. ",
+        ),
+        (
+            |seat| seat.app.on_worker_crashed(false),
+            "Connection stopped. ",
+        ),
+        (
+            |seat| seat.app.on_worker_stopped_with("Restart matrix-rat."),
+            "Restart matrix-rat. ",
+        ),
+        (
+            |seat| seat.app.on_matrix(MatrixEvent::SessionRestarting),
+            "Connection restarting. ",
+        ),
+        (
+            |seat| {
+                let user_id = ME.to_owned();
+                seat.app.on_matrix(MatrixEvent::LoggedIn { user_id });
+            },
+            "Connection restarted. ",
+        ),
+    ];
+    let words = [
+        "The file you were saving is not saved; save it again",
+        "2 files you were saving are not saved; save them again",
+    ];
+    let toast = |seat: &Seat| seat.app.toast.as_ref().map(|(text, _)| text.clone());
+    for (ends, before) in ways {
+        for (n, words) in words.into_iter().enumerate() {
+            let mut seat = Seat::new();
+            for key in ["one", "two"].into_iter().take(n + 1) {
+                seat.app.saving.insert(key.to_owned());
+            }
+            ends(&mut seat);
+            assert_eq!(toast(&seat), Some(format!("{before}{words}")));
+            assert!(seat.app.saving.is_empty(), "it can be saved again");
+        }
+        let mut seat = Seat::new();
+        ends(&mut seat);
+        let said = toast(&seat).unwrap_or_default();
+        assert!(!said.contains("sav"), "{said}");
+    }
+}
+
+/// It is said after what else the worker left behind.
+#[test]
+fn a_file_that_is_not_saved_is_told_after_the_text_that_came_back() {
+    let mut seat = Seat::new();
+    seat.app.perform(Action::Focus(Pane::Composer));
+    type_text(&mut seat.app, "on its way");
+    seat.app.perform(Action::Send);
+    seat.app.saving.insert("one".to_owned());
+    seat.app.on_matrix(MatrixEvent::SessionRestarting);
+    assert_eq!(
+        seat.app.toast.as_ref().map(|(text, _)| text.as_str()),
+        Some(
+            "Connection restarting; your unsent message was kept. The file you were saving is not \
+             saved; save it again"
+        )
+    );
+}
