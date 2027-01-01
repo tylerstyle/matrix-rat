@@ -486,9 +486,7 @@ export async function field() {
   // At shrunk phone height (390x446, soft keyboard up) with Command
   // palette AND Create-room dialog open, the key bar stays directly above "3 Message"
   // and the composer box keeps its bottom border row directly above the status line.
-  await phone.cmd("Emulation.setDeviceMetricsOverride", {
-    width: 390, height: 446, deviceScaleFactor: 2, mobile: true,
-  });
+  await phone.size(390, 446, true, { deviceScaleFactor: 2 });
   await sleep(150);
   const checkPopupLayout390x446 = async () => {
     const kb = await phone.keybarState();
@@ -531,9 +529,7 @@ export async function field() {
   await phone.pressBar("esc", 28);
   await phone.waitGone("Create a room", 5000);
   // Restore phone viewport height for the remaining checks.
-  await phone.cmd("Emulation.setDeviceMetricsOverride", {
-    width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
-  });
+  await phone.size(390, 844, true, { deviceScaleFactor: 2 });
   await sleep(150);
 
   // No-composer view (narrow Rooms list): Alt + ← moves to Rooms list and places 3-row key bar
