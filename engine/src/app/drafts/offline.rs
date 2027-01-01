@@ -64,8 +64,8 @@ struct NewStore {
     told: HashSet<Scope>,
     /// What had been told for a conversation, be it by the first store, whose draft the user had
     /// sent or deleted as the next one ended. Nothing of it is there any more, and the store that
-    /// knew is gone: a text of the drafts file that is in here is none, either.
-    gone: HashMap<Scope, String>,
+    /// knew is gone: a text of the drafts file that is in one of these is none, either.
+    gone: HashMap<Scope, Vec<String>>,
 }
 
 /// Where a new store has drafts that this run did not put there, as far as it has said so.
@@ -271,11 +271,12 @@ impl OfflineDrafts {
     /// and whatever they did with it since stays so.
     pub(super) fn was_stored_before(&self, owner: &str, scope: &Scope, text: &str) -> bool {
         let first = self.first(owner, scope).map_or("", String::as_str);
+        let held = self.held_by_new_stores(owner, scope);
         let store = self.new_stores.get(owner);
         let gone = store.and_then(|store| store.gone.get(scope));
-        let gone = gone.map_or("", String::as_str);
-        let held = self.held_by_new_stores(owner, scope);
-        !text.trim().is_empty() && [first, gone, held].iter().any(|told| holds(told, text))
+        let gone = gone.into_iter().flatten().map(String::as_str);
+        let mut told = [first, held].into_iter().chain(gone);
+        !text.trim().is_empty() && told.any(|told| holds(told, text))
     }
 
     /// `draft` of `scope` goes to the store, or is kept until there is a worker: if the file
@@ -656,8 +657,7 @@ impl OfflineDrafts {
         if !told.is_empty() {
             let store = self.new_stores.entry(owner.to_owned()).or_default();
             store.held.remove(&scope);
-            let gone = store.gone.entry(scope).or_default();
-            *gone = above(&told, gone);
+            store.gone.entry(scope).or_default().push(told);
         }
     }
 
