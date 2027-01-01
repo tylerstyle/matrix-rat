@@ -1036,7 +1036,7 @@ mod on_a_server {
     use super::*;
     use crate::matrix::recovery::tests::{log_out, plain_login, set_up_here};
     use crate::matrix::testing::{
-        first_device, homeserver, new_account, trace, wait_for, worker_paths,
+        Listen, News, first_device, homeserver, new_account, trace, wait_for, worker_paths,
     };
     use crate::matrix::{
         DevicesCmd, DevicesEvent, Identity, MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle,
@@ -1437,7 +1437,7 @@ mod on_a_server {
     }
 
     /// The next step of the exchange `request`.
-    async fn step(events: &mut MatrixEventRx, request: u64) -> GrantStep {
+    async fn step(events: &mut impl Listen, request: u64) -> GrantStep {
         let mut next = None;
         wait_for(events, "the next step", |e| {
             if let MatrixEvent::Devices(DevicesEvent::Grant { request: of, step }) = e
@@ -1451,7 +1451,7 @@ mod on_a_server {
         next.expect("a step")
     }
 
-    async fn code(a: &MatrixHandle, events: &mut MatrixEventRx, request: u64) -> Vec<u8> {
+    async fn code(a: &MatrixHandle, events: &mut impl Listen, request: u64) -> Vec<u8> {
         a.send(MatrixCmd::Devices(DevicesCmd::Grant { request }));
         match step(events, request).await {
             GrantStep::Code(data) => {
@@ -1550,10 +1550,11 @@ mod on_a_server {
             .response
             .event_id;
 
-        a.send(MatrixCmd::Devices(DevicesCmd::Watch(Some(1))));
-        let data = code(&a, &mut events, 2).await;
+        let watch = MatrixCmd::Devices(DevicesCmd::Watch(Some(1)));
+        let mut news = News::of(&a, &mut events, watch);
+        let data = code(&a, &mut news, 2).await;
         let (mut phone, login) = scan(&data, &homeserver());
-        assert_eq!(step(&mut events, 2).await, GrantStep::Scanned);
+        assert_eq!(step(&mut news, 2).await, GrantStep::Scanned);
         a.send(MatrixCmd::Devices(DevicesCmd::GrantDigits {
             request: 2,
             digits: digits(&mut phone).await,
@@ -1561,16 +1562,16 @@ mod on_a_server {
         let GrantStep::Approve {
             address,
             at_login_server,
-        } = step(&mut events, 2).await
+        } = step(&mut news, 2).await
         else {
             panic!("nothing to approve");
         };
         assert!(at_login_server, "the page is said to be somewhere else");
         // Another browser than the one of the first login: it has to log in there.
         let page = Browser::new(&name, &password).visit(&address).await;
-        let mut last = step(&mut events, 2).await;
+        let mut last = step(&mut news, 2).await;
         if last == GrantStep::Keys {
-            last = step(&mut events, 2).await;
+            last = step(&mut news, 2).await;
         }
         assert_eq!(last, GrantStep::Done, "the last page was: {page}");
         let phone = tokio::time::timeout(LONG, login)
@@ -1581,7 +1582,7 @@ mod on_a_server {
         let id = phone.device_id().expect("a device").to_string();
 
         // The list came anew, with the phone in it.
-        wait_for(&mut events, "the phone in the list, verified", |e| {
+        wait_for(&mut news, "the phone in the list, verified", |e| {
             matches!(e, MatrixEvent::Devices(DevicesEvent::List { list: Ok(now), .. })
                 if now.sessions.iter().any(|session| session.device_id == id
                     && session.trust == SessionTrust::Verified))

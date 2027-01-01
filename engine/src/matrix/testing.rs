@@ -5,6 +5,11 @@
 //! needs nothing that is there already. `scripts/dev-homeserver.sh` starts the server;
 //! `MATRIX_RAT_TEST_HOMESERVER` and `MATRIX_RAT_TEST_REGISTRATION_TOKEN` name another one than the
 //! local one it uses.
+//!
+//! Where the answer to a command and what the command changed can come in either order, the test
+//! waits for both with a [`News`] (`testing/news.rs`).
+
+mod news;
 
 use std::time::Duration;
 
@@ -20,6 +25,8 @@ use crate::matrix::{
 };
 use crate::paths::Paths;
 use crate::rt::JoinHandle;
+
+pub(in crate::matrix) use news::{Listen, News};
 
 /// Creates a new account, so the test never touches the cross-signing keys of an
 /// account someone else uses. Needs the server's registration token.
@@ -77,7 +84,7 @@ pub(in crate::matrix) fn spawn_that_asks_for_older(paths: Paths) -> (MatrixHandl
 
 /// Waits for an event the check accepts, failing on errors.
 pub(in crate::matrix) async fn wait_for(
-    events: &mut crate::matrix::MatrixEventRx,
+    events: &mut impl Listen,
     what: &str,
     check: impl FnMut(&MatrixEvent) -> bool,
 ) {
@@ -89,7 +96,7 @@ pub(in crate::matrix) async fn wait_for(
 /// As [`wait_for`], but false when it does not come in time: the caller says what
 /// it saw instead.
 pub(in crate::matrix) async fn came(
-    events: &mut crate::matrix::MatrixEventRx,
+    events: &mut impl Listen,
     what: &str,
     check: impl FnMut(&MatrixEvent) -> bool,
 ) -> bool {
@@ -98,28 +105,23 @@ pub(in crate::matrix) async fn came(
 
 /// As [`came`], with a time limit of its own.
 pub(in crate::matrix) async fn came_within(
-    events: &mut crate::matrix::MatrixEventRx,
+    events: &mut impl Listen,
     what: &str,
     limit: Duration,
     mut check: impl FnMut(&MatrixEvent) -> bool,
 ) -> bool {
-    let wait = async {
-        loop {
-            let event = events.recv().await.expect("worker stopped");
-            match &event {
-                MatrixEvent::LoginFailed(err)
-                | MatrixEvent::Error(err)
-                | MatrixEvent::ActionFailed(err) => panic!("while waiting for {what}: {err}"),
-                MatrixEvent::CrossSigningSetUp(SetUpOutcome::Failed(err)) => {
-                    panic!("set-up failed: {err}")
-                }
-                _ => {}
+    let wait = events.hear(|event| {
+        match event {
+            MatrixEvent::LoginFailed(err)
+            | MatrixEvent::Error(err)
+            | MatrixEvent::ActionFailed(err) => panic!("while waiting for {what}: {err}"),
+            MatrixEvent::CrossSigningSetUp(SetUpOutcome::Failed(err)) => {
+                panic!("set-up failed: {err}")
             }
-            if check(&event) {
-                return;
-            }
+            _ => {}
         }
-    };
+        check(event).then_some(())
+    });
     tokio::time::timeout(limit, wait).await.is_ok()
 }
 

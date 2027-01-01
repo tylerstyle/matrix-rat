@@ -467,10 +467,8 @@ mod tests {
     use crate::matrix::manage::tests::{ServerWorker, test_server_and_accounts};
     use crate::matrix::manage::{ManageCmd, ManageEvent};
     use crate::matrix::spaces::fake;
-    use crate::matrix::testing::{wait_for, worker_paths};
-    use crate::matrix::{
-        MatrixCmd, MatrixEvent, MatrixEventRx, SecretStoreMode, WorkerOptions, spawn_with,
-    };
+    use crate::matrix::testing::{Listen, wait_for, worker_paths};
+    use crate::matrix::{MatrixCmd, MatrixEvent, SecretStoreMode, WorkerOptions, spawn_with};
 
     const BOB: &str = "@bob:localhost";
     const CARL: &str = "@carl:localhost";
@@ -1190,32 +1188,27 @@ mod tests {
     /// Waits until the room list has `room` under this `name` and with this `picture`; what it
     /// had before.
     async fn listed(
-        events: &mut MatrixEventRx,
+        events: &mut impl Listen,
         room: &str,
         name: &str,
         picture: Option<&str>,
     ) -> Vec<(String, Option<String>)> {
         let mut had = Vec::new();
-        let wait = async {
-            loop {
-                match events.recv().await.expect("the worker stopped") {
-                    MatrixEvent::Rooms(rooms) => {
-                        let Some(now) = rooms.into_iter().find(|there| there.id == room) else {
-                            continue;
-                        };
-                        let now = (now.name, now.avatar);
-                        if now.0 == name && now.1.as_deref() == picture {
-                            return;
-                        }
-                        if had.last() != Some(&now) {
-                            had.push(now);
-                        }
-                    }
-                    MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => panic!("{err}"),
-                    _ => {}
+        let wait = events.hear(|event| match event {
+            MatrixEvent::Rooms(rooms) => {
+                let now = rooms.iter().find(|there| there.id == room)?;
+                let now = (now.name.clone(), now.avatar.clone());
+                if now.0 == name && now.1.as_deref() == picture {
+                    return Some(());
                 }
+                if had.last() != Some(&now) {
+                    had.push(now);
+                }
+                None
             }
-        };
+            MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => panic!("{err}"),
+            _ => None,
+        });
         let came = tokio::time::timeout(Duration::from_secs(30), wait).await;
         assert!(came.is_ok(), "never {name:?} with {picture:?}, but {had:?}");
         had
@@ -1524,13 +1517,13 @@ mod tests {
             matches!(event, MatrixEvent::CaughtUp)
         })
         .await;
-        first.manage(ManageCmd::DirectChat {
+        let mut news = first.ask(ManageCmd::DirectChat {
             request: 1,
             create: true,
             user_id: id(0),
         });
         let mut chat = None;
-        wait_for(&mut first.events, "the chat", |event| {
+        wait_for(&mut news, "the chat", |event| {
             if let MatrixEvent::Manage(ManageEvent::Opened { request: 1, result }) = event {
                 chat = Some(result.clone().unwrap());
             }
@@ -1538,7 +1531,7 @@ mod tests {
         })
         .await;
         let chat = chat.unwrap();
-        let had = listed(&mut first.events, &chat, "Nora Rat", Some(&pictures[0])).await;
+        let had = listed(&mut news, &chat, "Nora Rat", Some(&pictures[0])).await;
         eprintln!("the device that started it had before: {had:?}");
 
         let mut later = ServerWorker::login("names-2", &server, &alice, &alice_pass).await;

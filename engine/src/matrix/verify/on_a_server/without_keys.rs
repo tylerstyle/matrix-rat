@@ -21,8 +21,8 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use super::{step, with_keys};
 use crate::matrix::testing::{
-    another_login, came_within, homeserver, new_account, plain_login, register, syncing, trace,
-    wait_for, worker_paths,
+    Listen, News, another_login, came_within, homeserver, new_account, plain_login, register,
+    syncing, trace, wait_for, worker_paths,
 };
 use crate::matrix::verify::own_identity::set_up_cross_signing;
 use crate::matrix::verify::{
@@ -601,18 +601,22 @@ async fn history_unlocks_after_verification() {
         .await
         .expect("A never saw B");
 
-    b.send(MatrixCmd::Verification(VerifyCmd::Request));
+    let request = MatrixCmd::Verification(VerifyCmd::Request);
+    let mut news = News::of(&b, &mut events, request);
     let (mut emoji, mut done) = (Vec::new(), false);
     let run = async {
         while !done {
-            let event = events.recv().await.expect("worker stopped");
-            if matches!(&event, MatrixEvent::Verification(update)
-                if matches!(update.stage, VerifyStage::Compare { .. }))
-            {
+            let next = news.hear(|event| match event {
+                MatrixEvent::Verification(update) => Some(update.clone()),
+                MatrixEvent::Error(err) | MatrixEvent::ActionFailed(err) => panic!("{err}"),
+                _ => None,
+            });
+            let update = next.await;
+            if matches!(update.stage, VerifyStage::Compare { .. }) {
                 a_confirmed.notified().await;
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
-            step(&b, event, &mut emoji, &mut done);
+            step(&b, MatrixEvent::Verification(update), &mut emoji, &mut done);
         }
     };
     tokio::time::timeout(Duration::from_secs(60), run)
@@ -625,25 +629,21 @@ async fn history_unlocks_after_verification() {
 
     // No restart: the backup key arrives, and the old message decrypts.
     let (mut verified, mut backup, mut readable) = (false, false, false);
-    wait_for(
-        &mut events,
-        "B verified, with backup, reading history",
-        |e| {
-            match e {
-                MatrixEvent::Security(s) => {
-                    verified = s.device == DeviceTrust::Verified;
-                    backup = s.backup == BackupStatus::Enabled;
-                }
-                MatrixEvent::Timeline { messages, .. } => {
-                    readable = messages
-                        .iter()
-                        .any(|m| m.body == secret && m.kind != MsgKind::Undecryptable);
-                }
-                _ => {}
+    wait_for(&mut news, "B verified, with backup, reading history", |e| {
+        match e {
+            MatrixEvent::Security(s) => {
+                verified = s.device == DeviceTrust::Verified;
+                backup = s.backup == BackupStatus::Enabled;
             }
-            verified && backup && readable
-        },
-    )
+            MatrixEvent::Timeline { messages, .. } => {
+                readable = messages
+                    .iter()
+                    .any(|m| m.body == secret && m.kind != MsgKind::Undecryptable);
+            }
+            _ => {}
+        }
+        verified && backup && readable
+    })
     .await;
 
     b.send(MatrixCmd::Shutdown);
