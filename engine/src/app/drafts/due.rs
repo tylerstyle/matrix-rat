@@ -21,6 +21,10 @@ pub(in crate::app) const IDLE: Duration = Duration::from_secs(1);
 /// asked more often than this by somebody who types on (`RETRY_PAUSES` begins with the same).
 const LATEST: Duration = Duration::from_secs(5);
 
+/// How long the store may take to answer to a draft before it is given the next one all the same. So
+/// one that got lost on the way without a word does not keep all later ones from it.
+const NO_ANSWER: Duration = Duration::from_secs(30);
+
 /// The draft of the open conversation is not as the store was last given it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Changed {
@@ -48,9 +52,9 @@ impl Drafts {
 
 impl App {
     /// Every tick: saves the draft once nothing was typed for `wait`, or once it has waited for that
-    /// too long. Never while the store has still to answer the save before, for a slow one would be
+    /// too long. Not while the store has still to answer the save before, for a slow one would be
     /// given more and more of them. What was written meanwhile goes as soon as it has answered,
-    /// whatever it says.
+    /// whatever it says, or has taken too long for that ([`NO_ANSWER`]).
     pub(in crate::app) fn save_idle_draft(&mut self, wait: Duration) {
         self.note_draft();
         if self.drafts.are_due(wait) && !self.waits_for_the_store() {
@@ -59,12 +63,12 @@ impl App {
         self.retry_unsaved_drafts(wait);
     }
 
-    /// Whether the store has the open conversation's draft to save and has not said yet what became
+    /// Whether the store has the open conversation's draft to save and may still say what became
     /// of it. (Without a worker nobody will, and what is saved then is kept here: `offline.rs`.)
     fn waits_for_the_store(&self) -> bool {
         let open = self.drafts.seen.as_ref();
-        self.worker_live()
-            && open.is_some_and(|(scope, _)| self.offline_drafts.waits_for_an_answer_to(scope))
+        let since = open.and_then(|(scope, _)| self.offline_drafts.unanswered_since(scope));
+        self.worker_live() && since.is_some_and(|since| since.elapsed() < NO_ANSWER)
     }
 }
 

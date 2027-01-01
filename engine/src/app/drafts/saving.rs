@@ -156,7 +156,6 @@ impl App {
             self.drafts.touched = true;
             return;
         }
-        self.drafts.unsaved.remove(&scope);
         self.hand_to_store(scope, text);
     }
 
@@ -204,7 +203,6 @@ impl App {
             self.record_offline(scope, text);
             return;
         }
-        self.drafts.unsaved.remove(&scope);
         self.hand_to_store(scope, text);
     }
 
@@ -218,8 +216,10 @@ impl App {
         self.offline_drafts.note_in_file(owner, scope, draft, every);
     }
 
-    /// Has the live worker store `text`, the draft of `scope`.
+    /// Has the live worker store `text`, the draft of `scope`. If the store has refused one there,
+    /// this is the next try.
     pub(super) fn hand_to_store(&mut self, scope: Scope, text: String) {
+        self.drafts.unsaved.remove(&scope);
         let owner = self.user_id.as_deref();
         self.offline_drafts.remove_scope_for(owner, &scope);
         let draft = OfflineDraft {
@@ -428,11 +428,7 @@ impl App {
 #[cfg(test)]
 impl App {
     /// A draft of the conversation is handed over: the number that an answer to it has.
-    pub(in crate::app) fn hand_over_for_test(
-        &mut self,
-        room_id: &str,
-        thread: Option<&str>,
-    ) -> u64 {
+    pub(crate) fn hand_over_for_test(&mut self, room_id: &str, thread: Option<&str>) -> u64 {
         let scope = (room_id.to_owned(), thread.map(str::to_owned));
         self.offline_drafts.next_save(&scope)
     }

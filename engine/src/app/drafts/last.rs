@@ -146,6 +146,10 @@ impl App {
     ///
     /// [`MatrixEvent::DraftsKept`]: crate::matrix::MatrixEvent::DraftsKept
     pub(in crate::app) fn on_drafts_kept(&mut self, user_id: &str, places: Vec<Scope>) {
+        if self.logged_out {
+            // What the session was given there before its end is settled with this.
+            self.offline_drafts.no_answer_to(&places);
+        }
         let there = self.offline_drafts.let_go(user_id, places);
         // (Until the worker has looked anew the number stays as it is.)
         if self.whose_login_ended() == Some(user_id) {

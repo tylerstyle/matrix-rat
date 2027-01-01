@@ -198,7 +198,8 @@ impl Worker {
                 MatrixCmd::CancelLogin
                 | MatrixCmd::LoginQrDigits { .. }
                 | MatrixCmd::RetryRestore => continue,
-                // Anything else was meant for a session that has ended.
+                // Anything else was meant for a session that has ended. (Of a draft the app has kept
+                // the text: it comes with `KeepDrafts`, or is stored after the next login.)
                 command => {
                     if command.home() == Home::Login {
                         command.has_no_arm();

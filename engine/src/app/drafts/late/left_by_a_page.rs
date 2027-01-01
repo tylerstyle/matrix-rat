@@ -539,12 +539,15 @@ impl Pages {
         }
         // (What the store said last is heard, and its next tick comes.)
         self.run.app.save_idle_draft(IDLE);
-        let waits = self.run.app.offline_drafts.waits_for_an_answer_to(&scope);
+        let waits = self.run.app.offline_drafts.unanswered_since(&scope);
         let first = format!("w{first}");
         let mut held = self.run.store.held(&scope).split_whitespace();
         let is_there = held.any(|word| word == first);
         let steps = self.steps.join("\n");
-        assert!(waits || is_there, "{first} is not stored\n{steps}");
+        assert!(
+            waits.is_some() || is_there,
+            "{first} is not stored\n{steps}"
+        );
     }
 
     fn deletes(&mut self) {

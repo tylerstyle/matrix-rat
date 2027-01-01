@@ -13,7 +13,6 @@ use super::file::PendingDraft;
 use crate::app::App;
 use crate::app::attach::Scope;
 use crate::matrix::{LastDraft, holds};
-#[cfg(test)]
 use crate::time::Instant;
 
 /// A draft to be handed to the worker once there is one.
@@ -22,6 +21,12 @@ pub(super) struct OfflineDraft {
     pub(super) text: String,
     /// See [`PendingDraft::below_stored`].
     pub(super) below_stored: bool,
+}
+
+/// A draft that was handed to the worker, which has not said yet what became of it.
+struct Unanswered {
+    save: u64,
+    since: Instant,
 }
 
 /// Per-account offline drafts held inside [`OfflineDrafts`].
@@ -88,9 +93,9 @@ pub struct OfflineDrafts {
     /// The drafts handed to a worker so far; kept by `clear`, so that an answer from before a
     /// logout is never taken for that to a later one.
     saves: u64,
-    /// The number of the last one of each conversation, until it is answered. What the store
-    /// says of an earlier one tells nothing of the draft as it is now.
-    last_saves: HashMap<Scope, u64>,
+    /// The last one of each conversation, until it is answered. What the store says of an earlier
+    /// one tells nothing of the draft as it is now.
+    last_saves: HashMap<Scope, Unanswered>,
     /// The store has taken drafts of that file: it is to hold `file_waits` only, or to go.
     pub(super) file_changed: bool,
     /// The shell has got what the file is to hold and has not asked again, so it may still be
@@ -258,14 +263,19 @@ impl OfflineDrafts {
     /// The number of a draft of `scope` that is handed to the worker now.
     pub(super) fn next_save(&mut self, scope: &Scope) -> u64 {
         self.saves += 1;
-        self.last_saves.insert(scope.clone(), self.saves);
+        let handed = Unanswered {
+            save: self.saves,
+            since: Instant::now(),
+        };
+        self.last_saves.insert(scope.clone(), handed);
         self.saves
     }
 
     /// Whether the answer to `save` speaks of the draft of `scope` as it is now: no later one
     /// was handed over, or kept here, since.
     pub(super) fn was_last_save(&mut self, scope: &Scope, save: u64) -> bool {
-        let is_last = self.last_saves.get(scope) == Some(&save);
+        let last = self.last_saves.get(scope);
+        let is_last = last.is_some_and(|last| last.save == save);
         if is_last {
             self.last_saves.remove(scope);
         }
@@ -277,9 +287,28 @@ impl OfflineDrafts {
         !self.last_saves.is_empty()
     }
 
-    /// Whether that is so of the last one of `scope`.
-    pub(super) fn waits_for_an_answer_to(&self, scope: &Scope) -> bool {
-        self.last_saves.contains_key(scope)
+    /// Since when that is so of the last one of `scope`.
+    pub(super) fn unanswered_since(&self, scope: &Scope) -> Option<Instant> {
+        self.last_saves.get(scope).map(|last| last.since)
+    }
+
+    /// The numbers of all of them.
+    #[cfg(test)]
+    pub(super) fn unanswered(&self) -> Vec<u64> {
+        self.last_saves.values().map(|last| last.save).collect()
+    }
+
+    /// A session begins: whatever was handed over before it is not answered any more. (The app
+    /// has kept it, and hands it over anew: [`App::stash_sent_drafts_for_restart`].)
+    pub(in crate::app) fn no_answers_come(&mut self) {
+        self.last_saves.clear();
+    }
+
+    /// Nor is what was handed over for `places`.
+    pub(super) fn no_answer_to(&mut self, places: &[Scope]) {
+        for scope in places {
+            self.last_saves.remove(scope);
+        }
     }
 
     /// The room is gone, and nothing that is said of its drafts counts any more.
@@ -625,15 +654,16 @@ impl OfflineDrafts {
 /// have finished reaching the SQLite store yet and is therefore included in
 /// `pending-drafts.json` if the user quits while down. Older `SaveDraft`s from earlier
 /// in the session are only kept in memory for reconnect re-sync, never written in plain
-/// text on quit.
+/// text on quit, unless the store has never answered to them.
 const RECENT_SAVE_DRAFT_WINDOW: Duration = Duration::from_secs(10);
 
 impl App {
     /// Moves drafts we sent via `SaveDraft` in this session into offline storage when
     /// the worker crashes or enters session error backoff, so a dropped `SaveDraft` is
-    /// re-sent once the session reaches `LoggedIn`. Only drafts sent recently enough to
-    /// still be in flight enter `dirty` (eligible for `pending-drafts.json` on quit);
-    /// older session drafts stay in memory only for reconnect re-sync.
+    /// re-sent once the session reaches `LoggedIn`. Only drafts that the store has not
+    /// answered to, or that were sent recently, enter `dirty` (eligible for
+    /// `pending-drafts.json` on quit); older session drafts stay in memory only for
+    /// reconnect re-sync.
     pub(in crate::app) fn stash_sent_drafts_for_restart(&mut self) {
         if self.is_demo() || self.explicit_logout {
             return;
@@ -650,7 +680,8 @@ impl App {
                     text,
                     below_stored: !self.drafts.told.contains(&scope),
                 };
-                if sent_at.elapsed() <= RECENT_SAVE_DRAFT_WINDOW {
+                let is_unanswered = self.offline_drafts.unanswered_since(&scope).is_some();
+                if is_unanswered || sent_at.elapsed() <= RECENT_SAVE_DRAFT_WINDOW {
                     self.offline_drafts.record_if_absent(owner, scope, draft);
                 } else {
                     self.offline_drafts

@@ -215,6 +215,23 @@ fn a_slow_store_is_given_the_next_draft_once_it_has_answered() {
     }
 }
 
+/// An answer that never comes does not keep all later drafts from the store: it is given the next one
+/// after half a minute. That is no answer, though, and nothing counts as stored without one.
+#[test]
+fn a_store_that_says_nothing_is_given_the_next_draft_after_half_a_minute() {
+    let mut desk = Desk::new(Answers::Nothing);
+    desk.types(secs(70));
+    assert_eq!(desk.when(), [(5_000, 51), (35_000, 351), (65_000, 651)]);
+    assert!(!desk.app.drafts_stored());
+    desk.rests(secs(60));
+    assert_eq!(desk.when(), [(95_000, 700)], "the whole of it");
+    desk.rests(secs(600));
+    assert!(desk.when().is_empty(), "nothing was written since");
+    assert!(!desk.app.drafts_stored(), "nobody has said so");
+    desk.says(Answers::Stored);
+    assert!(desk.app.drafts_stored());
+}
+
 /// A store that refuses whatever it is given is not asked again and again: with nothing new to
 /// store the pauses grow, from the first one on, though it refused an older text before.
 #[test]
