@@ -1,7 +1,6 @@
 //! Keys and clicks in user info, and what each of its rows does. The steps on a person that ask
 //! first (ignoring, a role, removing, banning) are in `app/person.rs`, the same as in Room info.
 
-use crate::action::Pane;
 use crate::app::App;
 use crate::complete::MentionMark;
 use crate::identity::{ChangedPerson, Warning};
@@ -304,7 +303,7 @@ impl App {
         self.complete
             .marks
             .push(MentionMark::user(label, user_id.to_owned()).with_at(Some(mention_at)));
-        self.set_focus(Pane::Composer);
+        self.write_in_box();
         self.sync_completion();
     }
 }

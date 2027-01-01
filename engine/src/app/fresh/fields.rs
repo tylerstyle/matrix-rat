@@ -51,6 +51,7 @@ fields!(App {
     rooms,
     active,
     focus,
+    writing,
     sidebar,
     timeline,
     composer,

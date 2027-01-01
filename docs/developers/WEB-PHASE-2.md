@@ -186,6 +186,10 @@ never in the page.
 - The focus is given inside the user's gesture, or the phone's keyboard does not open. The caret is
   written only into a control that has the focus and keeps it: iOS gives the focus to a control whose
   selection is set inside a tap, which wakes a bar for a keyboard that is not there.
+- After a tap on anything but a text, the keyboard is there while the user writes, which the app says
+  (`engine/src/app/text_field/writing.rs`): `Edit` and `Reply` open it, the cross of a file leaves it as
+  it is, a room or a message closes it. That the composer has the keys says too little: it has them in
+  every opened room.
 - With the messages in focus the field shows the draft but is not focused, so a letter typed on a
   phone never reaches the messages' one-key actions.
 

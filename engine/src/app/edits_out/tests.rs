@@ -121,8 +121,11 @@ fn a_change_that_was_not_sent_comes_back_as_a_change_of_that_message() {
         toast(&app),
         format!("{REASON}: it comes back into the message box")
     );
+    // The user has put a phone's keyboard away by now, and it stays away.
+    app.on_field_focus(false);
     app.on_tick();
     assert_eq!(box_holds(&app), (ComposeMode::Edit(1), "better"));
+    assert!(!app.text_focus().unwrap().auto_focus());
 
     // Enter that was on its way already sends nothing the user has not seen.
     app.perform(Action::Send);

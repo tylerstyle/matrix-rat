@@ -20,6 +20,8 @@ impl App {
         };
         self.set_focus(Pane::Composer);
         if self.platform.is_browser() {
+            // The system's window for files comes over the page, and a phone's keyboard goes.
+            self.writing = false;
             self.pick_files(false, true);
             return;
         }

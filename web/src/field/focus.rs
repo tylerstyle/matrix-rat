@@ -1,5 +1,11 @@
 //! Whether the field gets the browser's focus, keeps it or loses it, which on a phone opens and closes
 //! the keyboard. A phone opens it only inside a tap or a key press, and nobody wants it unasked.
+//!
+//! One rule for what a tap does, besides one on a text, which always opens it: the keyboard is
+//! there while the user writes, and the app says so ([`FieldTarget::auto_focus`]). A tap that begins
+//! something to write (`Edit`, `Reply`) opens it, one that leaves the user in the text (the cross
+//! of a file, a reaction) leaves it as it is, and any other closes it. That the text has the keys
+//! is not enough: in a room that was just opened it has them, too.
 
 use matrix_rat_engine::engine::{EnterHint, TextKind};
 
@@ -181,5 +187,7 @@ impl FieldFocusPlan {
     }
 }
 
+#[cfg(test)]
+mod taps;
 #[cfg(test)]
 mod tests;

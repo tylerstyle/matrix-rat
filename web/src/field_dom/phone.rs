@@ -32,12 +32,7 @@ impl TextField {
         phone_enter_sends: bool,
     ) {
         let before = self.last_target.get();
-        let after = focus.map(|f| FieldTarget {
-            kind: f.kind(),
-            label: f.label(),
-            focused: f.focused(),
-            auto_focus: f.auto_focus(),
-        });
+        let after = focus.map(FieldTarget::from);
         self.last_target.set(after);
         self.active_kind.set(focus.map(TextFocus::kind));
 

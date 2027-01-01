@@ -173,6 +173,8 @@ impl App {
         // were taken out of its messages while another room was open.
         self.show_big_uploads();
         self.request_timeline();
+        // Also if it was the open one: it is picked to be read, and the keyboard covers half of it.
+        self.writing = false;
         self.set_focus(Pane::Composer);
     }
 

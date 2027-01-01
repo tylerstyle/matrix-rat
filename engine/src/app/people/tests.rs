@@ -533,6 +533,7 @@ fn user_info_actions_dm_mention_verify_ignore_copy_and_shared_rooms() {
     click_on(&mut app, &mut terminal, "Mention in composer");
     assert!(app.modal.is_none());
     assert_eq!(app.focus, Pane::Composer);
+    assert!(app.text_focus().unwrap().auto_focus());
     assert_eq!(app.composer.text(), "Bob Ross ");
     assert!(
         app.complete

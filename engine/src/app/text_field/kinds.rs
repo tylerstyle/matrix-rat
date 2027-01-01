@@ -88,7 +88,9 @@ impl TextFocus {
     }
 
     /// Whether opening or switching to this field should auto-focus the native text
-    /// control (opening a mobile soft keyboard) without a direct tap on the field.
+    /// control (opening a mobile soft keyboard) without a direct tap on the field. A keyboard
+    /// that is open then stays open after a tap on anything else, too. The message box asks for
+    /// it while the user writes there (`writing.rs`).
     pub fn auto_focus(&self) -> bool {
         self.auto_focus
     }

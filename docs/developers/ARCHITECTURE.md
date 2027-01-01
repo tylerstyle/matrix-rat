@@ -137,6 +137,7 @@ write the rule a second time next to your code.
 | Which keys move in a window's list | `App::list_move` in `app/lists.rs` |
 | Changing a text field, and what follows (a list is filtered, an error goes) | `App::edit_line` in `app/text_field/line.rs`. Keys, pastes, clicks and a phone's keyboard all come through it. |
 | What a paste puts into a field, passwords and recovery keys too | `App::on_paste` in `app/text_field/paste.rs` |
+| Whether a phone's keyboard opens, stays or closes after a tap | `web/src/field/focus.rs`. For the message box it goes by what the app says: `app/text_field/writing.rs`. What gives the box the keys for the user to write uses `App::write_in_box`, anything else `set_focus`. |
 | Rows that change while the user aims at one | Clicks, in every window: `app/rows_seen.rs`. Keys too, where a key acts at once: `rowguard.rs` |
 
 `clippy.toml` refuses many calls that would go around an owner, and names the owner in the message.

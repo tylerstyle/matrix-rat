@@ -374,6 +374,10 @@ impl Shell {
         }
         self.field
             .sync(focus.as_ref(), gesture, force_sync, phone_enter_sends);
+        // (What the field's own listeners do about its new focus comes after the work under way.)
+        if let Ok(mut app) = self.app.try_borrow_mut() {
+            app.on_field_focus(self.field.is_dom_focused());
+        }
     }
 
     /// Gives the field on a computer the focus back when nothing on the page has it.

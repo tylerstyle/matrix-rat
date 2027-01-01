@@ -58,6 +58,7 @@ impl App {
             chat_closed,
             active_from,
             mention_from,
+            writing,
             room_history,
             edit_stash,
             typing_sent,
@@ -281,6 +282,7 @@ impl App {
         *first_room = Default::default();
         *active_from = None;
         *mention_from = None;
+        *writing = false;
         room_history.clear();
         *timeline = TimelineState::default();
         composer.take();

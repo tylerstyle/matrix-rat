@@ -24,7 +24,7 @@ mod focus;
 mod presentation;
 mod routing;
 
-use matrix_rat_engine::engine::{EnterHint, TextKind};
+use matrix_rat_engine::engine::{EnterHint, TextFocus, TextKind};
 use sha2::{Digest, Sha256};
 
 pub use caret::{
@@ -59,6 +59,17 @@ pub struct FieldTarget {
     pub label: &'static str,
     pub focused: bool,
     pub auto_focus: bool,
+}
+
+impl From<&TextFocus> for FieldTarget {
+    fn from(focus: &TextFocus) -> Self {
+        Self {
+            kind: focus.kind(),
+            label: focus.label(),
+            focused: focus.focused(),
+            auto_focus: focus.auto_focus(),
+        }
+    }
 }
 
 /// Non-secret snapshot of the last synchronized native text field state, used to skip

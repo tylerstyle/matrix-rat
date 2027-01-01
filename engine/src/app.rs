@@ -321,6 +321,8 @@ pub struct App {
     pub(crate) rooms: Vec<Room>,
     pub(crate) active: usize,
     pub(crate) focus: Pane,
+    /// The user writes in the message box (`text_field/writing.rs`).
+    writing: bool,
     pub(crate) sidebar: SidebarState,
     pub(crate) timeline: TimelineState,
     pub(crate) composer: Composer,

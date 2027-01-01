@@ -3,7 +3,6 @@
 //! or given up, and is stored all the time, so that nothing of it is lost if the app ends before.
 
 use super::above;
-use crate::action::Pane;
 use crate::app::attach::Scope;
 use crate::app::{App, ComposeMode};
 
@@ -264,7 +263,7 @@ impl App {
     }
 
     /// Stashes any non-empty composer draft (and its marks) into `self.drafts.aside`,
-    /// sets the composer to `prefix`, focuses `Pane::Composer`, and syncs completion.
+    /// sets the composer to `prefix`, where the user goes on with it, and syncs completion.
     pub(in crate::app) fn stash_draft_for_command(&mut self, prefix: &str) {
         self.put_caption_aside();
         let text = self.composer.text();
@@ -282,7 +281,7 @@ impl App {
             self.clear_completion_marks();
         }
         self.composer.set_text(prefix);
-        self.set_focus(Pane::Composer);
+        self.write_in_box();
         self.sync_completion();
     }
 }

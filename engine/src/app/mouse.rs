@@ -376,7 +376,8 @@ impl App {
                         self.cancel_pending_jump();
                         self.set_focus(pane);
                     }
-                    Some(HitId::Overlay) | None => {}
+                    // A tap beside everything is how a phone's keyboard is put away.
+                    Some(HitId::Overlay) | None => self.writing = false,
                     Some(HitId::Image(index) | HitId::PlayMedia(index)) => self.click_image(index),
                     Some(HitId::NoteButton(index, kind)) => self.click_note(index, kind),
                     Some(HitId::ReplyQuote(index)) => {

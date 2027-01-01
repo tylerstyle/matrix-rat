@@ -11,6 +11,7 @@ mod key_bar;
 mod kinds;
 mod line;
 mod paste;
+mod writing;
 
 use focused::Focused;
 use zeroize::Zeroizing;
@@ -51,7 +52,7 @@ impl App {
                 submit_enabled,
                 enter: EnterHint::Send,
                 focused,
-                auto_focus: false,
+                auto_focus: focused && self.writing,
                 one_row: false,
                 place: TextPlace::Other,
             },
