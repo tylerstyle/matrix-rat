@@ -555,6 +555,7 @@ mod tests {
     use super::*;
     use crate::action::Action;
     use crate::config::Config;
+    use crate::lineedit::LineEdit;
     use crate::matrix::MatrixHandle;
 
     fn test_app() -> (App, tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>) {
@@ -567,6 +568,26 @@ mod tests {
         )];
         app.active = 0;
         (app, rx)
+    }
+
+    /// Its place in the form is another one then.
+    #[test]
+    fn what_has_the_focus_keeps_it_as_another_answer_is_taken_away() {
+        let all = ["0", "1", "2", "3"].map(LineEdit::from);
+        for (had, removed, has) in [
+            (PollFormSlot::Question, 2, PollFormSlot::Question),
+            (PollFormSlot::Answer(0), 2, PollFormSlot::Answer(0)),
+            (PollFormSlot::Answer(3), 1, PollFormSlot::Answer(2)),
+            (PollFormSlot::Kind, 0, PollFormSlot::Kind),
+            // The answer itself: the one below it, as with Del.
+            (PollFormSlot::Answer(1), 1, PollFormSlot::Answer(1)),
+        ] {
+            let mut form = PollFormPopup::create("!room:example.org".into(), "");
+            form.answers = all.clone().into();
+            form.focus = form.slots().iter().position(|slot| *slot == had).unwrap();
+            assert!(form.remove_answer(removed));
+            assert_eq!(form.slots()[form.focus], has, "{had:?} without {removed}");
+        }
     }
 
     #[test]

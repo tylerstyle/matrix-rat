@@ -153,14 +153,24 @@ impl PollFormPopup {
         true
     }
 
+    /// What has the focus keeps it, and is at another place now. If that was the answer itself, the one
+    /// below it gets it.
     pub fn remove_answer(&mut self, index: usize) -> bool {
         if self.answers.len() <= MIN_POLL_ANSWERS || index >= self.answers.len() {
             return false;
         }
+        let focused = match self.slots().get(self.focus) {
+            Some(PollFormSlot::Answer(at)) if *at > index => Some(PollFormSlot::Answer(at - 1)),
+            Some(PollFormSlot::Answer(at)) if *at == index => None,
+            other => other.copied(),
+        };
         self.answers.remove(index);
         self.max_selections = self.max_selections.clamp(1, self.answers.len());
-        let max_slot = self.slots().len().saturating_sub(1);
-        self.focus = self.focus.min(max_slot);
+        let slots = self.slots();
+        let moved = focused.and_then(|slot| slots.iter().position(|other| *other == slot));
+        self.focus = moved
+            .unwrap_or(self.focus)
+            .min(slots.len().saturating_sub(1));
         self.error = None;
         true
     }
