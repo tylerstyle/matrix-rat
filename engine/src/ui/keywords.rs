@@ -335,12 +335,24 @@ mod tests {
         let nobody = "Could not add the keyword: the server could not be reached";
         let either = "Could not remove the keyword: the server did not answer or did not take \
                       it; try again in a moment";
+        let added = [
+            "the server could not be reached",
+            "the server did not answer in time",
+            "the server has a problem; try again later",
+            "the server asks to slow down; try again in a moment",
+        ]
+        .map(|why| format!("Added, but not as a mention (remove and add it again): {why}"));
+        let maybe = "Added. It is not known whether as a mention: if it only notifies, remove it \
+                     and add it again.";
+        let told = added.iter().map(String::as_str);
+        let told: Vec<_> = told.chain([nobody, either, maybe]).collect();
         let keyword = |n: usize| format!("word{n}");
         for (width, height, phone) in [(41, 23, true), (80, 24, false)] {
-            for (count, error) in [0, 1, 3, 12, 40]
-                .map(|n| [(n, nobody), (n, either)])
-                .concat()
-            {
+            let counts = [0, 1, 3, 12, 40];
+            let all = counts
+                .iter()
+                .flat_map(|n| told.iter().map(|error| (*n, *error)));
+            for (count, error) in all {
                 let at = format!("{width}x{height}, {count} keywords");
                 let mut app = App::demo();
                 if phone {

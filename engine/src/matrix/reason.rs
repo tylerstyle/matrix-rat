@@ -80,7 +80,8 @@ fn kind(err: &(dyn Error + 'static)) -> Why {
 /// Why a change of the account's notification rules failed. The SDK's error names the step and drops
 /// what the request failed with, so nothing in it tells a refusal from a server that nobody reached.
 /// What is known besides is whether the sync reaches the server (`reach`). Where it does, or has not
-/// noticed yet that it does not, both are said.
+/// noticed yet that it does not, both are said. (The other way round, for the moment in which the
+/// network is back and the sync has not asked again, a refusal is told as a server not reached.)
 pub(super) fn of_push_rules(err: &NotificationSettingsError, reach: &Reach) -> &'static str {
     match err {
         NotificationSettingsError::UnableToAddPushRule

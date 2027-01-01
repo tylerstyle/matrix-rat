@@ -19,7 +19,8 @@ use tokio::sync::broadcast::error::RecvError;
 use super::MatrixEvent;
 use super::answer::{self, Listener as _, Missed, caught_within};
 use super::reach::Reach;
-use super::reason::of_push_rules;
+use super::reason::{explain, of_push_rules};
+use crate::logsafe;
 use crate::rt::{self, JoinHandle, JoinSet};
 
 /// The most keywords sent to the popup; the rest are only counted.
@@ -278,14 +279,15 @@ async fn add(settings: NotificationSettings, keyword: String, reach: Reach) -> R
     })
 }
 
-/// The keyword is there, and only notifies.
-const NOT_MARKED: &str = "The keyword was added, but the server did not take the part that marks \
-                          it like a mention: it notifies without that. Remove it and add it again \
-                          to retry.";
+/// The keyword is there, and only notifies, because of `why`: that comes last, as the server's own
+/// words in it can be long. Short, so that it is whole in the window on a phone.
+fn not_marked(why: &str) -> String {
+    format!("Added, but not as a mention (remove and add it again): {why}")
+}
 
 /// The same where the server did not say whether it took that part.
-const MAYBE_MARKED: &str = "The keyword was added. It is not known whether it is marked like a \
-                            mention: if it only notifies, remove it and add it again.";
+const MAYBE_MARKED: &str = "Added. It is not known whether as a mention: if it only notifies, \
+                            remove it and add it again.";
 
 /// The SDK makes a keyword's rule notify (with a sound) but not highlight. Other
 /// clients (Element on the web, for one) highlight it too, and so the user's choice
@@ -298,9 +300,10 @@ async fn mark_as_mention(client: Client, keyword: String) -> Result<(), String> 
         Action::SetTweak(Tweak::Highlight(HighlightTweakValue::Yes)),
     ];
     let request = set_pushrule_actions::v3::Request::new(RuleKind::Content, keyword, actions);
-    client.send(request).await.map(|_| ()).map_err(|_| {
-        tracing::warn!("a notification keyword could not be marked as a mention");
-        NOT_MARKED.to_owned()
+    client.send(request).await.map(|_| ()).map_err(|err| {
+        let why = logsafe::kind(&err);
+        tracing::warn!(%why, "a notification keyword could not be marked as a mention");
+        not_marked(&explain(&err))
     })
 }
 
@@ -498,6 +501,34 @@ mod tests {
                 result: Err(_),
             }))
         ));
+    }
+
+    /// This request is ours, so its error is there to ask, other than those of the SDK's own changes
+    /// of the rules. "The server did not take the part" was told of a server that nobody reached.
+    #[tokio::test]
+    async fn a_keyword_that_is_not_marked_as_a_mention_says_why() {
+        use crate::matrix::spaces::fake;
+
+        let refusal = r#"{"errcode":"M_FORBIDDEN","error":"Not on a Friday"}"#;
+        let server = fake::Server::answering(
+            serde_json::json!({}),
+            Box::new(move |request| {
+                let marks = request.method == "PUT" && request.path.contains("/pushrules/");
+                marks.then(|| fake::Reply::Status(403, refusal.to_owned()))
+            }),
+        )
+        .await;
+        let client = fake::impatient_client(&server, Duration::from_secs(20)).await;
+        let told = async |client: &Client| {
+            let marking = mark_as_mention(client.clone(), "lunch".to_owned());
+            marking.await.expect_err("it is not marked")
+        };
+        let added = "Added, but not as a mention (remove and add it again): ";
+        let refused = format!("{added}not allowed (Not on a Friday)");
+        assert_eq!(told(&client).await, refused);
+        drop(server);
+        let nobody = format!("{added}the server could not be reached");
+        assert_eq!(told(&client).await, nobody);
     }
 
     /// The keyword is there and notifies: "could not update it" would have the user add it again.
