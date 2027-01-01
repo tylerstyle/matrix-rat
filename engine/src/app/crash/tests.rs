@@ -161,7 +161,7 @@ fn status_pill_and_palette_offer_crash_note_only_when_valid_and_clear_emits_os_r
     assert!(hidden_80.contains("palette"), "{hidden_80}");
     assert!(app.hits.rect_of(HitId::CrashNoteView).is_none());
 
-    // Running the palette entry ("View last crash note") re-opens Modal::CrashNote (#23).
+    // Running the palette entry ("View last crash note") re-opens Modal::CrashNote.
     app.perform(Action::OpenPalette);
     for ch in "view last crash note".chars() {
         app.on_event(key(KeyCode::Char(ch)));
@@ -251,7 +251,7 @@ fn crash_note_never_hijacks_login_or_recovery_and_scrolls_with_keys_and_wheel() 
     let _ = draw_screen(&mut app, &mut terminal);
     assert_eq!(scroll_of(&app), 0);
 
-    // Mouse wheel scrolls down and up inside the modal (#23).
+    // Mouse wheel scrolls down and up inside the modal.
     app.on_event(InputEvent::Mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: 20,
