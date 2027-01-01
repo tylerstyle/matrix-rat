@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""A comment says what it means, in words that somebody who comes new to the project can follow
+(stdlib only):
+
+    python3 -I -B scripts/test_comments.py
+    python3 -I -B scripts/test_comments.py --list [folder or file…]    # where they are
+
+It does not point to a number of some review or plan ("L1", "A4-1", "Nit 3", "Finding 2"): nobody
+can look that up. What the number stood for is said, or left out. Nor does it say who found it. The same holds for the names of
+the checks in web/check, which are all that is seen of a check that fails.
+
+A point of a page in docs/ may be named together with the page ("docs/developers/X.md, B4"), and
+a name that the code of the file has as well means that.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+import unittest
+from collections.abc import Iterator
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+SLASHES = (".rs", ".js", ".mjs", ".cjs", ".css")
+HASHES = (".sh", ".py", ".nix", ".toml", ".yml", ".yaml")
+# Strings come first, so that "https://…" in one begins no comment.
+RUST = re.compile(
+    r"(?<!\w)b?r(?P<h>#*)\".*?\"(?P=h)|b?\"(?:\\.|[^\"\\])*\"|'(?:\\[^\n']+|[^\n'\\])'"
+    r"|(?P<comment>//[^\n]*|/\*.*?\*/)",
+    flags=re.S,
+)
+SCRIPT = re.compile(
+    r"(?P<text>\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)"
+    r"|(?P<comment>(?<![:\\/])//[^\n]*|/\*.*?\*/)",
+    flags=re.S,
+)
+HASH = re.compile(r"(?P<comment>(?:^|(?<=\s))#[^\n]*|\"\"\".*?\"\"\")", flags=re.M | re.S)
+
+NUMBER = re.compile(
+    r"(?<![\w#/.%\\&+-])(?:"
+    r"(?:[A-Z]{1,2}-)?[A-EG-Z]\d{1,2}(?:-\d{1,2})?(?:/[A-Z]\d{1,2}(?:-\d{1,2})?)*"
+    r"|(?:[Nn]it|[Ff]inding|[Ii]tem|[Rr]eview|[Rr]ound|Task) #?\d+|agy"
+    r")(?![\w-])"
+)
+"""Quicker to look for: a text that has none of these has no such number."""
+MAYBE = re.compile(r"[A-EG-Z]\d{1,2}(?!\w)|[NnFfIiRr](?:it|inding|tem|eview|ound) #?\d")
+PAGE = re.compile(r"(docs/[\w./-]+\.md),? +(?:[a-z]+ )?([A-Z]\d{1,2})\b")
+"""What looks like such a number and is the name of something, wherever it stands."""
+NAMES = {"X11"}
+"""The same, in the one file (or folder) that speaks of it."""
+NAMES_IN: dict[str, set[str]] = {}
+
+
+def maybe(text: str) -> bool:
+    return "agy" in text or "Task " in text or MAYBE.search(text) is not None
+
+
+def parts(name: str, text: str) -> Iterator[re.Match[str]]:
+    if name.endswith(".rs"):
+        return RUST.finditer(text)
+    return (SCRIPT if name.endswith(SLASHES) else HASH).finditer(text)
+
+
+def spoken(name: str, text: str) -> tuple[list[tuple[int, str]], str]:
+    """What a file says to a reader, each with the line on which it begins, and the rest of it."""
+    said, code, line, done = [], [], 1, 0
+    checks = name.startswith("web/check/")
+    for match in parts(name, text):
+        part = match["comment"] or (match["text"] if checks and "text" in match.groupdict() else None)
+        if part:
+            code.append(text[done : match.start()])
+            line += text.count("\n", done, match.start())
+            said.append((line, part))
+            line += part.count("\n")
+            done = match.end()
+    return said, "".join([*code, text[done:]])
+
+
+def numbers(name: str, text: str) -> list[tuple[int, str]]:
+    """The numbers of reviews in a file, each with its line."""
+    if not maybe(text):
+        return []
+    said, code = spoken(name, text)
+    known = NAMES.union(*(names for place, names in NAMES_IN.items() if name.startswith(place)))
+    found = []
+    for line, part in said:
+        if not maybe(part):
+            continue
+        pages = {point for page, point in PAGE.findall(part) if (ROOT / page).is_file()}
+        for match in NUMBER.finditer(part):
+            if match[0] in known | pages or re.search(rf"\b{re.escape(match[0])}\b", code):
+                continue
+            found.append((line + part.count("\n", 0, match.start()), match[0]))
+    return found
+
+
+def files() -> list[str]:
+    git = ["git", "-C", str(ROOT), "ls-files", "-co", "--exclude-standard"]
+    listed = subprocess.run(git, capture_output=True, text=True, check=False).stdout.split("\n")
+    return [
+        name
+        for name in listed
+        if name.endswith(SLASHES + HASHES) and not name.startswith("vendor/") and (ROOT / name).is_file()
+    ]
+
+
+class Comments(unittest.TestCase):
+    def test_no_comment_points_to_a_number_of_a_review(self) -> None:
+        for name in files():
+            with self.subTest(name):
+                self.assertEqual(numbers(name, (ROOT / name).read_text(encoding="utf-8")), [])
+
+    def test_a_number_is_found_in_every_kind_of_comment(self) -> None:
+        for name, text, found in [
+            ("a.rs", "let a = 1; // as before (L1)\n", ["L1"]),
+            ("a.rs", "/// One.\n/// Two (`A4-1`, `H3-2`).\nfn a() {}\n", ["A4-1", "H3-2"]),
+            ("a.rs", "/* Nit 3: small */", ["Nit 3"]),
+            ("a.mjs", "// Finding #2 & N5 / L1\n", ["Finding #2", "N5", "L1"]),
+            ("a.rs", "// as agy found it (Task 211)\n", ["agy", "Task 211"]),
+            ("a.css", "a { color: red; /* M2 */ }", ["M2"]),
+            ("a.sh", "true # Round 6 Item 2\n", ["Round 6", "Item 2"]),
+            ("a.py", '"""What N4 wants."""\n', ["N4"]),
+            ("web/check/a.mjs", 'ok("the picker closes (D5)", closed);', ["D5"]),
+            ("web/check/a.mjs", "ok(`${kind}: closes (U-N2/R3-9)`, closed);", ["U-N2/R3-9"]),
+        ]:
+            with self.subTest(text):
+                self.assertEqual([what for _, what in numbers(name, text)], found)
+
+    def test_what_only_looks_like_one_is_left_alone(self) -> None:
+        for name, text in [
+            ("a.rs", 'let a = "L1"; let b = r#"// N2"#; let c = \'"\'; // plain\n'),
+            ("a.rs", "// `F5` and X11, MSC4108, H264, UTF-8, #L10, v1.9, A4-sized, %C3%A9\n"),
+            ("a.rs", "const R1: u8 = 1; // R1 is the first\n"),
+            ("a.js", 'fetch("https://example.org/L1"); // plain\n'),
+            ("web/src/a.js", 'say("L1");'),
+            ("a.sh", 'echo "${a#L1}" a#L1\n'),
+            ("a.rs", "// (docs/developers/WEB-PHASE-3.md, B4)\n"),
+        ]:
+            with self.subTest(text):
+                self.assertEqual(numbers(name, text), [])
+
+    def test_the_line_is_the_one_it_stands_on(self) -> None:
+        text = "// one\nlet a = 1;\n/* two\n   L1 */ let b = 2; // N2\n"
+        self.assertEqual(numbers("a.rs", text), [(4, "L1"), (4, "N2")])
+
+
+def main() -> None:
+    if sys.argv[1:2] != ["--list"]:
+        unittest.main()
+    places = tuple(sys.argv[2:]) or ("",)
+    total = 0
+    for name in files():
+        if name.startswith(places):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            for line, what in numbers(name, text):
+                total += 1
+                print(f"{name}:{line}: {what}: {text.splitlines()[line - 1].strip()}")
+    print(f"{total} in all")
+
+
+if __name__ == "__main__":
+    main()
