@@ -97,7 +97,7 @@ fn hidden_actions_absent_from_palette_help_menus_and_key_list_in_browser() {
         );
     }
 
-    // L1: empty contexts keep their heading on Terminal (unchanged terminal behaviour).
+    // Empty contexts keep their heading on Terminal (unchanged terminal behaviour).
     let mut empty_sidebar = Keymap::default();
     let sidebar_actions: Vec<Action> = empty_sidebar
         .bindings()
@@ -344,7 +344,7 @@ fn hidden_actions_absent_from_palette_help_menus_and_key_list_in_browser() {
 
 #[test]
 fn browser_hides_login_quit_catchup_completion_viewer_external_and_status_play() {
-    // --- M1: Login footer omits Quit on Browser (idle and busy) ---
+    // --- Login footer omits Quit on Browser (idle and busy) ---
     for busy in [None, Some("Logging in…")] {
         let make_login = |platform: Platform| {
             let mut app = App::demo();
@@ -369,7 +369,7 @@ fn browser_hides_login_quit_catchup_completion_viewer_external_and_status_play()
         }
     }
 
-    // --- M2: `/catchup` absent from slash-command completion on Browser ---
+    // --- `/catchup` absent from slash-command completion on Browser ---
     let has_catchup = |platform: Platform, input: &str| -> bool {
         let mut app = rich_app(platform);
         app.set_focus(Pane::Composer);
@@ -394,7 +394,7 @@ fn browser_hides_login_quit_catchup_completion_viewer_external_and_status_play()
         Some("Catching up is not available in the browser")
     );
 
-    // --- L2: Image viewer footer omits "system viewer" on Browser ---
+    // --- Image viewer footer omits "system viewer" on Browser ---
     let img = picture_message("p2").image.unwrap();
     let mut term_viewer = rich_app(Platform::Terminal);
     term_viewer.images.open_viewer(&img);
@@ -407,7 +407,7 @@ fn browser_hides_login_quit_catchup_completion_viewer_external_and_status_play()
     assert!(!web_img.contains("system viewer"), "{web_img}");
     assert!(web_img.contains("Esc close"), "{web_img}");
 
-    // --- L5 & N1: Status bar omits "play" (and does not fall through to "view" on
+    // --- Status bar omits "play" (and does not fall through to "view" on
     // videos with a thumbnail) on Browser ---
     let video_with_thumbnail = |id: &str| {
         let mut msg = picture_message(id);

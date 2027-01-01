@@ -628,7 +628,7 @@ fn the_hint_after_login_shows_once_and_not_now_puts_it_away() {
     assert!(app.modal.is_none());
 }
 
-/// C3-12: asked to confirm a logout, the settings say what it loses beyond the
+/// Asked to confirm a logout, the settings say what it loses beyond the
 /// row's hint: messages not sent yet, and, where key backup is not on, what lets
 /// encrypted messages read here open again.
 #[test]
@@ -713,7 +713,7 @@ fn key_confirmed(sent: &[MatrixCmd]) -> bool {
         .any(|command| matches!(command, MatrixCmd::Devices(DevicesCmd::KeyConfirmed)))
 }
 
-/// The app ended before "I've saved it" (C3-4): at the next start the worker says
+/// The app ended before "I've saved it": at the next start the worker says
 /// so, and the app offers a new key, "I have it" or later. Only "I have it" and a
 /// new key said to be saved stop the next start from asking.
 #[test]

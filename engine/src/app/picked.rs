@@ -750,7 +750,7 @@ mod tests {
             "later.mp4 is too large: 102 MB, the server takes up to 50 MB"
         );
         // A server that takes more than the browser sends: the browser's limit holds.
-        // Because big uploads run one at a time (`H3-1`), `later.mp4` queues until
+        // Because big uploads run one at a time, `later.mp4` queues until
         // `film.mp4` completes and then starts immediately.
         app.attach.limit = Some(4 * LARGE_FILE);
         key(&mut app, KeyCode::Enter);

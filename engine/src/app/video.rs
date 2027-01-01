@@ -1007,7 +1007,7 @@ mod tests {
         assert_eq!(desk_app.take_os_requests(), vec![OsRequest::ReleaseVideo]);
 
         // Under-declared video reports honest "larger than its sender declared" message
-        // without falsely blaming the platform size cap (downloads N3).
+        // without falsely blaming the platform size cap.
         desk_app.click_image(2);
         desk_app.take_os_requests();
         video_cmds(&mut desk_cmds);
@@ -1027,7 +1027,7 @@ mod tests {
         );
         assert_eq!(desk_app.take_os_requests(), vec![OsRequest::ReleaseVideo]);
 
-        // Busy budget wait bound reports a retryable message (`R3-1`).
+        // Busy budget wait bound reports a retryable message.
         desk_app.click_image(2);
         desk_app.take_os_requests();
         video_cmds(&mut desk_cmds);
@@ -1722,8 +1722,8 @@ mod tests {
         app.take_os_requests();
 
         // 1. Opening a video while recording stops the recording cleanly (keeps draft),
-        //    drains RecordControl::Stop strictly BEFORE UnlockVideo (M1), and does NOT
-        //    steal focus back to Composer when the saved recording finishes under video (M5).
+        //    drains RecordControl::Stop strictly BEFORE UnlockVideo, and does NOT
+        //    steal focus back to Composer when the saved recording finishes under video.
         app.set_focus(Pane::Timeline);
         app.timeline.selected = Some(0);
         app.perform(Action::RecordVoice);
@@ -1753,7 +1753,7 @@ mod tests {
             .expect("UnlockVideo emitted");
         assert!(stop_rec_pos < unlock_pos, "M1 ordering: {reqs:?}");
 
-        // Deliver finished voice draft while video overlay is still open (M5).
+        // Deliver finished voice draft while video overlay is still open.
         let mut ogg = b"OggS".to_vec();
         ogg.resize(40, 0);
         app.on_recording(RecordUpdate {
@@ -1770,7 +1770,7 @@ mod tests {
         assert_eq!(app.focus, Pane::Timeline);
         assert_eq!(app.timeline.selected, Some(0));
 
-        // L3: pre-frame stale clicks on mic / waiting voice play are ignored while video is open.
+        // Pre-frame stale clicks on mic / waiting voice play are ignored while video is open.
         app.press_mic();
         assert!(app.video_open() && app.recording().is_none());
         app.play_voice_note_at(0);
@@ -1792,7 +1792,7 @@ mod tests {
             .expect("expected PlayVoicePreview");
 
         // 3. Opening a video while a voice draft preview plays stops the preview
-        //    strictly BEFORE UnlockVideo (M1).
+        //    strictly BEFORE UnlockVideo.
         assert!(app.open_video(0));
         assert!(app.video_open());
         let reqs = app.take_os_requests();
@@ -1811,7 +1811,7 @@ mod tests {
             .expect("UnlockVideo emitted");
         assert!(stop_audio_pos < unlock_pos2, "M1 ordering: {reqs:?}");
 
-        // 4. H2: direct Action::RecordVoice while a video overlay is open (e.g. phone key
+        // 4. Direct Action::RecordVoice while a video overlay is open (e.g. phone key
         //    bar Rec tap) does NOT kill the video or start recording behind it; closing
         //    the video first (or via Command Palette) lets recording start cleanly.
         app.perform(Action::RecordVoice);
@@ -1836,7 +1836,7 @@ mod tests {
         });
 
         // 5. Playing a video from the gallery (`open_gallery_video` -> `start_video`)
-        //    stops any running voice recording strictly BEFORE UnlockVideo (M1).
+        //    stops any running voice recording strictly BEFORE UnlockVideo.
         let gallery_file = video_msg("v2", "gal.mp4", Some(2048), Some("video/mp4"))
             .file
             .unwrap();
@@ -1864,7 +1864,7 @@ mod tests {
             event: RecordEvent::Cancelled,
         });
 
-        // H2: starting audio playback while a Gallery video is open drops the video and
+        // Starting audio playback while a Gallery video is open drops the video and
         // clears `gallery_behind` without bouncing back into Gallery.
         app.gallery_behind = Some(Box::new(crate::gallery::GalleryPopup::new(
             "!beta".to_owned(),
@@ -1879,7 +1879,7 @@ mod tests {
         assert!(app.take_os_requests().contains(&OsRequest::ReleaseVideo));
     }
 
-    /// M9: `App::binds` in video mode follows a rebound `Action::Save` key (true for the
+    /// `App::binds` in video mode follows a rebound `Action::Save` key (true for the
     /// new key, false for the old default `s`, and false for native `<video>` controls).
     #[test]
     fn video_binds_follows_rebound_save_key() {

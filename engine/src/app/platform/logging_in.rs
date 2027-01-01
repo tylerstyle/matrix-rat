@@ -351,7 +351,7 @@ fn a_page_without_browser_login_says_why() {
     let (_, again) = login(false, Some(crate::matrix::ReauthKind::Browser));
     assert!(again.contains("Log in with browser"), "{again}");
 
-    // Said together with what else the login screen says (agy L3).
+    // Said together with what else the login screen says.
     let mut app = App::demo();
     app.set_platform(Platform::Browser);
     app.set_browser_login_offered(false);
@@ -368,7 +368,7 @@ fn a_page_without_browser_login_says_why() {
     assert!(!again.contains("needs this page on https"), "{again}");
 
     // The longest note there, after "Log out" on the re-authenticate form, fits with it
-    // to its last word (agy's re-review, N1).
+    // to its last word.
     let mut app = App::demo();
     app.set_platform(Platform::Browser);
     app.set_browser_login_offered(false);

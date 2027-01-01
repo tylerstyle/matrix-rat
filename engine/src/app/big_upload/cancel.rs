@@ -27,7 +27,7 @@ impl App {
 
     /// Del on the stand-in at `index`: a running upload is cancelled (its stand-in
     /// goes; the worker's answer says whether anything was sent), a waiting deferred file
-    /// is removed without stalling subsequent uploads (`uploads N3`), and a failed one is
+    /// is removed without stalling subsequent uploads, and a failed one is
     /// discarded. One that is with the worker goes if that has not begun to write it into the send
     /// queue, which it says ([`Self::on_file_taken_out`]). In that it is a message on its way, and
     /// deleted as any other. False if it is no stand-in.
