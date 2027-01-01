@@ -87,7 +87,9 @@ Read `doctor.rs`, `app/doctor.rs` and `ui/doctor.rs` for a small one, and the th
      `popup_told`, in the title. A question about the selected row must not cover it: `ask`
      (`ui/row_words.rs`) says where it stands. Fields and buttons that have no row in a low window have
      to come into sight by a swipe, and not only as the focus goes to them: `Controls`
-     (`scroll/controls.rs`) is told what there is, and says where to begin.
+     (`scroll/controls.rs`) is told what there is, and says where to begin. Whatever the user does but
+     scroll brings what has the focus back into sight. So a button takes the focus as it is clicked, in
+     what the click does or in `app/clicked.rs`: else it goes out of sight where it is refused.
 
 A window scrolls when it does not fit, keeps its hint line, and works at 80x24 and in the 40 columns of
 a phone.

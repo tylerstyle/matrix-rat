@@ -3,9 +3,12 @@
 //! A phone on its side has room for two or three of them above its keyboard. The one with the focus
 //! is in sight, and with the keys the others come there as the focus goes to them. A finger has no
 //! such key at hand: a swipe, or the wheel, brings them into sight and leaves the focus where it is.
-//! There they stay, also while the window gets another height (the keyboard goes, there is news),
-//! until something is typed, a field is tapped or another one gets the focus: that one is in sight
-//! then, and nothing moves that does not have to.
+//! There they stay, also while the window gets another height (the keyboard goes, there is news).
+//!
+//! The one with the focus comes back into sight by one rule: as another one gets it, and with
+//! whatever the user does but scroll. Only the app's input knows what that is
+//! ([`App::on_event`](crate::app::App::on_event)), so that is the one place to call
+//! [`Controls::reveal`]. Nothing moves then that does not have to.
 //!
 //! Only one window is open, so there is one state for all of them ([`Controls`]). A window that has
 //! not the room for all says as it is drawn what it has ([`Listed`]), and is told where to begin.
@@ -17,7 +20,8 @@ use super::to_show;
 pub struct Listed<'a> {
     /// What the window is called, or this page of it: another one begins where it wants to.
     pub window: &'a str,
-    /// The one with the focus. `None`: it is none of these.
+    /// The one with the focus. `None`: it is none of these, or none has it while the window waits for
+    /// an answer.
     pub focus: Option<usize>,
     /// Where it begins while the user has not scrolled in it.
     pub first: usize,
@@ -36,7 +40,7 @@ pub struct Controls {
     total: usize,
     /// The user has scrolled in this window.
     is_scrolled: bool,
-    /// And nothing has asked for the one with the focus since.
+    /// And the one with the focus has not been asked for since.
     is_away: bool,
     /// It was in the last frame.
     is_drawn: bool,
@@ -73,16 +77,14 @@ impl Controls {
                 ..Self::default()
             };
         }
-        // (While the window waits for an answer, none may have it.)
-        let focus = now.focus.or(self.focus);
-        self.is_away &= focus == self.focus;
+        self.is_away &= now.focus == self.focus;
         let was_at_end = self.first + self.rows >= self.total;
-        self.focus = focus;
+        self.focus = now.focus;
         self.rows = now.rows.max(1);
         self.total = now.total;
         self.is_drawn = true;
         let last = self.last();
-        self.first = match focus {
+        self.first = match now.focus {
             _ if !self.is_scrolled => now.first,
             _ if self.is_away && was_at_end => last,
             Some(focus) if !self.is_away => {
@@ -107,13 +109,12 @@ impl Controls {
         true
     }
 
-    /// The one with the focus is to be in sight: something was typed, or a field was tapped.
+    /// The one with the focus is to be in sight again: what the user did was for it, or may have been.
     pub fn reveal(&mut self) {
         self.is_away = false;
     }
 
     /// Whether the user has scrolled, and the one with the focus may be out of sight for that.
-    #[cfg(any(test, feature = "fuzzing"))]
     pub fn is_away(&self) -> bool {
         self.is_scrolled && self.is_away
     }
@@ -167,15 +168,7 @@ mod tests {
         draw(&mut controls, &form(0, 4));
         assert!(controls.wheel(9));
         assert_eq!(draw(&mut controls, &form(0, 4)), Some(1));
-        // The button is pressed: there is news, and it takes a row. The button goes while the
-        // answer is waited for, and comes back with the next news.
-        assert_eq!(draw(&mut controls, &form(0, 3)), Some(2));
-        let waits = Listed {
-            focus: None,
-            total: 4,
-            ..form(0, 3)
-        };
-        assert_eq!(draw(&mut controls, &waits), Some(1));
+        // There is news, and it takes a row.
         assert_eq!(draw(&mut controls, &form(0, 3)), Some(2));
         // The keyboard goes, and comes back.
         assert_eq!(draw(&mut controls, &form(0, 9)), Some(0));
@@ -187,6 +180,36 @@ mod tests {
     }
 
     #[test]
+    fn nothing_moves_while_none_has_the_focus() {
+        let mut controls = Controls::default();
+        draw(&mut controls, &form(0, 3));
+        controls.wheel(9);
+        assert_eq!(draw(&mut controls, &form(0, 3)), Some(2));
+        // The button is pressed, and has the focus. It goes while the answer is waited for, and is
+        // where it was with the answer.
+        controls.reveal();
+        assert_eq!(draw(&mut controls, &form(4, 3)), Some(2));
+        let waits = |total| Listed {
+            focus: None,
+            total,
+            ..form(0, 3)
+        };
+        assert_eq!(draw(&mut controls, &waits(4)), Some(1));
+        assert_eq!(draw(&mut controls, &form(4, 3)), Some(2));
+        // The focus goes to what is not among these: they stay. And as it comes back to one of
+        // them, that one is in sight.
+        assert_eq!(draw(&mut controls, &waits(5)), Some(2));
+        controls.reveal();
+        assert_eq!(draw(&mut controls, &waits(5)), Some(2));
+        assert_eq!(draw(&mut controls, &form(0, 3)), Some(0));
+        // Also where the user has scrolled meanwhile.
+        draw(&mut controls, &waits(5));
+        controls.wheel(9);
+        assert_eq!(draw(&mut controls, &waits(5)), Some(2));
+        assert_eq!(draw(&mut controls, &form(0, 3)), Some(0));
+    }
+
+    #[test]
     fn the_one_with_the_focus_comes_back_as_it_is_asked_for() {
         let scrolled = || {
             let mut controls = Controls::default();
@@ -195,9 +218,11 @@ mod tests {
             assert_eq!(draw(&mut controls, &form(0, 2)), Some(3));
             controls
         };
-        // Something is typed.
+        // The user does something for it.
         let mut controls = scrolled();
+        assert!(controls.is_away());
         controls.reveal();
+        assert!(!controls.is_away());
         assert_eq!(draw(&mut controls, &form(0, 2)), Some(0));
         // Another one gets it: nothing moves if that is in sight.
         for (focus, first) in [(4, 3), (3, 3), (2, 2), (1, 1)] {

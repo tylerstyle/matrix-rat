@@ -40,8 +40,8 @@
 //!   `poll.rs`, `emoji_picker.rs`, `emoji_browser.rs`, `emotes.rs`, `details.rs`, `doctor.rs`,
 //!   `begun.rs`.
 //! - **That a key or a click does what the user meant:** `drawn.rs`, `rows_seen.rs`, `rowguard.rs`,
-//!   `typed.rs`, `held.rs`, `once.rs`, `twice.rs`, `finger.rs`; what must be pressed twice in
-//!   `question.rs`.
+//!   `typed.rs`, `held.rs`, `once.rs`, `twice.rs`, `finger.rs`, `clicked.rs`; what must be
+//!   pressed twice in `question.rs`.
 //! - **What is told beside the chat:** `status.rs`, `notices.rs`, `title.rs`, `push.rs`.
 //! - **What is asked of the shell:** `os_request.rs`, `fs_query.rs`; for the browser's page
 //!   `page_pictures.rs`, `text_field.rs`, `selected.rs`.
@@ -56,6 +56,7 @@ mod begun;
 mod big_upload;
 mod calls;
 mod catching;
+mod clicked;
 mod code;
 mod code_colours;
 pub mod collect;

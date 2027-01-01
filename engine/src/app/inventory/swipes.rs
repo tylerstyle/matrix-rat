@@ -12,6 +12,8 @@ use crate::manage::Click;
 use crate::platform::Platform;
 use crate::ui::hit::HitId;
 
+mod focus;
+
 /// Phones on their side with the keyboard open, and small ones held upright.
 const LOW: [(u16, u16); 7] = [
     (100, 8),

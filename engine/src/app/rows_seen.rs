@@ -297,6 +297,11 @@ impl App {
     pub(super) fn click_is_refused(&mut self) {
         self.rows_seen.refused = true;
     }
+
+    /// Whether the event that is handled now was a click that is not taken.
+    pub(super) fn has_refused(&self) -> bool {
+        self.rows_seen.refused
+    }
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
