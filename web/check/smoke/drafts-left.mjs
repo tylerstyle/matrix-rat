@@ -151,7 +151,9 @@ export async function draftsLeft(page, room) {
     const afterStartAgain = await isThere(page, draft);
     ok("the demo leaves it alone, too, and what cannot be read goes at the next start",
       afterDemo === "of another page" && afterStartAgain.well, `demo=${afterDemo !== null}, ${afterStartAgain.said}`);
-    // The next check has an empty box.
+    // The next check has an empty box. (A key that is pressed as the draft comes leaves it: first a
+    // look at it.)
+    await sleep(1000);
     await page.key("3", "Digit3", 51, 1);
     await sleep(50);
     await page.key("c", "KeyC", 67, 2);
