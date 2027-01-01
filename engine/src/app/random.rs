@@ -62,7 +62,7 @@ use crate::input::{
     ShellCommand,
 };
 use crate::keybar::BarKey;
-use crate::keymap::{ACTIONS, Context, DEFAULT};
+use crate::keymap::{ACTIONS, DEFAULT};
 use crate::manage::{Click as ManageClick, NewPopup, PermAction, SettingSubview, Stage};
 use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixHandle, OwnKeys, RecoveryStatus, Security, SpaceSummary,
@@ -678,8 +678,16 @@ impl<'a> Run<'a> {
     fn key(&mut self, key: KeyEvent) -> Result<(), Broken> {
         // A completion that is open has the keys for up and down first, and the palette's
         // may be one of them. A key that comes right after the app moved the keys goes nowhere.
+        // And the user may have given the key another meaning in the pane that has the focus,
+        // which goes first there. (The find bar is no pane.)
         let event = InputEvent::Key(key);
-        let palette = self.app.keymap.lookup(Context::Global, key) == Some(Action::OpenPalette)
+        let (code, mods) = crate::keymap::normalize(key);
+        let bound = if self.at_home() {
+            self.app.bound_key(key)
+        } else {
+            self.app.keymap.lookup_from_find_bar(code, mods)
+        };
+        let palette = bound == Some(Action::OpenPalette)
             && !self.app.completion_open()
             && !self.app.meant_for_before(self.app.input_kind(&event))
             && self.palette_can_open();
