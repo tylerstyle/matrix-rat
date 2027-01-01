@@ -1005,6 +1005,7 @@ impl Worker {
                             }
                             if let Some(trouble) = trouble.as_mut().filter(|trouble| trouble.reload) {
                                 trouble.reload = false;
+                                trouble.answered = false;
                                 self.emit(MatrixEvent::SyncTrouble(trouble.clone()));
                             }
                         }

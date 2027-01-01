@@ -110,6 +110,7 @@ async fn a_sync_that_keeps_failing_slows_down_and_says_offline_once() {
             trouble.in_a_row >= sync_retry::RELOAD_AFTER,
             "{trouble:?}"
         );
+        assert!(trouble.answered, "{trouble:?}");
     }
 
     // The server is well again, and the app comes back to the page: the start comes
@@ -148,6 +149,8 @@ async fn a_sync_that_keeps_failing_slows_down_and_says_offline_once() {
         .await
         .expect("the reload offer is withdrawn");
         assert!(!trouble.reload);
+        // (What the server answered then says nothing of the next failure.)
+        assert!(!trouble.answered);
     }
 
     handle.send(MatrixCmd::Shutdown);
