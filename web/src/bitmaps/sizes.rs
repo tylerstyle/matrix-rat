@@ -13,7 +13,7 @@ use matrix_rat_engine::engine::fit_within;
 pub const UNRESIZED_FALLBACK_MAX_PIXELS: u64 = 12_000_000;
 
 /// Valid 4×4 RGB PNG used to probe `createImageBitmap(Blob, { resizeWidth: 2 })` against
-/// the real `Blob` source path (rather than a canvas source) once per page (`L2`).
+/// the real `Blob` source path (rather than a canvas source) once per page.
 pub const PROBE_PNG_4X4: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09,
@@ -50,7 +50,7 @@ pub fn handle_options_decode_outcome<T, E>(
     Ok(bitmap)
 }
 
-/// Detects whether a browser silently ignored `ImageBitmapOptions` resize on a `Blob` (`L2`).
+/// Detects whether a browser silently ignored `ImageBitmapOptions` resize on a `Blob`.
 ///
 /// Accounts for EXIF 90° orientation swaps (where `actual` may swap width and height
 /// relative to `original`), while catching both standard unresized outputs
@@ -156,8 +156,8 @@ mod tests {
         assert_eq!(fit_dimensions(0, 100, 128), (1, 1));
     }
 
-    /// Discriminates `images M1` (unit test): a decode error on a corrupt/unsupported file
-    /// leaves `resize_supported == true`, whereas a silently ignored resize flips it to `false`.
+    /// A decode error on a corrupt/unsupported file leaves `resize_supported == true`, whereas
+    /// a silently ignored resize flips it to `false`.
     #[test]
     fn options_decode_error_never_flips_fallback_mode() {
         let mut resize_supported = true;
@@ -184,7 +184,7 @@ mod tests {
         assert_eq!(ok, Ok("bmp"));
         assert!(resize_supported);
 
-        // Silently ignored resize (full 4200×3000 returned) -> returns Ok and flips to false (L2).
+        // Silently ignored resize (full 4200×3000 returned) -> returns Ok and flips to false.
         let ignored = handle_options_decode_outcome::<&str, &str>(
             Ok(((4200, 3000), "unresized")),
             (4200, 3000),

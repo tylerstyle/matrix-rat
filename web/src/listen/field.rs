@@ -17,7 +17,7 @@ use crate::shell::{Shell, Work};
 use crate::{dom, keys, typing};
 
 /// The native text field (`#field-text`, `#field-line`, the two for a secret) and its Send button
-/// (step 15 / Task 129, docs/developers/WEB-PHASE-2.md §3).
+/// (docs/developers/WEB-PHASE-2.md §3).
 pub(super) fn install(shell: &Rc<Shell>, document: &Document) -> Result<(), NotAdded> {
     let field = shell.field();
     let [secret, shown_secret] = field.secrets();
@@ -161,8 +161,9 @@ fn field_send_down(shell: &Rc<Shell>, event: &PointerEvent) {
     shell.observe_pointer_type(&event.pointer_type());
 }
 
-/// Intercepts `beforeinput` on `#field-text` / `#field-line` / `#field-secret` for step 14's latched
-/// `Ctrl`/`Alt` chords (phone soft keyboards) and mobile soft-keyboard line-break submits.
+/// Intercepts `beforeinput` on `#field-text` / `#field-line` / `#field-secret` for chords with
+/// the key bar's latched `Ctrl`/`Alt` (phone soft keyboards) and mobile soft-keyboard line-break
+/// submits.
 fn field_beforeinput(shell: &Rc<Shell>, event: &DomInputEvent) {
     if shell.stopped() {
         return;

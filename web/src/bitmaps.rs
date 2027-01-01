@@ -68,11 +68,11 @@ pub(crate) use store_dom::BitmapStore;
 
 /// Timeout bounding a single `createImageBitmap` decode or canvas-rescale step so a hung
 /// browser promise cannot hold `FallbackGate` or `AvatarDownscaleQueue` for the rest
-/// of the session (`L1`, `images N2`).
+/// of the session.
 pub const FALLBACK_DECODE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Overall per-job timeout around one `OsRequest::DownscaleAvatar` decode + canvas encode
-/// so a hung browser decode never stalls subsequent avatars (`images N2`).
+/// so a hung browser decode never stalls subsequent avatars.
 pub const AVATAR_DOWNSCALE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Typed error returned by `decode_blob_bitmap` so callers classify timeouts and

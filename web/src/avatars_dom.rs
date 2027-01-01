@@ -185,7 +185,7 @@ impl AvatarLayer {
     }
 
     /// Registers a callback invoked when an active avatar `<img>` fires its `load` event
-    /// so retry backoff resets only after actual image decoding succeeds (`M2`).
+    /// so retry backoff resets only after actual image decoding succeeds.
     pub(crate) fn set_on_load(&mut self, cb: Rc<dyn Fn(u64)>) {
         self.on_load = Some(cb);
     }

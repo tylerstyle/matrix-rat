@@ -14,7 +14,7 @@ use crate::viewport::ZOOM_EPSILON;
 pub const SOFT_KEYBOARD_SHRINK_PX: f64 = 120.0;
 
 /// Tracks whether a physical hardware keyboard has been observed typing on the native
-/// text field during this page session (Task 142).
+/// text field during this page session.
 ///
 /// On coarse primary pointers (phones/tablets), Android soft keyboards such as Gboard
 /// emit `keydown` `{ key: "Enter", code: "Enter", keyCode: 13, isComposing: false }` for

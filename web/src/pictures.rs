@@ -334,7 +334,7 @@ impl<S> PictureSlots<S> {
         ops: &mut O,
     ) {
         // Pin every anim_id placed in this frame that has a blob, even when
-        // `animate_allowed == false` (M3: paused windows/dimmed popups must not evict
+        // `animate_allowed == false` (paused windows/dimmed popups must not evict
         // visible GIFs in an endless refetch loop).
         let mut next: Vec<u64> = self
             .last_placements
@@ -411,7 +411,7 @@ impl<S> PictureSlots<S> {
 
     /// Destroys all currently mounted animated `<img>` slots immediately (e.g. on
     /// `pagehide`), revoking every active `blob:` URL without dropping still canvases or
-    /// clearing pinned IDs (M3: paused visible placements remain pinned).
+    /// clearing pinned IDs (paused visible placements remain pinned).
     pub fn release_all_anims<O: PictureSlotOps<S>>(&mut self, ops: &mut O) {
         let doomed: Vec<PictureCanvasKey> =
             self.slots.keys().copied().filter(|k| k.playing).collect();

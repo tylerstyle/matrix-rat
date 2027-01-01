@@ -202,7 +202,7 @@ impl PictureSlotOps<PictureSlot> for DomOps<'_> {
         let bitmaps = self.bitmaps.as_deref()?;
         let document = dom::document()?;
         if key.playing {
-            // Never fall through to a still <canvas> under a `playing: true` key (N3).
+            // Never fall through to a still <canvas> under a `playing: true` key.
             return create_anim_slot(
                 self.container,
                 &document,
@@ -338,7 +338,7 @@ fn create_anim_slot(
 ) -> Option<AnimSlot> {
     let anim_id = key.anim_id?;
     let blob = bitmaps.anim_blob(anim_id)?;
-    // Create DOM elements BEFORE allocating the `blob:` URL so early `?` cannot leak it (N2).
+    // Create DOM elements BEFORE allocating the `blob:` URL so early `?` cannot leak it.
     let root: HtmlElement = document.create_element("div").ok()?.dyn_into().ok()?;
     let img: HtmlImageElement = document.create_element("img").ok()?.dyn_into().ok()?;
     let backing_canvas = (still_id != 0)
@@ -397,7 +397,7 @@ fn create_anim_slot(
     let _ = style.set_property("--mr-av-skip", &geom.skip.to_string());
     let _ = style.set_property("--mr-av-total-h", &geom.total_rows.to_string());
 
-    // Attach `load` and `error` listeners BEFORE setting `img.src` (L3).
+    // Attach `load` and `error` listeners BEFORE setting `img.src`.
     let on_load = {
         let root = root.clone();
         let backing = Rc::clone(&backing);

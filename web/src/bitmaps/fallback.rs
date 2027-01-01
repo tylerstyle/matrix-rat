@@ -52,11 +52,11 @@ impl Future for FallbackAcquire {
     }
 }
 
-/// Acquires `gate`, starts `make_deadline()` *after* acquiring (`R3-5`), checks it before
+/// Acquires `gate`, starts `make_deadline()` *after* acquiring, checks it before
 /// invoking `make_work()` so an expired waiter never starts an unresized full-size decode,
 /// and races `make_work()` against that deadline. On timeout, drops `make_work()`'s future
-/// and releases `FallbackGuard` immediately so the next queued fallback decode proceeds
-/// (`L1`). On `Ok`, returns the guard alongside the value so the caller keeps the gate
+/// and releases `FallbackGuard` immediately so the next queued fallback decode proceeds.
+/// On `Ok`, returns the guard alongside the value so the caller keeps the gate
 /// held until canvas rescaling closes the full-size bitmap.
 #[cfg(any(target_family = "wasm", test))]
 pub(crate) async fn run_guarded_fallback_with<T, E, D, W>(
@@ -91,7 +91,7 @@ where
 }
 
 /// Single-threaded one-shot hand-off for a `createImageBitmap` result that closes any
-/// late-resolving bitmap immediately if the receiver timed out or was dropped (`L1`, `N2`).
+/// late-resolving bitmap immediately if the receiver timed out or was dropped.
 #[cfg(any(target_family = "wasm", test))]
 struct BitmapHandoffState<B> {
     value: Option<Result<B, ()>>,
@@ -169,8 +169,7 @@ impl<B> Drop for BitmapReceiver<B> {
 mod tests {
     use super::*;
 
-    /// Discriminates `images L1` timeout recovery and late-bitmap close:
-    /// a hung fallback decode hitting its deadline releases `FallbackGate` immediately so
+    /// A hung fallback decode hitting its deadline releases `FallbackGate` immediately so
     /// the next queued decode succeeds, and any late-resolving bitmap is closed immediately.
     #[test]
     fn fallback_gate_timeout_releases_next_decode_and_closes_late_bitmap() {
@@ -216,7 +215,7 @@ mod tests {
         ));
 
         // 1. First acquires gate and hangs; second stays queued behind it WITHOUT starting
-        //    its deadline yet (`R3-5`).
+        //    its deadline yet.
         assert!(first.as_mut().poll(&mut cx).is_pending());
         assert!(gate.busy.get());
         assert!(second.as_mut().poll(&mut cx).is_pending());
@@ -247,7 +246,7 @@ mod tests {
         }
         assert!(!gate.busy.get());
 
-        // 4. R3-5: an already-expired deadline before work begins NEVER invokes `make_work`.
+        // 4. An already-expired deadline before work begins NEVER invokes `make_work`.
         let work_started = Rc::new(Cell::new(false));
         let ws_ref = Rc::clone(&work_started);
         let mut expired = std::pin::pin!(run_guarded_fallback_with(
@@ -269,7 +268,7 @@ mod tests {
         );
         assert!(!gate.busy.get());
 
-        // 5. Late-resolving bitmap from the timed-out call is closed immediately (L1 nit).
+        // 5. Late-resolving bitmap from the timed-out call is closed immediately.
         assert!(!closed_flag.get());
         tx.deliver(Ok(FakeBitmap(Rc::clone(&closed_flag))));
         assert!(

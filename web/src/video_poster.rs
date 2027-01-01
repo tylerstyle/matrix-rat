@@ -1,4 +1,4 @@
-//! Pure rules for browser video poster frame extraction on upload (Task 199): deciding
+//! Pure rules for browser video poster frame extraction on upload: deciding
 //! which picked files to probe, validating video dimensions and duration, capping poster
 //! dimensions to the engine's upload thumbnail box (`UPLOAD_THUMBNAIL`, 800×600), picking
 //! a non-black seek timestamp, and validating JPEG poster bytes. Tested natively in
@@ -41,7 +41,7 @@ pub const FRAME_WAIT: Duration = Duration::from_millis(150);
 
 /// Average brightness (0-255, each pixel's brightest channel) below which a drawn frame
 /// counts as black: about 3 %. A covered lens gives frames of 1-2 with sensor noise
-/// well above that in single pixels (OnePlus round), so a per-pixel limit is not enough;
+/// well above that in single pixels, so a per-pixel limit is not enough;
 /// a dim but real scene stays above it.
 const BLANK_MEAN: u64 = 8;
 
