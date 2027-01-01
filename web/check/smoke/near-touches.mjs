@@ -75,8 +75,8 @@ export async function nearTheTextField() {
     const event = new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true });
     document.getElementById("field-text").dispatchEvent(event);
   })()`);
-  // Whatever is no text closes the keyboard when it is touched, the cross too. A text field without
-  // the focus lets touches through to the grid and draws none.
+  // The cross leaves the keyboard as it is (keyboard-stays.mjs). Only a text field with the focus
+  // draws touches to it; one without lets them through to the grid.
   const writing = async () => {
     const at = await page.find(TEXT);
     if (!(await field()).focused) await touch(at[0], at[1]);
