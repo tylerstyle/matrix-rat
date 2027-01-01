@@ -93,7 +93,7 @@ enum End {
 }
 
 /// What becomes of the store of a session that ends.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ends {
     /// Nothing waits in it, and what it has is gone with it.
     WithNothing,
@@ -614,14 +614,31 @@ impl World {
     }
 }
 
-/// Goes through an order of up to 60 steps for each number. `field`: typed in the browser.
-/// (Nothing else is another then: each number stands for the same order as ever.) With another one
-/// of `ends` each number is another order.
-fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool, ends: Ends) {
+/// Goes through an order of up to 60 steps for each number, typed in the terminal and in the
+/// browser. (Nothing else is another then: each number stands for the same order as ever.) With
+/// each of `ends` a number is another order.
+fn go_through(seeds: impl ExactSizeIterator<Item = u64> + Clone, ends: &[Ends]) {
+    let ways = ends.iter().flat_map(|ends| [(ends, false), (ends, true)]);
+    // (What fails in one of them says nothing of the others.)
+    let told = ways.filter_map(|(ends, field)| {
+        let what = what_fails(seeds.clone(), field, *ends)?;
+        let typed = if field { "browser" } else { "terminal" };
+        Some(format!("{ends:?}, typed in the {typed}: {what}"))
+    });
+    let told: Vec<String> = told.collect();
+    assert!(told.is_empty(), "{}", told.join("\n"));
+}
+
+/// What fails in these orders, the shortest of each kind with all its steps.
+fn what_fails(
+    seeds: impl ExactSizeIterator<Item = u64>,
+    field: bool,
+    ends: Ends,
+) -> Option<String> {
     let orders = seeds.len();
     let begun = Instant::now();
-    // The shortest of each kind of failure (what, and after which step), and how many.
-    let mut failed: BTreeMap<String, (usize, u64, String)> = BTreeMap::new();
+    // The shortest of each kind of failure (what, and after which step), and the numbers of all.
+    let mut failed: BTreeMap<String, (Vec<u64>, u64, String)> = BTreeMap::new();
     let go = |seed: u64, tell: bool| {
         std::panic::catch_unwind(|| {
             let mut world = World::new(seed, tell, field, ends);
@@ -642,8 +659,9 @@ fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool, ends: Ends
             // (The last step says something only if it failed there.)
             let last = why.lines().last().filter(|_| !why.contains("found: "));
             let kind = format!("{}, {}", kind(why.lines().next()), kind(last.or(Some(""))));
-            let (times, shortest, said) = failed.entry(kind).or_insert((0, seed, why.clone()));
-            *times += 1;
+            let first = || (Vec::new(), seed, why.clone());
+            let (all, shortest, said) = failed.entry(kind).or_insert_with(first);
+            all.push(seed);
             if why.lines().count() < said.lines().count() {
                 (*shortest, *said) = (seed, why);
             }
@@ -651,14 +669,18 @@ fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool, ends: Ends
     }
     if failed.is_empty() {
         println!("{orders} orders in {:?}", begun.elapsed());
-        return;
+        return None;
     }
     let mut kinds: Vec<_> = failed.into_iter().collect();
     kinds.sort_by_key(|(_, (_, _, said))| said.lines().count());
-    let times: usize = kinds.iter().map(|(_, (times, _, _))| times).sum();
+    let times: usize = kinds.iter().map(|(_, (all, _, _))| all.len()).sum();
     let mut told = format!("{times} of {orders} orders in {:?}\n", begun.elapsed());
-    for (kind, (times, seed, _)) in &kinds {
-        told.push_str(&format!("{times} times, the shortest is {seed}: {kind}\n"));
+    for (kind, (all, seed, _)) in &kinds {
+        let times = all.len();
+        let some = &all[..times.min(12)];
+        told.push_str(&format!(
+            "{times} times, the shortest is {seed}: {kind} {some:?}\n"
+        ));
     }
     for (_, (_, seed, _)) in kinds.iter().take(12) {
         // Once more, with all there was.
@@ -666,7 +688,7 @@ fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool, ends: Ends
         let said = said.and_then(|why| why.downcast::<String>().ok());
         told.push_str(&format!("\n{seed}: {}\n", said.unwrap_or_default()));
     }
-    panic!("{told}");
+    Some(told)
 }
 
 /// So many orders are gone through at every run of the tests, in a fraction of a second. After
@@ -677,9 +699,7 @@ const ORDERS: u32 = 200;
 /// Whatever comes first, no word of a draft is lost, doubled, or sent unseen.
 #[test]
 fn a_draft_survives_whatever_order_things_happen_in() {
-    for field in [false, true] {
-        go_through((0..ORDERS).map(u64::from), field, Ends::WithNothing);
-    }
+    go_through((0..ORDERS).map(u64::from), &[Ends::WithNothing]);
 }
 
 /// Nor is what waited to be sent as a session ended for good, which is a draft in the store of
@@ -687,18 +707,14 @@ fn a_draft_survives_whatever_order_things_happen_in() {
 /// should that session end for good as well.
 #[test]
 fn what_waited_at_the_end_of_a_session_survives_whatever_order_things_happen_in() {
-    for field in [false, true] {
-        go_through((0..ORDERS).map(u64::from), field, Ends::WhatWaits);
-    }
+    go_through((0..ORDERS).map(u64::from), &[Ends::WhatWaits]);
 }
 
 /// Nor are the drafts of a session whose password was asked for again, and gave a new device: its
 /// store is new, and the app hears of that only by what came back there.
 #[test]
 fn a_draft_survives_a_password_that_gives_a_new_device() {
-    for field in [false, true] {
-        go_through((0..ORDERS).map(u64::from), field, Ends::OnNewDevices);
-    }
+    go_through((0..ORDERS).map(u64::from), &[Ends::OnNewDevices]);
 }
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
@@ -718,9 +734,6 @@ const FAILED_ONCE: [u64; 113] = [
 
 #[test]
 fn a_draft_survives_the_orders_that_lost_one_before() {
-    for ends in [Ends::WithNothing, Ends::WhatWaits, Ends::OnNewDevices] {
-        for field in [false, true] {
-            go_through(FAILED_ONCE.into_iter(), field, ends);
-        }
-    }
+    let ends = [Ends::WithNothing, Ends::WhatWaits, Ends::OnNewDevices];
+    go_through(FAILED_ONCE.into_iter(), &ends);
 }
