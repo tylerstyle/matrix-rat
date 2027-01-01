@@ -2774,7 +2774,8 @@ parts.drafts = async () => {
   );
 
   // The store is busy as the page goes, and has not taken the draft by then: the page leaves it for
-  // the next one, where it is found before the login.
+  // the next one, where it is found before the login. (That the draft is there says too little:
+  // Firefox may still do what a page has asked of the store once that page is gone.)
   await tab.page.addInitScript(NOTE);
   await tab.type(" and the last words");
   await tab.wait(boxHas("and the last words"), 5000);
@@ -2785,7 +2786,7 @@ parts.drafts = async () => {
   ok(
     "what was typed while the store was busy, too, which the page has left for the next one",
     held && wasLeft && last,
-    `held=${held}, left=${wasLeft}, there=${last}`,
+    `held=${held}, left=${wasLeft}, there=${!!last}`,
   );
   const emptied = await until(
     () => tab.page.evaluate((left) => localStorage.getItem(left) === null, LEFT),
