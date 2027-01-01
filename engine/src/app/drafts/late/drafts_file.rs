@@ -650,3 +650,30 @@ fn a_draft_waits_for_its_room_also_as_another_one_is_put_back() {
     assert_eq!(run.held(), format!("{OLD}!"));
     assert_eq!(run.store.held(&("!b:x".to_owned(), None)), "for b");
 }
+
+/// The user had deleted what they wrote below a draft that they were never told, and the store
+/// refuses that as the next run hands it over. Then it tells its draft, and the worker crashes. What
+/// the file waits for is handed over once more, and is by now what was told.
+#[test]
+fn what_the_drafts_file_waits_for_does_not_go_over_a_draft_that_was_told_since() {
+    for (kept, now) in [("", OLD.to_owned()), (KEPT, format!("{OLD}\n\n{KEPT}"))] {
+        for elsewhere in [false, true] {
+            let scope = ("!a:x".to_owned(), None);
+            let mut store = Run::old_one(&scope);
+            store.full = true;
+            let mut run = Run::with_file(store, scope, &[(kept, true)]);
+            run.work();
+            if elsewhere {
+                run.app.perform(Action::OpenRoom(1));
+            }
+            run.answer();
+            run.crash();
+            run.store.full = false;
+            run.worker_is_back();
+            assert_eq!(run.held(), now, "{elsewhere}");
+            run.app.perform(Action::OpenRoom(0));
+            run.pause();
+            assert_eq!((run.composer(), run.held()), (&*now, &*now), "{elsewhere}");
+        }
+    }
+}
