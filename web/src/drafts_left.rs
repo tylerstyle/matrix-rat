@@ -5,10 +5,11 @@
 //! by then.
 //!
 //! There is one place for them, as there is one login: only the page that has the login reads it,
-//! writes it or takes something away. It writes only as it goes. While it lives it only takes away
-//! what the store has taken since.
+//! writes it or takes something away. Whoever calls says whether this one has it. A page writes as it
+//! goes. While it lives it writes only where there is something already that it has found: what waits
+//! for the store then, until that is nothing.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use matrix_rat_engine::engine::DRAFTS_LEFT_KEY;
 
@@ -40,28 +41,35 @@ impl<S: KeyValue> DraftsLeft<S> {
         found
     }
 
-    /// The store has taken a part of what was found: `left` is the rest
-    /// (`App::take_what_still_waits`).
-    pub fn still_waits(&self, left: &[String]) {
-        if self.there.get() && !self.gone.get() {
+    /// The store has taken a part of what was found: `left` is what waits for it now
+    /// (`App::take_what_still_waits`). `has_the_login`: no other page may have it by now.
+    pub fn still_waits(&self, has_the_login: bool, left: &[String]) {
+        if has_the_login && self.there.get() && !self.gone.get() {
             self.write(left);
         }
     }
 
-    /// The page goes, and leaves `left` (`App::drafts_of_a_page_that_goes`): `None` if it has not
-    /// come as far as to know of what is there. `has_the_login`: no other page may have it by now.
-    pub fn page_goes(&self, has_the_login: bool, left: Option<Vec<String>>) {
+    /// The page goes, and leaves what `app` says (`App::drafts_of_a_page_that_goes`): `None` if it
+    /// has not come as far as to know of what is there. That stays also where the app is in the
+    /// middle of something else, and cannot be asked.
+    pub fn page_goes<A>(
+        &self,
+        has_the_login: bool,
+        app: &RefCell<A>,
+        left: impl FnOnce(&mut A) -> Option<Vec<String>>,
+    ) {
         if self.gone.replace(true) || !has_the_login {
             return;
         }
+        let left = app.try_borrow_mut().ok().and_then(|mut app| left(&mut app));
         if let Some(left) = left {
             self.write(&left);
         }
     }
 
     /// Nobody is logged in any more.
-    pub fn forget(&self) {
-        if !self.gone.get() {
+    pub fn forget(&self, has_the_login: bool) {
+        if has_the_login && !self.gone.get() {
             self.write(&[]);
         }
     }
@@ -134,24 +142,29 @@ mod tests {
         texts.map(str::to_owned).into()
     }
 
+    /// The page goes, and its app says `left`.
+    fn goes(page: &DraftsLeft<Browser>, has_the_login: bool, left: Option<Vec<String>>) {
+        page.page_goes(has_the_login, &RefCell::new(left), Option::take);
+    }
+
     #[test]
     fn what_a_page_leaves_is_there_until_the_store_has_taken_it() {
         let browser = Browser::new();
         let page = browser.page();
         assert_eq!(page.found(), None);
         // (A page that lives writes nothing down.)
-        page.still_waits(&texts(["a and b"]));
+        page.still_waits(true, &texts(["a and b"]));
         assert_eq!(browser.kept(), None);
-        page.page_goes(true, Some(texts(["a and b", "b"])));
+        goes(&page, true, Some(texts(["a and b", "b"])));
         assert_eq!(browser.kept().as_deref(), Some("a and b"));
 
         let page = browser.page();
         assert_eq!(page.found().as_deref(), Some("a and b"));
-        page.still_waits(&texts(["b", "b"]));
+        page.still_waits(true, &texts(["b", "b"]));
         assert_eq!(browser.kept().as_deref(), Some("b"));
-        page.still_waits(&[]);
+        page.still_waits(true, &[]);
         assert_eq!(browser.kept(), None);
-        page.page_goes(true, Some(Vec::new()));
+        goes(&page, true, Some(Vec::new()));
         assert_eq!(browser.kept(), None);
     }
 
@@ -159,11 +172,32 @@ mod tests {
     #[test]
     fn a_page_that_has_not_logged_in_leaves_what_it_found() {
         let browser = Browser::new();
-        browser.page().page_goes(true, Some(texts(["a"])));
+        goes(&browser.page(), true, Some(texts(["a"])));
         let second = browser.page();
         assert!(second.found().is_some());
-        second.page_goes(true, None);
+        goes(&second, true, None);
         assert_eq!(browser.kept().as_deref(), Some("a"));
+    }
+
+    /// The browser may end a page in the middle of anything that the app does, a frame that it draws
+    /// for one. Nobody can ask the app then. The page has gone all the same.
+    #[test]
+    fn a_page_that_goes_while_the_app_is_busy_leaves_what_it_found_and_has_gone() {
+        let browser = Browser::new();
+        goes(&browser.page(), true, Some(texts(["a"])));
+        let page = browser.page();
+        assert!(page.found().is_some());
+        let app = RefCell::new(Some(texts(["b"])));
+        let in_use = app.borrow_mut();
+        page.page_goes(true, &app, Option::take);
+        drop(in_use);
+        assert_eq!(browser.kept().as_deref(), Some("a"));
+
+        browser.set(DRAFTS_LEFT_KEY, "of a later page").unwrap();
+        page.still_waits(true, &[]);
+        page.forget(true);
+        page.page_goes(true, &app, Option::take);
+        assert_eq!(browser.kept().as_deref(), Some("of a later page"));
     }
 
     /// A page waits in the back-forward cache while another tab takes its drafts in and leaves some
@@ -172,30 +206,36 @@ mod tests {
     fn a_page_that_is_shown_again_writes_nothing_over_what_a_later_one_left() {
         let browser = Browser::new();
         let first = browser.page();
-        first.page_goes(true, Some(texts(["a"])));
+        goes(&first, true, Some(texts(["a"])));
         let other = browser.page();
         assert_eq!(other.found().as_deref(), Some("a"));
-        other.still_waits(&[]);
-        other.page_goes(true, Some(texts(["a and more"])));
+        other.still_waits(true, &[]);
+        goes(&other, true, Some(texts(["a and more"])));
 
-        first.still_waits(&[]);
-        first.forget();
-        first.page_goes(true, Some(texts(["a"])));
+        first.still_waits(true, &[]);
+        first.forget(true);
+        goes(&first, true, Some(texts(["a"])));
         assert_eq!(browser.kept().as_deref(), Some("a and more"));
     }
 
-    /// The browser froze a page, and another tab has the login since. Nor does a page write that has
-    /// stopped.
+    /// The browser froze a page, and another tab has the login since. Nor does a page write or take
+    /// away anything that has stopped.
     #[test]
-    fn a_page_that_has_let_go_of_the_login_writes_nothing() {
+    fn a_page_that_has_let_go_of_the_login_leaves_alone_what_is_there() {
         let browser = Browser::new();
+        goes(&browser.page(), true, Some(texts(["a"])));
         let frozen = browser.page();
-        browser
-            .page()
-            .page_goes(true, Some(texts(["of the other"])));
-        frozen.page_goes(false, Some(texts(["a"])));
-        frozen.page_goes(false, Some(Vec::new()));
-        assert_eq!(browser.kept().as_deref(), Some("of the other"));
+        assert!(frozen.found().is_some());
+        goes(&browser.page(), true, Some(texts(["of the other"])));
+        let is_untouched = || assert_eq!(browser.kept().as_deref(), Some("of the other"));
+        frozen.still_waits(false, &texts(["a"]));
+        is_untouched();
+        frozen.still_waits(false, &[]);
+        is_untouched();
+        frozen.forget(false);
+        is_untouched();
+        goes(&frozen, false, Some(texts(["a"])));
+        is_untouched();
     }
 
     #[test]
@@ -203,20 +243,20 @@ mod tests {
         let long = "x".repeat(101);
         let browser = Browser::new();
         let page = browser.page();
-        page.page_goes(true, Some(texts([&long, "the open one"])));
+        goes(&page, true, Some(texts([&long, "the open one"])));
         assert_eq!(browser.kept().as_deref(), Some("the open one"));
         // Nothing older stays in its place.
-        browser.page().page_goes(true, Some(texts([&long])));
+        goes(&browser.page(), true, Some(texts([&long])));
         assert_eq!(browser.kept(), None);
     }
 
     #[test]
     fn a_logout_takes_what_was_left() {
         let browser = Browser::new();
-        browser.page().page_goes(true, Some(texts(["a"])));
+        goes(&browser.page(), true, Some(texts(["a"])));
         let page = browser.page();
         page.found();
-        page.forget();
+        page.forget(true);
         assert_eq!(browser.kept(), None);
     }
 }

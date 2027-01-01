@@ -1,7 +1,9 @@
 use super::*;
+use crate::action::{Action, Pane};
 use crate::app::attach::Scope;
 use crate::app::drafts::late::{ME, listed};
 use crate::app::drafts::offline::OfflineDraft;
+use crate::app::drafts::tests::type_text;
 use crate::matrix::{MatrixEvent, MatrixHandle};
 use crate::platform::Platform;
 
@@ -68,8 +70,31 @@ fn a_page_leaves_the_draft_of_the_open_conversation_before_all_others() {
     let left = left_with(&many);
     assert_eq!(left[0].len(), MAX_DRAFTS);
     assert!(left[0].contains(&("!open".to_owned(), 50)));
+    // Nor does one that cannot be kept take the place of another.
+    many.pop();
+    many.push(("!open", MAX_BYTES));
+    assert_eq!(left_with(&many)[0].len(), MAX_DRAFTS);
 
     assert!(left_with(&[]).is_empty());
+    // Where there is no other one it is not said twice.
+    assert_eq!(left_with(&[("!open", 5)]), [[("!open".to_owned(), 5)]]);
+}
+
+/// The browser may end a page in the middle of other work, before what was typed last has been
+/// handed to the store: it is left all the same.
+#[test]
+fn a_page_leaves_what_was_typed_last_even_if_nobody_has_saved_it() {
+    let mut app = page();
+    app.on_matrix(MatrixEvent::LoggedIn {
+        user_id: ME.to_owned(),
+    });
+    app.on_matrix(MatrixEvent::Rooms(vec![listed("!open")]));
+    app.perform(Action::OpenRoom(0));
+    app.perform(Action::Focus(Pane::Composer));
+    type_text(&mut app, "typed just now");
+    let left = app.drafts_of_a_page_that_goes().expect("it is logged in");
+    assert_eq!(left.len(), 1);
+    assert!(left[0].contains("typed just now"));
 }
 
 /// What is in the browser's storage may be anything.
@@ -89,8 +114,13 @@ fn what_cannot_be_read_of_a_page_before_is_refused() {
         assert!(app.offline_drafts.unmerged_file.is_none());
     }
 
-    let drafts = (0..=MAX_DRAFTS).map(|n| PendingDraft {
-        room_id: format!("!{n}"),
+    // (The first is of no room, and takes the place of none.)
+    let drafts = (0..=MAX_DRAFTS + 1).map(|n| PendingDraft {
+        room_id: if n == 0 {
+            String::new()
+        } else {
+            format!("!{n}")
+        },
         thread: None,
         text: "abc".to_owned(),
         below_stored: false,

@@ -44,7 +44,7 @@ fn first_page(thread: bool) -> Run {
 }
 
 /// What is in the browser's storage once the page of `app` has gone, if `before` was there.
-fn kept_of(app: &App, before: Option<String>) -> Option<String> {
+fn kept_of(app: &mut App, before: Option<String>) -> Option<String> {
     match app.drafts_of_a_page_that_goes() {
         None => before,
         Some(left) => left.into_iter().next(),
@@ -55,17 +55,15 @@ impl Run {
     /// The page goes. The store has not done what it was asked for since the worker had its turn
     /// last, and never will.
     fn goes(mut self) -> Left {
-        self.app.flush_draft();
         Left {
-            kept: kept_of(&self.app, None),
+            kept: kept_of(&mut self.app, None),
             store: self.store,
         }
     }
 
     /// The page goes, and the store is done all the same. Nobody hears of that.
     fn goes_and_the_store_is_done(mut self) -> Left {
-        self.app.flush_draft();
-        let kept = kept_of(&self.app, None);
+        let kept = kept_of(&mut self.app, None);
         self.work();
         Left {
             kept,
@@ -197,16 +195,16 @@ fn only_the_answer_to_the_last_draft_of_a_conversation_counts() {
     run.app.on_matrix(saved(one));
     run.app.on_matrix(refused(one));
     assert!(run.app.drafts.unsaved.is_empty());
-    let left = kept_of(&run.app, None).expect("the last one is not stored");
+    let left = kept_of(&mut run.app, None).expect("the last one is not stored");
     assert!(left.contains("the old draft one two"));
     run.app.on_matrix(saved(two));
-    assert!(kept_of(&run.app, None).is_none());
+    assert!(kept_of(&mut run.app, None).is_none());
 
     // What the store refuses is left until it has taken it after all.
     run.type_text(" three");
     let three = handed(&mut run);
     run.app.on_matrix(refused(three));
-    let left = kept_of(&run.app, None).expect("it was refused");
+    let left = kept_of(&mut run.app, None).expect("it was refused");
     assert!(left.contains("one two three"));
 
     // A logout, and a login in the same page: an answer from before is for nobody.
@@ -218,11 +216,11 @@ fn only_the_answer_to_the_last_draft_of_a_conversation_counts() {
     let four = handed(&mut run);
     assert!(four > three, "the count goes on");
     run.app.on_matrix(saved(three));
-    assert!(kept_of(&run.app, None).is_some());
+    assert!(kept_of(&mut run.app, None).is_some());
 
     // Nothing is left of a room that is gone, whatever the store says of it.
     run.app.forget_room_drafts(&scope.0);
-    assert!(kept_of(&run.app, None).is_none());
+    assert!(run.app.offline_drafts.file_waits.is_empty());
     run.app.on_matrix(refused(four));
     assert!(run.app.drafts.unsaved.is_empty());
 }
@@ -235,8 +233,7 @@ fn a_draft_outlives_a_page_that_goes_before_its_login() {
     let scope = run.scope.clone();
     writes_on(&mut run, " and more");
     let (mut second, found) = page(run.goes(), &scope);
-    second.app.flush_draft();
-    let kept = kept_of(&second.app, found);
+    let kept = kept_of(&mut second.app, found);
     let store = second.store;
     let mut third = next_page(Left { store, kept }, &scope);
     // And once more, after the login, and before the store has done anything.
@@ -568,8 +565,7 @@ impl Pages {
     /// The page goes. The worker may be done with a part of what it was told before it is gone, and
     /// the next page may go before its login.
     fn reload(&mut self) {
-        self.run.app.flush_draft();
-        let mut kept = kept_of(&self.run.app, self.found.take());
+        let mut kept = kept_of(&mut self.run.app, self.found.take());
         for _ in 0..self.dice.below(4) {
             self.work();
         }
@@ -581,8 +577,7 @@ impl Pages {
                 break;
             }
             self.steps.push("and again".to_owned());
-            self.run.app.flush_draft();
-            kept = kept_of(&self.run.app, kept);
+            kept = kept_of(&mut self.run.app, kept);
         }
         self.queue.clear();
         self.events.clear();
@@ -651,7 +646,7 @@ impl Pages {
         }
         let left = self.run.app.take_what_still_waits();
         assert!(left.is_none_or(|left| left.is_empty()), "{seed}");
-        assert!(kept_of(&self.run.app, None).is_none(), "{seed}");
+        assert!(kept_of(&mut self.run.app, None).is_none(), "{seed}");
     }
 }
 

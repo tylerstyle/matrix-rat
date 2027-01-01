@@ -40,16 +40,16 @@ impl Shell {
     /// its session), the grid in `#term` and the listeners, and starts the beat and the
     /// first frame.
     pub(crate) fn start(demo: bool) -> Result<Rc<Self>, Failed> {
-        let storage: Box<dyn Storage> = match LocalStore::of_page() {
+        let local = LocalStore::of_page();
+        // (The demo is in the same browser as the app, and has nothing to do with its drafts.)
+        let drafts_left = local.clone().filter(|_| !demo).map(DraftsLeft::new);
+        let storage: Box<dyn Storage> = match local {
             Some(local) => Box::new(BrowserStorage::new(local)),
             None => {
                 dom::log_kind("no storage in this browser: nothing is kept after the page");
                 Box::new(BrowserStorage::new(MemoryStore::default()))
             }
         };
-        // (The demo is in the same browser as the app, and has nothing to do with its drafts.)
-        let drafts_left = (!demo).then(LocalStore::of_page).flatten();
-        let drafts_left = drafts_left.map(DraftsLeft::new);
         let mut page_note: Option<&'static str> = None;
         // Settings that cannot be read are set aside, and the page starts with the
         // defaults (crate::storage::load_config).

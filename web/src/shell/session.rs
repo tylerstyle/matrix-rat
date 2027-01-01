@@ -41,22 +41,24 @@ impl Shell {
     /// After each piece of work: what a page left of its drafts goes as the store takes them, and
     /// with a logout.
     pub(super) fn keep_what_still_waits(&self, app: &mut App) {
-        let Some(drafts_left) = self.drafts_left.as_ref().filter(|_| self.has_the_login()) else {
+        let has_the_login = self.has_the_login();
+        // (The app says each of these once: a page that gets the login back asks then.)
+        let Some(drafts_left) = self.drafts_left.as_ref().filter(|_| has_the_login) else {
             return;
         };
         if app.take_pending_drafts_remove_request() {
-            drafts_left.forget();
+            drafts_left.forget(has_the_login);
         } else if let Some(left) = app.take_what_still_waits() {
-            drafts_left.still_waits(&left);
+            drafts_left.still_waits(has_the_login, &left);
         }
     }
 
     /// The page goes, and with it the drafts that the store has not confirmed: the next one finds
     /// them.
     pub(crate) fn leave_drafts(&self) {
-        let has_the_login = self.has_the_login();
-        if let (Some(drafts_left), Ok(app)) = (&self.drafts_left, self.app.try_borrow()) {
-            drafts_left.page_goes(has_the_login, app.drafts_of_a_page_that_goes());
+        if let Some(drafts_left) = &self.drafts_left {
+            let left = App::drafts_of_a_page_that_goes;
+            drafts_left.page_goes(self.has_the_login(), &self.app, left);
         }
     }
 
@@ -68,8 +70,8 @@ impl Shell {
         if nobody_logged_in {
             // Also where no room was open since the page was loaded.
             dom::session_remove(OPEN_ROOM_KEY);
-            if let Some(drafts_left) = self.drafts_left.as_ref().filter(|_| self.has_the_login()) {
-                drafts_left.forget();
+            if let Some(drafts_left) = &self.drafts_left {
+                drafts_left.forget(self.has_the_login());
             }
         }
         if matches!(event, MatrixEvent::LoggedOut) {

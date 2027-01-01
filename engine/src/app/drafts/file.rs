@@ -104,10 +104,14 @@ impl PendingDraftsFile {
         let without = serde_json::to_vec(&part(Vec::new()))?.len();
         let mut free = most.saturating_sub(without);
         let mut fits = vec![false; self.drafts.len()];
-        for (_, length, at) in by_length.into_iter().take(MAX_DRAFTS) {
+        let mut count = 0;
+        for (_, length, at) in by_length {
             // (Each with the comma after it.)
-            if let Some(left) = free.checked_sub(length + 1) {
+            if count < MAX_DRAFTS
+                && let Some(left) = free.checked_sub(length + 1)
+            {
                 free = left;
+                count += 1;
                 fits[at] = true;
             }
         }

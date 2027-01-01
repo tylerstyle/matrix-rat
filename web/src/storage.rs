@@ -230,6 +230,7 @@ impl KeyValue for MemoryStore {
 
 /// The page's `localStorage`, only our own names (`mr.`) listed.
 #[cfg(target_family = "wasm")]
+#[derive(Clone)]
 pub struct LocalStore(web_sys::Storage);
 
 #[cfg(target_family = "wasm")]

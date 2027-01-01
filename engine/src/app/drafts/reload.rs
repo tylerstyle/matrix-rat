@@ -26,6 +26,7 @@ impl App {
         let Content::Whole(mut file) = content_of(left.as_bytes()) else {
             return false;
         };
+        file.drafts.retain(|draft| !draft.room_id.is_empty());
         file.drafts.truncate(MAX_DRAFTS);
         self.offline_drafts.unmerged_file = Some((file.owner, file.drafts));
         true
@@ -57,18 +58,20 @@ impl App {
 
     /// What a page leaves that goes now: the drafts that the store has not said it holds, as a
     /// text, and after it a shorter one in case there is no room for that. Without any, nothing is
-    /// to be left. `None` where nobody is logged in: what is there stays as it is.
-    pub fn drafts_of_a_page_that_goes(&self) -> Option<Vec<String>> {
+    /// to be left. `None` where nobody is logged in: what is there stays as it is. What is being
+    /// written goes to the store first, and so belongs to them as it is now.
+    pub fn drafts_of_a_page_that_goes(&mut self) -> Option<Vec<String>> {
         let owner = self.user_id.clone()?;
         if !self.offline_drafts.is_file_applied_for(&owner) {
             return None;
         }
+        self.flush_draft();
         let waits = self.offline_drafts.file_waits.clone();
         Some(self.to_leave(PendingDraftsFile::new(owner, waits)))
     }
 
     /// `left` as far as there is room for it, the draft of the open conversation before all others;
-    /// and that one alone.
+    /// and that one alone, if there are others.
     fn to_leave(&self, left: PendingDraftsFile) -> Vec<String> {
         let open = self.draft_scope();
         let is_open = |draft: &PendingDraft| {
@@ -84,7 +87,10 @@ impl App {
         }
         let mut alone = fits.clone();
         alone.drafts.retain(is_open);
-        let some = [fits, alone].into_iter();
+        let has_others = alone.drafts.len() < fits.drafts.len();
+        let some = [Some(fits), has_others.then_some(alone)]
+            .into_iter()
+            .flatten();
         let some = some.filter(|file| !file.drafts.is_empty());
         some.filter_map(|file| serde_json::to_string(&file).ok())
             .collect()
