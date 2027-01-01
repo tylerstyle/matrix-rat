@@ -308,13 +308,16 @@ async fn mark_as_mention(client: Client, keyword: String) -> Result<(), String> 
 }
 
 /// What is said of a mark that failed for `why`, which reads `told` to the user. That the keyword is
-/// no mention is said only where the server answered so, or was never asked. An answer that came too
+/// no mention is said only where the server refused it, or was never asked. An answer that came too
 /// late, or not whole, may have been a yes; so may one that broke off, which is all that the browser
-/// tells of any failed request.
+/// tells of any failed request. And what stands before the server can say that it has a problem after
+/// the server did it.
 fn unmarked(why: Why, told: &str) -> String {
     match why {
-        Why::Http { .. } | logsafe::NO_CONNECTION | logsafe::PLAIN_HTTP => not_marked(told),
-        Why::Io(_) | Why::Network(_) | Why::Word(_) => MAYBE_MARKED.to_owned(),
+        Why::Http { status: ..500, .. } | logsafe::NO_CONNECTION | logsafe::PLAIN_HTTP => {
+            not_marked(told)
+        }
+        Why::Http { .. } | Why::Io(_) | Why::Network(_) | Why::Word(_) => MAYBE_MARKED.to_owned(),
     }
 }
 
@@ -565,7 +568,9 @@ mod tests {
         for (why, certain) in [
             (http(400), true),
             (http(403), true),
-            (http(502), true),
+            (http(429), true),
+            (http(500), false),
+            (http(502), false),
             (logsafe::NO_CONNECTION, true),
             (logsafe::PLAIN_HTTP, true),
             (logsafe::TIMED_OUT, false),
