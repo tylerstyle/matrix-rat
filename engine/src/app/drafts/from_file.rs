@@ -115,13 +115,6 @@ impl App {
         self.write_draft_of(scope, now);
     }
 
-    /// Marks the on-disk `pending-drafts.json` as locked (e.g. written by a newer version,
-    /// timed out while reading, or unable to be moved aside) so quitting will not
-    /// overwrite it.
-    pub fn mark_pending_drafts_file_locked(&mut self) {
-        self.offline_drafts.mark_file_locked();
-    }
-
     /// `user_id`, who has logged in, has no `pending-drafts.json`. (If another account has
     /// logged in since, its file is still to be read.)
     #[cfg(test)]

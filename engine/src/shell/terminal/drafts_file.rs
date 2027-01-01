@@ -208,20 +208,8 @@ impl PendingDraftsIo {
         // of the quit's write, or done after it.)
         while self.changed().await.is_some() {}
         if let Some(owner) = app.pending_drafts_to_read_before_quit() {
-            match load_pending_drafts_bounded(&self.path, owner.clone()).await {
-                Some(PendingDraftsLoad::Ready(drafts)) => {
-                    app.keep_unmerged_pending_drafts(&owner, drafts);
-                }
-                Some(PendingDraftsLoad::Locked) | None => {
-                    app.mark_pending_drafts_file_locked();
-                }
-                // Nothing of this account's there (any more).
-                Some(
-                    PendingDraftsLoad::Missing
-                    | PendingDraftsLoad::OtherOwner
-                    | PendingDraftsLoad::DamagedSetAside,
-                ) => {}
-            }
+            let loaded = load_pending_drafts_bounded(&self.path, owner.clone()).await;
+            app.drafts_file_was_read_at_quit(&owner, loaded);
         }
         let _ = rt::timeout(Duration::from_millis(500), async {
             while self.tasks.join_next().await.is_some() {}

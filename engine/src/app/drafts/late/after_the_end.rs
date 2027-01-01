@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::{KEPT, ME, OLD, Run, Store};
 use crate::action::Action;
-use crate::app::drafts::{App, PendingDraft, Scope};
+use crate::app::drafts::{App, PendingDraft, PendingDraftsLoad, Scope};
 use crate::input::KeyCode;
 use crate::matrix::{LastDraft, MatrixCmd, MatrixEvent, MatrixHandle};
 
@@ -415,7 +415,8 @@ impl Run {
             below_stored,
         };
         let owner = owner.expect("it was not read");
-        self.app.keep_unmerged_pending_drafts(&owner, vec![draft]);
+        let loaded = PendingDraftsLoad::Ready(vec![draft]);
+        self.app.drafts_file_was_read_at_quit(&owner, Some(loaded));
         self.quit_file().expect("it is written anew")
     }
 }

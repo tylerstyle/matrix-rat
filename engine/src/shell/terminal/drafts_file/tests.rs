@@ -808,6 +808,85 @@ async fn a_quit_with_nothing_to_write_removes_the_drafts_file_it_has_read_and_no
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The folder did not answer in time as the app started, and it does as the app is quit: the file
+/// is read then, and has what was written since as well. One of a newer version stays as it is.
+#[tokio::test]
+async fn a_quit_reads_the_drafts_file_that_was_late() {
+    use super::super::{App, Config};
+    use crate::action::{Action, Pane};
+    use crate::input::InputEvent;
+    use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+    let dir = std::env::temp_dir().join(format!(
+        "matrix-rat-pending-drafts-late-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("pending-drafts.json");
+    for (version, text) in [(1, "from before\n\nmine"), (999, "from before")] {
+        let written = format!(
+            r#"{{"version":{version},"owner":"@alice:x","drafts":[{{"room_id":"!a:x","thread":null,"text":"from before"}}]}}"#
+        );
+        std::fs::write(&file, &written).unwrap();
+        let (handle, _commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.drafts_file_was_read("@alice:x", None);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        app.on_worker_crashed(false);
+        app.perform(Action::Focus(Pane::Composer));
+        app.on_event(InputEvent::Paste("mine".to_owned()));
+
+        let io = crate::shell::terminal::PendingDraftsIo::new(file.clone());
+        let worker = crate::shell::terminal::WorkerLoopState {
+            matrix: None,
+            events: None,
+            alive: false,
+            held: crate::shell::terminal::external_editor::HeldEvents::default(),
+            budget: crate::shell::terminal::WorkerRestartBudget::default(),
+            restart_at: None,
+            dying_client: None,
+            fence_deadline: None,
+        };
+        crate::shell::terminal::finish_drafts_and_worker_at_quit(
+            &mut app, worker, io, &file, false,
+        )
+        .await;
+        let left = std::fs::read_to_string(&file).unwrap();
+        let left: serde_json::Value = serde_json::from_str(&left).unwrap();
+        assert_eq!(left["drafts"][0]["text"], text);
+        assert_eq!(left["drafts"].as_array().map(Vec::len), Some(1));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The drafts file is being changed as the app is quit, on a slow disk: that ends before
 /// the quit writes the file, or it could go over that. If nothing is under way the quit
 /// does not wait.

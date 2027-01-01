@@ -121,6 +121,8 @@ pub struct OfflineDrafts {
     /// True when the on-disk file belongs to a newer version, could not be read within
     /// the timeout, or could not be set aside; quitting will not overwrite it.
     pub(super) file_locked: bool,
+    /// It is so only because it did not answer in time: a quit tries once more.
+    pub(super) file_is_late: bool,
     /// The account's `pending-drafts.json` as read but not merged yet: that is done as the app
     /// hears of its login. A quit before that writes it back with this run's edits instead of
     /// over it.
@@ -164,6 +166,7 @@ impl std::fmt::Debug for OfflineDrafts {
                 &self.given.as_ref().map(|(_, drafts)| drafts.len()),
             )
             .field("file_locked", &self.file_locked)
+            .field("file_is_late", &self.file_is_late)
             .field(
                 "unmerged_file",
                 &self.unmerged_file.as_ref().map(|(_, drafts)| drafts.len()),
@@ -190,6 +193,7 @@ impl OfflineDrafts {
         self.file_read_for = None;
         self.file_due = None;
         self.file_locked = false;
+        self.file_is_late = false;
         self.unmerged_file = None;
         self.kept_chats.clear();
     }
@@ -305,6 +309,7 @@ impl OfflineDrafts {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(in crate::app) fn mark_file_locked(&mut self) {
         self.file_locked = true;
     }
@@ -312,6 +317,7 @@ impl OfflineDrafts {
     #[cfg(not(target_family = "wasm"))]
     pub(in crate::app) fn clear_file_locked(&mut self) {
         self.file_locked = false;
+        self.file_is_late = false;
     }
 
     pub(in crate::app) fn is_file_applied_for(&self, user_id: &str) -> bool {
@@ -770,6 +776,7 @@ crate::app::fresh::fields!(OfflineDrafts {
     note_heard,
     given,
     file_locked,
+    file_is_late,
     unmerged_file,
     kept_chats,
 });

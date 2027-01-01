@@ -4,6 +4,8 @@
 use std::collections::hash_map::Entry;
 
 use super::above;
+#[cfg(not(target_family = "wasm"))]
+use super::file::PendingDraftsLoad;
 use super::file::{PendingDraft, PendingDraftsFile};
 use super::offline::OfflineDraft;
 use crate::app::App;
@@ -127,11 +129,13 @@ impl App {
     /// drafts that the next start would take for newer than those this run has stored: its
     /// file was neither merged in this run nor read and kept (`unmerged_file`). The terminal
     /// shell reads the file first and hands it over
-    /// ([`Self::keep_unmerged_pending_drafts`]), so that a quit never loses what an earlier
+    /// ([`Self::drafts_file_was_read_at_quit`]), so that a quit never loses what an earlier
     /// run left there, nor what this one wrote.
     #[cfg(not(target_family = "wasm"))]
     pub fn pending_drafts_to_read_before_quit(&mut self) -> Option<String> {
-        if self.is_demo() || self.explicit_logout || self.offline_drafts.file_locked {
+        let file = &self.offline_drafts;
+        let is_left_alone = file.file_locked && !file.file_is_late;
+        if self.is_demo() || self.explicit_logout || is_left_alone {
             return None;
         }
         // Read while there was no worker, which is back: it goes to the store.
@@ -152,11 +156,31 @@ impl App {
         (!held && !self.offline_drafts.is_file_applied_for(&owner)).then_some(owner)
     }
 
+    /// `pending-drafts.json` was read for `owner` before the app closes
+    /// ([`Self::pending_drafts_to_read_before_quit`]). `None`: it did not answer in time. Then it is
+    /// left as it is, and so is one of a later version: what nobody has read is not written over.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn drafts_file_was_read_at_quit(&mut self, owner: &str, loaded: Option<PendingDraftsLoad>) {
+        match loaded {
+            Some(PendingDraftsLoad::Ready(drafts)) => {
+                self.offline_drafts.clear_file_locked();
+                self.keep_unmerged_pending_drafts(owner, drafts);
+            }
+            // Nothing of this account's is there (any more).
+            Some(
+                PendingDraftsLoad::Missing
+                | PendingDraftsLoad::OtherOwner
+                | PendingDraftsLoad::DamagedSetAside,
+            ) => self.offline_drafts.clear_file_locked(),
+            Some(PendingDraftsLoad::Locked) | None => self.offline_drafts.mark_file_locked(),
+        }
+    }
+
     /// Takes `pending-drafts.json` as read at quit for `owner`
     /// ([`Self::pending_drafts_to_read_before_quit`]): merged as at any other time if there is
     /// a worker to store it, else kept for the quit write.
     #[cfg(not(target_family = "wasm"))]
-    pub fn keep_unmerged_pending_drafts(&mut self, owner: &str, drafts: Vec<PendingDraft>) {
+    fn keep_unmerged_pending_drafts(&mut self, owner: &str, drafts: Vec<PendingDraft>) {
         if self.worker_live() && self.is_account(owner) {
             self.restore_and_flush_pending_drafts(owner, drafts);
         } else if !owner.is_empty() {

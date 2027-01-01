@@ -547,7 +547,8 @@ fn a_quit_right_after_the_worker_is_back_loses_nothing_of_the_drafts_file() {
     };
     // (As `PendingDraftsIo::finish_at_quit` does.)
     if run.app.pending_drafts_to_read_before_quit().is_some() {
-        run.app.keep_unmerged_pending_drafts(ME, vec![draft()]);
+        let loaded = PendingDraftsLoad::Ready(vec![draft()]);
+        run.app.drafts_file_was_read_at_quit(ME, Some(loaded));
     }
     now(run.app.take_unsaved_drafts_for_quit());
     run.app.shut_down_worker();
@@ -596,7 +597,8 @@ fn a_drafts_file_that_a_quit_has_read_is_written_anew_or_goes() {
     // A file that is left alone is neither.
     let mut run = Run::new(false);
     run.crash();
-    run.app.mark_pending_drafts_file_locked();
+    run.app
+        .drafts_file_was_read(ME, Some(PendingDraftsLoad::Locked));
     assert!(run.app.pending_drafts_to_read_before_quit().is_none());
     assert!(run.app.take_unsaved_drafts_for_quit().is_none());
     assert!(run.app.take_pending_drafts_at_close().is_none());
@@ -612,8 +614,9 @@ fn a_drafts_file_that_is_left_alone_is_not_changed_for_the_account_before() {
     run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
     run.app.modal = None;
     let bob = "@bob:x".to_owned();
+    run.app
+        .drafts_file_was_read(&bob, Some(PendingDraftsLoad::Locked));
     run.app.on_matrix(MatrixEvent::LoggedIn { user_id: bob });
-    run.app.mark_pending_drafts_file_locked();
     assert!(run.app.take_pending_drafts_left().is_none());
     run.app.offline_drafts.clear_file_locked();
     assert!(run.app.take_pending_drafts_at_close().is_none());

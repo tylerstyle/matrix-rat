@@ -29,12 +29,13 @@ impl App {
     }
 
     /// `pending-drafts.json` was read for `user_id`, of whose login the app hears next. `None`: it
-    /// did not answer in time. Such a file, and one of a later version, is left as it is, also by
-    /// a quit.
+    /// did not answer in time. Such a file, and one of a later version, is left as it is, unless a
+    /// quit can read it ([`Self::drafts_file_was_read_at_quit`]).
     #[cfg(not(target_family = "wasm"))]
     pub fn drafts_file_was_read(&mut self, user_id: &str, loaded: Option<PendingDraftsLoad>) {
         let file = &mut self.offline_drafts;
         file.file_read_for = Some(user_id.to_owned());
+        let is_late = loaded.is_none();
         match loaded {
             Some(PendingDraftsLoad::Ready(drafts)) => {
                 file.clear_file_locked();
@@ -50,6 +51,7 @@ impl App {
             }
             Some(PendingDraftsLoad::Locked) | None => {
                 file.mark_file_locked();
+                file.file_is_late = is_late;
                 file.file_due_for(user_id);
             }
         }

@@ -172,11 +172,12 @@ impl World {
         if let Some((_, drafts)) = self.app.offline_drafts.unmerged_file.clone() {
             self.file_comes(&drafts);
         }
-        if let Some(owner) = self.app.pending_drafts_to_read_before_quit()
-            && let PendingDraftsLoad::Ready(drafts) = self.load(&owner)
-        {
-            self.file_comes(&drafts);
-            self.app.keep_unmerged_pending_drafts(&owner, drafts);
+        if let Some(owner) = self.app.pending_drafts_to_read_before_quit() {
+            let loaded = self.load(&owner);
+            if let PendingDraftsLoad::Ready(drafts) = &loaded {
+                self.file_comes(drafts);
+            }
+            self.app.drafts_file_was_read_at_quit(&owner, Some(loaded));
             self.drain();
             self.tell_all();
         }

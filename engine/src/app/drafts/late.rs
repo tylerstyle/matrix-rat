@@ -67,7 +67,7 @@ impl Store {
 pub(super) struct Run {
     pub(super) app: App,
     pub(super) commands: UnboundedReceiver<MatrixCmd>,
-    store: Store,
+    pub(super) store: Store,
     /// The messages sent so far.
     sent: Vec<String>,
     /// The captions of the files sent so far.
@@ -320,9 +320,13 @@ impl Run {
             .find(|draft| (&draft.room_id, &draft.thread) == (&self.scope.0, &self.scope.1))
     }
 
-    /// The app is closed without a worker, before it has read the drafts file, which has
-    /// `texts` for the conversation. What it has after that.
-    fn quit_before_the_file_is_read(&mut self, file: &[(&str, bool)]) -> Vec<(String, bool)> {
+    /// The app is closed before it has read the drafts file, which has `file` for the
+    /// conversation: each text, and whether it goes below the stored one. What it has after
+    /// that, if the worker does nothing any more.
+    pub(super) fn quit_before_the_file_is_read(
+        &mut self,
+        file: &[(&str, bool)],
+    ) -> Vec<(String, bool)> {
         let draft = |(text, below_stored): &(&str, bool)| PendingDraft {
             room_id: self.scope.0.clone(),
             thread: self.scope.1.clone(),
@@ -331,7 +335,8 @@ impl Run {
         };
         let mut file: Vec<PendingDraft> = file.iter().map(draft).collect();
         if let Some(owner) = self.app.pending_drafts_to_read_before_quit() {
-            self.app.keep_unmerged_pending_drafts(&owner, file.clone());
+            let loaded = PendingDraftsLoad::Ready(file.clone());
+            self.app.drafts_file_was_read_at_quit(&owner, Some(loaded));
         }
         if let Some(written) = self.app.take_unsaved_drafts_for_quit() {
             file = written.drafts;

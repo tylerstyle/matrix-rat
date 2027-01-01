@@ -58,10 +58,11 @@ fn the_login_puts_the_drafts_of_the_file_where_they_belong() {
 
 /// A file that is left alone (of a later version, or the folder does not answer) holds nobody up:
 /// what is written goes to the store. But it is still there for the next start, which has to know
-/// where drafts came back; and no quit writes over it.
+/// where drafts came back; and no quit writes over it, unless it can read it.
 #[test]
 fn a_drafts_file_that_cannot_be_read_holds_nothing_up() {
     for loaded in [None, Some(PendingDraftsLoad::Locked)] {
+        let is_late = loaded.is_none();
         let store = Store::default();
         let mut run = Run::not_logged_in(store, ("!a:x".to_owned(), None));
         run.app.drafts_file_was_read(ME, loaded);
@@ -73,8 +74,41 @@ fn a_drafts_file_that_cannot_be_read_holds_nothing_up() {
         assert!(!run.app.offline_drafts.file_is_settled());
         run.crash();
         run.type_text(", and more");
-        assert!(run.app.pending_drafts_to_read_before_quit().is_none());
+        let owner = run.app.pending_drafts_to_read_before_quit();
+        assert_eq!(owner.is_some(), is_late);
+        if let Some(owner) = owner {
+            run.app.drafts_file_was_read_at_quit(&owner, None);
+        }
         assert!(run.quit_file().is_none());
+    }
+}
+
+/// The folder was too slow as the app started, and it answers as the app closes. The user has
+/// written something in the same conversation since, which the store has, or nobody as the worker
+/// went. At the next start the file's text is above that: by itself it would take its place.
+#[test]
+fn a_drafts_file_that_was_late_is_read_as_the_app_closes() {
+    for crashed in [false, true] {
+        let scope = ("!a:x".to_owned(), None);
+        let mut run = Run::not_logged_in(Store::default(), scope.clone());
+        run.app.drafts_file_was_read(ME, None);
+        run.log_in();
+        run.answer();
+        run.type_text("mine");
+        run.pause();
+        assert_eq!(run.held(), "mine");
+        if crashed {
+            run.crash();
+            run.type_text(", and more");
+        }
+        let all = format!("of the file\n\n{}", run.composer());
+        let left = run.quit_before_the_file_is_read(&[("of the file", false)]);
+        run.work();
+        let left: Vec<(&str, bool)> = left.iter().map(|it| (&*it.0, it.1)).collect();
+        let mut next = Run::with_file(std::mem::take(&mut run.store), scope, &left);
+        next.answer();
+        next.pause();
+        assert_eq!((next.composer(), next.held()), (&*all, &*all), "{crashed}");
     }
 }
 
