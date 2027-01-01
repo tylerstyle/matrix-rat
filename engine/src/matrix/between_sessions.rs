@@ -131,6 +131,7 @@ pub(crate) fn refuse_command_during_restart(
             let _ = events.send(MatrixEvent::ThreadsFailed {
                 room_id,
                 generation,
+                why: RESTARTING.to_owned(),
             });
         }
         MatrixCmd::Paginate { generation, .. } => {

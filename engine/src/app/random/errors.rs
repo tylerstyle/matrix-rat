@@ -10,7 +10,7 @@ use crate::grant::{Digits, Step as GrantStep};
 use crate::keymap::EditorStage;
 use crate::manage::{NewPopup, SettingSubview, Stage};
 use crate::matrix::VerifyStage;
-use crate::modal::{Modal, ThreadsLoad};
+use crate::modal::Modal;
 use crate::qr_login::Step as CodeStep;
 use crate::recovery::{NOT_ACCEPTED, OLD_KEY_LEFT, SetUpStep};
 use crate::text::{is_blank, sanitize_line};
@@ -180,9 +180,7 @@ pub(super) fn of(app: &App) -> Option<String> {
                 told.and_then(|(text, is_error)| is_error.then_some(text.as_str()))
             }
         },
-        Modal::Threads(list) => {
-            (list.load == ThreadsLoad::Failed).then_some(crate::modal::THREADS_NOT_LOADED)
-        }
+        Modal::Threads(list) => list.failure(),
         Modal::Emoji(_)
         | Modal::QuickReact(_)
         | Modal::Settings(_)
@@ -328,7 +326,7 @@ fn say(app: &mut App, why: &'static str) {
         Modal::PollVote(vote) => vote.error = error(),
         Modal::Keywords(popup) => popup.error = error(),
         Modal::Keybinds(editor) => editor.feedback = Some((why.to_owned(), true)),
-        Modal::Threads(list) => list.load = ThreadsLoad::Failed,
+        Modal::Threads(list) => list.failed(why),
         Modal::Sessions(popup) => match &mut popup.stage {
             SessionStage::Rename(form) => form.error = error(),
             SessionStage::SignOut(form) => form.error = error(),

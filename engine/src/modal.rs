@@ -27,7 +27,7 @@ pub use poll::{MAX_POLL_ANSWERS, MIN_POLL_ANSWERS, PollFormPopup, PollFormSlot, 
 pub use settings::{Setting, SettingKind, SettingsMenu, TextSetting};
 pub use stickers::StickerPicker;
 pub use text_window::{CrashNotePopup, ToastPopup};
-pub use threads::{NOT_LOADED as THREADS_NOT_LOADED, ThreadsLoad, ThreadsPopup};
+pub use threads::{ThreadsLoad, ThreadsPopup};
 
 #[derive(Clone)]
 pub enum Modal {

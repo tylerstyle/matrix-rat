@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 
 use super::field::{Field, form_field};
 use super::hit::{HitId, InputTarget};
-use super::modal::{centered, popup, row};
+use super::modal::{centered, draw_last_row, popup, row, rows_of_error};
 use crate::app::App;
 use crate::modal::{ThreadsLoad, ThreadsPopup};
 use crate::model::{ThreadInfo, fit_name};
@@ -49,10 +49,21 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, list: &mut Thre
         filter_row,
         filter.focused(true),
     );
-    status_line(frame, app, &theme, row(inner, 1), list);
+    // Why the server's list did not come stands below the threads that are known all the same, so
+    // that none of them moves. In a very low window it has the status line.
+    let free = inner.height.saturating_sub(LIST_Y);
+    let failure = list.failure().map(str::to_owned);
+    let (above, below) = match failure {
+        Some(failure) if free < 2 => (Some(failure), None),
+        failure => (None, failure),
+    };
+    status_line(frame, app, &theme, row(inner, 1), list, above.as_deref());
 
+    let told = below
+        .as_ref()
+        .map_or(0, |failure| rows_of_error(failure, inner.width, free));
     // Two lines a thread where there is room for it.
-    let space = inner.height.saturating_sub(LIST_Y) as usize;
+    let space = (free - told) as usize;
     let card = if space >= 2 { 2 } else { 1 };
     let fit = space / card;
     let rows = list.rows();
@@ -101,10 +112,20 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, list: &mut Thre
             app.hits.add(rect, hit);
         }
     }
+    if let Some(failure) = &below {
+        draw_last_row(frame, app, inner, (failure, Role::Error));
+    }
 }
 
-/// How far the list has come, on the left; the "only mine" switch on the right.
-fn status_line(frame: &mut Frame, app: &mut App, theme: &Theme, rect: Rect, list: &ThreadsPopup) {
+/// How far the list has come, or `failure`, on the left; the "only mine" switch on the right.
+fn status_line(
+    frame: &mut Frame,
+    app: &mut App,
+    theme: &Theme,
+    rect: Rect,
+    list: &ThreadsPopup,
+    failure: Option<&str>,
+) {
     if rect.width == 0 {
         return;
     }
@@ -116,7 +137,10 @@ fn status_line(frame: &mut Frame, app: &mut App, theme: &Theme, rect: Rect, list
     } else {
         rect.width
     };
-    let (text, role) = status_text(list);
+    let (text, role) = match failure {
+        Some(failure) => (sanitize_line(failure), Role::Error),
+        None => (status_text(list), Role::Muted),
+    };
     frame.render_widget(
         Line::from(Span::styled(
             truncate(&text, room as usize),
@@ -136,22 +160,21 @@ fn status_line(frame: &mut Frame, app: &mut App, theme: &Theme, rect: Rect, list
     }
 }
 
-fn status_text(list: &ThreadsPopup) -> (String, Role) {
-    if list.load == ThreadsLoad::Failed {
-        return (crate::modal::THREADS_NOT_LOADED.to_owned(), Role::Error);
-    }
+fn status_text(list: &ThreadsPopup) -> String {
     if list.load == ThreadsLoad::Loading && list.listed.is_empty() {
-        return ("Loading threads…".to_owned(), Role::Muted);
+        return "Loading threads…".to_owned();
     }
     let count = list.shown.len();
-    let text = if !list.filter.as_str().trim().is_empty() {
-        format!("{count} matching")
-    } else {
-        let noun = if count == 1 { "thread" } else { "threads" };
-        let more = list.load != ThreadsLoad::Done;
-        format!("{count} {noun}{}", if more { " so far" } else { "" })
+    if !list.filter.as_str().trim().is_empty() {
+        return format!("{count} matching");
+    }
+    let noun = if count == 1 { "thread" } else { "threads" };
+    let known = match list.load {
+        ThreadsLoad::Loading | ThreadsLoad::More => " so far",
+        ThreadsLoad::Failed => " loaded",
+        ThreadsLoad::Done => "",
     };
-    (text, Role::Muted)
+    format!("{count} {noun}{known}")
 }
 
 fn empty_text(list: &ThreadsPopup) -> &'static str {

@@ -731,7 +731,8 @@ impl App {
             MatrixEvent::ThreadsFailed {
                 room_id,
                 generation,
-            } => self.on_threads_failed(&room_id, generation),
+                why,
+            } => self.on_threads_failed(&room_id, generation, &why),
             MatrixEvent::IgnoreResult {
                 request,
                 user_id,
