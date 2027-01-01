@@ -97,7 +97,7 @@ fn upgrading_is_greyed_without_the_power_in_a_bridged_room_and_once_replaced() {
     assert_eq!(popup.upgrade_refused(), None);
     assert!(popup.setting_editable(RoomSetting::Upgrade));
     assert!(popup.settings().contains(&RoomSetting::Upgrade));
-    // Bridged: the words the plan gives.
+    // Bridged: that is said as the reason.
     popup.bridged = true;
     assert_eq!(popup.upgrade_refused(), Some(BRIDGED_NO_UPGRADE));
     assert_eq!(BRIDGED_NO_UPGRADE, "A bridged room can't be upgraded here.");

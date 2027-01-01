@@ -261,7 +261,7 @@ mod tests {
 
         snapshot("baseline-before");
 
-        // 1. Uncapped defaults (exact pre-Task-8 setup on this machine).
+        // 1. Uncapped: tokio's and the SDK's defaults.
         let uncapped = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()

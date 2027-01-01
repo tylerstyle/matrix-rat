@@ -17,7 +17,7 @@ const DEFAULT_CACHE_LIMIT: usize = 64;
 pub struct IconCache {
     /// Lock-free session epoch bumped synchronously on [`Self::clear`] /
     /// [`Self::clear_in_background`] so UI reads of [`Self::epoch`] never block behind
-    /// slow filesystem cleanup (`A4-9`).
+    /// slow filesystem cleanup.
     epoch: AtomicU64,
     state: Mutex<CacheState>,
 }
@@ -74,7 +74,7 @@ impl IconCache {
     }
 
     /// Bumps the cache epoch immediately (lock-free) and offloads directory removal to
-    /// Tokio's blocking pool when running inside a Tokio runtime (`A4-9`). Preserves any
+    /// Tokio's blocking pool when running inside a Tokio runtime. Preserves any
     /// icon already written for `new_epoch` or later so a notification right after logout
     /// never points at a deleted file (note `runtime_dir` is typically tmpfs so
     /// this mainly defends against unusual non-tmpfs `XDG_RUNTIME_DIR` mounts).

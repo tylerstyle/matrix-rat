@@ -727,7 +727,7 @@ impl ImageStore {
     }
 
     /// Whether `id` still corresponds to an active, non-evicted, non-superseded
-    /// `OsRequest::DownscaleAvatar` job (`images N1`).
+    /// `OsRequest::DownscaleAvatar` job.
     pub fn has_pending_avatar_rescale(&self, id: u64) -> bool {
         self.avatars.scaling.contains_key(&id) || self.emotes.scaling.contains_key(&id)
     }

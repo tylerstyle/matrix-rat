@@ -273,7 +273,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // And how the looks at attached videos, and their conversions, go.
     let (video_news, mut video_back) = tokio::sync::mpsc::unbounded_channel();
     let mut conversions = rt::JoinSet::new();
-    // Temporary WAV files created off-thread for audio transcription (`A4-9`).
+    // Temporary WAV files created off-thread for audio transcription.
     let (wav_news, mut wav_back) = tokio::sync::mpsc::unbounded_channel();
     let mut wav_tasks = rt::JoinSet::new();
     // Background filesystem queries (`/upload`, avatar fields, key file stat checks) run on

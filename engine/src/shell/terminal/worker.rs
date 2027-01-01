@@ -54,7 +54,7 @@ pub(super) fn drain_matrix_events(
     batch.end()
 }
 
-/// Sliding-window restart budget for unexpected Matrix worker exits (`A4-1`): at most 3
+/// Sliding-window restart budget for unexpected Matrix worker exits: at most 3
 /// automatic restarts within 5 minutes with exponential backoff `2 s -> 5 s -> 15 s`.
 const WORKER_RESTART_WINDOW: Duration = Duration::from_secs(300);
 

@@ -82,7 +82,7 @@ impl DecodeLimits {
         too_large_reason: "too large to show here",
     };
 
-    /// Browser header limits for avatars (`images H1`): prevents multi-hundred-megabyte
+    /// Browser header limits for avatars: prevents multi-hundred-megabyte
     /// decompression bombs (e.g. a 7000×7000 PNG) when a server omits thumbnails while
     /// still accepting un-thumbnailed phone/desktop profile photos up to 4096 px / 4 MP.
     #[cfg(any(target_family = "wasm", test, feature = "fuzzing"))]
