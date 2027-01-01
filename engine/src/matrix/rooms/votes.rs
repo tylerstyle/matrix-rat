@@ -4,7 +4,7 @@
 //! nowhere how far it is (matrix-sdk-ui 0.21.0, `Aggregation::apply_send_state`). So the queue is looked
 //! up for it, and the poll is marked like a message with any other change of ours that waits.
 //!
-//! That is done by the same rule as for these ([`super::mark_held`]): only while nothing goes out of the
+//! That is done by the same rule as for these ([`super::to_show::mark_held`]): only while nothing goes out of the
 //! room. Nearly every vote is gone in a moment, and nothing is said of it. What the server refused does
 //! not wait, see [`super::refused`].
 
