@@ -6,6 +6,7 @@ use crate::matrix::invite::PastShared;
 use crate::matrix::left::LeftRooms;
 use crate::matrix::left::testing::Server;
 use crate::matrix::spaces::SpaceEdit;
+use crate::matrix::testing::{Listen, News};
 use crate::matrix::{MatrixCmd, spawn};
 use crate::paths::Paths;
 use matrix_sdk::RoomState;
@@ -1303,43 +1304,58 @@ pub(super) async fn left(events: &mut crate::matrix::MatrixEventRx, wanted: &str
     }
 }
 
-async fn done(events: &mut crate::matrix::MatrixEventRx, wanted: Change) {
-    loop {
-        match next_manage(events).await {
-            ManageEvent::Done { change, result, .. }
-            | ManageEvent::StepDone { change, result, .. }
-                if change == wanted =>
-            {
-                return result.unwrap();
-            }
-            ManageEvent::Invited { change, result, .. } if change == wanted => {
-                result.unwrap();
-                return;
-            }
-            _ => {}
+/// What `pick` takes from the first piece of news about managing that it takes something from.
+/// `what`: what that is, for a wait that fails.
+async fn managed<T>(
+    events: &mut impl Listen,
+    what: &str,
+    mut pick: impl FnMut(&ManageEvent) -> Option<T>,
+) -> T {
+    let wait = events.hear(|event| match event {
+        MatrixEvent::Manage(event) => pick(event),
+        MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => panic!("{err}"),
+        _ => None,
+    });
+    tokio::time::timeout(Duration::from_secs(60), wait)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+async fn done(events: &mut impl Listen, wanted: Change) {
+    let what = format!("the answer to {wanted:?}");
+    managed(events, &what, |event| match event {
+        ManageEvent::Done { change, result, .. } | ManageEvent::StepDone { change, result, .. }
+            if *change == wanted =>
+        {
+            result.as_ref().unwrap();
+            Some(())
         }
-    }
+        ManageEvent::Invited { change, result, .. } if *change == wanted => {
+            result.as_ref().unwrap();
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
 }
 
 /// Details of `room_id`, once they satisfy `ready`.
 pub(super) async fn info(
-    events: &mut crate::matrix::MatrixEventRx,
+    events: &mut impl Listen,
     room_id: &str,
     ready: impl Fn(&RoomDetails) -> bool,
 ) -> RoomDetails {
-    loop {
-        if let ManageEvent::Info {
+    managed(events, "the details of the room", |event| match event {
+        ManageEvent::Info {
             room_id: about,
             result,
-        } = next_manage(events).await
-            && about == room_id
-        {
-            let details = result.unwrap();
-            if ready(&details) {
-                return *details;
-            }
+        } if about == room_id => {
+            let details = result.as_ref().unwrap();
+            ready(details).then(|| (**details).clone())
         }
-    }
+        _ => None,
+    })
+    .await
 }
 
 #[test]
@@ -1512,6 +1528,12 @@ impl ServerWorker {
         self.handle.send(MatrixCmd::Manage(cmd));
     }
 
+    /// Gives the command and hears what comes from then on, so that one wait after it leaves the
+    /// news for the next.
+    pub(in crate::matrix) fn ask(&mut self, cmd: ManageCmd) -> News<'_> {
+        News::of(&self.handle, &mut self.events, MatrixCmd::Manage(cmd))
+    }
+
     pub(in crate::matrix) async fn cleanup(mut self, room_ids: &[String]) {
         self.manage(ManageCmd::StopInfo);
         for room_id in room_ids {
@@ -1579,15 +1601,10 @@ async fn access(worker: &mut ServerWorker, request: u64, room_id: &str) -> (bool
 }
 
 /// The answer to the request numbered `wanted` that opens a room.
-pub(super) async fn answer(
-    events: &mut crate::matrix::MatrixEventRx,
-    wanted: u64,
-) -> Result<String, String> {
-    loop {
-        if let ManageEvent::Opened { request, result } = next_manage(events).await
-            && request == wanted
-        {
-            return result;
-        }
-    }
+pub(super) async fn answer(events: &mut impl Listen, wanted: u64) -> Result<String, String> {
+    managed(events, "the room that was asked for", |event| match event {
+        ManageEvent::Opened { request, result } if *request == wanted => Some(result.clone()),
+        _ => None,
+    })
+    .await
 }
