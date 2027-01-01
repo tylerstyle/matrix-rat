@@ -7,7 +7,7 @@ use super::{ME, OLD, Run, Store};
 use crate::action::Action;
 use crate::app::drafts::{App, PendingDraft, Scope};
 use crate::input::KeyCode;
-use crate::matrix::{LastDraft, MatrixCmd, MatrixEvent};
+use crate::matrix::{LastDraft, MatrixCmd, MatrixEvent, MatrixHandle};
 
 impl Run {
     /// What the worker is asked to write into the store of the session that has just ended.
@@ -28,15 +28,7 @@ impl Run {
     /// The worker writes the last of the drafts into the store of the session that has just
     /// ended, and says so.
     pub(super) fn keeps_the_last(&mut self) -> Vec<LastDraft> {
-        let last = self.last_drafts();
-        for draft in last.clone() {
-            let scope = (draft.room_id.clone(), draft.thread.clone());
-            let there = self.store.held(&scope).to_owned();
-            let first = self.store.first.get(&scope).cloned().unwrap_or(there);
-            self.store.held.insert(scope, draft.stored(&first));
-        }
-        self.store.first.clear();
-        self.store.held.retain(|_, draft| !draft.is_empty());
+        let last = self.stores_the_last();
         let places = last
             .iter()
             .map(|it| (it.room_id.clone(), it.thread.clone()));
@@ -46,6 +38,31 @@ impl Run {
             noted: false,
         });
         last
+    }
+
+    fn stores_the_last(&mut self) -> Vec<LastDraft> {
+        let last = self.last_drafts();
+        for draft in last.clone() {
+            let scope = (draft.room_id.clone(), draft.thread.clone());
+            let there = self.store.held(&scope).to_owned();
+            let first = self.store.first.get(&scope).cloned().unwrap_or(there);
+            self.store.held.insert(scope, draft.stored(&first));
+        }
+        self.store.first.clear();
+        self.store.held.retain(|_, draft| !draft.is_empty());
+        last
+    }
+
+    /// The server ends the session, which goes on after the password. Its store gets the last of
+    /// the drafts, and the app does not hear of that.
+    pub(super) fn session_ends_without_an_answer(&mut self) {
+        let (handle, commands) = MatrixHandle::for_test();
+        self.app.attach_worker(handle);
+        self.commands = commands;
+        self.must_log_in_again();
+        self.stores_the_last();
+        self.log_in();
+        self.work();
     }
 
     /// The same account logs in again, on a new device: its store gets all drafts of the old one

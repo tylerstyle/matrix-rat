@@ -995,3 +995,33 @@ fn a_quit_puts_the_text_of_the_drafts_file_where_merging_it_does() {
     let left = ended().quit_before_the_file_is_read(&[("of the file", true)]);
     assert_eq!(left, [(both, true)]);
 }
+
+/// The user writes before the store has told its draft, and the session ends. Its store gets what
+/// they wrote, below the other, and nobody can say so any more. After the login it tells both. The
+/// drafts file, which is read only now, speaks of the draft from before: what the user has written
+/// in this run stays, also where that was deleted.
+#[test]
+fn the_drafts_file_replaces_nothing_that_was_written_in_this_run() {
+    for thread in [false, true] {
+        for (of_the_file, quits) in [("", false), ("", true), (KEPT, false), (KEPT, true)] {
+            let case = format!("{thread} {of_the_file:?} {quits}");
+            let mut run = Run::new(thread);
+            run.crash();
+            run.type_text("new");
+            run.session_ends_without_an_answer();
+            run.answer();
+            assert_eq!(run.composer(), format!("{OLD}\n\nnew"), "{case}");
+            let now = crate::app::drafts::above(of_the_file, "new");
+            if quits {
+                // (There is a worker: the file's goes to that.)
+                let left = run.quit_before_the_file_is_read(&[(of_the_file, false)]);
+                assert_eq!(left, [(now.clone(), false)], "{case}");
+            } else {
+                run.read_file(of_the_file, false);
+                run.pause();
+                assert_eq!(run.composer(), now, "{case}");
+            }
+            assert_eq!(run.after_a_restart(), now, "{case}");
+        }
+    }
+}

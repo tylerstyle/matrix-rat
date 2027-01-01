@@ -192,12 +192,6 @@ impl App {
         }
         // (A tick, which may bring it, draws nothing by itself.)
         self.dirty = true;
-        if self.offline_drafts.file_due.is_some() && !self.offline_drafts.is_new(&scope) {
-            self.offline_drafts
-                .first_told
-                .entry(scope.clone())
-                .or_insert_with(|| text.clone());
-        }
         // What was written since the conversation was opened went below it into the store.
         // Where the worker was restarted since, that is what it read.
         let written = self.drafts.stored.remove(&scope).unwrap_or_default();
@@ -206,6 +200,14 @@ impl App {
             Some(above) if !written.is_empty() => above.strip_suffix("\n\n").unwrap_or(&text),
             _ => &text,
         };
+        // (What an older session of this run was given at its end is in there, too, and is not
+        // from before.)
+        if self.offline_drafts.file_due.is_some() && !self.offline_drafts.is_new(&scope) {
+            self.offline_drafts
+                .first_told
+                .entry(scope.clone())
+                .or_insert_with(|| unseen.to_owned());
+        }
         let open = self.draft_scope().as_ref() == Some(&scope);
         let here = match open {
             true => self.draft_text(&scope),
