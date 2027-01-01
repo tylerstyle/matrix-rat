@@ -354,7 +354,6 @@ impl OfflineDrafts {
         let Some(owner) = owner.filter(|s| !s.is_empty()) else {
             return;
         };
-        self.last_saves.remove(&scope);
         let bucket = self.by_owner.entry(owner.to_owned()).or_default();
         bucket.resend_only.remove(&scope);
         bucket.dirty.entry(scope).or_insert(draft);
@@ -527,7 +526,7 @@ impl OfflineDrafts {
 
     /// The store of `owner` is gone with its session: what was thought to be in it is to be
     /// kept like what never got there, and there is nothing left in it to delete. Nor does it
-    /// count what its worker still says of it.
+    /// count what its worker still says of it. (Of a store that stays it does.)
     fn store_is_gone(&mut self, owner: &str) {
         self.last_saves.clear();
         if let Some(bucket) = self.by_owner.get_mut(owner) {

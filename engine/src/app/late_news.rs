@@ -951,6 +951,16 @@ fn what_a_login_needs_is_heard_after_a_session_has_ended() {
             _ => None,
         }
     }
+    let reauth = || MatrixEvent::NeedReauth {
+        target: ReauthTarget {
+            homeserver: "https://example.org".into(),
+            user_id: "@me:example.org".into(),
+            device_id: "DEV1".into(),
+            kind: ReauthKind::Password,
+            client_id: None,
+        },
+        reason: "expired".into(),
+    };
     type Heard = fn(&App) -> bool;
     let after_the_end: Vec<(MatrixEvent, Heard)> = vec![
         (
@@ -960,19 +970,9 @@ fn what_a_login_needs_is_heard_after_a_session_has_ended() {
             },
             |app| form(app).is_some_and(|form| form.can_try_again()),
         ),
-        (
-            MatrixEvent::NeedReauth {
-                target: ReauthTarget {
-                    homeserver: "https://example.org".into(),
-                    user_id: "@me:example.org".into(),
-                    device_id: "DEV1".into(),
-                    kind: ReauthKind::Password,
-                    client_id: None,
-                },
-                reason: "expired".into(),
-            },
-            |app| form(app).is_some_and(|form| form.is_reauth()),
-        ),
+        (reauth(), |app| {
+            form(app).is_some_and(|form| form.is_reauth())
+        }),
         (MatrixEvent::LoginFailed("wrong password".into()), |app| {
             form(app).is_some_and(|form| form.error.is_some())
         }),
@@ -1065,7 +1065,12 @@ fn what_a_login_needs_is_heard_after_a_session_has_ended() {
                 below_stored: false,
             }],
         );
-        need_login(&mut app);
+        // (That a draft is stored counts only while there is that store: the same session is to go
+        // on.)
+        match event {
+            MatrixEvent::DraftSaved { .. } => app.on_matrix(reauth()),
+            _ => need_login(&mut app),
+        }
         if let (MatrixEvent::LoginQr { request, .. }, Some(Modal::Login(form))) =
             (&event, &mut app.modal)
         {
