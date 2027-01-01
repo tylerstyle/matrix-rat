@@ -431,6 +431,11 @@ impl OfflineDrafts {
         self.store_is_new || self.came_back.contains(scope)
     }
 
+    /// Whether it may be something that this run did not put there.
+    fn may_have_its_own(&self, scope: &Scope) -> bool {
+        self.its_own != ItsOwn::Named || self.came_back.contains(scope)
+    }
+
     /// The next login, of whichever account, has a new store. What it holds then nobody has
     /// seen: the texts that waited to be sent when the old session ended (`matrix::waited`). So
     /// every draft that is kept goes below what the new one has, and takes the place of
@@ -497,14 +502,16 @@ impl OfflineDrafts {
         let Some(owner) = owner.filter(|_| self.is_new(scope)) else {
             return;
         };
+        let its_own = self.may_have_its_own(scope);
         let store = self.new_stores.entry(owner.to_owned()).or_default();
         if !store.told.insert(scope.clone()) {
             return;
         }
-        // (After its session was confirmed again it tells with it what this run put below.)
+        // (After its session was confirmed again it tells with it what this run put below, or that
+        // alone.)
         let kept = self.first_told.get(scope).filter(|kept| !kept.is_empty());
         let without = kept.and_then(|kept| text.strip_suffix(kept.as_str())?.strip_suffix("\n\n"));
-        let part = without.unwrap_or(text);
+        let part = if its_own { without.unwrap_or(text) } else { "" };
         let held = store.held.entry(scope.clone()).or_default();
         // What an older one held is the draft's as long as the user has it. Then this run has put
         // it into this one, and `part` is without it. What they have sent, deleted or changed
@@ -585,7 +592,7 @@ impl OfflineDrafts {
     pub(super) fn stays_below(&self, owner: &str, scope: &Scope, text: &str) -> bool {
         let told = |store: &NewStore| store.told.contains(scope);
         let held = self.held_by_new_stores(owner, scope);
-        (self.its_own != ItsOwn::Named || self.came_back.contains(scope))
+        self.may_have_its_own(scope)
             && (!self.new_stores.get(owner).is_some_and(told)
                 || !held.is_empty() && !holds(text, held))
     }

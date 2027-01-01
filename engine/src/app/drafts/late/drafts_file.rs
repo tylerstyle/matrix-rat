@@ -843,6 +843,10 @@ fn that_one_account_has_no_drafts_file_says_nothing_of_the_next() {
     assert_eq!(run.app.take_pending_drafts_load_user().as_deref(), Some(ME));
     run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
     run.app.modal = None;
+    run.app.on_matrix(MatrixEvent::DraftsCameBack {
+        places: Some(vec![run.scope.clone()]),
+        note: None,
+    });
     run.app.on_matrix(MatrixEvent::LoggedIn {
         user_id: BOB.to_owned(),
     });
@@ -1062,6 +1066,35 @@ fn a_draft_that_this_run_put_into_a_new_store_gives_way_to_the_drafts_file() {
             run.read_file(file, false);
             run.work();
             assert_eq!(run.held(), file);
+        }
+    }
+    // That session ends as well. The next one tells it all, and nobody knows any more that this
+    // run has written it there.
+    for (file, quits) in [
+        (KEPT, false),
+        (KEPT, true),
+        (another, false),
+        (another, true),
+    ] {
+        let mut run = Run::new(false);
+        run.answer();
+        run.pause();
+        run.new_device();
+        run.must_log_in_again();
+        run.keeps_the_last();
+        run.log_in();
+        run.work();
+        run.answer();
+        run.pause();
+        assert_eq!((run.composer(), run.held()), (OLD, OLD));
+        if quits {
+            run.must_log_in_again();
+            let left = run.quit_before_the_file_is_read(&[(file, false)]);
+            assert_eq!(left, [(file.to_owned(), false)]);
+        } else {
+            run.read_file(file, false);
+            run.pause();
+            assert_eq!((run.composer(), run.held()), (file, file));
         }
     }
     // Where the store cannot say what it got, there may be something above it.
