@@ -507,6 +507,11 @@ async fn a_change_that_is_refused_once_its_message_went_out_can_be_retried_or_di
     proxy.short_polls(Duration::from_secs(1));
     let bob = Bob::with_a_room(format!("refused change {pid}")).await;
     let mut alice = Alice::in_the_room_of(&bob, proxy.url.clone(), "refused-change").await;
+    // (The SDK puts a message that went out into the chat only if it has something of the room already. Until
+    // then the chat would go on showing what she changed hers into, also once that is thrown away.)
+    alice
+        .until("the chat shows something", |messages| !messages.is_empty())
+        .await;
     // (Once a sync brings her message, she changes what is at the server, and nothing waits beside.)
     proxy.hold_sync().await;
     for retried in [true, false] {
