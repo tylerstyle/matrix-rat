@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use super::{ME, OLD, Run, Store};
+use super::{KEPT, ME, OLD, Run, Store};
 use crate::action::Action;
 use crate::app::drafts::{App, PendingDraft, Scope};
 use crate::input::KeyCode;
@@ -159,6 +159,39 @@ fn the_last_of_the_drafts_is_said_as_the_session_ends() {
         reason: String::new(),
     });
     assert_eq!(run.last_drafts(), []);
+}
+
+/// An earlier run has replaced or deleted a stored draft, which only the drafts file knows. Before
+/// the store has told that draft, and while there is no worker, the user types something there and
+/// deletes it. Then the session ends, and goes on after the password: its store was given nothing
+/// there, and the draft is what the earlier run made of it.
+#[test]
+fn what_was_typed_and_deleted_before_a_session_ended_brings_no_older_draft_back() {
+    for left in [KEPT, ""] {
+        let mut run = Run::new(false);
+        run.pause();
+        run.crash();
+        run.type_text("x");
+        run.pause();
+        run.take_back(1);
+        run.pause();
+        let (handle, commands) = MatrixHandle::for_test();
+        run.app.attach_worker(handle);
+        run.commands = commands;
+        run.must_log_in_again();
+        let last = run.keeps_the_last();
+        let last = last.iter().map(|it| (&*it.text, it.below_stored));
+        assert_eq!(last.collect::<Vec<_>>(), [("", true)]);
+        run.log_in();
+        run.work();
+        assert_eq!(run.held(), OLD);
+        run.read_file(left, false);
+        run.work();
+        assert_eq!(run.held(), left);
+        run.answer();
+        run.pause();
+        assert_eq!((run.composer(), run.held()), (left, left));
+    }
 }
 
 /// The store of the session that has ended has the last of a draft, and the app has let go of its
