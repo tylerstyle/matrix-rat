@@ -3,11 +3,11 @@
 
 use std::time::Duration;
 
-use super::{ME, OLD, Run, Store};
+use super::{KEPT, ME, OLD, Run, Store};
 use crate::action::Action;
 use crate::app::drafts::{App, PendingDraft, Scope};
 use crate::input::KeyCode;
-use crate::matrix::{LastDraft, MatrixCmd, MatrixEvent};
+use crate::matrix::{LastDraft, MatrixCmd, MatrixEvent, MatrixHandle};
 
 impl Run {
     /// What the worker is asked to write into the store of the session that has just ended.
@@ -28,15 +28,7 @@ impl Run {
     /// The worker writes the last of the drafts into the store of the session that has just
     /// ended, and says so.
     pub(super) fn keeps_the_last(&mut self) -> Vec<LastDraft> {
-        let last = self.last_drafts();
-        for draft in last.clone() {
-            let scope = (draft.room_id.clone(), draft.thread.clone());
-            let there = self.store.held(&scope).to_owned();
-            let first = self.store.first.get(&scope).cloned().unwrap_or(there);
-            self.store.held.insert(scope, draft.stored(&first));
-        }
-        self.store.first.clear();
-        self.store.held.retain(|_, draft| !draft.is_empty());
+        let last = self.stores_the_last();
         let places = last
             .iter()
             .map(|it| (it.room_id.clone(), it.thread.clone()));
@@ -46,6 +38,31 @@ impl Run {
             noted: false,
         });
         last
+    }
+
+    fn stores_the_last(&mut self) -> Vec<LastDraft> {
+        let last = self.last_drafts();
+        for draft in last.clone() {
+            let scope = (draft.room_id.clone(), draft.thread.clone());
+            let there = self.store.held(&scope).to_owned();
+            let first = self.store.first.get(&scope).cloned().unwrap_or(there);
+            self.store.held.insert(scope, draft.stored(&first));
+        }
+        self.store.first.clear();
+        self.store.held.retain(|_, draft| !draft.is_empty());
+        last
+    }
+
+    /// The server ends the session, which goes on after the password. Its store gets the last of
+    /// the drafts, and the app does not hear of that.
+    pub(super) fn session_ends_without_an_answer(&mut self) {
+        let (handle, commands) = MatrixHandle::for_test();
+        self.app.attach_worker(handle);
+        self.commands = commands;
+        self.must_log_in_again();
+        self.stores_the_last();
+        self.log_in();
+        self.work();
     }
 
     /// The same account logs in again, on a new device: its store gets all drafts of the old one
@@ -142,6 +159,39 @@ fn the_last_of_the_drafts_is_said_as_the_session_ends() {
         reason: String::new(),
     });
     assert_eq!(run.last_drafts(), []);
+}
+
+/// An earlier run has replaced or deleted a stored draft, which only the drafts file knows. Before
+/// the store has told that draft, and while there is no worker, the user types something there and
+/// deletes it. Then the session ends, and goes on after the password: its store was given nothing
+/// there, and the draft is what the earlier run made of it.
+#[test]
+fn what_was_typed_and_deleted_before_a_session_ended_brings_no_older_draft_back() {
+    for left in [KEPT, ""] {
+        let mut run = Run::new(false);
+        run.pause();
+        run.crash();
+        run.type_text("x");
+        run.pause();
+        run.take_back(1);
+        run.pause();
+        let (handle, commands) = MatrixHandle::for_test();
+        run.app.attach_worker(handle);
+        run.commands = commands;
+        run.must_log_in_again();
+        let last = run.keeps_the_last();
+        let last = last.iter().map(|it| (&*it.text, it.below_stored));
+        assert_eq!(last.collect::<Vec<_>>(), [("", true)]);
+        run.log_in();
+        run.work();
+        assert_eq!(run.held(), OLD);
+        run.read_file(left, false);
+        run.work();
+        assert_eq!(run.held(), left);
+        run.answer();
+        run.pause();
+        assert_eq!((run.composer(), run.held()), (left, left));
+    }
 }
 
 /// The store of the session that has ended has the last of a draft, and the app has let go of its
@@ -438,6 +488,28 @@ fn a_text_that_only_the_file_had_is_there_once_as_well() {
     }
 }
 
+/// The store tells its draft above what the file waits for, and the session ends before that is
+/// stored as one. The store it had keeps all of it. So the file waits for nothing any more: the next
+/// store would be given a part of the draft once more.
+#[test]
+fn what_the_store_has_kept_below_another_text_leaves_the_file() {
+    let mut run = Run::new(false);
+    run.type_text("mine");
+    run.read_file(OLD, true);
+    assert_eq!(run.composer(), format!("{OLD}\n\nmine"));
+    run.app.on_matrix(MatrixEvent::Draft {
+        room_id: run.scope.0.clone(),
+        thread: None,
+        text: "told".to_owned(),
+    });
+    let whole = format!("told\n\n{OLD}\n\nmine");
+    assert_eq!(run.composer(), whole);
+    run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+    let kept = run.keeps_the_last();
+    assert_eq!(kept.iter().map(|it| &it.text).collect::<Vec<_>>(), [&whole]);
+    assert!(run.quit_file().is_none());
+}
+
 /// A draft came back, and the user has not touched it. Closed at the login screen before it has read
 /// the drafts file, the app leaves there only what that had itself. Until the user was told what
 /// came back the next start says it once more, and then all of the file goes below it.
@@ -504,6 +576,53 @@ fn a_draft_that_was_deleted_after_it_came_back_is_not_told_anew() {
         }
         run.pause();
         assert_eq!(run.held(), now, "{note:?}");
+    }
+}
+
+/// Each time the store has got drafts it says so by itself. So what the user has heard of already
+/// is no news because of something that came back elsewhere, be it that no note names that: what
+/// they have written on there since is there once.
+#[test]
+fn what_came_back_elsewhere_makes_no_news_of_what_was_heard() {
+    let (here, elsewhere): (&[&str], &[&str]) = (&["!a:x"], &["!b:x"]);
+    let both: &[&str] = &["!a:x", "!b:x"];
+    // What two more starts of the worker say, if the store could note it, and if not.
+    for starts in [
+        [
+            &[(here, Some(1)), (elsewhere, Some(2))][..],
+            &[(both, Some(2))],
+        ],
+        [
+            &[(here, Some(1)), (elsewhere, None)],
+            &[(here, Some(1)), (elsewhere, None)],
+        ],
+    ] {
+        let came = |run: &mut Run, rooms: &[&str], note| {
+            let places = rooms.iter().map(|room| ((*room).to_owned(), None));
+            run.app.on_matrix(MatrixEvent::DraftsCameBack {
+                places: Some(places.collect()),
+                note,
+            });
+        };
+        let mut run = Run::new(false);
+        run.crash();
+        came(&mut run, here, Some(1));
+        run.worker_is_back();
+        run.answer();
+        run.type_text(", longer");
+        run.pause();
+        for says in starts {
+            run.crash();
+            run.type_text("!");
+            for (rooms, note) in says {
+                came(&mut run, rooms, *note);
+            }
+            run.worker_is_back();
+            run.answer();
+            run.pause();
+        }
+        let now = format!("{OLD}, longer!!");
+        assert_eq!((run.composer(), run.held()), (&*now, &*now), "{starts:?}");
     }
 }
 

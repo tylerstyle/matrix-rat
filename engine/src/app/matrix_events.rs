@@ -332,6 +332,7 @@ impl App {
                 self.unread.session_begins();
                 self.discover_push();
                 self.offline_drafts.no_answers_come();
+                self.offline_drafts.all_came_back();
                 // (Before the rooms and the drafts of the store, which may come right after.)
                 if !self.take_in_what_a_page_left() {
                     self.flush_offline_drafts();

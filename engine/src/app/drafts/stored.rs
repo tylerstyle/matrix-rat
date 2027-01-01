@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::Drafts;
 use crate::app::attach::Scope;
 use crate::app::{App, ComposeMode};
-use crate::matrix::below_stored;
+use crate::matrix::{below_stored, without_written};
 use crate::time::Instant;
 
 /// So long after the last change in the shell's own text field
@@ -112,7 +112,8 @@ impl App {
     /// has there any more: it tells again, and until then whatever is written goes below it.
     /// (None: nobody knows where, so it is as with a new store.) By a `note` that the app has
     /// heard, a worker that began anew only says the same once more. The store has got nothing
-    /// since: were it told anew, a draft that the user has just sent or deleted would be back.
+    /// since: were it told anew, a draft that the user has just sent or deleted would be back, and
+    /// one they have written on would be there twice.
     ///
     /// [`MatrixEvent::DraftsCameBack`]: crate::matrix::MatrixEvent::DraftsCameBack
     pub(in crate::app) fn on_drafts_came_back(
@@ -122,10 +123,11 @@ impl App {
     ) {
         let Some(places) = places else {
             self.drafts.told.clear();
-            self.offline_drafts.a_new_store_comes();
+            self.offline_drafts.drafts_came_back_somewhere();
             return;
         };
-        if std::mem::replace(&mut self.offline_drafts.note_heard, note) == note && note.is_some() {
+        // (What no note names is news, and that of an older one stays heard.)
+        if note.is_some() && std::mem::replace(&mut self.offline_drafts.note_heard, note) == note {
             return;
         }
         for scope in &places {
@@ -192,26 +194,22 @@ impl App {
         }
         // (A tick, which may bring it, draws nothing by itself.)
         self.dirty = true;
-        if self.offline_drafts.file_due.is_some() && !self.offline_drafts.is_new(&scope) {
-            self.offline_drafts
-                .first_told
-                .entry(scope.clone())
-                .or_insert_with(|| text.clone());
-        }
         // What was written since the conversation was opened went below it into the store.
-        // Where the worker was restarted since, that is what it read.
+        // Where the worker was restarted since, that is what it read. (Two older stores may
+        // have had it: then it is there twice.)
         let written = self.drafts.stored.remove(&scope).unwrap_or_default();
-        let unseen: &str = match text.strip_suffix(written.as_str()) {
-            Some("") => "",
-            Some(above) if !written.is_empty() => above.strip_suffix("\n\n").unwrap_or(&text),
-            _ => &text,
-        };
+        let unseen = without_written(&text, &written);
+        let owner = self.user_id.as_deref();
+        // (What an older session of this run was given at its end is in there, too, and is not
+        // from before.)
+        self.offline_drafts.told_first(owner, &scope, unseen);
+        self.offline_drafts
+            .told_with_written(owner, &scope, &text, unseen);
         let open = self.draft_scope().as_ref() == Some(&scope);
         let here = match open {
             true => self.draft_text(&scope),
             false => self.waiting_draft(&scope).unwrap_or_default(),
         };
-        let owner = self.user_id.as_deref();
         self.offline_drafts
             .told_by_new_store(owner, &scope, unseen, &here);
         self.drafts

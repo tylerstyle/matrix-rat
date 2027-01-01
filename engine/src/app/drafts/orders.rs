@@ -3,9 +3,8 @@
 //! one of its own, so that it can be told what became of it.
 //!
 //! What is not in it: a logout, a room that is left (its drafts go with it), files that are
-//! attached, a drafts file that cannot be read, and a process that is killed (but for what an
-//! earlier one has left). Another account writes one draft, and is seen to have nothing of all
-//! this.
+//! attached, a drafts file that cannot be read, and what a page of the browser leaves to the next
+//! one. Another account writes one draft, and is seen to have nothing of all this.
 //!
 //! | File | Holds |
 //! |---|---|
@@ -93,7 +92,7 @@ enum End {
 }
 
 /// What becomes of the store of a session that ends.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ends {
     /// Nothing waits in it, and what it has is gone with it.
     WithNothing,
@@ -101,6 +100,8 @@ enum Ends {
     WhatWaits,
     /// So it is, and see [`World::devices`].
     OnNewDevices,
+    /// So it is, and see [`World::cuts`].
+    CutShort,
 }
 
 struct World {
@@ -118,6 +119,10 @@ struct World {
     /// The password for a session that has ended may give another one, on a new device: that has a
     /// store of its own, and nobody says so to the app. With dice of their own, too.
     devices: Option<Dice>,
+    /// The program may be killed at any step, also in the middle of the start of a session, or
+    /// another page takes that over. Reads of the store fail, and old stores are gone. With dice
+    /// of their own, too.
+    cuts: Option<Dice>,
     /// The user misses what waited, sessions end for good more often, and the drafts file is
     /// read late.
     misses: bool,
@@ -171,8 +176,10 @@ struct World {
     /// The words the user has seen since the app was started: typed, opened, or in the
     /// composer for a while.
     in_view: HashSet<String>,
-    /// The conversations whose draft the user has changed since the app was started.
-    changed: HashSet<Scope>,
+    /// The conversations whose draft the user has changed since the app was started, with what it was
+    /// before: who types something and takes it back has changed nothing. (None: they have, whatever
+    /// there is now. They have sent something, or changed a draft that the store had told.)
+    changed: HashMap<Scope, Option<String>>,
     /// Words that may be there twice: the user has changed a draft for which the drafts file
     /// has a text with them as well, or they are in the store below a draft that the app was
     /// not told before the worker went, so that it cannot know they are.
@@ -182,6 +189,8 @@ struct World {
     in_file: HashSet<String>,
     /// The app has kept these though the store had them, for nobody had said so.
     unsaid: HashSet<String>,
+    /// Starts have put them into the store from older ones.
+    brought: HashSet<String>,
     /// The last kind of them by itself ([`Self::below_the_unknown`]): of these alone the copy at
     /// the top of the composer may go ([`Self::older_ones_go`]).
     below_unknown: HashSet<String>,
@@ -242,7 +251,9 @@ impl World {
             quick: dice.one_in(2),
             field,
             waiting: (ends != Ends::WithNothing).then_some(Dice(!seed)),
-            devices: (ends == Ends::OnNewDevices).then_some(Dice(seed.rotate_left(32))),
+            devices: matches!(ends, Ends::OnNewDevices | Ends::CutShort)
+                .then_some(Dice(seed.rotate_left(32))),
+            cuts: (ends == Ends::CutShort).then_some(Dice(!seed.rotate_left(16))),
             misses: false,
             asides: Vec::new(),
             note: Note::default(),
@@ -273,10 +284,11 @@ impl World {
             read: None,
             words: BTreeMap::new(),
             in_view: HashSet::new(),
-            changed: HashSet::new(),
+            changed: HashMap::new(),
             may_double: HashSet::new(),
             in_file: HashSet::new(),
             unsaid: HashSet::new(),
+            brought: HashSet::new(),
             below_unknown: HashSet::new(),
             may_return: HashSet::new(),
             twice: HashSet::new(),
@@ -407,10 +419,17 @@ impl World {
 
     /// The user has changed the drafts, which were `before`.
     fn changed_since(&mut self, before: [Option<String>; 3]) {
-        let after = self.drafts();
+        let after = self.drafts().map(Option::unwrap_or_default);
+        let before = before.map(Option::unwrap_or_default);
         let changed = before.into_iter().zip(after).zip(Self::scopes());
-        let changed = changed.filter(|((before, after), _)| before != after);
-        self.changed.extend(changed.map(|(_, scope)| scope));
+        for ((before, after), scope) in changed.filter(|((before, after), _)| before != after) {
+            let was = self.changed.entry(scope.clone()).or_insert(Some(before));
+            if self.app.drafts.told.contains(&scope) {
+                *was = None;
+            } else if *was == Some(after) {
+                self.changed.remove(&scope);
+            }
+        }
     }
 
     /// The session ends, and the app is closed at the login screen: mostly before it has heard
@@ -504,9 +523,28 @@ impl World {
 
     // ----- the rest ----------------------------------------------------------------
 
+    fn goes_through(&mut self) {
+        for _ in 0..10 + self.dice.below(50) {
+            self.step();
+        }
+        self.all_is_there();
+    }
+
+    /// What is there in the end, and how the dice lie.
+    fn how_it_ends(&self) -> String {
+        let store: BTreeMap<_, _> = self.store.iter().collect();
+        let fates: BTreeMap<_, _> = self.words.iter().collect();
+        let others = [&self.waiting, &self.devices, &self.cuts];
+        let others = others.map(|dice| dice.as_ref().map(|dice| dice.0));
+        format!("{} {others:?} {store:?} {fates:?}", self.dice.0)
+    }
+
     fn step(&mut self) {
+        if self.cut_rolls(24) {
+            self.steps.push("killed".to_owned());
+            self.is_killed();
         // While the login form is open the keys are its own.
-        if self.session && self.misses && self.waiting_rolls(6) {
+        } else if self.session && self.misses && self.waiting_rolls(6) {
             match self.waiting_rolls(4) {
                 true => self.end_and_quit(),
                 false => self.miss_what_waited(),
@@ -614,22 +652,33 @@ impl World {
     }
 }
 
-/// Goes through an order of up to 60 steps for each number. `field`: typed in the browser.
-/// (Nothing else is another then: each number stands for the same order as ever.) With another one
-/// of `ends` each number is another order.
-fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool, ends: Ends) {
+/// Goes through an order of up to 60 steps for each number, typed in the terminal and in the
+/// browser. (Nothing else is another then: each number stands for the same order as ever.) With
+/// each of `ends` a number is another order.
+fn go_through(seeds: impl ExactSizeIterator<Item = u64> + Clone, ends: &[Ends]) {
+    let ways = ends.iter().flat_map(|ends| [(ends, false), (ends, true)]);
+    // (What fails in one of them says nothing of the others.)
+    let told = ways.filter_map(|(ends, field)| {
+        let what = what_fails(seeds.clone(), field, *ends)?;
+        let typed = if field { "browser" } else { "terminal" };
+        Some(format!("{ends:?}, typed in the {typed}: {what}"))
+    });
+    let told: Vec<String> = told.collect();
+    assert!(told.is_empty(), "{}", told.join("\n"));
+}
+
+/// What fails in these orders, the shortest of each kind with all its steps.
+fn what_fails(
+    seeds: impl ExactSizeIterator<Item = u64>,
+    field: bool,
+    ends: Ends,
+) -> Option<String> {
     let orders = seeds.len();
     let begun = Instant::now();
-    // The shortest of each kind of failure (what, and after which step), and how many.
-    let mut failed: BTreeMap<String, (usize, u64, String)> = BTreeMap::new();
+    // The shortest of each kind of failure (what, and after which step), and the numbers of all.
+    let mut failed: BTreeMap<String, (Vec<u64>, u64, String)> = BTreeMap::new();
     let go = |seed: u64, tell: bool| {
-        std::panic::catch_unwind(|| {
-            let mut world = World::new(seed, tell, field, ends);
-            for _ in 0..10 + world.dice.below(50) {
-                world.step();
-            }
-            world.all_is_there();
-        })
+        std::panic::catch_unwind(|| World::new(seed, tell, field, ends).goes_through())
     };
     for seed in seeds {
         let order = go(seed, false);
@@ -642,8 +691,9 @@ fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool, ends: Ends
             // (The last step says something only if it failed there.)
             let last = why.lines().last().filter(|_| !why.contains("found: "));
             let kind = format!("{}, {}", kind(why.lines().next()), kind(last.or(Some(""))));
-            let (times, shortest, said) = failed.entry(kind).or_insert((0, seed, why.clone()));
-            *times += 1;
+            let first = || (Vec::new(), seed, why.clone());
+            let (all, shortest, said) = failed.entry(kind).or_insert_with(first);
+            all.push(seed);
             if why.lines().count() < said.lines().count() {
                 (*shortest, *said) = (seed, why);
             }
@@ -651,14 +701,18 @@ fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool, ends: Ends
     }
     if failed.is_empty() {
         println!("{orders} orders in {:?}", begun.elapsed());
-        return;
+        return None;
     }
     let mut kinds: Vec<_> = failed.into_iter().collect();
     kinds.sort_by_key(|(_, (_, _, said))| said.lines().count());
-    let times: usize = kinds.iter().map(|(_, (times, _, _))| times).sum();
+    let times: usize = kinds.iter().map(|(_, (all, _, _))| all.len()).sum();
     let mut told = format!("{times} of {orders} orders in {:?}\n", begun.elapsed());
-    for (kind, (times, seed, _)) in &kinds {
-        told.push_str(&format!("{times} times, the shortest is {seed}: {kind}\n"));
+    for (kind, (all, seed, _)) in &kinds {
+        let times = all.len();
+        let some = &all[..times.min(12)];
+        told.push_str(&format!(
+            "{times} times, the shortest is {seed}: {kind} {some:?}\n"
+        ));
     }
     for (_, (_, seed, _)) in kinds.iter().take(12) {
         // Once more, with all there was.
@@ -666,7 +720,7 @@ fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool, ends: Ends
         let said = said.and_then(|why| why.downcast::<String>().ok());
         told.push_str(&format!("\n{seed}: {}\n", said.unwrap_or_default()));
     }
-    panic!("{told}");
+    Some(told)
 }
 
 /// So many orders are gone through at every run of the tests, in a fraction of a second. After
@@ -677,9 +731,7 @@ const ORDERS: u32 = 200;
 /// Whatever comes first, no word of a draft is lost, doubled, or sent unseen.
 #[test]
 fn a_draft_survives_whatever_order_things_happen_in() {
-    for field in [false, true] {
-        go_through((0..ORDERS).map(u64::from), field, Ends::WithNothing);
-    }
+    go_through((0..ORDERS).map(u64::from), &[Ends::WithNothing]);
 }
 
 /// Nor is what waited to be sent as a session ended for good, which is a draft in the store of
@@ -687,40 +739,186 @@ fn a_draft_survives_whatever_order_things_happen_in() {
 /// should that session end for good as well.
 #[test]
 fn what_waited_at_the_end_of_a_session_survives_whatever_order_things_happen_in() {
-    for field in [false, true] {
-        go_through((0..ORDERS).map(u64::from), field, Ends::WhatWaits);
-    }
+    go_through((0..ORDERS).map(u64::from), &[Ends::WhatWaits]);
 }
 
 /// Nor are the drafts of a session whose password was asked for again, and gave a new device: its
 /// store is new, and the app hears of that only by what came back there.
 #[test]
 fn a_draft_survives_a_password_that_gives_a_new_device() {
-    for field in [false, true] {
-        go_through((0..ORDERS).map(u64::from), field, Ends::OnNewDevices);
+    go_through((0..ORDERS).map(u64::from), &[Ends::OnNewDevices]);
+}
+
+/// Nor is what a start has brought back that ended in the middle, be it that the program was killed,
+/// or that another page took over; nor what a run has stored that was killed.
+#[test]
+fn a_draft_survives_a_start_that_is_cut_short() {
+    go_through((0..ORDERS).map(u64::from), &[Ends::CutShort]);
+}
+
+/// Each number stands for one order. Else one that fails here may go through at the next run, and
+/// nobody finds out why.
+#[test]
+fn an_order_is_the_same_at_each_run() {
+    for ends in [Ends::WhatWaits, Ends::CutShort] {
+        for (seed, field) in (0..ORDERS).flat_map(|seed| [(seed, false), (seed, true)]) {
+            let [one, other] = [(), ()].map(|()| {
+                let mut world = World::new(u64::from(seed), false, field, ends);
+                world.goes_through();
+                world.how_it_ends()
+            });
+            assert_eq!(one, other, "{seed}, {ends:?}");
+        }
     }
 }
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 113] = [
-    77, 109, 200, 206, 346, 376, 406, 530, 649, 901, 1_060, 1_835, 2_559, 2_951, 3_226, 3_258,
-    3_391, 3_624, 4_007, 4_185, 4_925, 4_942, 5_095, 5_099, 5_140, 5_485, 5_584, 5_669, 6_360,
-    6_375, 8_735, 10_102, 10_385, 10_443, 10_462, 10_871, 11_899, 12_052, 12_412, 12_685, 14_391,
-    14_767, 17_060, 17_718, 19_729, 20_379, 20_591, 22_214, 22_639, 23_095, 23_223, 25_488, 25_628,
-    25_960, 26_190, 27_062, 28_239, 28_825, 29_489, 33_566, 36_823, 38_925, 44_690, 55_594, 75_699,
-    76_388, 91_809, 97_162, 105_938, 107_921, 109_227, 118_362, 119_674, 129_812, 149_328, 154_876,
-    203_447, 232_329, 265_024, 271_673, 291_336, 2_048_389, 2_053_775, 2_071_950, 2_093_948,
-    10_017_655, 10_036_072, 10_037_850, 10_042_466, 10_045_085, 10_047_505, 20_005_206, 20_021_819,
-    20_030_259, 20_083_117, 700050601, 1100061764, 1400009310, 6_762, 15_430, 17_401, 19_337,
-    23_401, 31_133, 38_821, 51_331, 19_919, 94_440, 82_778, 95_854, 77_543, 66_030, 16_877,
+const FAILED_ONCE: [u64; 135] = [
+    77,
+    109,
+    200,
+    206,
+    346,
+    376,
+    406,
+    530,
+    649,
+    901,
+    1_060,
+    1_835,
+    2_559,
+    2_951,
+    3_226,
+    3_258,
+    3_391,
+    3_624,
+    4_007,
+    4_185,
+    4_925,
+    4_942,
+    5_095,
+    5_099,
+    5_140,
+    5_485,
+    5_584,
+    5_669,
+    6_360,
+    6_375,
+    8_735,
+    10_102,
+    10_385,
+    10_443,
+    10_462,
+    10_871,
+    11_899,
+    12_052,
+    12_412,
+    12_685,
+    14_391,
+    14_767,
+    17_060,
+    17_718,
+    19_729,
+    20_379,
+    20_591,
+    22_214,
+    22_639,
+    23_095,
+    23_223,
+    25_488,
+    25_628,
+    25_960,
+    26_190,
+    27_062,
+    28_239,
+    28_825,
+    29_489,
+    33_566,
+    36_823,
+    38_925,
+    44_690,
+    55_594,
+    75_699,
+    76_388,
+    91_809,
+    97_162,
+    105_938,
+    107_921,
+    109_227,
+    118_362,
+    119_674,
+    129_812,
+    149_328,
+    154_876,
+    203_447,
+    232_329,
+    265_024,
+    271_673,
+    291_336,
+    2_048_389,
+    2_053_775,
+    2_071_950,
+    2_093_948,
+    10_017_655,
+    10_036_072,
+    10_037_850,
+    10_042_466,
+    10_045_085,
+    10_047_505,
+    20_005_206,
+    20_021_819,
+    20_030_259,
+    20_083_117,
+    700050601,
+    1100061764,
+    1400009310,
+    6_762,
+    15_430,
+    17_401,
+    19_337,
+    23_401,
+    31_133,
+    38_821,
+    51_331,
+    19_919,
+    94_440,
+    82_778,
+    95_854,
+    77_543,
+    66_030,
+    16_877,
+    3000011792,
+    3000042962,
+    3000066875,
+    3000073261,
+    3000099430,
+    7000014521,
+    7000042355,
+    7000060209,
+    7000062259,
+    7000044482,
+    7000068388,
+    9000008254,
+    11000030607,
+    13000001375,
+    13000003068,
+    13000004246,
+    13000008414,
+    13000008826,
+    13000009853,
+    13000013564,
+    13000065183,
+    13000066325,
 ];
 
 #[test]
 fn a_draft_survives_the_orders_that_lost_one_before() {
-    for ends in [Ends::WithNothing, Ends::WhatWaits, Ends::OnNewDevices] {
-        for field in [false, true] {
-            go_through(FAILED_ONCE.into_iter(), field, ends);
-        }
-    }
+    let ends = [
+        Ends::WithNothing,
+        Ends::WhatWaits,
+        Ends::OnNewDevices,
+        Ends::CutShort,
+    ];
+    go_through(FAILED_ONCE.into_iter(), &ends);
 }
