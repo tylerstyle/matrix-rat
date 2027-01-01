@@ -7,7 +7,7 @@
 //! hears nothing of that.
 
 use matrix_sdk::attachment::{AttachmentConfig, Thumbnail};
-use matrix_sdk::ruma::uint;
+use matrix_sdk::ruma::{OwnedTransactionId, uint};
 use matrix_sdk_base::store::QueueWedgeError;
 
 use super::not_loaded::{LONG, THREAD};
@@ -15,6 +15,9 @@ use super::told::in_the_thread;
 use super::*;
 use crate::picture_metadata::Metadata;
 use crate::upload::tests::bytes;
+
+/// So long nothing has to come for it to be over.
+const QUIET: Duration = Duration::from_millis(500);
 
 const WORDS: &str = "not for this room";
 const FILE: &str = "notes.txt";
@@ -177,18 +180,71 @@ impl Stage {
     async fn refuses_unheard(&mut self, what: What, why: QueueWedgeError) -> Message {
         self.does(what).await;
         self.until_it(what, is_on_its_way).await;
-        let room: &matrix_sdk::ruma::RoomId = ROOM.try_into().unwrap();
-        let store = self.client.state_store();
-        let first = store
-            .load_send_queue_requests(room)
-            .await
-            .unwrap()
-            .remove(0);
-        let number = first.transaction_id;
-        let marks = store.update_send_queue_request_status(room, &number, Some(why));
-        marks.await.unwrap();
-        self.hears([Input::Refused(room.to_owned())]);
+        self.marks_the_first(Some(why)).await;
+        self.hears([Input::Refused(ROOM.try_into().unwrap())]);
         self.until_it(what, is_refused).await
+    }
+
+    /// Marks in the store that the first in the queue was refused, or was not.
+    async fn marks_the_first(&self, refused: Option<QueueWedgeError>) {
+        let room = ROOM.try_into().unwrap();
+        let number = self.first_number().await;
+        let store = self.client.state_store();
+        let marks = store.update_send_queue_request_status(room, &number, refused);
+        marks.await.unwrap();
+    }
+
+    async fn first_number(&self) -> OwnedTransactionId {
+        let store = self.client.state_store();
+        let queue = store.load_send_queue_requests(ROOM.try_into().unwrap());
+        queue.await.unwrap().remove(0).transaction_id
+    }
+
+    /// The chat is shown anew, and nothing has happened in the queue: bob writes something.
+    async fn is_shown_anew(&mut self, what: What) -> Message {
+        let thread = matches!(what, What::InTheThread).then_some(BOBS);
+        let event = said(ROOM, "$later:localhost", "@bob:localhost", "later", thread);
+        let room = json!({ "timeline": { "events": [event] } });
+        self.syncs.lock().unwrap().push_back(room);
+        let settings = matrix_sdk::config::SyncSettings::default();
+        self.client.sync_once(settings).await.unwrap();
+        let is_there = |messages: &[Message]| messages.iter().any(|it| it.body == "later");
+        let messages = self.until_in(what.timeline(), is_there).await;
+        what.of(&messages).expect("it is there").clone()
+    }
+
+    /// All the ways in which the chat shows `what` from now on, until it is `over` and nothing new comes for
+    /// a while.
+    async fn all_shown(&mut self, what: What, over: impl Fn(&Message) -> bool) -> Vec<Message> {
+        let mut all = Vec::new();
+        loop {
+            let shown = self.shown.remove(&what.timeline());
+            all.extend(shown.and_then(|messages| what.of(&messages).cloned()));
+            let patience = if all.last().is_some_and(&over) {
+                QUIET
+            } else {
+                Duration::from_secs(15)
+            };
+            if tokio::time::timeout(patience, self.next()).await.is_err() {
+                return all;
+            }
+        }
+    }
+
+    /// Waits until the server was asked so often for what it refuses.
+    async fn until_asked(&self, what: What, times: usize) {
+        let is_so = async {
+            let asked = || {
+                let requests = self.server.requests();
+                let its = requests.iter().filter(|it| what.refused().matches(it));
+                its.count()
+            };
+            while asked() != times {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let is_so = tokio::time::timeout(Duration::from_secs(15), is_so).await;
+        is_so.unwrap_or_else(|_| panic!("{what:?} is not asked for {times} times"));
     }
 
     /// Of everything in the queue whether it was refused.
@@ -283,5 +339,44 @@ async fn what_is_refused_right_behind_a_message_that_goes_out_is_shown_so_and_tr
         stage.tries_again(what, refused.item.unwrap()).await;
         stage.until_it(what, is_out).await;
         stage.until_the_queue_is(&[]).await;
+    }
+}
+
+/// The chat was shown anew while it was tried again, and not for that. Then the server refuses it with the
+/// same words.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_refused_again_for_the_same_reason_is_shown_so_again() {
+    for what in ALL {
+        let mut stage = Stage::without_a_connection().await;
+        if matches!(what, What::InTheThread) {
+            stage.opens_the_thread().await;
+        }
+        let refused = stage.refuses_unheard(what, answer("too long")).await;
+        stage.marks_the_first(None).await;
+        let now = stage.is_shown_anew(what).await;
+        assert!(is_on_its_way(&now), "{what:?}");
+
+        stage.marks_the_first(Some(answer("too long"))).await;
+        stage.hears([Input::Refused(ROOM.try_into().unwrap())]);
+        let again = stage.until_it(what, is_refused).await;
+        assert_eq!(again.send_error, refused.send_error, "{what:?}");
+        assert_eq!(again.delete_error, refused.delete_error, "{what:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_server_refuses_twice_is_shown_as_refused_in_the_end() {
+    for what in ALL {
+        let mut stage = Stage::new(what.refused(), 403).await;
+        if matches!(what, What::InTheThread) {
+            stage.opens_the_thread().await;
+        }
+        stage.does(what).await;
+        let refused = stage.until_it(what, is_refused).await;
+        stage.until_asked(what, 1).await;
+        stage.tries_again(what, refused.item.unwrap()).await;
+        stage.until_asked(what, 2).await;
+        let messages = stage.all_shown(what, is_refused).await;
+        assert!(messages.last().is_some_and(is_refused), "{what:?}");
     }
 }

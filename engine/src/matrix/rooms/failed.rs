@@ -79,7 +79,7 @@ impl Refused {
             Self::Reaction => request.path.contains("/send/m.reaction/"),
             Self::Vote => (request.path).contains("/send/org.matrix.msc3381.poll.response/"),
             Self::Deletion => request.path.contains("/redact/"),
-            Self::File => request.path.ends_with("/upload"),
+            Self::File => request.path.ends_with("/media/v3/upload"),
         }
     }
 }
