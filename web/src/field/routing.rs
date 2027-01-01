@@ -27,6 +27,8 @@ use crate::viewport::KeyboardState;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HardwareKeyboard {
     seen: bool,
+    /// A key came while the soft keyboard was not open, since it opened last.
+    alone: bool,
     soft: KeyboardState,
 }
 
@@ -43,30 +45,42 @@ impl HardwareKeyboard {
         self.seen
     }
 
+    /// Whether a real keyboard is being used, and nothing covers the chat: forgotten as the soft one
+    /// opens. Letters in the composer say too little for that: an iPhone's own keyboard sends the
+    /// same, and after Android's Back the focus is still there with no keyboard at all.
+    pub const fn in_use(self) -> bool {
+        self.alone
+    }
+
+    /// Records a `keydown` in any text field, for [`Self::in_use`].
+    fn observe_alone(&mut self, down: &KeyDown<'_>) {
+        self.alone |= !self.soft.open && (prints(down) || keys::only_on_a_real_keyboard(down));
+    }
+
     /// Records a non-IME, non-Meta `keydown` from `route_field_key` in the composer.
     /// Marks a hardware keyboard as seen when the event is a printable single-character
     /// key (not modified by Ctrl/Alt except AltGraph). Callers (`route_field_key`) have
     /// already returned early on composing, `keyCode == 229`, and `meta`.
     pub fn observe_field_keydown(&mut self, down: &KeyDown<'_>) {
-        if down.ctrl || (down.alt && !down.alt_graph) {
-            return;
-        }
-        let mut chars = down.key.chars();
-        if let (Some(ch), None) = (chars.next(), chars.next())
-            && !ch.is_control()
-        {
-            self.seen = true;
-        }
+        self.seen |= prints(down);
     }
 
     /// Takes over what is known of the soft keyboard now, before a key is judged. Forgets what
     /// was seen before it opened.
     pub fn follow(&mut self, soft: KeyboardState) {
         if soft.openings != self.soft.openings {
-            self.seen = false;
+            (self.seen, self.alone) = (false, false);
         }
         self.soft = soft;
     }
+}
+
+/// Whether the key is a single character, and no chord.
+fn prints(down: &KeyDown<'_>) -> bool {
+    let mut chars = down.key.chars();
+    !down.ctrl
+        && (!down.alt || down.alt_graph)
+        && matches!((chars.next(), chars.next()), (Some(ch), None) if !ch.is_control())
 }
 
 /// How a `keydown` inside the native text field should be handled.
@@ -200,6 +214,7 @@ pub fn route_field_key_guarded(
         return FieldKeyAction::Native;
     }
 
+    hardware_keyboard.observe_alone(down);
     if composition_guard.ignores(down, now_ms) {
         return FieldKeyAction::Ignore;
     }

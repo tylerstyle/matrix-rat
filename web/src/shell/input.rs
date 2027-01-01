@@ -391,8 +391,13 @@ impl Shell {
             self.field.sync_desktop(focus.as_ref(), wanted, force_sync);
             return;
         }
+        let real = self.hardware_keyboard().in_use();
         self.field
-            .sync(focus.as_ref(), gesture, force_sync, phone_enter_sends);
+            .sync(focus.as_ref(), gesture, force_sync, phone_enter_sends, real);
+        // (What the field's own listeners do about its new focus comes after the work under way.)
+        if let Ok(mut app) = self.app.try_borrow_mut() {
+            field::field_synced(&mut app, self.field.is_dom_focused(), real);
+        }
     }
 
     /// Gives the field on a computer the focus back when nothing on the page has it.
@@ -583,6 +588,19 @@ impl Shell {
             return;
         }
         self.run(Work::ClearRoomFilterActive);
+    }
+
+    /// The phone's text field has lost the focus: the app hears of it at once, as the next tap may
+    /// come before the next beat. In the middle of work of ours (a control of the field gives the
+    /// focus to another, a window takes it) nobody knows yet who has it in the end: the sync after
+    /// that work says it.
+    pub(crate) fn field_left(&self) {
+        if self.stopped() || self.busy.get() {
+            return;
+        }
+        if let Ok(mut app) = self.app.try_borrow_mut() {
+            field::field_left(&mut app);
+        }
     }
 
     /// Handles a tap on the phone Send block beside the message box: submits the composer

@@ -140,12 +140,7 @@ impl TextField {
         } else {
             (focus.text(), focus.cursor())
         };
-        let after = FieldTarget {
-            kind: focus.kind(),
-            label: focus.label(),
-            focused: focus.focused(),
-            auto_focus: focus.auto_focus(),
-        };
+        let after = FieldTarget::from(focus);
         let before = self.last_target.replace(Some(after));
         let target_changed = before.map(|b| (b.kind, b.label)) != Some((after.kind, after.label));
         self.active_kind.set(Some(focus.kind()));
