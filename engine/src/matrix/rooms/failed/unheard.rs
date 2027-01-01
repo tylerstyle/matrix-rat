@@ -93,6 +93,11 @@ fn is_out(message: &Message) -> bool {
     message.state == SendState::Sent && !message.failed_any() && message.changes_waiting() == 0
 }
 
+/// It is shown as a message that was deleted for good.
+fn is_deleted(message: &Message) -> bool {
+    message.kind == MsgKind::Redacted && is_out(message)
+}
+
 /// What the send queue keeps of an answer of the server.
 fn answer(words: &str) -> QueueWedgeError {
     let msg = format!("the server returned an error: [400 / M_UNKNOWN] {words}");
@@ -378,5 +383,55 @@ async fn what_the_server_refuses_twice_is_shown_as_refused_in_the_end() {
         stage.until_asked(what, 2).await;
         let messages = stage.all_shown(what, is_refused).await;
         assert!(messages.last().is_some_and(is_refused), "{what:?}");
+    }
+}
+
+/// The user throws it away: the queue has lost it, and the timeline has not heard of that yet. The message
+/// is still there, and a change of it that the user keeps must not be taken for lost with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_deletion_that_is_thrown_away_is_never_shown_as_done() {
+    let what = What::Deletion;
+    for is_heard in [false, true] {
+        let mut stage = Stage::without_a_connection().await;
+        let refused = stage.refuses_unheard(what, answer("no")).await;
+        if is_heard {
+            stage.throws_away(what, refused.item.unwrap()).await;
+        } else {
+            let (store, number) = (stage.client.state_store(), stage.first_number().await);
+            let goes = store.remove_send_queue_request(ROOM.try_into().unwrap(), &number);
+            assert!(goes.await.unwrap());
+            stage.hears([Input::Changed(ROOM.try_into().unwrap())]);
+        }
+        let over = |message: &Message| match is_heard {
+            true => message.kind == MsgKind::Text && is_out(message),
+            false => message.kind == MsgKind::Redacted && is_on_its_way(message),
+        };
+        let messages = stage.all_shown(what, over).await;
+        assert!(!messages.iter().any(is_deleted), "{is_heard}");
+        assert!(messages.last().is_some_and(over), "{is_heard}");
+    }
+}
+
+/// It is gone from the queue a moment before the timeline hears that it is out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_that_goes_out_is_never_said_to_be_refused() {
+    let what = What::Deletion;
+    for is_tried_again in [false, true] {
+        let mut stage = Stage::without_a_connection().await;
+        if is_tried_again {
+            let refused = stage.refuses_unheard(what, answer("no")).await;
+            stage.tries_again(what, refused.item.unwrap()).await;
+        } else {
+            stage.does(what).await;
+        }
+        stage.until_it(what, is_on_its_way).await;
+        stage.hears([Input::Restarts, Input::Began, Input::Answered]);
+        stage.until_the_queue_is(&[]).await;
+        let messages = stage.all_shown(what, is_deleted).await;
+        assert!(
+            !messages.iter().any(Message::failed_any),
+            "{is_tried_again}"
+        );
+        assert!(messages.last().is_some_and(is_deleted), "{is_tried_again}");
     }
 }

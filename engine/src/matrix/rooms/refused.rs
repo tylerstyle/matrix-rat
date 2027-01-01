@@ -16,10 +16,36 @@ use crate::matrix::held_up::{Kind, Refused, RefusedChange, RefusedMessage, chang
 use crate::model::{ItemRef, Message, Reaction, SendState};
 use crate::text::sanitize_line;
 
+/// The messages whose deletion was refused while the timeline says that it is on its way, until it says
+/// something else.
+///
+/// If the user throws such a deletion away, the queue has lost it a moment before the timeline hears of
+/// that. Until then it looks like one that is just going out, and it is not to be taken for that: the
+/// message is there, and its text comes back.
+#[derive(Default)]
+pub(super) struct Deletions(HashSet<ItemRef>);
+
+impl Deletions {
+    /// Whether that of `message` has to be said to wait.
+    pub(super) fn has(&self, message: &Message) -> bool {
+        let is_noted = |item| self.0.contains(item);
+        message.waits.deletion && message.item.as_ref().is_some_and(is_noted)
+    }
+
+    fn forget_others(&mut self, messages: &[Message]) {
+        self.0.retain(|item| {
+            let mut all = messages.iter();
+            let message = all.find(|message| message.item.as_ref() == Some(item));
+            message.is_some_and(|it| it.waits.deletion || it.delete_error.is_some())
+        });
+    }
+}
+
 /// Marks what was `refused` in `messages`, where the timeline has not done that. `own`: who we are.
 pub(super) fn mark(
     messages: &mut [Message],
     refused: &[Refused],
+    deletions: &mut Deletions,
     own: &UserId,
     ignored: &HashSet<OwnedUserId>,
 ) {
@@ -36,9 +62,15 @@ pub(super) fn mark(
         };
         match one {
             Refused::Message(refused) => mark_message(message, refused),
-            Refused::Change(change) => mark_change(message, change, own, ignored),
+            Refused::Change(change) => {
+                if change.kind == Kind::Deletion && message.waits.deletion {
+                    deletions.0.extend(message.item.clone());
+                }
+                mark_change(message, change, own, ignored);
+            }
         }
     }
+    deletions.forget_others(messages);
 }
 
 fn mark_message(message: &mut Message, refused: &RefusedMessage) {
@@ -155,6 +187,12 @@ mod tests {
     use crate::matrix::held_up::UnsentEdit;
     use crate::model::{ChangesWaiting, MsgKind};
 
+    fn mark_all(messages: &mut [Message], refused: &[Refused]) {
+        let own = user_id!("@me:localhost");
+        let mut deletions = Deletions::default();
+        mark(messages, refused, &mut deletions, own, &HashSet::new());
+    }
+
     fn edited_into(words: &str) -> RefusedChange {
         let event = owned_event_id!("$e:localhost");
         let content = RoomMessageEventContent::text_plain(words);
@@ -201,9 +239,8 @@ mod tests {
             };
             changes(&mut message);
             let mut messages = [message];
-            let own = user_id!("@me:localhost");
             let refused = [Refused::Change(edited_into("better"))];
-            mark(&mut messages, &refused, own, &HashSet::new());
+            mark_all(&mut messages, &refused);
             assert_eq!(messages[0].body, shown, "{what}");
             assert!(messages[0].edit_error.is_some(), "{what}");
         }
@@ -237,8 +274,7 @@ mod tests {
                     ..edited_into("better")
                 });
                 let mut messages = [message];
-                let own = user_id!("@me:localhost");
-                mark(&mut messages, &[refused], own, &HashSet::new());
+                mark_all(&mut messages, &[refused]);
                 let [message] = messages;
                 let errors = [
                     message.edit_error,
@@ -304,8 +340,7 @@ mod tests {
                 message
             });
             let before = messages[1].clone();
-            let own = user_id!("@me:localhost");
-            mark(&mut messages, &refused, own, &HashSet::new());
+            mark_all(&mut messages, &refused);
             let [message, other] = messages;
             assert_eq!(message.send_error.as_deref(), Some(why), "{what}");
             assert!(message.failed_for_good(), "{what}");
@@ -314,5 +349,55 @@ mod tests {
             assert_eq!(other.state, before.state, "{what}");
             assert_eq!(other.send_error, before.send_error, "{what}");
         }
+    }
+
+    /// The deletion of a message as one chat shows it, from one look to the next. What the timeline says of
+    /// it: whether it is on its way. The next is whether the queue holds it as refused.
+    #[test]
+    fn a_refused_deletion_that_is_thrown_away_waits_until_the_timeline_knows_it() {
+        let own = user_id!("@me:localhost");
+        let mut deletions = Deletions::default();
+        let mut shows = |on_its_way: bool, refused: &[Kind]| {
+            let refused = refused.iter().map(|kind| {
+                Refused::Change(RefusedChange {
+                    kind: kind.clone(),
+                    ..edited_into("better")
+                })
+            });
+            let mut messages = [Message {
+                item: Some(ItemRef::Event("$e:localhost".to_owned())),
+                own: true,
+                ..Message::default()
+            }];
+            messages[0].waits.deletion = on_its_way;
+            let refused: Vec<_> = refused.collect();
+            mark(
+                &mut messages,
+                &refused,
+                &mut deletions,
+                own,
+                &HashSet::new(),
+            );
+            super::super::mark_held(&mut messages, false, &deletions);
+            let [message] = messages;
+            (message.delete_error.is_some(), message.waits.deletion)
+        };
+        const NOT_SENT: (bool, bool) = (true, false);
+        const WAITS: (bool, bool) = (false, true);
+        const NOTHING: (bool, bool) = (false, false);
+        // A usual one, also after one that was refused and is over.
+        for _ in 0..2 {
+            assert_eq!(shows(true, &[]), NOTHING);
+            assert_eq!(shows(false, &[]), NOTHING);
+
+            assert_eq!(shows(true, &[Kind::Deletion]), NOT_SENT);
+            assert_eq!(shows(true, &[Kind::Deletion]), NOT_SENT);
+            assert_eq!(shows(true, &[]), WAITS);
+            assert_eq!(shows(true, &[]), WAITS);
+            assert_eq!(shows(false, &[]), NOTHING);
+        }
+        // Behind an edit that was refused it waits itself. Once that is thrown away it goes, as usual.
+        assert_eq!(shows(true, &[Kind::Edit]), WAITS);
+        assert_eq!(shows(true, &[]), NOTHING);
     }
 }

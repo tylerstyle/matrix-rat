@@ -725,11 +725,11 @@ fn a_change_waits_only_behind_something_that_failed() {
     };
     let mut messages = [Message::default(), mine];
     let mut behind = messages.clone();
-    super::mark_held(&mut messages, false);
+    super::mark_held(&mut messages, false, &Default::default());
     assert_eq!(messages[1].waits, ChangesWaiting::default());
 
     behind[0].edit_error = Some("not allowed in this room".into());
-    super::mark_held(&mut behind, false);
+    super::mark_held(&mut behind, false, &Default::default());
     assert_eq!(behind[1].waits, deletion);
 }
 
