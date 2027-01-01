@@ -302,12 +302,11 @@ pub(super) const STAYS: &[Stays] = &[
     Stays {
         when: When::ForItsAccount,
         why: "the drafts that its store has not said it holds, for the next page of the browser \
-              (the terminal app has only those of its file here), and which answer to them counts",
+              (the terminal app has only those of its file here)",
         fields: &[
             "offline_drafts.applied_file_owner",
             "offline_drafts.file_changed",
             "offline_drafts.file_waits",
-            "offline_drafts.last_saves",
         ],
     },
 ];

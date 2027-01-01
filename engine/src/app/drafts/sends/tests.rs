@@ -3,8 +3,8 @@ use std::time::Duration;
 use crate::action::Action;
 use crate::app::App;
 use crate::app::drafts::tests::{
-    connected, key, listed_room, logged_in_to_a_and_b, nothing_is_written, queued, refused, saves,
-    stored, type_text,
+    all_taken, connected, key, listed_room, logged_in_to_a_and_b, nothing_is_written, queued,
+    refused, saves, stored, type_text,
 };
 use crate::input::KeyCode;
 use crate::matrix::MatrixEvent;
@@ -160,10 +160,12 @@ fn a_message_that_never_reached_the_queue_comes_back() {
 /// What was sent and is not in the send queue yet is still its room's draft.
 #[test]
 fn a_message_on_its_way_to_the_send_queue_is_stored_as_the_draft_it_was() {
-    let (mut app, _commands) = connected();
+    let (mut app, mut commands) = connected();
     type_text(&mut app, "important");
     app.on_event(key(KeyCode::Enter));
     assert!(app.composer.text().is_empty());
+    assert!(!app.drafts_stored(), "the store has not said so yet");
+    all_taken(&mut app, &mut commands);
     assert!(app.drafts_stored());
     refused(&mut app, "!a");
     assert!(!app.drafts_stored());

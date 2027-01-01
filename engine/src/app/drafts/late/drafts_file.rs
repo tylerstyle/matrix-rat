@@ -678,6 +678,31 @@ fn a_change_of_the_drafts_file_that_was_due_does_not_undo_what_a_quit_wrote() {
     }
 }
 
+/// The session ends for good while the store is taking what was in the drafts file. What its worker
+/// says of that afterwards speaks of a store that is gone: the file keeps the draft until the store
+/// of the next login has it.
+#[test]
+fn what_a_store_that_is_gone_has_taken_does_not_take_it_out_of_the_drafts_file() {
+    let mut run = Run::new(false);
+    run.read_file(KEPT, false);
+    run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+    run.work();
+    assert_eq!(run.held(), KEPT, "it was on its way");
+    let file = run.app.take_pending_drafts_left();
+    let file = file.expect("its draft goes below what the next store has");
+    let kept: Vec<_> = file.drafts.iter().map(|it| it.text.as_str()).collect();
+    assert_eq!(kept, [KEPT]);
+
+    run.app.modal = None;
+    run.store.held.clear();
+    run.store.first.clear();
+    run.log_in();
+    run.work();
+    assert_eq!((run.composer(), run.held()), (KEPT, KEPT));
+    let left = run.app.take_pending_drafts_left();
+    assert!(left.is_some_and(|file| file.drafts.is_empty()));
+}
+
 /// Nothing is written down for a thread whose room is not listed, or that has no draft.
 #[test]
 fn a_thread_without_a_draft_gets_no_empty_one_from_the_drafts_file() {

@@ -89,14 +89,17 @@ impl App {
         }
     }
 
-    /// Whether the store holds all that is written and not sent, as far as known: the open
-    /// conversation's draft as it was last handed to it, and none that it refused, or that is
-    /// kept here until there is a worker again, whatever conversation or account it is of. Never
-    /// while the composer has something that is no draft (`draft_text` leaves it out): an
+    /// Whether the store has said that it holds all that is written and not sent: the open
+    /// conversation's draft as it is now, and none that it refused or has not answered yet, or
+    /// that is kept here until there is a worker again, whatever conversation or account it is of.
+    /// Never while the composer has something that is no draft (`draft_text` leaves it out): an
     /// edit, an `/upload`, or a command above a saved draft that is kept aside. The browser
     /// asks before it loads the page again by itself.
     pub fn drafts_stored(&self) -> bool {
-        if !self.drafts.unsaved.is_empty() || self.offline_drafts.total_dirty() > 0 {
+        if !self.drafts.unsaved.is_empty()
+            || self.offline_drafts.total_dirty() > 0
+            || self.offline_drafts.waits_for_an_answer()
+        {
             return false;
         }
         let written = self.composer.text();

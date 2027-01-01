@@ -129,6 +129,23 @@ pub(super) fn refused(app: &mut App, room_id: &str) {
     });
 }
 
+/// The store has taken every draft that was handed to it so far.
+pub(super) fn all_taken(app: &mut App, commands: &mut UnboundedReceiver<MatrixCmd>) {
+    while let Ok(command) = commands.try_recv() {
+        let (thread, command) = match command {
+            MatrixCmd::InThread { root, command } => (Some(root), *command),
+            command => (None, command),
+        };
+        if let MatrixCmd::SaveDraft { room_id, save, .. } = command {
+            app.on_matrix(MatrixEvent::DraftSaved {
+                room_id,
+                thread,
+                save,
+            });
+        }
+    }
+}
+
 #[test]
 fn the_demo_stores_nothing() {
     let mut app = App::demo();

@@ -272,6 +272,11 @@ impl OfflineDrafts {
         is_last
     }
 
+    /// Whether a draft was handed over of which the store has said nothing yet.
+    pub(super) fn waits_for_an_answer(&self) -> bool {
+        !self.last_saves.is_empty()
+    }
+
     /// The room is gone, and nothing that is said of its drafts counts any more.
     pub(super) fn no_answer_from(&mut self, room_id: &str) {
         self.last_saves.retain(|(room, _), _| room != room_id);
@@ -349,6 +354,7 @@ impl OfflineDrafts {
         let Some(owner) = owner.filter(|s| !s.is_empty()) else {
             return;
         };
+        self.last_saves.remove(&scope);
         let bucket = self.by_owner.entry(owner.to_owned()).or_default();
         bucket.resend_only.remove(&scope);
         bucket.dirty.entry(scope).or_insert(draft);
@@ -520,8 +526,10 @@ impl OfflineDrafts {
     }
 
     /// The store of `owner` is gone with its session: what was thought to be in it is to be
-    /// kept like what never got there, and there is nothing left in it to delete.
+    /// kept like what never got there, and there is nothing left in it to delete. Nor does it
+    /// count what its worker still says of it.
     fn store_is_gone(&mut self, owner: &str) {
+        self.last_saves.clear();
         if let Some(bucket) = self.by_owner.get_mut(owner) {
             for (scope, draft) in std::mem::take(&mut bucket.resend_only) {
                 bucket.dirty.entry(scope).or_insert(draft);

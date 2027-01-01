@@ -4,7 +4,7 @@ use super::IDLE;
 use crate::action::{Action, Pane};
 use crate::app::attach::Scope;
 use crate::app::drafts::tests::{
-    connected, forgotten, key, listed, queued, refused, saves, stored, type_text,
+    all_taken, connected, forgotten, key, listed, queued, refused, saves, stored, type_text,
 };
 use crate::app::{App, ComposeMode};
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
@@ -229,18 +229,22 @@ fn a_draft_that_is_refused_once_its_room_was_replaced_is_not_lost() {
 
 /// The browser's page loads again by itself only where its new start finds all that is
 /// written: what was typed since the last save, a draft the store refused (also one of a
-/// room left meanwhile), what an edit changed and the path of an `/upload` hold it back.
+/// room left meanwhile) or has not answered yet, what an edit changed and the path of an
+/// `/upload` hold it back.
 #[test]
 fn what_is_written_counts_as_stored_only_once_the_store_has_all_of_it() {
-    let (mut app, _commands) = connected();
+    let (mut app, mut commands) = connected();
     assert!(app.drafts_stored(), "nothing written");
     type_text(&mut app, "abc");
     assert!(!app.drafts_stored(), "typed, not saved yet");
     app.save_idle_draft(Duration::ZERO);
+    assert!(!app.drafts_stored(), "on its way to the store");
+    all_taken(&mut app, &mut commands);
     assert!(app.drafts_stored());
     refused(&mut app, "!a");
     assert!(!app.drafts_stored(), "refused");
     app.save_idle_draft(Duration::ZERO);
+    all_taken(&mut app, &mut commands);
     assert!(app.drafts_stored(), "written again");
 
     app.perform(Action::OpenRoom(1));
@@ -248,6 +252,11 @@ fn what_is_written_counts_as_stored_only_once_the_store_has_all_of_it() {
     refused(&mut app, "!a");
     assert!(!app.drafts_stored(), "refused for the room left");
     app.save_idle_draft(Duration::ZERO);
+    assert!(
+        !app.drafts_stored(),
+        "on its way, of a room that is not open"
+    );
+    all_taken(&mut app, &mut commands);
     assert!(app.drafts_stored());
 
     let (mut app, _commands) = connected();
@@ -267,7 +276,7 @@ fn what_is_written_counts_as_stored_only_once_the_store_has_all_of_it() {
 /// also one of a room that was left, or one that was deleted since the connection stopped.
 #[test]
 fn a_draft_kept_until_there_is_a_connection_does_not_count_as_stored() {
-    let (mut app, _commands) = connected();
+    let (mut app, mut commands) = connected();
     app.user_id = Some("@me:x".to_owned());
     app.on_matrix(MatrixEvent::SessionRestarting);
     assert!(app.drafts_stored(), "nothing written");
@@ -278,6 +287,8 @@ fn a_draft_kept_until_there_is_a_connection_does_not_count_as_stored() {
     app.on_matrix(MatrixEvent::LoggedIn {
         user_id: "@me:x".to_owned(),
     });
+    assert!(!app.drafts_stored(), "it is on its way to the store");
+    all_taken(&mut app, &mut commands);
     assert!(app.drafts_stored(), "the store has it now");
 
     // Stored long before the connection stopped, and deleted after that.
@@ -303,9 +314,10 @@ fn a_draft_kept_until_there_is_a_connection_does_not_count_as_stored() {
 /// draft that is kept aside.
 #[test]
 fn words_a_saved_draft_has_too_do_not_make_an_edit_or_a_command_stored() {
-    let (mut app, _commands) = connected();
+    let (mut app, mut commands) = connected();
     type_text(&mut app, "hello world, see /upload photo and /me waves");
     app.save_idle_draft(Duration::ZERO);
+    all_taken(&mut app, &mut commands);
     assert!(app.drafts_stored());
     // The draft waits while the edit is open, and stays the stored one.
     app.timeline.selected = Some(1);
@@ -337,9 +349,10 @@ fn words_a_saved_draft_has_too_do_not_make_an_edit_or_a_command_stored() {
     }
 
     // A command with no draft beside it is stored as it is.
-    let (mut app, _commands) = connected();
+    let (mut app, mut commands) = connected();
     type_text(&mut app, "/me waves");
     app.save_idle_draft(Duration::ZERO);
+    all_taken(&mut app, &mut commands);
     assert!(app.drafts_stored());
 }
 

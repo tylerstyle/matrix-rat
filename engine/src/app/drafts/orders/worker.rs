@@ -117,8 +117,8 @@ impl World {
 
     fn save(&mut self, scope: Scope, text: String, below: bool, save: u64) {
         let (room_id, thread) = scope.clone();
-        // (Where the file has none of it the answer changes nothing, and is left out: each number
-        // is the order it was.)
+        // (Where the file has none of it the answer is heard at once: each number is the order it
+        // was.)
         let waits = self.app.offline_drafts.file_waits.contains_key(&scope);
         let known = self.known.contains(&room_id.as_str());
         if known {
@@ -159,12 +159,16 @@ impl World {
                 thread,
                 save,
             });
-        } else if waits {
-            self.events.push_back(MatrixEvent::DraftSaved {
+        } else {
+            let saved = MatrixEvent::DraftSaved {
                 room_id,
                 thread,
                 save,
-            });
+            };
+            match waits {
+                true => self.events.push_back(saved),
+                false => self.app.on_matrix(saved),
+            }
         }
     }
 
