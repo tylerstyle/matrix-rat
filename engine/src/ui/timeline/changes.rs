@@ -54,6 +54,21 @@ fn a_change_that_waits_says_so() {
     // Two of them are too much for one row.
     assert!(screen.contains("◌ edit waiting"), "{screen}");
     assert!(screen.contains("◌ reaction waiting"), "{screen}");
+
+    let waits = ChangesWaiting {
+        vote: true,
+        ..ChangesWaiting::default()
+    };
+    let screen = shown(Message {
+        body: "Where?".into(),
+        poll: Some(PollInfo {
+            question: "Where?".into(),
+            ..PollInfo::default()
+        }),
+        waits,
+        ..Message::default()
+    });
+    assert!(screen.contains("◌ vote waiting"), "{screen}");
 }
 
 /// A reaction that was refused has its ✕ in the chip, and the reason in words.

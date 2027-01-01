@@ -311,10 +311,10 @@ with it, what you send after it in that room waits.**
 `Del` on a file that is still on its way cancels it, also while matrix-rat reads it or prepares a picture. In the
 moment in which it is handed over for sending you are told to press it again.
 
-An edit, a deletion, a reaction or a vote can fail in the same way, also on somebody else's message. While an edit,
-a deletion or a reaction waits, for the connection or behind something with a `✕`, it says so (`◌ deletion
-waiting`): you see it already, the others do not. The `✕` may be in another conversation of the room, a thread, say:
-they share one line.
+An edit, a deletion, a reaction or a vote can fail in the same way, also on somebody else's message. While one of
+them waits, for the connection or behind something with a `✕`, it says so (`◌ deletion waiting`): you see it
+already, the others do not. The `✕` may be in another conversation of the room, a thread, say: they share one
+line.
 
 If your session ends for good while messages wait, because you signed it out from another device, say, they
 are not sent. After the next login with the same account, each text is a draft in its room or thread again.

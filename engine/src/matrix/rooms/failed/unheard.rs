@@ -209,10 +209,7 @@ impl Stage {
     async fn is_shown_anew(&mut self, what: What) -> Message {
         let thread = matches!(what, What::InTheThread).then_some(BOBS);
         let event = said(ROOM, "$later:localhost", "@bob:localhost", "later", thread);
-        let room = json!({ "timeline": { "events": [event] } });
-        self.syncs.lock().unwrap().push_back(room);
-        let settings = matrix_sdk::config::SyncSettings::default();
-        self.client.sync_once(settings).await.unwrap();
+        self.brings(event).await;
         let is_there = |messages: &[Message]| messages.iter().any(|it| it.body == "later");
         let messages = self.until_in(what.timeline(), is_there).await;
         what.of(&messages).expect("it is there").clone()
@@ -260,7 +257,7 @@ impl Stage {
         queue.iter().map(|one| one.is_wedged()).collect()
     }
 
-    async fn until_the_queue_is(&self, wanted: &[bool]) {
+    pub(super) async fn until_the_queue_is(&self, wanted: &[bool]) {
         let is_so = async {
             while self.queue().await != wanted {
                 tokio::time::sleep(Duration::from_millis(10)).await;

@@ -732,6 +732,7 @@ struct RoomForwardHooks {
     reason: ReasonHere,
     refused: RefusedHere,
     deletions: super::refused::Deletions,
+    votes: super::votes::Votes,
     found: to_send::Found,
     read_threads: threads::ReadThreads,
     asked: HashSet<OwnedEventId>,
@@ -902,6 +903,7 @@ impl RoomForwardHooks {
             self.reason.now().is_some(),
             &refused,
             &mut self.deletions,
+            &mut self.votes,
         )
         .await;
         self.ended_polls.mark(&mut messages);
@@ -1143,6 +1145,7 @@ pub(super) async fn forward(
         reason,
         refused,
         deletions: super::refused::Deletions::default(),
+        votes: super::votes::Votes::default(),
         found: to_send::Found::default(),
         read_threads: threads::ReadThreads::default(),
         asked: HashSet::new(),

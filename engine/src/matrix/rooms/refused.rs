@@ -253,6 +253,7 @@ mod tests {
             edit: true,
             deletion: true,
             reaction: true,
+            vote: false,
         };
         let kinds = [Kind::Edit, Kind::Deletion, Kind::Reaction("yes".to_owned())];
         for (n, kind) in kinds.into_iter().enumerate() {

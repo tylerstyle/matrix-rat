@@ -33,6 +33,7 @@ mod on_a_server;
 mod told;
 mod tried_again;
 mod unheard;
+mod votes;
 
 const ROOM: &str = "!failed:localhost";
 /// A message of ours, and one of bob's, on the server from the start.
@@ -84,6 +85,12 @@ impl Refused {
     }
 }
 
+/// What an open room listens to, kept for as long as it is open.
+type Watches = (
+    tokio::sync::watch::Sender<super::IgnoredSet>,
+    tokio::sync::watch::Sender<u64>,
+);
+
 /// The room on the stand-in server, open, with what it takes to change it.
 struct Stage {
     server: fake::Server,
@@ -94,10 +101,7 @@ struct Stage {
     shown: BTreeMap<u64, Vec<Message>>,
     left: LeftRooms,
     keeper: Keeper,
-    _watches: (
-        tokio::sync::watch::Sender<super::IgnoredSet>,
-        tokio::sync::watch::Sender<u64>,
-    ),
+    _watches: Watches,
     /// The status what is refused gets; 0 while nothing is.
     status: Arc<AtomicU16>,
     /// Each lets the server answer one message that says [`HELD_BACK`].
@@ -125,6 +129,7 @@ impl Stage {
         let held_back = permits.clone();
         let syncs: Arc<Mutex<VecDeque<serde_json::Value>>> = Arc::default();
         let brings = syncs.clone();
+        let brought = AtomicU64::new(2);
         let server = fake::Server::answering(
             json!({ "join": { ROOM: joined } }),
             Box::new(move |request| {
@@ -132,7 +137,10 @@ impl Stage {
                 if path.ends_with("/sync")
                     && let Some(room) = brings.lock().unwrap().pop_front()
                 {
-                    let sync = json!({ "next_batch": "s2", "rooms": { "join": { ROOM: room } } });
+                    // (One with a position that the client has seen is not read.)
+                    let position = format!("s{}", brought.fetch_add(1, Ordering::SeqCst));
+                    let rooms = json!({ "join": { ROOM: room } });
+                    let sync = json!({ "next_batch": position, "rooms": rooms });
                     return Some(fake::Reply::Json(sync.to_string()));
                 }
                 // The room is not encrypted: sending asks before it sends.
@@ -193,25 +201,7 @@ impl Stage {
         .await;
         let client = fake_client_with_cache(&server.url).await;
         let left = LeftRooms::default();
-        let (timelines, mut events, watches) = live_timelines_of(client.clone(), &left);
-        let people = People {
-            client: client.clone(),
-            devices: Default::default(),
-            door: Default::default(),
-        };
-        let events_too = timelines.events.clone();
-        let keeper = Keeper::with_patience(people, patience, PAUSES, events_too).await;
-        let mut timelines = timelines.with_outbox(keeper.outbox());
-        timelines
-            .handle(MatrixCmd::OpenRoom {
-                room_id: ROOM.to_owned(),
-                generation: 1,
-            })
-            .await;
-        timeline_where(&mut events, ROOM, 1, |messages| {
-            message_of(messages, MINE).is_some() && message_of(messages, BOBS).is_some()
-        })
-        .await;
+        let (timelines, events, keeper, watches) = worker_for(&client, &left, patience).await;
         Self {
             server,
             client,
@@ -225,6 +215,44 @@ impl Stage {
             permits,
             syncs,
         }
+    }
+
+    /// The worker ends, and another one begins with what the store has.
+    async fn starts_anew(self, patience: Duration) -> Self {
+        let Self {
+            server,
+            client,
+            timelines,
+            left,
+            keeper,
+            status,
+            permits,
+            syncs,
+            ..
+        } = self;
+        drop((timelines, keeper));
+        let (timelines, events, keeper, watches) = worker_for(&client, &left, patience).await;
+        Self {
+            server,
+            client,
+            timelines,
+            events,
+            shown: BTreeMap::new(),
+            left,
+            keeper,
+            _watches: watches,
+            status,
+            permits,
+            syncs,
+        }
+    }
+
+    /// The next sync has `event` in the room.
+    async fn brings(&self, event: serde_json::Value) {
+        let room = json!({ "timeline": { "events": [event] } });
+        self.syncs.lock().unwrap().push_back(room);
+        let settings = matrix_sdk::config::SyncSettings::default();
+        self.client.sync_once(settings).await.unwrap();
     }
 
     /// The server takes everything from now on.
@@ -371,6 +399,39 @@ impl Stage {
         let sent = tokio::time::timeout(Duration::from_secs(15), sent);
         sent.await.expect("it is sent");
     }
+}
+
+/// A worker for the session of `client`, with the room open.
+async fn worker_for(
+    client: &matrix_sdk::Client,
+    left: &LeftRooms,
+    patience: Duration,
+) -> (
+    super::Timelines,
+    crate::matrix::MatrixEventRx,
+    Keeper,
+    Watches,
+) {
+    let (timelines, mut events, watches) = live_timelines_of(client.clone(), left);
+    let people = People {
+        client: client.clone(),
+        devices: Default::default(),
+        door: Default::default(),
+    };
+    let events_too = timelines.events.clone();
+    let keeper = Keeper::with_patience(people, patience, PAUSES, events_too).await;
+    let mut timelines = timelines.with_outbox(keeper.outbox());
+    timelines
+        .handle(MatrixCmd::OpenRoom {
+            room_id: ROOM.to_owned(),
+            generation: 1,
+        })
+        .await;
+    timeline_where(&mut events, ROOM, 1, |messages| {
+        message_of(messages, MINE).is_some() && message_of(messages, BOBS).is_some()
+    })
+    .await;
+    (timelines, events, keeper, watches)
 }
 
 fn text_of(text: &str) -> Outgoing {

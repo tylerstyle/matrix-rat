@@ -50,6 +50,7 @@ mod sending;
 pub(super) mod to_send;
 mod to_show;
 mod unread;
+mod votes;
 
 use forward_changes::{ForwardCtl, forward};
 #[cfg(not(target_family = "wasm"))]

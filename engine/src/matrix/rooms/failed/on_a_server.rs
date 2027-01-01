@@ -14,6 +14,8 @@ use crate::matrix::testing::spawn_that_asks_for_older;
 use crate::matrix::{MatrixEventRx, MatrixHandle};
 use crate::paths::Paths;
 
+mod votes;
+
 fn homeserver() -> String {
     let named = std::env::var("MATRIX_RAT_TEST_HOMESERVER");
     named.unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned())
@@ -151,13 +153,7 @@ impl Alice {
         let name = format!("matrix-rat-{tag}-{}", std::process::id());
         let root = std::env::temp_dir().join(name);
         let _ = std::fs::remove_dir_all(&root);
-        let paths = Paths {
-            config_dir: root.join("config"),
-            data_dir: root.join("data"),
-            log_dir: root.join("log"),
-            runtime_dir: root.join("run"),
-            profile: "it".into(),
-        };
+        let paths = paths_in(&root);
         paths.create_dirs().unwrap();
         let (handle, events) = spawn_that_asks_for_older(paths);
         handle.send(MatrixCmd::LoginPassword {
@@ -258,6 +254,16 @@ impl Alice {
         let ends = async { while self.events.recv().await.is_some() {} };
         in_time("the worker ends", ends).await;
         let _ = std::fs::remove_dir_all(self.root);
+    }
+}
+
+fn paths_in(root: &std::path::Path) -> Paths {
+    Paths {
+        config_dir: root.join("config"),
+        data_dir: root.join("data"),
+        log_dir: root.join("log"),
+        runtime_dir: root.join("run"),
+        profile: "it".into(),
     }
 }
 

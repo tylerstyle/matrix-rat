@@ -13,12 +13,12 @@ use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::timeline::TimelineItem;
 use tokio::sync::watch;
 
-use super::{as_written, refused};
+use super::{as_written, refused, votes};
 use crate::matrix::held_up::Refused;
 use crate::matrix::safety::IgnoredSet;
 
 /// `queue_waits`: the user is told that nothing goes out of the room's send queue now.
-/// `refused`: what in it the server refused.
+/// `refused`: what in it the server refused. `votes`: ours that wait in it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_messages(
     room: &Room,
@@ -35,6 +35,7 @@ pub(super) async fn prepare_messages(
     queue_waits: bool,
     refused: &[Refused],
     deletions: &mut refused::Deletions,
+    votes: &mut votes::Votes,
 ) -> Vec<crate::model::Message> {
     // The set is taken out of the channel first: holding the borrow over a conversion of
     // the whole room would hold the channel's lock, and a change of the list would wait.
@@ -43,7 +44,10 @@ pub(super) async fn prepare_messages(
     crate::matrix::bridge::clear_known_bridge_shields(room, &mut messages, items, bridge, bridges)
         .await;
     refused::mark(&mut messages, refused, deletions, own, &ignored);
-    mark_held(&mut messages, queue_waits, deletions);
+    let waits = mark_held(&mut messages, queue_waits, deletions);
+    votes
+        .mark(&room.client(), room.room_id(), &mut messages, waits)
+        .await;
     let own_name = crate::matrix::people::room_own_display_name(room, own_room_names).await;
     crate::matrix::convert::apply_own_display_name(&mut messages, own_name.as_deref());
     readers
@@ -67,12 +71,15 @@ pub(super) async fn prepare_messages(
 /// depends on other items, and a message `Reuse` hands back unchanged must still follow them.
 ///
 /// The same goes for our changes to messages. One that is only on its way is not said to wait, unless it
-/// is one of the `deletions` that were refused.
+/// is one of the `deletions` that were refused. (Of a vote the timeline does not say that it is on its way:
+/// see [`votes`].)
+///
+/// Says whether nothing goes out now.
 pub(super) fn mark_held(
     messages: &mut [crate::model::Message],
     queue_waits: bool,
     deletions: &refused::Deletions,
-) {
+) -> bool {
     let waits = queue_waits || messages.iter().any(crate::model::Message::failed_any);
     for message in messages {
         message.held = waits && message.own && message.state == crate::model::SendState::Sending;
@@ -83,4 +90,5 @@ pub(super) fn mark_held(
             };
         }
     }
+    waits
 }

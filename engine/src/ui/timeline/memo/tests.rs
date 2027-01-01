@@ -950,6 +950,7 @@ fn change(world: &mut World, dice: &mut Dice, made: &mut usize) -> String {
             message.waits.edit = dice.below(2) == 0;
             message.waits.deletion = dice.below(2) == 0;
             message.waits.reaction = dice.below(2) == 0;
+            message.waits.vote = dice.below(2) == 0;
         }
         42 => {
             if let Some(poll) = &mut message.poll {
