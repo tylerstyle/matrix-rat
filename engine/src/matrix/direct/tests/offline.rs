@@ -13,7 +13,7 @@ use crate::input::KeyCode;
 use crate::matrix::spaces::fake;
 use crate::matrix::{
     Attempt, DirectSend, MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary,
-    SyncStatus,
+    SyncStatus, SyncTrouble,
 };
 use crate::model::Message;
 
@@ -145,6 +145,61 @@ fn forward_while_offline_refuses_immediately() {
         app.modal.is_some(),
         "forward picker refused while sync was NoAnswer"
     );
+}
+
+/// The sync failed; `answered`: with an error of the server's.
+fn sync_failed(app: &mut App, answered: bool) {
+    app.on_matrix(MatrixEvent::SyncTrouble(SyncTrouble {
+        why: "HTTP 500".to_owned(),
+        at: "07:20".to_owned(),
+        in_a_row: 3,
+        reload: false,
+        answered,
+    }));
+}
+
+/// A server whose sync fails with an error is there, and the bar says offline all the same. Until the
+/// network goes, or the sync fails for want of an answer.
+#[test]
+fn a_server_that_answers_the_sync_with_an_error_is_asked_all_the_same() {
+    let (mut app, mut commands) = app_at_a_message();
+    let opens = |app: &mut App| {
+        app.perform(Action::ForwardMessage);
+        app.modal.take().is_some()
+    };
+    app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+    sync_failed(&mut app, true);
+    app.perform(Action::ForwardMessage);
+    type_text(&mut app, "Target");
+    app.on_event(key_press(KeyCode::Enter));
+    let forwarded = std::iter::from_fn(|| commands.try_recv().ok())
+        .any(|command| matches!(command, MatrixCmd::Forward { .. }));
+    assert!(forwarded, "{:?}", app.toast);
+
+    app.on_matrix(MatrixEvent::Sync(SyncStatus::Stopped));
+    assert!(!opens(&mut app), "the sync has stopped");
+    app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+    assert!(opens(&mut app));
+    app.network_gone();
+    assert!(!opens(&mut app), "the network is gone");
+    sync_failed(&mut app, true);
+    assert!(opens(&mut app));
+    sync_failed(&mut app, false);
+    assert!(!opens(&mut app), "the server did not answer");
+}
+
+/// Such a server sends no rooms either: nobody waits for them without an end.
+#[test]
+fn an_account_without_rooms_does_not_wait_for_a_server_whose_sync_fails() {
+    let (handle, _commands) = MatrixHandle::for_test();
+    let mut app = App::new(&Config::default(), PathBuf::new(), Some(handle));
+    app.on_matrix(MatrixEvent::LoggedIn {
+        user_id: fake::ME.to_owned(),
+    });
+    assert!(app.initial_sync_pending());
+    app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+    sync_failed(&mut app, true);
+    assert!(!app.initial_sync_pending());
 }
 
 /// The same for the end of a poll, which has no second step.

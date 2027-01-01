@@ -32,7 +32,7 @@ fn draw_frame(app: &mut App) {
     terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
 }
 
-fn trigger_forward(app: &mut App) {
+pub(super) fn trigger_forward(app: &mut App) {
     app.perform(Action::SelectOlder);
     app.perform(Action::ForwardMessage);
     assert!(
@@ -53,7 +53,7 @@ fn trigger_forward(app: &mut App) {
     );
 }
 
-fn trigger_end_poll(app: &mut App) {
+pub(super) fn trigger_end_poll(app: &mut App) {
     app.perform(Action::SelectOlder);
     app.perform(Action::ContextMenu);
     for _ in 0..20 {
@@ -75,7 +75,7 @@ fn trigger_end_poll(app: &mut App) {
     app.on_event(key_release(KeyCode::Enter));
 }
 
-async fn open_src_for_forward(stage: &Stage) -> (App, MatrixEventRx) {
+pub(super) async fn open_src_for_forward(stage: &Stage) -> (App, MatrixEventRx) {
     let (mut app, mut events) = stage.log_in_app().await;
     open_room_in_app(&mut app, SRC);
     pump_until(
@@ -95,7 +95,7 @@ async fn open_src_for_forward(stage: &Stage) -> (App, MatrixEventRx) {
     (app, events)
 }
 
-async fn open_room_for_poll(stage: &Stage) -> (App, MatrixEventRx) {
+pub(super) async fn open_room_for_poll(stage: &Stage) -> (App, MatrixEventRx) {
     let (mut app, mut events) = stage.log_in_app().await;
     open_room_in_app(&mut app, ROOM);
     pump_until(

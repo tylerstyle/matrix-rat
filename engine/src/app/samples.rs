@@ -362,6 +362,7 @@ samples! {
         at: text("12:00"),
         in_a_row: 3,
         reload: true,
+        answered: true,
     })];
     CaughtUp => |_| vec![MatrixEvent::CaughtUp];
     // Of a room that is not listed yet: until it is, nothing is said of it.

@@ -245,12 +245,21 @@ impl App {
             && !self.is_logged_out()
             && (self.user_id.is_some() || self.matrix.is_some())
             && !self.caught_up
-            && !self.connection_lost()
+            && !self.sync_is_down()
     }
 
     /// Whether the app knows that nothing reaches the server now. (Where a request only waits for
-    /// its answer it does not.)
+    /// its answer it does not.) A server that answers the sync with an error is there: whatever else
+    /// it is asked is tried, and has its own reason if nothing comes of it.
     pub(crate) fn connection_lost(&self) -> bool {
+        let trouble = self.sync_trouble.as_ref();
+        let there = matches!(self.sync, Some(SyncStatus::Offline))
+            && trouble.is_some_and(|trouble| trouble.answered);
+        self.sync_is_down() && !there
+    }
+
+    /// Whether nothing comes by the sync, for whatever reason.
+    fn sync_is_down(&self) -> bool {
         matches!(
             self.sync,
             Some(SyncStatus::Offline | SyncStatus::Error(_) | SyncStatus::Stopped)
@@ -265,8 +274,12 @@ impl App {
         }
     }
 
-    /// The browser has lost its network: the bar says so at once.
+    /// The browser has lost its network: the bar says so at once. What the server answered before
+    /// that says nothing of it any more.
     pub fn network_gone(&mut self) {
+        if let Some(trouble) = &mut self.sync_trouble {
+            trouble.answered = false;
+        }
         if !self.logged_out {
             self.send_matrix(MatrixCmd::NetworkGone);
         }

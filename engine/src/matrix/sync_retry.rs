@@ -256,13 +256,18 @@ impl Retry {
 
     /// What the error of a sync that failed says of the server (`sync_state::sync_heard`), for
     /// those who ask [`Self::reach`]. Where it says nothing, what was known still holds.
-    pub(super) fn heard(&self, heard: Heard) {
+    /// Whether it says that the server is there.
+    pub(super) fn heard(&self, heard: Heard) -> bool {
         match heard {
             Heard::Nobody => self.reach.set_lost(true),
             // (What came right before the network went says nothing of it now.)
-            Heard::Answered if self.gone.is_none() => self.reach.set_lost(false),
+            Heard::Answered if self.gone.is_none() => {
+                self.reach.set_lost(false);
+                return true;
+            }
             Heard::Answered | Heard::Unknown => {}
         }
+        false
     }
 
     /// The sync failed at `now` for `why`.
@@ -705,8 +710,9 @@ mod tests {
         let mut retry = Retry::default();
         let reach = retry.reach();
         let fails = |retry: &mut Retry, why: Why, now| {
-            retry.heard(why.heard());
+            let there = retry.heard(why.heard());
             retry.failed(why, now);
+            there
         };
         assert!(!reach.is_lost(), "nothing was tried yet");
         fails(&mut retry, NO_ANSWER, t0);
@@ -728,8 +734,9 @@ mod tests {
             (STORE, true),
         ] {
             fails(&mut retry, NO_ANSWER, t0 + ms(200));
-            fails(&mut retry, why, t0 + ms(300));
+            let there = fails(&mut retry, why, t0 + ms(300));
             assert_eq!(reach.is_lost(), lost, "{why}");
+            assert_eq!(there, !lost, "{why}");
             // Nor does any of them say that nobody is there.
             retry.answered(t0 + ms(400));
             fails(&mut retry, why, t0 + ms(500));
@@ -743,7 +750,7 @@ mod tests {
         retry.network_gone(t0 + ms(20_000));
         assert!(reach.is_lost());
         retry.answered(t0 + ms(20_100));
-        fails(&mut retry, SERVER, t0 + ms(20_200));
+        assert!(!fails(&mut retry, SERVER, t0 + ms(20_200)));
         assert!(reach.is_lost());
         retry.stalled(t0 + ms(21_000));
         assert!(reach.is_lost(), "there is still no network");
