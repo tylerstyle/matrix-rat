@@ -11,14 +11,14 @@ use crate::app::{App, ComposeMode};
 use crate::matrix::holds;
 
 impl App {
-    /// Whether `user_id` is still who is logged in. The drafts file is read for an account, and by
-    /// the time it answers the session may be over: nothing of it is for the next one then.
-    pub(in crate::app) fn is_account(&self, user_id: &str) -> bool {
+    /// Whether `user_id` is who is logged in.
+    pub fn is_account(&self, user_id: &str) -> bool {
         self.user_id.as_deref() == Some(user_id)
     }
 
     /// Merges the drafts of `pending-drafts.json` for `user_id`, each where the draft of its
-    /// conversation is ([`Self::merge_file_draft`]), and hands them to the live worker.
+    /// conversation is ([`Self::merge_file_draft`]), and hands them to the live worker, with what
+    /// was kept here without one: each conversation's goes there once.
     /// Checks liveness and matching user before merging, and refuses to merge a file twice in
     /// one run. True if it was merged. Each stays in the file until the store has said that
     /// it holds it ([`Self::take_pending_drafts_left`]).
@@ -32,14 +32,9 @@ impl App {
             return false;
         }
         if !self.worker_live() || !self.is_account(user_id) {
-            // Re-queue for when this account's worker becomes live again. What was read is
-            // kept: a quit before then writes it back with this run's edits instead of over
+            // What was read is kept: a quit writes it back with this run's edits instead of over
             // it.
             if self.is_account(user_id) {
-                #[cfg(not(target_family = "wasm"))]
-                {
-                    self.pending_drafts_load_user = Some(user_id.to_owned());
-                }
                 self.offline_drafts.unmerged_file = Some((user_id.to_owned(), drafts));
             }
             return false;
@@ -47,8 +42,9 @@ impl App {
         self.offline_drafts.unmerged_file = None;
         self.offline_drafts.file_waits.clear();
         self.offline_drafts.applied_file_owner = Some(user_id.to_owned());
-        // What this run wrote without a worker goes to that first: the file's go above it.
-        self.flush_offline_drafts();
+        // The file's go above what this run wrote without a worker, and the store gets the two as
+        // one: of the first alone a later start could not tell that it is newer than the file.
+        self.show_offline_drafts(user_id);
         let in_file = drafts.len();
         // It speaks of a store that is gone: a run that is killed before the new one has these
         // must not leave it so to the next.
@@ -66,6 +62,7 @@ impl App {
                 self.merge_file_draft(user_id, scope, draft);
             }
         }
+        self.hand_over_offline_drafts(user_id);
         self.offline_drafts.no_file_due(user_id);
         let waits = self.offline_drafts.file_waits.len();
         self.offline_drafts.file_changed = waits == 0 || waits < in_file || outdated;
@@ -202,7 +199,7 @@ impl App {
 
     /// `user_id`, who has logged in, has no `pending-drafts.json`. (If another account has
     /// logged in since, its file is still to be read.)
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(test)]
     pub fn no_pending_drafts_file(&mut self, user_id: &str) {
         if self.offline_drafts.file_due.as_deref() == Some(user_id) {
             self.offline_drafts.clear_file_locked();
@@ -225,11 +222,6 @@ impl App {
         self.offline_drafts.file_is_written = true;
         let left = self.offline_drafts.file_waits.clone();
         Some(PendingDraftsFile::new(owner, left))
-    }
-
-    /// Clears a prior lock once `pending-drafts.json` is readable again.
-    pub fn clear_pending_drafts_file_locked(&mut self) {
-        self.offline_drafts.clear_file_locked();
     }
 }
 

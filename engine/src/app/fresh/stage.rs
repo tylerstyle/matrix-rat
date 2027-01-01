@@ -120,7 +120,6 @@ impl Stage {
         // (Where the user wants no notices, the pictures are asked for with the next tick.)
         app.send_avatar_requests();
         app.take_worker_restart_request();
-        app.take_pending_drafts_load_user();
         app.take_pending_drafts_remove_request();
         app.take_note_starts();
         app.take_wav_requests();

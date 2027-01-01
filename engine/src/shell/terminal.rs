@@ -79,7 +79,7 @@ pub use self::modes::{
 use self::{
     desktop::open_with,
     drafts_file::{
-        apply_loaded_pending_drafts, leave_pending_drafts_bounded, persist_pending_drafts_on_quit,
+        leave_pending_drafts_bounded, persist_pending_drafts_on_quit,
         remove_or_set_aside_pending_drafts_sync,
     },
     frame::write_frame_tail,
@@ -310,7 +310,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     let outcome = catching_panic(async {
         while !app.should_quit() {
             if !demo {
-                drafts_io.start_requested(&mut app);
+                drafts_io.start_requested(&mut app, worker.held.peek());
             }
             if !demo && app.take_worker_restart_request() && !worker.alive {
                 worker.budget.reset();
@@ -560,6 +560,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 apply_input_queue(&mut pending_input, &mut app);
                 continue;
             }
+            let may_hear = worker.may_hear(&app);
             tokio::select! {
                 batch = events.next_batch() => {
                     apply_input_batch(batch.events, &mut pending_input, &mut app);
@@ -572,7 +573,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 event = external_editor::next_matrix_event(
                     &mut worker.held,
                     worker.events.as_mut(),
-                ), if worker.alive => match event {
+                ), if may_hear => match event {
                     Some(event) => match drain_matrix_events(
                         event,
                         &mut worker.held,

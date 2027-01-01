@@ -209,7 +209,7 @@ impl World {
             } => {
                 self.confirmed.remove(&(room_id.clone(), thread.clone()));
             }
-            MatrixEvent::LoggedIn { .. } => self.session = true,
+            MatrixEvent::LoggedIn { .. } => return self.logs_in(event),
             MatrixEvent::TextQueued(send) => {
                 sent = self.out.remove(send).unwrap_or_default();
                 for word in &sent {
@@ -253,6 +253,7 @@ impl World {
     }
 
     pub(super) fn hear_next(&mut self) -> bool {
+        self.the_file_comes_first();
         let Some(event) = self.events.pop_front() else {
             return false;
         };
@@ -293,9 +294,6 @@ impl World {
         self.late_ones_come();
         if self.change.is_none() {
             self.change = self.app.take_pending_drafts_left();
-        }
-        if self.reading.is_none() && self.read.is_none() {
-            self.reading = self.app.take_pending_drafts_load_user();
         }
     }
 }

@@ -4,8 +4,8 @@
 
 use matrix_rat_engine::engine::crash::{self, CrashPart};
 use matrix_rat_engine::engine::{
-    BatchLimits, ColorScheme, MatrixEvent, NotificationPermission, PageColors, Platform,
-    ReloadLoses,
+    BatchLimits, ColorScheme, HeldEvents, MatrixEvent, NotificationPermission, PageColors,
+    Platform, ReloadLoses,
 };
 use std::time::Duration;
 
@@ -429,7 +429,7 @@ pub const MATRIX_BATCH: BatchLimits = BatchLimits {
     time: Duration::from_millis(5),
     // The page lets go of what it holds of a chat before the app hears that its session ended
     // (`Shell::on_session_ended`), which is looked for at the head of what waits.
-    sessions_alone: true,
+    alone: HeldEvents::is_session_boundary,
 };
 
 /// Whether `event` ends the active session and requires tearing down session-owned DOM
@@ -650,7 +650,7 @@ impl OverlayHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use matrix_rat_engine::engine::{EventBatch, HeldEvents};
+    use matrix_rat_engine::engine::EventBatch;
 
     /// A page stopped by a worker that crashed or must start again still offers what was
     /// being written; a session that ended otherwise (a logout, a login needed) forgets

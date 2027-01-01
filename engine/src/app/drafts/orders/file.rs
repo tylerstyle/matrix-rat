@@ -1,5 +1,5 @@
-//! `pending-drafts.json`: it is read and written while everything else goes on, and a quit writes into it
-//! what no worker has.
+//! `pending-drafts.json`: it is read before the app hears of a login, and changed while everything else
+//! goes on, and a quit writes into it what no worker has.
 
 use std::collections::HashSet;
 
@@ -27,25 +27,35 @@ impl World {
         }
     }
 
-    pub(super) fn read_file(&mut self) {
-        if let Some(user) = self.reading.take() {
-            let load = self.load(&user);
-            self.read = Some((user, load));
+    /// The worker's next news is a login, and the app is to have the file before it hears of that:
+    /// it is read as soon as nothing changes it any more (`PendingDraftsIo::start_requested`).
+    pub(super) fn the_file_comes_first(&mut self) {
+        let next = self.events.front();
+        let user = next.and_then(|next| self.app.drafts_file_before(next));
+        if let Some(user) = user.map(str::to_owned) {
+            self.change_file();
+            self.change = self.app.take_pending_drafts_left();
+            self.change_file();
+            self.file_is_read_for(&user);
         }
     }
 
-    /// What was read arrives (`apply_loaded_pending_drafts`).
-    pub(super) fn file_is_read(&mut self) {
-        match self.read.take() {
-            Some((user, PendingDraftsLoad::Ready(drafts))) => {
-                self.file_comes(&drafts);
-                self.app.clear_pending_drafts_file_locked();
-                self.app.restore_and_flush_pending_drafts(&user, drafts);
-                self.drain();
-                self.file_is_beside_what_came_back();
-            }
-            Some((user, _)) => self.app.no_pending_drafts_file(&user),
-            None => {}
+    pub(super) fn file_is_read_for(&mut self, user: &str) {
+        let loaded = self.load(user);
+        self.app.drafts_file_was_read(user, Some(loaded));
+    }
+
+    /// The app hears of a login, and puts the drafts of the file where they belong.
+    pub(super) fn logs_in(&mut self, event: MatrixEvent) {
+        self.session = true;
+        let read = self.app.offline_drafts.unmerged_file.clone();
+        if let Some((_, drafts)) = &read {
+            self.file_comes(drafts);
+        }
+        self.told(event);
+        self.drain();
+        if read.is_some() {
+            self.file_is_beside_what_came_back();
         }
     }
 
@@ -212,14 +222,11 @@ impl World {
 
     /// The app is closed (`finish_drafts_and_worker_at_quit`), and started again.
     pub(super) fn quit(&mut self, calm: bool) {
-        if self.reading.is_some() && self.dice.one_in(2) {
-            self.read_file();
-        }
         if self.dice.one_in(2) {
-            self.file_is_read();
+            self.the_file_comes_first();
         }
         self.change_file();
-        // (Read while there was no worker: it is put where the drafts are now.)
+        // (Read for a login that the app does not hear of any more.)
         if let Some((_, drafts)) = self.app.offline_drafts.unmerged_file.clone() {
             self.file_comes(&drafts);
         }
@@ -287,7 +294,10 @@ impl World {
                 self.may_return.insert(word.clone());
             }
         }
-        self.the_file_is_behind();
+        // (A run that has not read it yet has put nothing into the store that it knows nothing of.)
+        if self.app.offline_drafts.is_file_applied_for(ME) {
+            self.the_file_is_behind();
+        }
         self.only_a_part_is_in_the_file();
         self.tell_all();
         self.begins_anew(false);
@@ -327,8 +337,6 @@ impl World {
         self.events.clear();
         self.out.clear();
         self.change = None;
-        self.reading = None;
-        self.read = None;
         self.in_view.clear();
         self.changed.clear();
         self.listed.clear();

@@ -829,7 +829,7 @@ fn a_drafts_file_that_is_left_alone_is_not_changed_for_the_account_before() {
     run.app.on_matrix(MatrixEvent::LoggedIn { user_id: bob });
     run.app.mark_pending_drafts_file_locked();
     assert!(run.app.take_pending_drafts_left().is_none());
-    run.app.clear_pending_drafts_file_locked();
+    run.app.offline_drafts.clear_file_locked();
     assert!(run.app.take_pending_drafts_at_close().is_none());
 }
 
@@ -1058,7 +1058,6 @@ fn what_one_account_is_told_says_nothing_of_the_drafts_file_of_another() {
 fn that_one_account_has_no_drafts_file_says_nothing_of_the_next() {
     const BOB: &str = "@bob:x";
     let mut run = Run::new(false);
-    assert_eq!(run.app.take_pending_drafts_load_user().as_deref(), Some(ME));
     run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
     run.app.modal = None;
     run.app.on_matrix(MatrixEvent::DraftsCameBack {

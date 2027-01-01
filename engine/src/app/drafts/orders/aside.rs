@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow};
 use futures::FutureExt as _;
 
 use super::{Dice, Fate, World, listing, words_of};
-use crate::app::drafts::{PendingDraftsLoad, Scope};
+use crate::app::drafts::Scope;
 use crate::matrix::waited::{CameBack, Found, Look, Note, Place, Stores, bring_back};
 use crate::matrix::{MatrixEvent, below_stored};
 
@@ -405,13 +405,9 @@ impl World {
             let stored = self.store.get(scope).cloned().unwrap_or_default();
             // The app has let go of it, or does as it hears that, which it does before this.
             let confirmed = self.confirmed.get(scope).map(|(text, _)| text);
-            let read = match &self.read {
-                Some((_, PendingDraftsLoad::Ready(drafts))) => &drafts[..],
-                _ => &[],
-            };
             let unmerged = &self.app.offline_drafts.unmerged_file;
             let files = self.file.iter().chain(&self.change);
-            let files = files.flat_map(|file| &file.drafts).chain(read);
+            let files = files.flat_map(|file| &file.drafts);
             let files = files.chain(unmerged.iter().flat_map(|(_, drafts)| drafts));
             let files = files.filter(|it| (&it.room_id, &it.thread) == (&scope.0, &scope.1));
             let files = files.map(|it| self.but_confirmed(scope, &it.text));

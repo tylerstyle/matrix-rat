@@ -583,10 +583,6 @@ pub struct App {
     /// True only after an explicit user logout (cleared on the next `LoggedIn`); unlike
     /// `logged_out`, this stays false across `NeedReauth`/`NeedLogin`/`Blocked`.
     explicit_logout: bool,
-    /// Account ID waiting for the terminal shell to load and flush `pending-drafts.json`
-    /// once `LoggedIn` arrives (so the file is never touched before `LoggedIn`).
-    #[cfg(not(target_family = "wasm"))]
-    pending_drafts_load_user: Option<String>,
     /// Set on explicit logout so the terminal shell removes `pending-drafts.json` and any
     /// set-aside or half-written siblings immediately, and the browser's what a page left.
     pending_drafts_remove_requested: bool,

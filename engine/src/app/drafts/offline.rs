@@ -117,7 +117,11 @@ pub struct OfflineDrafts {
     /// The shell has got what the file is to hold and has not asked again, so it may still be
     /// writing it.
     pub(super) file_is_written: bool,
-    /// The account whose file may still be read in this run: the one that logged in last.
+    /// The account for which the file was read, until the app hears that it is logged in
+    /// (`at_login.rs`).
+    pub(in crate::app) file_read_for: Option<String>,
+    /// The account whose file may still be read in this run: the one that logged in last, if it
+    /// could not be read before that.
     pub(super) file_due: Option<String>,
     /// By account, until its file is read: what the store this run began with held for the
     /// conversations the user was shown its draft of. (Also while another account is here: the
@@ -146,9 +150,9 @@ pub struct OfflineDrafts {
     /// True when the on-disk file belongs to a newer version, could not be read within
     /// the timeout, or could not be set aside; quitting will not overwrite it.
     pub(super) file_locked: bool,
-    /// The account's `pending-drafts.json` as read but not merged yet (the worker was
-    /// down when it came): a quit before the merge writes it back below this run's
-    /// edits instead of over it.
+    /// The account's `pending-drafts.json` as read but not merged yet: that is done as the app
+    /// hears of its login. A quit before that writes it back with this run's edits instead of
+    /// over it.
     pub(super) unmerged_file: Option<(String, Vec<PendingDraft>)>,
     /// By account, the message that was begun in the "New chat" window as the session ended.
     /// Its chat is not there, so it is no draft: the window opens again with it
@@ -179,6 +183,7 @@ impl std::fmt::Debug for OfflineDrafts {
             .field("last_saves", &self.last_saves.len())
             .field("file_changed", &self.file_changed)
             .field("file_is_written", &self.file_is_written)
+            .field("file_read_for", &self.file_read_for.is_some())
             .field("file_due", &self.file_due.is_some())
             .field("first_told", &first_told)
             .field("file_is_last", &self.file_is_last)
@@ -217,6 +222,7 @@ impl OfflineDrafts {
         self.note_heard = None;
         self.new_stores.clear();
         self.given = None;
+        self.file_read_for = None;
         self.file_due = None;
         self.first_told.clear();
         self.file_locked = false;
@@ -224,8 +230,7 @@ impl OfflineDrafts {
         self.kept_chats.clear();
     }
 
-    /// The file of `user_id` is going to be read.
-    #[cfg(not(target_family = "wasm"))]
+    /// The file of `user_id`, who logs in, was not read.
     pub(in crate::app) fn file_due_for(&mut self, user_id: &str) {
         self.file_due = Some(user_id.to_owned());
     }
@@ -389,6 +394,7 @@ impl OfflineDrafts {
         self.file_locked = true;
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(in crate::app) fn clear_file_locked(&mut self) {
         self.file_locked = false;
     }
@@ -883,41 +889,53 @@ impl App {
     /// worker's store, and what the drafts file still waits for. Leaves drafts belonging to a
     /// different account untouched.
     pub(in crate::app) fn flush_offline_drafts(&mut self) {
-        let Some(user_id) = self.user_id.clone() else {
+        let Some(user_id) = self.user_id.clone().filter(|_| self.worker_live()) else {
             return;
         };
-        if !self.worker_live() {
-            return;
-        }
-        // One that is in several was changed since: the last word is in `dirty`.
-        let mut drafts = match self.offline_drafts.is_file_applied_for(&user_id) {
-            true => self.offline_drafts.file_waits.clone(),
-            false => HashMap::new(),
-        };
-        if let Some(bucket) = self.offline_drafts.by_owner.get_mut(&user_id) {
-            drafts.extend(bucket.resend_only.drain());
-            drafts.extend(bucket.dirty.drain());
-        }
-        if drafts.is_empty() {
-            return;
-        }
-        if self.rooms.is_empty() {
+        if self.offline_drafts.is_file_applied_for(&user_id) {
             let bucket = self.offline_drafts.by_owner.entry(user_id.clone());
-            let pending = &mut bucket.or_default().pending_restore;
-            for (scope, draft) in &drafts {
-                pending
-                    .entry(scope.clone())
-                    .or_insert_with(|| draft.text.clone());
+            let bucket = bucket.or_default();
+            for (scope, draft) in &self.offline_drafts.file_waits {
+                // (What is kept of it by now is newer.)
+                if !bucket.dirty.contains_key(scope) {
+                    let kept = bucket.resend_only.entry(scope.clone());
+                    kept.or_insert_with(|| draft.clone());
+                }
             }
         }
-        for (scope, draft) in drafts {
+        self.show_offline_drafts(&user_id);
+        self.hand_over_offline_drafts(&user_id);
+    }
+
+    /// The offline drafts of `user_id`, who has logged in, go into the conversations, once those
+    /// are listed.
+    pub(super) fn show_offline_drafts(&mut self, user_id: &str) {
+        let Some(bucket) = self.offline_drafts.by_owner.get_mut(user_id) else {
+            return;
+        };
+        for (scope, draft) in bucket.dirty.iter().chain(&bucket.resend_only) {
             if !draft.below_stored {
                 // Newer than what the store holds, which the worker may tell yet.
                 self.drafts.told.insert(scope.clone());
             }
+            if self.rooms.is_empty() {
+                let pending = bucket.pending_restore.entry(scope.clone());
+                pending.or_insert_with(|| draft.text.clone());
+            }
+        }
+    }
+
+    /// Hands the live worker of `user_id` those of them that it does not have by now.
+    pub(super) fn hand_over_offline_drafts(&mut self, user_id: &str) {
+        let Some(bucket) = self.offline_drafts.by_owner.get_mut(user_id) else {
+            return;
+        };
+        let mut drafts = std::mem::take(&mut bucket.resend_only);
+        drafts.extend(std::mem::take(&mut bucket.dirty));
+        for (scope, draft) in drafts {
             self.hand_to_store(scope, draft.text);
         }
-        self.offline_drafts.prune_owner(&user_id);
+        self.offline_drafts.prune_owner(user_id);
     }
 
     #[cfg(test)]
@@ -986,6 +1004,7 @@ crate::app::fresh::fields!(OfflineDrafts {
     active_owner,
     by_owner,
     applied_file_owner,
+    file_read_for,
     file_waits,
     saves,
     last_saves,

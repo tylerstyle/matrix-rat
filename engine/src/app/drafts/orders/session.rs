@@ -267,6 +267,7 @@ impl World {
             let gone = words.filter(|word| self.words[*word].1 != Fate::Written);
             self.may_return.extend(gone.map(str::to_owned));
         }
+        self.file_is_read_for(BOB);
         self.told(MatrixEvent::LoggedIn {
             user_id: BOB.to_owned(),
         });

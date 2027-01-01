@@ -30,12 +30,12 @@ use crate::matrix::{
 use crate::model::{ItemRef, Message};
 
 pub(super) const ME: &str = "@alice:x";
-const OLD: &str = "the old draft";
+pub(super) const OLD: &str = "the old draft";
 
 /// The worker's store, as far as drafts go.
 #[derive(Default)]
-struct Store {
-    held: HashMap<Scope, String>,
+pub(super) struct Store {
+    pub(super) held: HashMap<Scope, String>,
     /// What it held for a conversation before anything was written there in this session.
     first: HashMap<Scope, String>,
     /// It takes nothing (a full disk).
@@ -64,16 +64,16 @@ impl Store {
 }
 
 /// The app and its worker.
-struct Run {
-    app: App,
-    commands: UnboundedReceiver<MatrixCmd>,
+pub(super) struct Run {
+    pub(super) app: App,
+    pub(super) commands: UnboundedReceiver<MatrixCmd>,
     store: Store,
     /// The messages sent so far.
     sent: Vec<String>,
     /// The captions of the files sent so far.
     captions: Vec<String>,
     /// The conversation it is about.
-    scope: Scope,
+    pub(super) scope: Scope,
 }
 
 pub(in crate::app) fn listed(id: &str) -> crate::matrix::RoomSummary {
@@ -101,7 +101,7 @@ pub(in crate::app) fn listed(id: &str) -> crate::matrix::RoomSummary {
 impl Run {
     /// Room `!a:x` is open, or a thread in it, for which the store holds `OLD`; nobody was
     /// told yet.
-    fn new(thread: bool) -> Self {
+    pub(super) fn new(thread: bool) -> Self {
         let thread = thread.then(|| "$e0".to_owned());
         let scope = ("!a:x".to_owned(), thread);
         let store = Store {
@@ -119,7 +119,7 @@ impl Run {
     }
 
     /// The same, before the worker has said who is logged in.
-    fn not_logged_in(store: Store, scope: Scope) -> Self {
+    pub(super) fn not_logged_in(store: Store, scope: Scope) -> Self {
         let (handle, commands) = MatrixHandle::for_test();
         let app = App::new_in_scheme(
             &crate::config::Config::default(),
@@ -140,7 +140,7 @@ impl Run {
         run
     }
 
-    fn log_in(&mut self) {
+    pub(super) fn log_in(&mut self) {
         self.app.on_matrix(MatrixEvent::LoggedIn {
             user_id: ME.to_owned(),
         });
@@ -164,7 +164,7 @@ impl Run {
 
     /// The worker does what it was asked for: drafts are stored, messages sent. Returns who
     /// was mentioned.
-    fn work(&mut self) -> Vec<String> {
+    pub(super) fn work(&mut self) -> Vec<String> {
         let mut mentioned = Vec::new();
         while let Ok(command) = self.commands.try_recv() {
             let (thread, command) = match command {
@@ -226,7 +226,7 @@ impl Run {
     }
 
     /// The worker's answer, with what it does after it.
-    fn answer(&mut self) {
+    pub(super) fn answer(&mut self) {
         let text = self.store.first(&self.scope);
         self.app.on_matrix(MatrixEvent::Draft {
             room_id: self.scope.0.clone(),
@@ -237,7 +237,7 @@ impl Run {
     }
 
     /// The user does nothing for a moment.
-    fn pause(&mut self) {
+    pub(super) fn pause(&mut self) {
         self.app.after_a_pause();
         self.app.save_idle_draft(Duration::ZERO);
         self.work();
@@ -256,7 +256,7 @@ impl Run {
         )));
     }
 
-    fn type_text(&mut self, text: &str) {
+    pub(super) fn type_text(&mut self, text: &str) {
         for c in text.chars() {
             self.key(KeyCode::Char(c));
         }
@@ -277,7 +277,7 @@ impl Run {
         }
     }
 
-    fn composer(&self) -> &str {
+    pub(super) fn composer(&self) -> &str {
         self.app.composer.text()
     }
 
@@ -294,13 +294,13 @@ impl Run {
     }
 
     /// Whether the drafts file is to be removed now.
-    fn file_goes(&mut self) -> bool {
+    pub(super) fn file_goes(&mut self) -> bool {
         let left = self.app.take_pending_drafts_left();
         left.is_some_and(|left| left.drafts.is_empty())
     }
 
     /// What a quit now writes into the drafts file for the conversation.
-    fn quit_file(&mut self) -> Option<PendingDraft> {
+    pub(super) fn quit_file(&mut self) -> Option<PendingDraft> {
         let file = self.app.take_unsaved_drafts_for_quit()?;
         file.drafts
             .into_iter()
@@ -360,12 +360,12 @@ impl Run {
         self.app.toast.as_ref().map(|(text, _)| text.as_str())
     }
 
-    fn held(&self) -> &str {
+    pub(super) fn held(&self) -> &str {
         self.store.held(&self.scope)
     }
 
     /// Quits, and starts again: the draft of the conversation as it is shown then.
-    fn after_a_restart(mut self) -> String {
+    pub(super) fn after_a_restart(mut self) -> String {
         // The answers to what was sent are waited for (`wait_for_text_answers`).
         self.work();
         self.app.shut_down_worker();
@@ -380,7 +380,7 @@ impl Run {
         next.composer().to_owned()
     }
 
-    fn crash(&mut self) {
+    pub(super) fn crash(&mut self) {
         self.app.on_worker_crashed(true);
         self.store.first.clear();
     }

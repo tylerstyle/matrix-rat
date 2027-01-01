@@ -32,23 +32,6 @@ impl App {
         true
     }
 
-    /// Somebody has logged in, in the browser: what a page left goes into the conversations and to
-    /// the store if it is theirs, and is let go of if not. So does what was kept here without a
-    /// worker. True if that was done: it is for the first login of an account only.
-    pub(in crate::app) fn take_in_what_a_page_left(&mut self) -> bool {
-        let user_id = self.user_id.clone();
-        let Some(user_id) = user_id.filter(|_| self.platform.is_browser()) else {
-            return false;
-        };
-        let left = self.offline_drafts.unmerged_file.take();
-        let theirs = left.filter(|(owner, _)| *owner == user_id);
-        let drafts = theirs.map_or_else(Vec::new, |(_, drafts)| drafts);
-        let is_done = self.restore_and_flush_pending_drafts(&user_id, drafts);
-        // What is there is written anew, or goes.
-        self.offline_drafts.file_changed |= is_done;
-        is_done
-    }
-
     /// What is to be left now, if that has changed since a page left something
     /// ([`Self::take_pending_drafts_left`]), as [`Self::drafts_of_a_page_that_goes`] says it.
     pub fn take_what_still_waits(&mut self) -> Option<Vec<String>> {

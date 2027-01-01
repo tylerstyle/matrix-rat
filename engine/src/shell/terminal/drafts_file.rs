@@ -1,14 +1,15 @@
 //! `pending-drafts.json` holds the drafts that the store could not take, as no worker ran. Here
-//! it is read after a login, and changed or removed as the store takes them over: never on the
-//! loop, and never for longer than a slow disk may hold the app up. What is in it is in
-//! `app/drafts/file.rs`.
+//! it is read as somebody logs in, before the app hears of that (`app/drafts/at_login.rs`), and
+//! changed or removed as the store takes them over: never on the loop, and never for longer than a
+//! slow disk may hold the app up. What is in it is in `app/drafts/file.rs`.
 
 use std::time::Duration;
 
 use anyhow::Result;
 
 use super::programs::reap_shell_join_set;
-use crate::app::App;
+use crate::app::{App, PendingDraftsLoad};
+use crate::matrix::MatrixEvent;
 use crate::rt;
 
 /// Bound for reading, writing, or sweeping `pending-drafts.json` off async threads so
@@ -43,48 +44,22 @@ pub(super) fn remove_or_set_aside_pending_drafts_sync(path: &std::path::Path, ow
     }
 }
 
-/// Applies the result of a bounded `load_pending_drafts_for_user` read to `app`.
-pub(super) fn apply_loaded_pending_drafts(
-    app: &mut App,
-    user_id: &str,
-    loaded: Result<crate::app::PendingDraftsLoad, ()>,
-) {
-    match loaded {
-        Ok(crate::app::PendingDraftsLoad::Ready(drafts)) => {
-            app.clear_pending_drafts_file_locked();
-            app.restore_and_flush_pending_drafts(user_id, drafts);
-        }
-        Ok(crate::app::PendingDraftsLoad::Locked) => app.mark_pending_drafts_file_locked(),
-        Ok(
-            crate::app::PendingDraftsLoad::Missing
-            | crate::app::PendingDraftsLoad::OtherOwner
-            | crate::app::PendingDraftsLoad::DamagedSetAside,
-        ) => app.no_pending_drafts_file(user_id),
-        Err(()) => {
-            tracing::warn!("timed out or failed reading pending offline drafts");
-            // Prevent a later quit write from overwriting an unreadable/unread file.
-            app.mark_pending_drafts_file_locked();
-        }
-    }
-}
-
-/// One bounded read of `pending-drafts.json` for `owner`, off the UI loop: `Err` when it
+/// One bounded read of `pending-drafts.json` for `owner`, off the UI loop: `None` when it
 /// did not finish in time (a hung data folder).
 async fn load_pending_drafts_bounded(
     path: &std::path::Path,
     owner: String,
-) -> Result<crate::app::PendingDraftsLoad, ()> {
+) -> Option<PendingDraftsLoad> {
     let read_path = path.to_path_buf();
-    rt::timeout(
-        PENDING_DRAFTS_IO_TIMEOUT,
-        tokio::task::spawn_blocking(move || {
-            crate::app::load_pending_drafts_for_user(&read_path, &owner)
-        }),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .ok_or(())
+    let read = tokio::task::spawn_blocking(move || {
+        crate::app::load_pending_drafts_for_user(&read_path, &owner)
+    });
+    let read = rt::timeout(PENDING_DRAFTS_IO_TIMEOUT, read).await;
+    let loaded = read.ok().and_then(Result::ok);
+    if loaded.is_none() {
+        tracing::warn!("timed out or failed reading pending offline drafts");
+    }
+    loaded
 }
 
 /// The files with drafts that an earlier run left beside `pending-drafts.json` for want of room in
@@ -93,17 +68,18 @@ async fn load_pending_drafts_bounded(
 async fn left_out_drafts_bounded(
     path: &std::path::Path,
     owner: String,
-    loaded: &Result<crate::app::PendingDraftsLoad, ()>,
+    loaded: Option<&PendingDraftsLoad>,
 ) -> Vec<String> {
     match loaded {
-        Ok(
-            crate::app::PendingDraftsLoad::Ready(_)
-            | crate::app::PendingDraftsLoad::Missing
-            | crate::app::PendingDraftsLoad::DamagedSetAside,
+        Some(
+            PendingDraftsLoad::Ready(_)
+            | PendingDraftsLoad::Missing
+            | PendingDraftsLoad::DamagedSetAside,
         ) => {}
         // They are those of another account, or the folder does not answer.
-        Ok(crate::app::PendingDraftsLoad::OtherOwner | crate::app::PendingDraftsLoad::Locked)
-        | Err(()) => return Vec::new(),
+        Some(PendingDraftsLoad::OtherOwner | PendingDraftsLoad::Locked) | None => {
+            return Vec::new();
+        }
     }
     let path = path.to_path_buf();
     rt::timeout(
@@ -118,14 +94,10 @@ async fn left_out_drafts_bounded(
 
 /// What a read of `pending-drafts.json` sends back: the account it was read for,
 /// what was found, and the files with drafts beside it ([`left_out_drafts_bounded`]).
-type PendingDraftsLoaded = (
-    String,
-    Result<crate::app::PendingDraftsLoad, ()>,
-    Vec<String>,
-);
+type PendingDraftsLoaded = (String, Option<PendingDraftsLoad>, Vec<String>);
 
-/// The terminal's `pending-drafts.json` work, all of it off the UI loop: the load once
-/// an account is `LoggedIn`, what is left of it as the store takes its drafts, the removal
+/// The terminal's `pending-drafts.json` work, all of it off the UI loop: the load before the
+/// app hears of a `LoggedIn`, what is left of it as the store takes its drafts, the removal
 /// after a logout, and what is still due at quit. The loop and its tests use this one
 /// path.
 pub(super) struct PendingDraftsIo {
@@ -138,6 +110,9 @@ pub(super) struct PendingDraftsIo {
     /// What changes the file, one after the other: a late write must not bring back what
     /// was removed since. Nor is it read meanwhile, as that may put another one in its place.
     pub(super) change: rt::JoinSet<()>,
+    /// What the account is told of drafts that are not back, once it is logged in: that the file
+    /// was damaged, and the files with drafts beside it.
+    not_back: Option<(String, bool, Vec<String>)>,
 }
 
 impl PendingDraftsIo {
@@ -150,40 +125,49 @@ impl PendingDraftsIo {
             in_flight: false,
             tasks: rt::JoinSet::new(),
             change: rt::JoinSet::new(),
+            not_back: None,
         }
     }
 
-    /// Starts what the app asked for since: the change of the file once the store holds
-    /// drafts of it, or its removal after a logout, the load after a `LoggedIn` (one at a
-    /// time).
-    pub(super) fn start_requested(&mut self, app: &mut App) {
+    /// Starts what is to be done now: the change of the file once the store holds drafts of it,
+    /// or its removal after a logout; and the load, if `next`, the worker's oldest news that the
+    /// app has not heard, is a login that waits for it (one at a time).
+    pub(super) fn start_requested(&mut self, app: &mut App, next: Option<&MatrixEvent>) {
         self.change_file(app);
+        if let Some((_, damaged, left_out)) = self
+            .not_back
+            .take_if(|(user_id, ..)| app.is_account(user_id))
+        {
+            app.tell_of_drafts_not_back(damaged, &left_out);
+        }
         if !self.in_flight
             && self.change.is_empty()
-            && let Some(user_id) = app.take_pending_drafts_load_user()
+            && let Some(user_id) = next.and_then(|next| app.drafts_file_before(next))
         {
             self.in_flight = true;
+            let user_id = user_id.to_owned();
             let read_path = self.path.clone();
             let back = self.back.clone();
             self.tasks.spawn(async move {
                 let loaded = load_pending_drafts_bounded(&read_path, user_id.clone()).await;
-                let left_out = left_out_drafts_bounded(&read_path, user_id.clone(), &loaded).await;
+                let left_out =
+                    left_out_drafts_bounded(&read_path, user_id.clone(), loaded.as_ref()).await;
                 let _ = back.send((user_id, loaded, left_out));
             });
         }
         reap_shell_join_set("shell::pending_drafts", &mut self.tasks);
     }
 
-    /// A load came back: merged into the app, which hands its drafts to the worker.
+    /// A load came back: the app has it for the login that it hears of next.
     pub(super) fn on_loaded(
         &mut self,
         app: &mut App,
         (user_id, loaded, left_out): PendingDraftsLoaded,
     ) {
         self.in_flight = false;
-        let damaged = matches!(loaded, Ok(crate::app::PendingDraftsLoad::DamagedSetAside));
-        apply_loaded_pending_drafts(app, &user_id, loaded);
-        app.tell_of_drafts_not_back(&user_id, damaged, &left_out);
+        let damaged = matches!(loaded, Some(PendingDraftsLoad::DamagedSetAside));
+        app.drafts_file_was_read(&user_id, loaded);
+        self.not_back = Some((user_id, damaged, left_out));
     }
 
     /// Removes the file after a logout, or leaves in it what the store does not hold yet,
@@ -225,17 +209,17 @@ impl PendingDraftsIo {
         while self.changed().await.is_some() {}
         if let Some(owner) = app.pending_drafts_to_read_before_quit() {
             match load_pending_drafts_bounded(&self.path, owner.clone()).await {
-                Ok(crate::app::PendingDraftsLoad::Ready(drafts)) => {
+                Some(PendingDraftsLoad::Ready(drafts)) => {
                     app.keep_unmerged_pending_drafts(&owner, drafts);
                 }
-                Ok(crate::app::PendingDraftsLoad::Locked) | Err(()) => {
+                Some(PendingDraftsLoad::Locked) | None => {
                     app.mark_pending_drafts_file_locked();
                 }
                 // Nothing of this account's there (any more).
-                Ok(
-                    crate::app::PendingDraftsLoad::Missing
-                    | crate::app::PendingDraftsLoad::OtherOwner
-                    | crate::app::PendingDraftsLoad::DamagedSetAside,
+                Some(
+                    PendingDraftsLoad::Missing
+                    | PendingDraftsLoad::OtherOwner
+                    | PendingDraftsLoad::DamagedSetAside,
                 ) => {}
             }
         }

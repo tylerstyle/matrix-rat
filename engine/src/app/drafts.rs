@@ -36,6 +36,7 @@
 #[cfg(not(target_family = "wasm"))]
 mod accounts;
 mod aside;
+mod at_login;
 mod closing;
 mod due;
 mod file;

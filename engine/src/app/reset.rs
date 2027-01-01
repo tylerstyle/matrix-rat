@@ -97,8 +97,6 @@ impl App {
             edits,
             drafts,
             offline_drafts,
-            #[cfg(not(target_family = "wasm"))]
-            pending_drafts_load_user,
             unread,
             complete,
             manage,
@@ -322,10 +320,6 @@ impl App {
             // awaiting user input, not still restarting.
             *worker_state = WorkerState::Running;
             *worker_restarted = false;
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            *pending_drafts_load_user = None;
         }
         fs_queries.clear_all();
         saving.clear();

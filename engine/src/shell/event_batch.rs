@@ -23,9 +23,9 @@ pub struct BatchLimits {
     pub given: usize,
     /// How long that may take. Looked at between two events: one that takes long is not cut off.
     pub time: Duration,
-    /// An event that begins or ends a session goes alone, for a shell that lets go of things of
-    /// its own before the app hears of it.
-    pub sessions_alone: bool,
+    /// The events that go alone: the shell has something of its own to do before the app hears of
+    /// one.
+    pub alone: fn(&MatrixEvent) -> bool,
 }
 
 /// The worker has stopped. The app is not told so by the event: the shell starts a new worker, or
@@ -105,7 +105,7 @@ impl<F: FnMut(MatrixEvent) -> bool> EventBatch<F> {
     }
 
     fn goes_alone(&self, event: &MatrixEvent) -> bool {
-        self.limits.sessions_alone && HeldEvents::is_session_boundary(event)
+        (self.limits.alone)(event)
     }
 
     fn is_over(&self) -> bool {
@@ -124,7 +124,7 @@ mod tests {
         taken: 64,
         given: 32,
         time: Duration::from_millis(5),
-        sessions_alone: false,
+        alone: |_| false,
     };
 
     fn news(name: &str) -> MatrixEvent {
@@ -210,7 +210,7 @@ mod tests {
             ]
         };
         let alone = BatchLimits {
-            sessions_alone: true,
+            alone: HeldEvents::is_session_boundary,
             ..LIMITS
         };
         let mut held = waiting(events());
@@ -232,7 +232,7 @@ mod tests {
         let mut given = 0;
         let mut batch = EventBatch::begin(
             BatchLimits {
-                sessions_alone: true,
+                alone: HeldEvents::is_session_boundary,
                 ..LIMITS
             },
             |_| {

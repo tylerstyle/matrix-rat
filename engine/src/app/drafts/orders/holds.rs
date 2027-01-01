@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use super::{End, Fate, World, listing, saved, words_of};
-use crate::app::drafts::{PendingDraftsLoad, Scope};
+use crate::app::drafts::Scope;
 use crate::matrix::{MatrixCmd, MatrixEvent};
 
 /// The number of a draft that is to be stored.
@@ -181,13 +181,9 @@ impl World {
             places.extend(bucket.pending_restore.values().cloned());
         }
         places.extend(kept.file_waits.values().map(|draft| draft.text.clone()));
-        let read = match &self.read {
-            Some((_, PendingDraftsLoad::Ready(drafts))) => &drafts[..],
-            _ => &[],
-        };
         let unmerged = kept.unmerged_file.iter().flat_map(|(_, drafts)| drafts);
         let files = self.file.iter().chain(&self.change);
-        let drafts = files.flat_map(|file| &file.drafts).chain(read);
+        let drafts = files.flat_map(|file| &file.drafts);
         places.extend(drafts.chain(unmerged).map(|draft| draft.text.clone()));
         places.extend(self.queue.iter().filter_map(saved).map(str::to_owned));
         let words = places.iter().flat_map(|text| words_of(text));

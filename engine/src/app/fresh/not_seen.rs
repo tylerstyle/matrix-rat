@@ -111,6 +111,7 @@ pub(super) const NEVER_FILLED: &[(&str, &[&str])] = &[
             "offline_drafts.file_is_last",
             "offline_drafts.file_is_written",
             "offline_drafts.file_locked",
+            "offline_drafts.file_read_for",
             "offline_drafts.unmerged_file",
         ],
     ),

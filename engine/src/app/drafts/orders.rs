@@ -33,7 +33,7 @@ use worker::First;
 
 use super::late::ME;
 use super::offline::OfflineDraft;
-use super::{App, PendingDraftsFile, PendingDraftsLoad, Scope};
+use super::{App, PendingDraftsFile, Scope};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::matrix::waited::Note;
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
@@ -123,8 +123,7 @@ struct World {
     /// another page takes that over. Reads of the store fail, and old stores are gone. With dice
     /// of their own, too.
     cuts: Option<Dice>,
-    /// The user misses what waited, sessions end for good more often, and the drafts file is
-    /// read late.
+    /// The user misses what waited, and sessions end for good more often.
     misses: bool,
     /// The stores of the sessions that ended for good, the oldest first.
     asides: Vec<Aside>,
@@ -136,8 +135,7 @@ struct World {
     /// them: of these there is no other copy, so none of their words may ever be there twice. And
     /// whether the same session goes on with what each was put below.
     confirmed: HashMap<Scope, (String, bool)>,
-    /// What the store holds is in the drafts file as well. That is read soon, and the store
-    /// tells its draft late, and takes nothing at first.
+    /// What the store holds is in the drafts file as well, and the store takes nothing at first.
     from_both: bool,
     /// What was done so far, for the message of a failure; and what there was after it.
     steps: Vec<String>,
@@ -166,11 +164,9 @@ struct World {
     known: Vec<&'static str>,
     listed: Vec<&'static str>,
 
-    /// `pending-drafts.json`, what it is being changed to, and a read of it.
+    /// `pending-drafts.json`, and what it is being changed to.
     file: Option<PendingDraftsFile>,
     change: Option<PendingDraftsFile>,
-    reading: Option<String>,
-    read: Option<(String, PendingDraftsLoad)>,
 
     words: BTreeMap<String, (Scope, Fate)>,
     /// The words the user has seen since the app was started: typed, opened, or in the
@@ -280,8 +276,6 @@ impl World {
             listed: Vec::new(),
             file: None,
             change: None,
-            reading: None,
-            read: None,
             words: BTreeMap::new(),
             in_view: HashSet::new(),
             changed: HashMap::new(),
@@ -378,8 +372,6 @@ impl World {
         loop {
             self.turn();
             self.change_file();
-            self.read_file();
-            self.file_is_read();
             let told = self.on_the_way.pop();
             let quiet = told.is_none();
             told.into_iter().for_each(|event| self.hear_a_draft(event));
@@ -552,17 +544,12 @@ impl World {
         } else if self.session && self.dice.one_in(2) {
             self.user();
         } else {
-            let file_first = self.from_both && (self.reading.is_some() || self.read.is_some());
-            let step = match self.dice.below(42) {
-                step @ 24..28 if file_first => step + 4,
-                step => step,
-            };
+            let step = self.dice.below(42);
             let said = match step {
                 0..12 => "the worker works",
                 12..24 => "the app hears",
                 24..28 => "a stored draft arrives",
-                28..30 => "the file is read",
-                30..32 => "what was read arrives",
+                28..32 => "the file is read, if somebody logs in",
                 32 => "the file is changed",
                 33 => "a room is listed",
                 34 => "the store is full, or not any more",
@@ -588,9 +575,7 @@ impl World {
                 24..28 => {
                     self.hear_of_a_draft();
                 }
-                28..32 if self.misses && !self.waiting_rolls(6) => {}
-                28..30 => self.read_file(),
-                30..32 => self.file_is_read(),
+                28..32 => self.the_file_comes_first(),
                 32 => self.change_file(),
                 33 => {
                     if self.up && self.session && self.listed.len() < ROOMS.len() {
@@ -774,7 +759,7 @@ fn an_order_is_the_same_at_each_run() {
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 135] = [
+const FAILED_ONCE: [u64; 147] = [
     77,
     109,
     200,
@@ -910,6 +895,18 @@ const FAILED_ONCE: [u64; 135] = [
     13000013564,
     13000065183,
     13000066325,
+    13000082445,
+    13000000981,
+    13000005803,
+    13000010072,
+    13000018970,
+    13000049807,
+    13000060377,
+    13000063204,
+    13000064448,
+    13000084293,
+    13000093335,
+    17000099278,
 ];
 
 #[test]
