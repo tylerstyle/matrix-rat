@@ -328,6 +328,7 @@ impl App {
             config_theme_light: None,
             theme_rev: 0,
             timeline_rev: 0,
+            ids_of: 0,
             row_cache: None,
             verify: Default::default(),
             theme,

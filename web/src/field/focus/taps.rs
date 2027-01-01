@@ -145,7 +145,7 @@ impl Phone {
         let touched = self.app.touched_at(column, row);
         let gesture = match button {
             MouseButton::Left => GestureFocus::GridTap {
-                tapped_text_hit: !touched.is_room() && self.app.is_text_hit(column, row),
+                tapped_text_hit: !touched.is_followed() && self.app.is_text_hit(column, row),
             },
             MouseButton::Right | MouseButton::Middle => GestureFocus::None,
         };

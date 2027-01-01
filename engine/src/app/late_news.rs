@@ -750,8 +750,9 @@ fn nothing_a_session_was_told_is_left_when_it_has_ended() {
             state(&mut app, &mut terminal);
             end_it(&mut app);
             app.take_os_requests();
-            // It counts on.
+            // They count on.
             app.timeline_rev = 0;
+            app.ids_of = 0;
             state(&mut app, &mut terminal)
         };
         let (one, _, _) = session();

@@ -208,6 +208,7 @@ impl App {
             doctor_generation: _,
             theme_rev: _,
             timeline_rev: _,
+            ids_of: _,
 
             // Where the user's hands are: the login form, too, must know that somebody was
             // just typing. (`field_place` and `keys_went` may hold the ids of a room and of

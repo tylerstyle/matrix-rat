@@ -63,13 +63,17 @@ impl App {
         self.messages().iter().position(|m| m.id == wanted.id)
     }
 
+    /// The addresses of the links in the message at `index`, in their order.
+    pub(super) fn links_of(&self, index: usize) -> Vec<String> {
+        let message = self.messages().get(index);
+        message.map_or_else(Vec::new, |message| {
+            crate::rich::Rich::of(message.html.as_deref(), &message.body).links
+        })
+    }
+
     /// The position of `url` among the links of the message at `index`.
-    fn find_link(&self, index: usize, url: &str) -> Option<usize> {
-        let message = self.messages().get(index)?;
-        crate::rich::Rich::of(message.html.as_deref(), &message.body)
-            .links
-            .iter()
-            .position(|link| link == url)
+    pub(super) fn find_link(&self, index: usize, url: &str) -> Option<usize> {
+        self.links_of(index).iter().position(|link| link == url)
     }
 
     fn menu_target_alive(&self, target: &Target) -> bool {

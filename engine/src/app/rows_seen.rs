@@ -234,14 +234,19 @@ impl App {
         });
     }
 
-    /// Whether a click at this place is for what the user sees there. Where not, they are told.
-    pub(super) fn click_is_on_what_is_seen(&mut self, column: u16, row: u16) -> bool {
+    /// Whether what this place stands for now is what the user sees there.
+    pub(super) fn is_what_is_seen(&self, column: u16, row: u16) -> bool {
         let Some(hit) = self.hits.at_rect(column, row) else {
             return true;
         };
-        let meant = self.with_rows(|seen, names| {
-            seen.is_meant(Position::new(column, row), hit, names.of(hit.1))
-        });
+        let seen = &self.rows_seen;
+        let now = Names::new(self, &seen.hashes).of(hit.1);
+        seen.is_meant(Position::new(column, row), hit, now)
+    }
+
+    /// Whether a click at this place is for what the user sees there. Where not, they are told.
+    pub(super) fn click_is_on_what_is_seen(&mut self, column: u16, row: u16) -> bool {
+        let meant = self.is_what_is_seen(column, row);
         if !meant {
             self.dirty = true;
             self.show_toast(JUST_CHANGED);

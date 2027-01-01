@@ -530,6 +530,9 @@ pub struct App {
     pub(crate) theme_rev: u64,
     /// Bumped whenever the open room's messages change, to invalidate `row_cache`.
     pub(crate) timeline_rev: u64,
+    /// Which timeline the open conversation's messages have their ids of (`Message::id`): another
+    /// number with each one that was shown. In two timelines an id may mean two messages.
+    ids_of: u64,
     pub(crate) row_cache: Option<crate::ui::RowCache>,
     /// Encryption status and device verification.
     pub(crate) verify: crate::verify::VerifyState,
@@ -770,6 +773,7 @@ impl std::fmt::Debug for App {
             .field("color_scheme", &self.color_scheme)
             .field("theme_rev", &self.theme_rev)
             .field("timeline_rev", &self.timeline_rev)
+            .field("ids_of", &self.ids_of)
             .field("row_cache", &self.row_cache)
             .field("verify", &self.verify)
             .field("toast", &self.toast.is_some())

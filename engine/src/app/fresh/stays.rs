@@ -79,6 +79,7 @@ pub(super) const STAYS: &[Stays] = &[
             "offline_drafts.saves",
             "fs_queries.next_id",
             "generation",
+            "ids_of",
             "identities.last_number",
             "identities.next_watch",
             "images.avatars.rev",

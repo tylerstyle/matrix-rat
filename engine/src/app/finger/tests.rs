@@ -13,6 +13,8 @@ use crate::rowguard::JUST_CHANGED;
 use crate::ui;
 use crate::ui::hit::HitId;
 
+mod messages;
+
 /// A finger on the screen: where it came down, and on what.
 struct Finger {
     at: (u16, u16),
@@ -22,11 +24,23 @@ struct Finger {
 struct Seat {
     app: App,
     terminal: Terminal<TestBackend>,
-    _commands: UnboundedReceiver<MatrixCmd>,
+    commands: UnboundedReceiver<MatrixCmd>,
 }
 
 fn listed(name: &str) -> RoomSummary {
     room(&format!("!{name}"), name, RoomCategory::Room)
+}
+
+/// A room with nothing new in it.
+fn read(name: &str) -> RoomSummary {
+    RoomSummary {
+        notifications: 0,
+        server_notifications: 0,
+        mention: false,
+        mentions: 0,
+        unread: false,
+        ..listed(name)
+    }
 }
 
 impl Seat {
@@ -40,7 +54,7 @@ impl Seat {
         let mut seat = Self {
             app,
             terminal: Terminal::new(TestBackend::new(41, 40)).unwrap(),
-            _commands: commands,
+            commands,
         };
         seat.rooms(rooms);
         seat.app.close_chat();
@@ -237,15 +251,8 @@ fn a_tap_on_the_last_room_of_the_bar_opens_it_also_when_it_has_just_been_read() 
     seat.app.open_room(seat.at("Alpha"));
     seat.draw();
     let finger = seat.down(HitId::BarRoom(seat.at("Beta")));
-    let read = ["Alpha", "Beta"].map(|name| RoomSummary {
-        notifications: 0,
-        server_notifications: 0,
-        mention: false,
-        mentions: 0,
-        unread: false,
-        ..listed(name)
-    });
-    seat.app.on_matrix(MatrixEvent::Rooms(read.into()));
+    let read = ["Alpha", "Beta"].map(read).into();
+    seat.app.on_matrix(MatrixEvent::Rooms(read));
     seat.draw();
     assert_eq!(seat.app.active_rooms(), Vec::<usize>::new());
     assert_eq!(seat.app.hits.at(finger.at.0, finger.at.1), None);
@@ -422,9 +429,13 @@ fn what_a_finger_touched_is_not_printed() {
     let touched = [
         Touched::Room("!secret:example.org".into()),
         Touched::BarRoom("!secret:example.org".into()),
+        Touched::Chat,
         Touched::Key,
         Touched::Send,
         Touched::Else,
     ];
-    assert_eq!(format!("{touched:?}"), "[Room, BarRoom, Key, Send, Else]");
+    assert_eq!(
+        format!("{touched:?}"),
+        "[Room, BarRoom, Chat, Key, Send, Else]"
+    );
 }

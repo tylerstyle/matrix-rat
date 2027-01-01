@@ -160,9 +160,9 @@ fn touch_click(button: MouseButton, cell: (u16, u16), touched: Option<Touched>) 
 }
 
 /// What a tap at `cell`, by a finger that came down on `touched`, does with the focus of the page's
-/// text field. (A tap on a room is none on the field that may be at its place by now.)
+/// text field. (A tap on a room or a message is none on the field that may be at its place by now.)
 fn tap_focus(shell: &Shell, cell: (u16, u16), touched: Option<&Touched>) -> GestureFocus {
-    if touched.is_some_and(Touched::is_room) {
+    if touched.is_some_and(Touched::is_followed) {
         GestureFocus::GridTap {
             tapped_text_hit: false,
         }

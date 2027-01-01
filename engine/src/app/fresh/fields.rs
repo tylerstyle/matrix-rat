@@ -149,6 +149,7 @@ fields!(App {
     config_theme_light,
     theme_rev,
     timeline_rev,
+    ids_of,
     row_cache,
     verify,
     theme,

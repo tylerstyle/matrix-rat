@@ -203,6 +203,7 @@ impl App {
             self.enter_let_go();
         }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && !self.is_followed_in_chat()
             && !self.click_is_on_what_is_seen(mouse.column, mouse.row)
         {
             return self.click_is_refused();
