@@ -473,7 +473,7 @@ fn coarse_pointer_gboard_enter_inserts_newline_until_hardware_keyboard_seen() {
         "latched key-bar press must not mark hardware seen"
     );
 
-    // Item 3: when the soft keyboard is visibly open (`visualViewport` shrunk),
+    // When the soft keyboard is visibly open (`visualViewport` shrunk),
     // even a raw digit sent via Android `sendKeyChar` in the composer keeps
     // `hardware = seen && !soft_open == false`, so Enter STILL inserts a new line.
     hw.observe_viewport(390.0, 844.0, 1.0);

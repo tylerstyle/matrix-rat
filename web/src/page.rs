@@ -24,17 +24,17 @@ pub const WAITING: &str = "Waiting for matrix-rat in the other tab or window to 
 /// background (e.g. an installed app on Android).
 pub const WAITING_LONG: &str = "matrix-rat is still open in another tab or in the installed \
      app, which may be asleep in the background. Switch to it once, or close it.";
-/// Shown when waiting for the other tab's worker hits the bounded timeout (`A1-8`).
+/// Shown when waiting for the other tab's worker hits the bounded timeout.
 pub const WAITING_TIMED_OUT: &str = "The other tab or window did not release the session in \
      time. Close it or switch to it, then try again.";
 pub const RETRY: &str = "Retry";
 pub const CANCEL: &str = "Cancel";
-/// Shown when the user cancels a timed-out takeover (`L2`): plain stopped state with Reload.
+/// Shown when the user cancels a timed-out takeover: plain stopped state with Reload.
 pub const TAKEOVER_CANCELLED: &str = "Takeover cancelled; this page stopped. Reload to try again.";
 /// Said by the page that was taken over from, which runs nothing more.
 pub const TAKEN_OVER: &str = "matrix-rat was opened in another tab or window; this page \
      stopped. Reload to use it here.";
-/// Said by a frozen tab when it resumes after another tab took over the session (`H1`).
+/// Said by a frozen tab when it resumes after another tab took over the session.
 pub const MOVED_TO_ANOTHER_TAB: &str =
     "This session moved to another tab; this page stopped. Reload to use it here.";
 /// Whether a stopped page that says `text` had its session taken by another tab: then the tap
@@ -175,7 +175,7 @@ pub fn notification_permission(answer: Option<&str>) -> NotificationPermission {
 }
 
 /// The file a panic happened in, without the directories before it: delegates to the
-/// engine's centralized sanitizer (`crash::place`, `A7-4`) so terminal and browser share
+/// engine's centralized sanitizer (`crash::place`) so terminal and browser share
 /// identical stripping of registry, git checkouts, `/build/source/`, `/nix/store/<hash>-`,
 /// and home directories.
 pub fn place(file: &str) -> &str {
@@ -251,7 +251,7 @@ pub fn format_crash_note(
 /// Claims the first-panic latch on `flag`, returning `true` only on the first panic of a
 /// run so secondary/re-entrant panics never overwrite the original crash note, while
 /// keeping the latch separate from `STOPPED` (a failed start sets `STOPPED` before a
-/// worker-shutdown panic can happen, Browser N1).
+/// worker-shutdown panic can happen).
 pub fn claim_first_panic(flag: &std::sync::atomic::AtomicBool) -> bool {
     !flag.swap(true, std::sync::atomic::Ordering::SeqCst)
 }
@@ -273,10 +273,10 @@ pub enum PanicReport {
     Ignore,
 }
 
-/// Decides what is done with a panic (symmetric first-note-wins across Rust and JS, Browser
-/// N4): only the first of a page is told of, whichever way, and none after a JS trap that
-/// already marked `#overlay[data-crash-recorded="1"]`. `flag` is the latch of the first one,
-/// `refused` whether the gate before the stores refused the frozen page something.
+/// Decides what is done with a panic (symmetric first-note-wins across Rust and JS): only
+/// the first of a page is told of, whichever way, and none after a JS trap that already marked
+/// `#overlay[data-crash-recorded="1"]`. `flag` is the latch of the first one, `refused`
+/// whether the gate before the stores refused the frozen page something.
 pub fn panic_report(
     flag: &std::sync::atomic::AtomicBool,
     already_recorded_in_dom: bool,
@@ -311,7 +311,7 @@ pub fn panic_line(report: PanicReport, file: Option<&str>, line: Option<u32>) ->
     })
 }
 
-/// Whether `#overlay-reset-cache` should be offered for a runtime crash (`L5`): only for
+/// Whether `#overlay-reset-cache` should be offered for a runtime crash: only for
 /// non-demo runs that actually have a saved session and writable `sessionStorage`.
 pub const fn can_offer_cache_reset(
     demo: bool,
@@ -324,7 +324,7 @@ pub const fn can_offer_cache_reset(
 /// Validates a raw `mr.crash_note` string read from `localStorage` at startup.
 /// Returns `(valid_note, should_remove)`: when a value was present in `localStorage` but
 /// failed [`crash::CrashNote::parse`], `should_remove` is `true` so corrupt or tampered
-/// notes are cleaned up rather than lingering forever (`#19`).
+/// notes are cleaned up rather than lingering forever.
 pub fn classify_stored_crash_note(raw: Option<String>) -> (Option<String>, bool) {
     match raw {
         None => (None, false),

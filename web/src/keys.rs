@@ -39,7 +39,7 @@ pub struct KeyDown<'a> {
 /// with the engine's `App::binds`.
 ///
 /// - Input methods (`Process`, `keyCode` 229, `isComposing`, and non-Alt `Dead`) are
-///   skipped: they go through the text field (step 15).
+///   skipped: they go through the text field.
 /// - macOS's Option dead keys (Option-E, -U, -N, -I send `key` `"Dead"` with `altKey`,
 ///   no AltGr and no active composition, and on Chromium also `keyCode` 229) are recovered
 ///   from `code` as Alt with that letter.

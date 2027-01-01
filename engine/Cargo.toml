@@ -127,7 +127,7 @@ flate2 = "1.1"
 # The browser (`wasm32-unknown-unknown`).
 [target.'cfg(target_family = "wasm")'.dependencies]
 # The SDK without SQLite, the local login server, the search index and rustls with aws-lc
-# (C code): the browser's fetch, IndexedDB for the stores (phase 2) and the JS glue.
+# (C code): the browser's fetch, IndexedDB for the stores and the JS glue.
 matrix-sdk = { workspace = true, features = ["e2e-encryption", "automatic-room-key-forwarding", "experimental-send-custom-to-device", "unstable-msc3814", "unstable-msc4388", "js", "indexeddb"] }
 matrix-sdk-ui = { workspace = true, features = ["js"] }
 # The same stores `indexeddb` opens, opened here: our media store goes in front of

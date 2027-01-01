@@ -348,10 +348,9 @@ impl Shell {
         });
     }
 
-    /// Drains [`Self::avatar_downscale_queue`] strictly one avatar at a time (`H1`),
-    /// skipping evicted/superseded jobs (`images N1`), bounding each job with
-    /// [`bitmaps::AVATAR_DOWNSCALE_TIMEOUT`] so one hung decode never stalls the queue
-    /// (`images N2`), and dropping stale results after logout or stop.
+    /// Drains [`Self::avatar_downscale_queue`] strictly one avatar at a time, skipping
+    /// evicted/superseded jobs, bounding each job with [`bitmaps::AVATAR_DOWNSCALE_TIMEOUT`] so
+    /// one hung decode never stalls the queue, and dropping stale results after logout or stop.
     pub(super) fn pump_avatar_downscale_queue(self: &Rc<Self>) {
         if self.stopped() {
             return;

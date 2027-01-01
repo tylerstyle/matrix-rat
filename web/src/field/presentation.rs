@@ -52,7 +52,7 @@ impl PointerModality {
 /// (`"auto"`, `"always"`, or `"never"`).
 pub const STORAGE_KEY: &str = "mr.text_field";
 
-/// How `#field` is presented in the page (Task 129 / step 15).
+/// How `#field` is presented in the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldPresentation {
     /// Completely hidden (`hidden` attribute); input goes directly through `#term`.
@@ -67,7 +67,7 @@ pub enum FieldPresentation {
     /// and it has the focus whenever the app takes text. The app takes the keys; only what an
     /// input method or a dead key makes is typed into the field ([`crate::typing`]).
     Desktop,
-    /// Step 15's visible 52 px row + Send button below `#term` (`mr.text_field=always`).
+    /// Visible 52 px row + Send button below `#term` (`mr.text_field=always`).
     Bar,
 }
 
@@ -98,15 +98,14 @@ pub fn overlay_field_scale(font_px: u8) -> (u8, f64, f64) {
     }
 }
 
-/// When and how the native HTML text field is shown (docs/developers/WEB-PHASE-2.md §3, Task 129).
+/// When and how the native HTML text field is shown (docs/developers/WEB-PHASE-2.md §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FieldMode {
     /// An invisible field over the focused text cells: the phones' on coarse pointers and
     /// after a touch, a computer's with a mouse.
     #[default]
     Auto,
-    /// Always shows step 15's visible 52 px row and Send button (for desktop IME users /
-    /// fallback).
+    /// Always shows the visible 52 px row and Send button (for desktop IME users / fallback).
     Always,
     /// Never enabled, even on coarse pointers.
     Never,

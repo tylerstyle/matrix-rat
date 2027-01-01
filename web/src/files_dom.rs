@@ -196,7 +196,7 @@ async fn drain_batches(weak: &Weak<Shell>) {
 /// preserving thumbnails for `<= BIG_FILE` photos that spill over to `Source::Picked`).
 ///
 /// Returns `(thumbnail, HeaderProbe)` so a decode failure/timeout after finding the
-/// header never retries again with the full file resident in wasm memory (`H3-7`).
+/// header never retries again with the full file resident in wasm memory.
 async fn extract_image_small(file: &File, size: u64) -> (Option<BrowserThumbnail>, HeaderProbe) {
     let head_len = size.min(files::IMAGE_HEADER_SLICE_BYTES);
     if head_len == 0 {
@@ -309,7 +309,7 @@ async fn read_batch(
             SizeDecision::Read(size) => {
                 // Avatar fields accept at most one picture (`App::on_files` refuses
                 // multi-file batches outright): never extract thumbnails or read any file
-                // whole into wasm memory for a multi-file avatar drop/paste (`uploads N2`).
+                // whole into wasm memory for a multi-file avatar drop/paste.
                 if for_avatar && batch_len > 1 {
                     let held = PickedFile::new(file, name, mime, size, None, None);
                     picked.push(Picked::Read(Source::Picked(held)));
@@ -335,7 +335,7 @@ async fn read_batch(
                 };
                 // Re-check live pending bytes right before `arrayBuffer()` so a concurrent
                 // voice note spills cleanly instead of exceeding
-                // `BROWSER_MAX_PENDING_BYTES` (`H3-4`).
+                // `BROWSER_MAX_PENDING_BYTES`.
                 let Some(live_existing) = weak
                     .upgrade()
                     .filter(|shell| !shell.stopped())
@@ -376,8 +376,7 @@ async fn read_batch(
                             drop(array);
                             drop(buffer);
                             // Rare fallback only when the 256 KiB header slice did not
-                            // reach the image header (never retrying a decode failure;
-                            // `H3-7`).
+                            // reach the image header (never retrying a decode failure).
                             let small = match small {
                                 Some(thumb) => Some(thumb),
                                 None if files::should_retry_image_small(
@@ -495,8 +494,8 @@ pub(crate) fn on_picker_cancel(shell: &Rc<Shell>) {
 }
 
 /// Handles `paste` when the clipboard carries files or pictures; returns `true` when files
-/// were present and handled (calling `preventDefault`), `false` so text-only paste stays
-/// untouched for step 13 / step 15.
+/// were present and handled (calling `preventDefault`), `false` so a paste of text alone goes
+/// on as usual (to the native text field, or to the app).
 pub(crate) fn paste_files(shell: &Rc<Shell>, event: &ClipboardEvent) -> bool {
     if shell.stopped() {
         return false;

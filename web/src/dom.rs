@@ -256,8 +256,8 @@ pub(crate) fn page_text_selected() -> bool {
 }
 
 /// Focuses `el` with `{ preventScroll: true }` (falling back to plain `focus()`) so tall
-/// landscape phone overlays do not scroll "matrix-rat stopped." off the top (`#21`). Says whether
-/// the browser took one of the two.
+/// landscape phone overlays do not scroll "matrix-rat stopped." off the top. Says whether the
+/// browser took one of the two.
 pub(crate) fn focus_no_scroll(el: &HtmlElement) -> bool {
     let opts = FocusOptions::new();
     opts.set_prevent_scroll(true);
@@ -344,7 +344,7 @@ pub(crate) fn db_gate_refused() -> bool {
 }
 
 /// Whether a crash note was already recorded for this page run (either by a prior JS trap
-/// or by Rust's panic hook), checked symmetrically before recording a new note (Browser N4).
+/// or by Rust's panic hook), checked symmetrically before recording a new note.
 pub(crate) fn is_crash_recorded() -> bool {
     if element("overlay")
         .and_then(|el| el.get_attribute("data-crash-recorded"))
@@ -374,7 +374,7 @@ pub(crate) fn js_defer_crash_lock_release(timeout_ms: u32) -> bool {
 /// Invokes the pure-JS crash teardown helper (releasing registered Web Locks, pausing media,
 /// stopping active mic tracks, taking all but the crash window out of the page, suppressing
 /// `beforeunload`, and refreshing any waiting SW in `#bar`), and empties the page itself where
-/// it runs without that script (`trunk serve` without post_build) (`A7-8`, `A7-9`).
+/// it runs without that script (`trunk serve` without post_build).
 pub(crate) fn js_crash_teardown() {
     let _ = call_crash_overlay("teardown", None);
     empty_page();
@@ -430,7 +430,7 @@ fn empty_field(el: &Element) {
 }
 
 /// Registers a Web Lock's JS `resolve` callback in the pure-JS teardown registry so a
-/// Wasm OOM/trap releases locks without calling into dead Wasm (`A7-8`).
+/// Wasm OOM/trap releases locks without calling into dead Wasm.
 pub(crate) fn register_crash_lock(release: &Function) {
     let _ = call_crash_overlay("registerLock", Some(release.as_ref()));
 }
@@ -448,7 +448,7 @@ pub(crate) fn note_peer_tab(tab_id: &str) {
 }
 
 /// Registers a JS-callable Rust stop callback invoked BEFORE pure-JS trap teardown
-/// releases Web Locks (`M1`), so a JS-only error/rejection fences and stops the live
+/// releases Web Locks, so a JS-only error/rejection fences and stops the live
 /// worker before another tab can take `mr.worker`.
 pub(crate) fn register_crash_stop(handler: &Function) {
     let _ = call_crash_overlay("registerStop", Some(handler.as_ref()));
@@ -460,7 +460,7 @@ pub(crate) fn unregister_crash_stop() {
     let _ = call_crash_overlay("unregisterStop", None);
 }
 
-/// Registers an active microphone `MediaStream` in the pure-JS teardown registry (`A7-9`).
+/// Registers an active microphone `MediaStream` in the pure-JS teardown registry.
 pub(crate) fn register_crash_media_stream(stream: &MediaStream) {
     let _ = call_crash_overlay("registerMediaStream", Some(stream.as_ref()));
 }
@@ -471,12 +471,12 @@ pub(crate) fn unregister_crash_media_stream(stream: &MediaStream) {
 }
 
 /// Registers an off-DOM media element (such as `AudioOut`'s `new Audio()`) so pure-JS
-/// crash teardown pauses it even after Wasm aborts (`A7-9`).
+/// crash teardown pauses it even after Wasm aborts.
 pub(crate) fn register_crash_media_element(el: &HtmlMediaElement) {
     let _ = call_crash_overlay("registerMediaElement", Some(el.as_ref()));
 }
 
-/// Removes an off-DOM media element from the pure-JS teardown registry on drop (Nit 4).
+/// Removes an off-DOM media element from the pure-JS teardown registry on drop.
 pub(crate) fn unregister_crash_media_element(el: &HtmlMediaElement) {
     let _ = call_crash_overlay("unregisterMediaElement", Some(el.as_ref()));
 }
@@ -486,7 +486,7 @@ pub(crate) fn unregister_crash_media_element(el: &HtmlMediaElement) {
 /// pure JS by the external loader (`web/crash_overlay.js`), so they continue working even
 /// after Wasm aborts. `saved` reflects whether `localStorage.setItem` succeeded: when
 /// `false` (quota / private mode), `#overlay-hint` tells the user to copy the note now.
-/// `offer_reset_cache` gates `#overlay-reset-cache` (`L5`: only for session crashes with
+/// `offer_reset_cache` gates `#overlay-reset-cache` (only for session crashes with
 /// writable `sessionStorage`).
 pub(crate) fn show_stopped_with_note(
     text: &str,
@@ -578,7 +578,7 @@ pub(crate) fn show_choice(text: &str, label: &str, chosen: impl FnOnce() + 'stat
 }
 
 /// Shows two mutually exclusive choice buttons on `#overlay` (e.g. `"Retry"` and `"Cancel"`
-/// after a bounded takeover timeout, `A1-8` / `L2`): clicking either hides both buttons,
+/// after a bounded takeover timeout): clicking either hides both buttons,
 /// removes both listeners, and runs its action without reloading into a loop.
 pub(crate) fn show_two_choices(
     text: &str,
@@ -774,7 +774,7 @@ pub(crate) fn session_remove(key: &str) {
     }
 }
 
-/// Tests whether `sessionStorage` is currently writable via a tiny probe write/remove (`L5`).
+/// Tests whether `sessionStorage` is currently writable via a tiny probe write/remove.
 pub(crate) fn session_storage_writable() -> bool {
     const PROBE: &str = "mr._probe";
     let Some(storage) = window().and_then(|w| w.session_storage().ok()).flatten() else {

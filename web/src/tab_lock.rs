@@ -1,4 +1,4 @@
-//! Pure state machines for single-tab browser session locking (`A1-8`, `A1-9`):
+//! Pure state machines for single-tab browser session locking:
 //!
 //! 1. [`FreezeState`]: Page Lifecycle `freeze` / `resume` transitions so a frozen tab
 //!    pauses sync and releases `mr.worker` while keeping `mr.page`, letting another tab's
@@ -14,7 +14,7 @@
 /// Delay before escalating `WAITING` to `WAITING_LONG`, in milliseconds.
 pub const WORKER_WAIT_LONG_MS: u64 = 3_000;
 /// Bounded maximum time to wait for another tab's `mr.worker` lock before aborting and
-/// offering Retry / Cancel, in milliseconds (`A1-8`).
+/// offering Retry / Cancel, in milliseconds.
 pub const WORKER_WAIT_TIMEOUT_MS: u64 = 12_000;
 
 /// `BroadcastChannel` name used when `navigator.locks` is unavailable.
@@ -23,18 +23,18 @@ pub const PEER_CHANNEL: &str = "mr.tab";
 pub const PEER_STORAGE_BUS: &str = "mr.tab_bus";
 /// `localStorage` key storing the active peer-lock owner's `<16hex>:<epoch_ms>`
 /// heartbeat so a new tab treats a fresh heartbeat as an active owner even if no `alive`
-/// reply arrives within 250 ms (`L1`), and a waking tab detects takeover after `freeze`.
+/// reply arrives within 250 ms, and a waking tab detects takeover after `freeze`.
 pub const PEER_STORAGE_OWNER: &str = "mr.tab_owner";
 /// How long a new tab listens for `alive` replies during fallback peer probe (ms).
 pub const PEER_PROBE_WAIT_MS: u64 = 250;
 /// How long a taking-over tab waits for a live peer's `stopping` / `stopped` ack before
-/// checking whether the prior owner's heartbeat is still fresh (`L1`).
+/// checking whether the prior owner's heartbeat is still fresh.
 pub const PEER_STEAL_ACK_MS: u64 = 400;
 /// Maximum time a taking-over tab waits for `stopped` after receiving `stopping` (ms).
 pub const PEER_STEAL_STOP_TIMEOUT_MS: u64 = 10_000;
-/// How often a fallback peer-lock owner refreshes its `mr.tab_owner` heartbeat (ms, `L1`).
+/// How often a fallback peer-lock owner refreshes its `mr.tab_owner` heartbeat (ms).
 pub const PEER_HEARTBEAT_INTERVAL_MS: u64 = 3_000;
-/// Maximum age of `mr.tab_owner` heartbeat still considered an active owner (ms, `L1`).
+/// Maximum age of `mr.tab_owner` heartbeat still considered an active owner (ms).
 pub const PEER_HEARTBEAT_FRESH_MS: u64 = 10_000;
 /// Small forward clock-skew tolerance when comparing `mr.tab_owner` timestamps (ms).
 pub const PEER_HEARTBEAT_FUTURE_SKEW_MS: u64 = 5_000;
@@ -237,7 +237,7 @@ pub enum WaitOutcome {
     FailedStop,
 }
 
-/// Decides how `go()` proceeds after bounded `Mode::Wait` finishes (`A1-8`).
+/// Decides how `go()` proceeds after bounded `Mode::Wait` finishes.
 pub const fn wait_worker_outcome(page_lost: bool, result: WaitResult) -> WaitOutcome {
     match (page_lost, result) {
         (true, WaitResult::Held) => WaitOutcome::AlreadyLostRelease,
@@ -381,7 +381,7 @@ pub fn steal_reaction(own_id: &str, msg: &PeerMsg) -> StealReaction {
     }
 }
 
-/// Formats a `mr.tab_owner` heartbeat value (`<16hex>:<epoch_ms>`, zero user data, `L1`).
+/// Formats a `mr.tab_owner` heartbeat value (`<16hex>:<epoch_ms>`, zero user data).
 pub fn format_peer_owner(tab_id: &str, now_ms: f64) -> String {
     let ts = if now_ms.is_finite() && now_ms >= 0.0 {
         now_ms.floor() as u64
@@ -415,7 +415,7 @@ pub fn parse_peer_owner(raw: &str) -> Option<(&str, Option<u64>)> {
 }
 
 /// Returns `true` iff `stored` matches our own `tab_id` (used when cleaning up
-/// `mr.tab_owner` on stop or normal `pagehide` exit, Nit 5).
+/// `mr.tab_owner` on stop or normal `pagehide` exit).
 pub fn is_own_peer_owner(own_id: &str, stored: Option<&str>) -> bool {
     stored
         .and_then(parse_peer_owner)
@@ -423,7 +423,7 @@ pub fn is_own_peer_owner(own_id: &str, stored: Option<&str>) -> bool {
 }
 
 /// Returns `true` iff another tab wrote a fresh `mr.tab_owner` heartbeat within
-/// [`PEER_HEARTBEAT_FRESH_MS`] of `now_ms` (`L1`): used both during initial peer probe
+/// [`PEER_HEARTBEAT_FRESH_MS`] of `now_ms`: used both during initial peer probe
 /// (when a busy/throttled owner misses the 250 ms `alive` window) and on an
 /// unacknowledged `steal` (showing Retry instead of starting concurrently).
 pub fn has_fresh_peer_owner(own_id: &str, stored: Option<&str>, now_ms: f64) -> bool {
@@ -750,7 +750,7 @@ mod tests {
         assert!(!peer_owner_stolen(&tab_a, Some(&tab_a)));
         assert!(peer_owner_stolen(&tab_a, Some(&tab_b)));
 
-        // L1 heartbeat format/parse, fresh-owner probe, unacked-steal retry, and Nit 5 own-owner check.
+        // Heartbeat format/parse, fresh-owner probe, unacked-steal retry, and own-owner check.
         let hb_a = format_peer_owner(&tab_a, 100_000.0);
         assert_eq!(
             parse_peer_owner(&hb_a),

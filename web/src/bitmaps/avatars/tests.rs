@@ -25,7 +25,7 @@ fn avatar_downscale_queue_enforces_concurrency_one_caps_and_stale_cancellation()
     assert_eq!(queue.pending_len(), 3);
     assert_eq!(queue.pending_bytes(), 3 * 1024);
 
-    // Only 1 job may run at a time even when multiple avatars arrive at once (H1).
+    // Only 1 job may run at a time even when multiple avatars arrive at once.
     let (gen0, first) = queue.pop_ready().expect("first downscale starts");
     assert_eq!(first.id, 1);
     assert_eq!(queue.pending_len(), 2);
@@ -65,7 +65,7 @@ fn avatar_downscale_queue_enforces_concurrency_one_caps_and_stale_cancellation()
     );
     queue.finish_one(4);
 
-    // N1: Byte cap (4 MiB) rejects overflow and returns rejected ids cleanly.
+    // Byte cap (4 MiB) rejects overflow and returns rejected ids cleanly.
     let mut by_bytes: AvatarDownscaleQueue<()> = AvatarDownscaleQueue::default();
     let one_mib = 1024 * 1024;
     let mut rejected = Vec::new();
@@ -84,7 +84,7 @@ fn avatar_downscale_queue_enforces_concurrency_one_caps_and_stale_cancellation()
     assert_eq!(by_bytes.pending_bytes(), MAX_PENDING_AVATAR_BYTES);
     assert_eq!(rejected, vec![5, 6, 7, 8, 9, 10]);
 
-    // N1: Count cap (16 jobs) rejects overflow even for tiny payloads.
+    // Count cap (16 jobs) rejects overflow even for tiny payloads.
     let mut by_count: AvatarDownscaleQueue<()> = AvatarDownscaleQueue::default();
     let mut rejected_count = Vec::new();
     for id in 1..=20u64 {
@@ -101,7 +101,7 @@ fn avatar_downscale_queue_enforces_concurrency_one_caps_and_stale_cancellation()
     assert_eq!(by_count.pending_len(), MAX_PENDING_AVATAR_JOBS);
     assert_eq!(rejected_count, vec![17, 18, 19, 20]);
 
-    // N1: Stale/superseded cancellation via `prune` and `pop_ready_matching`.
+    // Stale/superseded cancellation via `prune` and `pop_ready_matching`.
     by_count.prune(|id| id % 2 == 0);
     assert_eq!(by_count.pending_len(), 8);
     assert_eq!(by_count.pending_bytes(), 8 * 1024);

@@ -4,7 +4,7 @@ use crate::pictures::{BackingScale, picture_band_rects};
 
 #[test]
 fn a_tiny_thumbnail_declared_large_gets_no_play_badge_and_does_not_panic() {
-    // The review's case: an 8x8 thumbnail whose event declares 1920x1080, placed in a
+    // An 8x8 thumbnail whose event declares 1920x1080, placed in a
     // 40x12 cell box. The backing canvas is capped at the bitmap (about 8x5), where the
     // badge's minimum size is larger than its maximum.
     let scale = BackingScale::new(9.0, 18.0, 2.0);

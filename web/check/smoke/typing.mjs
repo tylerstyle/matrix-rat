@@ -7,7 +7,7 @@ import { WINDOW_READ } from "./driver/login.mjs";
 import { ask, needRoom } from "./driver/server.mjs";
 import { need, throwaway } from "./driver/accounts.mjs";
 
-// --- "Enter on phones", and what a OnePlus showed ------------------------------------
+// --- "Enter on phones", and typing on a phone of a OnePlus's size --------------------
 
 export async function kb() {
   const kb = await Page.open("kb-phone", null, 390, 844);
@@ -57,7 +57,7 @@ export async function kb() {
   })()`);
   const defaultValue = (await kb.fieldState()).ta?.value;
   await clearField();
-  ok("Enter on phones (D5), default new line: Return says \"enter\" and the soft keyboard's line break is left to the box",
+  ok("Enter on phones, default new line: Return says \"enter\" and the soft keyboard's line break is left to the box",
     d5Default.ta?.enterHint === "enter" && defaultBreakPrevented === false && defaultKeyPrevented === false &&
     defaultValue === "d5-default",
     `hint=${d5Default.ta?.enterHint}, beforeinput=${defaultBreakPrevented}, keydown=${defaultKeyPrevented}`);
@@ -82,7 +82,7 @@ export async function kb() {
   })()`);
   const sentByKeydown = await kb.waitFor((t) => t.split("3 Message")[0].includes("d5-keydown-send"), "message sent by keydown Return", 5000);
   const afterKeydown = await kb.fieldState();
-  ok("Enter on phones (D5), set to send at run time: enterkeyhint is \"send\", Return sends (beforeinput and keydown), an empty box stays empty, the keyboard stays",
+  ok("Enter on phones, set to send at run time: enterkeyhint is \"send\", Return sends (beforeinput and keydown), an empty box stays empty, the keyboard stays",
     toastSend && sendField.ta?.enterHint === "send" &&
     emptyPrevented === true && emptyValue === "" &&
     sendPrevented === true && sentByBeforeInput && afterBeforeInput.ta?.value === "" && afterBeforeInput.activeId === "field-text" &&
@@ -102,14 +102,14 @@ export async function kb() {
   await kb.waitText("d5-line2", 5000);
   const twoLines = await kb.fieldState();
   const notSent = !(await kb.text()).split("3 Message")[0].includes("d5-line1");
-  ok("Enter on phones (D5): the key bar's Alt before Return gives a line break while the setting sends",
+  ok("Enter on phones: the key bar's Alt before Return gives a line break while the setting sends",
     altLatched.alt?.state === "latched" && altPrevented === true && altSpent.alt?.state === "off" &&
     twoLines.ta?.value === "d5-line1\nd5-line2" && notSent && twoLines.activeId === "field-text",
     `alt=${altLatched.alt?.state}->${altSpent.alt?.state}, prevented=${altPrevented}, value=${JSON.stringify(twoLines.ta?.value)}, notSent=${notSent}`);
   await clearField();
 
-  // The OnePlus round: the phone's shape there, 384 wide, 725 high and 446 with
-  // the keyboard up, with Return set to send.
+  // The shape of a OnePlus phone, 384 wide, 725 high and 446 with the keyboard up, with
+  // Return set to send.
   const fieldNow = () => kb.eval(`(() => { const t = document.getElementById('field-text') || document.getElementById('field-line') || document.getElementById('field-secret');
     return { value: t?.value ?? '', start: t?.selectionStart ?? 0, end: t?.selectionEnd ?? 0,
       id: t?.id ?? '', type: t?.type ?? '', inputMode: t?.getAttribute('inputmode') ?? '',
@@ -223,7 +223,7 @@ export async function kb() {
   await sleep(250);
   const breakTapped = await fieldNow();
   await kb.screenshot("6l-oneplus-palette-line-break.png");
-  ok("OnePlus O3: Line break in the palette (the key bar's ☰) with the keyboard up goes in at the caret, and the keyboard and the field's focus stay",
+  ok("Line break in the palette (the key bar's ☰) with the keyboard up goes in at the caret, and the keyboard and the field's focus stay",
     breakPalette && breakListed && breakDuring.active === "field-line" &&
     breakDuring.type === "search" && breakDuring.inputMode === "search" &&
     !breakDuring.hasSecret && breakDuring.passwordCount === 0 &&
@@ -273,7 +273,7 @@ export async function kb() {
   await longPressBox(181);
   const pressMenu3 = await lineBreakFromMenu(182);
   const pressAgain = await fieldNow();
-  ok("OnePlus O4: the menu's Line break goes in at the last caret (a word selected, the keyboard closed by a tap on a message), at the end and in the middle",
+  ok("the menu's Line break goes in at the last caret (a word selected, the keyboard closed by a tap on a message), at the end and in the middle",
     pressTyped.start === 5 && pressRange.start === 0 && pressRange.end === 2 && pressBlurred.active !== "field-text" &&
     pressMenu && pressEnd.value === "aa\nbb\n" &&
     pressMenu2 && pressMiddle.value === "aa\n\nbb" && pressMiddle.active !== "field-text" &&
@@ -482,7 +482,7 @@ export async function kb() {
   const isProse = (f) => f.autocorrect === "on" && f.spellcheck === "true" && f.autocapitalize === "sentences";
   // A name is not corrected: a keyboard does that at Enter, unseen.
   const isName = (f) => f.autocorrect === "off" && f.spellcheck === "false" && f.autocapitalize === "sentences";
-  ok("OnePlus O5: a tap on a field's label (Create a room: Topic, Name; the poll: Answer 1, Question) focuses #field-line with prose attrs, those of a name for Name",
+  ok("a tap on a field's label (Create a room: Topic, Name; the poll: Answer 1, Question) focuses #field-line with prose attrs, those of a name for Name",
     labelRoom && labelTopic.blurred && labelTopic.active === "field-line" && labelTopic.placeholder === "Topic" && isProse(labelTopic) &&
     labelName.blurred && labelName.active === "field-line" && labelName.placeholder === "Name" && isName(labelName) &&
     labelPoll && labelAnswer.blurred && labelAnswer.active === "field-line" && labelAnswer.placeholder === "Answer" && isProse(labelAnswer) &&
@@ -536,7 +536,7 @@ export async function kb() {
     tapPositions15.length === 4 &&
     tapPositions15.every((p) => p.sel === p.pos && p.curX === p.expectedX) &&
     afterInsertAt8 === "Select t!hese words please";
-  ok("OnePlus Fix 1 (15px, 25-col box): 25-char line stays single-line (scrollTop=0) and taps at 5,12,20,8 place caret & insert accurately",
+  ok("phone composer at 15px (25-col box): 25-char line stays single-line (scrollTop=0) and taps at 5,12,20,8 place caret & insert accurately",
     caret15Ok,
     `scroll=${boxMetrics15.scrollTop}/${boxMetrics15.scrollHeight}vs${boxMetrics15.clientHeight}, taps=${JSON.stringify(tapPositions15)}, inserted=${JSON.stringify(afterInsertAt8)}`);
   await clearField();
@@ -570,7 +570,7 @@ export async function kb() {
     const el = document.elementFromPoint(${kb23.keys.right[0]}, ${kb23.keys.right[1]});
     return !!el && document.getElementById('term')?.contains(el) === true;
   })()`) : false;
-  ok("OnePlus Fix 4 (384px at 23px, ~27 cols): key bar drops Tab first and keeps ≡ Esc Ctl Alt ↵ ← ↑ ↓ → Pst visible & hittable",
+  ok("phone at 23px (384px, ~27 cols): key bar drops Tab first and keeps ≡ Esc Ctl Alt ↵ ← ↑ ↓ → Pst visible & hittable",
     g23.columns >= 25 && g23.columns <= 29 && kb23.visible && kb23All &&
     kb23.cols.tab === undefined && kb23.paste?.label === "Pst" && kb23RightHittable,
     `${sizeNote(g23)}, cols=${JSON.stringify(kb23.cols)}, line=${JSON.stringify(kb23.line)}`);
@@ -601,7 +601,7 @@ export async function kb() {
     tap23Sel = (await fieldNow()).start;
     tap23CurX = (await kb.gridCursor())?.x ?? -1;
   }
-  ok("OnePlus Fix 1 (23px): wrapped multi-line tap in composer places caret & cursor accurately",
+  ok("phone composer at 23px: wrapped multi-line tap in composer places caret & cursor accurately",
     !!tap23 && tap23Sel === 16 && tap23CurX === tap23.col,
     `sel=${tap23Sel}, curX=${tap23CurX}/${tap23?.col}`);
   await clearField();
@@ -652,7 +652,7 @@ export async function kb() {
   await kb.key("Escape", "Escape", 27);
   await kb.waitGone("Room info", 5000);
   const notFieldId = (id) => id !== "field-text" && id !== "field-line" && id !== "field-secret";
-  ok("OnePlus Fix 6: Room info & Room settings never auto-focus Filter, Members filter tap focuses search #field-line, and non-text row blurs",
+  ok("phone: Room info & Room settings never auto-focus Filter, Members filter tap focuses search #field-line, and non-text row blurs",
     openRoomInfoFromPalette && notFieldId(infoFromPalFocus) &&
     whoCanJoinShown && notFieldId(afterExpandFocus) &&
     whoCanJoinGone && afterMembersFocus === "field-line" &&
@@ -754,7 +754,7 @@ export async function kb() {
   await kb.key("Escape", "Escape", 27);
   await kb.waitText("3 Message", 5000);
   await tapComposer(136);
-  ok("Phone Round 1 F2: Find a room keeps #field-line focused (Go, key bar ↵, tap), Palette/Search Esc preserve focus, and blur stays closed",
+  ok("phone: Find a room keeps #field-line focused (Go, key bar ↵, tap), Palette/Search Esc preserve focus, and blur stays closed",
     isFilterRooms(roomsGoState) && roomsFilteredVal === "design" &&
     isFilterRooms(roomsBarState) && !!roomsRowPt && isFilterRooms(roomsTapState) &&
     isFilterRooms(roomsPalEscState) &&
@@ -798,7 +798,7 @@ export async function kb() {
   const corrCleared = await readCorrections();
   const isOn = (c) => c.autocorrect === "on" && c.spellcheck === "true" && c.autocapitalize === "sentences";
   const isOff = (c) => c.autocorrect === "off" && c.spellcheck === "false" && c.autocapitalize === "off";
-  ok("Task 188: composer disables autocorrect/spellcheck/autocapitalize during /commands and restores after (and for //)",
+  ok("phone: composer disables autocorrect/spellcheck/autocapitalize during /commands and restores after (and for //)",
     isOn(corrPlain) && isOff(corrCmd) && isOn(corrEsc) && isOff(corrSlash) && isOn(corrCleared),
     `plain=${JSON.stringify(corrPlain)}, cmd=${JSON.stringify(corrCmd)}, esc=${JSON.stringify(corrEsc)}, slash=${JSON.stringify(corrSlash)}, cleared=${JSON.stringify(corrCleared)}`);
 
@@ -806,7 +806,7 @@ export async function kb() {
   await tapComposer(66);
   const backField = await kb.fieldState();
   const backPrevented = await lineBreak();
-  ok("Enter on phones (D5), set back to new line at run time: enterkeyhint is \"enter\" again and the line break is the box's",
+  ok("Enter on phones, set back to new line at run time: enterkeyhint is \"enter\" again and the line break is the box's",
     toastBack && backField.ta?.enterHint === "enter" && backPrevented === false,
     `hint=${backField.ta?.enterHint}, beforeinput=${backPrevented}`);
   await kb.close();

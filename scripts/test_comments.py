@@ -10,7 +10,7 @@ can look that up. What the number stood for is said, or left out. Nor does it sa
 the checks in web/check, which are all that is seen of a check that fails.
 
 A point of a page in docs/ may be named together with the page ("docs/developers/X.md, B4"), and
-a name that the code of the file has as well means that.
+a name that the code of the file has as well (outside its strings) means that.
 """
 
 from __future__ import annotations
@@ -20,12 +20,14 @@ import subprocess
 import sys
 import unittest
 from collections.abc import Iterator
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
 SLASHES = (".rs", ".js", ".mjs", ".cjs", ".css")
 HASHES = (".sh", ".py", ".nix", ".toml", ".yml", ".yaml")
+PAGES = (".html",)
 # Strings come first, so that "https://…" in one begins no comment.
 RUST = re.compile(
     r"(?<!\w)b?r(?P<h>#*)\".*?\"(?P=h)|b?\"(?:\\.|[^\"\\])*\"|'(?:\\[^\n']+|[^\n'\\])'"
@@ -39,21 +41,33 @@ SCRIPT = re.compile(
 )
 HASH = re.compile(r"(?P<comment>(?:^|(?<=\s))#[^\n]*|\"\"\".*?\"\"\")", flags=re.M | re.S)
 
+HTML = re.compile(r"(?P<comment><!--.*?-->)", flags=re.S)
+STRING = re.compile(r"b?r(#*)\".*?\"\1|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`", flags=re.S)
+
 NUMBER = re.compile(
     r"(?<![\w#/.%\\&+-])(?:"
-    r"(?:[A-Z]{1,2}-)?[A-EG-Z]\d{1,2}(?:-\d{1,2})?(?:/[A-Z]\d{1,2}(?:-\d{1,2})?)*"
-    r"|(?:[Nn]it|[Ff]inding|[Ii]tem|[Rr]eview|[Rr]ound|Task) #?\d+|agy"
+    r"(?:[A-Z]{1,2}-)?[A-EG-Z]-?\d{1,2}(?:-\d{1,2})?(?:/[A-Z]\d{1,2}(?:-\d{1,2})?)*"
+    r"|F\d{1,2}(?=:)"
+    r"|(?:[Nn]it|[Ff]inding|[Ii]tem|[Rr]eview|[Rr]ound|Task) #?\d+[a-z]?|agy"
     r")(?![\w-])"
 )
 """Quicker to look for: a text that has none of these has no such number."""
-MAYBE = re.compile(r"[A-EG-Z]\d{1,2}(?!\w)|[NnFfIiRr](?:it|inding|tem|eview|ound) #?\d")
+MAYBE = re.compile(r"[A-Z]-?\d{1,2}(?!\w)|[NnFfIiRr](?:it|inding|tem|eview|ound) #?\d")
 PAGE = re.compile(r"(docs/[\w./-]+\.md),? +(?:[a-z]+ )?([A-Z]\d{1,2})\b")
 """What looks like such a number and is the name of something, wherever it stands."""
 NAMES = {"X11"}
 """The same, in the one file (or folder) that speaks of it."""
 NAMES_IN: dict[str, set[str]] = {
+    "engine/src/app/big_upload/behind/tests.rs": {"V0", "V1", "V3", "V4"},  # the videos of these tests
     "engine/src/matrix/source.rs": {"C1"},  # the control characters U+0080 to U+009F
+    "engine/src/matrix/unwedge/tests/on_a_server.rs": {"R1", "R2"},  # two devices of the one who receives
+    "engine/src/matrix/verify/own/secrets.rs": {"R1", "R2"},  # the first and the second request
+    "engine/src/picture_metadata/kinds.rs": {"P1", "P6", "P7"},  # how these pictures begin
     "engine/src/upload/file_type.rs": {"P1"},  # how a PBM picture begins
+    "scripts/test_comments.py": {"Finding 2", "Finding #2", "N5", "Round 6", "Item 2"},  # its own examples
+    "web/check/bench-emoji.mjs": {"V8"},  # Chromium's JavaScript engine
+    "web/check/smoke/encryption.mjs": {"R1", "R2"},  # the two browsers of the one who receives
+    "web/tools/check_modules.mjs": {"V8"},  # Node's JavaScript engine
 }
 
 
@@ -64,6 +78,8 @@ def maybe(text: str) -> bool:
 def parts(name: str, text: str) -> Iterator[re.Match[str]]:
     if name.endswith(".rs"):
         return RUST.finditer(text)
+    if name.endswith(PAGES):
+        return HTML.finditer(text)
     return (SCRIPT if name.endswith(SLASHES) else HASH).finditer(text)
 
 
@@ -88,6 +104,7 @@ def numbers(name: str, text: str) -> list[tuple[int, str]]:
         return []
     said, code = spoken(name, text)
     known = NAMES.union(*(names for place, names in NAMES_IN.items() if name.startswith(place)))
+    code = STRING.sub('""', code)
     found = []
     for line, part in said:
         if not maybe(part):
@@ -100,21 +117,31 @@ def numbers(name: str, text: str) -> list[tuple[int, str]]:
     return found
 
 
+def numbers_in(name: str) -> list[tuple[int, str]]:
+    return numbers(name, (ROOT / name).read_text(encoding="utf-8"))
+
+
+def all_numbers(places: tuple[str, ...] = ("",)) -> list[tuple[str, int, str]]:
+    names = [name for name in files() if name.startswith(places)]
+    with ProcessPoolExecutor(max_workers=8) as several:
+        found = several.map(numbers_in, names, chunksize=32)
+        return [(name, line, what) for name, some in zip(names, found) for line, what in some]
+
+
 def files() -> list[str]:
     git = ["git", "-C", str(ROOT), "ls-files", "-co", "--exclude-standard"]
     listed = subprocess.run(git, capture_output=True, text=True, check=False).stdout.split("\n")
     return [
         name
         for name in listed
-        if name.endswith(SLASHES + HASHES) and not name.startswith("vendor/") and (ROOT / name).is_file()
+        if name.endswith(SLASHES + HASHES + PAGES) and not name.startswith("vendor/") and (ROOT / name).is_file()
     ]
 
 
 class Comments(unittest.TestCase):
     def test_no_comment_points_to_a_number_of_a_review(self) -> None:
-        for name in files():
-            with self.subTest(name):
-                self.assertEqual(numbers(name, (ROOT / name).read_text(encoding="utf-8")), [])
+        found = [f"{name}:{line}: {what}" for name, line, what in all_numbers()]
+        self.assertEqual(found, [], "say in words what it stands for, or leave it out")
 
     def test_a_number_is_found_in_every_kind_of_comment(self) -> None:
         for name, text, found in [
@@ -123,6 +150,9 @@ class Comments(unittest.TestCase):
             ("a.rs", "/* Nit 3: small */", ["Nit 3"]),
             ("a.mjs", "// Finding #2 & N5 / L1\n", ["Finding #2", "N5", "L1"]),
             ("a.rs", "// as agy found it (Task 211)\n", ["agy", "Task 211"]),
+            ("a.rs", "// M-1 and Nit 9c\n// F16: as the others\n", ["M-1", "Nit 9c", "F16"]),
+            ("a.rs", '// As L1 wants.\nassert!(a, "L1: closed");\n', ["L1"]),
+            ("a.html", "<p>L1</p> <!-- as in N2 -->", ["N2"]),
             ("a.css", "a { color: red; /* M2 */ }", ["M2"]),
             ("a.sh", "true # Round 6 Item 2\n", ["Round 6", "Item 2"]),
             ("a.py", '"""What N4 wants."""\n', ["N4"]),
@@ -153,15 +183,11 @@ class Comments(unittest.TestCase):
 def main() -> None:
     if sys.argv[1:2] != ["--list"]:
         unittest.main()
-    places = tuple(sys.argv[2:]) or ("",)
-    total = 0
-    for name in files():
-        if name.startswith(places):
-            text = (ROOT / name).read_text(encoding="utf-8")
-            for line, what in numbers(name, text):
-                total += 1
-                print(f"{name}:{line}: {what}: {text.splitlines()[line - 1].strip()}")
-    print(f"{total} in all")
+    found = all_numbers(tuple(sys.argv[2:]) or ("",))
+    for name, line, what in found:
+        said = (ROOT / name).read_text(encoding="utf-8").split("\n")[line - 1].strip()
+        print(f"{name}:{line}: {what}: {said}")
+    print(f"{len(found)} in all")
 
 
 if __name__ == "__main__":

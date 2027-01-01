@@ -116,9 +116,9 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         // Any other key is the browser's: Tab moves the focus back into `#emoji-overlay`.
         return;
     }
-    // Step 15: keys in the native text field edit natively unless they mean more than
+    // Keys in the native text field edit natively unless they mean more than
     // editing (Enter, Esc, Tab, Up/Down, PageUp/PageDown, F-keys, app Ctrl/Alt chords,
-    // or any key with step 14's key-bar latch active).
+    // or any key with the key bar's Ctrl/Alt latch active).
     let in_field = target
         .as_ref()
         .is_some_and(|t| shell.field().is_field_target(t));

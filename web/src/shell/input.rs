@@ -312,7 +312,7 @@ impl Shell {
     }
 
     /// Handles a `beforeinput` event inside `#field-text`, `#field-line`, or `#field-secret`: joins
-    /// step 14's Ctrl/Alt latch and turns soft-keyboard line breaks into `Submit` on
+    /// the key bar's Ctrl/Alt latch and turns soft-keyboard line breaks into `Submit` on
     /// single-line / secret fields (or `Enter` to accept an open completion popup).
     /// Returns `(action, had_bar_modifier)`.
     pub(crate) fn handle_field_beforeinput(

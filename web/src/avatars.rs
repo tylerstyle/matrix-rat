@@ -563,7 +563,7 @@ impl<S, U> AvatarSlots<S, U> {
     /// slot-creation failures back to `host`.
     ///
     /// Does NOT call `host.on_browser_avatar_succeeded`: `<img>` decoding is asynchronous, so
-    /// success is reported only when the `<img>` fires its `load` event (`M2`), ensuring
+    /// success is reported only when the `<img>` fires its `load` event, ensuring
     /// undecodable payloads accumulate exponential backoff instead of retrying every second.
     pub fn sync_with_host<H: AvatarHost, O: SlotOps<S, U>>(
         &mut self,
@@ -1220,10 +1220,10 @@ mod tests {
         assert!(state.sync_with_host(&mut app, &mut ops).is_empty());
     }
 
-    /// Discriminates `images M2` against the REAL `App`/`ImageStore` backoff state:
-    /// slot creation in `AvatarSlots::sync_with_host` must NOT call
-    /// `on_browser_avatar_succeeded`, so consecutive async `<img>` error events actually
-    /// double the store's real retry deadline (`~1 s` -> `~2 s`) until `load` succeeds.
+    /// Against the REAL `App`/`ImageStore` backoff state: slot creation in
+    /// `AvatarSlots::sync_with_host` must NOT call `on_browser_avatar_succeeded`, so
+    /// consecutive async `<img>` error events actually double the store's real retry
+    /// deadline (`~1 s` -> `~2 s`) until `load` succeeds.
     #[test]
     fn undecodable_avatar_accumulates_backoff_until_async_load_succeeds() {
         use std::time::Duration;

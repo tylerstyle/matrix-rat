@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# A first headless look at the page (step 10): serves dist/ (after `trunk build`), starts
-# a headless Chromium of its own and drives it over the DevTools protocol
+# A headless look at the page: serves dist/ (after `trunk build`), starts a headless
+# Chromium of its own and drives it over the DevTools protocol
 # (check/smoke.mjs): the demo is drawn, a key and a click reach the app, a resize draws
 # the grid again, the title, the colour scheme, the frame check, the page without ?demo
-# (the login screen, answers of a login by the browser); the service worker (step 17):
+# (the login screen, answers of a login by the browser); the service worker:
 # what the build wrote into it, registration, an offline start, what it leaves alone, and
-# with SMOKE_NEXT an update to a second build. Step 12's headless check grows from it.
+# with SMOKE_NEXT an update to a second build.
 #
 #   nix-shell --run 'trunk build --release --cargo-profile web'
 #   nix-shell --run 'check/smoke.sh [screenshot dir]'
 #
-# The session (step 11: login, reload, an offline start, soft logout, logout on the dev
+# The session (login, reload, an offline start, soft logout, logout on the dev
 # homeserver's test account) with SMOKE_SESSION_URL: the page as `trunk serve` serves it,
 # with its proxy to the dev homeserver (web/Trunk.toml), e.g.
 # SMOKE_SESSION_URL=http://127.0.0.1:8080/.
@@ -83,7 +83,7 @@ fixtures="$work/fixtures"
 downloads="$work/downloads"
 mkdir -p "$fixtures" "$downloads"
 
-# Fixture files for step 16 (picker, avatar, and a sparse 105 MB file that takes no disk
+# Fixture files (picker, avatar, and a sparse 105 MB file that takes no disk
 # space and must never be read into memory).
 python3 -I - "$fixtures" <<'EOF'
 import base64, pathlib, sys

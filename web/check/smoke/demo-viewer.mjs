@@ -87,7 +87,7 @@ export async function pictureViewer({ page, g }) {
   await page.key("Escape", "Escape", 27);
   const deskHelpClosed = await page.waitGone("This help", 5000);
   const deskViewerAfterHelp = (await page.text()).includes("palette.png · 1280×720");
-  ok("Task 195: desktop Ctrl-P and F1 open palette/help over the viewer and Esc returns to viewer",
+  ok("desktop Ctrl-P and F1 open palette/help over the viewer and Esc returns to viewer",
     deskPalOverViewer && deskPalClosed && deskViewerAfterPal && deskHelpOverViewer && deskHelpClosed && deskViewerAfterHelp,
     `pal=${deskPalOverViewer}/${deskPalClosed}/${deskViewerAfterPal} help=${deskHelpOverViewer}/${deskHelpClosed}/${deskViewerAfterHelp}`);
   await page.key("Escape", "Escape", 27);
@@ -123,7 +123,7 @@ export async function pictureViewer({ page, g }) {
     await phoneViewer.key("Escape", "Escape", 27);
     const pHelpClosed = await phoneViewer.waitGone("This help", 5000);
     const pStillViewer2 = (await phoneViewer.text()).includes("palette.png");
-    ok("Task 195: phone key bar ☰ and F1 open palette/help over the picture viewer and Esc returns to viewer",
+    ok("phone key bar ☰ and F1 open palette/help over the picture viewer and Esc returns to viewer",
       pViewerOpen && !!menuKeyPt && pPalOpen && pPalClosed && pStillViewer1 && pHelpOpen && pHelpClosed && pStillViewer2,
       `open=${pViewerOpen} menu=${!!menuKeyPt} pal=${pPalOpen}/${pPalClosed}/${pStillViewer1} help=${pHelpOpen}/${pHelpClosed}/${pStillViewer2}`);
 
