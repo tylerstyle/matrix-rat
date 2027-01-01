@@ -6,6 +6,7 @@ mod actions;
 mod context;
 mod rooms;
 mod settings;
+mod title;
 
 use crate::action::Action;
 use crate::lineedit::LineEdit;
@@ -18,6 +19,7 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rooms::{collect_room_management, collect_rooms, collect_spaces};
 use settings::collect_settings;
+use title::Title;
 
 /// Broad grouping shown alongside each command palette entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +78,10 @@ impl std::fmt::Debug for Target {
 pub struct Entry {
     pub target: Target,
     pub category: Category,
+    /// As it is written.
     pub title: String,
+    /// What it is called in a sentence: the title without what is written after the name.
+    name: String,
     pub hint: Option<String>,
     /// Whether it can be done now, that is, there is no `why_not`.
     pub enabled: bool,
@@ -89,19 +94,11 @@ pub struct Entry {
     base_order: usize,
 }
 
-/// After the title of an entry that the user may not do anywhere here.
-const NOT_ALLOWED: &str = " (not allowed)";
-
 impl Entry {
-    /// What is said when it is chosen although it cannot be done: what it is called, and why. Where
-    /// the title has a reason too, it is said once.
+    /// What is said when it is chosen although it cannot be done: what it is called, and why.
     fn refusal(&self) -> Option<String> {
         let why = self.why_not.as_deref()?;
-        let title = self.title.as_str();
-        let title = title.strip_suffix(NOT_ALLOWED).unwrap_or(title);
-        let in_title = format!(" ({why})");
-        let title = title.strip_suffix(&in_title).unwrap_or(title);
-        Some(format!("{}: {why}", title.trim_end_matches('…')))
+        Some(format!("{}: {why}", self.name))
     }
 }
 
@@ -377,7 +374,7 @@ impl Palette {
                 &mut entries,
                 Target::Room(item.id.clone()),
                 item.category,
-                item.name.clone(),
+                Title::named(item.name.clone()),
                 item.hint.clone(),
                 item.name.clone(),
                 &[&alias],
@@ -506,14 +503,15 @@ fn push_entry(
     entries: &mut Vec<Entry>,
     target: Target,
     category: Category,
-    title: impl Into<String>,
+    title: Title,
     hint: Option<String>,
     subject: impl Into<String>,
     aliases: &[&str],
     why_not: Option<&str>,
     empty_group: u8,
 ) {
-    let title = title.into();
+    let name = title.name().to_owned();
+    let title = title.to_string();
     let title_lower = title.to_lowercase();
     let subject = subject.into().to_lowercase();
     let hint_lower = hint.as_deref().unwrap_or("").to_lowercase();
@@ -523,6 +521,7 @@ fn push_entry(
         target,
         category,
         title,
+        name,
         hint,
         enabled: why_not.is_none(),
         why_not: why_not.map(str::to_owned),
@@ -553,7 +552,7 @@ fn collect_themes(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             out,
             Target::Theme(name.clone()),
             Category::Theme,
-            format!("Theme: {name}"),
+            Title::named(format!("Theme: {name}")),
             hint,
             name.clone(),
             &[],

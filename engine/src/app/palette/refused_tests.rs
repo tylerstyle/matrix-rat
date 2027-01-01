@@ -166,11 +166,11 @@ fn a_grey_entry_is_told_in_plain_words() {
             "Attach a file: finish or cancel the edit first",
         ),
         (3, Action::Search, "Find in this room: no chat is open"),
-        // The title says it as well.
+        // (Also where the title names what is missing: with it, the demo could not do it either.)
         (
             0,
             Action::CatchUp,
-            "Catch up on unread messages: set summary_command first",
+            "Catch up on unread messages: the demo has no account to do this with",
         ),
     ] {
         let (name, arrange) = SITUATIONS[situation];
@@ -188,10 +188,11 @@ fn what_is_said_of_a_grey_entry_goes_with_the_next_key() {
         assert!(palette(&mut app).refusal().is_some());
         press(&mut app, next);
         assert!(palette(&mut app).refusal().is_none(), "{next:?}");
-        // Nor does it come back with the entry.
-        let mut screen = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        draw(&mut app, &mut screen);
+        // Nor does it come back with the entry, also when nothing was drawn between the two keys.
         press(&mut app, KeyCode::Up);
+        if next == KeyCode::Down {
+            assert_eq!(palette(&mut app).place.selected, row);
+        }
         assert!(palette(&mut app).refusal().is_none(), "{next:?}, then Up");
     }
 }

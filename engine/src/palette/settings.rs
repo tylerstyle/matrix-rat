@@ -3,6 +3,7 @@
 
 use super::actions::NO_ACCOUNT;
 use super::context::PaletteContext;
+use super::title::Title;
 use super::{Category, Entry, Target, push_entry};
 use crate::action::Action;
 use crate::modal::{Setting, SettingKind};
@@ -381,7 +382,7 @@ pub(super) fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             out,
             item.target,
             Category::Settings,
-            item.title,
+            Title::ours(item.title),
             item.hint,
             item.title,
             item.aliases,

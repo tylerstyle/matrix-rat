@@ -91,6 +91,9 @@ pub struct AudioCaps {
     pub paused: bool,
     /// Current playback speed setting (`1×`, `1.25×`, `1.5×`, `2×`).
     pub speed: crate::audio::PlaybackSpeed,
+    /// Why no sound can be played here, whatever is selected (SSH, no player); `None` where one
+    /// can. An account is needed besides.
+    pub play_refused: Option<&'static str>,
     /// Why playback speed cannot be changed here (e.g. `paplay`, SSH, no player); `None`
     /// when supported (`mpv`, `ffplay`, or browser).
     pub speed_refused: Option<&'static str>,
@@ -106,6 +109,7 @@ impl AudioCaps {
         can_pause: false,
         paused: false,
         speed: crate::audio::PlaybackSpeed::X1,
+        play_refused: None,
         speed_refused: None,
     };
 }

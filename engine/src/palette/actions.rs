@@ -6,13 +6,13 @@
 //! in `why_not`.
 
 use super::context::{NoteOffer, PaletteContext};
+use super::title::Title;
 use super::{Category, Entry, Target, audio_is_stop, push_entry};
 use crate::action::table::{About, InPalette};
 use crate::action::{Action, Pane};
 use crate::app::ComposeMode;
 use crate::identity::{Offer, Warning};
 use crate::keymap::{self, Context};
-use std::borrow::Cow;
 
 pub(super) fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
     for action in [
@@ -172,7 +172,7 @@ fn push_called(
     ctx: &PaletteContext,
     out: &mut Vec<Entry>,
     action: Action,
-    description: &str,
+    description: &'static str,
     key: Option<String>,
     group: u8,
 ) {
@@ -180,14 +180,14 @@ fn push_called(
     // What is typed is compared with the subject, and the shorter one comes first: for these two
     // the dots do not count.
     let subject = match matches!(action, Action::DeclineInvite | Action::WithdrawKnock) {
-        true => title.trim_end_matches('…'),
-        false => &title,
+        true => title.name().to_owned(),
+        false => title.to_string(),
     };
     push_entry(
         out,
         Target::Action(action),
         Category::Action,
-        &*title,
+        title,
         key,
         subject,
         words(action, ctx),
@@ -235,9 +235,15 @@ pub(super) fn why_not_this_room(ctx: &PaletteContext) -> Option<&'static str> {
     }
 }
 
-/// What is missing on this machine for the action, if something is. Its title says so as well.
-fn not_set_up(action: Action, ctx: &PaletteContext) -> Option<&'static str> {
-    let of_note = |offer: NoteOffer| match offer {
+/// Why the action cannot be done here, whatever is open or selected, if that is so: something is
+/// missing on this machine, which the title says as well. In the demo, what needs an account comes
+/// first: with what is missing it would still not go.
+fn not_here(action: Action, ctx: &PaletteContext) -> Option<&'static str> {
+    let without = |missing: Option<&'static str>| match ctx.connected {
+        true => missing,
+        false => Some(NO_ACCOUNT),
+    };
+    let missing = |offer: NoteOffer| match offer {
         NoteOffer::Unavailable(why) => Some(why),
         NoteOffer::NotThis
         | NoteOffer::Run
@@ -245,20 +251,28 @@ fn not_set_up(action: Action, ctx: &PaletteContext) -> Option<&'static str> {
         | NoteOffer::Hide
         | NoteOffer::Show => None,
     };
+    let transcript = |offer: NoteOffer| match offer.possible() {
+        true => None,
+        false => without(missing(offer)),
+    };
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "few actions need something installed"
     )]
     match action {
+        // One that plays is stopped.
+        Action::PlayAudio if ctx.audio.can_play || ctx.audio.active => None,
+        Action::PlayAudio => without(ctx.audio.play_refused),
         Action::PlaybackSpeed => ctx.audio.speed_refused,
-        Action::CatchUp => ctx.no_summary,
+        Action::CatchUp => without(ctx.no_summary),
         // One that runs is stopped, whatever became of the recorder since.
         Action::RecordVoice if ctx.recording => None,
         Action::RecordVoice => ctx.record_refused,
-        Action::Transcribe => of_note(ctx.notes.transcribe),
-        Action::Translate => of_note(ctx.notes.translate),
-        Action::TranscribeAgain => of_note(ctx.notes.transcribe_again),
-        Action::TranslateAgain => of_note(ctx.notes.translate_again),
+        Action::Transcribe => transcript(ctx.notes.transcribe),
+        Action::TranscribeAgain => transcript(ctx.notes.transcribe_again),
+        // (The demo translates.)
+        Action::Translate => missing(ctx.notes.translate),
+        Action::TranslateAgain => missing(ctx.notes.translate_again),
         _ => None,
     }
 }
@@ -268,7 +282,7 @@ fn not_set_up(action: Action, ctx: &PaletteContext) -> Option<&'static str> {
 ///
 /// Every action is named, so that a new one has to be placed.
 pub(super) fn why_not(action: Action, ctx: &PaletteContext) -> Option<&'static str> {
-    if let Some(why) = not_set_up(action, ctx) {
+    if let Some(why) = not_here(action, ctx) {
         return Some(why);
     }
     let sel = ctx.selection;
@@ -322,16 +336,15 @@ pub(super) fn why_not(action: Action, ctx: &PaletteContext) -> Option<&'static s
             message(sel.undecryptable, "this message is not waiting for its key")
         }
         Action::UserInfo => message(sel.can_user_info, "it is not known who sent this message"),
-        Action::SaveForLater | Action::RemindMe => {
-            message(sel.can_keep, "this message cannot be saved for later")
-        }
+        Action::SaveForLater => message(sel.can_keep, "this message cannot be saved for later"),
+        Action::RemindMe => message(sel.can_keep, "you cannot be reminded of this message"),
         Action::OpenPinned | Action::Search | Action::ComposeInEditor => in_open_room(),
         // About the room that room info would show, as in the room's menu.
         Action::OpenThreads | Action::OpenGallery => why_not_this_room(ctx),
         Action::InviteUser => why_not_this_room(ctx).or(ctx
             .may_not_invite
             .then_some("you are not allowed to invite people here")),
-        // (A summary needs its command too: `not_set_up`.)
+        // (A summary needs its command too: `not_here`.)
         Action::ArchiveRoom | Action::CatchUp => {
             why_not_this_room(ctx).or(unless(ctx.connected, NO_ACCOUNT))
         }
@@ -368,9 +381,10 @@ pub(super) fn why_not(action: Action, ctx: &PaletteContext) -> Option<&'static s
         Action::Open => message(sel.can_open, "there is nothing to open in this message"),
         Action::OpenThread => message(
             sel.can_open_thread,
-            match ctx.thread_open {
-                true => "this is already a thread",
-                false => "this message cannot have a thread now",
+            match (ctx.thread_open, in_pending) {
+                (true, _) => "this is already a thread",
+                (false, true) => NOT_IN_IT,
+                (false, false) => "this message cannot have a thread now",
             },
         ),
         Action::JumpToReply => message(sel.can_jump_to_reply, "this message is not a reply"),
@@ -517,14 +531,14 @@ fn why_not_identity(action: Action, ctx: &PaletteContext) -> Option<&'static str
     };
     let withdraws = action == Action::WithdrawVerification;
     if withdraws && ctx.own_replaced {
-        return Some("your own identity has changed: that comes first");
+        return Some("your own identity has changed, and that comes first");
     }
     if action == Action::IdentityChanges {
         return None;
     }
     match (warning?, withdraws) {
         (Warning::VerifiedChanged, false) => {
-            Some("they were verified: withdraw that, or verify them again")
+            Some("they were verified; withdraw that, or verify them again")
         }
         (Warning::Changed, true) => Some("they were not verified"),
         (Warning::Lapsed, _) => Some("verify them again instead"),
@@ -532,93 +546,89 @@ fn why_not_identity(action: Action, ctx: &PaletteContext) -> Option<&'static str
     }
 }
 
-/// What an action is called now. `description` is what its key or its row calls it.
+/// What an action is called now, with the reason where it cannot be done for want of something.
+/// `description` is what its key or its row calls it.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "every action is called something in the table; here are those that are called \
               otherwise at times"
 )]
-pub(super) fn title<'a>(
-    action: Action,
-    description: &'a str,
-    ctx: &PaletteContext,
-) -> Cow<'a, str> {
-    let on_or_not = |on: bool| match on {
-        true => Cow::Owned(format!("{description} (on)")),
-        false => Cow::Borrowed(description),
+pub(super) fn title(action: Action, description: &'static str, ctx: &PaletteContext) -> Title {
+    let ours = Title::ours;
+    let described = || Title::ours(description);
+    let noted = |title: Title, note: Option<&'static str>| match note {
+        Some(note) => title.with(note),
+        None => title,
     };
+    let on_or_not = |on: bool| noted(described(), on.then_some("on"));
     match action {
         // They have no key, so the table does not say what they are called.
-        Action::ApplyUpdate => "Reload for new build".into(),
-        Action::RestartWorker => "Restart connection".into(),
-        Action::ReadNotice => "Read the waiting notice".into(),
-        Action::ShowCrashNote => "View last crash note".into(),
+        Action::ApplyUpdate => ours("Reload for new build"),
+        Action::RestartWorker => ours("Restart connection"),
+        Action::ReadNotice => ours("Read the waiting notice"),
+        Action::ShowCrashNote => ours("View last crash note"),
 
-        Action::AcceptInvite => "Accept invite".into(),
-        Action::DeclineInvite => "Decline invite…".into(),
-        Action::WithdrawKnock => "Withdraw join request…".into(),
-        Action::ForwardMessage => "Forward message…".into(),
-        Action::GoToNewRoom => "Go to new room".into(),
-        Action::GoToOldRoom => "Go to old room".into(),
+        Action::AcceptInvite => ours("Accept invite"),
+        Action::DeclineInvite => ours("Decline invite…"),
+        Action::WithdrawKnock => ours("Withdraw join request…"),
+        Action::ForwardMessage => ours("Forward message…"),
+        Action::GoToNewRoom => ours("Go to new room"),
+        Action::GoToOldRoom => ours("Go to old room"),
         Action::CancelCompose => match ctx.compose_mode {
-            ComposeMode::Reply(_) => "Cancel reply".into(),
-            ComposeMode::Edit(_) => "Cancel edit".into(),
-            ComposeMode::Normal => Cow::Borrowed(description),
+            ComposeMode::Reply(_) => ours("Cancel reply"),
+            ComposeMode::Edit(_) => ours("Cancel edit"),
+            ComposeMode::Normal => described(),
         },
-        Action::Reply if ctx.selection.failed_retry => "Try sending again".into(),
+        Action::Reply if ctx.selection.failed_retry => ours("Try sending again"),
         Action::PinMessage => match ctx.selection.pinned {
-            true => "Unpin message".into(),
-            false => "Pin message".into(),
+            true => ours("Unpin message"),
+            false => ours("Pin message"),
         },
         Action::SaveForLater => match ctx.selection.kept {
-            true => "Remove message from saved".into(),
-            false => "Save message for later".into(),
+            true => ours("Remove message from saved"),
+            false => ours("Save message for later"),
         },
         Action::ToggleUnread => match ctx.open_unread {
-            Some(true) => "Mark this room as read".into(),
-            Some(false) | None => "Mark this room as unread".into(),
+            Some(true) => ours("Mark this room as read"),
+            Some(false) | None => ours("Mark this room as unread"),
         },
         Action::FilterUnread => on_or_not(ctx.filter_unread),
         Action::FilterPeople => on_or_not(ctx.filter_people),
         // Stopping where something plays and `x` would stop it.
         Action::PlayAudio => match audio_is_stop(ctx.audio) {
-            true => "Stop audio".into(),
-            false => "Play voice or audio message".into(),
+            true => ours("Stop audio"),
+            false => ours("Play voice or audio message"),
         },
         Action::PauseAudio => match ctx.audio.paused {
-            true => "Resume audio".into(),
-            false => "Pause audio".into(),
+            true => ours("Resume audio"),
+            false => ours("Pause audio"),
         },
-        Action::PlaybackSpeed => Cow::Owned(match ctx.audio.speed_refused {
-            Some(why) => format!("{description} ({why})"),
-            None => format!("{description} ({})", ctx.audio.speed.label()),
-        }),
+        Action::PlaybackSpeed => {
+            let speed = ctx.audio.speed.label();
+            described().with(ctx.audio.speed_refused.unwrap_or(speed))
+        }
         // Greyed with the reason where it is not set up.
         Action::Transcribe => note_title(ctx.notes.transcribe, crate::notes::NoteKind::Transcript),
         Action::Translate => note_title(ctx.notes.translate, crate::notes::NoteKind::Translation),
         Action::TranscribeAgain => again_title(ctx.notes.transcribe_again, description),
         Action::TranslateAgain => again_title(ctx.notes.translate_again, description),
         // Greyed with the reason where there is no summary command.
-        Action::CatchUp => match ctx.no_summary {
-            Some(why) => Cow::Owned(format!("Catch up on unread messages ({why})")),
-            None => "Catch up on unread messages (summary)".into(),
-        },
+        Action::CatchUp => {
+            ours("Catch up on unread messages").with(ctx.no_summary.unwrap_or("summary"))
+        }
         // Stopping while one runs; otherwise greyed with the reason where the machine
         // has nothing to record with.
-        Action::RecordVoice if ctx.recording => "Stop recording".into(),
-        Action::RecordVoice => match ctx.record_refused {
-            Some(why) => Cow::Owned(format!("{description} ({why})")),
-            None => Cow::Borrowed(description),
-        },
-        Action::PlayVoiceNote if ctx.playing_voice_note => "Stop waiting voice message".into(),
+        Action::RecordVoice if ctx.recording => ours("Stop recording"),
+        Action::RecordVoice => noted(described(), ctx.record_refused),
+        Action::PlayVoiceNote if ctx.playing_voice_note => ours("Stop waiting voice message"),
         Action::ContextMenu if ctx.focus == Pane::Timeline && !ctx.selection.has_selection => {
-            Cow::Owned(format!("{description} ({NONE_SELECTED})"))
+            described().with(NONE_SELECTED)
         }
         Action::AcceptIdentity => match &ctx.identity {
             Some(Offer::One {
                 name,
                 warning: Warning::Changed,
-            }) => Cow::Owned(format!("Accept {}'s new identity", palette_name(name))),
+            }) => Title::named(format!("Accept {}'s new identity", palette_name(name))),
             Some(
                 Offer::One {
                     warning: Warning::VerifiedChanged | Warning::Lapsed,
@@ -627,13 +637,13 @@ pub(super) fn title<'a>(
                 | Offer::Many(_)
                 | Offer::Lapsed(_),
             )
-            | None => Cow::Borrowed(description),
+            | None => described(),
         },
         Action::WithdrawVerification => match &ctx.identity {
             Some(Offer::One {
                 name,
                 warning: Warning::VerifiedChanged,
-            }) => Cow::Owned(format!(
+            }) => Title::named(format!(
                 "Withdraw the verification of {}",
                 palette_name(name)
             )),
@@ -645,9 +655,9 @@ pub(super) fn title<'a>(
                 | Offer::Many(_)
                 | Offer::Lapsed(_),
             )
-            | None => Cow::Borrowed(description),
+            | None => described(),
         },
-        _ => Cow::Borrowed(description),
+        _ => described(),
     }
 }
 
@@ -658,27 +668,21 @@ fn palette_name(name: &str) -> String {
 
 /// The palette's name for transcribing or translating: what it would do now, or why it
 /// is not on offer.
-fn note_title(offer: NoteOffer, kind: crate::notes::NoteKind) -> Cow<'static, str> {
-    match offer {
-        NoteOffer::Unavailable(why) => Cow::Owned(format!("{} ({why})", offer.title(kind))),
-        offer @ (NoteOffer::NotThis
-        | NoteOffer::Run
-        | NoteOffer::Stop
-        | NoteOffer::Hide
-        | NoteOffer::Show) => Cow::Borrowed(offer.title(kind)),
-    }
+fn note_title(offer: NoteOffer, kind: crate::notes::NoteKind) -> Title {
+    again_title(offer, offer.title(kind))
 }
 
 /// The same for making a transcript or a translation anew: it keeps its name, with the reason where
 /// it is not set up.
-fn again_title(offer: NoteOffer, description: &str) -> Cow<'_, str> {
+fn again_title(offer: NoteOffer, description: &'static str) -> Title {
+    let title = Title::ours(description);
     match offer {
-        NoteOffer::Unavailable(why) => Cow::Owned(format!("{description} ({why})")),
+        NoteOffer::Unavailable(why) => title.with(why),
         NoteOffer::NotThis
         | NoteOffer::Run
         | NoteOffer::Stop
         | NoteOffer::Hide
-        | NoteOffer::Show => Cow::Borrowed(description),
+        | NoteOffer::Show => title,
     }
 }
 
