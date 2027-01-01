@@ -911,6 +911,62 @@ fn what_was_deleted_in_a_session_that_ended_does_not_come_back_with_the_drafts_f
     }
 }
 
+/// The stored draft went on to the next session, with what had waited above it. Before that is told
+/// the user types something there, and takes it back; and that session ends for good as well. They
+/// have deleted nothing by that: the text of the drafts file still takes the place of the draft there
+/// was, and only what had waited stays above it.
+#[test]
+fn what_was_typed_and_taken_back_before_the_store_told_deletes_nothing() {
+    let next_session = |run: &mut Run, held: &str| {
+        run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        run.app.modal = None;
+        run.app.on_matrix(MatrixEvent::DraftsKept {
+            user_id: ME.to_owned(),
+            places: vec![run.scope.clone()],
+            noted: false,
+        });
+        run.work();
+        run.store.held = [(run.scope.clone(), held.to_owned())].into();
+        run.store.first.clear();
+        run.app.on_matrix(MatrixEvent::DraftsCameBack {
+            places: Some(vec![run.scope.clone()]),
+            note: None,
+        });
+        run.log_in();
+        run.work();
+        run.app.perform(Action::OpenRoom(1));
+    };
+    for typed in [false, true] {
+        let mut run = super::another_room();
+        run.app.perform(Action::OpenRoom(1));
+        run.answer();
+        run.pause();
+        assert_eq!(run.composer(), OLD, "{typed}");
+        let both = format!("it waited\n\n{OLD}");
+        next_session(&mut run, &both);
+        assert_eq!(run.composer(), "", "{typed}");
+        if typed {
+            run.app.perform(Action::Focus(Pane::Composer));
+            run.type_text("x");
+            // (It is stored as they go elsewhere.)
+            run.app.perform(Action::OpenRoom(0));
+            run.work();
+            assert_eq!(run.held(), format!("{both}\n\nx"));
+            run.app.perform(Action::OpenRoom(1));
+            run.app.perform(Action::Focus(Pane::Composer));
+            run.take_back(1);
+            assert_eq!(run.composer(), "");
+        }
+        next_session(&mut run, &both);
+        run.answer();
+        run.pause();
+        assert_eq!(run.composer(), both, "{typed}");
+        run.read_file(KEPT, false);
+        run.work();
+        assert_eq!(run.held(), format!("it waited\n\n{KEPT}"), "{typed}");
+    }
+}
+
 /// The drafts file is looked for, and the session ends for good; another account logs in before
 /// the answer comes. That there is none for the first says nothing of the file of the second:
 /// it is still to be read, and what was stored as its session began is known until then.

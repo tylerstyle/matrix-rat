@@ -628,7 +628,9 @@ impl OfflineDrafts {
             for (scope, draft) in std::mem::take(&mut bucket.resend_only) {
                 bucket.dirty.entry(scope).or_insert(draft);
             }
-            let empty = bucket.dirty.iter().filter(|(_, it)| it.text.is_empty());
+            // (Where the store's own was not told, the user has only taken back what they typed.)
+            let empty = bucket.dirty.iter();
+            let empty = empty.filter(|(_, it)| it.text.is_empty() && !it.below_stored);
             gone.extend(empty.map(|(scope, _)| scope.clone()));
             bucket.dirty.retain(|_, draft| !draft.text.is_empty());
         }
