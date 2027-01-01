@@ -66,6 +66,11 @@ impl Touch {
         )
     }
 
+    fn real_one_in_use(&mut self) -> bool {
+        self.keyboard.follow(self.page.state());
+        self.keyboard.in_use()
+    }
+
     fn enter(&mut self) -> FieldKeyAction {
         self.press(&KeyDown {
             key_code: 13,
@@ -173,5 +178,37 @@ fn a_real_keyboard_sends_with_enter_before_and_after_a_turn() {
             touch.size(width, height);
             assert_eq!(touch.enters(), [SENDS; 2], "{width}x{height}");
         }
+    }
+}
+
+/// A letter tells of a real keyboard for the focus, too, which asks more of it than Enter does.
+#[test]
+fn a_key_tells_of_a_real_keyboard_in_use_only_while_the_phones_own_is_closed() {
+    let letter = KeyDown {
+        key_code: 65,
+        ..down("a", "KeyA")
+    };
+    let proofs = [letter, down("ArrowDown", "ArrowDown"), down("1", "Digit1")];
+    for proof in proofs {
+        let mut phone = Touch::new((402.0, 874.0));
+        phone.size(402.0, 812.0);
+        // A Return, and what an input method is busy with, tell nothing.
+        phone.enter();
+        phone.press(&KeyDown {
+            key_code: 229,
+            ..proof
+        });
+        assert!(!phone.real_one_in_use());
+        phone.press(&proof);
+        assert!(phone.real_one_in_use(), "{}", proof.key);
+        // The phone's own opens, has keys that look the same, and closes again.
+        phone.size(402.0, 416.0);
+        assert!(!phone.real_one_in_use());
+        phone.press(&proof);
+        assert!(!phone.real_one_in_use());
+        phone.size(402.0, 812.0);
+        assert!(!phone.real_one_in_use(), "{}", proof.key);
+        phone.press(&proof);
+        assert!(phone.real_one_in_use());
     }
 }

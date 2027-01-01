@@ -391,11 +391,12 @@ impl Shell {
             self.field.sync_desktop(focus.as_ref(), wanted, force_sync);
             return;
         }
+        let real = self.hardware_keyboard().in_use();
         self.field
-            .sync(focus.as_ref(), gesture, force_sync, phone_enter_sends);
+            .sync(focus.as_ref(), gesture, force_sync, phone_enter_sends, real);
         // (What the field's own listeners do about its new focus comes after the work under way.)
         if let Ok(mut app) = self.app.try_borrow_mut() {
-            app.on_field_focus(self.field.is_dom_focused());
+            field::field_synced(&mut app, self.field.is_dom_focused(), real);
         }
     }
 

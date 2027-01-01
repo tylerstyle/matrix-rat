@@ -30,6 +30,7 @@ impl TextField {
         gesture: GestureFocus,
         force_sync: bool,
         phone_enter_sends: bool,
+        real_keyboard: bool,
     ) {
         let before = self.last_target.get();
         let after = focus.map(FieldTarget::from);
@@ -112,7 +113,12 @@ impl TextField {
         }
 
         // Known before any value is written: whether a control may get its caret now.
-        let plan = field::field_focus_plan(before, after, gesture, was_dom_focused);
+        let wanted = if real_keyboard && was_dom_focused {
+            after.map(FieldTarget::at_real_keyboard)
+        } else {
+            after
+        };
+        let plan = field::field_focus_plan(before, wanted, gesture, was_dom_focused);
 
         // Attach the new control first (while any old control stays mounted) so focus
         // transfers directly `old -> new` with no unfocused gap and the blur listener

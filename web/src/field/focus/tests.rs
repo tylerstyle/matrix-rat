@@ -369,6 +369,13 @@ fn active_room_filter_keeps_focus_while_passive_still_blurs() {
         );
     }
 
+    // Only the message box keeps the focus at a real keyboard: where a filter is passive, letters
+    // are keys of the room list.
+    for passive in [filter_passive, info_filter] {
+        assert_eq!(passive.at_real_keyboard(), passive);
+    }
+    assert!(composer.at_real_keyboard().auto_focus);
+
     // Passive RoomFilter ("Close chat" / after blur) and Room info "Filter" from
     // Palette STILL blur.
     for passive in [filter_passive, info_filter] {

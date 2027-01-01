@@ -250,5 +250,44 @@ export async function keyboardAfterTaps() {
   }
   ok("a keyboard that was put away stays away when the palette closes, however quick the next tap is",
     seen.every((one) => one.fits), seen.map((one) => one.says).join("; "));
+
+  // A real keyboard, whose keys come while nothing covers the page: a room that is opened has the
+  // focus in its message box, so that an accent goes in at once. The phone's own keyboard is what
+  // makes the page lower; what it sends, or sent before Android's Back closed it, counts for nothing.
+  await load();
+  seen = [];
+  const openDesign = async (what, wanted) => {
+    await openPalette(await bar("palette"));
+    await page.key("d", "KeyD", 68, 0, "d");
+    await page.cmd("Input.insertText", { text: "esig" });
+    await page.waitText(" design", 5000);
+    await sleep(100);
+    await page.key("Enter", "Enter", 13);
+    await look(what, wanted, "#design");
+  };
+  const own = async (open) => {
+    await page.size(390, open ? 446 : 844, true);
+    await page.waitGeometry((g) => (open ? g.rows < 30 : g.rows > 35) && fits(g));
+    await sleep(300);
+  };
+  await inRust();
+  await openDesign("a real one", "field-text");
+  await page.cmd("Input.insertText", { text: "é voilà" });
+  const accent = await page.waitText("é voilà", 5000);
+  await page.clearField();
+  await inRust();
+  await write();
+  await own(true);
+  await openDesign("the phone's own", "");
+  await inRust();
+  await write();
+  await page.key("a", "KeyA", 65, 0, "a");
+  await own(false);
+  const back = await keyboard();
+  await tapText(page, "B ²");
+  await look("the phone's own, after Back", "", "The usual place?");
+  ok("at a real keyboard an opened room takes an accent at once, and the phone's own is not taken for one",
+    accent && back.open === "field-text" && seen.every((one) => one.fits),
+    `accent=${accent}, after Back=${back.open || "no field"}; ${seen.map((one) => one.says).join("; ")}`);
   await page.close();
 }

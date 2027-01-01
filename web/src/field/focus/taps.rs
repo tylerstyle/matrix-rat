@@ -7,16 +7,25 @@ use matrix_rat_engine::engine::{
 };
 use ratzilla::ratatui::{Terminal, backend::TestBackend};
 
-use super::{FieldFocusPlan, GestureFocus, field_focus_plan, field_left};
-use crate::field::FieldTarget;
+use super::{FieldFocusPlan, GestureFocus, field_focus_plan, field_left, field_synced};
+use crate::field::tests::down;
+use crate::field::{FieldTarget, HardwareKeyboard, route_field_key};
+use crate::keybar::ModifierLatch;
+use crate::keys::KeyDown;
 use crate::storage::{BrowserStorage, MemoryStore};
+use crate::viewport::KeyboardState;
 
 /// A phone with the demo, whose text field gets the focus and loses it as the page's does.
 struct Phone {
     app: App,
     terminal: Terminal<TestBackend>,
     target: Option<FieldTarget>,
+    /// The field has the focus, and with it the keyboard is there: the phone's own, or a real one.
     keyboard: bool,
+    /// The phone's own keyboard. Nothing opens it while a real one is docked.
+    own: KeyboardState,
+    docked: bool,
+    judge: HardwareKeyboard,
 }
 
 impl Phone {
@@ -36,6 +45,9 @@ impl Phone {
             terminal: Terminal::new(TestBackend::new(41, 44)).unwrap(),
             target: None,
             keyboard: false,
+            own: KeyboardState::default(),
+            docked: false,
+            judge: HardwareKeyboard::default(),
         };
         phone.follow(GestureFocus::None);
         phone.tap("‹ Rooms");
@@ -58,10 +70,18 @@ impl Phone {
     /// What the shell does after each event, and what the field's own focus does then.
     fn follow(&mut self, gesture: GestureFocus) {
         let after = self.app.text_focus().as_ref().map(FieldTarget::from);
-        let plan = field_focus_plan(self.target, after, gesture, self.keyboard);
+        let real = self.judge.in_use();
+        let wanted = if real && self.keyboard {
+            after.map(FieldTarget::at_real_keyboard)
+        } else {
+            after
+        };
+        let plan = field_focus_plan(self.target, wanted, gesture, self.keyboard);
         self.target = after;
         self.keyboard = plan.ends_focused();
-        self.app.on_field_focus(self.keyboard);
+        field_synced(&mut self.app, self.keyboard, real);
+        let given = plan == FieldFocusPlan::Focus && !self.docked;
+        self.own_is(self.keyboard && (given || self.own.open));
         if plan == FieldFocusPlan::Focus {
             self.app
                 .on_event(InputEvent::Shell(ShellCommand::FocusText));
@@ -69,6 +89,35 @@ impl Phone {
         }
         let app = &mut self.app;
         self.terminal.draw(|frame| draw(frame, app)).unwrap();
+    }
+
+    fn own_is(&mut self, open: bool) {
+        self.own.openings += u32::from(open && !self.own.open);
+        self.own.open = open;
+        self.judge.follow(self.own);
+    }
+
+    /// A letter in the field, of whatever keyboard there is: an iPhone's own sends it as a real
+    /// one does.
+    fn letter(&mut self) {
+        assert!(self.keyboard);
+        let key = KeyDown {
+            key_code: 65,
+            ..down("a", "KeyA")
+        };
+        let (latch, kind) = (&mut ModifierLatch::default(), self.target.unwrap().kind);
+        route_field_key(&key, latch, kind, false, true, false, &mut self.judge);
+    }
+
+    fn dock(&mut self) {
+        self.docked = true;
+        self.own_is(false);
+    }
+
+    /// The Back of Android closes its keyboard, and the field does not lose the focus.
+    fn back(&mut self) {
+        assert!(self.keyboard && self.own.open);
+        self.own_is(false);
     }
 
     fn screen(&self) -> String {
@@ -164,6 +213,7 @@ impl Phone {
     /// The phone's own key that puts its keyboard away. The next tap comes before anything else.
     fn put_away(&mut self) {
         self.keyboard = false;
+        self.own_is(false);
         field_left(&mut self.app);
     }
 
@@ -606,5 +656,110 @@ fn what_is_sent_leaves_the_keyboard_open() {
         send(&mut phone);
         assert!(phone.shows("On my way"), "{}", phone.screen());
         assert!(phone.keyboard, "{how}");
+    }
+}
+
+/// Without the focus there is no accent of a dead key. Nobody writes in an opened room for all that.
+#[test]
+fn at_a_real_keyboard_the_message_box_keeps_the_focus() {
+    let go: [(&str, Step); 5] = [
+        ("a room of the palette by Enter", |phone| {
+            phone.look_up("design");
+            phone.press(BarKey::Enter);
+        }),
+        ("a room of the palette by a tap", |phone| {
+            phone.look_up("design");
+            phone.tap_last(" design");
+        }),
+        ("a room of the row", |phone| phone.tap("D ⁵")),
+        ("the next room", |phone| {
+            assert!(phone.app.press_bar_key(BarKey::Ctrl).is_none());
+            phone.press(BarKey::Down);
+        }),
+        ("the palette, closed again", |phone| {
+            phone.press(BarKey::Palette);
+            phone.press(BarKey::Esc);
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (how, go) in go {
+        let mut phone = Phone::in_room("rust");
+        phone.dock();
+        phone.tap_box();
+        phone.letter();
+        go(&mut phone);
+        assert!(!phone.shows("Command palette"), "{}", phone.screen());
+        let writes = phone.app.text_focus().unwrap().auto_focus();
+        if !phone.keyboard || phone.own.open || writes != phone.shows("#rust") {
+            wrong.push(how);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // Also where nothing was typed but in the palette.
+    let mut phone = Phone::in_room("rust");
+    phone.dock();
+    phone.press(BarKey::Palette);
+    phone.letter();
+    phone.type_in("design");
+    phone.press(BarKey::Enter);
+    assert!(phone.shows("#design") && phone.keyboard);
+    // The messages have the keys: the box has the focus no more.
+    phone.tap("New palette is up");
+    assert!(!phone.keyboard);
+}
+
+#[test]
+fn without_the_real_keyboard_it_goes_by_the_phones_own_again() {
+    let mut phone = Phone::in_room("rust");
+    phone.dock();
+    phone.tap_box();
+    phone.letter();
+    phone.look_up("design");
+    phone.press(BarKey::Enter);
+    assert!(phone.keyboard && !phone.own.open);
+    phone.docked = false;
+    // Nobody was writing in that room: a window over it leaves nothing behind.
+    phone.press(BarKey::Palette);
+    assert!(phone.own.open);
+    phone.press(BarKey::Esc);
+    assert!(!phone.keyboard && !phone.own.open);
+    // And where somebody writes, a room closes it.
+    phone.tap_box();
+    assert!(phone.own.open);
+    phone.look_up("nixos");
+    phone.press(BarKey::Enter);
+    assert!(phone.shows("#nixos"), "{}", phone.screen());
+    assert!(!phone.keyboard && !phone.own.open);
+}
+
+/// The letters came while it was open, and its focus is still there: nothing may bring it back.
+#[test]
+fn after_the_back_of_android_nothing_counts_as_a_real_keyboard() {
+    // What leaves the user in the message box.
+    let mut phone = Phone::in_room("rust");
+    phone.attach();
+    phone.tap_box();
+    phone.letter();
+    phone.back();
+    phone.tap_last("✕");
+    assert!(!phone.shows("a.txt"), "{}", phone.screen());
+    assert!(phone.keyboard && !phone.own.open);
+    // What leads elsewhere, from the box and from the palette's own field.
+    phone.tap("D ⁵");
+    assert!(phone.shows("#design"), "{}", phone.screen());
+    assert!(!phone.keyboard && !phone.own.open);
+    let open: [Step; 2] = [
+        |phone| phone.press(BarKey::Enter),
+        |phone| phone.tap_last(" nixos"),
+    ];
+    for open in open {
+        let mut phone = Phone::writing_in("rust");
+        phone.look_up("nixos");
+        phone.letter();
+        phone.back();
+        open(&mut phone);
+        assert!(phone.shows("#nixos"), "{}", phone.screen());
+        assert!(!phone.keyboard && !phone.own.open);
     }
 }

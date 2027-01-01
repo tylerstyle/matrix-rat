@@ -157,6 +157,25 @@ pub fn field_focus_plan(
     }
 }
 
+impl FieldTarget {
+    /// This target for [`field_focus_plan`] while a real keyboard is in use
+    /// ([`super::HardwareKeyboard::in_use`]) and the field has the focus. Nothing covers the chat,
+    /// so the message box keeps it: without it the browser makes no accent of a dead key, and no
+    /// input method works.
+    pub fn at_real_keyboard(mut self) -> Self {
+        self.auto_focus |= self.kind == TextKind::Composer;
+        self
+    }
+}
+
+/// Tells the app after a sync whether the field has the focus. At a real keyboard that says
+/// nothing of writing, as the box has it in a room that is only read, too.
+pub fn field_synced(app: &mut App, has_focus: bool, real_keyboard: bool) {
+    if !(has_focus && real_keyboard) {
+        app.on_field_focus(has_focus);
+    }
+}
+
 /// Whether the app took a field for a secret away by itself, and shows another field now, one
 /// for another secret included. The focus does not go on to that one: what the keyboard still
 /// sends was typed for the first. (Going from one field of a form to the next is a gesture of
