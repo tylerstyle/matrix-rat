@@ -216,6 +216,16 @@ fn a_page_that_was_never_seen_without_its_keyboard_keeps_the_height_it_is_told()
     assert_eq!(phone.stays(3, 874.0, 334.0), (334.0, true));
     assert_eq!(phone.stays(3, 402.0, 744.0), (744.0, true));
     assert!(!phone.enter_sends());
+    // The keyboard goes and leaves the focus: nobody knows that this is the whole page, which is
+    // lower than the screen. It is not made smaller for that, and Enter stays a new line.
+    assert_eq!(phone.stays(3, 402.0, 812.0), (812.0, true));
+    assert!(!phone.enter_sends());
+    // Once it was seen without a focus, it is known.
+    phone.focus(false);
+    assert_eq!(phone.stays(3, 402.0, 812.0), (812.0, false));
+    phone.focus(true);
+    assert_eq!(phone.told(20.0, 402.0, 812.0), (812.0, false));
+    assert_eq!(phone.told(100.0, 402.0, 744.0), (416.0, true));
 }
 
 #[test]

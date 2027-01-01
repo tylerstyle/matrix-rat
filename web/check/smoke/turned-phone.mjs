@@ -144,13 +144,31 @@ export async function keyboardOfATurnedIphone() {
     const strip = at("without the focus, the strip alone");
     ok("an iPhone without a focus in a field: the page has the height that iOS tells of",
       strip.height === 744 && !strip.open, short([strip]));
-    // A key that the phone's own keyboard does not have.
-    await page.key("ArrowLeft", "ArrowLeft", 37);
+    // A focus while the keyboard is there. The page looks every 250 ms anyway, so once proves little.
+    const focused = await page.eval(`(async () => {
+      const field = document.getElementById("field-text");
+      const height = () => Math.round(document.body.getBoundingClientRect().height);
+      const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+      const found = [];
+      for (let i = 0; i < 4; i++) {
+        field.blur();
+        await wait(600);
+        const without = height();
+        field.focus();
+        await wait(60);
+        found.push([without, height()]);
+      }
+      return found;
+    })()`);
+    ok("an iPhone whose keyboard is there as a field gets the focus: the message box is above it at once",
+      focused.every(([without, height]) => without === 744 && height === 416), JSON.stringify(focused));
+    // Cmd alone, which the phone's own keyboard does not have, and which goes no further in the app.
+    await page.key("Meta", "MetaLeft", 91, 4);
     await sleep(100);
     const real = await look(page);
     const sent = await letterAndEnter(page);
-    ok("an iPhone with a real keyboard after all: an arrow key gives the page its height back, and Enter sends",
-      real.height === 744 && !real.open && sent.text === "" && sent.typing, short([{ at: "arrow", ...real }, { at: "Enter", ...sent }]));
+    ok("an iPhone with a real keyboard after all: Cmd gives the page its height back, and Enter sends",
+      real.height === 744 && !real.open && sent.text === "" && sent.typing, short([{ at: "Cmd", ...real }, { at: "Enter", ...sent }]));
   } finally {
     await turned.page.close().catch(() => {});
   }
