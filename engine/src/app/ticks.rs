@@ -111,11 +111,13 @@ impl App {
     }
 
     /// A new day on the clock: the dates and day lines are laid out again with it, so
-    /// that yesterday's messages say so without a restart or a new message.
+    /// that yesterday's messages say so without a restart or a new message; and so does
+    /// when they were read.
     fn date_tick(&mut self) {
         let today = self.date_clock.today();
         if today != self.today {
             self.today = today;
+            self.tell_read_times();
             self.dirty = true;
         }
     }

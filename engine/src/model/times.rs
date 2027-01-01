@@ -2,7 +2,7 @@
 //! somebody read it.
 //!
 //! The worker writes these words with what it makes. The app writes them again when the user's time
-//! zone becomes another one (`app/time_zone.rs`). Both do it here.
+//! zone becomes another one or a new day begins (`app/time_zone.rs`). Both do it here.
 
 use jiff::ZonedDateTime;
 use jiff::civil::Date;
@@ -36,6 +36,11 @@ impl Message {
             self.day = day_line(date, now.date());
             self.date = Some(date);
         }
+        self.tell_read_times(now);
+    }
+
+    /// Writes when it was read, seen at `now`: the day is among the words where it is not today.
+    pub(crate) fn tell_read_times(&mut self, now: &ZonedDateTime) {
         for reader in &mut self.read_by.readers {
             reader.tell_time(now);
         }

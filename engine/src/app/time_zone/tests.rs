@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -5,7 +7,7 @@ use crate::app::App;
 use crate::matrix::{MatrixEvent, MatrixHandle};
 use crate::model::{ItemRef, Message, ReadBy, Reader, Room, RoomKind, ThreadSummary};
 use crate::time::Zone;
-use crate::time::given::GivenZone;
+use crate::time::given::{GivenClock, GivenZone};
 
 /// 2026-12-16, 22:50 UTC.
 const LATE: u64 = 1_797_461_400_000;
@@ -113,4 +115,32 @@ fn the_room_under_an_open_thread_follows_the_time_zone_too() {
     assert_eq!(times(app.messages()), [("07:50", 17)], "the thread");
     let open = app.open_index().unwrap();
     assert_eq!(times(app.room_messages_of(open)), [("07:50", 17)]);
+}
+
+/// The worker says nothing at midnight where nothing happens.
+#[test]
+fn what_was_read_yesterday_says_so_from_midnight_on_also_in_a_quiet_room() {
+    let _zone = GivenZone::hours_east(0);
+    let clock = GivenClock::start();
+    let noon = u64::try_from(Zone::Local.now().timestamp().as_millisecond()).unwrap();
+    let begins = Message {
+        thread: Some(ThreadSummary::default()),
+        ..message("one", noon - 5 * MINUTE)
+    };
+    let mut app = app_with(vec![begins]);
+    app.rooms[1].messages = vec![message("two", noon - 3 * MINUTE)];
+    app.open_thread(0);
+    app.on_tick();
+    let read = |messages: &[Message]| messages[0].read_by.readers[0].time.clone();
+    let open = app.open_index().unwrap();
+    assert_eq!(read(app.room_messages_of(open)), "11:56");
+
+    clock.pass(Duration::from_secs(13 * 60 * 60));
+    app.take_dirty();
+    app.on_tick();
+    assert!(app.take_dirty(), "a new day is drawn");
+    assert_eq!(read(app.room_messages_of(open)), "Yesterday 11:56");
+    assert_eq!(read(&app.rooms[1].messages), "Yesterday 11:58");
+    app.on_tick();
+    assert!(!app.take_dirty(), "only once");
 }
