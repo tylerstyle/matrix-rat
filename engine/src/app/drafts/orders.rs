@@ -3,9 +3,8 @@
 //! one of its own, so that it can be told what became of it.
 //!
 //! What is not in it: a logout, a room that is left (its drafts go with it), files that are
-//! attached, a drafts file that cannot be read, and a process that is killed (but for what an
-//! earlier one has left). Another account writes one draft, and is seen to have nothing of all
-//! this.
+//! attached, a drafts file that cannot be read, and what a page of the browser leaves to the next
+//! one. Another account writes one draft, and is seen to have nothing of all this.
 //!
 //! | File | Holds |
 //! |---|---|
@@ -101,6 +100,8 @@ enum Ends {
     WhatWaits,
     /// So it is, and see [`World::devices`].
     OnNewDevices,
+    /// So it is, and see [`World::cuts`].
+    CutShort,
 }
 
 struct World {
@@ -118,6 +119,10 @@ struct World {
     /// The password for a session that has ended may give another one, on a new device: that has a
     /// store of its own, and nobody says so to the app. With dice of their own, too.
     devices: Option<Dice>,
+    /// The program may be killed at any step, also in the middle of the start of a session, or
+    /// another page takes that over. Reads of the store fail, and old stores are gone. With dice
+    /// of their own, too.
+    cuts: Option<Dice>,
     /// The user misses what waited, sessions end for good more often, and the drafts file is
     /// read late.
     misses: bool,
@@ -242,7 +247,9 @@ impl World {
             quick: dice.one_in(2),
             field,
             waiting: (ends != Ends::WithNothing).then_some(Dice(!seed)),
-            devices: (ends == Ends::OnNewDevices).then_some(Dice(seed.rotate_left(32))),
+            devices: matches!(ends, Ends::OnNewDevices | Ends::CutShort)
+                .then_some(Dice(seed.rotate_left(32))),
+            cuts: (ends == Ends::CutShort).then_some(Dice(!seed.rotate_left(16))),
             misses: false,
             asides: Vec::new(),
             note: Note::default(),
@@ -505,8 +512,11 @@ impl World {
     // ----- the rest ----------------------------------------------------------------
 
     fn step(&mut self) {
+        if self.cut_rolls(24) {
+            self.steps.push("killed".to_owned());
+            self.is_killed();
         // While the login form is open the keys are its own.
-        if self.session && self.misses && self.waiting_rolls(6) {
+        } else if self.session && self.misses && self.waiting_rolls(6) {
             match self.waiting_rolls(4) {
                 true => self.end_and_quit(),
                 false => self.miss_what_waited(),
@@ -717,6 +727,13 @@ fn a_draft_survives_a_password_that_gives_a_new_device() {
     go_through((0..ORDERS).map(u64::from), &[Ends::OnNewDevices]);
 }
 
+/// Nor is what a start has brought back that ended in the middle, be it that the program was killed,
+/// or that another page took over; nor what a run has stored that was killed.
+#[test]
+fn a_draft_survives_a_start_that_is_cut_short() {
+    go_through((0..ORDERS).map(u64::from), &[Ends::CutShort]);
+}
+
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
 const FAILED_ONCE: [u64; 123] = [
@@ -736,6 +753,11 @@ const FAILED_ONCE: [u64; 123] = [
 
 #[test]
 fn a_draft_survives_the_orders_that_lost_one_before() {
-    let ends = [Ends::WithNothing, Ends::WhatWaits, Ends::OnNewDevices];
+    let ends = [
+        Ends::WithNothing,
+        Ends::WhatWaits,
+        Ends::OnNewDevices,
+        Ends::CutShort,
+    ];
     go_through(FAILED_ONCE.into_iter(), &ends);
 }

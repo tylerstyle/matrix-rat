@@ -27,7 +27,10 @@ impl World {
                 self.known.push(room);
             }
         }
-        self.what_waited_comes_back(calm);
+        if !self.what_waited_comes_back(calm) {
+            self.steps.push("  and is cut short".to_owned());
+            return self.is_killed();
+        }
         self.events.push_back(MatrixEvent::LoggedIn {
             user_id: ME.to_owned(),
         });

@@ -265,6 +265,52 @@ impl World {
         self.only_a_part_is_in_the_file();
         self.newer_in_the_file();
         self.tell_all();
+        self.begins_anew(calm);
+    }
+
+    /// The program is killed, or its page loaded anew. What was written last is in no store, and the
+    /// drafts file is as it was.
+    pub(super) fn is_killed(&mut self) {
+        if self.up && self.session {
+            while !self.queue.is_empty() && !self.cut_rolls(3) {
+                self.work();
+            }
+        }
+        if self.cut_rolls(2) {
+            self.change_file();
+        }
+        self.confirmed.clear();
+        let there = self.on_the_disk();
+        self.only_open(|word| !there.contains(word));
+        for (word, (_, fate)) in &self.words {
+            if matches!(fate, Fate::Sent | Fate::Deleted) && there.contains(word) {
+                self.may_return.insert(word.clone());
+            }
+        }
+        self.the_file_is_behind();
+        self.only_a_part_is_in_the_file();
+        self.tell_all();
+        self.begins_anew(false);
+    }
+
+    /// The file takes the place of what the store has. That may be older than what this run has
+    /// written there: the run had not read the file yet, or not changed it since. What came back
+    /// from an older store is not of this run, and stays all the same.
+    fn the_file_is_behind(&mut self) {
+        let of_asides = self.words_of_asides();
+        let drafts = self.file.iter().flat_map(|file| &file.drafts);
+        let mut newer = HashSet::new();
+        for draft in drafts.filter(|draft| !draft.below_stored) {
+            let scope = (draft.room_id.clone(), draft.thread.clone());
+            let stored = self.store.get(&scope).map_or("", String::as_str);
+            let left: HashSet<&str> = words_of(&draft.text).collect();
+            let gone = words_of(stored).filter(|word| !left.contains(word));
+            newer.extend(gone.map(str::to_owned));
+        }
+        self.only_open(|word| newer.contains(word) && !of_asides.contains(word));
+    }
+
+    fn begins_anew(&mut self, calm: bool) {
         (self.app, self.commands) = new_app();
         self.up = true;
         self.restarting = false;
