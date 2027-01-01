@@ -227,6 +227,8 @@ export async function sessionRooms(page) {
       `${sizeNote(gBefore)} -> ${sizeNote(gSmall)} -> ${sizeNote(gRestored)}, kept=${keptSmall}/${keptRestored}`);
     await page.screenshot("9b-live-room.png");
 
+    await draftsLeft(page, "Live Room Check");
+
     // Draft flushed immediately on visibilitychange(hidden) (before the idle save) and survives reload.
     const openChatRoom = () => openRoomOn(page, "Live Room Check");
     await page.key("3", "Digit3", 51, 1);
@@ -293,7 +295,6 @@ export async function sessionRooms(page) {
     await page.key("c", "KeyC", 67, 2);
     await page.waitGone(phDraft, 5000);
     await sleep(1600);
-    await draftsLeft(page, "Live Room Check");
 
     // Sync nudge on return from background (visibilitychange visible, online, pageshow non-persisted):
     // leaves a healthy running sync (< 10 s since last response) alone, restarts a stale sync

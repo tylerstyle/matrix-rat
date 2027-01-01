@@ -59,7 +59,7 @@ impl<S: KeyValue> DraftsLeft<S> {
         }
     }
 
-    /// Nobody is logged in any more, or what was found cannot be read.
+    /// Nobody is logged in any more.
     pub fn forget(&self) {
         if !self.gone.get() {
             self.write(&[]);

@@ -47,7 +47,7 @@ fn left_with(drafts: &[(&str, usize)]) -> Vec<Vec<(String, usize)>> {
     each.collect()
 }
 
-/// The browser gives a tab little room, and may refuse even that: what the user was writing just
+/// The browser gives the app little room, and may refuse even that: what the user was writing just
 /// now goes before all others, of which as many as possible are kept, and is there a second time
 /// alone.
 #[test]
@@ -72,7 +72,7 @@ fn a_page_leaves_the_draft_of_the_open_conversation_before_all_others() {
     assert!(left_with(&[]).is_empty());
 }
 
-/// What is in the tab's storage may be anything.
+/// What is in the browser's storage may be anything.
 #[test]
 fn what_cannot_be_read_of_a_page_before_is_refused() {
     let whole = |version: u32, text: &str| {

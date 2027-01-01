@@ -105,13 +105,11 @@ impl Shell {
             // configuration and the saved messages are not stored).
             app.add_demo_space();
         } else {
-            // What the page before this one left of its drafts, for the login that is to come.
-            if let Some(drafts_left) = &drafts_left
-                && let Some(left) = drafts_left.found()
-                && !app.keep_what_a_page_left(&left)
-            {
+            // What the page before this one left of its drafts, for the login that is to come. (With
+            // that it goes from there, also if it cannot be read.)
+            let left = drafts_left.as_ref().and_then(DraftsLeft::found);
+            if left.is_some_and(|left| !app.keep_what_a_page_left(&left)) {
                 dom::log_kind("the drafts that a page left could not be read");
-                drafts_left.forget();
             }
             app.set_config_stored(true);
             if let Some(room_id) = dom::session_get(OPEN_ROOM_KEY) {
