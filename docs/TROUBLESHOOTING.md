@@ -55,7 +55,7 @@ The status line says how the connection is:
 | `synced` | your server has answered |
 | `connecting…` | the first answer is still to come |
 | `no answer` | nothing from the server for 40 seconds |
-| `offline` | the connection is lost; matrix-rat keeps trying |
+| `offline` | the connection is lost, or the server has a problem; matrix-rat keeps trying |
 
 You do not have to do anything. matrix-rat connects again by itself, also when your computer wakes up. Messages that failed because of
 the connection say `trying again` and go out once the server answers.

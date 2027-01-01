@@ -345,6 +345,7 @@ fn log_out_asks_no_more_when_its_row_goes_out_of_sight() {
             at: "12:34".into(),
             in_a_row: 3,
             reload: false,
+            answered: false,
         };
         screen.app.on_matrix(MatrixEvent::SyncTrouble(trouble));
         screen.draw();

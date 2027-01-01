@@ -279,6 +279,7 @@ impl App {
                 self.worker_restarted = false;
                 self.session_restarting = false;
                 self.worker_state = WorkerState::Running;
+                self.sync_answer_is_old();
                 if restarted && !already_cleared {
                     self.stash_sent_drafts_for_restart();
                     let rescue = self.clear_in_flight_for_restart();
@@ -351,6 +352,7 @@ impl App {
             MatrixEvent::Sync(status) => {
                 self.sync = Some(status);
                 if self.sync == Some(SyncStatus::Synced) {
+                    self.sync_answer_is_old();
                     // The connection is back: older history that could not be loaded is
                     // asked for again: at once if its place is on screen (also in a full
                     // view, where only scrolling up asks otherwise), else once it is.

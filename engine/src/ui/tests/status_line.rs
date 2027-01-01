@@ -21,6 +21,7 @@ fn status_line_offers_a_reload_when_the_sync_keeps_failing() {
         at: "07:20".to_owned(),
         in_a_row: 4,
         reload: true,
+        answered: false,
     };
     for (width, height, key_bar) in [(100u16, 30u16, false), (41, 23, true), (36, 23, true)] {
         let mut app = App::demo();

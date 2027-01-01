@@ -945,6 +945,7 @@ impl Worker {
                                 at: crate::time::Zone::Local.now().strftime("%H:%M").to_string(),
                                 in_a_row: failed.in_a_row,
                                 reload: failed.reload,
+                                answered: false,
                             };
                             self.emit(MatrixEvent::SyncTrouble(told.clone()));
                             trouble = Some(told);
@@ -1004,6 +1005,7 @@ impl Worker {
                             }
                             if let Some(trouble) = trouble.as_mut().filter(|trouble| trouble.reload) {
                                 trouble.reload = false;
+                                trouble.answered = false;
                                 self.emit(MatrixEvent::SyncTrouble(trouble.clone()));
                             }
                         }
@@ -1031,7 +1033,7 @@ impl Worker {
                         } else if let State::Error(err) = &state {
                             sync_seen.has_ended();
                             let why = sync_why(err);
-                            retry.heard(sync_heard(err));
+                            let answered = retry.heard(sync_heard(err));
                             let failed = retry.failed(why, crate::time::Instant::now());
                             tracing::warn!(
                                 %why,
@@ -1050,6 +1052,7 @@ impl Worker {
                                 at: crate::time::Zone::Local.now().strftime("%H:%M").to_string(),
                                 in_a_row: failed.in_a_row,
                                 reload: failed.reload,
+                                answered,
                             };
                             self.emit(MatrixEvent::SyncTrouble(now.clone()));
                             trouble = Some(now);

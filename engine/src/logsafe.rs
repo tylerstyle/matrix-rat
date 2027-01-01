@@ -17,6 +17,7 @@ use std::sync::Arc;
 use matrix_sdk::authentication::oauth::OAuthError;
 use matrix_sdk::authentication::oauth::error::{
     OAuthAuthorizationCodeError, OAuthClientRegistrationError, OAuthDiscoveryError,
+    RequestTokenError,
 };
 use matrix_sdk::encryption::identities::RequestVerificationError;
 use matrix_sdk::encryption::recovery::RecoveryError;
@@ -115,11 +116,6 @@ impl Why {
         matches!(self, TIMED_OUT | REQUEST_TIMED_OUT)
     }
 
-    /// Whether the server answered with what nobody can read.
-    pub fn is_unreadable(self) -> bool {
-        matches!(self, UNREADABLE_ANSWER | BROKEN_ANSWER)
-    }
-
     /// What this says of the server. Everybody who wants to know whether it is there goes by this.
     pub fn heard(self) -> Heard {
         match self {
@@ -130,6 +126,8 @@ impl Why {
             | MORE_IS_ASKED
             | NOT_OFFERED
             | REFUSED_LOGIN
+            | LOGIN_TROUBLE
+            | LOGIN_ERROR
             // (It was an answer that led there.)
             | PLAIN_HTTP => Heard::Answered,
             REQUEST_TIMED_OUT => Heard::Unknown,
@@ -147,8 +145,13 @@ impl Why {
     /// Whether the server said no to what it was asked. One that has a problem or too much to do has
     /// decided nothing: the same may be asked again later.
     pub fn is_refusal(self) -> bool {
-        matches!(self, Self::Http { status, .. }
-            if (400..500).contains(&status) && status != 408 && status != 429)
+        match self {
+            Self::Http { status, .. } => {
+                (400..500).contains(&status) && status != 408 && status != 429
+            }
+            REFUSED_LOGIN => true,
+            Self::Io(_) | Self::Network(_) | Self::Word(_) => false,
+        }
     }
 
     /// For the user, after "Could not …: ". Our own words, as the log's: nothing of the
@@ -183,7 +186,9 @@ impl Why {
             Self::Word("no homeserver") => "no Matrix server was found there",
             Self::Word("OAuth: not offered") => "the server does not offer it",
             Self::Word("OAuth: cancelled") => "it was cancelled in the browser",
-            Self::Word("OAuth: refused") => "the server refused",
+            REFUSED_LOGIN => "the server refused",
+            LOGIN_TROUBLE => "the server has a problem; try again later",
+            LOGIN_ERROR => "the server answered with an error",
             Self::Word(word) if word.starts_with("store") || word.starts_with("event cache") => {
                 "this device could not read or write what it keeps"
             }
@@ -819,20 +824,57 @@ fn client_build(err: &ClientBuildError) -> Why {
 /// left out like any other's.
 fn oauth(err: &OAuthError) -> Why {
     use OAuthAuthorizationCodeError as A;
+    use OAuthClientRegistrationError as C;
+    use RequestTokenError as R;
     #[expect(clippy::wildcard_enum_match_arm, reason = "foreign OAuthError")]
     match err {
         OAuthError::Discovery(err) => discovery(err),
-        OAuthError::ClientRegistration(OAuthClientRegistrationError::NotSupported) => NOT_OFFERED,
-        // (The request that failed is in some of these, but not as their cause.)
-        OAuthError::ClientRegistration(OAuthClientRegistrationError::OAuth(err)) => {
-            token_request(err)
-        }
-        OAuthError::RefreshToken(err) | OAuthError::AuthorizationCode(A::RequestToken(err)) => {
-            token_request(err)
-        }
+        OAuthError::ClientRegistration(C::NotSupported) => NOT_OFFERED,
         OAuthError::AuthorizationCode(A::Cancelled) => Why::Word("OAuth: cancelled"),
-        OAuthError::AuthorizationCode(A::Authorization(_)) => REFUSED_LOGIN,
+        OAuthError::ClientRegistration(C::OAuth(R::ServerResponse(said))) => {
+            account_service_said(said.error().as_str())
+        }
+        OAuthError::RefreshToken(R::ServerResponse(said))
+        | OAuthError::AuthorizationCode(A::RequestToken(R::ServerResponse(said))) => {
+            account_service_said(said.error().as_ref())
+        }
+        OAuthError::AuthorizationCode(A::Authorization(said)) => {
+            account_service_said(said.error().as_str())
+        }
+        // An answer without an error that the SDK can read. It keeps nothing of its status.
+        OAuthError::ClientRegistration(C::OAuth(R::Parse(..) | R::Other(_)) | C::FromJson(_))
+        | OAuthError::RefreshToken(R::Parse(..) | R::Other(_))
+        | OAuthError::AuthorizationCode(A::RequestToken(R::Parse(..) | R::Other(_))) => {
+            UNREADABLE_ANSWER
+        }
+        // (The request that failed is in these, but not as their cause.)
+        OAuthError::ClientRegistration(C::OAuth(R::Request(err)))
+        | OAuthError::RefreshToken(R::Request(err))
+        | OAuthError::AuthorizationCode(A::RequestToken(R::Request(err))) => login_request(err),
         _ => OAUTH,
+    }
+}
+
+/// What the error `code` of an answer of the account service says. The service chooses it, and some
+/// have a text there: nothing of it is kept.
+fn account_service_said(code: &str) -> Why {
+    match code {
+        // RFC 6749, 4.1.2.1 and 5.2
+        "invalid_request"
+        | "unauthorized_client"
+        | "access_denied"
+        | "unsupported_response_type"
+        | "invalid_scope"
+        | "invalid_client"
+        | "invalid_grant"
+        | "unsupported_grant_type"
+        // RFC 7591, 3.2.2
+        | "invalid_redirect_uri"
+        | "invalid_client_metadata"
+        | "invalid_software_statement"
+        | "unapproved_software_statement" => REFUSED_LOGIN,
+        "server_error" | "temporarily_unavailable" => LOGIN_TROUBLE,
+        _ => LOGIN_ERROR,
     }
 }
 
@@ -840,20 +882,13 @@ fn oauth(err: &OAuthError) -> Why {
 /// so none was refused.
 fn discovery(err: &OAuthDiscoveryError) -> Why {
     use OAuthDiscoveryError as D;
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "foreign OAuthDiscoveryError"
-    )]
     match err {
         D::Http(err) => http(err),
         D::NotSupported => NOT_OFFERED,
         D::Json(_) => UNREADABLE_ANSWER,
         D::Validation(_) | D::Url(_) => Why::Word("invalid input"),
         // (The request that failed is in it, but not as its cause.)
-        D::Oidc(err) => match kind(err) {
-            OTHER => OAUTH,
-            why => why,
-        },
+        D::Oidc(err) => login_request(err),
         _ => OAUTH,
     }
 }
@@ -861,13 +896,17 @@ fn discovery(err: &OAuthDiscoveryError) -> Why {
 /// A login by the browser failed, and nothing more is known.
 const OAUTH: Why = Why::Word("OAuth");
 const NOT_OFFERED: Why = Why::Word("OAuth: not offered");
+/// The account service said no.
 const REFUSED_LOGIN: Why = Why::Word("OAuth: refused");
+/// It said that it has a problem of its own.
+const LOGIN_TROUBLE: Why = Why::Word("OAuth: server in trouble");
+/// It answered with an error that is not known here: whether that is a no, nobody knows.
+const LOGIN_ERROR: Why = Why::Word("OAuth: unknown error");
 
-/// A request to the server that logs in: the request itself failed, which one of the causes says,
-/// or the server said no, and then there is none.
-fn token_request(err: &(dyn Error + 'static)) -> Why {
+/// A request for a login by the browser that failed itself: why, if one of the causes says so.
+fn login_request(err: &(dyn Error + 'static)) -> Why {
     let why = kind(err);
-    if why == OTHER { REFUSED_LOGIN } else { why }
+    if why == OTHER { OAUTH } else { why }
 }
 
 /// D-Bus errors can carry the bus address and the other side's own words.
@@ -976,6 +1015,8 @@ pub(crate) mod tests {
             Why::Word("authentication needed"),
             Why::Word("OAuth: not offered"),
             Why::Word("OAuth: refused"),
+            Why::Word("OAuth: server in trouble"),
+            Why::Word("OAuth: unknown error"),
         ];
         let nobody = [
             Why::Network("no connection"),
@@ -1291,7 +1332,7 @@ pub(crate) mod tests {
     /// Where the login is made was all that was asked: that is no login which the server refused.
     #[test]
     fn a_server_that_does_not_say_where_to_log_in_has_refused_no_login() {
-        use matrix_sdk::authentication::oauth::error::{HttpClientError, RequestTokenError};
+        use matrix_sdk::authentication::oauth::error::HttpClientError;
         let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
         for (err, word) in [
             (
@@ -1312,10 +1353,102 @@ pub(crate) mod tests {
         assert_eq!(kind(&err).in_words(), "the server does not offer it");
     }
 
+    /// What comes of a login by the browser whose account service answered with the error `code`,
+    /// wherever that can happen.
+    fn answered_by_the_account_service(code: &str) -> [OAuthError; 4] {
+        use OAuthAuthorizationCodeError as A;
+        use matrix_sdk::authentication::oauth::error::RequestTokenError::ServerResponse;
+        let said = serde_json::json!({ "error": code, "error_description": "for @alice" });
+        let token = || ServerResponse(serde_json::from_value(said.clone()).unwrap());
+        let page = serde_json::from_value(said.clone()).unwrap();
+        let client = ServerResponse(serde_json::from_value(said.clone()).unwrap());
+        [
+            OAuthError::ClientRegistration(OAuthClientRegistrationError::OAuth(client)),
+            OAuthError::RefreshToken(token()),
+            OAuthError::AuthorizationCode(A::RequestToken(token())),
+            OAuthError::AuthorizationCode(A::Authorization(page)),
+        ]
+    }
+
+    /// The SDK hands over what the account service said, without the status of its answer.
+    #[test]
+    fn an_account_service_in_trouble_has_refused_nothing() {
+        let trouble = "the server has a problem; try again later";
+        let mut wrong = Vec::new();
+        for (code, expected) in [
+            ("invalid_client_metadata", "the server refused"),
+            ("invalid_redirect_uri", "the server refused"),
+            ("invalid_client", "the server refused"),
+            ("invalid_grant", "the server refused"),
+            ("invalid_request", "the server refused"),
+            ("server_error", trouble),
+            ("temporarily_unavailable", trouble),
+            // (The homeserver's own errors have a text there.)
+            (
+                "Too many requests of @alice:example.org",
+                "the server answered with an error",
+            ),
+        ] {
+            for err in answered_by_the_account_service(code) {
+                let why = kind(&err);
+                if why.in_words() != expected {
+                    wrong.push(format!("{code}: {}", why.in_words()));
+                }
+                assert_eq!(why.heard(), Heard::Answered, "{code}");
+                let text = shown(why);
+                assert!(!text.contains("alice"), "{text}");
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Nothing of an answer that is no JSON, or of a request that was not made, says that the server
+    /// refused.
+    #[test]
+    fn an_account_service_that_nobody_understood_has_refused_nothing() {
+        use OAuthAuthorizationCodeError as A;
+        use matrix_sdk::authentication::oauth::error::HttpClientError;
+        let unreadable = || RequestTokenError::Other("expected value at line 1".to_owned());
+        let none_asked =
+            || RequestTokenError::Request(HttpClientError::Other("https://example.org".to_owned()));
+        let no_json = serde_json::from_str::<u8>("<html>").unwrap_err();
+        let mut wrong = Vec::new();
+        for (err, expected) in [
+            (
+                OAuthClientRegistrationError::OAuth(RequestTokenError::Other("empty".to_owned()))
+                    .into(),
+                "the server's answer could not be read",
+            ),
+            (
+                OAuthClientRegistrationError::FromJson(no_json).into(),
+                "the server's answer could not be read",
+            ),
+            (
+                OAuthError::RefreshToken(unreadable()),
+                "the server's answer could not be read",
+            ),
+            (
+                OAuthError::AuthorizationCode(A::RequestToken(unreadable())),
+                "the server's answer could not be read",
+            ),
+            (
+                OAuthError::RefreshToken(none_asked()),
+                "something unexpected went wrong",
+            ),
+        ] {
+            let why = kind(&err);
+            if why.in_words() != expected {
+                wrong.push(format!("{why}: {}", why.in_words()));
+            }
+            assert!(!shown(why).contains("example.org"), "{why}");
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// The answer to the request for a new token is not the answer to the one that needed it.
     #[test]
     fn a_token_that_could_not_be_renewed_is_named_by_a_word() {
-        use matrix_sdk::authentication::oauth::error::{HttpClientError, RequestTokenError};
+        use matrix_sdk::authentication::oauth::error::HttpClientError;
         let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
         let lost = RequestTokenError::Request(HttpClientError::Io(lost));
         let err = RefreshTokenError::OAuth(Arc::new(OAuthError::RefreshToken(lost)));

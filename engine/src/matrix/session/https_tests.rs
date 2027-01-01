@@ -124,7 +124,7 @@ fn refused<T>(login: Result<T>) -> String {
     shown
 }
 
-async fn by_browser(
+pub(super) async fn by_browser(
     paths: &Paths,
     homeserver: &str,
     events: &UnboundedSender<MatrixEvent>,
