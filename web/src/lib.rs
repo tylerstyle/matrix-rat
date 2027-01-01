@@ -45,6 +45,7 @@ pub mod avatars;
 pub mod bar_hold;
 pub mod bitmaps;
 pub mod canvas_encode;
+pub mod drafts_left;
 pub mod emoji;
 pub mod field;
 pub mod files;

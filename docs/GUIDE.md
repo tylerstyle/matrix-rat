@@ -225,7 +225,9 @@ back; if there are more, or one is far too long for a message, matrix-rat tells 
 there. It does this for sessions that end while version 1.9.5 or a later one runs. A draft that an older version
 left in a thread is found once you have opened that thread.
 
-Drafts are kept in the encrypted store. **There is one exception:** if the terminal app ends while it cannot
+Drafts are kept in the encrypted store. **There are two exceptions.** In the browser, what you typed right
+before you closed or reloaded the page may wait outside of it, as plain text in the browser's storage, until the
+next start has put it in. And if the terminal app ends while it cannot
 reach that store, because the connection had stopped or the disk was full, it writes
 them to `pending-drafts.json` in the profile's data folder. That is **plain text**, readable by your user
 only. The next start with the same account puts the drafts back and removes the file. The file holds one

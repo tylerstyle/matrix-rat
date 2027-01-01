@@ -47,7 +47,12 @@ pairing follows `prefers-color-scheme` while the app runs. `?demo` in the addres
   one frame when something changed or the window was resized. A new size goes to the app before that
   draw, so nothing is drawn once at the old size.
 - Leaving the page needs no saving: what goes to `localStorage` is written at once, and the SDK's
-  send queue lies in IndexedDB.
+  send queue lies in IndexedDB. The drafts are the exception: a write into IndexedDB that is begun as
+  the page goes may never be done. So the page leaves those that the store has not confirmed in
+  `localStorage` (`mr.pending_drafts`, `web/src/drafts_left.rs`), and the next one puts them back in
+  the way the terminal app does with its `pending-drafts.json`. There they are plain text, beside the
+  key of the encrypted store, so no less protected than in it. They go as soon as the store has them,
+  and with a logout. Only the page that has the login touches them.
 
 **Keys and mouse** come from our own listeners, never ratzilla's: those know no paste, touch, wheel or
 input methods, and sit on the grid, which is replaced on a resize (ratzilla #192).

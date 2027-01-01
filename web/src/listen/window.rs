@@ -44,16 +44,16 @@ pub(super) fn install(
         })
     })?;
 
-    // Save the active draft immediately and clear any typed secret before the page
-    // suspends into the back-forward cache or unloads.
+    // Save the active draft immediately, leave those that are not stored yet to the next page, and
+    // clear any typed secret before the page suspends into the back-forward cache or unloads.
     on(window, "pagehide", with(shell, page_goes))?;
     // A listener of its own, after the one above: between the two the worker has its turn,
     // and mostly begins the save of the draft that was asked for there, which may then finish.
     // Mostly, not always: while it waits for something else, the save comes after this and is
-    // refused in a page that goes into the back-forward cache, or that has no Web Locks. What
-    // was typed was stored before, as typing paused, at `beforeunload` or as the page was
-    // hidden, so that at most the last words are lost, where the browser said neither before
-    // it left the page. The page loads anew when it is shown again, in any case
+    // refused in a page that goes into the back-forward cache, or that has no Web Locks. Nor need a
+    // save that was begun be done before the page is gone. The next page has the draft all the
+    // same: what the store has not confirmed was left to it (`Shell::leave_drafts`), before the
+    // login goes to another page here. The page loads anew when it is shown again, in any case
     // (`dom::reload_when_shown_again`).
     on(window, "pagehide", |event| {
         lock::on_pagehide(is_persisted(&event));
@@ -142,6 +142,7 @@ fn page_goes(shell: &Rc<Shell>, _: &Event) {
     shell.close_emoji_and_notify();
     shell.cancel_recording_and_notify();
     shell.run(Work::FlushDraft);
+    shell.leave_drafts();
     shell.field().wipe_secret();
 }
 
@@ -152,7 +153,7 @@ fn before_unload(shell: &Rc<Shell>, event: &Event) {
     // The draft goes to the store now, not only at `pagehide`: on a reload or
     // a navigation the page runs on while the next one loads, time for the store's
     // write; at `pagehide` the page is about to go, and a write begun then may not
-    // be finished.
+    // be finished. (What is not by then is left to the next page, `Shell::leave_drafts`.)
     if !shell.stopped() {
         shell.run(Work::FlushDraft);
     }

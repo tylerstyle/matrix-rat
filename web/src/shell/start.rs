@@ -4,6 +4,7 @@
 
 use super::grid::GridBackend;
 use super::{Failed, OPEN_ROOM_KEY, Shell, Work, run_from};
+use crate::drafts_left::DraftsLeft;
 use crate::field::{self, GestureFocus};
 use crate::keybar::{self, KeyBarMode};
 use crate::notify::{self, DeliveryState};
@@ -46,6 +47,9 @@ impl Shell {
                 Box::new(BrowserStorage::new(MemoryStore::default()))
             }
         };
+        // (The demo is in the same browser as the app, and has nothing to do with its drafts.)
+        let drafts_left = (!demo).then(LocalStore::of_page).flatten();
+        let drafts_left = drafts_left.map(DraftsLeft::new);
         let mut page_note: Option<&'static str> = None;
         // Settings that cannot be read are set aside, and the page starts with the
         // defaults (crate::storage::load_config).
@@ -101,6 +105,14 @@ impl Shell {
             // configuration and the saved messages are not stored).
             app.add_demo_space();
         } else {
+            // What the page before this one left of its drafts, for the login that is to come.
+            if let Some(drafts_left) = &drafts_left
+                && let Some(left) = drafts_left.found()
+                && !app.keep_what_a_page_left(&left)
+            {
+                dom::log_kind("the drafts that a page left could not be read");
+                drafts_left.forget();
+            }
             app.set_config_stored(true);
             if let Some(room_id) = dom::session_get(OPEN_ROOM_KEY) {
                 app.set_reopen_room(room_id);
@@ -231,6 +243,7 @@ impl Shell {
             demo,
             closed: Cell::new(false),
             draft_refused: Rc::default(),
+            drafts_left,
             by_itself: Cell::new(true),
             storage_kept: Cell::new(false),
             worker,
