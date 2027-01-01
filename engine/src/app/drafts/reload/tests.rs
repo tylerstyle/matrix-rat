@@ -131,6 +131,7 @@ fn what_cannot_be_read_of_a_page_before_is_refused() {
     assert!(app.keep_what_a_page_left(&serde_json::to_string(&file).unwrap()));
     let kept = app.offline_drafts.unmerged_file.expect("it was read");
     assert_eq!(kept.1.len(), MAX_DRAFTS);
+    assert!(kept.1.iter().all(|draft| !draft.room_id.is_empty()));
 }
 
 /// A page on which nobody is logged in leaves what it found as it is: also the demo.
