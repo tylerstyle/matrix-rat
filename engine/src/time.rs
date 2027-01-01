@@ -63,12 +63,13 @@ impl Zone {
         self.at(Timestamp::now())
     }
 
-    /// What tells this zone from another one: see [`Offsets`].
+    /// What tells this zone from another one: see [`Offsets`]. `now` is on this zone's clock.
     pub fn offsets(&self, now: &ZonedDateTime) -> Offsets {
-        Offsets([0, 91, 182, 273].map(|days| {
+        let ago = |days: i64| {
             let then = now.timestamp() - SignedDuration::from_hours(24 * days);
             self.at(then).offset().seconds()
-        }))
+        };
+        Offsets([now.offset().seconds(), ago(91), ago(182), ago(273)])
     }
 
     /// The moment this zone's clock shows `wall`: of a time it shows twice (the clocks go
