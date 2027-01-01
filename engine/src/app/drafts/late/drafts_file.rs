@@ -870,6 +870,47 @@ fn what_an_account_was_told_is_known_after_a_session_of_another_one() {
     }
 }
 
+/// What came back in a new session stands above the draft there was, and the user deletes it all.
+/// That session ends for good as well, and only then the drafts file is read. The text there
+/// replaces the draft there was, and nothing of what was deleted comes back above it: nor does it
+/// if that is all the file has.
+#[test]
+fn what_was_deleted_in_a_session_that_ended_does_not_come_back_with_the_drafts_file() {
+    for (file, is_left) in [(KEPT, KEPT), ("it waited", ""), (OLD, "")] {
+        for (stored, quits) in [(false, false), (false, true), (true, false), (true, true)] {
+            let why = format!("{file:?}, stored: {stored}, quits: {quits}");
+            let mut run = super::another_room();
+            run.app.perform(Action::OpenRoom(1));
+            run.answer();
+            run.pause();
+            assert_eq!(run.composer(), OLD, "{why}");
+            run.new_device_with("it waited");
+            run.app.perform(Action::OpenRoom(1));
+            run.answer();
+            // (They have a look at it first.)
+            run.pause();
+            assert_eq!(run.composer(), format!("it waited\n\n{OLD}"), "{why}");
+            run.clear();
+            if stored {
+                run.pause();
+                assert_eq!(run.held(), "", "{why}");
+            }
+            run.new_device();
+            assert_eq!(run.held(), "", "{why}");
+            if quits {
+                run.must_log_in_again();
+                let left = run.quit_before_the_file_is_read(&[(file, false)]);
+                let left = left.into_iter().map(|(text, _)| text);
+                assert_eq!(left.collect::<String>(), is_left, "{why}");
+            } else {
+                run.read_file(file, false);
+                run.work();
+                assert_eq!(run.held(), is_left, "{why}");
+            }
+        }
+    }
+}
+
 /// The drafts file is looked for, and the session ends for good; another account logs in before
 /// the answer comes. That there is none for the first says nothing of the file of the second:
 /// it is still to be read, and what was stored as its session began is known until then.
