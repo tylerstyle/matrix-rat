@@ -273,7 +273,7 @@ impl App {
         if tell {
             self.drafts.told_unsaved = Some(Instant::now());
             self.show_toast(
-                "Could not store a draft: it is kept here and tried again, but would not \
+                "Could not store a draft; it is kept here and tried again, but would not \
                  survive a restart yet",
             );
         }

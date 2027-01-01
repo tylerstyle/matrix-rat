@@ -112,7 +112,8 @@ one.
 In a window with more fields and buttons than there is room for above the keyboard, a swipe brings the others into sight.
 
 **At the bottom** you see only what is going on, such as a sound, an upload or a reminder. The state of the connection is in **Settings →
-Connection**.
+Connection**. A message that does not fit there is cut, and a tap shows all of it. Of a failure you still see
+the reason.
 
 ## What only the terminal app does
 

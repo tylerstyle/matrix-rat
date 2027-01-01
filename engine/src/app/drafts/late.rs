@@ -336,8 +336,8 @@ impl Run {
         self.new_device_with("");
     }
 
-    /// The same; what waited to be sent when the session ended is a draft in the new store,
-    /// before the app hears of that (`matrix::waited`).
+    /// The same; what waited to be sent when the session ended is a draft in the new store, and
+    /// the app hears where before all else (`matrix::waited`).
     fn new_device_with(&mut self, waited: &str) {
         self.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         self.app.modal = None;
@@ -347,6 +347,10 @@ impl Run {
             self.store
                 .held
                 .insert(self.scope.clone(), waited.to_owned());
+            self.app.on_matrix(MatrixEvent::DraftsCameBack {
+                places: Some(vec![self.scope.clone()]),
+                note: None,
+            });
         }
         self.log_in();
         self.work();

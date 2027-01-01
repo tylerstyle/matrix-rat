@@ -98,8 +98,6 @@ const STORES_GONE_REAUTH: &str = "The local stores of this session are gone, so 
 /// given back.
 const STORES_GONE_RELOGIN: &str = "The local stores of this session are gone; log in again.";
 const NOT_THIS_SESSIONS: &str = "The saved session here is another one, or could not be read.";
-const NO_WHOAMI: &str = "Could not reach the homeserver; try again here.";
-const WHOAMI_REFUSED: &str = "The homeserver refused the new login; try again here.";
 const NOT_CONFIRMED: &str = "The homeserver did not confirm the new login; try again here.";
 
 /// How long a request of the login's own (the token request, `whoami`, giving tokens
@@ -1444,31 +1442,33 @@ async fn whoami(
     http: &matrix_sdk::reqwest::Client,
     homeserver: &Url,
     access_token: &str,
-) -> Result<(matrix_sdk::ruma::OwnedUserId, String), &'static str> {
+) -> Result<(matrix_sdk::ruma::OwnedUserId, String), String> {
     let whoami = format!(
         "{}/_matrix/client/v3/account/whoami",
         homeserver.as_str().trim_end_matches('/')
     );
     let bearer = Zeroizing::new(format!("Bearer {access_token}"));
+    let failed = |err: matrix_sdk::reqwest::Error| {
+        page::log_kind(if crate::logsafe::kind(&err).is_refusal() {
+            "whoami was refused"
+        } else {
+            "nothing came of whoami"
+        });
+        oauth::not_confirmed(&err)
+    };
     let answer = http
         .get(whoami)
         .header("Authorization", bearer.as_str())
         .timeout(WAIT)
         .send()
         .await
-        .map_err(|_| {
-            page::log_kind("whoami failed");
-            NO_WHOAMI
-        })?;
+        .and_then(matrix_sdk::reqwest::Response::error_for_status)
+        .map_err(failed)?;
     drop(bearer);
-    if !answer.status().is_success() {
-        page::log_kind("whoami was refused");
-        return Err(WHOAMI_REFUSED);
-    }
-    let body = answer.text().await.map_err(|_| NO_WHOAMI)?;
+    let body = answer.text().await.map_err(failed)?;
     oauth::read_whoami(&body).map_err(|_| {
         page::log_kind("whoami named no device, or nothing");
-        NOT_CONFIRMED
+        NOT_CONFIRMED.to_owned()
     })
 }
 

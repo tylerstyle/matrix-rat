@@ -33,15 +33,30 @@ const READS: u8 = 3;
 pub fn below_stored(stored: &str, written: &str) -> String {
     if stored.trim().is_empty() {
         written.to_owned()
-    } else if written.trim().is_empty()
-        || stored.trim() == written.trim()
-        || stored
-            .strip_suffix(written)
-            .is_some_and(|above| above.ends_with("\n\n"))
-    {
+    } else if written.trim().is_empty() || above_written(stored, written).is_some() {
         stored.to_owned()
     } else {
         format!("{stored}\n\n{written}")
+    }
+}
+
+/// What is in `stored` without `written` at its end. (If two older stores had that, it is there
+/// twice.)
+pub fn without_written<'a>(mut stored: &'a str, written: &str) -> &'a str {
+    while let Some(above) = above_written(stored, written) {
+        stored = above;
+    }
+    stored
+}
+
+/// What stands above `written` in `stored`, if that ends with it.
+fn above_written<'a>(stored: &'a str, written: &str) -> Option<&'a str> {
+    if written.trim().is_empty() {
+        None
+    } else if stored.trim() == written.trim() {
+        Some("")
+    } else {
+        stored.strip_suffix(written)?.strip_suffix("\n\n")
     }
 }
 
@@ -108,6 +123,8 @@ struct Conversation {
     asked: bool,
     /// How often it could not be read as a draft was to go below it.
     unread: u8,
+    /// The UI has written something below it.
+    below: bool,
 }
 
 impl Conversation {
@@ -144,6 +161,7 @@ impl StoredDrafts {
                 }),
                 asked: false,
                 unread: 0,
+                below: false,
             })
     }
 
@@ -200,7 +218,26 @@ impl StoredDrafts {
         }
         let first = conversation.first.clone();
         let text = match first.read(room, thread).await {
-            Ok(stored) => below_stored(stored, &text),
+            Ok(stored) => {
+                // (An older session had put the text there already, and the UI did not hear so:
+                // what it writes next takes the place of that as well.)
+                let before = match std::mem::replace(&mut conversation.below, true) {
+                    false => without_written(stored, &text),
+                    true => stored,
+                };
+                if before != stored {
+                    let before = First {
+                        text: OnceCell::new_with(Some(before.to_owned())),
+                        ..First::default()
+                    };
+                    // (In one step: who is about to tell the UI the other one does, or this is told.)
+                    if first.told.swap(true, Ordering::Relaxed) {
+                        before.is_over();
+                    }
+                    conversation.replace(before);
+                }
+                below_stored(before, &text)
+            }
             Err(err) if conversation.unread < READS => {
                 conversation.unread += 1;
                 return Err(err);
@@ -407,6 +444,48 @@ mod tests {
         assert_eq!(below_stored("old", "old"), "old");
         // It is not, where the stored one only ends with the same letters.
         assert_eq!(below_stored("renew", "new"), "renew\n\nnew");
+    }
+
+    /// The store of a session that ended has what the UI wrote, which did not hear so, and keeps
+    /// it: it is the first that the next session is given. What becomes of it there takes the place
+    /// of that, and only what stands above it is told as from before. What merely reads the same
+    /// while the user types is no such thing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_an_older_session_has_put_there_is_not_there_twice_once_it_is_changed() {
+        let server = Server {
+            joined: vec![ROOM],
+            ..Server::default()
+        };
+        let client = server.client().await;
+        let room = client
+            .get_room(&RoomId::parse(ROOM).expect("a room id"))
+            .expect("the account is in the room");
+        for thread in [None, Some("$root:localhost")] {
+            let twice = ("old\n\nnew\n\nnew", "old");
+            for (there, above) in [("old\n\nnew", "old"), ("new", ""), twice] {
+                save(&room, thread, there.to_owned()).await.expect("saved");
+                let mut drafts = StoredDrafts::default();
+                let overtaken = drafts.tell(ROOM, thread).expect("not told yet");
+                for text in ["new", "newer"] {
+                    let saved = drafts.save(&room, thread, text.to_owned(), true).await;
+                    saved.expect("saved");
+                    let stored = load(&room, thread).await.expect("it can be read");
+                    assert_eq!(stored, below_stored(above, text));
+                }
+                assert_eq!(overtaken.to_tell(), None);
+                assert_eq!(drafts.to_tell(ROOM, thread).as_deref(), Some(above));
+                assert_eq!(drafts.to_tell(ROOM, thread), None, "told once");
+            }
+
+            save(&room, thread, "old".to_owned()).await.expect("saved");
+            let mut drafts = StoredDrafts::default();
+            for text in ["ol", "old", "older"] {
+                let saved = drafts.save(&room, thread, text.to_owned(), true).await;
+                saved.expect("saved");
+            }
+            let stored = load(&room, thread).await.expect("it can be read");
+            assert_eq!(stored, "old\n\nolder");
+        }
     }
 
     /// Blanks alone are no draft for whoever looks for one, so none is stored.

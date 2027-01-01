@@ -50,7 +50,9 @@ impl OfflineDrafts {
                 }
             }
             if let Some(draft) = self.file_waits.get_mut(scope).filter(|_| file)
+                // (Or the store has it with more above it: a draft that was told since.)
                 && let Some(rest) = without(&draft.text, text)
+                    .or_else(|| holds(text, &draft.text).then_some(""))
             {
                 if rest.is_empty() {
                     self.file_waits.remove(scope);
@@ -61,8 +63,11 @@ impl OfflineDrafts {
                 }
                 self.file_changed = true;
             }
-            // (Only a draft that nobody has touched may still give way to that of the file.)
-            if *text != self.as_told(owner, scope) || !self.is_as_told(owner, scope, text) {
+            // (Only a draft that nobody has touched may still give way to that of the file. Where the
+            // last was no text nothing came, and the file still speaks of what the store has.)
+            let untouched =
+                || *text == self.as_told(owner, scope) && self.is_as_told(owner, scope, text);
+            if !text.is_empty() && !untouched() {
                 came_back.push(scope.clone());
             }
         }

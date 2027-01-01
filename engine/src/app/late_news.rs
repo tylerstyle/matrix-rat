@@ -182,6 +182,7 @@ fn by_hand(generation: u64) -> Vec<MatrixEvent> {
             at: "07:20".into(),
             in_a_row: 3,
             reload: true,
+            answered: true,
         }),
         MatrixEvent::CaughtUp,
         MatrixEvent::Rooms(vec![room("!a", "Alpha")]),

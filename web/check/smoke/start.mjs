@@ -82,6 +82,7 @@ export async function plain() {
   // The account service gives tokens, and the homeserver is asked whose they are (all
   // faked: nothing leaves the page). `whoami` is its answer, `revokes` the status of each
   // answer to a revocation. What the page asked for, and what its login screen says then.
+  // (Status 0: nobody answers.)
   noted.secret("token", "smoke-access-1", "smoke-refresh-1");
   const comesBack = async (state, login, whoami, revokes, said) => {
     const script = await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
@@ -103,6 +104,7 @@ export async function plain() {
         }
         if (url === 'https://matrix.example.org/_matrix/client/v3/account/whoami') {
           window.__back.whoami += 1;
+          if (${whoami.status} === 0) throw new TypeError('faked: no answer');
           return answer(url, ${whoami.status}, ${JSON.stringify(whoami.body)});
         }
         if (url === 'https://account.example.org/revoke') {
@@ -121,26 +123,31 @@ export async function plain() {
     await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: script.identifier });
     return { there, asked, text: await page.text() };
   };
-  const unsaid = { status: 500, body: { errcode: "M_UNKNOWN", error: "faked" } };
   const again = { reauth: true, reauth_user: "@me:example.org" };
   const loggedOut = "The login was not kept: its new session was logged out again.";
-  const REFUSED_LOGIN = "The homeserver refused the new login";
-
-  // A login again whose user the homeserver does not say may be of the device whose keys
-  // are here: it is not ended.
-  let came = await comesBack("5tate5", again, unsaid, [200], REFUSED_LOGIN);
-  ok("a login again that the homeserver does not confirm is not revoked: it may be the device in use",
-    came.there && came.asked?.tokens === 1 && came.asked?.whoami === 1 && came.asked?.revoked.length === 0 &&
-      timesSaid(came.text, "The login was not kept") === 0,
-    JSON.stringify({ there: came.there, ...came.asked }));
-  // A new login is: with its refresh token alone, and it is said once. A server may refuse
-  // the second token of a login that is over.
-  came = await comesBack("5tate6", {}, unsaid, [200, 400], REFUSED_LOGIN);
-  ok("a new login that the homeserver does not confirm is revoked with one token, and said to be, once",
-    came.there && came.asked?.revoked.join() === "refresh_token (the refresh token)" &&
-      timesSaid(came.text, loggedOut) === 1 && timesSaid(came.text, "The login was not kept") === 1,
-    JSON.stringify({ there: came.there, ...came.asked, said: timesSaid(came.text, loggedOut) }));
-  await page.screenshot("1-not-confirmed.png");
+  let came;
+  for (const [what, status, errcode, said] of [
+    ["has a problem", 500, "M_UNKNOWN", "Could not log in: the server has a problem; try again later."],
+    ["is not reached", 0, "", "Could not log in: the server could not be reached."],
+    ["says no", 403, "M_FORBIDDEN", "The homeserver refused the new login; try again here."],
+  ]) {
+    const unsaid = { status, body: { errcode, error: "faked" } };
+    // A login again whose user the homeserver does not say may be of the device whose keys
+    // are here: it is not ended.
+    came = await comesBack(`5tate5.${status}`, again, unsaid, [200], said);
+    ok(`a login again that the homeserver does not confirm, as it ${what}, is not revoked: it may be the device in use`,
+      came.there && came.asked?.tokens === 1 && came.asked?.whoami === 1 && came.asked?.revoked.length === 0 &&
+        timesSaid(came.text, "The login was not kept") === 0,
+      JSON.stringify({ there: came.there, ...came.asked }));
+    // A new login is: with its refresh token alone, and it is said once. A server may refuse
+    // the second token of a login that is over.
+    came = await comesBack(`5tate6.${status}`, {}, unsaid, [200, 400], said);
+    ok(`a new login that the homeserver does not confirm, as it ${what}, is revoked with one token, and said to be, once`,
+      came.there && came.asked?.revoked.join() === "refresh_token (the refresh token)" &&
+        timesSaid(came.text, loggedOut) === 1 && timesSaid(came.text, "The login was not kept") === 1,
+      JSON.stringify({ there: came.there, ...came.asked, said: timesSaid(came.text, loggedOut) }));
+    await page.screenshot(`1-not-confirmed-${status}.png`);
+  }
   // A login again as another account, the session gone meanwhile (logged out in another
   // tab), and the account service does not end it: whose list of devices has it, and no
   // word of a "Log out", which this screen has not.
@@ -177,6 +184,58 @@ export async function plain() {
   await page.eval("(() => { localStorage.removeItem('mr.session'); return true; })()");
   after = await page.eval(KEPT);
   ok("nothing of a login that is not kept stays in the page", !after.record && !after.passphrase && !after.pending);
+  await registers(page);
+}
+
+// What the login screen says where the account service does not register this page (all of it
+// faked): refused it has only where it says so, and not while it has a problem of its own.
+async function registers(page) {
+  const [homeserver, service] = ["https://matrix.example.org", "https://account.example.org"];
+  const metadata = {
+    issuer: `${service}/`, authorization_endpoint: `${service}/authorize`, token_endpoint: `${service}/token`,
+    registration_endpoint: `${service}/register`, revocation_endpoint: `${service}/revoke`,
+    response_types_supported: ["code"], response_modes_supported: ["query", "fragment"],
+    grant_types_supported: ["authorization_code", "refresh_token"], code_challenge_methods_supported: ["S256"],
+  };
+  const versions = { versions: ["v1.15"], unstable_features: { "org.matrix.simplified_msc3575": true } };
+  for (const [what, status, body, said] of [
+    ["is down", 503, "<html>Service Unavailable</html>", "Could not log in: the server's answer could not be read."],
+    ["has a problem", 500, '{"error":"server_error"}', "Could not log in: the server has a problem; try again later."],
+    ["says no", 400, '{"error":"invalid_client_metadata"}', "The account service refused to register this page."],
+  ]) {
+    const script = await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+      const origFetch = window.fetch;
+      window.__asked = 0;
+      window.fetch = async function (input, init) {
+        const url = typeof input === 'string' ? input : (input && input.url) || '';
+        const at = [${JSON.stringify(homeserver)}, ${JSON.stringify(service)}].find((it) => url.startsWith(it));
+        if (!at) return origFetch(input, init);
+        const path = url.slice(at.length);
+        let [status, body] = [404, '{"errcode":"M_NOT_FOUND","error":"faked"}'];
+        if (path === '/_matrix/client/versions') [status, body] = [200, ${JSON.stringify(JSON.stringify(versions))}];
+        if (path.endsWith('/auth_metadata')) [status, body] = [200, ${JSON.stringify(JSON.stringify(metadata))}];
+        if (path === '/register') {
+          window.__asked += 1;
+          [status, body] = [${status}, ${JSON.stringify(body)}];
+        }
+        const answer = new Response(body, { status, headers: { 'Content-Type': 'application/json' } });
+        Object.defineProperty(answer, 'url', { value: url });
+        return answer;
+      }; })()` });
+    await page.eval("(() => { localStorage.removeItem('mr.oauth.clients'); return true; })()");
+    await page.navigate(pageUrl);
+    await page.waitText("Log in to Matrix");
+    await page.clearField();
+    await page.type(homeserver);
+    const button = await page.find("Log in with browser");
+    if (button) await page.click(button[0], button[1]);
+    const there = await page.waitFor((text) => timesSaid(text, said) > 0, JSON.stringify(said), 15000);
+    const asked = await page.eval("window.__asked");
+    await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: script.identifier });
+    ok(`an account service that ${what} (${status}) is said to have refused the page only if it did`,
+      there && asked === 1, JSON.stringify({ button: button !== null, asked }));
+  }
+  await page.screenshot("1-not-registered.png");
 }
 
 // --- The test build's leftovers: offline / refused / corrupt -------------------------

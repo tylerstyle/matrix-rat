@@ -107,7 +107,7 @@ impl World {
             let aside = self.app.drafts.aside.contains_key(&scope);
             let stashed = !self.app.attach.stashed(&scope).is_empty();
             let editing = self.editing() && self.app.attach_scope().as_ref() == Some(&scope);
-            if !(self.changed.contains(&scope) || aside || stashed || editing) {
+            if !(self.changed.contains_key(&scope) || aside || stashed || editing) {
                 continue;
             }
             let mut there = self.texts_of(&scope);
@@ -145,10 +145,11 @@ impl World {
     pub(super) fn beside_what_came_back(&mut self, scope: &Scope, gone: &[String]) {
         let app = &self.app;
         let unheard = self.events.iter().any(|event| {
-            matches!(event, MatrixEvent::DraftsCameBack { places, .. }
-                if places.as_ref().is_none_or(|places| places.contains(scope)))
+            matches!(event, MatrixEvent::DraftsCameBack { places, note }
+                if self.is_news(*note)
+                    && places.as_ref().is_none_or(|places| places.contains(scope)))
         });
-        let untold = app.offline_drafts.is_new(scope) && !app.drafts.told.contains(scope);
+        let untold = app.offline_drafts.may_have_its_own(scope) && !app.drafts.told.contains(scope);
         if self.waiting.is_none() || !(unheard || untold) {
             return;
         }
@@ -264,6 +265,60 @@ impl World {
         self.only_a_part_is_in_the_file();
         self.newer_in_the_file();
         self.tell_all();
+        self.begins_anew(calm);
+    }
+
+    /// The program is killed, or its page loaded anew. What was written last is in no store, and the
+    /// drafts file is as it was.
+    pub(super) fn is_killed(&mut self) {
+        if self.up && self.session {
+            while !self.queue.is_empty() && !self.cut_rolls(3) {
+                self.work();
+            }
+        }
+        if self.cut_rolls(2) {
+            self.change_file();
+        }
+        self.confirmed.clear();
+        let there = self.on_the_disk();
+        self.only_open(|word| !there.contains(word));
+        for (word, (_, fate)) in &self.words {
+            if matches!(fate, Fate::Sent | Fate::Deleted) && there.contains(word) {
+                self.may_return.insert(word.clone());
+            }
+        }
+        self.the_file_is_behind();
+        self.only_a_part_is_in_the_file();
+        self.tell_all();
+        self.begins_anew(false);
+    }
+
+    /// The killed run had not read the file yet, or not changed it since: the store may have newer
+    /// drafts than the file knows of. Its text takes the place of them, or goes below them, where an
+    /// earlier form of it is there already. What a start has brought back from an older store is not
+    /// of that run, and stays all the same.
+    fn the_file_is_behind(&mut self) {
+        let drafts = self.file.iter().flat_map(|file| &file.drafts);
+        let (mut newer, mut twice) = (HashSet::new(), HashSet::new());
+        for draft in drafts {
+            let scope = (draft.room_id.clone(), draft.thread.clone());
+            let stored = self.store.get(&scope).map_or("", String::as_str);
+            let here: HashSet<&str> = words_of(&draft.text).collect();
+            let (both, others): (Vec<&str>, Vec<&str>) =
+                words_of(stored).partition(|word| here.contains(word));
+            if !draft.below_stored {
+                newer.extend(others.into_iter().map(str::to_owned));
+            } else if !crate::app::drafts::holds(stored, &draft.text) {
+                twice.extend(both.into_iter().map(str::to_owned));
+            }
+        }
+        newer.retain(|word| !self.brought.contains(word));
+        self.only_open(|word| newer.contains(word));
+        self.may_double.extend(twice.iter().cloned());
+        self.may_return.extend(twice);
+    }
+
+    fn begins_anew(&mut self, calm: bool) {
         (self.app, self.commands) = new_app();
         self.up = true;
         self.restarting = false;

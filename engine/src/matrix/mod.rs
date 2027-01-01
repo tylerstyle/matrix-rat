@@ -209,7 +209,7 @@ pub use direct::{Attempt, DirectSend};
 pub use directory::PreviewJoinRule;
 pub use directory::{DirectoryPage, NoPreview, PreviewMembership, PublicRoom, RoomPreview};
 pub use drafts::last::LastDraft;
-pub(crate) use drafts::{below_stored, holds};
+pub(crate) use drafts::{below_stored, holds, without_written};
 #[cfg(any(test, feature = "fuzzing"))]
 pub use emotes::EmotePack;
 pub(crate) use emotes::clean_shortcode;
