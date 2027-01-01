@@ -135,7 +135,7 @@ async fn a_stopped_send_queue_is_not_started_again_while_the_sync_is_paused() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// S1: a pause's or a fence's stop that never ends (a loop that missed its word) is
+/// A pause's or a fence's stop that never ends (a loop that missed its word) is
 /// waited for `SYNC_PAUSE_STOP_TIMEOUT` at most, with one warning that names only its
 /// kind; then the worker handles the next command, `Shutdown` too. The loop below is the
 /// worker's, cut down to the two commands; on paused time, so the bound passes at once.
@@ -185,7 +185,7 @@ async fn a_pause_whose_stop_never_ends_still_lets_the_worker_shut_down() {
     );
 }
 
-/// L3: `PauseSync` stops sync requests (the server sees the ones waiting there
+/// `PauseSync` stops sync requests (the server sees the ones waiting there
 /// closed, and no new one), gates retry timers, and suppresses sync errors until
 /// `ResumeSync` restarts sync cleanly.
 #[tokio::test(flavor = "multi_thread")]
@@ -296,7 +296,7 @@ async fn worker_pause_sync_stops_sync_and_suppresses_errors_until_resume() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// H1: once write-fenced and paused, neither `expire_hard`, `expire_soft`, queued
+/// Once write-fenced and paused, neither `expire_hard`, `expire_soft`, queued
 /// `SaveDraft`, nor `Abandon` may overwrite or delete the shared session file.
 #[tokio::test(flavor = "multi_thread")]
 async fn worker_pause_and_abandon_never_writes_session_or_marks_logout() {

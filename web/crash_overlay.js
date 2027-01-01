@@ -1,12 +1,12 @@
 // Pure-JS crash-note overlay scaffold & fatal trap guard embedded in the external SHA-384
 // SRI loader (tools/post_build.py) so Copy/Clear, Reload, SW activation, Web Lock release,
-// and media/secret teardown work even when Wasm has aborted (A7-8, A7-9, Browser N3/N4).
+// and media/secret teardown work even when Wasm has aborted.
 //
 // tools/post_build.py puts web/db_gate.js ahead of this file and fills in the constants below.
 //
 // Privacy & CSP contract:
 // - `#overlay-note` and `mr.crash_note` ONLY accept strictly validated allowlisted 8-line
-//   crash notes (`isValidNote`, mirroring `engine/src/crash.rs` `CrashNote::parse`).
+//   crash notes (`isValidNote`, mirroring `engine/src/crash/note.rs` `CrashNote::parse`).
 // - No composer draft text, raw `Error.message`, stack traces, URLs, filenames, or
 //   Matrix IDs may ever reach `#overlay`, `#overlay-text`, `mr.crash_note`, or the console.
 //   `recordTrap(kind)` takes ONLY a closed kind from `CRASH_TRAP_KINDS`, builds the
@@ -681,7 +681,7 @@ const crashOverlay = (() => {
     try {
       localStorage.removeItem(CRASH_NOTE_KEY);
     } catch (_) {}
-    // Keep #overlay-reset-cache visible if it was offered (L5).
+    // Keep #overlay-reset-cache visible if it was offered.
     hideNote(true);
     focusEl(byId("overlay-link"));
   };
@@ -747,7 +747,7 @@ const crashOverlay = (() => {
     return true;
   };
 
-  // Closed-kind entry point (Browser N3): accepts ONLY a static kind from CRASH_TRAP_KINDS
+  // Closed-kind entry point: accepts ONLY a static kind from CRASH_TRAP_KINDS
   // (anything else collapses to "unknown"), runs teardown() unconditionally, builds the note
   // internally via trapNote(kind), and displays only a fixed static overlay message.
   const recordTrap = (kind) => {
@@ -770,7 +770,7 @@ const crashOverlay = (() => {
       return false;
     }
     if (isCrashRecorded()) return false;
-    // L5: count only real runtime Wasm/stack crashes toward mr.crash_loop (never load failures
+    // Count only real runtime Wasm/stack crashes toward mr.crash_loop (never load failures
     // or ?demo).
     if (CRASH_LOOP_KINDS.has(safeKind) && !isDemoSearch(typeof location !== "undefined" ? location.search : "")) {
       recordCrashLoop();
@@ -977,7 +977,7 @@ const crashOverlay = (() => {
       }
     });
   }
-  // Closed public surface (Browser N3 / Nit 1): never expose raw `saveNote`, `showNote`,
+  // Closed public surface: never expose raw `saveNote`, `showNote`,
   // or `showStopped` taking arbitrary strings; callers use `recordTrap(closedKind)`.
   return Object.freeze({
     key: CRASH_NOTE_KEY,

@@ -108,8 +108,8 @@ impl Timelines {
                 }
                 // Cache miss: build the SDK timeline off the worker command loop so
                 // SQLite contention on one room cannot stall `Shutdown`/`Send`/room
-                // switches (`A4-8`). If a standalone build was already running for this
-                // key, abort it and carry its queued actions into `room_opener` (`M3`).
+                // switches. If a standalone build was already running for this
+                // key, abort it and carry its queued actions into `room_opener`.
                 if let Some(build) = self.pending_builds.get_mut(&key)
                     && let Some(task) = build.standalone_task.take()
                 {

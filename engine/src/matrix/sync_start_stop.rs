@@ -78,7 +78,7 @@ impl Drop for SyncStopGuard {
     }
 }
 
-/// Timeout budgets for off-loop `SyncService` control operations (`A4-8`).
+/// Timeout budgets for off-loop `SyncService` control operations.
 pub(super) const SYNC_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) const SYNC_START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -94,7 +94,7 @@ type SyncOpFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'st
 /// Sequential off-loop runner for `SyncService` control operations (`start`, `stop`,
 /// `expire_sessions`, `clear_caches`). Operations chain in FIFO order so a second nudge
 /// never aborts an in-flight `stop -> start`; `cancel()` aborts immediately on `Shutdown`,
-/// `Logout`, or `Drop` (`A4-8`).
+/// `Logout`, or `Drop`.
 #[derive(Default)]
 pub(super) struct SyncOpRunner {
     tx: Option<tokio::sync::mpsc::Sender<SyncOpFuture>>,

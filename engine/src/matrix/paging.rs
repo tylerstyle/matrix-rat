@@ -432,7 +432,7 @@ mod tests {
         assert!(!super::clear_due(&last, start + super::CLEAR_EVERY));
     }
 
-    /// Finding #14 / #23: `paging::unpanicked` itself suppresses the native worker panic
+    /// `paging::unpanicked` itself suppresses the native worker panic
     /// slot while polling the SDK pagination future so caught `#5416` panics cannot touch it.
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test]

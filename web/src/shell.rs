@@ -145,7 +145,7 @@ pub(crate) enum Work {
         id: u64,
         result: Result<(Vec<u8>, &'static str), matrix_rat_engine::engine::AvatarScaleError>,
     },
-    /// An active avatar `<img>` fired its `load` event: reset any retry backoff (`M2`).
+    /// An active avatar `<img>` fired its `load` event: reset any retry backoff.
     AvatarImageLoaded(u64),
     /// An active avatar `<img>` fired an `error` event: invalidate its slots/URL and back off.
     AvatarImageFailed(u64),
@@ -438,11 +438,11 @@ pub(crate) struct Shell {
     bitmaps: RefCell<bitmaps::BitmapStore>,
     /// Bounded concurrent `createImageBitmap` queue (max 2 concurrent decodes).
     decode_queue: RefCell<bitmaps::DecodeQueue>,
-    /// Strict concurrency-1 queue for browser avatar downscales / animation freezes (`H1`).
+    /// Strict concurrency-1 queue for browser avatar downscales / animation freezes.
     avatar_downscale_queue: RefCell<bitmaps::AvatarDownscaleQueue<web_sys::Blob>>,
     /// `matchMedia("(resolution: <dpr>dppx)")` watcher for DPR-only changes.
     dpr_watch: listen::DprWatch,
-    /// Page Lifecycle `"freeze"` / `"resume"` listeners with `Drop` cleanup (`A1-8`, `A1-9`).
+    /// Page Lifecycle `"freeze"` / `"resume"` listeners with `Drop` cleanup.
     lifecycle_watch: listen::LifecycleWatch,
     /// `matchMedia("(prefers-reduced-motion: reduce)")` watcher with `Drop` cleanup.
     motion_watch: listen::MotionWatch,

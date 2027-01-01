@@ -66,7 +66,7 @@ fn should_restart_running_sync_requires_stale_interval() {
     ));
 }
 
-/// A4-8: A stalled `sync.stop()` triggered by `MatrixCmd::NudgeSync` runs in a
+/// A stalled `sync.stop()` triggered by `MatrixCmd::NudgeSync` runs in a
 /// cancellable single-slot task so `MatrixCmd::Shutdown` finishes promptly and aborts
 /// the stalled stop; without `Shutdown`, `run_nudge_restart` times out `stop` and still
 /// runs `start`.

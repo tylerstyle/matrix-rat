@@ -281,7 +281,7 @@ fn grow_bounded_steps_linearly_past_threshold_for_large_no_content_length_stream
     assert!(buf.capacity() as u64 <= LIMIT);
 }
 
-/// Discriminates `L-2` / `downloads N7`: a chunked HTTP response with NO `Content-Length`
+/// A chunked HTTP response with NO `Content-Length`
 /// pre-reserves `size_hint` exactly so no doubling/regrowth occurs.
 #[tokio::test(flavor = "multi_thread")]
 async fn chunked_download_without_content_length_prereserves_declared_size_hint() {

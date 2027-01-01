@@ -29,7 +29,7 @@ pub struct ChromeHeights {
     pub top_bar: f64,
     /// Key bar (`#keybar`), `0.0` when hidden.
     pub key_bar: f64,
-    /// Step 15: native text field row (`0.0` until step 15 adds it).
+    /// Native text field row (`#field`), `0.0` when it takes no height.
     pub text_field: f64,
 }
 
@@ -486,7 +486,7 @@ mod tests {
         // (440 - 64) / 18 = 20.88 -> 20 rows (fewer rows, still room for messages + composer).
         assert_eq!(grid_size(390.0, 440.0, phone, CELL_W, CELL_H), (43, 20));
 
-        // With step 15's text field (52 px) added: (440 - 116) / 18 = 18.0 -> 18 rows.
+        // With the visible text field (52 px) added: (440 - 116) / 18 = 18.0 -> 18 rows.
         let with_field = ChromeHeights {
             text_field: 52.0,
             ..phone

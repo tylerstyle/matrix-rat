@@ -1,4 +1,4 @@
-//! Drop and panic guards for spawned request tasks and worker threads (`A4-6`).
+//! Drop and panic guards for spawned request tasks and worker threads.
 //!
 //! On native targets, ensures that a panic inside any one-shot background task or encoder
 //! thread clears local busy state and delivers a failure reply to the UI instead of
@@ -12,7 +12,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-/// Backoff steps between respawns of a panicked long-lived worker background task (`A4-5`).
+/// Backoff steps between respawns of a panicked long-lived worker background task.
 pub(crate) const TASK_RESTART_BACKOFFS: [Duration; 5] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
@@ -22,7 +22,7 @@ pub(crate) const TASK_RESTART_BACKOFFS: [Duration; 5] = [
 ];
 
 /// Steady healthy run time after which a supervised background task's panic restart
-/// counter resets so isolated rare panics hours apart do not exhaust the budget (`L3`).
+/// counter resets so isolated rare panics hours apart do not exhaust the budget.
 pub(crate) const TASK_STEADY_RESET: Duration = Duration::from_secs(5 * 60);
 
 /// Outcome returned by [`SupervisedTask::step`].
@@ -94,7 +94,7 @@ where
 }
 
 /// Runs a long-lived background task inside a [`crate::rt::JoinSet`], observing panics
-/// when polled in a `select!` loop and respawning with bounded backoff (`A4-5`).
+/// when polled in a `select!` loop and respawning with bounded backoff.
 pub(crate) struct SupervisedTask<S> {
     label: &'static str,
     tasks: crate::rt::JoinSet<()>,
@@ -147,7 +147,7 @@ where
     /// Polls either the running task for exit/panic or the pending restart backoff timer.
     /// Parks forever once the task exits cleanly or exhausts its restart budget so it can
     /// sit directly inside `tokio::select!`. Returns [`SupervisedOutcome::Exhausted`] once
-    /// when the task stops for good after exhausting its panic budget (`L3`).
+    /// when the task stops for good after exhausting its panic budget.
     pub(crate) async fn step(&mut self) -> SupervisedOutcome {
         if self.exhausted {
             std::future::pending::<()>().await;
@@ -230,7 +230,7 @@ pub(crate) enum StepOutcome {
 }
 
 /// Runs one background step inside [`crate::crash::catch_unwind_future`], resetting
-/// `*panics = 0` on success and sleeping the next bounded backoff on panic (`A4-5`).
+/// `*panics = 0` on success and sleeping the next bounded backoff on panic.
 pub(crate) async fn run_guarded_step<F>(
     label: &'static str,
     panics: &mut usize,
@@ -275,7 +275,7 @@ where
 }
 
 /// Runs a long-lived async loop created by `make_loop`, catching panics via
-/// [`crate::crash::catch_unwind_future`] and restarting with bounded backoff (`A4-5`).
+/// [`crate::crash::catch_unwind_future`] and restarting with bounded backoff.
 /// Returns when `make_loop` exits normally or once the restart budget is exhausted.
 pub(crate) async fn supervise_background_loop<F, Fut>(label: &'static str, make_loop: F)
 where
@@ -394,7 +394,7 @@ mod tests {
         assert!(!panicked_reply.load(Ordering::SeqCst));
     }
 
-    /// A4-5: `SupervisedTask` observes a background task panic, respawns with bounded
+    /// `SupervisedTask` observes a background task panic, respawns with bounded
     /// backoff, passes `is_restart = true` so the respawned task can recover, and stops
     /// cleanly once its restart budget is exhausted.
     #[tokio::test]

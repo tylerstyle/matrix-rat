@@ -173,7 +173,7 @@ fn a_message_waiting_to_go_out_over_midnight_is_dated_when_it_was_written() {
     assert!(line(&rows).contains(" Today "), "{rows:#?}");
 }
 
-/// agy's L1: without a time, the date stands alone (no dash), and with neither
+/// Without a time, the date stands alone (no dash), and with neither
 /// nothing follows the name.
 #[test]
 fn a_header_without_a_time_has_its_date_alone_or_nothing_after_the_name() {
@@ -298,7 +298,7 @@ fn dated_app(today: jiff::civil::Date, messages: Vec<Message>) -> crate::app::Ap
     app
 }
 
-/// agy's note on `matrix/rooms/reuse.rs`: a message of today's is one of yesterday's
+/// A message of today's is one of yesterday's
 /// at midnight, with no new message and no restart; its day line says so too,
 /// whatever the worker labelled it with the day before.
 #[test]

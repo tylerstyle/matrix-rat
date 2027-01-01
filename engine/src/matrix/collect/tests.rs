@@ -388,7 +388,7 @@ fn markdown_bytes(archived: &Archived) -> String {
     String::from_utf8(data.to_vec()).expect("UTF-8 Markdown")
 }
 
-/// A4-6: A panic inside a `CollectCmd::Archive` task still delivers
+/// A panic inside a `CollectCmd::Archive` task still delivers
 /// `CollectEvent::Archived { request, result: Err(_) }` so `App::collect.archive`
 /// never stays wedged for the rest of the session.
 #[tokio::test]

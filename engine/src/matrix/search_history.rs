@@ -390,7 +390,7 @@ impl SearchHistory {
     }
 
     /// Cancels the run going, at the end of the session, writing any needed index mark
-    /// off the async runtime thread (`A4-9`) and waiting briefly for any in-flight
+    /// off the async runtime thread and waiting briefly for any in-flight
     /// background mark writes to settle before shutdown or logout.
     pub(super) async fn stop(&mut self) {
         self.run += 1;
@@ -412,7 +412,7 @@ impl SearchHistory {
     }
 
     /// Cancels a running task synchronously from state transitions without blocking the
-    /// async worker thread (`A4-9`): writes the safety mark on the blocking pool.
+    /// async worker thread: writes the safety mark on the blocking pool.
     fn stop_in_background(&mut self) {
         self.run += 1;
         if let Some(task) = self.task.take() {

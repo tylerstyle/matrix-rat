@@ -63,8 +63,7 @@ pub const REVOKE_DELAY: Duration = Duration::from_secs(60);
 pub const MAX_PENDING_DOWNLOAD_BYTES: u64 = matrix_rat_engine::engine::LARGE_FILE;
 
 /// Platform-scaled byte ceiling for pending download `blob:` URLs (`100 MB` on phones,
-/// `250 MB` on desktop, matching [`matrix_rat_engine::engine::browser_download_limit`];
-/// `downloads N4`).
+/// `250 MB` on desktop, matching [`matrix_rat_engine::engine::browser_download_limit`]).
 pub const fn max_pending_download_bytes(phone: bool) -> u64 {
     matrix_rat_engine::engine::browser_download_limit(phone)
 }
@@ -119,7 +118,7 @@ impl<U> PendingDownloadUrls<U> {
     /// so saving a small attachment never immediately revokes a recent unread big download
     /// (e.g. a 99 MB save followed by a 2 MB save on a phone, or a 150 MB desktop save
     /// followed by a 10 kB save), while two large saves (`>= BIG_FILE`) immediately evict
-    /// the older large blob (`downloads N4`).
+    /// the older large blob.
     pub fn push(&mut self, url: U, bytes: u64) -> (u64, Vec<U>) {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -242,7 +241,7 @@ pub fn read_whole(size: u64) -> bool {
 }
 
 /// Outcome of probing a leading [`IMAGE_HEADER_SLICE_BYTES`] header slice before reading
-/// a file whole into wasm memory (`H3-7`).
+/// a file whole into wasm memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderProbe {
     /// Header was parsed (thumbnail extracted, thumbnail not needed, or browser decode
@@ -306,10 +305,10 @@ pub fn resync_and_take_whole(
 /// may be read whole into wasm memory or should spill over to `Source::Picked`.
 ///
 /// Monotonic once a file spills (`spilled = true`) so smaller files later in the same
-/// batch spill too rather than overtaking earlier spilled files (`H3-2`), supports live
-/// re-syncing of `existing` bytes before each `arrayBuffer()` (`H3-4`), and in
+/// batch spill too rather than overtaking earlier spilled files, supports live
+/// re-syncing of `existing` bytes before each `arrayBuffer()`, and in
 /// avatar-picker mode reads at most ONE single-file picture (0 if the batch has `> 1`
-/// file, since `App::on_files` refuses multi-file avatar picks outright; `uploads N2`).
+/// file, since `App::on_files` refuses multi-file avatar picks outright).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchMemoryBudget {
     existing: u64,
@@ -336,7 +335,7 @@ impl BatchMemoryBudget {
 
     /// Refreshes the live count of bytes held in wasm memory by other pending/in-flight
     /// attachments (e.g. a voice note that finished while a previous file's thumbnail was
-    /// extracting; `H3-4`).
+    /// extracting).
     pub fn sync_existing(&mut self, live_existing: u64) {
         self.existing = live_existing;
     }
@@ -348,7 +347,7 @@ impl BatchMemoryBudget {
     ///
     /// In avatar-picker mode (`picking_avatar == true`), multi-file batches (`batch_len > 1`)
     /// read **0** files whole, and a single-file pick reads at most ONE `<= BIG_FILE`
-    /// picture whole (still accounted in `batch_read`; `uploads N2`).
+    /// picture whole (still accounted in `batch_read`).
     pub fn take_whole(&mut self, size: u64, picking_avatar: bool) -> bool {
         if !read_whole(size) {
             self.spilled = true;
@@ -556,8 +555,7 @@ mod tests {
     }
 
     /// Up to 20 MB a file is read whole (and goes through the send queue); a larger one is
-    /// held by the page and read in slices as it is sent (1.6.1: 50 MB before, the user's
-    /// decision after a 79 MB upload from an iPhone).
+    /// held by the page and read in slices as it is sent.
     #[test]
     fn only_files_up_to_big_file_are_read_whole() {
         assert_eq!(BIG_FILE, 20_000_000);
@@ -582,13 +580,13 @@ mod tests {
         assert_eq!(budget.used(), 20_000_000);
 
         // Monotonic spill: once a file in a batch spills, a smaller file after it also
-        // spills so pick order is preserved without overtaking (`H3-2`).
+        // spills so pick order is preserved without overtaking.
         let mut partial = BatchMemoryBudget::new(15_000_000, 2);
         assert!(!partial.take_whole(6_000_000, false));
         assert!(!partial.take_whole(1_000_000, false));
 
         // Live re-sync: a concurrent voice note (15 MB) arriving mid-batch causes the
-        // next 6 MB file to spill instead of reading whole and being dropped (`H3-4`).
+        // next 6 MB file to spill instead of reading whole and being dropped.
         let mut live = BatchMemoryBudget::new(0, 2);
         assert!(live.take_whole(4_000_000, false));
         live.sync_existing(15_000_000);
@@ -599,7 +597,7 @@ mod tests {
         let mut closed = BatchMemoryBudget::new(u64::MAX, 1);
         assert!(!closed.take_whole(1024, false));
 
-        // Avatar mode (`uploads N2`):
+        // Avatar mode:
         // - multi-file batch (> 1 file) reads 0 files whole (never reads 25 photos uncapped!).
         let mut multi_avatar = BatchMemoryBudget::new(0, 2);
         assert!(!multi_avatar.take_whole(5_000_000, true));
@@ -826,7 +824,7 @@ mod tests {
         assert_eq!(pending.total_bytes(), 0);
     }
 
-    /// Discriminates `downloads N4`:
+    /// The cap fits the platform, and a small save leaves a recent big one alive:
     /// - desktop 150 MB save followed by 10 kB save keeps the 150 MB URL alive;
     /// - phone 99 MB save followed by 2 MB save keeps the 99 MB URL alive;
     /// - two large saves (`>= BIG_FILE`) still evict the older one immediately.

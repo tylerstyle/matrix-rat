@@ -53,7 +53,7 @@ impl FsKindKey {
     }
 }
 
-/// Which modal single-file path input requested Tab completion or avatar validation (`S-8`).
+/// Which modal single-file path input requested Tab completion or avatar validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) enum PathFieldTarget {
     OwnAvatar,

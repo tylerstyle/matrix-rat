@@ -92,8 +92,8 @@ impl Worker {
         // Supervised in a set that aborts on drop: it holds the client, and a session
         // that fails to start (an early return below) must not leave it running. If it
         // panics, `run_session`'s loop observes it and respawns with bounded backoff,
-        // saving once immediately on recovery so no rotated token is lost (`A4-5`), while
-        // preserving H1's async off-thread save, retry timer, and `SessionSaved` notice.
+        // saving once immediately on recovery so no rotated token is lost. A save
+        // that fails is tried again every `TOKENS_RETRY`, and how it went is told (`SessionSaved`).
         // The write fence, once down, asks it for the save that was put off
         // (`MatrixHandle::disarm_write_fence`): tokens refreshed while the page was frozen
         // were not written.
@@ -262,8 +262,7 @@ impl Worker {
         Box::pin(refused_token::take_marks_off(client, &fenced)).await;
 
         // Emit `LoggedIn` only after `SyncService::build()` and `all_rooms()` both
-        // succeeded so an early setup failure never falsely tells `App` it logged in
-        // (`A4-4`).
+        // succeeded so an early setup failure never falsely tells `App` it logged in.
         emit_session_started(&self.events, user_id.clone(), post_notice);
 
         // Who announces what is in place before the start: the first answers can bring news,
@@ -541,7 +540,7 @@ impl Worker {
             },
         ));
         // Member events, read from each sync response as a whole (`people::follow_members`
-        // says why). Supervised so a panic logs and respawns with bounded backoff (`A4-5`).
+        // says why). Supervised so a panic logs and respawns with bounded backoff.
         let mut member_follower = {
             let mut initial = Some(room_updates);
             let client = client.clone();
@@ -1013,7 +1012,7 @@ impl Worker {
                         if sync_paused || self.is_fenced() {
                             // Expected transition (or 401 after another tab refreshed tokens)
                             // while frozen/fenced: never spin retry timers, emit churn, or
-                            // mutate shared `mr.session` with soft/hard logout (`H1`).
+                            // mutate shared `mr.session` with soft/hard logout.
                         } else if let State::Error(err) = &state
                             && let Some(soft_logout) = token_rejected(err)
                         {
@@ -1113,7 +1112,7 @@ impl Worker {
                                 // Unexpected Idle / Terminated (e.g. a timed-out nudge or
                                 // pause stop finished late, after a `start()` that was a
                                 // no-op): schedule a restart through `retry` so sync never
-                                // stays parked (`L1`).
+                                // stays parked.
                                 State::Idle | State::Terminated => {
                                     sync_seen.has_ended();
                                     retry.silence.over();
@@ -1201,7 +1200,7 @@ impl Worker {
                                 invitations.resume();
                             }
                             let current = sync.state().get();
-                            // Off the loop like a nudge (`A4-8`): a stalled start must not
+                            // Off the loop like a nudge: a stalled start must not
                             // hold up `Shutdown` or the commands buffered while paused. A
                             // fence that comes meanwhile cancels it before it stops the sync.
                             let runs = matches!(current, State::Running);
@@ -1348,7 +1347,7 @@ impl Worker {
                             // before still counts (see `Retry::nudged`). Run off the session
                             // loop in a single-slot cancellable task with per-step timeouts so
                             // a stalled `sync.stop()`/`start()` never blocks `Shutdown` or
-                            // user commands (`A4-8`).
+                            // user commands.
                             let runs = matches!(current, State::Running);
                             if retry.nudged() || !runs {
                                 if !runs {
@@ -1644,7 +1643,7 @@ pub(super) fn on_session_change(
 }
 
 /// Emits `LoggedIn` (plus any post-login notice and initial `Connecting` status) only
-/// after `SyncService::build()` and `all_rooms()` both succeeded (`A4-4`).
+/// after `SyncService::build()` and `all_rooms()` both succeeded.
 fn emit_session_started(
     events: &crate::matrix::MatrixEventTx,
     user_id: String,

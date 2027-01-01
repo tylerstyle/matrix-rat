@@ -4,7 +4,7 @@ use ratatui::widgets::Paragraph;
 use super::super::modes::restore_modes_to;
 use crate::shell::terminal::FrameWriter;
 
-/// A7-1 (Finding #1): a panic inside `terminal.draw(...)` after queuing
+/// A panic inside `terminal.draw(...)` after queuing
 /// `BeginSynchronizedUpdate` when the cursor is hidden MUST NOT flush `\x1b[?2026h` or
 /// `\x1b[?25h` during `ratatui::Terminal::drop` (`show_cursor()` -> `execute!`).
 #[test]

@@ -40,7 +40,7 @@ fn minimal_heif(brand: &[u8; 4], width: u32, height: u32) -> Vec<u8> {
 #[test]
 fn a_gif_whose_first_frame_outgrows_its_screen_is_measured_by_the_frame() {
     let too_large = DecodeLimits::BROWSER_BITMAP.too_large_reason.to_owned();
-    // The review's case: a 1x1 screen carrying a 16000x16000 frame (1 GB once decoded).
+    // A 1x1 screen carrying a 16000x16000 frame (1 GB once decoded).
     assert_eq!(
         check_browser_bitmap_header(&gif_with_frame((1, 1), (0, 0), (16_000, 16_000))),
         Err(too_large.clone())
@@ -309,7 +309,7 @@ fn browser_avatar_header_rejects_decompression_bombs_and_heif_and_detects_apng()
     assert!(!is_animated_png(&static_png));
 
     // Real HEIF (`ftyp heic` + `meta/iprp/ipco/ispe` 96×96): accepted as a message
-    // picture (`check_browser_bitmap_header`) but REFUSED as an avatar (`images N5`).
+    // picture (`check_browser_bitmap_header`) but REFUSED as an avatar.
     let heic = isobmff_image(b"heic", &[b"mif1", b"heic"], 96, 96, false);
     let heic_pic = check_browser_bitmap_header(&heic).expect("static HEIC message picture");
     assert_eq!(heic_pic.mime, "image/heif");
@@ -321,14 +321,14 @@ fn browser_avatar_header_rejects_decompression_bombs_and_heif_and_detects_apng()
 
     // Static AVIF (`ftyp avif`) passes both bitmap and avatar header checks, while
     // AVIF/HEIF sequences (`avis`, `msf1`, or a top-level `moov` box) are refused by
-    // BOTH (`images N3`: prevents animated AVIF avatars and unchecked `moov` tracks).
+    // BOTH (prevents animated AVIF avatars and unchecked `moov` tracks).
     let static_avif = isobmff_image(b"avif", &[b"mif1", b"miaf"], 96, 96, false);
     let avif_avatar = check_browser_avatar_header(&static_avif).expect("static AVIF avatar");
     assert_eq!(avif_avatar.mime, "image/avif");
     assert_eq!(avif_avatar.dimensions, (96, 96));
     assert!(check_browser_bitmap_header(&static_avif).is_ok());
 
-    // Crafted R3-6 bypass: `ftyp mif1` (compatible `avif`, `mif1`) + `meta` (64×64) +
+    // `ftyp mif1` (compatible `avif`, `mif1`) + `meta` (64×64) +
     // 62 `free` padding boxes + trailing `moov` must STILL be refused.
     let mut padded_moov = isobmff_image(b"mif1", &[b"avif", b"mif1"], 64, 64, false);
     for _ in 0..62 {

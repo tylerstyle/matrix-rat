@@ -67,7 +67,7 @@ fn a_stand_in_shows_in_its_own_conversation_only() {
     assert!(stand_in(&app, 1).is_none());
 }
 
-/// agy's M1: a stand-in is dated by the day its upload started, as the messages
+/// A stand-in is dated by the day its upload started, as the messages
 /// around it are by theirs. Beside one of the same day it gets no day line of its
 /// own (nor a header of its own after one of ours), and once the day is over both
 /// are dated, under one day line.

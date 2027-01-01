@@ -7,19 +7,20 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::task::Poll;
 
-/// Maximum number of waiting jobs kept in [`AvatarDownscaleQueue`] (`images N1`).
+/// Maximum number of waiting jobs kept in [`AvatarDownscaleQueue`].
 #[cfg(any(target_family = "wasm", test))]
 pub(crate) const MAX_PENDING_AVATAR_JOBS: usize = 16;
 
-/// Maximum cumulative compressed byte size of waiting jobs kept in [`AvatarDownscaleQueue`]
-/// (`images N1`). On wasm32 payloads are converted to JS `Blob`s on enqueue so waiting jobs
-/// hold zero bytes in wasm linear memory while still keeping browser blob memory bounded.
+/// Maximum cumulative compressed byte size of waiting jobs kept in
+/// [`AvatarDownscaleQueue`]. On wasm32 payloads are converted to JS `Blob`s on enqueue so
+/// waiting jobs hold zero bytes in wasm linear memory while still keeping browser blob
+/// memory bounded.
 #[cfg(any(target_family = "wasm", test))]
 pub(crate) const MAX_PENDING_AVATAR_BYTES: usize = 4 * 1024 * 1024;
 
 /// Queued browser avatar downscale / animation-freeze job (`OsRequest::DownscaleAvatar`).
 /// Generic over payload `P` (`web_sys::Blob` on wasm32 so wasm bytes are dropped on
-/// enqueue; `Vec<u8>` or `()` in native unit tests; `images N1`).
+/// enqueue; `Vec<u8>` or `()` in native unit tests).
 #[cfg(any(target_family = "wasm", test))]
 pub(crate) struct AvatarDownscaleJob<P> {
     pub id: u64,
@@ -30,9 +31,9 @@ pub(crate) struct AvatarDownscaleJob<P> {
 }
 
 /// Strict concurrency-1, count- and byte-bounded queue for `OsRequest::DownscaleAvatar`
-/// (`H1`, `images N1`) so a burst of un-thumbnailed or animated avatars decodes one at a
-/// time, bounded in pending count/bytes, dropping stale/superseded jobs and stale results
-/// after logout or stop.
+/// so a burst of un-thumbnailed or animated avatars decodes one at a time, bounded in
+/// pending count/bytes, dropping stale/superseded jobs and stale results after logout or
+/// stop.
 #[cfg(any(target_family = "wasm", test))]
 pub(crate) struct AvatarDownscaleQueue<P> {
     active: Option<u64>,
@@ -63,8 +64,8 @@ impl<P> AvatarDownscaleQueue<P> {
         }
     }
 
-    /// Whether a job of `byte_len` fits inside the pending count and byte caps (`images D`:
-    /// lets the shell check capacity *before* allocating a JS `Blob` on overflow).
+    /// Whether a job of `byte_len` fits inside the pending count and byte caps: lets
+    /// the shell check capacity *before* allocating a JS `Blob` on overflow.
     pub(crate) fn can_admit(&self, byte_len: usize) -> bool {
         self.pending.len() < self.max_pending_jobs
             && self.pending_bytes.saturating_add(byte_len) <= self.max_pending_bytes
@@ -72,7 +73,7 @@ impl<P> AvatarDownscaleQueue<P> {
 
     /// Enqueues `job` if within the pending count and byte caps; otherwise returns
     /// `Err(job.id)` so the caller answers the store with `AvatarScaleError::RetryLater`
-    /// and backs off instead of growing unboundedly (`images N1`, `R3-2`).
+    /// and backs off instead of growing unboundedly.
     pub(crate) fn enqueue(&mut self, job: AvatarDownscaleJob<P>) -> Result<(), u64> {
         if !self.can_admit(job.byte_len) {
             return Err(job.id);
@@ -83,7 +84,7 @@ impl<P> AvatarDownscaleQueue<P> {
     }
 
     /// Drops any queued jobs for which `keep(id)` returns `false` (evicted or superseded
-    /// in `ImageStore`), reclaiming their pending byte accounting immediately (`images N1`).
+    /// in `ImageStore`), reclaiming their pending byte accounting immediately.
     pub(crate) fn prune(&mut self, mut keep: impl FnMut(u64) -> bool) {
         let mut kept = VecDeque::with_capacity(self.pending.len());
         let mut bytes = 0usize;
@@ -98,7 +99,7 @@ impl<P> AvatarDownscaleQueue<P> {
     }
 
     /// Pops the next queued job that still passes `keep(id)` when no job is active,
-    /// discarding any stale/superseded jobs ahead of it (`images N1`).
+    /// discarding any stale/superseded jobs ahead of it.
     pub(crate) fn pop_ready_matching(
         &mut self,
         mut keep: impl FnMut(u64) -> bool,

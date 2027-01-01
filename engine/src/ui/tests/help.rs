@@ -125,7 +125,7 @@ fn the_help_pages_by_what_is_in_sight_and_its_title_says_where_it_is() {
 }
 
 #[test]
-fn phone_round5_review_help_keybar_and_short_new_chooser() {
+fn phone_help_keybar_and_short_new_chooser() {
     use crate::manage::{NewPopup, Stage};
     use crate::modal::Modal;
 
@@ -137,7 +137,7 @@ fn phone_round5_review_help_keybar_and_short_new_chooser() {
         app
     };
 
-    // Item 2: Help keeps the shortened KEYBAR_HINT wrapped onto 2 rows at 41 and 36
+    // Help keeps the shortened KEYBAR_HINT wrapped onto 2 rows at 41 and 36
     // cols even when the key list scrolls (never cut, never dropped).
     for width in [41u16, 36] {
         let mut app = make_phone();
@@ -158,7 +158,7 @@ fn phone_round5_review_help_keybar_and_short_new_chooser() {
         insta::assert_snapshot!(format!("phone_help_keybar_{width}"), v);
     }
 
-    // Item 3: NewPopup chooser at 36x12 never hides the selected choice:
+    // NewPopup chooser at 36x12 never hides the selected choice:
     // - on a 36x12 screen without key bar (inner height 9), all 4 choices stay visible
     //   plus the selected choice's summary wraps;
     // - on a 36x12 phone screen with key bar + composer (inner height 4), scrolling

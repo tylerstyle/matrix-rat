@@ -28,7 +28,7 @@ pub(super) enum ErrorRetryAction {
     Logout,
 }
 
-/// Answers a command that reached the worker during A4-4 session-error backoff or the
+/// Answers a command that reached the worker during the session-error backoff or the
 /// `Client` drop fence so no user-intent command or in-flight request is dropped silently.
 /// Idempotent/background commands that `LoggedIn` re-issues anyway
 /// are skipped quietly without spamming toasts.

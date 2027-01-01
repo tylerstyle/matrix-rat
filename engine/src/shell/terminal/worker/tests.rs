@@ -274,7 +274,7 @@ async fn worker_loop_state_fences_respawn_on_live_client_and_enforces_budget() {
     assert!(spawned, "respawn must succeed once previous Client drops");
     assert_eq!(spawns, 1);
     assert!(worker.alive);
-    // Finding B: worker counts as Restarting (not live) until LoggedIn arrives!
+    // The worker counts as Restarting (not live) until LoggedIn arrives!
     assert!(app.worker_restarting());
     assert!(!app.worker_live());
     app.on_matrix(crate::matrix::MatrixEvent::LoggedIn {

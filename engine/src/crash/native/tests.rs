@@ -5,7 +5,7 @@ use crate::crash::{CrashPart, catch_unwind_sync, native, read_note_file};
 fn hook_action_keeps_background_ui_panics_silent_and_covers_all_modes() {
     use native::{HookAction, hook_action};
     assert_eq!(hook_action(CrashPart::Ui, true), HookAction::UiFatal);
-    // A7-2: background panic in UI (including during `$EDITOR` / `Ctrl-Z` when
+    // A background panic in the UI (including during `$EDITOR` / `Ctrl-Z` when
     // released) is ALWAYS UiBackground: zero restore, zero stdout/stderr.
     assert_eq!(hook_action(CrashPart::Ui, false), HookAction::UiBackground);
     assert_eq!(
@@ -72,7 +72,7 @@ fn worker_panic_slot_protects_supervised_uncaught_panic_from_caught_and_unsuperv
     );
 
     // 2. Unsupervised background panic followed by supervised worker panic: the
-    //    supervised panic overwrites the unsupervised one (N3), and subsequent caught
+    //    supervised panic overwrites the unsupervised one, and subsequent caught
     //    or unsupervised panics CANNOT overwrite the supervised slot.
     native::stash_worker_panic_for_test(
         Some("/build/source/engine/src/portal.rs"),

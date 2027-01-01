@@ -238,7 +238,7 @@ pub struct SmallVersionBox {
 }
 
 /// Result of probing leading image bytes (or a full file) for a browser-made small
-/// version (`H3-7`, `uploads N5`).
+/// version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmallVersionProbe {
     /// Image already fits within [`THUMBNAIL`] (it is its own small version); do not retry.
@@ -256,7 +256,7 @@ pub enum SmallVersionProbe {
 
 /// Probes `bytes` (which may be a leading prefix of a file of `full_file_len` bytes) to
 /// decide whether the browser should make a small version, skip it as already fitting or
-/// unsupported, or retry once on the full file because the header was cut off (`uploads N5`).
+/// unsupported, or retry once on the full file because the header was cut off.
 pub fn probe_small_version_box(bytes: &[u8], full_file_len: u64) -> SmallVersionProbe {
     let truncated = (bytes.len() as u64) < full_file_len;
     let Ok(format) = image::guess_format(bytes) else {
@@ -294,7 +294,7 @@ pub fn probe_small_version_box(bytes: &[u8], full_file_len: u64) -> SmallVersion
         // Formats whose header/orientation chunks can legitimately lie past a 256 KiB
         // prefix (PNG with >256 KiB of iTXt/ICC/C2PA before IDAT, JPEG APPn metadata,
         // VP8X extended WebP trailing EXIF/XMP, GIF extensions), or genuinely short
-        // prefixes (< 64 bytes) (`uploads N5`, `R3-12`).
+        // prefixes (< 64 bytes).
         if matches!(
             format,
             image::ImageFormat::Png

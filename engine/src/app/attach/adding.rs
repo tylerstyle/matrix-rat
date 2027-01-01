@@ -297,7 +297,7 @@ impl App {
 }
 
 /// Catches duplicate browser picks even when one or both copies spilled past the in-memory
-/// batch budget to `Source::Picked` (`H3-8`).
+/// batch budget to `Source::Picked`.
 fn same_picked_attachment(a: &Chosen, b: &Chosen) -> bool {
     if a.name != b.name || a.size != b.size {
         return false;

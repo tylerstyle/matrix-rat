@@ -537,7 +537,7 @@ mod tests {
 
     /// The cap came before the removing: a control or direction character between two
     /// marks made each of them a character of its own, so all of them were kept, and
-    /// joined on one letter once the characters between them were gone (found in review).
+    /// joined on one letter once the characters between them were gone.
     #[test]
     fn characters_removed_between_marks_do_not_lift_the_cap() {
         let acute = |n| "\u{0301}".repeat(n);

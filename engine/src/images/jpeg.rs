@@ -63,7 +63,7 @@ pub(crate) fn jpeg_header(bytes: &[u8]) -> Result<JpegHeader, String> {
         {
             swaps = matches!(orientation, 5..=8);
         }
-        // A frame header (`SOF0`..`SOF15`; `C4`, `C8` and `CC` are other segments):
+        // A frame header (`SOF0`..`SOF15`; `0xC4`, `0xC8` and `0xCC` are other segments):
         // length, precision, then height and width.
         if (0xC0..=0xCF).contains(&marker)
             && !matches!(marker, 0xC4 | 0xC8 | 0xCC)

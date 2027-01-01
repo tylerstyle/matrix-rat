@@ -626,7 +626,7 @@ fn reply_fallback_is_dropped() {
 
 /// Each piece of text between tags is made safe on its own, and pieces of one format
 /// are joined: a `<span>` around every sixteen marks put 3,200 on one letter, in a
-/// paragraph, a code block and a table cell alike (found in review).
+/// paragraph, a code block and a table cell alike.
 #[test]
 fn marks_split_by_tags_are_capped_where_the_pieces_join() {
     let marks = format!("<span>{}</span>", "\u{0301}".repeat(16)).repeat(200);

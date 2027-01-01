@@ -1,6 +1,6 @@
 use super::base64;
 
-/// A6-8: what opened a link is waited for once it ends, in a process group of its
+/// What opened a link is waited for once it ends, in a process group of its
 /// own. Before, it was started and forgotten: each link opened left a zombie behind
 /// for as long as the app ran (`becomes` below then waits in vain), and it shared
 /// the app's group.

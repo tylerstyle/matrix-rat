@@ -80,7 +80,7 @@ impl App {
     }
 
     /// The stand-ins of the open conversation, in exact pick order (both `BigUpload`s and
-    /// deferred in-memory files waiting behind them; `uploads N3`).
+    /// deferred in-memory files waiting behind them).
     fn big_upload_messages(&self) -> Vec<Message> {
         let Some(scope) = self.attach_scope() else {
             return Vec::new();

@@ -504,7 +504,7 @@ fn timeline_viewer_pages_back_on_demand_at_oldest_loaded_picture_and_stops_at_st
     frame(&mut app, &mut terminal);
     assert!(screen(&terminal).contains(VIEWER_LOOKING));
 
-    // Round 1 brings only text -> viewer automatically digs another page!
+    // The first page brings only text -> viewer automatically digs another page!
     app.on_matrix(MatrixEvent::Timeline {
         room_id: "!a".into(),
         generation,
@@ -523,8 +523,8 @@ fn timeline_viewer_pages_back_on_demand_at_oldest_loaded_picture_and_stops_at_st
     assert_eq!(count_paginates(&mut commands), 1);
     assert!(app.viewer_loading_older());
 
-    // Round 2 brings an older picture (p1) -> viewer steps straight into p1, moves selection
-    // to p1 (index 0), and clears the loading state!
+    // The second page brings an older picture (p1) -> viewer steps straight into p1, moves
+    // selection to p1 (index 0), and clears the loading state!
     app.on_matrix(MatrixEvent::Timeline {
         room_id: "!a".into(),
         generation,

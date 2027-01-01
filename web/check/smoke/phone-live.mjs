@@ -166,7 +166,7 @@ async function cancelledLogin({ aUser, phPass }) {
     await keptBy(cancelPage);
     const cancelSaved = (await cancelPage.eval(KEPT)).record;
     const cancelText = await cancelPage.text();
-    ok("phone-live R3: cancelling in-flight login frees form immediately, auto-logs out server session, and saves nothing",
+    ok("phone-live: cancelling in-flight login frees form immediately, auto-logs out server session, and saves nothing",
       !!captured && !!formBack && !!sawLogout && cancelLogoutStatus === 200 &&
       !cancelSaved && cancelText.includes("Log in to Matrix"),
       `captured=${!!captured}, formBack=${!!formBack}, logoutStatus=${cancelLogoutStatus}, saved=${cancelSaved}`);
@@ -228,7 +228,7 @@ async function reloadKeepsRoomAndDraft({ aPage, aUser, phPass, runTag }) {
       }).catch(() => {});
     }
   }
-  ok("phone-live F9: fresh phone login syncs cleanly and reload with a saved session never flashes no rooms yet",
+  ok("phone-live: fresh phone login syncs cleanly and reload with a saved session never flashes no rooms yet",
     aLogin.synced && !aSyncText.includes("no rooms yet") && aRecSetup.ok &&
     reloadedSynced && !sawNoRoomsFlash,
     `synced=${aLogin.synced}, noRooms=${aSyncText.includes("no rooms yet")}, reloaded=${reloadedSynced}, sawNoRoomsFlash=${sawNoRoomsFlash}, rec=${aRecSetup.why}`);
@@ -243,7 +243,7 @@ async function reloadKeepsRoomAndDraft({ aPage, aUser, phPass, runTag }) {
     "draft restored after phone reload",
     10000,
   );
-  ok("phone-live F16: reload reopens the non-topmost room and restores its draft",
+  ok("phone-live: reload reopens the non-topmost room and restores its draft",
     betaOpened && draftShown && reloadedSynced && reopenedBeta && draftRestored,
     `beta=${betaOpened}, draftShown=${draftShown}, reload=${reloadedSynced}, reopened=${reopenedBeta}, draft=${draftRestored}`);
   // Clear draft cleanly.
@@ -289,7 +289,7 @@ async function findBarAndPalette(aPage) {
   })()`), 5000, 50);
   await aPage.key("Escape", "Escape", 27);
   await sleep(120);
-  ok("phone-live F2/R4: find bar yields to palette via key bar ☰ and Ctrl-P, and Find a room keeps #field-line focused",
+  ok("phone-live: find bar yields to palette via key bar ☰ and Ctrl-P, and Find a room keeps #field-line focused",
     alphaOpened && findOpen1 && palFromBar && palClosed1 && alphaStill &&
     findOpen2 && palFromCtrlP && hasFindRoom && !!findRoomFocus,
     JSON.stringify({ alphaOpened, findOpen1, palFromBar, palClosed1, alphaStill, findOpen2, palFromCtrlP, hasFindRoom, findRoomFocus }));
@@ -331,7 +331,7 @@ async function sessionsWindow(aPage) {
   await aPage.key("Escape", "Escape", 27);
   await aPage.waitGone("Sessions", 5000);
   await setPhoneMetrics(aPage, 390, 844);
-  ok("phone-live F1/R2: Sessions fits upright, keeps selected row above buttons at 844x260, and Sign out names the target device",
+  ok("phone-live: Sessions fits upright, keeps selected row above buttons at 844x260, and Sign out names the target device",
     uprightSessOk && shortSessKept && onSpare && signOutNamesSpare,
     JSON.stringify({ sessionsOpened, spareShown, uprightSessOk, selRowIdx, btnRowIdx, onSpare, signOutNamesSpare }));
 }
@@ -465,7 +465,7 @@ async function roomSettings({ aPage, aTmp, alphaId, phAliasLocal }) {
   await aPage.key("Escape", "Escape", 27);
   await sleep(120);
   await setPhoneMetrics(aPage, 390, 844);
-  ok("phone-live R8: Addresses Delete stays fixed with whole confirm & top buttons, Encryption warning stays whole, Who can join keeps selected choice at 844x260",
+  ok("phone-live: Addresses Delete stays fixed with whole confirm & top buttons, Encryption warning stays whole, Who can join keeps selected choice at 844x260",
     infoOpened && hasSettingsToggle && addrOk && encOk && joinRuleOk,
     JSON.stringify({ infoOpened, hasSettingsToggle, addrDiag, encDiag, joinRuleOk, joinDiag }));
 }

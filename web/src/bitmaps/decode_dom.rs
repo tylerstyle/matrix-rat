@@ -32,7 +32,7 @@ fn close_bitmap(bitmap: ImageBitmap) {
 
 /// Awaits a `Promise<ImageBitmap>` in a background task wired to [`bitmap_handoff`] so
 /// if the caller times out or is dropped first, any late-resolving `ImageBitmap` is
-/// `.close()`d immediately instead of waiting for GC (`L1`, `images N2`).
+/// `.close()`d immediately instead of waiting for GC.
 fn watch_image_bitmap(promise: js_sys::Promise) -> super::BitmapReceiver<ImageBitmap> {
     let (tx, rx) = bitmap_handoff(close_bitmap);
     wasm_bindgen_futures::spawn_local(async move {
@@ -81,7 +81,7 @@ fn record_resize_supported(supported: bool) {
 
 /// Probes once per page whether `createImageBitmap(blob, { resizeWidth: 2 })` actually
 /// resizes a tiny 4×4 PNG `Blob` to 2 px wide, exercising the exact `Blob` overload
-/// used by real decodes (`L2`) and catching both Safari < 17 rejecting options and
+/// used by real decodes and catching both Safari < 17 rejecting options and
 /// older WebKit silently ignoring them before any large photo is decoded.
 async fn probe_resize_support(window: &Window) -> bool {
     if let Some(known) = resize_supported() {
@@ -238,7 +238,7 @@ impl Drop for Scratch {
 }
 
 /// Decodes an oversized (`> 512×512`), padded (`> 64 KiB`), or animated avatar/emote
-/// `Blob` via [`decode_blob_bitmap`] (zero wasm bytes held while queued; `images N1`),
+/// `Blob` via [`decode_blob_bitmap`] (zero wasm bytes held while queued),
 /// either center-cropping square to `96×96` (`crop = true`, avatars) or scaling to fit
 /// within `128×128` preserving aspect ratio (`crop = false`, custom emoji), and
 /// encodes compact static PNG bytes.

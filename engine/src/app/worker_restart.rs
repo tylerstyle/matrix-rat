@@ -24,7 +24,7 @@ pub(crate) const NOT_CONNECTED_NOTICE: &str = NOT_CONNECTED.split_at(NOT_CONNECT
 /// Why something was not fetched.
 pub(super) const STOPPED: &str = "the connection stopped";
 
-/// Lifecycle state of the background Matrix worker as shown in the status bar (`A4-1`).
+/// Lifecycle state of the background Matrix worker as shown in the status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum WorkerState {
     /// Normal operation (or `--demo`, which has no worker).

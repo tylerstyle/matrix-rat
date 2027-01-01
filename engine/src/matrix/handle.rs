@@ -96,7 +96,7 @@ impl ActiveClientSlot {
 #[derive(Debug, Clone)]
 pub struct MatrixHandle {
     commands: UnboundedSender<MatrixCmd>,
-    /// Shared write fence (`H1` / `M1`): armed synchronously before releasing `mr.worker`
+    /// Shared write fence: armed synchronously before releasing `mr.worker`
     /// on freeze, takeover after freeze, or fatal JS trap so `token_saver`, `SaveDraft`,
     /// `UnknownToken`, and shutdown cannot write to shared stores or `mr.session`.
     pub(super) fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -148,7 +148,7 @@ impl MatrixHandle {
         self.commands.is_closed()
     }
 
-    /// Arms the session write fence synchronously (`H1` / `M1`): stops token saves, draft
+    /// Arms the session write fence synchronously: stops token saves, draft
     /// writes, sync retries, and `UnknownToken` session mutations immediately.
     pub fn arm_write_fence(&self) {
         // Before the word goes out, as in `disarm_write_fence`: whoever hears it finds it so.
@@ -177,8 +177,8 @@ impl MatrixHandle {
         self.fenced.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Tells the worker to end immediately without flushing drafts, uploads, or tokens
-    /// (`H1` / `M1`): arms the write fence synchronously and sends [`MatrixCmd::Abandon`].
+    /// Tells the worker to end immediately without flushing drafts, uploads, or
+    /// tokens: arms the write fence synchronously and sends [`MatrixCmd::Abandon`].
     pub fn abandon(&self) {
         self.arm_write_fence();
         self.send(MatrixCmd::Abandon);
@@ -454,7 +454,7 @@ pub(super) const SUPERVISOR_CLOSE_MOST: Duration =
 
 /// Awaits the inner worker task and, if it panicked, records the crash note and emits
 /// [`MatrixEvent::WorkerCrashed`] after the worker (and its `Client`/SQLite stores) has
-/// already finished unwinding (`A4-1`), `stores_closed` (the wait until the files of
+/// already finished unwinding, `stores_closed` (the wait until the files of
 /// the session's stores are closed, `true` once they are) has ended, and every answer
 /// owed on `events` was given, or their bound has passed. A clean `Ok(())` exit closes
 /// the channel silently.

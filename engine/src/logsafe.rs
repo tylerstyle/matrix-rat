@@ -949,8 +949,8 @@ pub(crate) mod tests {
         assert_eq!(kind(&err), Why::Word("sliding sync"));
     }
 
-    /// The browser's errors as agy caught them on 2026-12-03 (Task 211, one IndexedDB
-    /// transaction aborted under the event cache): first the abort, then on every later
+    /// The browser's errors after one IndexedDB transaction was aborted under the event
+    /// cache: first the abort, then on every later
     /// sync the chunk the store never got, or the closed database.
     #[test]
     fn an_event_cache_failure_says_what_its_store_missed() {

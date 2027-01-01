@@ -74,7 +74,7 @@ fn mpv_gets_its_socket_named_by_the_shell() {
     assert!(other.socket.is_none());
 }
 
-/// A4-6: A panic inside any shell child runner (`players`, `recorders`, `note_programs`,
+/// A panic inside any shell child runner (`players`, `recorders`, `note_programs`,
 /// `summaries`, `conversions`) delivers its fallback failure update instead of silently
 /// leaving `App` guards (like `conversion_refuses_send`) wedged forever.
 #[tokio::test]

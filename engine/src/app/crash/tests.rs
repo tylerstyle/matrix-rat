@@ -66,7 +66,7 @@ fn status_pill_and_palette_offer_crash_note_only_when_valid_and_clear_emits_os_r
     assert!(!app.has_crash_note());
 
     // With a valid note: at 80x24 uses the compact pill so pane hints & right buttons
-    // stay visible (Finding #16), and at 120x24 shows the full "Last run crashed" label
+    // stay visible, and at 120x24 shows the full "Last run crashed" label
     // alongside pane hints and the Ctrl-P palette button.
     let note = sample_note(Platform::Terminal, CrashPart::Ui);
     app.set_crash_note(Some(note.clone()));
@@ -130,7 +130,7 @@ fn status_pill_and_palette_offer_crash_note_only_when_valid_and_clear_emits_os_r
         .to_owned();
     assert_eq!(copied, note);
 
-    // Clicking `[ Copy ]` (`HitId::CrashNoteCopy`) also copies the exact note (Finding #23).
+    // Clicking `[ Copy ]` (`HitId::CrashNoteCopy`) also copies the exact note.
     let _ = draw_screen(&mut app, &mut terminal);
     let copy_rect = app
         .hits
@@ -161,7 +161,7 @@ fn status_pill_and_palette_offer_crash_note_only_when_valid_and_clear_emits_os_r
     assert!(hidden_80.contains("palette"), "{hidden_80}");
     assert!(app.hits.rect_of(HitId::CrashNoteView).is_none());
 
-    // Running the palette entry ("View last crash note") re-opens Modal::CrashNote (#23).
+    // Running the palette entry ("View last crash note") re-opens Modal::CrashNote.
     app.perform(Action::OpenPalette);
     for ch in "view last crash note".chars() {
         app.on_event(key(KeyCode::Char(ch)));
@@ -172,7 +172,7 @@ fn status_pill_and_palette_offer_crash_note_only_when_valid_and_clear_emits_os_r
         "palette Enter must execute Action::ShowCrashNote"
     );
 
-    // Finding #6: `d` emits ClearCrashNote; if deletion FAILS, note stays and toast says so.
+    // `d` emits ClearCrashNote; if deletion FAILS, note stays and toast says so.
     app.on_event(key(KeyCode::Char('d')));
     assert_eq!(app.take_os_requests(), vec![OsRequest::ClearCrashNote]);
     app.finish_clear_crash_note(false);
@@ -251,7 +251,7 @@ fn crash_note_never_hijacks_login_or_recovery_and_scrolls_with_keys_and_wheel() 
     let _ = draw_screen(&mut app, &mut terminal);
     assert_eq!(scroll_of(&app), 0);
 
-    // Mouse wheel scrolls down and up inside the modal (#23).
+    // Mouse wheel scrolls down and up inside the modal.
     app.on_event(InputEvent::Mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: 20,
@@ -292,7 +292,7 @@ fn crash_note_never_hijacks_login_or_recovery_and_scrolls_with_keys_and_wheel() 
     assert!(!app.has_crash_note());
 }
 
-/// Finding #2 & #16: on narrow terminals, the crash pill is lowest priority and NEVER
+/// On narrow terminals, the crash pill is lowest priority and NEVER
 /// displaces sync state, recording (`● 0:05`), DND, reminders, or narrow-pane `☰ rooms` /
 /// F2 / F3 buttons.
 #[test]
@@ -337,7 +337,7 @@ fn narrow_terminal_never_drops_sync_recording_dnd_or_buttons_for_crash_pill() {
     assert!(s50.contains("rooms"), "{s50}");
 }
 
-/// Finding #17 & N5 / L1: on a wrapped browser monitor status row with multiple items
+/// On a wrapped browser monitor status row with multiple items
 /// (`offline`, `DND`, `Crashed  View `), clicking `"offline"` or `"DND"` does NOT open
 /// `Modal::CrashNote`, while clicking the crash item's exact column range DOES.
 #[test]

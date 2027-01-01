@@ -199,7 +199,7 @@ async fn files_are_sent_and_arrive() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// Files the browser holds in memory (`Source::Bytes`, web phase 2 step 8) go out
+/// Files the browser holds in memory (`Source::Bytes`) go out
 /// as files read from disk do: a text file and a picture, under the names they
 /// are shown with (the folder a browser may put before them is dropped), with
 /// their size, the picture's pixel size and a small version, and content that can

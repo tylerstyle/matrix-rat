@@ -1604,9 +1604,8 @@ fn gallery_video_ignores_deleted_message_with_same_event_id_in_other_room() {
     assert_eq!(toast(&app), "That message was deleted or changed");
 }
 
-/// agy's note on labels that go stale, for the gallery: a list left open over
-/// midnight dates the evening's entries, and writes dates as the Date style says
-/// as soon as it changes.
+/// A list left open over midnight dates the evening's entries, and writes dates as the
+/// Date style says as soon as it changes.
 #[test]
 fn a_gallery_open_over_midnight_dates_the_evenings_entries_as_the_user_writes_dates() {
     let today = jiff::civil::date(2026, 12, 16);

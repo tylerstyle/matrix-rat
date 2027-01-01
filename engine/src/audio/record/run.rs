@@ -601,7 +601,7 @@ mod tests {
         assert_eq!(recording.size, (HEAD.len() + 2 * SECOND) as u64);
     }
 
-    /// A6-16: a capture that gave sound and then gives none, without ending (an
+    /// A capture that gave sound and then gives none, without ending (an
     /// unplugged microphone), ends the recording, which keeps what came. Before, the
     /// recording waited for it until stopped by hand.
     #[tokio::test]
@@ -628,7 +628,7 @@ mod tests {
         assert!(reaped(first) && reaped(second));
     }
 
-    /// A6-16: a capture that gives a sample now and then never fills the recording;
+    /// A capture that gives a sample now and then never fills the recording;
     /// it ends a little after the longest length all the same.
     #[tokio::test]
     async fn a_capture_that_trickles_ends_the_recording_in_time() {
