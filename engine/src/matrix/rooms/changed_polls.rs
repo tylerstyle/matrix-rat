@@ -206,6 +206,36 @@ mod tests {
         assert!(messages[1].edited);
     }
 
+    /// The poll was refused, and then changed. What the timeline says of it next has the same words.
+    #[test]
+    fn only_the_failure_from_before_the_change_is_not_shown_any_more() {
+        let refused = || Arc::new(matrix_sdk::Error::InsufficientData);
+        let (before, later) = (refused(), refused());
+        let polls = ChangedPolls::default();
+        let item = ItemRef::Transaction("1".to_owned());
+        polls.is_changed(&item, &asks("When?"), Some(before.clone()));
+        let chat = polls.subscribe();
+        for (failure, state) in [(&before, SendState::Sending), (&later, SendState::Failed)] {
+            let mut messages = [Message {
+                item: Some(item.clone()),
+                state: SendState::Failed,
+                send_error: Some("no".to_owned()),
+                ..poll("$unused:localhost", "Where?", false)
+            }];
+            let on_its_way = OnItsWay {
+                number: "1".into(),
+                item: TimelineEventItemId::TransactionId("1".into()),
+                failed: Some(failure),
+            };
+            let me = user_id!("@me:localhost");
+            chat.mark(&mut messages, [on_its_way].into_iter(), me, &HashSet::new());
+            let [message] = messages;
+            assert!(message.body.contains("When?"));
+            assert_eq!(message.send_error.is_some(), state == SendState::Failed);
+            assert_eq!(message.state, state);
+        }
+    }
+
     /// The first poll is changed once more, and so it is not the oldest any more.
     #[test]
     fn of_very_many_changed_polls_the_oldest_change_is_forgotten() {
