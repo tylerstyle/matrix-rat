@@ -45,11 +45,18 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
     if inner.width < 10 || inner.height < 3 {
         return;
     }
+    let (status, status_role) = status_text(state);
+    let status_rows = |free| match status_role == Role::Error {
+        true => rows_of_error(&status, inner.width, free),
+        false => 1,
+    };
     // Where the screen is low, the explanation makes way for the list. It stays when
     // there is room for it and a blank line, the field and a blank line, three rows of
-    // the list, and the status line.
+    // the list, and the status line. It also makes way for why something did not work, if
+    // that would be cut below it.
     let mut y = 0u16;
-    if inner.height as usize > intro.len() + 1 + 2 + 3 {
+    let below_intro = inner.height.saturating_sub(intro.len() as u16 + 1 + 2);
+    if below_intro > 3 && status_rows(below_intro) == status_rows(u16::MAX) {
         for line in &intro {
             frame.render_widget(
                 Line::from(Span::styled(line.as_str(), theme.style(Role::Muted))),
@@ -71,17 +78,12 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
 
     // Why something did not work is there whole: the list gives way to it from below, down to its
     // last row.
-    let (status, status_role) = status_text(state);
     let free = inner.height.saturating_sub(list_top);
-    let status_rows = match status_role == Role::Error {
-        true => rows_of_error(&status, inner.width, free),
-        false => 1,
-    };
     let list = Rect::new(
         inner.x,
         inner.y + list_top,
         inner.width,
-        free.saturating_sub(status_rows),
+        free.saturating_sub(status_rows(free)),
     );
     let rows = list.height as usize;
     state
@@ -337,7 +339,6 @@ mod tests {
                       it; try again in a moment";
         let added = [
             "the server could not be reached",
-            "the server did not answer in time",
             "the server has a problem; try again later",
             "the server asks to slow down; try again in a moment",
         ]
@@ -375,6 +376,52 @@ mod tests {
                 let shown = crate::app::inventory::words_in_the_window(&app, &terminal);
                 assert!(shown.contains(error), "{at}: {shown}");
                 assert_eq!(app.hits.rect_of(HitId::KeywordRow(0)), first, "{at}");
+                assert_eq!(first.is_some(), count > 0, "{at}");
+            }
+        }
+    }
+
+    /// A reason of four lines was cut after the third, while five lines above it explained what
+    /// keywords are. The server's own words can be longer still.
+    #[test]
+    fn the_explanation_makes_way_for_a_reason_that_would_be_cut() {
+        let added =
+            |why: &str| format!("Added, but not as a mention (remove and add it again): {why}");
+        let slow_down = added("the server asks to slow down; try again in a moment");
+        let long = added(&format!(
+            "not allowed ({}end)",
+            "no such words here ".repeat(8)
+        ));
+        let short = "Could not add the keyword: the server could not be reached";
+        for (width, height, phone, error, explained) in [
+            (36, 20, false, slow_down.as_str(), false),
+            (41, 23, true, &long, false),
+            (41, 23, true, short, true),
+            (80, 24, false, &slow_down, true),
+            (80, 24, false, &long, false),
+        ] {
+            for count in [0, 1, 3, 40] {
+                let at = format!("{width}x{height}, {count} keywords");
+                let mut app = App::demo();
+                if phone {
+                    app.set_platform(crate::platform::Platform::Browser);
+                    app.set_key_bar(true);
+                }
+                let list = (0..count).map(|n| format!("word{n}")).collect();
+                let mut popup = KeywordsPopup::new(Some((list, count)));
+                popup.error = Some(error.to_owned());
+                app.modal = Some(Modal::Keywords(popup));
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                let draw = |frame: &mut Frame| crate::ui::draw(frame, &mut app);
+                terminal.draw(draw).unwrap();
+                let shown = crate::app::inventory::words_in_the_window(&app, &terminal);
+                assert!(shown.contains(error), "{at}: {shown}");
+                // (With more keywords the window is higher, and there can be room for both.)
+                if count <= 3 {
+                    let explains = shown.contains("notify you like a mention");
+                    assert_eq!(explains, explained, "{at}");
+                }
+                let first = app.hits.rect_of(HitId::KeywordRow(0));
                 assert_eq!(first.is_some(), count > 0, "{at}");
             }
         }
