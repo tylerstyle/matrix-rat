@@ -17,13 +17,14 @@
 //! start; where the rooms could not all be asked in time, that goes on where it ended
 //! ([`Note::rest`]).
 //!
-//! At no moment is a text without a place. The old store keeps what it has. Its drafts are
-//! written into the new store first, then the note there ([`Note`]), which names it as taken,
-//! and only once that is written the old store is marked; only then the next one is opened. A
-//! start that ends in between, or cannot write one of them, leaves that store to the next start,
-//! which does all of it again: what a draft holds already does not come a second time
-//! ([`with_above`]), and a store the note names is not read again, should the mark be all that
-//! is missing.
+//! At no moment is a text without a place, and none is here that no note knows of. The old store
+//! keeps what it has. First the note in the new store ([`Note`]) says where drafts are to be written
+//! ([`Note::about_to_write`]), then they are; then the note names the old store as taken, and only
+//! once that is written the old one is marked; only then the next one is opened. A start that ends
+//! in between, or cannot write one of them, leaves that store to the next start, which does all of
+//! it again: what a draft holds already does not come a second time ([`with_above`]), and a store
+//! the note names is not read again, should the mark be all that is missing. Should the old store
+//! be gone by then, the next start says all the same where drafts came back.
 //!
 //! The app may have kept drafts for the same places, or the drafts file: they were written
 //! before anybody knew of these. So it is told that there is something new
@@ -249,6 +250,21 @@ impl Note {
         self.rest.retain(|name, _| self.taken.contains(name));
     }
 
+    /// This note while the drafts of `places` are being written, and `next` is the one after that:
+    /// it says where they are, and does not name their old store yet. So every later start says that
+    /// something came back there, also if this one is cut short, and that store gone by then. (Or
+    /// says it of a place where nothing was written in the end, which does no harm.)
+    fn about_to_write(&self, next: &Self, places: &[&Place]) -> Self {
+        let mut note = self.clone();
+        note.places.clone_from(&next.places);
+        note.number = next.number;
+        let untold = note.untold.get_or_insert_default();
+        for place in places {
+            untold.only_a_draft(place);
+        }
+        note
+    }
+
     /// Forgets the places whose draft was sent or deleted since.
     async fn forget_empty(&mut self, stores: &impl Stores) -> Result<()> {
         for place in std::mem::take(&mut self.places) {
@@ -441,10 +457,13 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
                 // Its texts belong below those of the older ones: these wait with it.
                 Look::TookTooLong => break,
             };
-            // Until the note is written the store counts as not looked into: the next start
+            // Until the note names it the store counts as not looked into: the next start
             // does all of it again.
-            let mut places = Vec::new();
-            let next = put_all(stores, &note, name, found, &mut places).await;
+            let mut came = CameBack {
+                places: Some(Vec::new()),
+                note: None,
+            };
+            let next = put_all(stores, &note, name, found, &mut came).await;
             let noted = match next {
                 Ok(next) if !stores.fenced() => match stores.write_note(&next).await {
                     Ok(()) => Some(next),
@@ -459,10 +478,7 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
                     None
                 }
             };
-            came_back.push(CameBack {
-                places: Some(places),
-                note: noted.as_ref().map(|note| note.number),
-            });
+            came_back.push(came);
             let Some(next) = noted else {
                 break;
             };
@@ -489,14 +505,14 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
 }
 
 /// Puts what `found` has into the session's store, each text above what is there. The note as
-/// it is to be then; into `came_back` goes where one is written, or was by a start that could not
-/// note it.
+/// it is to be then; into `came` goes where one is written, or was by a start that did not come to
+/// its end.
 async fn put_all(
     stores: &impl Stores,
     note: &Note,
     name: &str,
     mut found: Found,
-    came_back: &mut Vec<Place>,
+    came: &mut CameBack,
 ) -> Result<Note> {
     let mut next = note.clone();
     // (Not of those that are done with here.)
@@ -542,9 +558,14 @@ async fn put_all(
     }
     let places: Vec<&Place> = writes.iter().map(|(place, ..)| place).collect();
     let there_already = writes.iter().filter(|(_, whole, there)| whole == there);
+    let came_back = came.places.get_or_insert_default();
     came_back.extend(there_already.map(|(place, ..)| place.clone()));
     if !places.is_empty() {
         next.number = by_chance();
+        stores
+            .write_note(&note.about_to_write(&next, &places))
+            .await?;
+        came.note = Some(next.number);
     }
     stores.list(&places).await?;
     for (place, whole, there) in writes {

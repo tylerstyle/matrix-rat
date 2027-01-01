@@ -171,7 +171,17 @@ impl Stores for Shelf<'_> {
     }
 
     async fn write_note(&self, note: &Note) -> Result<()> {
-        if self.is_over() || self.fails(5) {
+        // (The one before the drafts says nothing new of the older stores. That it cannot be written
+        // is up to the other dice.)
+        let (taken, rest) = {
+            let before = self.note.borrow();
+            (before.taken == note.taken, before.rest == note.rest)
+        };
+        let fails = match taken && rest {
+            true => self.cut_rolls(5),
+            false => self.fails(5),
+        };
+        if self.is_over() || fails {
             return Err(anyhow!("no"));
         }
         **self.note.borrow_mut() = note.clone();
