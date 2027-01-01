@@ -21,13 +21,14 @@ const watchScreen = (page, news) => page.eval(`(() => {
   const rowWith = (words) => [...${GRID}.children].find(
     (row) => [...row.children].map((cell) => cell.textContent || " ").join("").includes(words));
   const seen = window.__moving = { down: null, news: null, menu: null, aimed: null };
+  // (The menu first: where both have come since the last look, nobody knows which was there before.)
   const look = () => {
+    if (seen.menu === null && rowWith(${JSON.stringify(IN_MENU)})) seen.menu = performance.now();
     if (seen.news === null && rowWith(${JSON.stringify(news)})) {
       seen.news = performance.now();
       const box = rowWith(${JSON.stringify(AIMED)})?.children[0].getBoundingClientRect();
       seen.aimed = box ? box.top + box.height / 2 : null;
     }
-    if (seen.menu === null && rowWith(${JSON.stringify(IN_MENU)})) seen.menu = performance.now();
   };
   clearInterval(window.__looking);
   window.__looking = setInterval(look, 10);
