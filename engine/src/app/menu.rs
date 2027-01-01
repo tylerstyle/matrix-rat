@@ -34,6 +34,8 @@ impl App {
             room_id: self.room_id()?,
             thread: self.thread_key().map(str::to_owned),
             id: message.id.clone(),
+            ids_of: self.ids_of,
+            item: message.item.clone(),
             index,
             state: message.state,
             kind: message.kind,
@@ -60,7 +62,7 @@ impl App {
             // Demo data has no ids, and does not move either.
             return (wanted.index < self.messages().len()).then_some(wanted.index);
         }
-        self.messages().iter().position(|m| m.id == wanted.id)
+        self.message_now(wanted.ids_of, &wanted.id, wanted.item.as_ref())
     }
 
     /// The addresses of the links in the message at `index`, in their order.

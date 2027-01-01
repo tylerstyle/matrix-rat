@@ -610,6 +610,10 @@ fn quick_react_popup_steps_wraps_and_redacts_debug() {
             room_id: "!secret-room:example.org".into(),
             thread: None,
             id: "$secret-msg:example.org".into(),
+            ids_of: 0,
+            item: Some(crate::model::ItemRef::Event(
+                "$secret-msg:example.org".into(),
+            )),
             index: 0,
             state: crate::model::SendState::Sent,
             kind: crate::model::MsgKind::Text,
