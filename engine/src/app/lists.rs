@@ -211,6 +211,7 @@ impl App {
                 self.saved_fetch_visible();
             }
             Some(Modal::Sessions(popup)) => popup.moved(self.devices.sessions()),
+            Some(Modal::Palette(palette)) => palette.forget_old_refusal(),
             Some(Modal::Emoji(picker)) => picker.step_rows(to.rows(picker.rows)),
             Some(Modal::Settings(menu)) => menu.go(to),
             Some(Modal::Keybinds(editor)) => editor.go(to),

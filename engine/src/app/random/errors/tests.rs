@@ -85,7 +85,7 @@ pub(in crate::app::random) fn windows() -> BTreeSet<String> {
 const WITHOUT: &[&str] = &[
     "CrashNote", "Details", "Doctor", "Emoji", "Gallery", "GlobalSearch", "Help", "Identities",
     "IgnoredUsers", "Keybinds Conflict", "Keys SetUp busy", "Keys Status", "Menu", "New Choose",
-    "Palette", "QuickReact", "Saved List", "Search", "Settings", "Stickers", "Toast", "no window",
+    "QuickReact", "Saved List", "Search", "Settings", "Stickers", "Toast", "no window",
 ];
 
 /// Of a window that is on neither list nobody would ever notice that its errors are not seen: the

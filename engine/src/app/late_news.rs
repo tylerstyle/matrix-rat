@@ -596,6 +596,7 @@ fn by_hand(generation: u64) -> Vec<MatrixEvent> {
         MatrixEvent::ThreadsFailed {
             room_id: a(),
             generation,
+            why: "the session ended".into(),
         },
         MatrixEvent::Collect(CollectEvent::Unread {
             request: 1,

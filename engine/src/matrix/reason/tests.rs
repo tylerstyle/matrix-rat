@@ -23,11 +23,71 @@ const NOT_REACHED: &str = "the server could not be reached";
 
 /// What a request fails with that nobody listens to. The port was ours a moment ago, so that nothing
 /// else is on it.
-async fn unreachable() -> HttpError {
+pub(in crate::matrix) async fn unreachable() -> HttpError {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", port.local_addr().unwrap());
     drop(port);
     HttpError::from(matrix_sdk::reqwest::get(url).await.unwrap_err())
+}
+
+/// What a request fails with whose connection is taken and never answered.
+pub(in crate::matrix) async fn unanswered() -> HttpError {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", port.local_addr().unwrap());
+    let patience = std::time::Duration::from_millis(50);
+    let client = matrix_sdk::reqwest::Client::builder().timeout(patience);
+    let answer = client.build().unwrap().get(url).send().await;
+    HttpError::from(answer.unwrap_err())
+}
+
+/// What a request fails with whose answer breaks off.
+pub(in crate::matrix) async fn broken_off() -> HttpError {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = stream.read(&mut [0; 4096]).await;
+        let begun = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{";
+        let _ = stream.write_all(begun).await;
+    });
+    let answer = matrix_sdk::reqwest::get(url).await.unwrap();
+    let err = answer.bytes().await.unwrap_err();
+    server.await.unwrap();
+    HttpError::from(err)
+}
+
+/// A new token was wanted first, and the request for it failed.
+pub(in crate::matrix) fn renewing(err: HttpError) -> HttpError {
+    HttpError::RefreshToken(RefreshTokenError::MatrixAuth(Arc::new(err)))
+}
+
+/// A server that is slow is not one that is not there, and one whose answer breaks off has answered.
+#[tokio::test]
+async fn only_a_server_that_nobody_reached_is_told_as_one() {
+    use Heard::{Answered, Nobody, Unknown};
+    let unreadable = "the server's answer could not be read";
+    // (That one says nothing of the request which needed the token: only that there is none.)
+    let no_token = "your login could not be renewed";
+    for (err, says, expected) in [
+        (unreachable().await, Nobody, NOT_REACHED),
+        (unanswered().await, Unknown, requests::TOO_SLOW),
+        (broken_off().await, Answered, unreadable),
+        (renewing(unreachable().await), Nobody, NOT_REACHED),
+        (renewing(unanswered().await), Unknown, requests::TOO_SLOW),
+        (renewing(broken_off().await), Answered, no_token),
+        (
+            HttpError::RefreshToken(RefreshTokenError::RefreshTokenRequired),
+            Unknown,
+            no_token,
+        ),
+    ] {
+        let err = matrix_sdk::Error::from(err);
+        let why = logsafe::kind(&err);
+        assert_eq!(heard(&err), says, "{why}");
+        assert_eq!(nobody_was_reached(&err), says == Nobody, "{why}");
+        assert_eq!(explain(&err), expected, "{why}");
+    }
 }
 
 #[test]
@@ -179,6 +239,47 @@ async fn a_server_nobody_reaches_is_told_so_wherever_the_error_of_the_request_is
         .filter(|(_, told)| told.as_deref() != Some(NOT_REACHED))
         .collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The SDK does not say why a change of the notification rules failed. "The server did not take it"
+/// was told where nobody had been there to take it.
+#[test]
+fn a_change_of_the_notification_rules_says_what_is_known_and_names_no_rule() {
+    use NotificationSettingsError as E;
+    let reach = Reach::default();
+    let of_a_request = [
+        E::UnableToAddPushRule,
+        E::UnableToRemovePushRule,
+        E::UnableToUpdatePushRule,
+        E::UnableToSavePushRules,
+    ];
+    for err in &of_a_request {
+        reach.set_lost(true);
+        assert_eq!(of_push_rules(err, &reach), NOT_REACHED, "{err}");
+        // It can be either of the two.
+        reach.set_lost(false);
+        let told = of_push_rules(err, &reach);
+        assert!(
+            told.contains("did not answer or did not take it"),
+            "{err}: {told}"
+        );
+    }
+    // These come before the server is asked.
+    for (err, expected) in [
+        (
+            E::RuleNotFound("!secret:example.org".into()),
+            "the rule for it is not there any more",
+        ),
+        (
+            E::InvalidParameter("!secret:example.org".into()),
+            "the rule for it is not valid",
+        ),
+    ] {
+        for lost in [true, false] {
+            reach.set_lost(lost);
+            assert_eq!(of_push_rules(&err, &reach), expected);
+        }
+    }
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 //! How fast sounds play: the steps, which players can change it and when, and the reason where
-//! none can.
+//! none can, or where no sound can be played at all.
 
 use crate::app::App;
 use crate::audio::{Control, NoPlayer, PlaybackSpeed, Player, SpeedSupport};
@@ -19,9 +19,9 @@ impl App {
         }
     }
 
-    /// Why playback speed is unavailable here (for greying in the palette, Settings,
-    /// context menu and toasts), or `None` when supported (`mpv`, `ffplay`, or browser).
-    pub(crate) fn audio_speed_refused(&self) -> Option<&'static str> {
+    /// Why no sound can be played here (the demo, which has no account to fetch one with, aside),
+    /// or `None` where one can.
+    pub(crate) fn audio_play_refused(&self) -> Option<&'static str> {
         if self.audio.browser.is_some() {
             return None;
         }
@@ -29,17 +29,24 @@ impl App {
             return Some("browser cannot play audio");
         }
         if self.audio.ssh {
-            return Some("over SSH");
+            return Some("not over SSH");
         }
         match &self.audio.player {
-            Ok(player) => match player.speed_support() {
-                SpeedSupport::Live | SpeedSupport::NextPlay => None,
-                SpeedSupport::Unsupported => Some("needs mpv or ffplay"),
-            },
+            Ok(_) => None,
             Err(NoPlayer::NoneFound) => Some("no audio player found"),
             Err(NoPlayer::BadCommand) => Some("audio player setting invalid"),
             Err(NoPlayer::Missing) => Some("audio player not found"),
         }
+    }
+
+    /// Why playback speed is unavailable here (for greying in the palette, Settings,
+    /// context menu and toasts), or `None` when supported (`mpv`, `ffplay`, or browser).
+    pub(crate) fn audio_speed_refused(&self) -> Option<&'static str> {
+        self.audio_play_refused()
+            .or(match self.audio_speed_support() {
+                SpeedSupport::Live | SpeedSupport::NextPlay => None,
+                SpeedSupport::Unsupported => Some("needs mpv or ffplay"),
+            })
     }
 
     /// Playback speed shown as a clickable pill on the audio bar (`None` when the
@@ -65,7 +72,7 @@ impl App {
     /// `←`), persists it as `audio_speed`, and applies it immediately to `mpv` / browser.
     pub(in crate::app) fn step_audio_speed(&mut self, delta: isize) {
         if let Some(why) = self.audio_speed_refused() {
-            self.show_toast(format!("Playback speed unavailable: {why}"));
+            self.show_toast(format!("Playback speed: {why}"));
             return;
         }
         let next = self.audio.speed.step(delta);

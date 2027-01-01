@@ -892,6 +892,7 @@ impl Timelines {
                 let _ = events.send(MatrixEvent::ThreadsFailed {
                     room_id,
                     generation,
+                    why: "you are not in the room".to_owned(),
                 });
                 return;
             }
@@ -903,18 +904,19 @@ impl Timelines {
             "rooms::list_threads",
             events,
             move |page| match page {
-                Some((threads, next)) => MatrixEvent::Threads(threads::ThreadPage {
+                Ok((threads, next)) => MatrixEvent::Threads(threads::ThreadPage {
                     room_id,
                     generation,
                     threads,
                     next,
                 }),
-                None => MatrixEvent::ThreadsFailed {
+                Err(why) => MatrixEvent::ThreadsFailed {
                     room_id,
                     generation,
+                    why,
                 },
             },
-            None,
+            Err("something unexpected went wrong".to_owned()),
             listing,
         )));
     }

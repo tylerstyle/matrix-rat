@@ -53,7 +53,7 @@ use super::sync_start_stop::{
     should_restart_running_sync, start_sync, stop_for_pause, stop_sync, wait_sync_not_running,
 };
 use super::sync_state::{
-    caught_up_in, event_cache_failed, list_states, sync_states, sync_status, sync_why,
+    caught_up_in, event_cache_failed, list_states, sync_heard, sync_states, sync_status, sync_why,
     token_rejected,
 };
 use super::terminal_or_browser::{
@@ -430,6 +430,7 @@ impl Worker {
             client.clone(),
             notification_settings.clone(),
             self.events.clone(),
+            retry.reach(),
         );
         let mut pusher = push::Push::new(client.clone(), self.events.clone());
         // Room management asks for the room list to be made again (a room muted here).
@@ -448,6 +449,7 @@ impl Worker {
         .with_crypto(active.crypto.clone())
         .with_bridges(bridges.clone())
         .with_direct_chats(direct_chats)
+        .with_reach(retry.reach())
         .with_door(door.clone());
         let mut devices =
             devices::Devices::new(client.clone(), self.events.clone()).with_door(door.clone());
@@ -1029,6 +1031,7 @@ impl Worker {
                         } else if let State::Error(err) = &state {
                             sync_seen.has_ended();
                             let why = sync_why(err);
+                            retry.heard(sync_heard(err));
                             let failed = retry.failed(why, crate::time::Instant::now());
                             tracing::warn!(
                                 %why,

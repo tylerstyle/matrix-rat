@@ -1,10 +1,13 @@
 //! The palette's entries for rooms and spaces: to go there, and what can be done with the open one.
 
-use super::actions::action_enabled;
+use super::actions::{why_not, why_not_this_room};
 use super::context::PaletteContext;
+use super::title::Title;
 use super::{Category, Entry, Target, push_entry};
 use crate::action::Action;
 use crate::model::SpaceUnread;
+
+const NOT_YOUR_SPACE: &str = "you may not change this space";
 
 fn format_space_hint(count: SpaceUnread, active: bool) -> Option<String> {
     let badge = if count.notifications > 0 && count.mention {
@@ -35,23 +38,23 @@ pub(super) fn collect_spaces(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             out,
             Target::Action(Action::SpaceInfo),
             Category::Space,
-            info_title.clone(),
+            Title::named(info_title.clone()),
             ctx.keymap.label_for(Action::SpaceInfo).map(str::to_owned),
             info_title,
             Action::SpaceInfo.facts().words,
-            true,
+            None,
             0,
         );
-        let add_title = format!("Add a room to {name}…");
+        let add_title = Title::asking(format!("Add a room to {name}"));
         push_entry(
             out,
             Target::Action(Action::Manage(crate::manage::Click::AddRoomToSpace)),
             Category::Space,
             add_title.clone(),
             None,
-            add_title,
+            add_title.to_string(),
             &["put a room into the space", "space add room"],
-            *can_edit,
+            (!can_edit).then_some(NOT_YOUR_SPACE),
             1,
         );
     }
@@ -59,11 +62,11 @@ pub(super) fn collect_spaces(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         out,
         Target::Space(None),
         Category::Space,
-        "Space: All rooms",
+        Title::ours("Space: All rooms"),
         format_space_hint(ctx.all_spaces_unread, ctx.all_spaces_active),
         "All rooms",
         &["all spaces", "show all rooms"],
-        true,
+        None,
         3,
     );
     for space in &ctx.spaces {
@@ -72,11 +75,11 @@ pub(super) fn collect_spaces(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             out,
             Target::Space(Some((space.index, space.id.clone()))),
             Category::Space,
-            format!("Space: {}", space.name),
+            Title::named(format!("Space: {}", space.name)),
             format_space_hint(space.unread, space.active),
             space.name.clone(),
             &[&space_alias],
-            true,
+            None,
             3,
         );
     }
@@ -96,11 +99,11 @@ pub(super) fn collect_rooms(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             out,
             Target::Room(room.id.clone()),
             Category::Room,
-            format!("Go to {}", room.name),
+            Title::named(format!("Go to {}", room.name)),
             hint,
             room.name.clone(),
             &[&room_alias],
-            true,
+            None,
             2,
         );
     }
@@ -116,22 +119,21 @@ pub(super) fn collect_room_management(ctx: &PaletteContext, out: &mut Vec<Entry>
         Some((name, kind)) => (crate::text::truncate(name, 30), Some(*kind)),
         None => ("this room".to_owned(), None),
     };
-    let in_room = kind.is_some_and(|k| !k.is_pending());
+    let not_this_room = why_not_this_room(ctx);
+    let invite_title = Title::asking(format!("Invite someone to {name}"));
     let invite_title = match ctx.may_not_invite {
-        true => format!("Invite someone to {name}… (not allowed)"),
-        false => format!("Invite someone to {name}…"),
+        true => invite_title.with("not allowed"),
+        false => invite_title,
     };
-    let favourite_title = format!("Favourite on/off for {name}");
-    let low_priority_title = format!("Low priority on/off for {name}");
-    let leave_title = match kind {
-        Some(crate::model::RoomKind::Invite) => format!("Decline the invitation to {name}…"),
-        Some(crate::model::RoomKind::Knock) => format!("Withdraw join request for {name}…"),
-        _ => format!("Leave {name}…"),
-    };
-    let entries: [(Action, &str, &[&str], bool); 7] = [
+    let leave_title = Title::asking(match kind {
+        Some(crate::model::RoomKind::Invite) => format!("Decline the invitation to {name}"),
+        Some(crate::model::RoomKind::Knock) => format!("Withdraw join request for {name}"),
+        _ => format!("Leave {name}"),
+    });
+    let entries: [(Action, Title, &[&str], Option<&str>); 7] = [
         (
             Action::Manage(Click::Stage(Stage::Browse)),
-            "Join a room…",
+            Title::ours("Join a room…"),
             &[
                 "join by address",
                 "matrix.to link",
@@ -141,92 +143,98 @@ pub(super) fn collect_room_management(ctx: &PaletteContext, out: &mut Vec<Entry>
                 "discover",
                 "search rooms",
             ],
-            true,
+            None,
         ),
         (
             Action::Manage(Click::Stage(Stage::Direct)),
-            "Start a direct chat…",
+            Title::ours("Start a direct chat…"),
             &["message a person", "dm", "private message", "user"],
-            true,
+            None,
         ),
         (
             Action::Manage(Click::Stage(Stage::Create)),
-            "Create a room…",
+            Title::ours("Create a room…"),
             &["new room", "make a room"],
-            true,
+            None,
         ),
         (
             Action::InviteUser,
-            &invite_title,
+            invite_title,
             Action::InviteUser.facts().words,
-            action_enabled(Action::InviteUser, ctx),
+            why_not(Action::InviteUser, ctx),
         ),
         (
             Action::Manage(Click::Favourite),
-            &favourite_title,
+            Title::named(format!("Favourite on/off for {name}")),
             &["favorite", "star", "pin room"],
-            in_room,
+            not_this_room,
         ),
         (
             Action::Manage(Click::LowPriority),
-            &low_priority_title,
+            Title::named(format!("Low priority on/off for {name}")),
             &["low priority", "demote", "quiet"],
-            in_room,
+            not_this_room,
         ),
         (
             Action::LeaveRoom,
-            &leave_title,
+            leave_title,
             Action::LeaveRoom.facts().words,
-            ctx.target.is_some(),
+            why_not(Action::LeaveRoom, ctx),
         ),
     ];
-    for (action, title, aliases, enabled) in entries {
+    for (action, title, aliases, why_not) in entries {
         push_entry(
             out,
             Target::Action(action),
             Category::Action,
-            title,
+            title.clone(),
             ctx.keymap.label_for(action).map(str::to_owned),
-            title,
+            title.to_string(),
             aliases,
-            enabled,
+            why_not,
             1,
         );
     }
     let facts = &ctx.space_facts;
-    let add_title = format!("Add {name} to a space…");
-    let mut spaces: Vec<(Action, String, &[&str], bool)> = vec![
-        (
-            Action::Manage(Click::Stage(Stage::CreateSpace)),
-            "Create a space…".to_owned(),
-            &["new space", "make a space"],
-            true,
-        ),
-        (
-            Action::Manage(Click::AddToSpace),
-            add_title,
-            &["put in a space", "space"],
-            in_room && facts.can_add_room,
-        ),
-    ];
+    let mut spaces: Vec<(Action, Title, &[&str], Option<&str>)> = vec![
+            (
+                Action::Manage(Click::Stage(Stage::CreateSpace)),
+                Title::ours("Create a space…"),
+                &["new space", "make a space"],
+                None,
+            ),
+            (
+                Action::Manage(Click::AddToSpace),
+                Title::asking(format!("Add {name} to a space")),
+                &["put in a space", "space"],
+                not_this_room
+                    .or((!facts.can_add_room)
+                        .then_some("there is no space that you could put it into")),
+            ),
+        ];
     if let Some((space, can_edit)) = &facts.selected {
         spaces.push((
             Action::Manage(Click::RemoveFromSpace),
-            format!("Remove {name} from {}…", crate::text::truncate(space, 30)),
+            Title::asking(format!(
+                "Remove {name} from {}",
+                crate::text::truncate(space, 30)
+            )),
             &["take out of the space", "space"],
-            in_room && facts.in_selected && *can_edit,
+            not_this_room
+                .or((!facts.in_selected).then_some("it is not in this space"))
+                .or((!can_edit).then_some(NOT_YOUR_SPACE)),
         ));
     }
-    for (action, title, aliases, enabled) in spaces {
+    for (action, title, aliases, why_not) in spaces {
         push_entry(
             out,
             Target::Action(action),
             Category::Action,
             title.clone(),
             None,
-            title,
+            title.to_string(),
             aliases,
-            enabled,
+            why_not,
             1,
         );
     }

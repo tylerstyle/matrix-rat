@@ -60,7 +60,10 @@ const HEARD: &[(&str, &str)] = &[
     ),
     ("PaginateFailed", "the chat, which asks again after a while"),
     ("RecoverResult", "the window of the recovery key"),
-    ("ReportResult", "a toast"),
+    (
+        "ReportResult",
+        "a window of its own, or a toast and then that",
+    ),
     ("SpeechFetched", "the text below the voice message"),
     ("TextNotSent", "the message box: the text is back in it"),
     ("VideoFetched", "the player, which offers to open it again"),

@@ -591,10 +591,11 @@ pub enum MatrixEvent {
     /// A page of [`MatrixCmd::ListThreads`].
     Threads(ThreadPage),
     /// [`MatrixCmd::ListThreads`] got no answer: the server has no thread list, or
-    /// could not give it.
+    /// could not give it. `why` stands after "Could not …: ".
     ThreadsFailed {
         room_id: String,
         generation: u64,
+        why: String,
     },
     /// An answer to a [`MatrixCmd::Agent`], or news of a room that is watched.
     #[cfg(not(target_family = "wasm"))]

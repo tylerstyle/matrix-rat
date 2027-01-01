@@ -3,7 +3,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::{
-    ErrorRetryAction, FenceOutcome, RESTARTING, refuse_command_during_restart,
+    ErrorRetryAction, FenceOutcome, RESTARTING, RESTARTS, refuse_command_during_restart,
     wait_client_drop_fence, wait_session_error_retry,
 };
 use crate::matrix::{
@@ -226,7 +226,7 @@ fn the_end_of_a_poll_is_refused_with_a_word_while_a_session_restarts() {
 }
 
 /// Whatever is refused while a session starts again gives the same reason, so the
-/// toasts read alike.
+/// toasts read alike. (The archive's stands after what could not be done.)
 #[test]
 fn commands_refused_while_a_session_restarts_give_one_reason() {
     let (events, mut answers) = crate::matrix::matrix_event_channel();
@@ -275,7 +275,43 @@ fn commands_refused_while_a_session_restarts_give_one_reason() {
             other => panic!("{other:?}"),
         });
     }
-    assert_eq!(reasons, [RESTARTING; 3]);
+    assert_eq!(reasons, [RESTARTING, RESTARTING, RESTARTS]);
+}
+
+/// "Could not load the server's thread list: Connection is restarting" began a second sentence after
+/// the colon.
+#[test]
+fn a_refusal_that_is_told_after_a_colon_goes_on_from_there() {
+    let (events, mut answers) = crate::matrix::matrix_event_channel();
+    for command in crate::matrix::every_command() {
+        refuse_command_during_restart(command, &events);
+    }
+    let mut told = std::collections::BTreeSet::new();
+    while let Ok(answer) = answers.try_recv() {
+        let (kind, reason) = match answer {
+            MatrixEvent::ThreadsFailed { why, .. } => ("threads", why),
+            MatrixEvent::ReportResult(Err(why)) => ("report", why),
+            MatrixEvent::IgnoreResult {
+                result: Err(why), ..
+            } => ("ignore", why),
+            MatrixEvent::FileSaved {
+                result: Err(why), ..
+            } => ("save", why),
+            MatrixEvent::AudioFetched {
+                result: Err(why), ..
+            } => ("play", why),
+            MatrixEvent::DecryptionRetried {
+                result: Err(why), ..
+            } => ("decrypt", why),
+            MatrixEvent::Collect(CollectEvent::Archived {
+                result: Err(why), ..
+            }) => ("archive", why),
+            _ => continue,
+        };
+        assert_eq!(reason, "the connection restarts", "{kind}");
+        told.insert(kind);
+    }
+    assert_eq!(told.len(), 7, "{told:?}");
 }
 
 /// `wait_client_drop_fence` honors `Shutdown` and `Logout`

@@ -6,9 +6,6 @@
 use crate::lineedit::LineEdit;
 use crate::lists::Place;
 
-/// What the window says where the server's list did not come.
-pub const NOT_LOADED: &str = "Could not load the server's thread list";
-
 /// How far the server's list of a room's threads has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadsLoad {
@@ -44,6 +41,8 @@ pub struct ThreadsPopup {
     /// place again has no more.
     pub asked: Option<String>,
     pub load: ThreadsLoad,
+    /// What the window says where the server's list did not come.
+    failure: String,
     /// What the list shows: what passes the filter.
     pub shown: Vec<crate::model::ThreadInfo>,
     /// The row after the threads is the one that loads more.
@@ -90,6 +89,7 @@ impl ThreadsPopup {
             next: None,
             asked: None,
             load,
+            failure: String::new(),
             shown: Vec::new(),
             place: Place::default(),
         };
@@ -153,11 +153,18 @@ impl ThreadsPopup {
         self.refresh();
     }
 
-    pub fn failed(&mut self) {
+    /// The page on its way does not come, because of `why`.
+    pub fn failed(&mut self, why: &str) {
         self.next = None;
         self.asked = None;
         self.load = ThreadsLoad::Failed;
+        self.failure = format!("Could not load the server's thread list: {why}");
         self.refresh();
+    }
+
+    /// That the server's list did not come, and why.
+    pub fn failure(&self) -> Option<&str> {
+        (self.load == ThreadsLoad::Failed).then_some(self.failure.as_str())
     }
 
     /// The page on its way does not come, because the connection stopped: it can be asked for

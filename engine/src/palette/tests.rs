@@ -9,6 +9,8 @@ use crate::modal::Setting;
 use crate::model::SpaceUnread;
 use crate::platform::Platform;
 
+mod refused;
+
 #[test]
 fn what_a_pick_is_about_is_safe_to_show() {
     let pick = Pick::ToSpace {
@@ -317,11 +319,12 @@ fn a_lost_send_is_not_tried_again() {
         ..MessageCaps::default()
     };
     assert!(action_enabled(Action::Reply, &ctx));
-    assert_eq!(title(Action::Reply, "Reply", &ctx), "Try sending again");
+    let called = |ctx: &PaletteContext| title(Action::Reply, "Reply", ctx).to_string();
+    assert_eq!(called(&ctx), "Try sending again");
     ctx.selection.failed_retry = false;
     ctx.selection.send_lost = true;
     assert!(!action_enabled(Action::Reply, &ctx));
-    assert_eq!(title(Action::Reply, "Reply", &ctx), "Reply");
+    assert_eq!(called(&ctx), "Reply");
     let p = Palette::open(ctx);
     assert!(
         !p.entries

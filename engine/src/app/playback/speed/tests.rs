@@ -215,6 +215,61 @@ fn ffplay_applies_speed_from_next_play_and_paplay_is_greyed_with_reason() {
     assert!(app.hits.rect_of(HitId::AudioSpeed).is_none());
 }
 
+/// "Playback speed unavailable: not over SSH" said that it can be had everywhere but there.
+#[test]
+fn why_the_speed_cannot_be_changed_reads_on_from_what_it_is_about() {
+    let dir = Dir::new("speed-ssh");
+    let (mut app, _commands) = app_with(vec![voice("v1", true)], &dir);
+    app.audio.ssh = true;
+    app.perform(Action::PlaybackSpeed);
+    assert_eq!(toast(&app), "Playback speed: not over SSH");
+}
+
+/// The palette asked for a voice message to be selected, and one was.
+#[test]
+fn a_selected_sound_that_cannot_be_played_here_is_told_why() {
+    use crate::app::App;
+    use crate::audio::NoPlayer;
+    use crate::modal::Modal;
+    use crate::palette::Target;
+
+    type Case = (fn(&mut App), &'static str);
+    let cases: [Case; 4] = [
+        (|app| app.audio.ssh = true, "not over SSH"),
+        (
+            |app| app.audio.player = Err(NoPlayer::NoneFound),
+            "no audio player found",
+        ),
+        (
+            |app| app.matrix = None,
+            "the demo has no account to do this with",
+        ),
+        (
+            |app| app.timeline.selected = None,
+            "select a voice or audio message first",
+        ),
+    ];
+    for (arrange, why) in cases {
+        let dir = Dir::new("not-played");
+        let (mut app, _commands) = app_with(vec![voice("v1", true)], &dir);
+        select(&mut app, 0);
+        arrange(&mut app);
+        app.perform(Action::OpenPalette);
+        let Some(Modal::Palette(palette)) = &app.modal else {
+            panic!("the palette opens");
+        };
+        let play = Target::Action(Action::PlayAudio);
+        let mut shown = palette.filtered.iter();
+        let row = shown.position(|at| palette.entries[*at].target == play);
+        app.run_palette_at(row.expect("it is listed"));
+        let Some(Modal::Palette(palette)) = &app.modal else {
+            panic!("it stays open: {why}");
+        };
+        let expected = format!("Play voice or audio message: {why}");
+        assert_eq!(palette.refusal(), Some(expected.as_str()));
+    }
+}
+
 #[test]
 fn browser_audio_bar_and_play_requests_follow_playback_speed() {
     use crate::ui::hit::HitId;

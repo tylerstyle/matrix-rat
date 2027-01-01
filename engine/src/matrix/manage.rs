@@ -18,6 +18,7 @@ use super::directory::map_room_state;
 use super::invite::{Asked, Doubt, InviteFailed, PastMessages};
 use super::left::NoRoom;
 use super::own_lists::DirectChats;
+use super::reach::Reach;
 use super::reason::explain;
 use super::requests::{self, STEP};
 use super::{MatrixEvent, on_server};
@@ -135,6 +136,8 @@ pub struct Manager {
     crypto: CryptoHandle,
     /// The session's view of the push rules, which knows a change made here at once.
     notify: NotificationSettings,
+    /// Whether anybody is there, where the SDK does not say why a change of those failed.
+    reach: Reach,
     direct_chats: DirectChats,
     /// Changes to a room's levels, one at a time.
     level_turns: super::levels::Turns,
@@ -249,6 +252,7 @@ impl Manager {
             left,
             crypto: CryptoHandle::default(),
             notify,
+            reach: Reach::default(),
             direct_chats: DirectChats::default(),
             level_turns: super::levels::Turns::default(),
             relist,
@@ -276,6 +280,12 @@ impl Manager {
     /// With the session's knowledge of bridges (the default knows only the store's).
     pub(super) fn with_bridges(mut self, bridges: super::bridge::BridgeStates) -> Self {
         self.bridges = bridges;
+        self
+    }
+
+    /// With what the session's sync notes of the server (the default knows nothing).
+    pub(super) fn with_reach(mut self, reach: Reach) -> Self {
+        self.reach = reach;
         self
     }
 
@@ -565,12 +575,16 @@ impl Manager {
                 self.answer(
                     "manage::preview",
                     Limit::asks(TASK_BUDGET),
-                    move |result| ManageEvent::Preview { request, result },
+                    move |result| ManageEvent::Preview {
+                        request,
+                        result: result.unwrap_or_else(|why| Err(why.into())),
+                    },
                     "Could not load the room preview.",
                     async move {
                         let preview =
                             super::directory::fetch_preview(&client, &left, &door, &target, via);
-                        preview.await.map(Box::new)
+                        // (That there is none is an answer too: more than its words goes along.)
+                        Ok::<_, Failed>(preview.await.map(Box::new))
                     },
                 );
             }
@@ -863,7 +877,7 @@ impl Manager {
                 );
             }
             ManageCmd::SetNotify { room_id, level } => {
-                let settings = self.notify.clone();
+                let (settings, reach) = (self.notify.clone(), self.reach.clone());
                 let relist = self.relist.clone();
                 self.change(
                     "manage::set_notify",
@@ -872,7 +886,7 @@ impl Manager {
                     Limit::changes(STEPS, "the notifications of this room were changed"),
                     "Could not update room notifications.",
                     |client, room_id| async move {
-                        set_notify(&settings, &client, &room_id, level).await?;
+                        set_notify(&settings, &client, &room_id, level, &reach).await?;
                         // The room list shows whether a room is muted. `settings` knows the
                         // change at once, but says nothing of it: only a change that comes
                         // with a sync is announced, and that can take a while.

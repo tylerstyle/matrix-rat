@@ -9,6 +9,7 @@
 //! - [`explain_any`] has it for an [`anyhow::Error`], which often holds sentences of ours as well,
 //!   from the outermost to the cause. Those stay as they are, and the first error of a library ends
 //!   the row.
+//! - [`of_push_rules`] has it for a change of the notification rules, of which the SDK says little.
 //!
 //! What a server says when it refuses something is the one text of others that is passed on: it can
 //! tell more than we know ("You are not invited"). It is made safe and short before. Everything else
@@ -19,11 +20,12 @@
 use std::error::Error;
 
 use matrix_sdk::ruma::api::error::{Error as ServerError, ErrorBody, ErrorKind};
-use matrix_sdk::{HttpError, RefreshTokenError};
+use matrix_sdk::{HttpError, NotificationSettingsError, RefreshTokenError};
 
 use super::paging::PageError;
+use super::reach::Reach;
 use super::requests;
-use crate::logsafe::{self, Why};
+use crate::logsafe::{self, Heard, Why};
 use crate::text::{sanitize_line, truncate};
 
 /// The longest piece of a server's own words that is passed on to the user.
@@ -37,8 +39,7 @@ pub(super) fn explain(err: &(dyn Error + 'static)) -> String {
     {
         return refusal(kind, server_text(answer), logsafe::kind(err));
     }
-    let renewal = request.and_then(renewal);
-    let why = renewal.unwrap_or_else(|| logsafe::kind(err));
+    let why = kind(err);
     if why.timed_out() {
         requests::TOO_SLOW.to_owned()
     } else {
@@ -66,6 +67,58 @@ pub(super) fn explain_any(err: &anyhow::Error) -> String {
     told
 }
 
+/// Whether `err`, an error of a library, came because nobody was there to ask.
+pub(super) fn nobody_was_reached(err: &(dyn Error + 'static)) -> bool {
+    heard(err) == Heard::Nobody
+}
+
+/// What `err`, an error of a library, says of the server ([`Why::heard`]). Where a new token was
+/// wanted first, it is the request for that one which was answered or not.
+pub(super) fn heard(err: &(dyn Error + 'static)) -> Heard {
+    match logsafe::request(err) {
+        Some(HttpError::RefreshToken(err)) => renewal(err).map_or(Heard::Unknown, Why::heard),
+        _ => logsafe::kind(err).heard(),
+    }
+}
+
+/// What `err` is told by. Where the request for a new token got no answer, or was led to plain http,
+/// that is the reason, and not that there is no new token. What else became of that request would be
+/// taken for the answer to the one that needed the token.
+fn kind(err: &(dyn Error + 'static)) -> Why {
+    let Some(HttpError::RefreshToken(err)) = logsafe::request(err) else {
+        return logsafe::kind(err);
+    };
+    match renewal(err) {
+        Some(why) if why.nobody_was_reached() || why.timed_out() || why == logsafe::PLAIN_HTTP => {
+            why
+        }
+        Some(_) | None => logsafe::NO_NEW_TOKEN,
+    }
+}
+
+/// Why a change of the account's notification rules failed. The SDK's error names the step and drops
+/// what the request failed with, so nothing in it tells a refusal from a server that nobody reached.
+/// What is known besides is whether the sync reaches the server (`reach`). Where it does, or has not
+/// noticed yet that it does not, both are said. (The other way round, for the moment in which the
+/// network is back and the sync has not asked again, a refusal is told as a server not reached.)
+pub(super) fn of_push_rules(err: &NotificationSettingsError, reach: &Reach) -> &'static str {
+    match err {
+        NotificationSettingsError::UnableToAddPushRule
+        | NotificationSettingsError::UnableToRemovePushRule
+        | NotificationSettingsError::UnableToUpdatePushRule
+        | NotificationSettingsError::UnableToSavePushRules => {
+            if reach.is_lost() {
+                logsafe::NOT_REACHED
+            } else {
+                "the server did not answer or did not take it; try again in a moment"
+            }
+        }
+        // (Found out here, before the server is asked. Both hold the name of a rule.)
+        NotificationSettingsError::RuleNotFound(_) => "the rule for it is not there any more",
+        NotificationSettingsError::InvalidParameter(_) => "the rule for it is not valid",
+    }
+}
+
 /// What stands for `err` alone, without its causes, if it is a library's; `None` if its own text is
 /// for the user. (One of a type that `crate::logsafe` does not know counts as ours: a sentence that
 /// was made into an error has no type to know it by.)
@@ -88,18 +141,13 @@ pub(super) fn instead_of(err: &(dyn Error + 'static)) -> Option<String> {
     (!ours && logsafe::knows(err)).then(|| explain(err))
 }
 
-/// Why the request for a new token failed, if nobody answered it: that is the reason then, and not
-/// that there is no new token.
-fn renewal(request: &HttpError) -> Option<Why> {
-    let HttpError::RefreshToken(err) = request else {
-        return None;
-    };
-    let why = match err {
-        RefreshTokenError::MatrixAuth(err) => logsafe::kind(&**err),
-        RefreshTokenError::OAuth(err) => logsafe::kind(&**err),
-        RefreshTokenError::RefreshTokenRequired => return None,
-    };
-    why.nobody_was_reached().then_some(why)
+/// Why there is no new token, if one was asked for.
+fn renewal(err: &RefreshTokenError) -> Option<Why> {
+    match err {
+        RefreshTokenError::MatrixAuth(err) => Some(logsafe::kind(&**err)),
+        RefreshTokenError::OAuth(err) => Some(logsafe::kind(&**err)),
+        RefreshTokenError::RefreshTokenRequired => None,
+    }
 }
 
 /// The server's own words, made safe and short.
@@ -145,4 +193,4 @@ fn refusal(kind: &ErrorKind, said: Option<String>, why: Why) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

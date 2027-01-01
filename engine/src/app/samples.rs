@@ -952,6 +952,7 @@ samples! {
         vec![MatrixEvent::ThreadsFailed {
             room_id,
             generation,
+            why: text("the server could not be reached"),
         }]
     };
     #[cfg(not(target_family = "wasm"))]

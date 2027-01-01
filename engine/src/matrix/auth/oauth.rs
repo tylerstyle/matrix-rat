@@ -556,9 +556,11 @@ pub(crate) fn no_account_service(err: &HttpError) -> String {
     }
 }
 
-/// What it says when the account service did not register this page.
+/// What it says when the account service did not register this page. Where no answer came, or none
+/// that can be read, it has refused nothing.
 pub(crate) fn not_registered(err: &OAuthError) -> String {
-    if logsafe::kind(err).nobody_was_reached() {
+    let why = logsafe::kind(err);
+    if why.nobody_was_reached() || why.timed_out() || why.is_unreadable() {
         could_not_log_in(err)
     } else {
         "The account service refused to register this page.".to_owned()
@@ -946,13 +948,8 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_network_a_login_says_that_nobody_was_reached() {
+        use crate::matrix::reason::tests::unreachable;
         use matrix_sdk::authentication::oauth::error::OAuthClientRegistrationError as NoClient;
-        let unreachable = async || {
-            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}/", port.local_addr().unwrap());
-            drop(port);
-            HttpError::from(matrix_sdk::reqwest::get(url).await.unwrap_err())
-        };
         let nobody = "Could not log in: the server could not be reached.";
         assert_eq!(no_account_service(&unreachable().await), nobody);
         assert_eq!(
@@ -965,6 +962,22 @@ mod tests {
             not_registered(&OAuthError::ClientRegistration(NoClient::NotSupported)),
             "The account service refused to register this page."
         );
+    }
+
+    /// A server that is slow may be there, and has refused nothing either.
+    #[tokio::test]
+    async fn a_login_without_an_answer_in_time_or_with_a_broken_one_says_so() {
+        use crate::matrix::reason::tests::{broken_off, unanswered};
+        let slow = "Could not log in: the server did not answer in time.";
+        let broken = "Could not log in: the server's answer could not be read.";
+        assert_eq!(not_logged_in(&unanswered().await.into()), slow);
+        assert_eq!(not_logged_in(&broken_off().await.into()), broken);
+        assert_eq!(no_account_service(&unanswered().await), slow);
+        assert_eq!(no_account_service(&broken_off().await), broken);
+        let asked = OAuthError::Discovery(unanswered().await.into());
+        assert_eq!(not_registered(&asked), slow);
+        let asked = OAuthError::Discovery(broken_off().await.into());
+        assert_eq!(not_registered(&asked), broken);
     }
 
     /// A page start's clock (ms since 1970).

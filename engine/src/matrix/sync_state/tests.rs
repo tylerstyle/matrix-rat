@@ -1,6 +1,6 @@
 use matrix_sdk_ui::sync_service::SyncService;
 
-use super::{event_cache_failed, list_states, sync_states, sync_why, token_rejected};
+use super::{event_cache_failed, list_states, sync_heard, sync_states, sync_why, token_rejected};
 use crate::matrix::tests::TURNS;
 use crate::matrix::{left, verify};
 
@@ -188,6 +188,49 @@ fn a_failed_sync_is_told_in_a_few_safe_words() {
         assert_eq!(why, expected);
         assert!(!why.contains("secret") && !why.contains("alice"), "{why}");
     }
+}
+
+/// Who fails and is not told why goes by what the sync heard last of the server. The token that
+/// the sync could not renew is no failure of the server's, and the request for it says what is.
+#[tokio::test]
+async fn a_failed_sync_tells_whether_the_server_was_heard() {
+    use crate::logsafe::Heard::{Answered, Nobody, Unknown};
+    use crate::logsafe::tests::refused;
+    use crate::matrix::reason::tests::{broken_off, renewing, unanswered, unreachable};
+    use matrix_sdk::reqwest::StatusCode;
+    use matrix_sdk::ruma::api::error::ErrorKind;
+    use matrix_sdk_ui::sync_service::Error;
+    use matrix_sdk_ui::{encryption_sync_service, room_list_service};
+
+    let busy = || refused(StatusCode::BAD_GATEWAY, ErrorKind::Unknown, "");
+    let busy_to_renew = || match busy() {
+        matrix_sdk::Error::Http(err) => renewing(*err).into(),
+        other => panic!("{other:?}"),
+    };
+    let store = || {
+        matrix_sdk::Error::StateStore(Box::new(matrix_sdk::StoreError::backend(
+            std::io::Error::other("full"),
+        )))
+    };
+    for (err, heard) in [
+        (busy(), Answered),
+        (broken_off().await.into(), Answered),
+        (unreachable().await.into(), Nobody),
+        (unanswered().await.into(), Unknown),
+        (store(), Unknown),
+        (busy_to_renew(), Answered),
+        (renewing(broken_off().await).into(), Answered),
+        (renewing(unreachable().await).into(), Nobody),
+        (renewing(unanswered().await).into(), Unknown),
+    ] {
+        let why = crate::logsafe::kind(&err);
+        let keys = encryption_sync_service::Error::SlidingSync(err);
+        assert_eq!(sync_heard(&Error::EncryptionSync(keys)), heard, "{why}");
+    }
+    let lost = matrix_sdk::Error::from(unreachable().await);
+    let rooms = |err| Error::RoomList(room_list_service::Error::SlidingSync(err));
+    assert_eq!(sync_heard(&rooms(lost)), Nobody);
+    assert_eq!(sync_heard(&Error::Supervisor), Unknown);
 }
 
 /// The session loop's states (the sync's, the room list's, recovery's) keep no waker

@@ -81,7 +81,7 @@ pub(crate) fn refuse_command_during_restart(
             let _ = events.send(MatrixEvent::FileSaved {
                 key: file.key,
                 open,
-                result: Err(RESTARTING.to_owned()),
+                result: Err(RESTARTS.to_owned()),
             });
         }
         MatrixCmd::Recover { .. } => {
@@ -93,7 +93,7 @@ pub(crate) fn refuse_command_during_restart(
             let _ = events.send(MatrixEvent::DecryptionRetried {
                 room_id,
                 event_id,
-                result: Err(RESTARTING.to_owned()),
+                result: Err(RESTARTS.to_owned()),
             });
         }
         MatrixCmd::EventByTimestamp {
@@ -131,6 +131,7 @@ pub(crate) fn refuse_command_during_restart(
             let _ = events.send(MatrixEvent::ThreadsFailed {
                 room_id,
                 generation,
+                why: RESTARTS.to_owned(),
             });
         }
         MatrixCmd::Paginate { generation, .. } => {
@@ -216,7 +217,7 @@ pub(crate) fn refuse_command_during_restart(
         }
         MatrixCmd::ReportContent { .. } => {
             let _ = events.send(MatrixEvent::ReportResult(Err(
-                RESTARTING.to_owned()
+                RESTARTS.to_owned()
             )));
         }
         MatrixCmd::IgnoreUser { request, user_id } => {
@@ -224,7 +225,7 @@ pub(crate) fn refuse_command_during_restart(
                 request,
                 user_id,
                 ignored: true,
-                result: Err(RESTARTING.to_owned()),
+                result: Err(RESTARTS.to_owned()),
             });
         }
         MatrixCmd::UnignoreUser { request, user_id } => {
@@ -232,7 +233,7 @@ pub(crate) fn refuse_command_during_restart(
                 request,
                 user_id,
                 ignored: false,
-                result: Err(RESTARTING.to_owned()),
+                result: Err(RESTARTS.to_owned()),
             });
         }
         MatrixCmd::Forward { to_room_id, .. } => {
@@ -269,7 +270,7 @@ pub(crate) fn refuse_command_during_restart(
         MatrixCmd::FetchAudio { id, .. } => {
             let _ = events.send(MatrixEvent::AudioFetched {
                 id,
-                result: Err(RESTARTING.to_owned()),
+                result: Err(RESTARTS.to_owned()),
             });
         }
         MatrixCmd::FetchVideo { id, .. } => {
@@ -345,7 +346,7 @@ pub(crate) fn refuse_command_during_restart(
             CollectCmd::Archive { request, .. } => {
                 let _ = events.send(MatrixEvent::Collect(CollectEvent::Archived {
                     request,
-                    result: Err(RESTARTING.to_owned()),
+                    result: Err(RESTARTS.to_owned()),
                 }));
             }
             CollectCmd::Unread { request, .. } | CollectCmd::Last { request, .. } => {
@@ -590,6 +591,9 @@ pub(super) const NOT_CONNECTED: &str = "Could not send: not connected";
 /// Why any command is refused while a session that failed starts again: one wording for
 /// all, whatever the toast it ends in.
 pub(crate) const RESTARTING: &str = "Connection is restarting";
+
+/// The same where it is the reason after a colon: "Could not save: the connection restarts".
+pub(crate) const RESTARTS: &str = "the connection restarts";
 
 /// Why a message or files are answered as not sent when they come while this tab is
 /// paused (frozen) and too much waits already.

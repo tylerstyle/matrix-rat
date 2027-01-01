@@ -6,6 +6,7 @@ mod actions;
 mod context;
 mod rooms;
 mod settings;
+mod title;
 
 use crate::action::Action;
 use crate::lineedit::LineEdit;
@@ -18,6 +19,7 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rooms::{collect_room_management, collect_rooms, collect_spaces};
 use settings::collect_settings;
+use title::Title;
 
 /// Broad grouping shown alongside each command palette entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,15 +78,28 @@ impl std::fmt::Debug for Target {
 pub struct Entry {
     pub target: Target,
     pub category: Category,
+    /// As it is written.
     pub title: String,
+    /// What it is called in a sentence: the title without what is written after the name.
+    name: String,
     pub hint: Option<String>,
+    /// Whether it can be done now, that is, there is no `why_not`.
     pub enabled: bool,
+    why_not: Option<String>,
     subject: String,
     title_lower: String,
     hint_lower: String,
     aliases: Vec<String>,
     empty_group: u8,
     base_order: usize,
+}
+
+impl Entry {
+    /// What is said when it is chosen although it cannot be done: what it is called, and why.
+    fn refusal(&self) -> Option<String> {
+        let why = self.why_not.as_deref()?;
+        Some(format!("{}: {why}", self.name))
+    }
 }
 
 /// Hand-written: titles and hints can be the names of rooms, spaces and themes. Of
@@ -262,6 +277,8 @@ pub struct Palette {
     pub filtered: Vec<usize>,
     /// In `filtered`.
     pub place: Place,
+    /// Why the entry (in `entries`) that was chosen last cannot be done.
+    refused: Option<(usize, String)>,
     /// When `Some`, the palette picks a room for this.
     pub pick: Option<Pick>,
     /// Selected message captured when the palette opened, so message actions resolve
@@ -318,6 +335,7 @@ impl Palette {
             entries,
             filtered: Vec::new(),
             place: Place::default(),
+            refused: None,
             pick: None,
             message_target: None,
             audio_is_stop: stop_audio,
@@ -356,11 +374,11 @@ impl Palette {
                 &mut entries,
                 Target::Room(item.id.clone()),
                 item.category,
-                item.name.clone(),
+                Title::named(item.name.clone()),
                 item.hint.clone(),
                 item.name.clone(),
                 &[&alias],
-                true,
+                None,
                 u8::from(last),
             );
         }
@@ -369,6 +387,7 @@ impl Palette {
             entries,
             filtered: Vec::new(),
             place: Place::default(),
+            refused: None,
             pick: Some(pick),
             message_target: None,
             audio_is_stop: false,
@@ -388,6 +407,7 @@ impl Palette {
     }
 
     pub fn on_query_changed(&mut self) {
+        self.refused = None;
         self.place.restart();
         self.refilter();
     }
@@ -395,6 +415,37 @@ impl Palette {
     #[cfg(test)]
     pub fn selected_entry(&self) -> Option<&Entry> {
         self.entry_at(self.place.selected)
+    }
+
+    /// The row was chosen. Where it cannot be done the palette says why, and nothing else of it
+    /// changes.
+    pub fn refuses(&mut self, row: usize) -> bool {
+        let Some(refusal) = self.entry_at(row).and_then(Entry::refusal) else {
+            return false;
+        };
+        self.place.select(row);
+        self.say_why_not(refusal);
+        true
+    }
+
+    /// Says `why` for the selected entry.
+    pub fn say_why_not(&mut self, why: String) {
+        let entry = self.filtered.get(self.place.selected);
+        self.refused = entry.map(|entry| (*entry, why));
+    }
+
+    /// Why the selected entry cannot be done, once it was chosen.
+    pub fn refusal(&self) -> Option<&str> {
+        let (entry, why) = self.refused.as_ref()?;
+        let selected = self.filtered.get(self.place.selected);
+        (selected == Some(entry)).then_some(why.as_str())
+    }
+
+    /// Once another entry is selected, the reason does not come back with the one it was of.
+    pub fn forget_old_refusal(&mut self) {
+        if self.refusal().is_none() {
+            self.refused = None;
+        }
     }
 
     pub fn entry_at(&self, filtered_index: usize) -> Option<&Entry> {
@@ -452,14 +503,15 @@ fn push_entry(
     entries: &mut Vec<Entry>,
     target: Target,
     category: Category,
-    title: impl Into<String>,
+    title: Title,
     hint: Option<String>,
     subject: impl Into<String>,
     aliases: &[&str],
-    enabled: bool,
+    why_not: Option<&str>,
     empty_group: u8,
 ) {
-    let title = title.into();
+    let name = title.name().to_owned();
+    let title = title.to_string();
     let title_lower = title.to_lowercase();
     let subject = subject.into().to_lowercase();
     let hint_lower = hint.as_deref().unwrap_or("").to_lowercase();
@@ -469,13 +521,15 @@ fn push_entry(
         target,
         category,
         title,
+        name,
         hint,
-        enabled,
+        enabled: why_not.is_none(),
+        why_not: why_not.map(str::to_owned),
         subject,
         title_lower,
         hint_lower,
         aliases,
-        empty_group: if enabled { empty_group } else { 5 },
+        empty_group: if why_not.is_none() { empty_group } else { 5 },
         base_order: order,
     });
 }
@@ -498,11 +552,11 @@ fn collect_themes(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             out,
             Target::Theme(name.clone()),
             Category::Theme,
-            format!("Theme: {name}"),
+            Title::named(format!("Theme: {name}")),
             hint,
             name.clone(),
             &[],
-            true,
+            None,
             4,
         );
     }

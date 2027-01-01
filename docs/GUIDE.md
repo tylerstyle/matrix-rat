@@ -27,7 +27,8 @@ Whatever you want to do, there are three ways:
 
 - **a key**: `F1` shows them all;
 - **the mouse**: click it, or right-click a message or a room for its menu;
-- **the command palette**: `Ctrl-P`, then type what you want.
+- **the command palette**: `Ctrl-P`, then type what you want. What cannot be done now is grey, and says why when
+  you choose it.
 
 <img src="screenshots/palette.svg" alt="The command palette, filtered by typing" width="720">
 

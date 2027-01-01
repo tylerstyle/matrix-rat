@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow};
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::room::ListThreadsOptions;
 use matrix_sdk::ruma::api::client::threads::get_threads::v1::IncludeThreads;
+use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::receipt::{Receipt, ReceiptThread, ReceiptType};
 use matrix_sdk::ruma::{
     EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, UInt, UserId,
@@ -22,8 +23,10 @@ use matrix_sdk_ui::timeline::{
 
 use super::convert::shown_name;
 use super::direct::Door;
+use super::reason::explain;
 use super::safety::IgnoredSet;
-use super::{SdkResult, moderation, search};
+use super::{SdkResult, moderation, requests, search};
+use crate::logsafe;
 use crate::model::{ItemRef, Message, ThreadInfo, ThreadSummary};
 use crate::rt;
 use crate::text::{first_line, sanitize_line, truncate};
@@ -366,16 +369,15 @@ impl std::fmt::Debug for ThreadPage {
 /// One page of the room's threads from the homeserver's thread list, starting at
 /// `from` (`None`: the newest). `mine` asks only for threads the user took part in.
 /// The SDK decrypts the first messages of encrypted rooms. Threads started by ignored
-/// users are left out, as their first message is in the room. `None` when the server
-/// has no such list or could not give it; the reason is logged without the server's
-/// words.
+/// users are left out, as their first message is in the room. The error is why there is
+/// none, for the user; the log gets it without the server's words.
 pub async fn list(
     room: &Room,
     from: Option<String>,
     mine: bool,
     read: &ReadMarks,
     ignored: &IgnoredSet,
-) -> Option<(Vec<ThreadInfo>, Option<String>)> {
+) -> Result<(Vec<ThreadInfo>, Option<String>), String> {
     let options = ListThreadsOptions {
         include_threads: if mine {
             IncludeThreads::Participated
@@ -388,15 +390,16 @@ pub async fn list(
     let roots = match rt::timeout(LIST_TIMEOUT, room.list_threads(options)).await {
         Ok(Ok(roots)) => roots,
         Ok(Err(err)) => {
-            let status = err
-                .as_client_api_error()
-                .map(|err| err.status_code.as_u16());
-            tracing::warn!(?status, "the thread list could not be loaded");
-            return None;
+            let why = logsafe::kind(&err);
+            tracing::warn!(%why, "the thread list could not be loaded");
+            return Err(match err.client_api_error_kind() {
+                Some(ErrorKind::Unrecognized) => "the server has none".to_owned(),
+                _ => explain(&err),
+            });
         }
         Err(_) => {
             tracing::warn!("the thread list took too long");
-            return None;
+            return Err(requests::TOO_SLOW.to_owned());
         }
     };
     let mut names = HashMap::new();
@@ -411,7 +414,7 @@ pub async fn list(
     let next = roots
         .prev_batch_token
         .filter(|token| !token.is_empty() && token.len() <= LIST_TOKEN);
-    Some((threads, next))
+    Ok((threads, next))
 }
 
 /// What the list shows of the thread that starts at `root`.
@@ -571,6 +574,53 @@ mod tests {
         // A newer reply, or another thread, is unread.
         assert!(!marks.covers(&key, "$three"));
         assert!(!marks.covers("room\n$other", "$two"));
+    }
+
+    /// The window said that the list did not come, and not why: neither that there was no network
+    /// nor that the server has no such list.
+    #[tokio::test]
+    async fn a_thread_list_that_does_not_come_says_why() {
+        use crate::matrix::spaces::fake::{self, Reply};
+        use matrix_sdk::ruma::room_id;
+
+        let room = room_id!("!room:localhost");
+        let refused = |status, code: &str| {
+            let body = format!(r#"{{"errcode":"{code}","error":"Something is broken"}}"#);
+            Some(Reply::Status(status, body))
+        };
+        type Answers = Box<dyn Fn() -> Option<Reply> + Send + Sync>;
+        let cases: [(Answers, bool, &str); 5] = [
+            (
+                Box::new(move || refused(404, "M_UNRECOGNIZED")),
+                true,
+                "the server has none",
+            ),
+            (
+                Box::new(move || refused(403, "M_FORBIDDEN")),
+                true,
+                "not allowed (Something is broken)",
+            ),
+            (
+                Box::new(|| Some(Reply::Status(502, "no gateway".into()))),
+                true,
+                "the server has a problem; try again later",
+            ),
+            (Box::new(|| Some(Reply::Never)), true, requests::TOO_SLOW),
+            (Box::new(|| None), false, logsafe::NOT_REACHED),
+        ];
+        for (answer, is_there, expected) in cases {
+            let server = fake::Server::answering(
+                serde_json::json!({ "join": { room.as_str(): fake::joined(false, vec![]) } }),
+                Box::new(move |request| request.path.contains("/threads").then(&answer).flatten()),
+            )
+            .await;
+            let client = fake::impatient_client(&server, Duration::from_millis(500)).await;
+            let _server = is_there.then_some(server);
+            let room = client.get_room(room).unwrap();
+            let (read, ignored) = (ReadMarks::default(), IgnoredSet::default());
+            let listed = list(&room, None, false, &read, &ignored).await;
+            assert_eq!(listed.map(|_| ()), Err(expected.to_owned()));
+        }
     }
 
     /// The list has a thread's first message from the server, with its newest edit along: it

@@ -409,6 +409,7 @@ impl App {
             can_pause: is_it && playing.is_some_and(|playing| playing.controllable),
             paused: playing.is_some_and(|playing| playing.reported.paused),
             speed: self.audio.speed,
+            play_refused: self.audio_play_refused(),
             speed_refused: self.audio_speed_refused(),
         }
     }

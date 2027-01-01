@@ -201,8 +201,8 @@ async fn notifications_that_were_refused_only_after_a_try_without_an_answer_are_
         ),
         (
             false,
-            "Could not change the notifications: the server did not take the change; try \
-             again in a moment",
+            "Could not change the notifications: the server did not answer or did not take it; \
+             try again in a moment",
         ),
     ] {
         let tries = std::sync::atomic::AtomicUsize::new(0);

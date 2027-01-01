@@ -541,7 +541,7 @@ pub enum ManageEvent {
     },
     Preview {
         request: u64,
-        result: Result<Box<crate::matrix::directory::RoomPreview>, String>,
+        result: Result<Box<crate::matrix::directory::RoomPreview>, crate::matrix::NoPreview>,
     },
     Knocked {
         request: u64,

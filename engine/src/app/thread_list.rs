@@ -240,9 +240,9 @@ impl App {
         }
     }
 
-    pub(super) fn on_threads_failed(&mut self, room_id: &str, generation: u64) {
+    pub(super) fn on_threads_failed(&mut self, room_id: &str, generation: u64, why: &str) {
         if let Some(popup) = self.threads_popup_for(room_id, generation) {
-            popup.failed();
+            popup.failed(why);
         }
     }
 
@@ -339,6 +339,7 @@ mod tests {
     };
     use crate::matrix::{DetachedTimeline, MatrixEvent, MatrixHandle, SyncStatus};
     use crate::model::{Message, Room, RoomKind, ThreadSummary};
+    use crate::ui::hit::HitId;
 
     fn key(code: KeyCode) -> InputEvent {
         InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -587,6 +588,7 @@ mod tests {
         app.on_matrix(MatrixEvent::ThreadsFailed {
             room_id: "!a".into(),
             generation: first,
+            why: "the server has none".into(),
         });
         // And one for another room with the same number.
         app.on_matrix(MatrixEvent::Threads(ThreadPage {
@@ -745,12 +747,13 @@ mod tests {
         app.on_matrix(MatrixEvent::ThreadsFailed {
             room_id: "!a".into(),
             generation,
+            why: "the server could not be reached".into(),
         });
         assert_eq!(popup(&app).load, ThreadsLoad::Failed);
         assert_eq!(roots(&app), ["$ev5"]);
         let text = screen(&mut app, &mut terminal);
         for shown in [
-            "Could not load the server's thread list",
+            "Could not load the server's thread list: the server could not be reached",
             "ben · 3 replies · new",
             "line 5",
         ] {
@@ -766,8 +769,51 @@ mod tests {
         app.on_matrix(MatrixEvent::ThreadsFailed {
             room_id: "!a".into(),
             generation,
+            why: "the server could not be reached".into(),
         });
         assert_eq!(roots(&app), ["$root1", "$ev5"]);
+    }
+
+    /// On a phone the switch beside it left "Could not load the ser…".
+    #[test]
+    fn why_the_list_did_not_come_stands_there_whole_and_moves_no_thread() {
+        let whole = "Could not load the server's thread list: the server could not be reached";
+        for (width, height, phone) in [(41, 23, true), (80, 24, false)] {
+            // One thread is in the loaded messages, or the first page was here already.
+            for pages in [0, 1] {
+                let at = format!("{width}x{height}, {pages} pages");
+                let (mut app, _, _commands) = connected();
+                if phone {
+                    app.set_platform(crate::platform::Platform::Browser);
+                    app.set_key_bar(true);
+                }
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                app.perform(Action::OpenThreads);
+                if pages == 1 {
+                    let threads = (10..40).map(|n| thread(n, "ann", "one")).collect();
+                    app.on_matrix(page(&app, threads, Some("t1")));
+                    app.load_more_threads();
+                }
+                screen(&mut app, &mut terminal);
+                let first = app.hits.rect_of(HitId::ThreadRow(0));
+                assert_eq!(first.is_some(), pages == 1, "{at}");
+                let generation = popup(&app).generation;
+                app.on_matrix(MatrixEvent::ThreadsFailed {
+                    room_id: "!a".into(),
+                    generation,
+                    why: "the server could not be reached".into(),
+                });
+                screen(&mut app, &mut terminal);
+                let words = crate::app::inventory::words_in_the_window(&app, &terminal);
+                let loaded = if pages == 1 { "31 threads" } else { "1 thread" };
+                for shown in [whole, "○ Only mine", &format!("{loaded} loaded")] {
+                    assert!(words.contains(shown), "{at}: {shown:?} missing: {words}");
+                }
+                let now = app.hits.rect_of(HitId::ThreadRow(0));
+                assert!(now.is_some(), "{at}: {words}");
+                assert!(first.is_none() || now == first, "{at}: {words}");
+            }
+        }
     }
 
     #[test]
@@ -974,8 +1020,11 @@ mod tests {
         let failed = MatrixEvent::ThreadsFailed {
             room_id: "!secret:example.org".into(),
             generation: 4,
+            why: "not allowed (a secret of example.org)".into(),
         };
-        let logged = format!("{popup:?} {command:?} {page:?} {failed:?} {secret:?}");
+        let mut told = popup.clone();
+        told.failed("not allowed (a secret of example.org)");
+        let logged = format!("{popup:?} {told:?} {command:?} {page:?} {failed:?} {secret:?}");
         for hidden in ["secret", "Secret", "alice", "classified", "carol", "10:35"] {
             assert!(!logged.contains(hidden), "{hidden} in {logged}");
         }

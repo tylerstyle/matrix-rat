@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use super::mock_server::MockMatrixServer;
 use crate::matrix::{
-    MatrixCmd, MatrixEvent, MatrixEventRx, SecretStoreMode, SyncStatus, WorkerOptions, spawn_with,
-    sync_retry,
+    KeywordsCmd, KeywordsEvent, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixEventRx,
+    NotifyLevel, SecretStoreMode, SyncStatus, WorkerOptions, spawn_with, sync_retry,
 };
 use crate::paths::Paths;
 
@@ -475,5 +475,108 @@ async fn a_sync_the_server_fails_on_for_good_starts_anew_and_comes_back() {
         while events.recv().await.is_some() {}
     })
     .await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The SDK does not say why a change of the notification rules failed, but the sync knows that
+/// nobody is there. "The server did not take the change" was told of a server nobody had reached.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_the_notification_rules_says_that_the_server_could_not_be_reached() {
+    const ROOM: &str = "!room:localhost";
+    let server = MockMatrixServer::start_with_room(false).await;
+    let root = std::env::temp_dir().join(format!("matrix-rat-rules-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = Paths {
+        config_dir: root.join("config"),
+        data_dir: root.join("data"),
+        log_dir: root.join("log"),
+        runtime_dir: root.join("run"),
+        profile: "rulestest".into(),
+    };
+    paths.create_dirs().unwrap();
+    let (handle, mut events) =
+        spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+    handle.send(MatrixCmd::LoginPassword {
+        homeserver: server.base_url.clone(),
+        username: "alice".into(),
+        password: String::from("pw").into(),
+    });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (mut synced, mut saw_room) = (false, false);
+        while !(synced && saw_room) {
+            match events.recv().await.expect("worker stopped") {
+                MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                MatrixEvent::Sync(SyncStatus::Synced) => synced = true,
+                MatrixEvent::Rooms(rooms) => saw_room |= rooms.iter().any(|it| it.id == ROOM),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the first sync, with the room");
+
+    // One that is there to be removed. (The SDK asks nobody about any other.)
+    handle.send(MatrixCmd::Keywords(KeywordsCmd::Add {
+        request: 7,
+        keyword: "deploy".into(),
+    }));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let MatrixEvent::Keywords(KeywordsEvent::Done { request: 7, result }) =
+                events.recv().await.expect("worker stopped")
+            {
+                return assert_eq!(result, Ok(()));
+            }
+        }
+    })
+    .await
+    .expect("added");
+
+    // From here on nobody listens at its address.
+    drop(server);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !matches!(
+            events.recv().await.expect("worker stopped"),
+            MatrixEvent::Sync(SyncStatus::Offline)
+        ) {}
+    })
+    .await
+    .expect("offline without a server");
+
+    handle.send(MatrixCmd::Keywords(KeywordsCmd::Add {
+        request: 1,
+        keyword: "lunch".into(),
+    }));
+    handle.send(MatrixCmd::Keywords(KeywordsCmd::Remove {
+        request: 2,
+        keyword: "deploy".into(),
+    }));
+    handle.send(MatrixCmd::Manage(ManageCmd::SetNotify {
+        room_id: ROOM.into(),
+        level: NotifyLevel::Mute,
+    }));
+    let (mut keyword, mut removed, mut room) = (None, None, None);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while keyword.is_none() || removed.is_none() || room.is_none() {
+            match events.recv().await.expect("worker stopped") {
+                MatrixEvent::Keywords(KeywordsEvent::Done { request: 1, result }) => {
+                    keyword = Some(result);
+                }
+                MatrixEvent::Keywords(KeywordsEvent::Done { request: 2, result }) => {
+                    removed = Some(result);
+                }
+                MatrixEvent::Manage(ManageEvent::Done { result, .. }) => room = Some(result),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("all are answered");
+    let nobody = |what: &str| Some(Err(format!("{what}: the server could not be reached")));
+    assert_eq!(keyword, nobody("Could not add the keyword"));
+    assert_eq!(removed, nobody("Could not remove the keyword"));
+    assert_eq!(room, nobody("Could not change the notifications"));
+
+    handle.send(MatrixCmd::Shutdown);
     let _ = std::fs::remove_dir_all(&root);
 }

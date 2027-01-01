@@ -758,6 +758,24 @@ fn a_preview_that_failed_is_not_asked_for_again() {
     assert!(shown.contains("does not know this room"), "{shown}");
 }
 
+/// Another worker asks, and that the one before it found nobody says nothing of it. (Today a preview
+/// that failed is not asked for again, so the two do not meet.)
+#[test]
+fn a_preview_that_is_asked_for_again_has_not_failed_to_find_the_server() {
+    let mut seat = Seat::new();
+    looks_at_a_room(&mut seat);
+    seat.app.on_worker_crashed(true);
+    press(&mut seat, KeyCode::Up);
+    type_text(&mut seat.app, "Bob asked me to join");
+    let Some(Modal::New(popup)) = &mut seat.app.modal else {
+        panic!("the window stays");
+    };
+    popup.preview_unreached = true;
+    another_worker(&mut seat);
+    assert_eq!(previews(&told(&mut seat)), ["!public:example.org"]);
+    assert!(!new_popup(&seat).preview_unreached);
+}
+
 /// Without a connection the window offers to join without it. Whoever has begun with that goes on.
 #[test]
 fn a_preview_that_comes_late_interrupts_nobody() {

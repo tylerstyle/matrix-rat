@@ -1,6 +1,5 @@
 mod server;
 
-use super::actions::explain_notify;
 use super::*;
 use crate::matrix::access::RoomGuestAccess;
 use crate::matrix::invite::PastShared;
@@ -9,10 +8,10 @@ use crate::matrix::left::testing::Server;
 use crate::matrix::spaces::SpaceEdit;
 use crate::matrix::{MatrixCmd, spawn};
 use crate::paths::Paths;
+use matrix_sdk::RoomState;
 use matrix_sdk::ruma::events::room::history_visibility::HistoryVisibility;
 use matrix_sdk::ruma::events::room::join_rules::JoinRule;
 use matrix_sdk::ruma::room_id;
-use matrix_sdk::{NotificationSettingsError, RoomState};
 
 /// What a command left running holds the session's client: it is given up when the
 /// session ends, so that nothing of the session outlives it.
@@ -1403,19 +1402,6 @@ async fn a_changed_role_and_changed_permissions_have_the_open_info_look_again() 
         assert_eq!(answered(&mut received).await, Ok(()), "{name}");
         assert!(looks.has_changed().unwrap(), "{name}");
         let _ = looks.borrow_and_update();
-    }
-}
-
-#[test]
-fn what_goes_wrong_with_the_notification_settings_is_told_without_their_names() {
-    for err in [
-        NotificationSettingsError::UnableToSavePushRules,
-        NotificationSettingsError::UnableToUpdatePushRule,
-        NotificationSettingsError::RuleNotFound("!secret:example.org".into()),
-        NotificationSettingsError::InvalidParameter("!secret:example.org".into()),
-    ] {
-        let text = explain_notify(&err);
-        assert!(!text.contains("secret") && !text.contains('`'), "{text}");
     }
 }
 

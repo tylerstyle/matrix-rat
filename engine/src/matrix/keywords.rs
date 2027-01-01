@@ -9,15 +9,18 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use matrix_sdk::Client;
 use matrix_sdk::notification_settings::NotificationSettings;
 use matrix_sdk::ruma::api::client::push::set_pushrule_actions;
 use matrix_sdk::ruma::push::{Action, HighlightTweakValue, RuleKind, SoundTweakValue, Tweak};
-use matrix_sdk::{Client, NotificationSettingsError};
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
 use super::MatrixEvent;
 use super::answer::{self, Listener as _, Missed, caught_within};
+use super::reach::Reach;
+use super::reason::{explain, of_push_rules};
+use crate::logsafe::{self, Why};
 use crate::rt::{self, JoinHandle, JoinSet};
 
 /// The most keywords sent to the popup; the rest are only counted.
@@ -109,6 +112,8 @@ pub struct Keywords {
     /// it hears of the changes other clients make.
     settings: NotificationSettings,
     events: crate::matrix::MatrixEventTx,
+    /// Whether anybody is there, where the SDK does not say why a change failed.
+    reach: Reach,
     watcher: Option<JoinHandle<()>>,
     /// Asks the watcher to look again: a change made here is not announced by the
     /// settings until the server sends it back.
@@ -121,11 +126,13 @@ impl Keywords {
         client: Client,
         settings: NotificationSettings,
         events: crate::matrix::MatrixEventTx,
+        reach: Reach,
     ) -> Self {
         Self {
             client,
             settings,
             events,
+            reach,
             watcher: None,
             refresh: Arc::new(Notify::new()),
             tasks: JoinSet::new(),
@@ -163,7 +170,7 @@ impl Keywords {
                     self.refresh.clone(),
                     request,
                     BUDGET,
-                    add(self.settings.clone(), keyword.clone()),
+                    add(self.settings.clone(), keyword.clone(), self.reach.clone()),
                     mark_as_mention(self.client.clone(), keyword),
                 ));
             }
@@ -173,7 +180,7 @@ impl Keywords {
                     self.refresh.clone(),
                     request,
                     BUDGET,
-                    remove(self.settings.clone(), keyword),
+                    remove(self.settings.clone(), keyword, self.reach.clone()),
                     std::future::ready(Ok(())),
                 ));
             }
@@ -265,21 +272,22 @@ async fn change(
     refresh.notify_one();
 }
 
-async fn add(settings: NotificationSettings, keyword: String) -> Result<(), String> {
+async fn add(settings: NotificationSettings, keyword: String, reach: Reach) -> Result<(), String> {
     settings.add_keyword(keyword).await.map_err(|err| {
         tracing::warn!("a notification keyword could not be added");
-        format!("Could not add the keyword: {}", explain(&err))
+        format!("Could not add the keyword: {}", of_push_rules(&err, &reach))
     })
 }
 
-/// The keyword is there, and only notifies.
-const NOT_MARKED: &str = "The keyword was added, but the server did not take the part that marks \
-                          it like a mention: it notifies without that. Remove it and add it again \
-                          to retry.";
+/// The keyword is there, and only notifies, because of `why`: that comes last, as the server's own
+/// words in it can be long. Short, so that it is whole in the window on a phone.
+fn not_marked(why: &str) -> String {
+    format!("Added, but not as a mention (remove and add it again): {why}")
+}
 
-/// The same where the server did not say whether it took that part.
-const MAYBE_MARKED: &str = "The keyword was added. It is not known whether it is marked like a \
-                            mention: if it only notifies, remove it and add it again.";
+/// The same where it is not known whether the server took that part.
+const MAYBE_MARKED: &str = "Added. It is not known whether as a mention: if it only notifies, \
+                            remove it and add it again.";
 
 /// The SDK makes a keyword's rule notify (with a sound) but not highlight. Other
 /// clients (Element on the web, for one) highlight it too, and so the user's choice
@@ -292,34 +300,40 @@ async fn mark_as_mention(client: Client, keyword: String) -> Result<(), String> 
         Action::SetTweak(Tweak::Highlight(HighlightTweakValue::Yes)),
     ];
     let request = set_pushrule_actions::v3::Request::new(RuleKind::Content, keyword, actions);
-    client.send(request).await.map(|_| ()).map_err(|_| {
-        tracing::warn!("a notification keyword could not be marked as a mention");
-        NOT_MARKED.to_owned()
+    client.send(request).await.map(|_| ()).map_err(|err| {
+        let why = logsafe::kind(&err);
+        tracing::warn!(%why, "a notification keyword could not be marked as a mention");
+        unmarked(why, &explain(&err))
     })
 }
 
-async fn remove(settings: NotificationSettings, keyword: String) -> Result<(), String> {
+/// What is said of a mark that failed for `why`, which reads `told` to the user. That the keyword is
+/// no mention is said only where the server refused it, or was never asked. An answer that came too
+/// late, or not whole, may have been a yes; so may one that broke off, which is all that the browser
+/// tells of any failed request. And what stands before the server can say that it has a problem after
+/// the server did it.
+fn unmarked(why: Why, told: &str) -> String {
+    let too_many = matches!(why, Why::Http { status: 429, .. });
+    let never_asked = matches!(why, logsafe::NO_CONNECTION | logsafe::PLAIN_HTTP);
+    if why.is_refusal() || too_many || never_asked {
+        not_marked(told)
+    } else {
+        MAYBE_MARKED.to_owned()
+    }
+}
+
+async fn remove(
+    settings: NotificationSettings,
+    keyword: String,
+    reach: Reach,
+) -> Result<(), String> {
     settings.remove_keyword(&keyword).await.map_err(|err| {
         tracing::warn!("a notification keyword could not be removed");
-        format!("Could not remove the keyword: {}", explain(&err))
+        format!(
+            "Could not remove the keyword: {}",
+            of_push_rules(&err, &reach)
+        )
     })
-}
-
-/// The SDK's errors do not say why; none of what they carry is worth quoting.
-fn explain(err: &NotificationSettingsError) -> &'static str {
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "foreign matrix_sdk NotificationSettingsError"
-    )]
-    match err {
-        NotificationSettingsError::UnableToAddPushRule
-        | NotificationSettingsError::UnableToRemovePushRule
-        | NotificationSettingsError::UnableToUpdatePushRule
-        | NotificationSettingsError::UnableToSavePushRules => {
-            "the server did not take the change; try again in a moment"
-        }
-        _ => "the server's notification rules did not allow it",
-    }
 }
 
 #[cfg(test)]
@@ -502,6 +516,82 @@ mod tests {
                 result: Err(_),
             }))
         ));
+    }
+
+    /// This request is ours, so its error is there to ask, other than those of the SDK's own changes
+    /// of the rules. "The server did not take the part" was told of a server that nobody reached.
+    #[tokio::test]
+    async fn a_keyword_that_is_not_marked_as_a_mention_says_why() {
+        use crate::matrix::spaces::fake;
+
+        let refusal = r#"{"errcode":"M_FORBIDDEN","error":"Not on a Friday"}"#;
+        let server = fake::Server::answering(
+            serde_json::json!({}),
+            Box::new(move |request| {
+                let marks = request.method == "PUT" && request.path.contains("/pushrules/");
+                marks.then(|| fake::Reply::Status(403, refusal.to_owned()))
+            }),
+        )
+        .await;
+        let client = fake::impatient_client(&server, Duration::from_secs(20)).await;
+        let told = async |client: &Client| {
+            let marking = mark_as_mention(client.clone(), "lunch".to_owned());
+            marking.await.expect_err("it is not marked")
+        };
+        let added = "Added, but not as a mention (remove and add it again): ";
+        let refused = format!("{added}not allowed (Not on a Friday)");
+        assert_eq!(told(&client).await, refused);
+        drop(server);
+        let nobody = format!("{added}the server could not be reached");
+        assert_eq!(told(&client).await, nobody);
+
+        // Without an answer it can be marked all the same.
+        for (reply, patience) in [
+            (fake::Reply::Never, Duration::from_millis(300)),
+            (fake::Reply::Cut, Duration::from_secs(20)),
+        ] {
+            let server = fake::Server::answering(
+                serde_json::json!({}),
+                Box::new(move |request| {
+                    let marks = request.method == "PUT" && request.path.contains("/pushrules/");
+                    marks.then(|| reply.clone())
+                }),
+            )
+            .await;
+            let client = fake::impatient_client(&server, patience).await;
+            assert_eq!(told(&client).await, MAYBE_MARKED);
+        }
+    }
+
+    #[test]
+    fn a_keyword_is_told_as_no_mention_only_where_that_is_certain() {
+        let http = |status| Why::Http { status, code: None };
+        for (why, certain) in [
+            (http(400), true),
+            (http(403), true),
+            (http(429), true),
+            (http(408), false),
+            (http(302), false),
+            (http(500), false),
+            (http(502), false),
+            (logsafe::NO_CONNECTION, true),
+            (logsafe::PLAIN_HTTP, true),
+            (logsafe::TIMED_OUT, false),
+            (Why::Network("timed out"), false),
+            (Why::Network("request failed"), false),
+            (logsafe::BROKEN_ANSWER, false),
+            (logsafe::UNREADABLE_ANSWER, false),
+            (Why::Io(std::io::ErrorKind::ConnectionReset), false),
+            (Why::Word("token refresh"), false),
+            (Why::Word("other"), false),
+        ] {
+            let said = unmarked(why, "a reason");
+            if certain {
+                assert_eq!(said, not_marked("a reason"), "{why}");
+            } else {
+                assert_eq!(said, MAYBE_MARKED, "{why}");
+            }
+        }
     }
 
     /// The keyword is there and notifies: "could not update it" would have the user add it again.
