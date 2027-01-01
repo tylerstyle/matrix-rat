@@ -116,11 +116,6 @@ impl Why {
         matches!(self, TIMED_OUT | REQUEST_TIMED_OUT)
     }
 
-    /// Whether the server answered with what nobody can read.
-    pub fn is_unreadable(self) -> bool {
-        matches!(self, UNREADABLE_ANSWER | BROKEN_ANSWER)
-    }
-
     /// What this says of the server. Everybody who wants to know whether it is there goes by this.
     pub fn heard(self) -> Heard {
         match self {

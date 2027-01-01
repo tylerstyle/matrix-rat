@@ -24,6 +24,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use matrix_sdk::HttpError;
 use matrix_sdk::authentication::oauth::OAuthError;
+use matrix_sdk::authentication::oauth::error::OAuthClientRegistrationError;
 use matrix_sdk::ruma::OwnedUserId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -531,44 +532,46 @@ fn error_code(raw: &str) -> &'static str {
 pub(crate) const NOT_OFFERED: &str =
     "This homeserver offers no login by the browser; log in with a password.";
 
-/// What the login screen says when nothing came of a login by password. Refused it was only if the
-/// server said no.
+/// What the login screen says when a request for a login failed with `err`: `no`, if the server said
+/// no. One that has a problem or too much to do, or whose answer nobody got or could read, has refused
+/// nothing: then why it came to nothing, as the same may be tried again.
+fn came_to_nothing(err: &(dyn std::error::Error + 'static), no: impl FnOnce() -> String) -> String {
+    if logsafe::kind(err).is_refusal() {
+        no()
+    } else {
+        format!("Could not log in: {}.", explain(err))
+    }
+}
+
+/// What it says when nothing came of a login by password.
 pub(crate) fn not_logged_in(err: &matrix_sdk::Error) -> String {
     let why = logsafe::kind(err);
-    if matches!(why, Why::Http { status: 403, .. }) {
-        "The server refused this user name and password.".to_owned()
-    } else if why.nobody_was_reached() {
-        "Could not reach the homeserver.".to_owned()
-    } else if why.is_refusal() {
-        format!("The login was refused: {}.", explain(err))
-    } else {
-        could_not_log_in(err)
+    if why.nobody_was_reached() {
+        return "Could not reach the homeserver.".to_owned();
     }
+    came_to_nothing(err, || {
+        if matches!(why, Why::Http { status: 403, .. }) {
+            "The server refused this user name and password.".to_owned()
+        } else {
+            format!("The login was refused: {}.", explain(err))
+        }
+    })
 }
 
 /// What it says when the homeserver was asked for its account service and named none. Only the server
 /// itself can say that it has none.
 pub(crate) fn no_account_service(err: &HttpError) -> String {
-    if logsafe::kind(err).is_refusal() {
-        NOT_OFFERED.to_owned()
-    } else {
-        could_not_log_in(err)
-    }
+    came_to_nothing(err, || NOT_OFFERED.to_owned())
 }
 
-/// What it says when the account service did not register this page. Where no answer came, or none
-/// that can be read, it has refused nothing.
+/// What it says when the account service did not register this page.
 pub(crate) fn not_registered(err: &OAuthError) -> String {
-    let why = logsafe::kind(err);
-    if why.nobody_was_reached() || why.timed_out() || why.is_unreadable() {
-        could_not_log_in(err)
-    } else {
-        "The account service refused to register this page.".to_owned()
+    const REFUSED: &str = "The account service refused to register this page.";
+    // (One that names no address for it registers nobody.)
+    if let OAuthError::ClientRegistration(OAuthClientRegistrationError::NotSupported) = err {
+        return REFUSED.to_owned();
     }
-}
-
-fn could_not_log_in(err: &(dyn std::error::Error + 'static)) -> String {
-    format!("Could not log in: {}.", explain(err))
+    came_to_nothing(err, || REFUSED.to_owned())
 }
 
 /// What the login screen says of a refusal.
@@ -921,29 +924,63 @@ mod tests {
         let busy = "Could not log in: the server has a problem; try again later.";
         let slower = "Could not log in: the server asks to slow down; try again in a moment.";
         let late = "Could not log in: it took too long.";
-        for (status, login, service) in [
-            (503, busy, busy),
-            (429, slower, slower),
-            (408, late, late),
+        for (status, login, service, page) in [
+            (503, busy, busy, busy),
+            (429, slower, slower, slower),
+            (408, late, late, late),
             (
                 400,
                 "The login was refused: the server refused.",
                 NOT_OFFERED,
+                PAGE_REFUSED,
             ),
             (
                 403,
                 "The server refused this user name and password.",
                 NOT_OFFERED,
+                PAGE_REFUSED,
             ),
             (
                 404,
                 "The login was refused: the server refused.",
                 NOT_OFFERED,
+                PAGE_REFUSED,
             ),
         ] {
             assert_eq!(not_logged_in(&answered(status).into()), login, "{status}");
             assert_eq!(no_account_service(&answered(status)), service, "{status}");
+            let asked = OAuthError::Discovery(answered(status).into());
+            assert_eq!(not_registered(&asked), page, "{status}");
         }
+    }
+
+    const PAGE_REFUSED: &str = "The account service refused to register this page.";
+
+    /// The SDK keeps no status of these answers: what the account service said tells.
+    #[test]
+    fn a_page_is_refused_only_where_the_account_service_says_so() {
+        use matrix_sdk::authentication::oauth::error::{
+            OAuthClientRegistrationError as NoClient, RequestTokenError,
+        };
+        let busy = "Could not log in: the server has a problem; try again later.";
+        let error = "Could not log in: the server answered with an error.";
+        for (code, expected) in [
+            ("invalid_client_metadata", PAGE_REFUSED),
+            ("invalid_redirect_uri", PAGE_REFUSED),
+            ("server_error", busy),
+            ("temporarily_unavailable", busy),
+            ("Too many requests", error),
+        ] {
+            let said = serde_json::from_value(serde_json::json!({ "error": code })).unwrap();
+            let said = NoClient::OAuth(RequestTokenError::ServerResponse(said));
+            let said = not_registered(&OAuthError::ClientRegistration(said));
+            assert_eq!(said, expected, "{code}");
+        }
+        let unreadable = NoClient::OAuth(RequestTokenError::Other("<html>".to_owned()));
+        assert_eq!(
+            not_registered(&OAuthError::ClientRegistration(unreadable)),
+            "Could not log in: the server's answer could not be read."
+        );
     }
 
     #[tokio::test]
