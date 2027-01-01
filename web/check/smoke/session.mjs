@@ -508,7 +508,7 @@ export async function session() {
 
   // Logout: the palette's Log out, confirmed. The page reloads itself, and its start
   // deletes the stores.
-  await page.eval("window.__beforeLogout = 1");
+  await page.eval("window.__beforeLogout = 1; localStorage.setItem('mr.pending_drafts', 'of this login'); true");
   await logOut(page);
   let reloaded = false;
   for (let i = 0; i < 300 && !reloaded; i++) {
@@ -528,6 +528,7 @@ export async function session() {
     mrOauthClients: localStorage.getItem('mr.oauth.clients'),
     mrNote: sessionStorage.getItem('mr.note'),
     mrOpenRoom: sessionStorage.getItem('mr.open_room'),
+    mrPendingDrafts: localStorage.getItem('mr.pending_drafts'),
     mrwKeys: [...Object.keys(localStorage), ...Object.keys(sessionStorage)].filter((k) => k.startsWith('mrw.')),
   }))()`);
   const expectedHomeserver = homeserver.replace(/\/$/, "");
@@ -541,6 +542,7 @@ export async function session() {
     afterLogout.mrOauthClients === null &&
     afterLogout.mrNote === null &&
     afterLogout.mrOpenRoom === null &&
+    afterLogout.mrPendingDrafts === null &&
     afterLogout.mrwKeys.length === 0;
   ok("all session/account mr.* and mrw.* storage keys are gone after logout (only mr.homeserver URL kept & prefilled)",
     accountKeysGone && afterLogout.mrHomeserver === expectedHomeserver &&

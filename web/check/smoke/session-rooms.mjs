@@ -11,6 +11,7 @@ import { isSyncedScreen, logInOn, logOut, startAgain } from "./driver/login.mjs"
 import { ask, createRoom, joinRoom, leaveForGood, newestEvents, sendMessage, upload } from "./driver/server.mjs";
 import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
 import { openRoomOn } from "./driver/chat.mjs";
+import { draftsLeft } from "./drafts-left.mjs";
 
 // A room in a live session. This comes after the reload, the start offline and the new login, so
 // that "Live Room Check" never stands above Test Lounge while the page is offline. 65 messages are
@@ -292,6 +293,7 @@ export async function sessionRooms(page) {
     await page.key("c", "KeyC", 67, 2);
     await page.waitGone(phDraft, 5000);
     await sleep(1600);
+    await draftsLeft(page, "Live Room Check");
 
     // Sync nudge on return from background (visibilitychange visible, online, pageshow non-persisted):
     // leaves a healthy running sync (< 10 s since last response) alone, restarts a stale sync
