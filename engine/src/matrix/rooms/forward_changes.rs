@@ -28,7 +28,7 @@ use super::older_messages::{PageEffectFence, first_event_id, page_back, start_lo
 use super::to_show::prepare_messages;
 use super::{DetachedForward, is_joined, polls, to_send};
 use crate::logsafe;
-use crate::matrix::held_up::RefusedHere;
+use crate::matrix::held_up::QueueHere;
 use crate::matrix::outbox::ReasonHere;
 use crate::matrix::safety::{IgnoredSet, is_ignored_in};
 use crate::matrix::{DetachedTimeline, MatrixEvent, threads};
@@ -730,9 +730,8 @@ struct RoomForwardHooks {
     changed_polls: ChangedPollsRx,
     /// Why something waits in the room's send queue.
     reason: ReasonHere,
-    refused: RefusedHere,
+    queue: QueueHere,
     deletions: super::refused::Deletions,
-    votes: super::votes::Votes,
     found: to_send::Found,
     read_threads: threads::ReadThreads,
     asked: HashSet<OwnedEventId>,
@@ -887,7 +886,6 @@ impl RoomForwardHooks {
         events: &crate::matrix::MatrixEventTx,
     ) -> bool {
         let marks = self.unread(items).await;
-        let refused = self.refused.now(&self.room.client()).await;
         let mut messages = prepare_messages(
             &self.room,
             items,
@@ -902,9 +900,8 @@ impl RoomForwardHooks {
             &mut self.requests,
             &self.changed_polls,
             self.reason.now().is_some(),
-            &refused,
+            &self.queue.now(),
             &mut self.deletions,
-            &mut self.votes,
         )
         .await;
         self.ended_polls.mark(&mut messages);
@@ -1011,7 +1008,7 @@ impl ForwardHooks for RoomForwardHooks {
             () = self.ended_polls.changed() => {}
             () = self.changed_polls.changed() => {}
             () = self.reason.changed() => {}
-            () = self.refused.changed() => {}
+            () = self.queue.changed() => {}
         }
     }
 
@@ -1085,7 +1082,7 @@ pub(super) async fn forward(
     ended_polls: polls::EndedRx,
     changed_polls: ChangedPollsRx,
     reason: ReasonHere,
-    refused: RefusedHere,
+    queue: QueueHere,
     ctl: UnboundedReceiver<ForwardCtl>,
 ) {
     if !is_joined(&room, &left) {
@@ -1137,9 +1134,8 @@ pub(super) async fn forward(
         ended_polls,
         changed_polls,
         reason,
-        refused,
+        queue,
         deletions: super::refused::Deletions::default(),
-        votes: super::votes::Votes::default(),
         found: to_send::Found::default(),
         read_threads: threads::ReadThreads::default(),
         asked: HashSet::new(),

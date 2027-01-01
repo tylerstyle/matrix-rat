@@ -19,8 +19,7 @@ use crate::time::Instant;
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::matrix) struct WhyNow {
     pub(in crate::matrix) why: Why,
-    /// Rises where something was refused ([`Why::Earlier`]) with whatever happens to what waits there:
-    /// it may be something else by now that was refused.
+    /// Rises with whatever happens to what waits there: it may be something else by now.
     pub(super) news: u64,
 }
 

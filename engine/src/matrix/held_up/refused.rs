@@ -1,4 +1,4 @@
-//! What the server refused of a room's send queue, as the store has it. An open chat is told of it.
+//! What a room's send queue holds and no timeline says, as the store has it. An open chat is told of it.
 //!
 //! The timeline of the SDK marks what was refused, but not all of it (matrix-sdk 0.21.0, and its ui):
 //!
@@ -12,10 +12,12 @@
 //!   is out. A timeline that is open is not told of it.
 //! - A reaction to such a message it is told of. But it loses it if a sync brings the message before the
 //!   server has answered the request that sent it (`update_event_send_state`).
-//! - Of a vote no timeline says how far it is (`Aggregation::apply_send_state`).
+//! - Of a vote no timeline says how far it is (`Aggregation::apply_send_state`). It is counted in its poll at
+//!   once, as if the others saw it, too.
 //!
 //! So what the queue holds as refused is shown as refused, whatever the timeline has heard: it comes from
-//! here, too ([`AllRefused`]), and is marked in `rooms::refused`.
+//! here, too ([`AllQueues`]), and is marked in `rooms::refused`. And a poll with a vote that waits is marked
+//! like a message with any other change of ours that waits, in `rooms::to_show`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::mem::discriminant;
@@ -89,28 +91,34 @@ impl UnsentEdit {
     }
 }
 
-/// All that was refused in `room`, in the order it is in the queue. `None`: the store could not be read.
-pub(super) async fn refused_in(client: &Client, room: &RoomId) -> Option<Vec<Refused>> {
+/// What the send queue of a room holds and no timeline says.
+#[derive(Default)]
+pub(in crate::matrix) struct InQueue {
+    /// All that was refused, in the order it is in the queue.
+    pub(in crate::matrix) refused: Vec<Refused>,
+    /// The polls with a vote of ours that waits and was not refused.
+    pub(in crate::matrix) votes: HashSet<String>,
+}
+
+/// What is in the queue of `room` now. `None`: the store could not be read.
+pub(in crate::matrix) async fn in_queue(client: Client, room: OwnedRoomId) -> Option<InQueue> {
     let store = client.state_store();
     let could_not_look = |err: &StoreError| {
         tracing::warn!(why = %logsafe::kind(err), "could not look up what was not sent");
     };
-    let queue = store.load_send_queue_requests(room).await;
+    let queue = store.load_send_queue_requests(&room).await;
     let queue = queue.inspect_err(could_not_look).ok()?;
     let (refused, waiting): (Vec<_>, Vec<_>) =
         queue.into_iter().partition(QueuedRequest::is_wedged);
     let is_file = |one: &QueuedRequest| matches!(one.kind, QueuedRequestKind::MediaUpload { .. });
     // (The thread of a file stands with its message, which waits for the upload.)
     let noted = if refused.iter().any(is_file) {
-        let noted = store.load_dependent_queued_requests(room).await;
+        let noted = store.load_dependent_queued_requests(&room).await;
         noted.inspect_err(could_not_look).unwrap_or_default()
     } else {
         Vec::new()
     };
     let mut refused: Vec<_> = refused.into_iter().map(|one| what(one, &noted)).collect();
-    if !refused.iter().any(|one| matches!(one, Refused::Change(_))) {
-        return Some(refused);
-    }
     let waiting = waiting.iter().filter_map(|one| change_of(&one.kind));
     let waiting: HashSet<_> = waiting
         .map(|(kind, event)| (event, discriminant(&kind)))
@@ -121,7 +129,9 @@ pub(super) async fn refused_in(client: &Client, room: &RoomId) -> Option<Vec<Ref
             change.another_waits = waiting.contains(&its);
         }
     }
-    Some(refused)
+    let votes = (waiting.into_iter()).filter(|(_, kind)| *kind == discriminant(&Kind::Vote));
+    let votes = votes.map(|(poll, _)| poll.to_string()).collect();
+    Some(InQueue { refused, votes })
 }
 
 fn what(refused: QueuedRequest, noted: &[DependentQueuedRequest]) -> Refused {
@@ -267,63 +277,45 @@ fn relation_of_file(
     })
 }
 
-#[derive(Default)]
-struct Everywhere {
-    rooms: BTreeMap<OwnedRoomId, Told>,
-    /// Rises with everything that is told.
-    number: u64,
-}
+type Everywhere = BTreeMap<OwnedRoomId, Arc<InQueue>>;
 
-/// What was refused in a room.
-#[derive(Clone)]
-struct Told {
-    /// No two have the same. The user may have tried it again, and it was refused for the same reason: a
-    /// chat that has looked in between has to look again.
-    number: u64,
-    refused: Arc<[Refused]>,
-}
-
-/// What was refused, for the chats. A room of which nothing is known (yet) is not in it, and nothing is
+/// What is in the queues, for the chats. A room of which nothing is known (yet) is not in it, and nothing is
 /// marked there.
-#[derive(Clone)]
-pub(in crate::matrix) struct AllRefused(watch::Sender<Everywhere>);
+#[derive(Clone, Default)]
+pub(in crate::matrix) struct AllQueues(watch::Sender<Everywhere>);
 
-impl Default for AllRefused {
-    fn default() -> Self {
-        Self(watch::channel(Everywhere::default()).0)
-    }
-}
-
-impl AllRefused {
-    /// From now on it is `refused` in `room`.
-    pub(super) fn tell(&self, room: &RoomId, refused: Vec<Refused>) {
-        self.0.send_if_modified(|all| {
-            if refused.is_empty() {
-                return all.rooms.remove(room).is_some();
+impl AllQueues {
+    /// From now on it is `found` in the queue of `room`.
+    pub(super) fn tell(&self, room: &RoomId, found: InQueue) {
+        self.0.send_if_modified(|rooms| {
+            if found.refused.is_empty() && found.votes.is_empty() {
+                return rooms.remove(room).is_some();
             }
-            all.number += 1;
-            let told = Told {
-                number: all.number,
-                refused: refused.into(),
-            };
-            all.rooms.insert(room.to_owned(), told);
-            true
+            // (What was refused counts as news always: it may have been tried again in between.)
+            let is_known = rooms.get(room).is_some_and(|before| {
+                let all = before.refused.iter().chain(&found.refused);
+                all.count() == 0 && before.votes == found.votes
+            });
+            if !is_known {
+                rooms.insert(room.to_owned(), found.into());
+            }
+            !is_known
         });
     }
 
     /// Whether such a change of `event` in `room` was refused, as far as is known.
-    pub(in crate::matrix) fn has(&self, room: &RoomId, event: &EventId, kind: &Kind) -> bool {
+    pub(in crate::matrix) fn refused(&self, room: &RoomId, event: &EventId, kind: &Kind) -> bool {
         let all = self.0.borrow();
-        let here = all.rooms.get(room).map(|told| &told.refused[..]);
+        let here = all.get(room).map(|queue| &queue.refused[..]);
         here.unwrap_or_default().iter().any(|one| match one {
             Refused::Change(change) => change.event == event && change.kind == *kind,
             Refused::Message(_) => false,
         })
     }
 
-    /// What was refused in `room`, now and from now on.
-    pub(in crate::matrix) fn in_room(&self, room: &RoomId) -> RefusedHere {
-        RefusedHere {
+    /// What is in the queue of `room`, now and from now on.
+    pub(in crate::matrix) fn in_room(&self, room: &RoomId) -> QueueHere {
+        QueueHere {
             room: room.to_owned(),
             all: self.0.subscribe(),
             known: None,
@@ -331,32 +323,26 @@ impl AllRefused {
     }
 }
 
-/// What was refused in one room.
-pub(in crate::matrix) struct RefusedHere {
+/// What is in the queue of one room.
+pub(in crate::matrix) struct QueueHere {
     room: OwnedRoomId,
     all: watch::Receiver<Everywhere>,
     /// What was told last.
-    known: Option<Told>,
+    known: Option<Arc<InQueue>>,
 }
 
-impl RefusedHere {
-    /// As the queue has it at this moment, where something is known to be refused. That was looked up a
-    /// while ago, and the user may have tried it again or thrown it away since. (The store is asked for no
-    /// other room. If it cannot be read, it is what is known.)
-    pub(in crate::matrix) async fn now(&mut self, client: &Client) -> Arc<[Refused]> {
+impl QueueHere {
+    /// As it was when it was last looked up. That is done with each change of the queue ([`super::tells`]),
+    /// and nobody waits for it here: until the store has answered, it is what was known before.
+    pub(in crate::matrix) fn now(&mut self) -> Arc<InQueue> {
         self.look();
-        let Some(known) = &self.known else {
-            return Arc::default();
-        };
-        let now = refused_in(client, &self.room).await;
-        now.map_or_else(|| known.refused.clone(), Into::into)
+        self.known.clone().unwrap_or_default()
     }
 
     /// Whether something was told since the last look.
     fn look(&mut self) -> bool {
-        let now = self.all.borrow_and_update().rooms.get(&self.room).cloned();
-        let number = |told: &Option<Told>| told.as_ref().map(|told| told.number);
-        let is_new = number(&now) != number(&self.known);
+        let now = self.all.borrow_and_update().get(&self.room).cloned();
+        let is_new = now.as_ref().map(Arc::as_ptr) != self.known.as_ref().map(Arc::as_ptr);
         self.known = now;
         is_new
     }
@@ -434,8 +420,12 @@ mod tests {
     }
 
     fn sends(content: &Value) -> QueuedRequestKind {
+        sends_as("m.room.message", content)
+    }
+
+    fn sends_as(event_type: &str, content: &Value) -> QueuedRequestKind {
         let raw = Raw::new(content).unwrap().cast_unchecked();
-        SerializableEventContent::from_raw(raw, "m.room.message".to_owned()).into()
+        SerializableEventContent::from_raw(raw, event_type.to_owned()).into()
     }
 
     /// A client whose store has `requests` in the queue of `room`: their numbers, and whether each was
@@ -469,52 +459,71 @@ mod tests {
         }
     }
 
-    /// Nobody is told of what the user has decided about since. And where nothing is known to be refused,
-    /// the store is not asked: that is so in nearly every room, with every change of it.
-    #[tokio::test]
-    async fn a_chat_is_told_what_is_refused_at_this_moment_and_only_where_something_is() {
-        let room = matrix_sdk::ruma::room_id!("!room:localhost");
-        let client = client_with(room, &[("1", sends(&json!({ "body": "hello" })), true)]).await;
-        let all = AllRefused::default();
-        let mut here = all.in_room(room);
-        assert!(here.now(&client).await.is_empty());
-
-        all.tell(room, refused_in(&client, room).await.unwrap());
-        assert_eq!(here.now(&client).await.len(), 1);
-
-        let store = client.state_store();
-        let tries_again = store.update_send_queue_request_status(room, "1".into(), None);
-        tries_again.await.unwrap();
-        assert!(here.now(&client).await.is_empty());
-    }
-
-    /// It was tried again, and the chat has looked in between. Then it is refused again with the same words.
-    /// (In a room without anything of the kind nobody is woken, however much is told.)
+    /// It was tried again, and it is refused again with the same words. (In a room without anything of the
+    /// kind nobody is woken, however much is told.)
     #[tokio::test]
     async fn what_is_refused_again_for_the_same_reason_is_news_and_nothing_is_none() {
         let room = matrix_sdk::ruma::room_id!("!room:localhost");
         let client = client_with(room, &[("1", sends(&json!({ "body": "hello" })), true)]).await;
-        let all = AllRefused::default();
+        let now = async || in_queue(client.clone(), room.to_owned()).await.unwrap();
+        let all = AllQueues::default();
         let mut here = all.in_room(room);
         let mut elsewhere = all.in_room(matrix_sdk::ruma::room_id!("!other:localhost"));
-        let store = client.state_store();
+        assert!(here.now().refused.is_empty());
         for _ in 0..2 {
-            let wrong = QueueWedgeError::GenericApiError { msg: String::new() };
-            let marks = store.update_send_queue_request_status(room, "1".into(), Some(wrong));
-            marks.await.unwrap();
-            all.tell(room, refused_in(&client, room).await.unwrap());
+            all.tell(room, now().await);
             assert!(here.changed().now_or_never().is_some());
             assert!(here.changed().now_or_never().is_none());
-
-            let tries_again = store.update_send_queue_request_status(room, "1".into(), None);
-            tries_again.await.unwrap();
-            assert!(here.now(&client).await.is_empty());
+            assert_eq!(here.now().refused.len(), 1);
         }
-        all.tell(room, Vec::new());
+        let tries_again = client.state_store();
+        let tries_again = tries_again.update_send_queue_request_status(room, "1".into(), None);
+        tries_again.await.unwrap();
+        all.tell(room, now().await);
         assert!(here.changed().now_or_never().is_some());
-        all.tell(room, Vec::new());
+        assert!(here.now().refused.is_empty());
+        all.tell(room, now().await);
         assert!(here.changed().now_or_never().is_none());
         assert!(elsewhere.changed().now_or_never().is_none());
+    }
+
+    /// The first poll has two votes of ours that wait, the second one that was refused, the third a reaction
+    /// that waits, and the last a vote that waits behind one that was refused. A chat is told once.
+    #[tokio::test]
+    async fn only_a_vote_that_can_still_go_out_is_said_to_wait() {
+        let vote = |poll: &str| {
+            let of = json!({ "rel_type": "m.reference", "event_id": poll });
+            sends_as(VOTES[0], &json!({ "m.relates_to": of }))
+        };
+        let of = json!({ "rel_type": "m.annotation", "event_id": "$c:localhost", "key": "yes" });
+        let reaction = sends_as("m.reaction", &json!({ "m.relates_to": of }));
+        let queue = [
+            ("1", vote("$a:localhost"), false),
+            ("2", vote("$a:localhost"), false),
+            ("3", vote("$b:localhost"), true),
+            ("4", reaction, false),
+            ("5", vote("$d:localhost"), true),
+            ("6", vote("$d:localhost"), false),
+        ];
+        let room = matrix_sdk::ruma::room_id!("!room:localhost");
+        let client = client_with(room, &queue).await;
+        let found = in_queue(client.clone(), room.to_owned()).await.unwrap();
+        let waiting = ["$a:localhost", "$d:localhost"].map(str::to_owned);
+        assert_eq!(found.votes, HashSet::from(waiting));
+        let another_waits = found.refused.iter().map(|one| match one {
+            Refused::Change(change) => change.another_waits,
+            Refused::Message(_) => panic!("it is a vote"),
+        });
+        assert!(another_waits.eq([false, true]));
+
+        let (all, votes) = (AllQueues::default(), found.votes);
+        let mut here = all.in_room(room);
+        for is_news in [true, false] {
+            let (refused, votes) = (Vec::new(), votes.clone());
+            all.tell(room, InQueue { refused, votes });
+            assert_eq!(here.changed().now_or_never().is_some(), is_news);
+        }
+        assert_eq!(here.now().votes, votes);
     }
 
     #[tokio::test]
@@ -539,8 +548,8 @@ mod tests {
         ] {
             let queue = [("1", first.clone(), true), ("2", behind.clone(), false)];
             let client = client_with(room, &queue).await;
-            let refused = refused_in(&client, room).await.unwrap();
-            let [Refused::Change(change)] = &refused[..] else {
+            let found = in_queue(client, room.to_owned()).await.unwrap();
+            let [Refused::Change(change)] = &found.refused[..] else {
                 panic!("it is one change");
             };
             assert_eq!(change.another_waits, another_waits);

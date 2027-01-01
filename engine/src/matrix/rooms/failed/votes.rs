@@ -1,8 +1,14 @@
 //! A vote of ours that does not go out at once: the poll says so, until the server has the vote or has
 //! refused it.
 
+use std::sync::atomic::AtomicUsize;
+
+use matrix_sdk::Client;
+use matrix_sdk::ruma::OwnedRoomId;
+
 use super::not_loaded::LONG;
 use super::*;
+use crate::matrix::held_up::{self, InQueue, in_queue};
 
 const POLL: &str = "$poll:localhost";
 /// The number of the room's timeline once it is opened again.
@@ -75,6 +81,35 @@ impl Stage {
         message_of(&messages, POLL).unwrap().clone()
     }
 
+    /// From now on the queues are looked up by `look`. (What the chats know stays.)
+    fn looks_up_by<Look>(
+        &mut self,
+        look: impl Fn(Client, OwnedRoomId) -> Look + Send + Sync + 'static,
+    ) where
+        Look: Future<Output = Option<InQueue>> + Send + 'static,
+    {
+        let (events, queues) = (&self.timelines.events, &self.timelines.queues);
+        let (events, queues) = (events.clone(), queues.clone());
+        let outbox = self.keeper.outbox();
+        let tells = held_up::tells(self.client.clone(), outbox, events, queues, look);
+        let before = self.timelines.held_up.replace(crate::rt::spawn(tells));
+        before.unwrap().abort();
+    }
+
+    /// Bob writes it, and the chat shows it. Gives what the poll says then.
+    async fn bob_says(&mut self, text: &str) -> Option<Says> {
+        let event = said(
+            ROOM,
+            &format!("${text}:localhost"),
+            "@bob:localhost",
+            text,
+            None,
+        );
+        self.brings(event).await;
+        let is_there = |messages: &[Message]| messages.iter().any(|it| it.body == text);
+        said_of(&self.until(is_there).await)
+    }
+
     /// For which answers the server was sent a vote, in this order.
     fn voted(&self) -> Vec<&'static str> {
         let requests = self.server.requests();
@@ -113,6 +148,35 @@ async fn a_vote_is_said_to_wait_until_it_can_be_sent() {
     let all = tokio::time::timeout(Duration::from_secs(15), all).await;
     all.expect("both are sent");
     assert_eq!(stage.voted(), ["one", "other"]);
+}
+
+/// The chat is shown anew with everything that happens in the room. Nothing of that is a reason to look into
+/// the queue, and if the store does not answer, the chat goes on with what it knew.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_with_a_vote_that_waits_does_not_wait_for_the_store() {
+    let stage = Stage::with_patience(Refused::Vote, 0, LONG).await;
+    let mut stage = stage.with_a_poll().await;
+    stage.hears([Input::NetworkGone]);
+    stage.votes("one").await;
+    stage.until_it_says(says("one", true, false)).await;
+
+    let looks = Arc::new(AtomicUsize::new(0));
+    let counts = looks.clone();
+    stage.looks_up_by(move |client, room| {
+        counts.fetch_add(1, Ordering::SeqCst);
+        in_queue(client, room)
+    });
+    for text in ["first", "second", "third"] {
+        assert_eq!(stage.bob_says(text).await, Some(says("one", true, false)));
+    }
+    assert!(looks.load(Ordering::SeqCst) <= 1);
+
+    stage.looks_up_by(|_, _| std::future::pending());
+    assert_eq!(stage.bob_says("last").await, Some(says("one", true, false)));
+    stage.votes("other").await;
+    stage.until_it_says(says("other", true, false)).await;
+    stage.hears([Input::Restarts, Input::Began, Input::Answered]);
+    stage.until_it_says(says("other", false, false)).await;
 }
 
 /// The server has it and has not answered yet, and so it is in the queue still.

@@ -5,6 +5,7 @@
 //!
 //! The other way, from the app to the server, is [`super::to_send`].
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use matrix_sdk::Room;
@@ -14,13 +15,14 @@ use matrix_sdk_ui::timeline::TimelineItem;
 use tokio::sync::watch;
 
 use super::changed_polls::{ChangedPollsRx, on_their_way};
-use super::{as_written, refused, votes};
-use crate::matrix::held_up::Refused;
+use super::{as_written, refused};
+use crate::matrix::held_up::InQueue;
 use crate::matrix::safety::IgnoredSet;
+use crate::model::ItemRef;
 
 /// `changed_polls`: ours that were changed while they waited.
 /// `queue_waits`: the user is told that nothing goes out of the room's send queue now.
-/// `refused`: what in it the server refused. `votes`: ours that wait in it.
+/// `queue`: what is in it that the timeline does not say.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_messages(
     room: &Room,
@@ -36,9 +38,8 @@ pub(super) async fn prepare_messages(
     requests: &mut crate::matrix::asked::Requests,
     changed_polls: &ChangedPollsRx,
     queue_waits: bool,
-    refused: &[Refused],
+    queue: &InQueue,
     deletions: &mut refused::Deletions,
-    votes: &mut votes::Votes,
 ) -> Vec<crate::model::Message> {
     // The set is taken out of the channel first: holding the borrow over a conversion of
     // the whole room would hold the channel's lock, and a change of the list would wait.
@@ -47,11 +48,8 @@ pub(super) async fn prepare_messages(
     crate::matrix::bridge::clear_known_bridge_shields(room, &mut messages, items, bridge, bridges)
         .await;
     changed_polls.mark(&mut messages, on_their_way(items), own, &ignored);
-    refused::mark(&mut messages, refused, deletions, own, &ignored);
-    let waits = mark_held(&mut messages, queue_waits, deletions);
-    votes
-        .mark(&room.client(), room.room_id(), &mut messages, waits)
-        .await;
+    refused::mark(&mut messages, &queue.refused, deletions, own, &ignored);
+    mark_held(&mut messages, queue_waits, &queue.votes, deletions);
     let own_name = crate::matrix::people::room_own_display_name(room, own_room_names).await;
     crate::matrix::convert::apply_own_display_name(&mut messages, own_name.as_deref());
     readers
@@ -75,15 +73,14 @@ pub(super) async fn prepare_messages(
 /// depends on other items, and a message `Reuse` hands back unchanged must still follow them.
 ///
 /// The same goes for our changes to messages. One that is only on its way is not said to wait, unless it
-/// is one of the `deletions` that were refused. (Of a vote the timeline does not say that it is on its way:
-/// see [`votes`].)
-///
-/// Says whether nothing goes out now.
+/// is one of the `deletions` that were refused. Of a vote the timeline does not say that it is on its way:
+/// the polls with one of ours in the send queue are `votes`.
 pub(super) fn mark_held(
     messages: &mut [crate::model::Message],
     queue_waits: bool,
+    votes: &HashSet<String>,
     deletions: &refused::Deletions,
-) -> bool {
+) {
     let waits = queue_waits || messages.iter().any(crate::model::Message::failed_any);
     for message in messages {
         message.held = waits && message.own && message.state == crate::model::SendState::Sending;
@@ -92,7 +89,8 @@ pub(super) fn mark_held(
                 deletion: deletions.has(message),
                 ..Default::default()
             };
+        } else if let (Some(_), Some(ItemRef::Event(poll))) = (&message.poll, &message.item) {
+            message.waits.vote = votes.contains(poll);
         }
     }
-    waits
 }

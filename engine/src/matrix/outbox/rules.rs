@@ -425,7 +425,7 @@ impl Rules {
         let rooms = self.rooms.iter();
         let reasons = rooms.filter_map(|(id, room)| {
             let why = self.waits_for(id, now, fenced)?;
-            let news = if why == Why::Earlier { room.news } else { 0 };
+            let news = room.news;
             Some((id.clone(), WhyNow { why, news }))
         });
         reasons.collect()

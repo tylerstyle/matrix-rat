@@ -205,16 +205,6 @@ impl Stage {
         queue.await.unwrap().remove(0).transaction_id
     }
 
-    /// The chat is shown anew, and nothing has happened in the queue: bob writes something.
-    async fn is_shown_anew(&mut self, what: What) -> Message {
-        let thread = matches!(what, What::InTheThread).then_some(BOBS);
-        let event = said(ROOM, "$later:localhost", "@bob:localhost", "later", thread);
-        self.brings(event).await;
-        let is_there = |messages: &[Message]| messages.iter().any(|it| it.body == "later");
-        let messages = self.until_in(what.timeline(), is_there).await;
-        what.of(&messages).expect("it is there").clone()
-    }
-
     /// All the ways in which the chat shows `what` from now on, until it is `over` and nothing new comes for
     /// a while.
     async fn all_shown(&mut self, what: What, over: impl Fn(&Message) -> bool) -> Vec<Message> {
@@ -344,8 +334,7 @@ async fn what_is_refused_right_behind_a_message_that_goes_out_is_shown_so_and_tr
     }
 }
 
-/// The chat was shown anew while it was tried again, and not for that. Then the server refuses it with the
-/// same words.
+/// It is tried again, and the chat shows that. Then the server refuses it with the same words.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_refused_again_for_the_same_reason_is_shown_so_again() {
     for what in ALL {
@@ -355,8 +344,8 @@ async fn what_is_refused_again_for_the_same_reason_is_shown_so_again() {
         }
         let refused = stage.refuses_unheard(what, answer("too long")).await;
         stage.marks_the_first(None).await;
-        let now = stage.is_shown_anew(what).await;
-        assert!(is_on_its_way(&now), "{what:?}");
+        stage.hears([Input::Changed(ROOM.try_into().unwrap())]);
+        stage.until_it(what, is_on_its_way).await;
 
         stage.marks_the_first(Some(answer("too long"))).await;
         stage.hears([Input::Refused(ROOM.try_into().unwrap())]);

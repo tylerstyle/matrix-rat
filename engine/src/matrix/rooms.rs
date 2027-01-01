@@ -50,7 +50,6 @@ mod sending;
 pub(super) mod to_send;
 mod to_show;
 mod unread;
-mod votes;
 
 use forward_changes::{ForwardCtl, forward};
 #[cfg(not(target_family = "wasm"))]
@@ -319,8 +318,8 @@ pub struct Timelines {
     noted_watches: rt::JoinHandle<()>,
     /// Tells the app why nothing goes out of a room. `None` while nobody turns the send queues.
     held_up: Option<rt::JoinHandle<()>>,
-    /// What the server refused, as far as [`Self::held_up`] knows it.
-    refused: super::held_up::AllRefused,
+    /// What is in the send queues, as far as [`Self::held_up`] knows it.
+    queues: super::held_up::AllQueues,
     /// How far the user has read, for what is announced late.
     read_here: super::notify::ReadHere,
     /// Whoever turns the send queues.
@@ -363,7 +362,7 @@ impl Timelines {
             noted,
             noted_watches,
             held_up: None,
-            refused: Default::default(),
+            queues: Default::default(),
             big_uploads: super::big_upload::BigUploads::new(client.clone(), events.clone()),
             client,
             cache: VecDeque::new(),
@@ -452,7 +451,8 @@ impl Timelines {
             self.client.clone(),
             outbox.clone(),
             self.events.clone(),
-            self.refused.clone(),
+            self.queues.clone(),
+            super::held_up::in_queue,
         );
         if let Some(before) = self.held_up.replace(rt::spawn(tells)) {
             before.abort();
@@ -656,7 +656,7 @@ impl Timelines {
         let (ctl_tx, ctl_rx) = unbounded_channel();
         self.forward_ctl = Some(ctl_tx);
         let reason = self.outbox.reason_in(room.room_id());
-        let refused = self.refused.in_room(room.room_id());
+        let queue = self.queues.in_room(room.room_id());
         self.forwarder = Some(rt::spawn(forward(
             room,
             timeline,
@@ -675,7 +675,7 @@ impl Timelines {
             self.ended_polls.subscribe(),
             self.changed_polls.subscribe(),
             reason,
-            refused,
+            queue,
             ctl_rx,
         )));
     }
