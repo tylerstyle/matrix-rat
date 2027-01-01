@@ -515,6 +515,23 @@ async fn a_change_of_the_notification_rules_says_that_the_server_could_not_be_re
     .await
     .expect("the first sync, with the room");
 
+    // One that is there to be removed. (The SDK asks nobody about any other.)
+    handle.send(MatrixCmd::Keywords(KeywordsCmd::Add {
+        request: 7,
+        keyword: "deploy".into(),
+    }));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let MatrixEvent::Keywords(KeywordsEvent::Done { request: 7, result }) =
+                events.recv().await.expect("worker stopped")
+            {
+                return assert_eq!(result, Ok(()));
+            }
+        }
+    })
+    .await
+    .expect("added");
+
     // From here on nobody listens at its address.
     drop(server);
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -530,16 +547,23 @@ async fn a_change_of_the_notification_rules_says_that_the_server_could_not_be_re
         request: 1,
         keyword: "lunch".into(),
     }));
+    handle.send(MatrixCmd::Keywords(KeywordsCmd::Remove {
+        request: 2,
+        keyword: "deploy".into(),
+    }));
     handle.send(MatrixCmd::Manage(ManageCmd::SetNotify {
         room_id: ROOM.into(),
         level: NotifyLevel::Mute,
     }));
-    let (mut keyword, mut room) = (None, None);
+    let (mut keyword, mut removed, mut room) = (None, None, None);
     tokio::time::timeout(Duration::from_secs(60), async {
-        while keyword.is_none() || room.is_none() {
+        while keyword.is_none() || removed.is_none() || room.is_none() {
             match events.recv().await.expect("worker stopped") {
                 MatrixEvent::Keywords(KeywordsEvent::Done { request: 1, result }) => {
                     keyword = Some(result);
+                }
+                MatrixEvent::Keywords(KeywordsEvent::Done { request: 2, result }) => {
+                    removed = Some(result);
                 }
                 MatrixEvent::Manage(ManageEvent::Done { result, .. }) => room = Some(result),
                 _ => {}
@@ -547,9 +571,10 @@ async fn a_change_of_the_notification_rules_says_that_the_server_could_not_be_re
         }
     })
     .await
-    .expect("both are answered");
+    .expect("all are answered");
     let nobody = |what: &str| Some(Err(format!("{what}: the server could not be reached")));
     assert_eq!(keyword, nobody("Could not add the keyword"));
+    assert_eq!(removed, nobody("Could not remove the keyword"));
     assert_eq!(room, nobody("Could not change the notifications"));
 
     handle.send(MatrixCmd::Shutdown);

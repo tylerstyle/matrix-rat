@@ -20,7 +20,7 @@ use super::MatrixEvent;
 use super::answer::{self, Listener as _, Missed, caught_within};
 use super::reach::Reach;
 use super::reason::{explain, of_push_rules};
-use crate::logsafe;
+use crate::logsafe::{self, Why};
 use crate::rt::{self, JoinHandle, JoinSet};
 
 /// The most keywords sent to the popup; the rest are only counted.
@@ -285,7 +285,7 @@ fn not_marked(why: &str) -> String {
     format!("Added, but not as a mention (remove and add it again): {why}")
 }
 
-/// The same where the server did not say whether it took that part.
+/// The same where it is not known whether the server took that part.
 const MAYBE_MARKED: &str = "Added. It is not known whether as a mention: if it only notifies, \
                             remove it and add it again.";
 
@@ -303,8 +303,19 @@ async fn mark_as_mention(client: Client, keyword: String) -> Result<(), String> 
     client.send(request).await.map(|_| ()).map_err(|err| {
         let why = logsafe::kind(&err);
         tracing::warn!(%why, "a notification keyword could not be marked as a mention");
-        not_marked(&explain(&err))
+        unmarked(why, &explain(&err))
     })
+}
+
+/// What is said of a mark that failed for `why`, which reads `told` to the user. That the keyword is
+/// no mention is said only where the server answered so, or was never asked. An answer that came too
+/// late, or not whole, may have been a yes; so may one that broke off, which is all that the browser
+/// tells of any failed request.
+fn unmarked(why: Why, told: &str) -> String {
+    match why {
+        Why::Http { .. } | logsafe::NO_CONNECTION | logsafe::PLAIN_HTTP => not_marked(told),
+        Why::Io(_) | Why::Network(_) | Why::Word(_) => MAYBE_MARKED.to_owned(),
+    }
 }
 
 async fn remove(
@@ -529,6 +540,50 @@ mod tests {
         drop(server);
         let nobody = format!("{added}the server could not be reached");
         assert_eq!(told(&client).await, nobody);
+
+        // Without an answer it can be marked all the same.
+        for (reply, patience) in [
+            (fake::Reply::Never, Duration::from_millis(300)),
+            (fake::Reply::Cut, Duration::from_secs(20)),
+        ] {
+            let server = fake::Server::answering(
+                serde_json::json!({}),
+                Box::new(move |request| {
+                    let marks = request.method == "PUT" && request.path.contains("/pushrules/");
+                    marks.then(|| reply.clone())
+                }),
+            )
+            .await;
+            let client = fake::impatient_client(&server, patience).await;
+            assert_eq!(told(&client).await, MAYBE_MARKED);
+        }
+    }
+
+    #[test]
+    fn a_keyword_is_told_as_no_mention_only_where_that_is_certain() {
+        let http = |status| Why::Http { status, code: None };
+        for (why, certain) in [
+            (http(400), true),
+            (http(403), true),
+            (http(502), true),
+            (logsafe::NO_CONNECTION, true),
+            (logsafe::PLAIN_HTTP, true),
+            (logsafe::TIMED_OUT, false),
+            (Why::Network("timed out"), false),
+            (Why::Network("request failed"), false),
+            (logsafe::BROKEN_ANSWER, false),
+            (logsafe::UNREADABLE_ANSWER, false),
+            (Why::Io(std::io::ErrorKind::ConnectionReset), false),
+            (Why::Word("token refresh"), false),
+            (Why::Word("other"), false),
+        ] {
+            let said = unmarked(why, "a reason");
+            if certain {
+                assert_eq!(said, not_marked("a reason"), "{why}");
+            } else {
+                assert_eq!(said, MAYBE_MARKED, "{why}");
+            }
+        }
     }
 
     /// The keyword is there and notifies: "could not update it" would have the user add it again.
