@@ -15,6 +15,7 @@ a name that the code of the file has as well (outside its strings) means that.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -28,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SLASHES = (".rs", ".js", ".mjs", ".cjs", ".css")
 HASHES = (".sh", ".py", ".nix", ".toml", ".yml", ".yaml")
 PAGES = (".html",)
+NOT_OURS = {".git", ".claude", ".agents", "target", "result", "vendor", "node_modules", "__pycache__"}
 # Strings come first, so that "https://…" in one begins no comment.
 RUST = re.compile(
     r"(?<!\w)b?r(?P<h>#*)\".*?\"(?P=h)|b?\"(?:\\.|[^\"\\])*\"|'(?:\\[^\n']+|[^\n'\\])'"
@@ -128,20 +130,46 @@ def all_numbers(places: tuple[str, ...] = ("",)) -> list[tuple[str, int, str]]:
         return [(name, line, what) for name, some in zip(names, found) for line, what in some]
 
 
-def files() -> list[str]:
+def listed() -> list[str]:
+    """What git knows of; nothing in a copy without `.git`, as on a build machine."""
     git = ["git", "-C", str(ROOT), "ls-files", "-co", "--exclude-standard"]
-    listed = subprocess.run(git, capture_output=True, text=True, check=False).stdout.split("\n")
+    try:
+        return subprocess.run(git, capture_output=True, text=True, check=False).stdout.split("\n")
+    except OSError:
+        return []
+
+
+def walked() -> list[str]:
+    """The same without git: every folder but those of builds and of the tools one works with."""
+    found = []
+    for folder, below, names in os.walk(ROOT):
+        below[:] = [name for name in below if name not in NOT_OURS and not name.startswith("dist")]
+        found += [(Path(folder) / name).relative_to(ROOT).as_posix() for name in names]
+    return sorted(found)
+
+
+def ours(names: list[str]) -> list[str]:
+    kinds = SLASHES + HASHES + PAGES
     return [
         name
-        for name in listed
-        if name.endswith(SLASHES + HASHES + PAGES) and "/vendor/" not in name and (ROOT / name).is_file()
+        for name in names
+        if name.endswith(kinds) and "/vendor/" not in name and (ROOT / name).is_file()
     ]
+
+
+def files() -> list[str]:
+    return ours(listed()) or ours(walked())
 
 
 class Comments(unittest.TestCase):
     def test_no_comment_points_to_a_number_of_a_review(self) -> None:
+        self.assertGreater(len(files()), 1500, "the files are no longer found")
         found = [f"{name}:{line}: {what}" for name, line, what in all_numbers()]
         self.assertEqual(found, [], "say in words what it stands for, or leave it out")
+
+    def test_the_same_files_are_found_without_git(self) -> None:
+        self.assertGreater(len(ours(walked())), 1500)
+        self.assertEqual(set(ours(listed())) - set(ours(walked())), set())
 
     def test_a_number_is_found_in_every_kind_of_comment(self) -> None:
         for name, text, found in [
