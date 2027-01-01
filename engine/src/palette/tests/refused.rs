@@ -272,7 +272,10 @@ fn a_room_is_named_whole_however_its_name_ends() {
         let expected =
             format!("Invite someone to {shown}: you are not allowed to invite people here");
         assert_eq!(said(&ctx, Action::InviteUser), Some(expected));
-        let title = format!("Invite someone to {shown}… (not allowed)");
+        let title = format!(
+            "Invite someone to {}… (not allowed)",
+            shown.trim_end_matches('…')
+        );
         assert_eq!(listed(&ctx, Action::InviteUser), (title, false));
     }
 }

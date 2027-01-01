@@ -236,7 +236,7 @@ pub(super) fn why_not_this_room(ctx: &PaletteContext) -> Option<&'static str> {
 }
 
 /// Why the action cannot be done here, whatever is open or selected, if that is so: something is
-/// missing on this machine, which the title says as well. In the demo, what needs an account comes
+/// missing on this machine, which most titles say as well. In the demo, what needs an account comes
 /// first: with what is missing it would still not go.
 fn not_here(action: Action, ctx: &PaletteContext) -> Option<&'static str> {
     let without = |missing: Option<&'static str>| match ctx.connected {
@@ -340,14 +340,12 @@ pub(super) fn why_not(action: Action, ctx: &PaletteContext) -> Option<&'static s
         Action::RemindMe => message(sel.can_keep, "you cannot be reminded of this message"),
         Action::OpenPinned | Action::Search | Action::ComposeInEditor => in_open_room(),
         // About the room that room info would show, as in the room's menu.
-        Action::OpenThreads | Action::OpenGallery => why_not_this_room(ctx),
+        // (A summary needs an account and its command too: `not_here`.)
+        Action::OpenThreads | Action::OpenGallery | Action::CatchUp => why_not_this_room(ctx),
         Action::InviteUser => why_not_this_room(ctx).or(ctx
             .may_not_invite
             .then_some("you are not allowed to invite people here")),
-        // (A summary needs its command too: `not_here`.)
-        Action::ArchiveRoom | Action::CatchUp => {
-            why_not_this_room(ctx).or(unless(ctx.connected, NO_ACCOUNT))
-        }
+        Action::ArchiveRoom => why_not_this_room(ctx).or(unless(ctx.connected, NO_ACCOUNT)),
         Action::Copy => message(sel.can_copy, "there is nothing to copy in this message"),
         Action::CopyCode => message(sel.can_copy_code, "there is no code in this message"),
         Action::Save | Action::OpenExternal => message(

@@ -61,7 +61,8 @@ impl Title {
 impl fmt::Display for Title {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.name)?;
-        if self.asks {
+        // (The name of a room can be cut, and ends in dots of its own then.)
+        if self.asks && !self.name.ends_with('…') {
             f.write_str("…")?;
         }
         match &self.note {
@@ -92,7 +93,7 @@ mod tests {
             ),
             (
                 Title::asking("Invite someone to a very long na…").with(reason),
-                "Invite someone to a very long na…… (not allowed)",
+                "Invite someone to a very long na… (not allowed)",
                 "Invite someone to a very long na…",
             ),
             (Title::named("Wait for it…"), "Wait for it…", "Wait for it…"),

@@ -339,7 +339,6 @@ mod tests {
                       it; try again in a moment";
         let added = [
             "the server could not be reached",
-            "the server has a problem; try again later",
             "the server asks to slow down; try again in a moment",
         ]
         .map(|why| format!("Added, but not as a mention (remove and add it again): {why}"));

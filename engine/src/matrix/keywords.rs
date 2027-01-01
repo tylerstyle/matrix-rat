@@ -313,11 +313,12 @@ async fn mark_as_mention(client: Client, keyword: String) -> Result<(), String> 
 /// tells of any failed request. And what stands before the server can say that it has a problem after
 /// the server did it.
 fn unmarked(why: Why, told: &str) -> String {
-    match why {
-        Why::Http { status: ..500, .. } | logsafe::NO_CONNECTION | logsafe::PLAIN_HTTP => {
-            not_marked(told)
-        }
-        Why::Http { .. } | Why::Io(_) | Why::Network(_) | Why::Word(_) => MAYBE_MARKED.to_owned(),
+    let too_many = matches!(why, Why::Http { status: 429, .. });
+    let never_asked = matches!(why, logsafe::NO_CONNECTION | logsafe::PLAIN_HTTP);
+    if why.is_refusal() || too_many || never_asked {
+        not_marked(told)
+    } else {
+        MAYBE_MARKED.to_owned()
     }
 }
 
@@ -569,6 +570,8 @@ mod tests {
             (http(400), true),
             (http(403), true),
             (http(429), true),
+            (http(408), false),
+            (http(302), false),
             (http(500), false),
             (http(502), false),
             (logsafe::NO_CONNECTION, true),
