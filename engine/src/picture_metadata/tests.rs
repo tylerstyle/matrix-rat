@@ -174,8 +174,8 @@ fn segments(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
     }
 }
 
-/// Of the segments an app may put its own into, only those with these beginnings stay
-/// (the reviewer's first trap): the same kinds hold previews and further pictures.
+/// Of the segments an app may put its own into, only those with these beginnings stay:
+/// the same kinds hold previews and further pictures.
 #[test]
 fn a_jpeg_keeps_only_its_header_its_profile_and_adobes_segment() {
     let clean = cleaned(&photo(6));
@@ -424,8 +424,7 @@ fn snapshot(orientation: u16) -> Vec<u8> {
     ])
 }
 
-/// The colours of a wide-gamut or HDR picture are lost without these (the reviewer's third
-/// trap).
+/// The colours of a wide-gamut or HDR picture are lost without these.
 #[test]
 fn a_png_keeps_every_chunk_about_its_colours() {
     let bytes = png_of(&pixels(0), false);
@@ -458,8 +457,7 @@ fn a_png_keeps_every_chunk_about_its_colours() {
     assert_eq!(kinds.last(), Some(b"IEND"));
 }
 
-/// In a PNG the block has no `Exif\0\0` in front, and a checksum behind (the reviewer's
-/// second trap).
+/// In a PNG the block has no `Exif\0\0` in front, and a checksum behind.
 #[test]
 fn a_turned_png_gets_a_new_exif_chunk_with_the_orientation_alone() {
     let expected = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x08\0\0\0\0\0\0\0";
@@ -627,7 +625,7 @@ fn webp_with(exif: &[u8]) -> Vec<u8> {
 /// A colour profile, transparency, Exif and XMP.
 const HAS_ALL: u8 = 0x20 | 0x10 | 0x08 | 0x04;
 
-/// The reviewer's second trap: the block is plain TIFF in WebP (some writers put the JPEG's
+/// The block is plain TIFF in WebP (some writers put the JPEG's
 /// `Exif\0\0` in front: read, not written), the flags and the file's length follow what is
 /// in it, and an odd chunk has a zero behind it.
 #[test]
@@ -862,8 +860,8 @@ fn animation() -> Vec<u8> {
     .concat()
 }
 
-/// The reviewer's fourth trap: of an application's extension only the piece that says how
-/// often the animation is played.
+/// Of an application's extension only the piece stays that says how often the animation
+/// is played.
 #[test]
 fn a_gif_keeps_its_images_and_how_often_it_is_played() {
     let (header, blocks) = gif_parts();

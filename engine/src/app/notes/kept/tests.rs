@@ -66,7 +66,7 @@ fn notes_are_kept_in_a_private_file_only_when_the_setting_says_so() {
     select(&mut third, 0);
     assert_eq!(third.note_caps().translate, NoteOffer::Show);
 
-    // C8-8: a file a newer matrix-rat wrote is said, and not written over.
+    // A file a newer matrix-rat wrote is said, and not written over.
     let newer = format!(r#"{{"version":2,"owner":"{owner}","notes":[]}}"#);
     std::fs::write(&file, &newer).unwrap();
     let (mut fourth, _commands) = app_with(vec![text("t", "Guten Morgen")], &dir, true);

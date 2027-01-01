@@ -285,7 +285,7 @@ fn browser_store_skips_oversized_encrypted_without_thumbnail() {
     assert_eq!(terminal.take_requests().len(), 1);
 }
 
-/// Discriminates `R3-1` store retry: a picture rejected with `BUSY_DOWNLOAD` is retried
+/// A picture rejected with `BUSY_DOWNLOAD` is retried
 /// automatically after its cooldown, while ordinary failures are not auto-retried.
 #[test]
 fn busy_picture_download_retries_after_cooldown_while_normal_failure_stays_failed() {

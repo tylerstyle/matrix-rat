@@ -5,7 +5,7 @@ use super::*;
 
 /// The sidebar drew a room's row with ratatui's `Line`, which counts "لا" as one
 /// column though it takes two cells: the call mark after the name began early and
-/// covered the end of the name (found in review).
+/// covered the end of the name.
 #[test]
 fn a_mark_after_an_arabic_room_name_in_the_sidebar_leaves_the_name_whole() {
     let mut app = App::demo();

@@ -11,7 +11,7 @@ fn phone_narrow_popups_failed_send_toast_and_room_info_snapshots() {
     use crate::modal::Modal;
     use crate::model::{Message, MsgKind, SendState};
 
-    // Item 2: shrunk phone height (41x23, soft keyboard up) with Command palette open
+    // Shrunk phone height (41x23, soft keyboard up) with Command palette open
     // over chat — key bar stays directly above "3 Message", box keeps its bottom border.
     let mut pal_app = App::demo();
     pal_app.set_platform(crate::platform::Platform::Browser);
@@ -19,7 +19,7 @@ fn phone_narrow_popups_failed_send_toast_and_room_info_snapshots() {
     pal_app.perform(Action::OpenPalette);
     insta::assert_snapshot!("phone_keybar_palette_41x23", render(&mut pal_app, 41, 23));
 
-    // Item 3: failed send reason wraps onto further rows inside the message at 40 cols,
+    // Failed send reason wraps onto further rows inside the message at 40 cols,
     // in both terminal and browser.
     let make_failed_app = |browser: bool| {
         let mut app = App::demo();
@@ -51,7 +51,7 @@ fn phone_narrow_popups_failed_send_toast_and_room_info_snapshots() {
         render(&mut make_failed_app(true), 40, 20)
     );
 
-    // Item 4(a): toast at 41 columns gets the whole status line (theme label gives way)
+    // Toast at 41 columns gets the whole status line (theme label gives way)
     // and wraps to a second row when it still does not fit, in both terminal and browser.
     let make_toast_app = |browser: bool, text: &str| {
         let mut app = App::demo();
@@ -101,7 +101,7 @@ fn phone_narrow_popups_failed_send_toast_and_room_info_snapshots() {
         )
     );
 
-    // Item 4(b): Room info's Leave hint wraps at 41 columns with "↓ more" keeping its
+    // Room info's Leave hint wraps at 41 columns with "↓ more" keeping its
     // own place at the bottom-right, in both terminal and browser.
     let make_room_info_app = |browser: bool| {
         let mut app = App::demo();
@@ -142,7 +142,7 @@ fn phone_narrow_popups_failed_send_toast_and_room_info_snapshots() {
         render(&mut make_room_info_app(true), 41, 23)
     );
 
-    // Item 4(c): status-line notices ("⚠ set up encryption") get the whole line at 41
+    // Status-line notices ("⚠ set up encryption") get the whole line at 41
     // columns instead of being cut off by "F3 rat-dark", and wrap onto a second row
     // when even the full line is too narrow.
     let make_notice_app = |browser: bool| {
@@ -197,7 +197,7 @@ fn phone_narrow_popups_failed_send_toast_and_room_info_snapshots() {
         Some(super::HitId::Do(Action::StartVerification))
     );
 
-    // Item 5: one-line fields scroll horizontally with the caret and show `…` where
+    // One-line fields scroll horizontally with the caret and show `…` where
     // text is hidden — login form at 41 columns with a 40-char Homeserver address and
     // the caret at the end, in both terminal and browser.
     let make_login_scroll_app = |browser: bool| {
@@ -252,7 +252,7 @@ fn phone_round2_short_popups_keybar_paste_toast_popup_and_room_info_scroll() {
         }));
     };
 
-    // Item 1: 100x8 landscape + Gboard (palette draws in rows 0..6, key bar directly
+    // 100x8 landscape + Gboard (palette draws in rows 0..6, key bar directly
     // above status line, message box hidden under popup) and 41x12 portrait + Gboard
     // with a 6-line draft (composer shrinks to 3 rows so palette fits above key bar).
     let mut pal_100x8 = App::demo();
@@ -280,7 +280,7 @@ fn phone_round2_short_popups_keybar_paste_toast_popup_and_room_info_scroll() {
     );
     insta::assert_snapshot!("phone_keybar_palette_41x12", view_41x12);
 
-    // Item 4: Room info with members_loading while the last row is selected keeps the
+    // Room info with members_loading while the last row is selected keeps the
     // selected last row visible above the wrapped hint across repeated frames.
     let mut ri_app = App::demo();
     ri_app.set_platform(crate::platform::Platform::Browser);
@@ -318,7 +318,7 @@ fn phone_round2_short_popups_keybar_paste_toast_popup_and_room_info_scroll() {
         );
     }
 
-    // Item 5: completion popup open state is exposed for coarse-pointer Enter routing
+    // Completion popup open state is exposed for coarse-pointer Enter routing
     // and Enter accepts the completion.
     let mut comp_app = App::demo();
     comp_app.set_platform(crate::platform::Platform::Browser);
@@ -342,7 +342,7 @@ fn phone_round2_short_popups_keybar_paste_toast_popup_and_room_info_scroll() {
         comp_app.composer.text()
     );
 
-    // Item 6: tapping empty space or dimmed Paste on the key bar band never closes Help.
+    // Tapping empty space or dimmed Paste on the key bar band never closes Help.
     let mut help_app = App::demo();
     help_app.set_platform(crate::platform::Platform::Browser);
     help_app.set_key_bar(true);
@@ -377,7 +377,7 @@ fn phone_round2_short_popups_keybar_paste_toast_popup_and_room_info_scroll() {
         "tapping empty space on key bar row must not dismiss Help"
     );
 
-    // Item 7: on phone layout (`key_bar = true`), an overflowing toast stays 1 row with
+    // On phone layout (`key_bar = true`), an overflowing toast stays 1 row with
     // trailing `…`, keeps the composer/keybar unshifted, and opens a full-text popup
     // when tapped.
     let long_toast = "Notifications: blocked by browser; allow them in site settings";
@@ -409,7 +409,7 @@ fn phone_round2_short_popups_keybar_paste_toast_popup_and_room_info_scroll() {
     )));
     assert!(toast_app.modal.is_none());
 
-    // Item 8: Paste key on phone key bar at 41 and 36 cols ("Pst" at both) for
+    // Paste key on phone key bar at 41 and 36 cols ("Pst" at both) for
     // Recovery key (secret), plus clipboard read -> paste routing into all secret and
     // text targets and error toast on failed read.
     let make_recovery_app = || {
@@ -540,7 +540,7 @@ fn phone_round5_choice_wrapping_and_toast_lifetimes() {
         app
     };
 
-    // Item 5: Archive dialog wraps every choice onto an indented continuation line at
+    // Archive dialog wraps every choice onto an indented continuation line at
     // 41 and 36 columns (never cuts "As far back as it goes, at most 5,000 messages")
     // and registers HitId::Collect on every wrapped line of that choice.
     for width in [41u16, 36] {
@@ -579,7 +579,7 @@ fn phone_round5_choice_wrapping_and_toast_lifetimes() {
         insta::assert_snapshot!(format!("phone_archive_dialog_{width}"), v);
     }
 
-    // Item 5: PollVotePopup, RemindForm, NewPopup chooser, RoomHistory setting picker,
+    // PollVotePopup, RemindForm, NewPopup chooser, RoomHistory setting picker,
     // and RoleChooser also wrap choices cleanly at 36 columns without cutting.
     {
         let mut app = make_phone();
@@ -680,7 +680,7 @@ fn phone_round5_choice_wrapping_and_toast_lifetimes() {
         );
     }
 
-    // Item 6: uncut toasts expire after 3 s; truncated toasts (with `…`, tappable for
+    // Uncut toasts expire after 3 s; truncated toasts (with `…`, tappable for
     // full text) stay 8 s.
     {
         let mut app = make_phone();

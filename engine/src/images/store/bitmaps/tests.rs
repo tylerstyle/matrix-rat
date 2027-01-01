@@ -624,7 +624,7 @@ fn halfblocks_mode_releases_browser_image_bitmap_once_rgba_is_sampled() {
         "halfblocks mode must close viewer ImageBitmap right after RGBA sampling"
     );
 
-    // 3. Leaving a room in halfblocks mode drops sampled inline entries (`L4`) while
+    // 3. Leaving a room in halfblocks mode drops sampled inline entries while
     // preserving learned dimensions and any open halfblocks viewer.
     store.release_inline_bitmaps();
     assert!(

@@ -56,7 +56,7 @@ pub(super) static TITLE: AtomicBool = AtomicBool::new(false);
 pub(super) static TITLE_PUSHED: AtomicBool = AtomicBool::new(false);
 
 /// Kitty graphics protocol is active (`Protocol::Kitty`); [`restore`] clears cached images
-/// before leaving the alternate screen so a panic does not leak terminal graphics RAM (`A7-5`).
+/// before leaving the alternate screen so a panic does not leak terminal graphics RAM.
 static KITTY_GRAPHICS: AtomicBool = AtomicBool::new(false);
 
 /// Saves the window and icon titles on the terminal's title stack (xterm's
@@ -95,7 +95,7 @@ impl TerminalGuard {
     }
 
     /// Records whether the active image protocol uses Kitty graphics so [`restore`] clears
-    /// cached images before leaving the alternate screen on panic (`A7-5`).
+    /// cached images before leaving the alternate screen on panic.
     pub fn set_kitty_graphics(&self, kitty: bool) {
         KITTY_GRAPHICS.store(kitty, Ordering::SeqCst);
     }

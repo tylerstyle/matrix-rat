@@ -256,7 +256,7 @@ impl App {
             self.show_toast(TOO_MANY_SENDS);
             return;
         }
-        // Send files in exact pick order (`H3-1`, `H3-2`): contiguous in-memory runs go
+        // Send files in exact pick order: contiguous in-memory runs go
         // through the send queue (`SendFiles`), while `Source::Picked` files go one at a
         // time via `app::big_upload`. A `Picked` file waits for any preceding `SendFiles`
         // run, and an in-memory run picked after a `Picked` file waits for that upload so
@@ -271,7 +271,7 @@ impl App {
             let mut first_group = true;
             // Chain onto any earlier queued/running `Picked` upload (and any deferred
             // in-memory run already waiting after it) in the same scope so a later Send
-            // does not overtake earlier spilled or deferred files (`uploads N4`, `R3-3`).
+            // does not overtake earlier spilled or deferred files.
             let mut last_upload: Option<u64> = self.last_pending_big_upload_in(&scope);
             let mut last_send: Option<u64> =
                 last_upload.and_then(|id| self.last_deferred_send_after(id));
@@ -412,8 +412,8 @@ impl App {
         }
     }
 
-    /// Dispatches a deferred `SendFiles` batch once its preceding big upload settles
-    /// (`H3-2`, `uploads N1`), or at once where none does. Sends directly on `self.matrix` without
+    /// Dispatches a deferred `SendFiles` batch once its preceding big upload settles,
+    /// or at once where none does. Sends directly on `self.matrix` without
     /// passing through `send_matrix` -> `in_thread` so the batch always lands in the room or
     /// thread it was originally picked in.
     pub(in crate::app) fn dispatch_deferred_send(

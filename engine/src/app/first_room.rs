@@ -352,8 +352,7 @@ mod tests {
     }
 
     /// After a login the first list held whatever room came in first, without its name yet,
-    /// and that room stayed open though others were above it a moment later (phone finding
-    /// R6).
+    /// and that room stayed open though others were above it a moment later.
     #[test]
     fn after_a_login_the_topmost_room_opens_once_the_first_answer_is_in() {
         let (mut app, mut commands) = logged_in();

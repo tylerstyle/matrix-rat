@@ -257,7 +257,7 @@ fn without_real_graphics_rooms_keep_their_tiles() {
     }
 }
 
-/// Discriminates `R3-2` at the `App` level: delivering an overflow/timeout
+/// Delivering an overflow/timeout
 /// `AvatarScaleError::RetryLater` via `App::on_browser_avatar_scaled` keeps the room
 /// avatar retryable so drawing after the backoff elapses emits a fresh
 /// `MatrixCmd::FetchAvatar` (instead of staying Failed for the session).

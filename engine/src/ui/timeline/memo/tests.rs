@@ -371,8 +371,8 @@ fn neighbours_decide_on_dividers_headers_and_shields() {
 }
 
 /// At midnight a message of today's is one of yesterday's: no row of the day before
-/// is kept, as none is of another date style (agy's note on `matrix/rooms/reuse.rs`:
-/// what was made before must not keep its old label).
+/// is kept, as none is of another date style: what was made before must not keep its
+/// old label.
 #[test]
 fn a_new_day_and_another_date_style_keep_no_rows() {
     use crate::dates::{DateStyle, Dates};

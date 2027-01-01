@@ -168,7 +168,7 @@ fn viewer_generation_increments_on_open_and_step_and_clears_on_close() {
     assert!(g5 > g4);
 }
 
-/// A4-6: A panic on the viewer encoder thread still delivers `EncodeDone { encoded: None }`
+/// A panic on the viewer encoder thread still delivers `EncodeDone { encoded: None }`
 /// so `viewer.encoding` clears and the viewer shows a failure instead of hanging forever.
 #[tokio::test]
 async fn viewer_encoder_thread_panic_clears_encoding_guard() {

@@ -139,7 +139,7 @@ fn a_big_file_that_may_have_been_sent_says_so() {
 
 /// In a room that is not encrypted, small files go through the send queue first with
 /// the caption, and big uploads follow one at a time in pick order once the send
-/// queue confirms the preceding files (`H3-1`, `H3-2`).
+/// queue confirms the preceding files.
 #[test]
 fn small_files_go_through_the_send_queue_and_big_ones_around_it() {
     let (mut app, mut receiver) = connected();
@@ -272,7 +272,7 @@ fn text_written_meanwhile_goes_out_at_once() {
     assert!(stand_in(&app, 1).is_some());
 }
 
-/// Covers all remaining queue exits (`uploads N7`):
+/// Covers all remaining queue exits:
 /// (a) Del on a `Queued` stand-in;
 /// (b) `Failed` and room-gone starting the next upload;
 /// (c) `forget_big_uploads` starting another room's queued upload;

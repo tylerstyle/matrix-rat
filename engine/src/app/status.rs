@@ -273,7 +273,7 @@ impl App {
     }
 
     /// Asks the Matrix worker to pause sync and the send queue before the browser freezes
-    /// the tab (`A1-8`, `A1-9`).
+    /// the tab.
     pub fn pause_sync(&mut self) {
         if !self.logged_out {
             self.send_matrix(MatrixCmd::PauseSync);
@@ -281,7 +281,7 @@ impl App {
     }
 
     /// Asks the Matrix worker to resume sync and the send queue after the browser unfreezes
-    /// the tab (`A1-8`, `A1-9`).
+    /// the tab.
     pub fn resume_sync(&mut self) {
         if !self.logged_out {
             self.send_matrix(MatrixCmd::ResumeSync);

@@ -7,8 +7,7 @@ use crate::ui::timeline::tests::{by, row_text};
 
 /// A row's spans were drawn by ratatui's `Line`, which moves on by `Span::width`:
 /// after "لا" (two cells drawn, one column by that count) a link began a column
-/// early, over the space before it and left of where its clicks were taken (found
-/// in review).
+/// early, over the space before it and left of where its clicks were taken.
 #[test]
 fn a_link_after_arabic_text_is_drawn_where_it_is_clicked() {
     let mut app = crate::app::App::demo();

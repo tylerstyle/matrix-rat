@@ -1054,7 +1054,7 @@ mod tests {
         assert!(clickable.service_stuck());
     }
 
-    /// A6-9: a service that knows no actions is sent the notifications all the same,
+    /// A service that knows no actions is sent the notifications all the same,
     /// over the same connection with its time limit, without an action, and nothing
     /// is listened for. Before, these went through `notify_rust`, which has none.
     #[tokio::test(flavor = "multi_thread")]
@@ -1084,7 +1084,7 @@ mod tests {
         assert!(!nowhere.service_stuck());
     }
 
-    /// Review M3: a bus without a notification service is not asked again for each
+    /// A bus without a notification service is not asked again for each
     /// notification (each try connects, and may have the bus start a service), but
     /// after a while; one that was up and ended is tried again at once. Before, every
     /// notification connected anew.
@@ -1115,7 +1115,7 @@ mod tests {
         asked.recv().await.unwrap();
     }
 
-    /// A6-9: a service that answers what it can do and then never answers a
+    /// A service that answers what it can do and then never answers a
     /// notification is given up on after the time limit and left alone for a while.
     /// Before, with no actions to offer, the notification went the plain way, which
     /// waits without a limit.
@@ -1155,7 +1155,7 @@ mod tests {
         assert!(clickable.service_stuck());
     }
 
-    /// A6-9: a bus that takes the connection and then says nothing (no handshake) is
+    /// A bus that takes the connection and then says nothing (no handshake) is
     /// given up on within the time limit too. Before, only calls had one: connecting
     /// waited for good, and with it every notification after.
     #[tokio::test(flavor = "multi_thread")]
@@ -1176,7 +1176,7 @@ mod tests {
         assert!(clickable.service_stuck());
     }
 
-    /// Review L2: while the service is not tried, a notification's picture is not made
+    /// While the service is not tried, a notification's picture is not made
     /// either (encoded, written, and taking a place in the cache of icons). Before, it
     /// was made and then dropped with the notification.
     #[tokio::test]
@@ -1208,7 +1208,7 @@ mod tests {
         assert!(dir.exists());
     }
 
-    /// Review L6: a bus that stops reading (here: its daemon is held) is given up on
+    /// A bus that stops reading (here: its daemon is held) is given up on
     /// within the time limit while a notification is still being sent. Before, the
     /// connection's own limit counted only the wait for the answer: the sending waited
     /// for good, and the thread with it.
@@ -1253,7 +1253,7 @@ mod tests {
         }
     }
 
-    /// A6-9: a burst the service does not keep up with keeps only the newest waiting,
+    /// A burst the service does not keep up with keeps only the newest waiting,
     /// each with its picture. Before, the queue had no bound.
     #[test]
     fn only_the_newest_notifications_wait() {
@@ -1278,7 +1278,7 @@ mod tests {
         }
     }
 
-    /// A6-9: a thread that died (a panic) is started again for the next notification.
+    /// A thread that died (a panic) is started again for the next notification.
     /// Before, it was started once: after a panic nothing was shown for the rest of
     /// the run.
     #[test]
@@ -1297,7 +1297,7 @@ mod tests {
         assert_eq!(RUNS.load(Ordering::SeqCst), 2);
     }
 
-    /// Review L5: a notification added while the thread ends (it sees the thread
+    /// A notification added while the thread ends (it sees the thread
     /// running, so starts none) is not left without one. Before, it waited for the
     /// next notification, which may never come.
     #[test]

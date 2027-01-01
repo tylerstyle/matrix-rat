@@ -12,7 +12,7 @@ fn phone_round3_clipboard_guard_anchored_menu_and_paste_nits() {
     use crate::modal::{LoginForm, Modal, RecoveryForm};
     use crate::ui::hit::HitId;
 
-    // Task 147 item 1: async ReadClipboard records target (modal + field) and drops
+    // Async ReadClipboard records target (modal + field) and drops
     // late clipboard paste with a toast when focus moved (password -> Tab, recovery -> Esc).
     let mut login = App::demo();
     login.set_platform(crate::platform::Platform::Browser);
@@ -119,7 +119,7 @@ fn phone_round3_clipboard_guard_anchored_menu_and_paste_nits() {
     pal_paste.on_event(InputEvent::Paste("\n   \n  theme  \nignored".into()));
     assert_eq!(pal_paste.text_focus().unwrap().text(), "theme");
 
-    // Task 147 item 2: 6-line draft + long-press (right-click) near the bottom of the
+    // 6-line draft + long-press (right-click) near the bottom of the
     // timeline does NOT shrink the composer, so the timeline does not shift underneath
     // the menu's fixed anchor and the menu stays on its message.
     let mut app = App::demo();
@@ -171,7 +171,7 @@ fn phone_round3_clipboard_guard_anchored_menu_and_paste_nits() {
     let _ = render(&mut app, 41, 23);
     assert_eq!(app.hits.at(col, row), Some(HitId::Message(msg_idx)));
 
-    // Task 147 item 6: at 43 cols (timeline body width 38, matching 390px phone),
+    // At 43 cols (timeline body width 38, matching 390px phone),
     // "restarts," and "now." move with their word instead of starting a line with
     // orphaned punctuation.
     let mut wrap_app = App::demo();
@@ -220,7 +220,7 @@ fn phone_round4_dimmed_paste_placeholders_paste_queue_and_dynamic_popups() {
         app
     };
 
-    // Item 3: dimmed Paste on Timeline focus is drawn at the exact same x as enabled
+    // Dimmed Paste on Timeline focus is drawn at the exact same x as enabled
     // Paste, leaves the keys from ☰ to → unshifted, and tapping it is completely inert
     // (HitId::Overlay, no clipboard read, no toast).
     let mut comp = make_phone();
@@ -249,7 +249,7 @@ fn phone_round4_dimmed_paste_placeholders_paste_queue_and_dynamic_popups() {
     assert!(tl.take_os_requests().is_empty());
     assert!(tl.toast.is_none());
 
-    // Item 5 & Item 9: empty "" clipboard paste consumes pending target and toasts
+    // Empty "" clipboard paste consumes pending target and toasts
     // "No text in the clipboard"; double-tapping Paste on the same field allows both
     // reads to paste cleanly; tapping Paste on Password -> switching to Username ->
     // tapping Paste on Username cancels the first read and pastes the second.
@@ -311,7 +311,7 @@ fn phone_round4_dimmed_paste_placeholders_paste_queue_and_dynamic_popups() {
     assert!(login.toast.is_none());
     assert_eq!(login.text_focus().unwrap().text(), "alice");
 
-    // Item 6: phone placeholders at 36 & 41 cols (unfocused "Tap to write", with files
+    // Phone placeholders at 36 & 41 cols (unfocused "Tap to write", with files
     // "Add a caption", in thread "Reply in thread…") plus terminal truncation with `…`.
     for width in [36u16, 41] {
         let mut unfocused = make_phone();
@@ -353,7 +353,7 @@ fn phone_round4_dimmed_paste_placeholders_paste_queue_and_dynamic_popups() {
         "narrow terminal placeholder must truncate with ellipsis:\n{term_v}"
     );
 
-    // Item 10: Unlock encrypted history wraps its full explanation at 36 & 41 cols
+    // Unlock encrypted history wraps its full explanation at 36 & 41 cols
     // and lets the explanation give way first on short screens; the same holds for
     // Report, Join/Invite/Direct, Settings hint, and Login.
     for width in [36u16, 41] {
@@ -476,7 +476,7 @@ fn phone_round5_paste_request_ids_short_login_and_popup_nits() {
         }
     };
 
-    // Item 1a: Out-of-order completion (read 2 resolves before read 1).
+    // Out-of-order completion (read 2 resolves before read 1).
     let mut ooo = make_phone();
     let mut form = LoginForm::new(None);
     form.focus = 2; // Password
@@ -500,7 +500,7 @@ fn phone_round5_paste_request_ids_short_login_and_popup_nits() {
     );
     assert_eq!(ooo.text_focus().unwrap().text(), "alice");
 
-    // Item 1b: A never-resolving read (Username) followed by two more (Password -> Tab
+    // A never-resolving read (Username) followed by two more (Password -> Tab
     // back to Username -> Username): the password read must NOT match the stale Username
     // entry and leak into Username!
     let mut hung = make_phone();
@@ -533,7 +533,7 @@ fn phone_round5_paste_request_ids_short_login_and_popup_nits() {
     assert!(hung.toast.is_none());
     assert_eq!(hung.text_focus().unwrap().text(), "bob");
 
-    // Item 1c: Bounded at 4 pending (oldest evicted silently).
+    // Bounded at 4 pending (oldest evicted silently).
     let mut evict = make_phone();
     evict.modal = Some(Modal::Recovery(RecoveryForm::default()));
     let mut ids = Vec::new();
@@ -550,7 +550,7 @@ fn phone_round5_paste_request_ids_short_login_and_popup_nits() {
     assert!(evict.toast.is_none());
     assert_eq!(evict.text_focus().unwrap().text(), "EsTx 9999");
 
-    // Item 1d: Failure carries request id (removes only that id; unknown id is silent).
+    // Failure carries request id (removes only that id; unknown id is silent).
     let mut fail_app = make_phone();
     fail_app.modal = Some(Modal::Recovery(RecoveryForm::default()));
     fail_app.on_event(InputEvent::Shell(ShellCommand::Paste));
@@ -571,7 +571,7 @@ fn phone_round5_paste_request_ids_short_login_and_popup_nits() {
     assert!(fail_app.toast.is_none());
     assert_eq!(fail_app.text_focus().unwrap().text(), "EsTx 4242");
 
-    // Item 1e: Closing the asking modal (even if reopened) and logging out clear all
+    // Closing the asking modal (even if reopened) and logging out clear all
     // pending pastes so late results drop silently.
     let mut close_app = make_phone();
     close_app.modal = Some(Modal::Recovery(RecoveryForm::default()));
@@ -595,7 +595,7 @@ fn phone_round5_paste_request_ids_short_login_and_popup_nits() {
     assert!(logout_app.toast.is_none());
     assert!(logout_app.composer.is_empty());
 
-    // Item 2: Short-screen Login snapshots at 41x12 and 36x12 (no chat / sidebar focus,
+    // Short-screen Login snapshots at 41x12 and 36x12 (no chat / sidebar focus,
     // 3-row keybar + 1-row top margin -> inner height 4: focused Password, error, Log in,
     // and Username) and at 41x15 / 36x15 (inner height 7: all three fields visible).
     for width in [41u16, 36] {
@@ -631,7 +631,7 @@ fn phone_round5_paste_request_ids_short_login_and_popup_nits() {
         );
     }
 
-    // Item 2: Login at inner height 4 (41x12 & 36x12 with chat + message box visible
+    // Login at inner height 4 (41x12 & 36x12 with chat + message box visible
     // behind Login) keeps focused Password field, error row, and primary Log in button
     // (verified via HitId, not the title substring) visible.
     for width in [41u16, 36] {
@@ -688,7 +688,7 @@ fn phone_round5_paste_request_ids_short_login_and_popup_nits() {
         "{reauth_v}"
     );
 
-    // Round 6 Item 2: While busy on a short terminal (browser login), login_short skips
+    // While busy on a short terminal (browser login), login_short skips
     // the inert primary button so the browser login URL is not cut even at inner height 3
     // (and no inert button row appears at 100x8 either).
     for height in [8u16, 6] {
@@ -750,7 +750,7 @@ fn phone_round5_paste_request_ids_short_login_and_popup_nits() {
         );
     }
 
-    // Item 4 + Round 6 Item 3: roominfo one_field short branch at inner height 4 with
+    // Roominfo one_field short branch at inner height 4 with
     // >= 2 search results caps result rows so Start chat / Invite button and any error
     // stay visible, and scrolls the shown rows so the selected entry stays visible.
     for (stage, btn) in [(Stage::Direct, "Start chat"), (Stage::Invite, "Invite")] {

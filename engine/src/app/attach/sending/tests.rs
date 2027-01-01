@@ -101,7 +101,7 @@ fn files_that_are_not_on_screen_are_not_sent() {
     assert!(!app.attach.hidden);
 
     // No row at all: Enter and ShellCommand::Submit both stay enabled and show the
-    // same toast explaining why the attachments are not sent yet (L4).
+    // same toast explaining why the attachments are not sent yet.
     let shown = screen(&mut app, 80, 4);
     assert!(!shown.contains("a.txt"), "{shown}");
     assert!(app.attach.hidden);

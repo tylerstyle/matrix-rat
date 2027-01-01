@@ -18,7 +18,7 @@ fn phone_keybar_snapshots() {
     insta::assert_snapshot!("phone_keybar_narrow_36", render(&mut app, 36, 20));
 
     // Short chat viewport (landscape + keyboard + multi-line draft): key bar does not
-    // fit above the composer and falls back cleanly above the status line (M2).
+    // fit above the composer and falls back cleanly above the status line.
     app.composer.set_text("line 1\nline 2\nline 3\nline 4");
     insta::assert_snapshot!("phone_keybar_short_40x8", render(&mut app, 40, 8));
     app.composer.take();
@@ -34,7 +34,7 @@ fn phone_keybar_snapshots() {
     app.modal = None;
 
     // Narrow 36-col phone with popups whose buttons have long labels ("Start chat",
-    // "Open profile", "Create local"): the key bar keeps every key (L2).
+    // "Open profile", "Create local"): the key bar keeps every key.
     let start_chat = NewPopup::new(NewStage::Direct);
     app.modal = Some(Modal::New(Box::new(start_chat)));
     insta::assert_snapshot!("phone_keybar_long_start_chat_36", render(&mut app, 36, 20));
@@ -156,7 +156,7 @@ fn phone_keybar_hits_latch_submit_and_browser_paste() {
 
     // ☰ opens the command palette, keeps the key bar directly above "3 Message" with
     // "Run" (composer keeps its full box and bottom border at the exact same rows),
-    // dims & backdrops the composer and status line (M4), updates text_focus_rect,
+    // dims & backdrops the composer and status line, updates text_focus_rect,
     // and Esc on the key bar closes it.
     let _ = render(&mut app, 40, 20);
     let composer_before_popup = app.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
@@ -230,7 +230,7 @@ fn phone_keybar_hits_latch_submit_and_browser_paste() {
     assert!(app.text_focus_rect().is_some());
 
     // Tapping the status line ("F3 rat-dark") closes the palette via Backdrop and
-    // never cycles the theme underneath (M4).
+    // never cycles the theme underneath.
     let theme_before = app.theme.name.clone();
     click_at(&mut app, 35, 19);
     assert!(
@@ -253,7 +253,7 @@ fn phone_keybar_hits_latch_submit_and_browser_paste() {
     assert_eq!(app.theme.name, theme_before);
     app.modal = None;
 
-    // Tapping a disabled Send block does not consume a one-shot Ctrl/Alt latch (N3).
+    // Tapping a disabled Send block does not consume a one-shot Ctrl/Alt latch.
     let _ = render(&mut app, 40, 20);
     let ctrl_r = app.hits.rect_of(HitId::KeyBar(BarKey::Ctrl)).unwrap();
     let send_r = app.hits.rect_of(HitId::ComposerSend).unwrap();
@@ -306,7 +306,7 @@ fn phone_keybar_hits_latch_submit_and_browser_paste() {
         app.composer.take();
     }
 
-    // Releasing a splitter drag over a key-bar cell must not be swallowed (L5).
+    // Releasing a splitter drag over a key-bar cell must not be swallowed.
     let _ = render(&mut app, 100, 24);
     let split_r = app.hits.rect_of(HitId::Splitter).unwrap();
     let kb_r = app.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
@@ -341,7 +341,7 @@ fn phone_keybar_hits_latch_submit_and_browser_paste() {
     );
 
     // Composer menu Paste is offered only on coarse-pointer browsers (phones), never on
-    // desktop browsers even when mr.keybar=always (L3).
+    // desktop browsers even when mr.keybar=always.
     let _ = render(&mut app, 40, 20);
     let c = app.hits.rect_of(HitId::ComposerText).unwrap();
     app.on_event(InputEvent::Mouse(MouseEvent {
