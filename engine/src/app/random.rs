@@ -685,7 +685,7 @@ impl<'a> Run<'a> {
         let bound = if self.at_home() {
             self.app.bound_key(key)
         } else {
-            self.app.keymap.lookup_from_find_bar(code, mods)
+            self.app.find_bar_way_out(code, mods)
         };
         let palette = bound == Some(Action::OpenPalette)
             && !self.app.completion_open()
