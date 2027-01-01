@@ -4,6 +4,7 @@
 
 use super::grid::GridBackend;
 use super::{Failed, OPEN_ROOM_KEY, Shell, Work, run_from};
+use crate::drafts_left::DraftsLeft;
 use crate::field::{self, GestureFocus};
 use crate::keybar::{self, KeyBarMode};
 use crate::notify::{self, DeliveryState};
@@ -39,7 +40,10 @@ impl Shell {
     /// its session), the grid in `#term` and the listeners, and starts the beat and the
     /// first frame.
     pub(crate) fn start(demo: bool) -> Result<Rc<Self>, Failed> {
-        let storage: Box<dyn Storage> = match LocalStore::of_page() {
+        let local = LocalStore::of_page();
+        // (The demo is in the same browser as the app, and has nothing to do with its drafts.)
+        let drafts_left = local.clone().filter(|_| !demo).map(DraftsLeft::new);
+        let storage: Box<dyn Storage> = match local {
             Some(local) => Box::new(BrowserStorage::new(local)),
             None => {
                 dom::log_kind("no storage in this browser: nothing is kept after the page");
@@ -101,6 +105,12 @@ impl Shell {
             // configuration and the saved messages are not stored).
             app.add_demo_space();
         } else {
+            // What the page before this one left of its drafts, for the login that is to come. (With
+            // that it goes from there, also if it cannot be read.)
+            let left = drafts_left.as_ref().and_then(DraftsLeft::found);
+            if left.is_some_and(|left| !app.keep_what_a_page_left(&left)) {
+                dom::log_kind("the drafts that a page left could not be read");
+            }
             app.set_config_stored(true);
             if let Some(room_id) = dom::session_get(OPEN_ROOM_KEY) {
                 app.set_reopen_room(room_id);
@@ -231,6 +241,7 @@ impl Shell {
             demo,
             closed: Cell::new(false),
             draft_refused: Rc::default(),
+            drafts_left,
             by_itself: Cell::new(true),
             storage_kept: Cell::new(false),
             worker,

@@ -40,6 +40,11 @@ pub enum Key {
     RecentEmoji,
 }
 
+/// Where a page of the browser leaves the drafts that its store had not confirmed as it went
+/// (`app/drafts/reload.rs`). No [`Key`]: the page sees to it itself. It has the login's storage, and
+/// gives way to what that needs.
+pub const DRAFTS_LEFT_KEY: &str = "mr.pending_drafts";
+
 /// Hand-written: a theme's name is the user's own choice.
 impl std::fmt::Debug for Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

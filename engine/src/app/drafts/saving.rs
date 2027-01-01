@@ -89,14 +89,17 @@ impl App {
         }
     }
 
-    /// Whether the store holds all that is written and not sent, as far as known: the open
-    /// conversation's draft as it was last handed to it, and none that it refused, or that is
-    /// kept here until there is a worker again, whatever conversation or account it is of. Never
-    /// while the composer has something that is no draft (`draft_text` leaves it out): an
+    /// Whether the store has said that it holds all that is written and not sent: the open
+    /// conversation's draft as it is now, and none that it refused or has not answered yet, or
+    /// that is kept here until there is a worker again, whatever conversation or account it is of.
+    /// Never while the composer has something that is no draft (`draft_text` leaves it out): an
     /// edit, an `/upload`, or a command above a saved draft that is kept aside. The browser
     /// asks before it loads the page again by itself.
     pub fn drafts_stored(&self) -> bool {
-        if !self.drafts.unsaved.is_empty() || self.offline_drafts.total_dirty() > 0 {
+        if !self.drafts.unsaved.is_empty()
+            || self.offline_drafts.total_dirty() > 0
+            || self.offline_drafts.waits_for_an_answer()
+        {
             return false;
         }
         let written = self.composer.text();
@@ -188,6 +191,7 @@ impl App {
             text,
             below_stored: !self.drafts.told.contains(&scope),
         };
+        self.note_unstored(&scope, &draft);
         let owner = self.user_id.as_deref();
         self.offline_drafts.record(owner, scope, draft);
     }
@@ -206,6 +210,16 @@ impl App {
         self.hand_to_store(scope, text);
     }
 
+    /// The store does not hold `draft` of `scope` yet: what is kept for the next start has it
+    /// until then. The terminal app keeps only drafts of its file so, and writes the others as it
+    /// closes. A page of the browser has no time for that, so there it is every one
+    /// (`reload.rs`).
+    fn note_unstored(&mut self, scope: &Scope, draft: &OfflineDraft) {
+        let owner = self.user_id.as_deref();
+        let every = self.platform.is_browser();
+        self.offline_drafts.note_in_file(owner, scope, draft, every);
+    }
+
     /// Has the live worker store `text`, the draft of `scope`.
     pub(super) fn hand_to_store(&mut self, scope: Scope, text: String) {
         let owner = self.user_id.as_deref();
@@ -214,11 +228,12 @@ impl App {
             text: text.clone(),
             below_stored: !self.drafts.told.contains(&scope),
         };
+        self.note_unstored(&scope, &draft);
         let command = MatrixCmd::SaveDraft {
             room_id: scope.0.clone(),
-            tell: self.offline_drafts.note_in_file(owner, &scope, &draft),
             text: draft.text,
             below_stored: draft.below_stored,
+            save: self.offline_drafts.next_save(&scope),
         };
         let command = match &scope.1 {
             Some(root) => MatrixCmd::InThread {
@@ -238,12 +253,18 @@ impl App {
 
     /// The store refused the draft of a conversation: what it holds is not known any
     /// more, and the draft is written again after a pause (`retry_unsaved_drafts`). The
-    /// text is where it was all along. The user is told, now and then.
-    pub(in crate::app) fn on_draft_not_saved(&mut self, room_id: String, thread: Option<String>) {
-        if self.logged_out {
+    /// text is where it was all along. The user is told, now and then. (If a later one is on
+    /// its way, the answer to that counts.)
+    pub(in crate::app) fn on_draft_not_saved(
+        &mut self,
+        room_id: String,
+        thread: Option<String>,
+        save: u64,
+    ) {
+        let scope = (room_id, thread);
+        if !self.offline_drafts.was_last_save(&scope, save) || self.logged_out {
             return;
         }
-        let scope = (room_id, thread);
         self.drafts.stored.remove(&scope);
         *self.drafts.refusals.entry(scope.clone()).or_default() += 1;
         self.drafts.unsaved.insert(scope, Instant::now());
@@ -260,13 +281,22 @@ impl App {
         }
     }
 
-    /// The store holds a draft it was asked to tell of: one of the drafts file, which is not
-    /// needed for it any more.
-    pub(in crate::app) fn on_draft_saved(&mut self, room_id: String, thread: Option<String>) {
+    /// The store holds a draft as it was last handed over: what is kept for the next start is
+    /// not needed for it any more.
+    pub(in crate::app) fn on_draft_saved(
+        &mut self,
+        room_id: String,
+        thread: Option<String>,
+        save: u64,
+    ) {
+        let scope = (room_id, thread);
+        if !self.offline_drafts.was_last_save(&scope, save) {
+            return;
+        }
         // (The file may be that of another account, which was logged in before.)
         let file_of = self.offline_drafts.applied_file_owner.as_deref();
         if self.user_id.is_none() || self.user_id.as_deref() == file_of {
-            self.offline_drafts.no_wait_for(&(room_id, thread));
+            self.offline_drafts.no_wait_for(&scope);
         }
     }
 
@@ -363,6 +393,7 @@ impl App {
         // send from there is queued (`waiting_draft` knows the room no more).
         self.drafts.unsaved.retain(|(room, _), _| room != room_id);
         self.drafts.refusals.retain(|(room, _), _| room != room_id);
+        self.offline_drafts.no_answer_from(room_id);
         if let Some(user_id) = self.user_id.clone() {
             if self.offline_drafts.is_file_applied_for(&user_id) {
                 let waits = &self.offline_drafts.file_waits;
@@ -402,6 +433,19 @@ impl App {
             room_id: room_id.to_owned(),
             threads,
         });
+    }
+}
+
+#[cfg(test)]
+impl App {
+    /// A draft of the conversation is handed over: the number that an answer to it has.
+    pub(in crate::app) fn hand_over_for_test(
+        &mut self,
+        room_id: &str,
+        thread: Option<&str>,
+    ) -> u64 {
+        let scope = (room_id.to_owned(), thread.map(str::to_owned));
+        self.offline_drafts.next_save(&scope)
     }
 }
 

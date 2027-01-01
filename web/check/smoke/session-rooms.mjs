@@ -11,6 +11,7 @@ import { isSyncedScreen, logInOn, logOut, startAgain } from "./driver/login.mjs"
 import { ask, createRoom, joinRoom, leaveForGood, newestEvents, sendMessage, upload } from "./driver/server.mjs";
 import { leaveAndLogOut, logInAtServer } from "./driver/accounts.mjs";
 import { openRoomOn } from "./driver/chat.mjs";
+import { draftsLeft } from "./drafts-left.mjs";
 
 // A room in a live session. This comes after the reload, the start offline and the new login, so
 // that "Live Room Check" never stands above Test Lounge while the page is offline. 65 messages are
@@ -225,6 +226,8 @@ export async function sessionRooms(page) {
       gRestored.columns === gBefore.columns && gRestored.rows === gBefore.rows && fits(gRestored) && keptRestored,
       `${sizeNote(gBefore)} -> ${sizeNote(gSmall)} -> ${sizeNote(gRestored)}, kept=${keptSmall}/${keptRestored}`);
     await page.screenshot("9b-live-room.png");
+
+    await draftsLeft(page, "Live Room Check");
 
     // Draft flushed immediately on visibilitychange(hidden) (before the idle save) and survives reload.
     const openChatRoom = () => openRoomOn(page, "Live Room Check");

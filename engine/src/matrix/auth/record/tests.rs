@@ -2,6 +2,7 @@ use matrix_sdk::AuthSession;
 
 use super::super::kv::MemoryKv;
 use super::databases::stores_kept;
+use super::logged_out::note_logged_out;
 use super::login_screen::{LAST_HOMESERVER, last_homeserver, remember_homeserver};
 use super::set_aside::{NotSetAside, PREVIOUS_MOST, previous_keys, set_aside};
 use super::{
@@ -11,6 +12,7 @@ use super::{
 };
 use crate::matrix::auth::kv::{Kv, Refused, Unreadable};
 use crate::matrix::auth::{ReauthKind, format};
+use crate::storage::DRAFTS_LEFT_KEY;
 
 pub(super) const STORE: &str = "mr-00112233445566778899aabb";
 pub(super) const OTHER: &str = "mr-ffeeddccbbaa998877665544";
@@ -354,6 +356,47 @@ fn a_new_login_keeps_its_record_and_passphrase_together_or_neither() {
     let empty = NoRecord::default();
     assert!(write_new(&empty, &oauth_record(), "new-passphrase").is_err());
     assert_eq!(empty.get(PASSPHRASE), None);
+}
+
+/// What a page left of its drafts is in the same storage as the login. A login that finds no room
+/// for its record because of that goes first.
+#[test]
+fn a_login_is_kept_before_the_drafts_that_a_page_left() {
+    let kv = MemoryKv::default();
+    oauth_record().write(&kv).unwrap();
+    let record = kv.get(RECORD).map_or(0, |text| text.len());
+    kv.remove(RECORD);
+    kv.hold_at_most(record + 100);
+    kv.set(DRAFTS_LEFT_KEY, &"x".repeat(100)).unwrap();
+    write_new(&kv, &oauth_record(), "new-passphrase").unwrap();
+    assert!(matches!(read(&kv), Saved::Record(_)));
+    assert_eq!(kv.get(PASSPHRASE).as_deref(), Some("new-passphrase"));
+    assert_eq!(kv.get(DRAFTS_LEFT_KEY), None);
+
+    // With room for both they stay.
+    kv.set(DRAFTS_LEFT_KEY, "x").unwrap();
+    oauth_record().write(&kv).unwrap();
+    assert!(kv.get(DRAFTS_LEFT_KEY).is_some());
+
+    // A session that is set aside for a new login is a part of that.
+    kv.hold_at_most(3 * record);
+    let room = 3 * record - kv.get(RECORD).unwrap().len() - "new-passphrase".len();
+    kv.set(DRAFTS_LEFT_KEY, &"x".repeat(room)).unwrap();
+    assert!(set_aside(&kv, None).is_ok_and(|place| place.is_some()));
+    assert_eq!(kv.get(DRAFTS_LEFT_KEY), None);
+}
+
+/// What the next login asks again, or the next start makes anew, is worth no draft.
+#[test]
+fn nothing_but_a_login_takes_the_room_of_the_drafts_that_a_page_left() {
+    let kv = MemoryKv::default();
+    kv.hold_at_most(100);
+    kv.set(DRAFTS_LEFT_KEY, &"x".repeat(100)).unwrap();
+    remember_homeserver(&kv, "matrix.example.org");
+    mark_format(&kv);
+    note_logged_out(&kv, &[]);
+    assert_eq!(kv.set("mr.oauth.clients", "{}"), Err(Refused));
+    assert_eq!(kv.get(DRAFTS_LEFT_KEY).map(|left| left.len()), Some(100));
 }
 
 #[test]

@@ -5,15 +5,13 @@ use std::collections::HashSet;
 
 use super::{End, Fate, World, listing, saved, words_of};
 use crate::app::drafts::{PendingDraftsLoad, Scope};
-use crate::matrix::MatrixEvent;
 
 impl World {
     /// Where the app says that all is stored, a start from nothing but the store and the file
-    /// has every word that was neither sent nor deleted. (Unless the store has refused one,
-    /// and the app has not heard of that yet.)
+    /// has every word that was neither sent nor deleted: also while an answer of the store is on
+    /// its way, that it has refused one.
     pub(super) fn stored_is_stored(&self) {
-        let refused = |event: &MatrixEvent| matches!(event, MatrixEvent::DraftNotSaved { .. });
-        if !self.app.drafts_stored() || self.events.iter().any(refused) {
+        if !self.app.drafts_stored() {
             return;
         }
         let mut places: Vec<&str> = self.store.values().map(String::as_str).collect();

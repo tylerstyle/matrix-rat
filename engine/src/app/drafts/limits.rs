@@ -16,13 +16,12 @@ use std::io;
 use std::path::Path;
 
 use super::accounts::owner_of;
-use super::{App, PendingDraft, PendingDraftsFile};
+use super::file::MAX_DRAFTS;
+use super::{App, PendingDraftsFile};
 use crate::storage::{self, Readers};
 
 /// The most bytes that are read of `pending-drafts.json`, and written.
 pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
-/// The most drafts that it holds: as many as come back from the store of an ended session.
-pub(super) const MAX_DRAFTS: usize = 500;
 
 /// What the names of the two files beside it end with.
 const LEFT_OUT: &str = "left-out";
@@ -56,7 +55,7 @@ pub(super) fn to_write(path: &Path, file: &PendingDraftsFile) -> serde_json::Res
 /// Puts the drafts of `file` that are too much for `path` into the file beside it. Gives back the
 /// others.
 pub(super) fn leave_out(path: &Path, file: &PendingDraftsFile) -> io::Result<PendingDraftsFile> {
-    let (fits, left_out) = split(file)?;
+    let (fits, left_out) = file.split(MAX_BYTES, |_| false)?;
     let bytes = serde_json::to_vec(&left_out)?;
     let name = beside(path, LEFT_OUT)?;
     // (As the app closes the file may be written twice, with the same drafts left out.)
@@ -66,37 +65,6 @@ pub(super) fn leave_out(path: &Path, file: &PendingDraftsFile) -> io::Result<Pen
         storage::write_whole(&free, &bytes, Readers::Owner)?;
     }
     Ok(fits)
-}
-
-/// The drafts that fit, the shortest first, and those that do not. Both in the order they had.
-fn split(file: &PendingDraftsFile) -> serde_json::Result<(PendingDraftsFile, PendingDraftsFile)> {
-    let part = |drafts: Vec<PendingDraft>| PendingDraftsFile {
-        version: file.version,
-        owner: file.owner.clone(),
-        drafts,
-    };
-    let mut by_length = Vec::new();
-    for (at, draft) in file.drafts.iter().enumerate() {
-        by_length.push((serde_json::to_vec(draft)?.len(), at));
-    }
-    by_length.sort_unstable();
-    let without = serde_json::to_vec(&part(Vec::new()))?.len();
-    let mut free = MAX_BYTES.saturating_sub(without);
-    let mut fits = vec![false; file.drafts.len()];
-    for (length, at) in by_length.into_iter().take(MAX_DRAFTS) {
-        // (Each with the comma after it.)
-        let Some(left) = free.checked_sub(length + 1) else {
-            break;
-        };
-        free = left;
-        fits[at] = true;
-    }
-    let of = |which: bool| {
-        let drafts = file.drafts.iter().zip(&fits);
-        let drafts = drafts.filter(|(_, fits)| **fits == which);
-        part(drafts.map(|(draft, _)| draft.clone()).collect())
-    };
-    Ok((of(true), of(false)))
 }
 
 /// The name of a file beside `path`.

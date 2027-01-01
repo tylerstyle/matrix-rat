@@ -586,8 +586,7 @@ pub struct App {
     #[cfg(not(target_family = "wasm"))]
     pending_drafts_load_user: Option<String>,
     /// Set on explicit logout so the terminal shell removes `pending-drafts.json` and any
-    /// set-aside or half-written siblings immediately.
-    #[cfg(not(target_family = "wasm"))]
+    /// set-aside or half-written siblings immediately, and the browser's what a page left.
     pending_drafts_remove_requested: bool,
     /// The "new" line of the open room, and rooms marked as unread by hand.
     unread: unread::Unread,

@@ -4,6 +4,8 @@
 //! tab only). Behind a small trait, so that what is read and
 //! written there is tested natively over a map.
 
+use crate::storage::DRAFTS_LEFT_KEY;
+
 /// The browser refused to keep a value (storage full or turned off).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Refused;
@@ -26,6 +28,15 @@ pub(crate) trait Kv {
         self.read(name).ok().flatten()
     }
     fn set(&self, name: &str, value: &str) -> Result<(), Refused>;
+    /// Keeps a part of a login: its record, its passphrase, or those of a session set aside. Where
+    /// there is no room for it, the drafts that a page left ([`DRAFTS_LEFT_KEY`]) give way: without
+    /// the login nobody could have them. All else that is kept here is not worth a draft.
+    fn set_of_login(&self, name: &str, value: &str) -> Result<(), Refused> {
+        self.set(name, value).or_else(|Refused| {
+            self.remove(DRAFTS_LEFT_KEY);
+            self.set(name, value)
+        })
+    }
     /// Best effort: a value that cannot be removed cannot be read either.
     fn remove(&self, name: &str);
 }
@@ -37,6 +48,8 @@ pub(crate) struct MemoryKv {
     kept: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
     /// Names whose reading fails, as a failing browser's would.
     unreadable: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    /// How many bytes of values there is room for, if that is not all there are.
+    room: std::cell::Cell<Option<usize>>,
 }
 
 #[cfg(test)]
@@ -44,6 +57,11 @@ impl MemoryKv {
     /// Reading `name` fails from now on.
     pub(crate) fn fail_reading(&self, name: &str) {
         self.unreadable.borrow_mut().insert(name.to_owned());
+    }
+
+    /// There is room for so many bytes of values.
+    pub(crate) fn hold_at_most(&self, bytes: usize) {
+        self.room.set(Some(bytes));
     }
 
     /// What is kept under `name`, even where reading it fails.
@@ -62,9 +80,14 @@ impl Kv for MemoryKv {
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), Refused> {
-        self.kept
-            .borrow_mut()
-            .insert(name.to_owned(), value.to_owned());
+        let mut kept = self.kept.borrow_mut();
+        let others = kept.iter().filter(|(other, _)| *other != name);
+        let others: usize = others.map(|(_, value)| value.len()).sum();
+        let room = self.room.get();
+        if room.is_some_and(|room| others + value.len() > room) {
+            return Err(Refused);
+        }
+        kept.insert(name.to_owned(), value.to_owned());
         Ok(())
     }
 

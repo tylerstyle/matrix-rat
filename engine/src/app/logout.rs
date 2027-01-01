@@ -172,8 +172,8 @@ impl App {
         #[cfg(not(target_family = "wasm"))]
         {
             self.pending_drafts_load_user = None;
-            self.pending_drafts_remove_requested = true;
         }
+        self.pending_drafts_remove_requested = true;
         self.remove_all_notes();
         self.pending_pastes.clear();
         // This device's subscription goes with the account (the worker removes its

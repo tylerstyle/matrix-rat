@@ -449,9 +449,10 @@ pub enum MatrixCmd {
         /// The UI has not been told yet what is stored there, so the user has not seen
         /// it: it stays, and `text` goes below it.
         below_stored: bool,
-        /// Say [`MatrixEvent::DraftSaved`] once it is stored: until then `text` is kept
-        /// elsewhere too.
-        tell: bool,
+        /// Its number among all of them, which the answer names
+        /// ([`MatrixEvent::DraftSaved`], [`MatrixEvent::DraftNotSaved`]): until then the
+        /// last one of a conversation may be nowhere but in the app.
+        save: u64,
     },
     /// The server has ended the session of `user_id` ([`MatrixEvent::NeedLogin`],
     /// [`MatrixEvent::NeedReauth`]): the last the app has of the drafts it knows, for the

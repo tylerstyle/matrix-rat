@@ -28,9 +28,11 @@ mod start;
 mod window;
 
 use crate::bar_hold::BarHold;
+use crate::drafts_left::DraftsLeft;
 use crate::field::{self, GestureFocus};
 use crate::keybar::{KeyBarMode, ModifierLatch};
 use crate::notify::{DeliveryState, NoticeClick};
+use crate::storage::LocalStore;
 use crate::{
     audio_dom, avatars_dom, backdrop_dom, bitmaps, dom, emoji_dom, field_dom, files_dom, jumbo_dom,
     listen, notify_dom, page, pictures_dom, pointer, push_dom, service_worker, video_dom,
@@ -158,8 +160,8 @@ pub(crate) enum Work {
     /// An animated picture `<img>` fired `error`: drop its `Blob` and mark unplayable.
     AnimLoadFailed(u64),
     /// Flush the active room or thread draft immediately (`visibilitychange(hidden)`,
-    /// `pagehide`). The browser relies on IndexedDB via the live worker and keeps no
-    /// separate `pending-drafts.json` / `localStorage` offline-drafts file on worker stop.
+    /// `pagehide`): it goes to the store, by the worker. What that has not confirmed as the page
+    /// goes is left beside it (`Shell::leave_drafts`); a page that stops leaves nothing.
     FlushDraft,
     /// The page's audio element said something of the sound it plays: `App::on_audio`.
     Audio(PlayerUpdate),
@@ -392,6 +394,8 @@ pub(crate) struct Shell {
     closed: Cell<bool>,
     /// The store refused a draft after the page had stopped, when the app hears of nothing.
     draft_refused: Rc<Cell<bool>>,
+    /// The drafts that the store had not confirmed as a page went. `None` in the demo.
+    drafts_left: Option<DraftsLeft<LocalStore>>,
     /// What the loader was last told: the page may load again by itself.
     by_itself: Cell<bool>,
     /// The browser was asked to keep the page's storage (once, at the first login).
@@ -862,6 +866,7 @@ impl Shell {
                 self.theme_rev.set(Some(rev));
                 app.page_colors()
             });
+            self.keep_what_still_waits(&mut app);
             let scheme_colors = (theme_update.is_none() && self.scheme_changed.replace(false))
                 .then(|| app.page_colors());
             let next_text_size = app.text_size();

@@ -88,7 +88,7 @@ async fn keep(app: &mut App, id: &str, root: Option<&str>, text: &str) -> Result
         room_id: id.to_owned(),
         text: text.to_owned(),
         below_stored: false,
-        tell: true,
+        save: 1,
     };
     app.worker.send(match root {
         None => save,

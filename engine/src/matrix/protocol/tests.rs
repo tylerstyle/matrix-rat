@@ -156,11 +156,13 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
     let event = MatrixEvent::DraftNotSaved {
         room_id: "!room:example.org".into(),
         thread: Some("$root:example.org".into()),
+        save: 1,
     };
     assert_eq!(format!("{event:?}"), "DraftNotSaved(in a thread)");
     let saved = MatrixEvent::DraftSaved {
         room_id: "!room:example.org".into(),
         thread: None,
+        save: 1,
     };
     assert_eq!(format!("{saved:?}"), "DraftSaved");
     assert_eq!(
@@ -170,6 +172,7 @@ fn commands_and_events_print_no_ids_and_no_error_text() {
     let saved = MatrixEvent::DraftSaved {
         room_id: "!room:example.org".into(),
         thread: Some("$root:example.org".into()),
+        save: 1,
     };
     assert_eq!(format!("{saved:?}"), "DraftSaved(in a thread)");
     assert_eq!(

@@ -363,9 +363,11 @@ fn a_refused_draft_written_again_while_the_worker_is_down_is_kept_for_quit() {
     let (mut app, _commands) = logged_in_to_a_and_b();
     app.composer.set_text(DRAFT);
     app.show_room(1);
+    let save = app.hand_over_for_test("!a:x", None);
     app.on_matrix(MatrixEvent::DraftNotSaved {
         room_id: "!a:x".to_owned(),
         thread: None,
+        save,
     });
     app.on_worker_crashed(false);
     app.save_idle_draft(std::time::Duration::ZERO);

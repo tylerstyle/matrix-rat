@@ -226,17 +226,21 @@ back; if there are more, or one is far too long for a message, matrix-rat tells 
 there. It does this for sessions that end while version 1.9.5 or a later one runs. A draft that an older version
 left in a thread is found once you have opened that thread.
 
-Drafts are kept in the encrypted store. **There is one exception:** if the terminal app ends while it cannot
-reach that store, because the connection had stopped or the disk was full, it writes
-them to `pending-drafts.json` in the profile's data folder. That is **plain text**, readable by your user
-only. The next start with the same account puts the drafts back and removes the file. The file holds one
+Drafts are kept in the encrypted store. **There are two exceptions.** In the browser, what you typed right
+before you closed or reloaded the page may wait outside of it, as plain text in the browser's storage, until the
+next start has put it in. That is 500 drafts and 1 MiB at most, and the one you were writing goes before all others.
+
+And if the terminal app ends while it cannot reach that store, because the connection had stopped or the disk was
+full, it writes them to `pending-drafts.json` in the profile's data folder. That is **plain text**, readable by your
+user only. The next start with the same account puts the drafts back and removes the file. The file holds one
 account. If another one has to write it, the drafts of the first are kept beside it until that account is back.
 
 It also holds no more than 500 drafts and 16 MiB. The longest ones beyond that are not put back: they are in
 `pending-drafts.json.kept` beside it, and matrix-rat tells you so at the next start. Copy out what you need and
 delete that file.
 
-**Log out** deletes all of these files, also those of another account that was in this profile before.
+**Log out** deletes all of these files, also those of another account that was in this profile before, and what
+waits in the browser's storage.
 
 If the screen changes by itself while you type, because your session ended, say, the rest of what you type
 goes nowhere until you pause for two seconds or click. That way it does not end up in the wrong place.

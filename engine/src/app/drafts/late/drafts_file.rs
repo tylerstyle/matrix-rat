@@ -652,9 +652,11 @@ fn a_change_of_the_drafts_file_that_was_due_does_not_undo_what_a_quit_wrote() {
         // Bob's worker has stored a draft of his for the same room: Alice's file still waits.
         run.app.take_pending_drafts_left();
         let waits = run.app.offline_drafts.file_waits.len();
+        let save = run.app.hand_over_for_test("!a:x", None);
         run.app.on_matrix(MatrixEvent::DraftSaved {
             room_id: "!a:x".to_owned(),
             thread: None,
+            save,
         });
         assert_eq!(waits, usize::from(refused));
         assert_eq!(run.app.offline_drafts.file_waits.len(), waits, "{refused}");
@@ -666,12 +668,39 @@ fn a_change_of_the_drafts_file_that_was_due_does_not_undo_what_a_quit_wrote() {
         assert_eq!(file.drafts.len(), 1);
         assert!(file.drafts[0].text.ends_with("bob's"));
         // (The worker of before says its last.)
+        let save = run.app.hand_over_for_test("!a:x", None);
         run.app.on_matrix(MatrixEvent::DraftSaved {
             room_id: "!a:x".to_owned(),
             thread: None,
+            save,
         });
         assert!(run.app.take_pending_drafts_left().is_none(), "{refused}");
     }
+}
+
+/// The session ends for good while the store is taking what was in the drafts file. What its worker
+/// says of that afterwards speaks of a store that is gone: the file keeps the draft until the store
+/// of the next login has it.
+#[test]
+fn what_a_store_that_is_gone_has_taken_does_not_take_it_out_of_the_drafts_file() {
+    let mut run = Run::new(false);
+    run.read_file(KEPT, false);
+    run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+    run.work();
+    assert_eq!(run.held(), KEPT, "it was on its way");
+    let file = run.app.take_pending_drafts_left();
+    let file = file.expect("its draft goes below what the next store has");
+    let kept: Vec<_> = file.drafts.iter().map(|it| it.text.as_str()).collect();
+    assert_eq!(kept, [KEPT]);
+
+    run.app.modal = None;
+    run.store.held.clear();
+    run.store.first.clear();
+    run.log_in();
+    run.work();
+    assert_eq!((run.composer(), run.held()), (KEPT, KEPT));
+    let left = run.app.take_pending_drafts_left();
+    assert!(left.is_some_and(|file| file.drafts.is_empty()));
 }
 
 /// Nothing is written down for a thread whose room is not listed, or that has no draft.

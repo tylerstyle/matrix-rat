@@ -286,6 +286,25 @@ fn draft_scope(asked: &Asked) -> (String, Option<String>) {
     (asked.room(), thread)
 }
 
+/// The draft that was handed over last, as it is answered: its room, its thread and its number.
+fn last_draft(asked: &Asked) -> (String, Option<String>, u64) {
+    let of_a_draft = |command: &MatrixCmd| match command {
+        MatrixCmd::SaveDraft { room_id, save, .. } => Some((room_id.clone(), *save)),
+        _ => None,
+    };
+    let last = asked
+        .commands
+        .iter()
+        .rev()
+        .find_map(|command| match command {
+            MatrixCmd::InThread { root, command } => {
+                of_a_draft(command).map(|(room, save)| (room, Some(root.clone()), save))
+            }
+            command => of_a_draft(command).map(|(room, save)| (room, None, save)),
+        });
+    last.unwrap_or_else(|| (asked.room(), None, 1))
+}
+
 samples! {
     /// What the worker says.
     EVENTS, kind_of, MatrixEvent:
@@ -706,12 +725,12 @@ samples! {
         }]
     };
     DraftNotSaved => |asked| {
-        let (room_id, thread) = draft_scope(asked);
-        vec![MatrixEvent::DraftNotSaved { room_id, thread }]
+        let (room_id, thread, save) = last_draft(asked);
+        vec![MatrixEvent::DraftNotSaved { room_id, thread, save }]
     };
     DraftSaved => |asked| {
-        let (room_id, thread) = draft_scope(asked);
-        vec![MatrixEvent::DraftSaved { room_id, thread }]
+        let (room_id, thread, save) = last_draft(asked);
+        vec![MatrixEvent::DraftSaved { room_id, thread, save }]
     };
     IgnoredUsers => |_| vec![MatrixEvent::IgnoredUsers(vec![text("@mallory:example.org")])];
     IgnoreResult => |_| vec![MatrixEvent::IgnoreResult {

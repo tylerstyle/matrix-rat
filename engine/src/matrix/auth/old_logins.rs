@@ -123,7 +123,7 @@ impl Aside {
         }
         let text = serde_json::to_string(&fields).map_err(|_| Refused)?;
         let (record, _) = record::previous_keys(self.n);
-        kv.set(&record, &text)?;
+        kv.set_of_login(&record, &text)?;
         self.text = text;
         Ok(())
     }

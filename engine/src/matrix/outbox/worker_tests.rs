@@ -561,7 +561,7 @@ async fn a_message_that_was_queued_right_before_the_app_was_killed_is_no_draft_t
         room_id: HERE.to_owned(),
         text: "hello".to_owned(),
         below_stored: false,
-        tell: false,
+        save: 1,
     });
     write(&handle, HERE, "hello");
     wait_for(&mut events, "its place in the queue", |event| {

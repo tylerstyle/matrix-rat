@@ -443,7 +443,7 @@ impl Record {
 
     pub(crate) fn write(&self, kv: &dyn Kv) -> Result<(), Refused> {
         let text = serde_json::to_string(self).map_err(|_| Refused)?;
-        kv.set(RECORD, &text)
+        kv.set_of_login(RECORD, &text)
     }
 }
 
@@ -457,11 +457,11 @@ pub(crate) fn write_new(kv: &dyn Kv, record: &Record, passphrase: &str) -> Resul
         .read(PASSPHRASE)
         .map_err(|Unreadable| Refused)?
         .map(zeroize::Zeroizing::new);
-    kv.set(PASSPHRASE, passphrase)?;
+    kv.set_of_login(PASSPHRASE, passphrase)?;
     if let Err(refused) = record.write(kv) {
         match old {
             Some(old) => {
-                let _ = kv.set(PASSPHRASE, &old);
+                let _ = kv.set_of_login(PASSPHRASE, &old);
             }
             None => kv.remove(PASSPHRASE),
         }

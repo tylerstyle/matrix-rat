@@ -18,6 +18,7 @@ import { extname, join, resolve, sep } from "node:path";
 import { copyFile, readFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
+import { FOUND, HOLD, LEFT, NOTE } from "./held-store.mjs";
 
 // --- What is asked for ---
 
@@ -2771,6 +2772,27 @@ parts.drafts = async () => {
       .replace(/[│─\s]+/g, " ")
       .trim(),
   );
+
+  // The store is busy as the page goes, and has not taken the draft by then: the page leaves it for
+  // the next one, where it is found before the login. (That the draft is there says too little:
+  // Firefox may still do what a page has asked of the store once that page is gone.)
+  await tab.page.addInitScript(NOTE);
+  await tab.type(" and the last words");
+  await tab.wait(boxHas("and the last words"), 5000);
+  const held = await tab.page.evaluate(`${HOLD}(1500)`);
+  await again();
+  const last = await tab.wait(boxHas("a draft with a first line", "and more and the last words"), 30000);
+  const wasLeft = await tab.page.evaluate(FOUND);
+  ok(
+    "what was typed while the store was busy, too, which the page has left for the next one",
+    held && wasLeft && last,
+    `held=${held}, left=${wasLeft}, there=${!!last}`,
+  );
+  const emptied = await until(
+    () => tab.page.evaluate((left) => localStorage.getItem(left) === null, LEFT),
+    15000,
+  );
+  ok("and nothing is left beside the store once that has it", emptied);
 
   // Typed as soon as the box can take a key, again and again: the draft may come after it.
   let late = 0;

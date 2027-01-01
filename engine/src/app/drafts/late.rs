@@ -10,6 +10,7 @@ mod coming;
 mod commands;
 mod drafts_file;
 mod interrupted;
+mod left_by_a_page;
 mod unseen;
 mod waited;
 
@@ -111,6 +112,13 @@ impl Run {
 
     /// A start with `store`.
     fn on(store: Store, scope: Scope) -> Self {
+        let mut run = Self::not_logged_in(store, scope);
+        run.log_in();
+        run
+    }
+
+    /// The same, before the worker has said who is logged in.
+    fn not_logged_in(store: Store, scope: Scope) -> Self {
         let (handle, commands) = MatrixHandle::for_test();
         let app = App::new_in_scheme(
             &crate::config::Config::default(),
@@ -128,7 +136,6 @@ impl Run {
             scope,
         };
         run.app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
-        run.log_in();
         run
     }
 
@@ -168,19 +175,23 @@ impl Run {
                     room_id,
                     text,
                     below_stored,
-                    tell,
+                    save,
                 } => {
                     if self.store.full || !["!a:x", "!b:x"].contains(&room_id.as_str()) {
-                        self.app
-                            .on_matrix(MatrixEvent::DraftNotSaved { room_id, thread });
+                        self.app.on_matrix(MatrixEvent::DraftNotSaved {
+                            room_id,
+                            thread,
+                            save,
+                        });
                         continue;
                     }
                     let scope = (room_id.clone(), thread.clone());
                     self.store.save(scope, text, below_stored);
-                    if tell {
-                        self.app
-                            .on_matrix(MatrixEvent::DraftSaved { room_id, thread });
-                    }
+                    self.app.on_matrix(MatrixEvent::DraftSaved {
+                        room_id,
+                        thread,
+                        save,
+                    });
                 }
                 MatrixCmd::Send { send, message, .. } => {
                     let Outgoing::Text {

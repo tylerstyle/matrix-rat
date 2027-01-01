@@ -8,7 +8,8 @@
 //! then nothing outlasts the page.
 //!
 //! The keys: `mr.config`, `mr.theme.<name>`, `mr.notes`, `mr.saved`; what is set aside
-//! goes to `mr.aside.<key>.<label>`. The `mr.` prefix is not the test build's `mrw.`, so
+//! goes to `mr.aside.<key>.<label>`. (The drafts that a page leaves, `mr.pending_drafts`, are in
+//! `drafts_left.rs`; the login's are the engine's.) The `mr.` prefix is not the test build's `mrw.`, so
 //! the two never read each other's keys on the same origin. One profile per browser
 //! profile: there is no `--profile` in the browser.
 
@@ -229,6 +230,7 @@ impl KeyValue for MemoryStore {
 
 /// The page's `localStorage`, only our own names (`mr.`) listed.
 #[cfg(target_family = "wasm")]
+#[derive(Clone)]
 pub struct LocalStore(web_sys::Storage);
 
 #[cfg(target_family = "wasm")]

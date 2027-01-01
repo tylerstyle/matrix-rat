@@ -27,7 +27,8 @@
 //!
 //! The terminal app writes what is still not stored as it closes into `pending-drafts.json`:
 //! `closing.rs` decides what, `file.rs` writes and reads it (with `limits.rs` and `accounts.rs`),
-//! and `from_file.rs` puts it back at the next start. The worker's side of all this is in
+//! and `from_file.rs` puts it back at the next start. A page of the browser leaves the same in the
+//! browser's storage, by the same functions: `reload.rs`. The worker's side of all this is in
 //! `matrix/drafts.rs`; how the files work together is tested in `late.rs` and `orders.rs`.
 
 #[cfg(not(target_family = "wasm"))]
@@ -42,6 +43,7 @@ mod last;
 mod limits;
 mod new_chat;
 mod offline;
+mod reload;
 mod saving;
 mod sends;
 mod stored;
@@ -70,9 +72,11 @@ use crate::time::Instant;
 #[cfg(not(target_family = "wasm"))]
 pub use accounts::bring_back as bring_back_pending_drafts;
 pub(super) use aside::starts_with_slash;
+#[cfg(test)]
+pub use file::PendingDraft;
 #[cfg(not(target_family = "wasm"))]
 pub use file::{
-    PendingDraft, PendingDraftsFile, PendingDraftsLoad, empty_pending_drafts_in_place,
+    PendingDraftsFile, PendingDraftsLoad, empty_pending_drafts_in_place,
     load_pending_drafts_for_user, write_pending_drafts,
 };
 #[cfg(not(target_family = "wasm"))]

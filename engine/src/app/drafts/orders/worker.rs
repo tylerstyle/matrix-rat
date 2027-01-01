@@ -76,8 +76,8 @@ impl World {
                 room_id,
                 text,
                 below_stored,
-                tell,
-            } => self.save((room_id, thread), text, below_stored, tell),
+                save,
+            } => self.save((room_id, thread), text, below_stored, save),
             MatrixCmd::Send { send, .. } => {
                 if self.dice.one_in(4) {
                     self.events.push_back(MatrixEvent::TextNotSent {
@@ -115,8 +115,11 @@ impl World {
         }
     }
 
-    fn save(&mut self, scope: Scope, text: String, below: bool, tell: bool) {
+    fn save(&mut self, scope: Scope, text: String, below: bool, save: u64) {
         let (room_id, thread) = scope.clone();
+        // (Where the file has none of it the answer is heard at once: each number is the order it
+        // was.)
+        let waits = self.app.offline_drafts.file_waits.contains_key(&scope);
         let known = self.known.contains(&room_id.as_str());
         if known {
             let held = self.store.get(&scope).cloned().unwrap_or_default();
@@ -151,11 +154,21 @@ impl World {
             }
         }
         if !known || self.full {
-            self.events
-                .push_back(MatrixEvent::DraftNotSaved { room_id, thread });
-        } else if tell {
-            self.events
-                .push_back(MatrixEvent::DraftSaved { room_id, thread });
+            self.events.push_back(MatrixEvent::DraftNotSaved {
+                room_id,
+                thread,
+                save,
+            });
+        } else {
+            let saved = MatrixEvent::DraftSaved {
+                room_id,
+                thread,
+                save,
+            };
+            match waits {
+                true => self.events.push_back(saved),
+                false => self.app.on_matrix(saved),
+            }
         }
     }
 

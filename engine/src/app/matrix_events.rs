@@ -329,7 +329,10 @@ impl App {
                 self.session_started = Some(Instant::now());
                 self.unread.session_begins();
                 self.discover_push();
-                self.flush_offline_drafts();
+                // (Before the rooms and the drafts of the store, which may come right after.)
+                if !self.take_in_what_a_page_left() {
+                    self.flush_offline_drafts();
+                }
                 self.reopen_begun_chat();
                 if restarted {
                     self.resume_after_restart();
@@ -707,10 +710,16 @@ impl App {
                 thread,
                 text,
             } => self.draft_told((room_id, thread), text),
-            MatrixEvent::DraftSaved { room_id, thread } => self.on_draft_saved(room_id, thread),
-            MatrixEvent::DraftNotSaved { room_id, thread } => {
-                self.on_draft_not_saved(room_id, thread);
-            }
+            MatrixEvent::DraftSaved {
+                room_id,
+                thread,
+                save,
+            } => self.on_draft_saved(room_id, thread, save),
+            MatrixEvent::DraftNotSaved {
+                room_id,
+                thread,
+                save,
+            } => self.on_draft_not_saved(room_id, thread, save),
             MatrixEvent::Manage(event) => self.on_manage(event),
             MatrixEvent::SearchResults {
                 generation,

@@ -5,7 +5,9 @@
 use super::{LOAD_AGAIN_KEY, OPEN_ROOM_KEY, Shell, Work};
 use crate::field::GestureFocus;
 use crate::{dom, files_dom, notify_dom, page};
-use matrix_rat_engine::engine::{MatrixEvent, ReloadLoses, UpdateBanner, set_browser_write_fenced};
+use matrix_rat_engine::engine::{
+    App, MatrixEvent, ReloadLoses, UpdateBanner, is_browser_write_fenced, set_browser_write_fenced,
+};
 use std::rc::Rc;
 
 impl Shell {
@@ -30,6 +32,36 @@ impl Shell {
         }
     }
 
+    /// Whether this page still has the login, or has let go of it: to another tab, or as the
+    /// browser froze the page. What is kept beside the login is another page's then.
+    fn has_the_login(&self) -> bool {
+        !self.stopped() && !is_browser_write_fenced()
+    }
+
+    /// After each piece of work: what a page left of its drafts goes as the store takes them, and
+    /// with a logout.
+    pub(super) fn keep_what_still_waits(&self, app: &mut App) {
+        let has_the_login = self.has_the_login();
+        // (The app says each of these once: a page that gets the login back asks then.)
+        let Some(drafts_left) = self.drafts_left.as_ref().filter(|_| has_the_login) else {
+            return;
+        };
+        if app.take_pending_drafts_remove_request() {
+            drafts_left.forget(has_the_login);
+        } else if let Some(left) = app.take_what_still_waits() {
+            drafts_left.still_waits(has_the_login, &left);
+        }
+    }
+
+    /// The page goes, and with it the drafts that the store has not confirmed: the next one finds
+    /// them.
+    pub(crate) fn leave_drafts(&self) {
+        if let Some(drafts_left) = &self.drafts_left {
+            let left = App::drafts_of_a_page_that_goes;
+            drafts_left.page_goes(self.has_the_login(), &self.app, left);
+        }
+    }
+
     /// The session ends at `event`, and the page goes on, mostly with the login form. What the
     /// page holds of a chat goes ([`Self::let_go_of_session`]); what stands here is what a page
     /// that stops does otherwise ([`Self::stop_inner`]), or not at all.
@@ -38,6 +70,9 @@ impl Shell {
         if nobody_logged_in {
             // Also where no room was open since the page was loaded.
             dom::session_remove(OPEN_ROOM_KEY);
+            if let Some(drafts_left) = &self.drafts_left {
+                drafts_left.forget(self.has_the_login());
+            }
         }
         if matches!(event, MatrixEvent::LoggedOut) {
             // Not where a login is needed: every start without one says that, and these
@@ -152,6 +187,9 @@ impl Shell {
             demo: _,
             closed: _,
             draft_refused: _,
+            // In the browser's storage, where it goes with a logout (`on_session_ended`), and not
+            // with a page that stops.
+            drafts_left: _,
             by_itself: _,
             storage_kept: _,
             worker: _,

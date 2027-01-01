@@ -30,6 +30,7 @@ SLASHES = (".rs", ".js", ".mjs", ".cjs", ".css")
 HASHES = (".sh", ".py", ".nix", ".toml", ".yml", ".yaml")
 PAGES = (".html",)
 NOT_OURS = {".git", ".claude", ".agents", "target", "result", "vendor", "node_modules", "__pycache__"}
+NOT_OURS |= {"work", "artifacts", "coverage"}  # what the runs of fuzz/ leave there
 # Strings come first, so that "https://…" in one begins no comment.
 RUST = re.compile(
     r"(?<!\w)b?r(?P<h>#*)\".*?\"(?P=h)|b?\"(?:\\.|[^\"\\])*\"|'(?:\\[^\n']+|[^\n'\\])'"
@@ -153,7 +154,7 @@ def ours(names: list[str]) -> list[str]:
     return [
         name
         for name in names
-        if name.endswith(kinds) and "/vendor/" not in name and (ROOT / name).is_file()
+        if name.endswith(kinds) and "/vendor/" not in f"/{name}" and (ROOT / name).is_file()
     ]
 
 

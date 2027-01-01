@@ -108,12 +108,9 @@ pub(super) const NEVER_FILLED: &[(&str, &[&str])] = &[
          drafts, which its own login finds again. A logout takes it, and each login reads the \
          file anew",
         &[
-            "offline_drafts.applied_file_owner",
-            "offline_drafts.file_changed",
             "offline_drafts.file_is_last",
             "offline_drafts.file_is_written",
             "offline_drafts.file_locked",
-            "offline_drafts.file_waits",
             "offline_drafts.unmerged_file",
         ],
     ),

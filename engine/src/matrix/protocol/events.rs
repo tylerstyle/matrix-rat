@@ -466,16 +466,18 @@ pub enum MatrixEvent {
         thread: Option<String>,
         text: String,
     },
-    /// A [`MatrixCmd::SaveDraft`] for the room, or for the thread starting at `thread`,
-    /// could not be stored: the UI keeps the text and tries again.
+    /// The [`MatrixCmd::SaveDraft`] with the number `save` for the room, or for the thread
+    /// starting at `thread`, could not be stored: the UI keeps the text and tries again.
     DraftNotSaved {
         room_id: String,
         thread: Option<String>,
+        save: u64,
     },
-    /// A [`MatrixCmd::SaveDraft`] that asked for it (`tell`) is stored, on the disk.
+    /// That one is stored, on the disk.
     DraftSaved {
         room_id: String,
         thread: Option<String>,
+        save: u64,
     },
     /// Current sorted list of ignored Matrix user IDs from `m.ignored_user_list`.
     IgnoredUsers(Vec<String>),
@@ -989,7 +991,9 @@ impl MatrixEvent {
                     Some(format!("{} bytes", text.len())),
                 ],
             ),
-            Self::DraftNotSaved { room_id, thread } => (
+            Self::DraftNotSaved {
+                room_id, thread, ..
+            } => (
                 "DraftNotSaved",
                 vec![
                     id(room_id),
@@ -999,7 +1003,9 @@ impl MatrixEvent {
                     },
                 ],
             ),
-            Self::DraftSaved { room_id, thread } => (
+            Self::DraftSaved {
+                room_id, thread, ..
+            } => (
                 "DraftSaved",
                 vec![
                     id(room_id),

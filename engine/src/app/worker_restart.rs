@@ -230,8 +230,8 @@ impl App {
     }
 
     /// Returns `true` once after explicit logout so the terminal shell removes
-    /// `pending-drafts.json` and any set-aside or half-written siblings.
-    #[cfg(not(target_family = "wasm"))]
+    /// `pending-drafts.json` and any set-aside or half-written siblings, and the browser's what
+    /// a page left ([`Self::drafts_of_a_page_that_goes`]).
     pub fn take_pending_drafts_remove_request(&mut self) -> bool {
         std::mem::take(&mut self.pending_drafts_remove_requested)
     }
