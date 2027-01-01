@@ -24,7 +24,7 @@ mod focus;
 mod presentation;
 mod routing;
 
-use matrix_rat_engine::engine::{EnterHint, TextKind};
+use matrix_rat_engine::engine::{EnterHint, TextFocus, TextKind};
 use sha2::{Digest, Sha256};
 
 pub use caret::{
@@ -39,8 +39,8 @@ pub use element::{
     is_slash_command_draft, mount_transition,
 };
 pub use focus::{
-    FieldFocusPlan, GestureFocus, field_focus_plan, should_blur_after_gesture,
-    should_focus_after_gesture,
+    FieldFocusPlan, GestureFocus, field_focus_plan, field_left, field_synced,
+    should_blur_after_gesture, should_focus_after_gesture,
 };
 pub use presentation::{
     FieldMode, FieldPresentation, PointerModality, STORAGE_KEY, overlay_field_scale,
@@ -59,6 +59,17 @@ pub struct FieldTarget {
     pub label: &'static str,
     pub focused: bool,
     pub auto_focus: bool,
+}
+
+impl From<&TextFocus> for FieldTarget {
+    fn from(focus: &TextFocus) -> Self {
+        Self {
+            kind: focus.kind(),
+            label: focus.label(),
+            focused: focus.focused(),
+            auto_focus: focus.auto_focus(),
+        }
+    }
 }
 
 /// Non-secret snapshot of the last synchronized native text field state, used to skip

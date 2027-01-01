@@ -7,6 +7,32 @@ use super::{
 use crate::field::tests::{ALT, CTRL, NONE, SHIFT, down};
 use crate::keybar::{BarKey, LatchState, ModifierLatch};
 use crate::keys::KeyDown;
+use crate::viewport::{KeyboardSample, KeyboardTracker, VisualViewportMetrics};
+
+/// The composer's field on a 390x844 phone is told a size of the page, as the shell does it: the
+/// page's tracker judges the phone's keyboard, and the real one is asked about with its answer.
+fn sized(
+    page: &mut KeyboardTracker,
+    hw: &mut HardwareKeyboard,
+    (width, height): (f64, f64),
+    scale: f64,
+) {
+    page.update(KeyboardSample {
+        layout_h: height,
+        metrics: VisualViewportMetrics {
+            width,
+            height,
+            offset_top: 0.0,
+            offset_left: 0.0,
+            scale,
+        },
+        text_focused: true,
+        screen: Some((390.0, 844.0)),
+        scroll_y: 0.0,
+        at_ms: 0.0,
+    });
+    hw.follow(page.state());
+}
 
 #[test]
 fn route_field_key_splits_native_editing_from_engine_actions() {
@@ -476,8 +502,9 @@ fn coarse_pointer_gboard_enter_inserts_newline_until_hardware_keyboard_seen() {
     // When the soft keyboard is visibly open (`visualViewport` shrunk),
     // even a raw digit sent via Android `sendKeyChar` in the composer keeps
     // `hardware = seen && !soft_open == false`, so Enter STILL inserts a new line.
-    hw.observe_viewport(390.0, 844.0, 1.0);
-    hw.observe_viewport(390.0, 446.0, 1.0);
+    let mut page = KeyboardTracker::default();
+    sized(&mut page, &mut hw, (390.0, 844.0), 1.0);
+    sized(&mut page, &mut hw, (390.0, 446.0), 1.0);
     assert_eq!(
         route_field_key(
             &raw_digit, &mut latch, composer, false, true, false, &mut hw
@@ -500,7 +527,7 @@ fn coarse_pointer_gboard_enter_inserts_newline_until_hardware_keyboard_seen() {
 
     // Once the soft keyboard closes (viewport returns to full height), a real
     // printable letter in the composer activates hardware Enter -> sends.
-    hw.observe_viewport(390.0, 844.0, 1.0);
+    sized(&mut page, &mut hw, (390.0, 844.0), 1.0);
     let hw_letter = KeyDown {
         key_code: 65,
         ..down("a", "KeyA")
@@ -527,7 +554,7 @@ fn coarse_pointer_gboard_enter_inserts_newline_until_hardware_keyboard_seen() {
 
     // Soft keyboard re-opening (visualViewport shrinks by >= 120 px after being
     // full height) resets the hardware-keyboard flag so Return inserts a newline again.
-    hw.observe_viewport(390.0, 446.0, 1.0);
+    sized(&mut page, &mut hw, (390.0, 446.0), 1.0);
     assert!(!hw.seen(), "soft-keyboard shrink resets hardware keyboard");
     assert!(!hw.is_active());
     assert_eq!(
@@ -545,15 +572,15 @@ fn coarse_pointer_gboard_enter_inserts_newline_until_hardware_keyboard_seen() {
 
     // Pinch-zoom (scale != 1.0) and orientation change (width changes) do not
     // spuriously reset a freshly observed hardware keyboard.
-    hw.observe_viewport(390.0, 844.0, 1.0);
+    sized(&mut page, &mut hw, (390.0, 844.0), 1.0);
     hw.observe_field_keydown(&hw_letter);
     assert!(hw.is_active());
-    hw.observe_viewport(390.0, 300.0, 1.5);
+    sized(&mut page, &mut hw, (390.0, 300.0), 1.5);
     assert!(hw.is_active(), "pinch-zoom must not reset active");
-    hw.observe_viewport(844.0, 390.0, 1.0);
+    sized(&mut page, &mut hw, (844.0, 390.0), 1.0);
     assert!(hw.is_active(), "orientation change must not reset active");
     // Staying shrunk at the new orientation does not re-trigger, only a new shrink.
-    hw.observe_viewport(844.0, 220.0, 1.0);
+    sized(&mut page, &mut hw, (844.0, 220.0), 1.0);
     assert!(
         !hw.is_active(),
         "new soft-keyboard shrink in landscape resets hardware keyboard"

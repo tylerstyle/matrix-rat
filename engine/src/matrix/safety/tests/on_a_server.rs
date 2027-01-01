@@ -11,7 +11,8 @@ use matrix_sdk::ruma::events::GlobalAccountDataEventType;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 use serde_json::json;
 
-use crate::matrix::{ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, spawn};
+use crate::matrix::testing::{Listen, News};
+use crate::matrix::{ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, RoomSummary, spawn};
 use crate::paths::Paths;
 
 async fn login_worker(
@@ -59,72 +60,101 @@ async fn login_worker(
     (root, handle, events, user_id)
 }
 
-async fn wait_for_ignored(events: &mut crate::matrix::MatrixEventRx, target: &str, present: bool) {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            match events.recv().await.expect("worker stopped") {
-                MatrixEvent::IgnoredUsers(list) if list.iter().any(|u| u == target) == present => {
-                    return;
-                }
-                MatrixEvent::Error(err) => panic!("{err}"),
-                _ => {}
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for IgnoredUsers sync");
+/// What `pick` takes from the first piece of news that it takes something from, within `limit`
+/// seconds. `what`: what the test waits for, for a wait that fails.
+async fn heard<T>(
+    events: &mut impl Listen,
+    limit: u64,
+    what: &str,
+    mut pick: impl FnMut(&MatrixEvent) -> Option<T>,
+) -> T {
+    let wait = events.hear(|event| match event {
+        MatrixEvent::Error(err) => panic!("{err}"),
+        other => pick(other),
+    });
+    tokio::time::timeout(Duration::from_secs(limit), wait)
+        .await
+        .unwrap_or_else(|_| panic!("timed out {what}"))
 }
 
-async fn wait_for_room_joined(events: &mut crate::matrix::MatrixEventRx, room_id: &str) {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            match events.recv().await.expect("worker stopped") {
-                MatrixEvent::Rooms(rooms)
-                    if rooms.iter().any(|r| r.id == room_id && !r.is_pending()) =>
-                {
-                    return;
-                }
-                MatrixEvent::Error(err) => panic!("{err}"),
-                _ => {}
-            }
-        }
+async fn wait_for_ignored(events: &mut impl Listen, target: &str, present: bool) {
+    heard(events, 60, "waiting for IgnoredUsers sync", |event| {
+        let MatrixEvent::IgnoredUsers(list) = event else {
+            return None;
+        };
+        (list.iter().any(|u| u == target) == present).then_some(())
+    })
+    .await;
+}
+
+/// Waits for a room list that has the room `room_id` as `ready` wants it.
+async fn wait_for_room(
+    events: &mut impl Listen,
+    limit: u64,
+    what: &str,
+    room_id: &str,
+    ready: impl Fn(&RoomSummary) -> bool,
+) {
+    heard(events, limit, what, |event| {
+        let MatrixEvent::Rooms(rooms) = event else {
+            return None;
+        };
+        let room = rooms.iter().find(|r| r.id == room_id)?;
+        ready(room).then_some(())
+    })
+    .await;
+}
+
+async fn wait_for_room_joined(events: &mut impl Listen, room_id: &str) {
+    let what = "waiting for room in Rooms list";
+    wait_for_room(events, 60, what, room_id, |r| !r.is_pending()).await;
+}
+
+/// The room that was made for `request`.
+async fn wait_for_new_room(
+    events: &mut impl Listen,
+    limit: u64,
+    what: &str,
+    request: u64,
+) -> String {
+    heard(events, limit, what, |event| match event {
+        MatrixEvent::Manage(ManageEvent::Opened {
+            request: of,
+            result,
+        }) if *of == request => Some(result.clone().expect("create room")),
+        _ => None,
     })
     .await
-    .expect("timed out waiting for room in Rooms list");
 }
 
 async fn wait_for_timeline_contains(
-    events: &mut crate::matrix::MatrixEventRx,
+    events: &mut impl Listen,
     room_id: &str,
     needle: &str,
     present: bool,
 ) -> Option<String> {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            match events.recv().await.expect("worker stopped") {
-                MatrixEvent::Timeline {
-                    room_id: rid,
-                    messages,
-                    ..
-                } if rid == room_id => {
-                    let found = messages
-                        .iter()
-                        .find(|m| m.body.contains(needle))
-                        .map(|m| match &m.item {
-                            Some(crate::model::ItemRef::Event(id)) => id.clone(),
-                            _ => String::new(),
-                        });
-                    if found.is_some() == present {
-                        return found;
-                    }
-                }
-                MatrixEvent::Error(err) => panic!("{err}"),
-                _ => {}
-            }
+    heard(events, 60, "waiting for timeline snapshot state", |event| {
+        let MatrixEvent::Timeline {
+            room_id: rid,
+            messages,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        if rid != room_id {
+            return None;
         }
+        let found = messages
+            .iter()
+            .find(|m| m.body.contains(needle))
+            .map(|m| match &m.item {
+                Some(crate::model::ItemRef::Event(id)) => id.clone(),
+                _ => String::new(),
+            });
+        (found.is_some() == present).then_some(found)
     })
     .await
-    .expect("timed out waiting for timeline snapshot state")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -176,29 +206,16 @@ async fn ignore_syncs_across_clients_hides_and_restores_timeline_search_and_repo
         .duration_since(crate::time::UNIX_EPOCH)
         .unwrap()
         .as_millis();
-    h1.send(MatrixCmd::Manage(ManageCmd::Create {
+    let create = MatrixCmd::Manage(ManageCmd::Create {
         request: 42,
         name: format!("Safety Test {tag}"),
         topic: None,
         encrypted: false,
         alias: Some(format!("safety-test-{tag}")),
-    }));
-    let room_id = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            match ev1.recv().await.expect("worker stopped") {
-                MatrixEvent::Manage(ManageEvent::Opened {
-                    request: 42,
-                    result,
-                }) => break result.expect("create room"),
-                MatrixEvent::Error(err) => panic!("{err}"),
-                _ => {}
-            }
-        }
-    })
-    .await
-    .expect("timed out creating room");
-
-    wait_for_room_joined(&mut ev1, &room_id).await;
+    });
+    let mut news = News::of(&h1, &mut ev1, create);
+    let room_id = wait_for_new_room(&mut news, 60, "creating room", 42).await;
+    wait_for_room_joined(&mut news, &room_id).await;
     wait_for_room_joined(&mut ev2, &room_id).await;
 
     h1.send(MatrixCmd::Manage(ManageCmd::Invite {
@@ -233,28 +250,16 @@ async fn ignore_syncs_across_clients_hides_and_restores_timeline_search_and_repo
     // Second room never opened on h1: set up before ignoring bob so the invite/join
     // succeeds on homeservers with MSC4406 ignore rules; used later for `/context`
     // OpenEvent rejection, SuppressedNotice, and MarkRoomsRead.
-    h1.send(MatrixCmd::Manage(ManageCmd::Create {
+    let create = MatrixCmd::Manage(ManageCmd::Create {
         request: 43,
         name: format!("Safety Unread {tag}"),
         topic: None,
         encrypted: false,
         alias: None,
-    }));
-    let room2_id = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            match ev1.recv().await.expect("worker stopped") {
-                MatrixEvent::Manage(ManageEvent::Opened {
-                    request: 43,
-                    result,
-                }) => break result.expect("create room2"),
-                MatrixEvent::Error(err) => panic!("{err}"),
-                _ => {}
-            }
-        }
-    })
-    .await
-    .expect("timed out creating room2");
-    wait_for_room_joined(&mut ev1, &room2_id).await;
+    });
+    let mut news = News::of(&h1, &mut ev1, create);
+    let room2_id = wait_for_new_room(&mut news, 30, "creating room2", 43).await;
+    wait_for_room_joined(&mut news, &room2_id).await;
     h1.send(MatrixCmd::Manage(ManageCmd::Invite {
         request: 1,
         room_id: room2_id.clone(),
@@ -316,6 +321,8 @@ async fn ignore_syncs_across_clients_hides_and_restores_timeline_search_and_repo
     });
 
     let msg_text = format!("safety ping {}", std::process::id());
+    let previewed = |r: &RoomSummary| r.preview.as_deref().is_some_and(|p| p.contains(&msg_text));
+    let mut news2 = News::from_now(&mut ev2);
     bob_room
         .send(RoomMessageEventContent::text_plain(&msg_text))
         .await
@@ -324,7 +331,9 @@ async fn ignore_syncs_across_clients_hides_and_restores_timeline_search_and_repo
     let event_id = wait_for_timeline_contains(&mut ev1, &room_id, &msg_text, true)
         .await
         .expect("expected bob event id");
-    wait_for_timeline_contains(&mut ev2, &room_id, &msg_text, true).await;
+    wait_for_timeline_contains(&mut news2, &room_id, &msg_text, true).await;
+    // (A preview without bob's message says something only after one that has it.)
+    wait_for_room(&mut news2, 30, "waiting for the preview", &room_id, previewed).await;
 
     // Report bob's message to the homeserver.
     h1.send(MatrixCmd::ReportContent {
@@ -347,32 +356,18 @@ async fn ignore_syncs_across_clients_hides_and_restores_timeline_search_and_repo
 
     // Ignoring bob on client 1 syncs to client 2, hides bob's message on both
     // timelines, hides bob from room previews, and omits bob from user search.
-    h1.send(MatrixCmd::IgnoreUser {
+    let ignore = MatrixCmd::IgnoreUser {
         request: 1,
         user_id: bob_id.clone(),
-    });
-    wait_for_ignored(&mut ev1, &bob_id, true).await;
-    wait_for_ignored(&mut ev2, &bob_id, true).await;
-    wait_for_timeline_contains(&mut ev1, &room_id, &msg_text, false).await;
-    wait_for_timeline_contains(&mut ev2, &room_id, &msg_text, false).await;
-
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            match ev2.recv().await.expect("worker stopped") {
-                MatrixEvent::Rooms(rooms)
-                    if rooms.iter().find(|r| r.id == room_id).is_some_and(|r| {
-                        !r.preview.as_deref().is_some_and(|p| p.contains(&msg_text))
-                    }) =>
-                {
-                    break;
-                }
-                MatrixEvent::Error(err) => panic!("{err}"),
-                _ => {}
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for preview suppression");
+    };
+    let mut news2 = News::from_now(&mut ev2);
+    let mut news1 = News::of(&h1, &mut ev1, ignore);
+    wait_for_ignored(&mut news1, &bob_id, true).await;
+    wait_for_ignored(&mut news2, &bob_id, true).await;
+    wait_for_timeline_contains(&mut news1, &room_id, &msg_text, false).await;
+    wait_for_timeline_contains(&mut news2, &room_id, &msg_text, false).await;
+    let what = "waiting for preview suppression";
+    wait_for_room(&mut news2, 30, what, &room_id, |r| !previewed(r)).await;
 
     h1.send(MatrixCmd::SearchUsers {
         generation: 2,
@@ -534,13 +529,15 @@ async fn ignore_syncs_across_clients_hides_and_restores_timeline_search_and_repo
     .await;
 
     // Unignoring bob syncs and restores bob's message in the live timeline.
-    h1.send(MatrixCmd::UnignoreUser {
+    let unignore = MatrixCmd::UnignoreUser {
         request: 1,
         user_id: bob_id.clone(),
-    });
-    wait_for_ignored(&mut ev1, &bob_id, false).await;
-    wait_for_ignored(&mut ev2, &bob_id, false).await;
-    wait_for_timeline_contains(&mut ev1, &room_id, &msg_text, true).await;
+    };
+    let mut news2 = News::from_now(&mut ev2);
+    let mut news1 = News::of(&h1, &mut ev1, unignore);
+    wait_for_ignored(&mut news1, &bob_id, false).await;
+    wait_for_ignored(&mut news2, &bob_id, false).await;
+    wait_for_timeline_contains(&mut news1, &room_id, &msg_text, true).await;
 
     // Clean up test room and workers so alice's account remains clean.
     let _ = bob_room.leave().await;

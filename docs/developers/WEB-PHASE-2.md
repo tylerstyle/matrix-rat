@@ -186,6 +186,16 @@ never in the page.
 - The focus is given inside the user's gesture, or the phone's keyboard does not open. The caret is
   written only into a control that has the focus and keeps it: iOS gives the focus to a control whose
   selection is set inside a tap, which wakes a bar for a keyboard that is not there.
+- After a tap on anything but a text, the keyboard is there while the user writes, which the app says
+  (`engine/src/app/text_field/writing.rs`): `Edit` and `Reply` open it, the cross of a file leaves it as
+  it is, a room or a message closes it. That the composer has the keys says too little: it has them in
+  every opened room. The key bar's keys and the keyboard's own `Go` go by the same, and a window over
+  the composer leaves the keyboard as it was before. The app hears of the field's `blur` at once: the
+  next tap may come before the next beat.
+- At a real keyboard nothing covers the chat, and the composer keeps the focus that it has: dead keys
+  and input methods work only there. What tells of one is a key while the phone's own keyboard is closed
+  (`HardwareKeyboard::in_use` in `web/src/field/routing.rs`), until that opens again. The focus alone
+  tells nothing: Android's Back closes the keyboard and leaves it.
 - With the messages in focus the field shows the draft but is not focused, so a letter typed on a
   phone never reaches the messages' one-key actions.
 
@@ -194,6 +204,19 @@ a `resize` of the window. So the page is pinned to it, and each change makes rat
 While the page is zoomed by pinching, the pin is dropped and the page keeps its full size. iOS sometimes
 closes the keyboard without a last event; so the pin is also checked on every beat (250 ms), and 150 and
 400 ms after the field loses the focus.
+
+**Whether the phone's keyboard is open** is judged in one place, from the same sizes
+(`KeyboardTracker` in `web/src/viewport.rs`). No browser says it, and an iPhone's keyboard sends its
+letters as a real one does. So Enter in the message box goes by it too: a new line while the phone's
+keyboard is open, also while the phone is turned.
+
+An iPhone that was turned with its keyboard open says too little from then on: only the strip that lies
+beside a real keyboard is taken off the height, and the rest of the keyboard covers the page, until the
+page is loaded anew (seen with iOS 27.4, in the app on the home screen). `web/src/viewport/after_turn.rs`
+knows that from the moment of the turn. While a text field has the focus and anything is missing of the
+height, the keyboard counts as open, and the page gets the height that the keyboard left when it was last
+told right. Where that was never seen, the page keeps the height it is told and its lower edge lies
+behind the keyboard. A key that only a real keyboard has (an arrow, Escape, Ctrl or Cmd) ends it.
 
 **The scroll position is fitted again on every change of height,** in both apps: the selected message
 stays in view, or the newest one at the bottom when it was followed.

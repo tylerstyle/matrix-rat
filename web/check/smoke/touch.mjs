@@ -5,6 +5,7 @@
 import { ok, pageUrl, sleep } from "./driver/run.mjs";
 import { demoUrl, fits, GRID, Page, sizeNote } from "./driver/page.mjs";
 import { heldByFinger, heldByMouse, heldUnderAPicture } from "./held-bar-keys.mjs";
+import { keyboardAfterTaps } from "./keyboard-stays.mjs";
 import { nearTheTextField } from "./near-touches.mjs";
 
 // --- Touch: tap selects, long press opens context menu, swipe scrolls, page fixed ----
@@ -239,6 +240,7 @@ export async function touch() {
     `line ${stood} -> ${stands}, opened=${openedHeld}`);
   await onABorder();
   await nearTheTextField();
+  await keyboardAfterTaps();
 }
 
 // A finger exactly on the border between two rows. On a phone, whose screen is finer than the page's

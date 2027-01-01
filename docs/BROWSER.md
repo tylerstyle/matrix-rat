@@ -91,7 +91,9 @@ browser's maker. You can turn that off in the browser.
 
 ## On a phone
 
-You type with your phone's own keyboard. The square **➤** beside the message box sends.
+You type with your phone's own keyboard. The square **➤** beside the message box sends. The keyboard opens when you tap the box, and when
+you begin something to write there, such as **Edit** or **Reply**. It closes when you tap a message or a room. An opened room waits for a tap
+into the box: you will mostly want to read first.
 
 **The key bar** above the message box has the keys a phone lacks:
 

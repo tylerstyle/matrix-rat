@@ -131,12 +131,14 @@ write the rule a second time next to your code.
 | What is not sent yet, before a logout or before a room is left | `app/queued.rs`. It adds what the app has itself to what the worker counts (`Queued` in `matrix/waited.rs`); what goes over from one to the other, and the files on their way there: `app/queued/on_their_way.rs`. |
 | When the list of rooms is made, and when every room is looked at for it | `RoomsDue` in `matrix/room_list/due.rs`. What ends for one room (a check, a name) goes on from a queue: a look at all rooms for each of them is rooms times rooms. A room waits in such a queue once (`RoomQueue` in `matrix/room_queue.rs`), however often something is said of it. |
 | What quitting the terminal app would lose | `app/quitting.rs`. One question names all of it. A new kind of thing that goes with the app is a field of its `Lost`, and where one comes in, `something_came` ends the question that did not name it. |
+| Whether the phone's keyboard is open | `KeyboardTracker` in `web/src/viewport.rs`, one for the page. What an iPhone does not say after it was turned is in `web/src/viewport/after_turn.rs`. The margins at the lower edge go by it, and what Enter does in the message box (`HardwareKeyboard` in `web/src/field/routing.rs`). |
 | Levels and permissions of a room | `matrix/levels.rs` |
 | What may be done to a person in a room | `person.rs` |
 | "Press again to confirm" | `app/question.rs` |
 | Which keys move in a window's list | `App::list_move` in `app/lists.rs` |
 | Changing a text field, and what follows (a list is filtered, an error goes) | `App::edit_line` in `app/text_field/line.rs`. Keys, pastes, clicks and a phone's keyboard all come through it. |
 | What a paste puts into a field, passwords and recovery keys too | `App::on_paste` in `app/text_field/paste.rs` |
+| Whether a phone's keyboard opens, stays or closes after a tap | `web/src/field/focus.rs`. For the message box it goes by what the app says: `app/text_field/writing.rs`. What gives the box the keys for the user to write uses `App::write_in_box`, anything else `set_focus`. |
 | Rows that change while the user aims at one | Clicks, in every window: `app/rows_seen.rs`. Keys too, where a key acts at once: `rowguard.rs` |
 
 `clippy.toml` refuses many calls that would go around an owner, and names the owner in the message.

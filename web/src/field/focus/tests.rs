@@ -250,24 +250,25 @@ fn gesture_focus_opens_keyboard_on_text_taps_and_auto_focus_popups_and_blurs_pas
         GestureFocus::KeyOrBar,
         false
     ));
-    // Tapping "Line break" in Palette returns to Composer across #field-line -> #field-text:
-    // must not blur and must synchronously focus #field-text to keep the keyboard open.
-    assert!(!should_blur_after_gesture(
-        Some(palette),
-        Some(composer_on),
-        tap_other,
-        true
-    ));
-    assert!(should_focus_after_gesture(
-        Some(palette),
-        Some(composer_on),
-        tap_other,
-        true
-    ));
-    assert_eq!(
-        field_focus_plan(Some(palette), Some(composer_on), tap_other, true),
-        FieldFocusPlan::Focus
-    );
+    // Out of the palette back to the message box, across #field-line -> #field-text: where the
+    // user writes ("Line break"), it gets the focus within the gesture and the keyboard stays.
+    // Where not (a room was opened, or the palette cancelled over a closed keyboard), it goes.
+    let writing = FieldTarget {
+        auto_focus: true,
+        ..composer_on
+    };
+    for gesture in [tap_other, GestureFocus::KeyOrBar, GestureFocus::Preserve] {
+        for (box_, plan) in [
+            (writing, FieldFocusPlan::Focus),
+            (composer_on, FieldFocusPlan::Release),
+        ] {
+            assert_eq!(
+                field_focus_plan(Some(palette), Some(box_), gesture, true),
+                plan,
+                "{gesture:?}"
+            );
+        }
+    }
 
     // Returning to "Filter rooms" from Palette via Enter/key blurs Palette keyboard.
     assert!(should_blur_after_gesture(
@@ -367,6 +368,13 @@ fn active_room_filter_keeps_focus_while_passive_still_blurs() {
             "before={before:?}"
         );
     }
+
+    // Only the message box keeps the focus at a real keyboard: where a filter is passive, letters
+    // are keys of the room list.
+    for passive in [filter_passive, info_filter] {
+        assert_eq!(passive.at_real_keyboard(), passive);
+    }
+    assert!(composer.at_real_keyboard().auto_focus);
 
     // Passive RoomFilter ("Close chat" / after blur) and Room info "Filter" from
     // Palette STILL blur.
@@ -562,10 +570,15 @@ fn the_focus_does_not_go_on_by_itself_from_a_secret_to_another_field() {
                 before.label,
                 after.label
             );
-            // The user's own way there keeps the keyboard open.
+            // The user's own way there keeps the keyboard open. (To the message box, below the
+            // window, if the user was writing there.)
+            let wanted = FieldTarget {
+                auto_focus: true,
+                ..after
+            };
             for gesture in [GestureFocus::Preserve, GestureFocus::KeyOrBar] {
                 assert!(
-                    field_focus_plan(Some(before), Some(after), gesture, true).ends_focused(),
+                    field_focus_plan(Some(before), Some(wanted), gesture, true).ends_focused(),
                     "{} to {}",
                     before.label,
                     after.label

@@ -121,6 +121,10 @@ MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
   every room, now and then after it was filled. The app asks for older messages by itself. A test that
   waits for a message from before the login asks too. Start its worker with `spawn_that_asks_for_older`
   (`matrix/testing.rs`), or take `asks_for_older` (`matrix/rooms/tests.rs`) into its own loop.
+- **The answer to a command and what the command changed come in either order,** and the change is
+  often told only once. A test that waits for the answer and drops what comes meanwhile then waits for
+  the change for nothing. Give such a command with `News` (`matrix/testing/news.rs`), which keeps what
+  came since.
 - Continuwuity now and then answers a sync with "pdu should have a shortstatehash", several times in a
   row. A test that waits for something then runs out of time. Run it again; any other failure has a
   cause that you look for.

@@ -532,7 +532,7 @@ fn room_filter_auto_focus_tracks_explicit_activation() {
 
 #[test]
 fn auto_focus_enabled_only_for_keyboard_first_and_inline_edit_targets() {
-    // Composer and Sidebar room filter never auto-focus.
+    // The composer does not by having the keys alone (`writing/tests.rs`), the room filter neither.
     let (mut app, _commands) = demo();
     app.focus = Pane::Composer;
     assert!(!app.text_focus().unwrap().auto_focus());

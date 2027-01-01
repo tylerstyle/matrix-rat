@@ -38,6 +38,7 @@ impl App {
             // No chat is open: there are no messages and no composer to go to, and
             // the list's cursor stays where the user has it.
             self.focus = Pane::Sidebar;
+            self.writing = false;
             if self.composer.set_selection(None) {
                 self.dirty = true;
             }
@@ -47,6 +48,7 @@ impl App {
             return;
         }
         self.focus = pane;
+        self.writing &= pane == Pane::Composer;
         if pane != Pane::Composer && self.composer.set_selection(None) {
             self.dirty = true;
         }

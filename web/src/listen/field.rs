@@ -102,6 +102,7 @@ fn focused(shell: &Rc<Shell>, _: &Event) {
     if !shell.stopped() && !shell.field().is_desktop() {
         shell.field().set_overlay_focused(true);
         shell.run(Work::Input(InputEvent::Shell(ShellCommand::FocusText)));
+        shell.recheck_viewport_after_focus();
     }
 }
 
@@ -119,6 +120,7 @@ fn blurred(shell: &Rc<Shell>, _: &Event) {
     shell.field().set_overlay_focused(false);
     shell.set_composer_selection(None);
     shell.clear_room_filter_active();
+    shell.field_left();
     // The keyboard goes away now, perhaps without a last viewport event.
     shell.recheck_viewport_after_blur();
 }

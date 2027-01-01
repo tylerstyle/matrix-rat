@@ -8,7 +8,6 @@ use std::time::Duration;
 use ratatui::layout::Rect;
 
 use super::{App, drafts};
-use crate::action::Pane;
 use crate::format::Outgoing;
 use crate::matrix::MatrixCmd;
 use crate::model::{ItemRef, Message, MsgKind, OWN_NAME};
@@ -391,7 +390,7 @@ impl App {
             })
             .unwrap_or_default();
         self.edit_in_composer(index, text, marks);
-        self.set_focus(Pane::Composer);
+        self.write_in_box();
     }
 
     /// Puts `text` into the composer as a change of the message at `index`, with whom it
@@ -431,6 +430,8 @@ impl App {
     /// was deleted, is in the composer again after that, with its marks: else it would be
     /// hidden there at the return. One whose command is still typed stays aside.
     pub(super) fn settle_draft(&mut self) {
+        // What opens instead is there to be read first.
+        self.writing = false;
         self.cancel_compose();
         self.reclaim_aside_if_plain();
         self.save_draft();

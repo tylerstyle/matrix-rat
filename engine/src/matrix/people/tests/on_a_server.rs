@@ -8,8 +8,39 @@ use matrix_sdk::ruma::events::room::member::{MembershipState, RoomMemberEventCon
 use matrix_sdk::ruma::{OwnedMxcUri, UserId};
 
 use crate::files::Source;
+use crate::matrix::MatrixEvent;
 use crate::matrix::people::{OwnProfileAction, extract_profile};
+use crate::matrix::testing::{Listen, News};
 use crate::picture_metadata::Metadata;
+
+/// What `pick` takes from the first piece of news that it takes something from. `step`: what the
+/// test waits for, for a wait that fails.
+async fn heard<T>(
+    events: &mut impl Listen,
+    step: &str,
+    mut pick: impl FnMut(&MatrixEvent) -> Option<T>,
+) -> T {
+    let wait = events.hear(|event| match event {
+        MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => panic!("worker error: {err}"),
+        other => pick(other),
+    });
+    tokio::time::timeout(Duration::from_secs(45), wait)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for server event: {step}"))
+}
+
+/// The answer to the change `wanted` of the own profile.
+async fn changed(
+    events: &mut impl Listen,
+    step: &str,
+    wanted: OwnProfileAction,
+) -> Result<(), String> {
+    heard(events, step, |event| match event {
+        MatrixEvent::OwnProfileResult { what, result } if *what == wanted => Some(result.clone()),
+        _ => None,
+    })
+    .await
+}
 
 /// Your avatar from bytes in memory (the browser's): bytes
 /// that are no picture are refused by the worker too; a picture is set, the server
@@ -20,41 +51,9 @@ async fn own_avatar_from_bytes_is_set_and_removed() {
     use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
     use matrix_sdk::ruma::events::room::MediaSource;
 
-    use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
+    use crate::matrix::{MatrixCmd, spawn};
     use crate::paths::Paths;
 
-    async fn next(
-        events: &mut crate::matrix::MatrixEventRx,
-        step: &str,
-        mut pick: impl FnMut(MatrixEvent) -> Option<MatrixEvent>,
-    ) -> MatrixEvent {
-        tokio::time::timeout(Duration::from_secs(45), async {
-            loop {
-                match events.recv().await.expect("worker stopped") {
-                    MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => {
-                        panic!("worker error: {err}")
-                    }
-                    other => {
-                        if let Some(found) = pick(other) {
-                            return found;
-                        }
-                    }
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for: {step}"))
-    }
-    let avatar_result = |e: MatrixEvent| {
-        matches!(
-            e,
-            MatrixEvent::OwnProfileResult {
-                what: OwnProfileAction::Avatar,
-                ..
-            }
-        )
-        .then_some(e)
-    };
     let bytes = |name: &str, data: &[u8]| Source::Bytes {
         name: name.to_owned(),
         mime: "image/png".to_owned(),
@@ -83,51 +82,38 @@ async fn own_avatar_from_bytes_is_set_and_removed() {
         username: username.clone(),
         password: password.clone().into(),
     });
-    let before = match next(&mut events, "initial own profile", |e| {
-        matches!(e, MatrixEvent::OwnProfile(_)).then_some(e)
+    let before = heard(&mut events, "initial own profile", |e| match e {
+        MatrixEvent::OwnProfile(profile) => Some(profile.avatar.clone()),
+        _ => None,
     })
-    .await
-    {
-        MatrixEvent::OwnProfile(profile) => profile.avatar,
-        _ => unreachable!(),
-    };
+    .await;
 
     // Called a picture, typed as one by the browser, and none: refused.
     handle.send(MatrixCmd::SetOwnAvatar {
         metadata: Metadata::Keep,
         source: bytes("me.png", b"no picture at all"),
     });
-    let MatrixEvent::OwnProfileResult { result, .. } =
-        next(&mut events, "refused avatar", avatar_result).await
-    else {
-        unreachable!()
-    };
-    assert_eq!(result.unwrap_err(), "me.png is not a supported image");
+    let refused = changed(&mut events, "refused avatar", OwnProfileAction::Avatar).await;
+    assert_eq!(refused.unwrap_err(), "me.png is not a supported image");
 
     let mut png = Vec::new();
     crate::images::demo_picture(40, 24)
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .unwrap();
-    handle.send(MatrixCmd::SetOwnAvatar {
+    let set = MatrixCmd::SetOwnAvatar {
         metadata: Metadata::Keep,
         source: bytes("Pictures/me.png", &png),
-    });
-    let MatrixEvent::OwnProfileResult { result, .. } =
-        next(&mut events, "set avatar", avatar_result).await
-    else {
-        unreachable!()
     };
-    result.expect("set avatar from bytes");
-    let MatrixEvent::OwnProfile(profile) = next(&mut events, "avatar synced", |e| {
-        matches!(&e, MatrixEvent::OwnProfile(p) if p.avatar.is_some() && p.avatar != before)
-            .then_some(e)
-    })
-    .await
-    else {
-        unreachable!()
-    };
+    let mut news = News::of(&handle, &mut events, set);
+    changed(&mut news, "set avatar", OwnProfileAction::Avatar)
+        .await
+        .expect("set avatar from bytes");
     // What the server holds is what was given.
-    let mxc = profile.avatar.unwrap();
+    let mxc = heard(&mut news, "avatar synced", |e| match e {
+        MatrixEvent::OwnProfile(p) if p.avatar != before => p.avatar.clone(),
+        _ => None,
+    })
+    .await;
     let checker = Client::builder()
         .homeserver_url(&homeserver)
         .build()
@@ -148,17 +134,7 @@ async fn own_avatar_from_bytes_is_set_and_removed() {
     let _ = checker.logout().await;
 
     handle.send(MatrixCmd::RemoveOwnAvatar);
-    let removed = next(&mut events, "remove avatar", |e| {
-        matches!(
-            e,
-            MatrixEvent::OwnProfileResult {
-                what: OwnProfileAction::RemoveAvatar,
-                ..
-            }
-        )
-        .then_some(e)
-    })
-    .await;
+    let removed = changed(&mut events, "remove avatar", OwnProfileAction::RemoveAvatar).await;
     handle.send(MatrixCmd::Logout);
     let _ = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(event) = events.recv().await {
@@ -172,10 +148,7 @@ async fn own_avatar_from_bytes_is_set_and_removed() {
     while events.recv().await.is_some() {}
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(held.expect("the avatar could not be fetched"), png);
-    let MatrixEvent::OwnProfileResult { result, .. } = removed else {
-        unreachable!()
-    };
-    result.expect("remove avatar");
+    removed.expect("remove avatar");
 }
 
 #[tokio::test]
@@ -188,33 +161,8 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
     use matrix_sdk::ruma::OwnedRoomId;
 
     use crate::format::Outgoing;
-    use crate::matrix::{
-        Answer, Change, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, VerifyCmd, spawn,
-    };
+    use crate::matrix::{Answer, Change, ManageCmd, ManageEvent, MatrixCmd, VerifyCmd, spawn};
     use crate::paths::Paths;
-
-    async fn recv_until<T>(
-        events: &mut crate::matrix::MatrixEventRx,
-        step: &str,
-        mut pick: impl FnMut(MatrixEvent) -> Option<T>,
-    ) -> T {
-        tokio::time::timeout(Duration::from_secs(45), async {
-            loop {
-                match events.recv().await.expect("worker stopped") {
-                    MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => {
-                        panic!("worker error: {err}")
-                    }
-                    other => {
-                        if let Some(found) = pick(other) {
-                            return found;
-                        }
-                    }
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for server event: {step}"))
-    }
 
     let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
         .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
@@ -237,8 +185,8 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
         username: username.clone(),
         password: password.clone().into(),
     });
-    let own_id = recv_until(&mut events, "login", |e| match e {
-        MatrixEvent::LoggedIn { user_id } => Some(user_id),
+    let own_id = heard(&mut events, "login", |e| match e {
+        MatrixEvent::LoggedIn { user_id } => Some(user_id.clone()),
         _ => None,
     })
     .await;
@@ -257,8 +205,8 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
     let bob_id = bob.user_id().unwrap().to_string();
 
     // Wait for initial profile sync so our subsequent updates have a clean baseline.
-    let _ = recv_until(&mut events, "initial own profile", |e| match e {
-        MatrixEvent::OwnProfile(p) => Some(p),
+    let picture_before = heard(&mut events, "initial own profile", |e| match e {
+        MatrixEvent::OwnProfile(p) => Some(p.avatar.clone()),
         _ => None,
     })
     .await;
@@ -273,21 +221,15 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
         let global_name = format!("Alice People {tag}");
 
         // 1. Set global display name and verify sync + plain-client lookup.
-        handle.send(MatrixCmd::SetOwnDisplayName {
+        let set_name = MatrixCmd::SetOwnDisplayName {
             name: Some(global_name.clone()),
-        });
-        recv_until(&mut events, "set display name result", |e| match e {
-            MatrixEvent::OwnProfileResult {
-                what: OwnProfileAction::DisplayName,
-                result,
-            } => {
-                result.expect("set display name");
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
-        recv_until(&mut events, "global display name synced", |e| match e {
+        };
+        let mut news = News::of(&handle, &mut events, set_name);
+        let step = "set display name result";
+        changed(&mut news, step, OwnProfileAction::DisplayName)
+            .await
+            .expect("set display name");
+        heard(&mut news, "global display name synced", |e| match e {
             MatrixEvent::OwnProfile(p) if p.display_name.as_deref() == Some(&global_name) => {
                 Some(())
             }
@@ -302,23 +244,16 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
             .unwrap();
         let avatar_path = root.join("avatar.png");
         std::fs::write(&avatar_path, &png_bytes).unwrap();
-        handle.send(MatrixCmd::SetOwnAvatar {
+        let set_picture = MatrixCmd::SetOwnAvatar {
             metadata: Metadata::Keep,
             source: Source::Path(avatar_path),
-        });
-        recv_until(&mut events, "set avatar result", |e| match e {
-            MatrixEvent::OwnProfileResult {
-                what: OwnProfileAction::Avatar,
-                result,
-            } => {
-                result.expect("set avatar");
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
-        let uploaded_avatar = recv_until(&mut events, "avatar mxc synced", |e| match e {
-            MatrixEvent::OwnProfile(p) => p.avatar,
+        };
+        let mut news = News::of(&handle, &mut events, set_picture);
+        changed(&mut news, "set avatar result", OwnProfileAction::Avatar)
+            .await
+            .expect("set avatar");
+        let uploaded_avatar = heard(&mut news, "avatar mxc synced", |e| match e {
+            MatrixEvent::OwnProfile(p) if p.avatar != picture_before => p.avatar.clone(),
             _ => None,
         })
         .await;
@@ -328,19 +263,12 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
         assert_eq!(seen_name.as_deref(), Some(global_name.as_str()));
         assert_eq!(seen_avatar.as_deref(), Some(uploaded_avatar.as_str()));
 
-        handle.send(MatrixCmd::RemoveOwnAvatar);
-        recv_until(&mut events, "remove avatar result", |e| match e {
-            MatrixEvent::OwnProfileResult {
-                what: OwnProfileAction::RemoveAvatar,
-                result,
-            } => {
-                result.expect("remove avatar");
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
-        recv_until(&mut events, "avatar removal synced", |e| match e {
+        let mut news = News::of(&handle, &mut events, MatrixCmd::RemoveOwnAvatar);
+        let step = "remove avatar result";
+        changed(&mut news, step, OwnProfileAction::RemoveAvatar)
+            .await
+            .expect("remove avatar");
+        heard(&mut news, "avatar removal synced", |e| match e {
             MatrixEvent::OwnProfile(p) if p.avatar.is_none() => Some(()),
             _ => None,
         })
@@ -354,9 +282,9 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
             alias: None,
             encrypted: false,
         }));
-        let room_id = recv_until(&mut events, "create room", |e| match e {
+        let room_id = heard(&mut events, "create room", |e| match e {
             MatrixEvent::Manage(ManageEvent::Opened { request: 1, result }) => {
-                Some(result.unwrap())
+                Some(result.clone().unwrap())
             }
             _ => None,
         })
@@ -369,13 +297,13 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
             share: true,
             despite: None,
         }));
-        recv_until(&mut events, "invite bob", |e| match e {
+        heard(&mut events, "invite bob", |e| match e {
             MatrixEvent::Manage(ManageEvent::Invited {
                 change: Change::Invite,
                 result,
                 ..
             }) => {
-                result.expect("invite bob");
+                result.as_ref().expect("invite bob");
                 Some(())
             }
             _ => None,
@@ -389,11 +317,11 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
         handle.send(MatrixCmd::Manage(ManageCmd::Info {
             room_id: room_id.clone(),
         }));
-        recv_until(&mut events, "bob in the room info", |e| match e {
+        heard(&mut events, "bob in the room info", |e| match e {
             MatrixEvent::Manage(ManageEvent::Info {
                 room_id: r,
                 result: Ok(d),
-            }) if r == room_id && !d.members_loading => {
+            }) if *r == room_id && !d.members_loading => {
                 let mut members = d.members.iter();
                 members
                     .any(|m| m.user_id == bob_id && !m.invited)
@@ -405,23 +333,24 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
 
         // Set per-room name, send message, open room timeline -> message shows per-room name.
         let room_nick = format!("Alice Room {tag}");
-        handle.send(MatrixCmd::Manage(ManageCmd::SetOwnName {
+        let set_name = MatrixCmd::Manage(ManageCmd::SetOwnName {
             room_id: room_id.clone(),
             name: Some(room_nick.clone()),
-        }));
-        recv_until(&mut events, "set room own name", |e| match e {
+        });
+        let mut news = News::of(&handle, &mut events, set_name);
+        heard(&mut news, "set room own name", |e| match e {
             MatrixEvent::Manage(ManageEvent::Done {
                 change: Change::OwnName,
                 result,
                 ..
             }) => {
-                result.expect("set room own name");
+                result.as_ref().expect("set room own name");
                 Some(())
             }
             _ => None,
         })
         .await;
-        recv_until(&mut events, "room own name in OwnProfile", |e| match e {
+        heard(&mut news, "room own name in OwnProfile", |e| match e {
             MatrixEvent::OwnProfile(p)
                 if p.effective_display_name(Some(&room_id)) == Some(room_nick.as_str()) =>
             {
@@ -436,15 +365,15 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
         }));
         // Room info is a live view: an update worked out just before the name was set can
         // still arrive after it; the next one has the name.
-        let info = recv_until(&mut events, "room info after SetOwnName", |e| match e {
+        let info = heard(&mut events, "room info after SetOwnName", |e| match e {
             MatrixEvent::Manage(ManageEvent::Info {
                 room_id: r,
                 result: Ok(d),
-            }) if r == room_id
+            }) if *r == room_id
                 && !d.members_loading
                 && d.own_display_name.as_deref() == Some(room_nick.as_str()) =>
             {
-                Some(*d)
+                Some((**d).clone())
             }
             _ => None,
         })
@@ -465,7 +394,7 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
             },
             reply_to: None,
         });
-        recv_until(
+        heard(
             &mut events,
             "timeline message under room nick",
             |e| match e {
@@ -473,7 +402,7 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
                     room_id: r,
                     messages,
                     ..
-                } if r == room_id
+                } if *r == room_id
                     && messages.iter().any(|m| {
                         m.own && m.body.contains("hi under room nick") && m.sender == room_nick
                     }) =>
@@ -486,31 +415,32 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
         .await;
 
         // Clear per-room name -> timeline live-refreshes back to global display name.
-        handle.send(MatrixCmd::Manage(ManageCmd::SetOwnName {
+        let clear_name = MatrixCmd::Manage(ManageCmd::SetOwnName {
             room_id: room_id.clone(),
             name: None,
-        }));
-        recv_until(&mut events, "clear room own name", |e| match e {
+        });
+        let mut news = News::of(&handle, &mut events, clear_name);
+        heard(&mut news, "clear room own name", |e| match e {
             MatrixEvent::Manage(ManageEvent::Done {
                 change: Change::OwnName,
                 result,
                 ..
             }) => {
-                result.expect("clear room own name");
+                result.as_ref().expect("clear room own name");
                 Some(())
             }
             _ => None,
         })
         .await;
-        recv_until(
-            &mut events,
+        heard(
+            &mut news,
             "timeline message reverted to global name",
             |e| match e {
                 MatrixEvent::Timeline {
                     room_id: r,
                     messages,
                     ..
-                } if r == room_id
+                } if *r == room_id
                     && messages.iter().any(|m| {
                         m.own && m.body.contains("hi under room nick") && m.sender == global_name
                     }) =>
@@ -556,24 +486,24 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
         // noted, the details after a look at the room.
         let (mut info, mut messages_renamed) = (None, false);
         while info.is_none() || !messages_renamed {
-            let seen = recv_until(
+            let seen = heard(
                 &mut events,
                 "the name from elsewhere in the room info and the timeline",
                 |e| match e {
                     MatrixEvent::Manage(ManageEvent::Info {
                         room_id: r,
                         result: Ok(d),
-                    }) if r == room_id
+                    }) if *r == room_id
                         && !d.members_loading
                         && d.own_display_name.as_deref() == Some(elsewhere.as_str()) =>
                     {
-                        Some(Some(*d))
+                        Some(Some((**d).clone()))
                     }
                     MatrixEvent::Timeline {
                         room_id: r,
                         messages,
                         ..
-                    } if r == room_id
+                    } if *r == room_id
                         && messages.iter().any(|m| {
                             m.own && m.body.contains("hi under room nick") && m.sender == elsewhere
                         }) =>
@@ -598,11 +528,11 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
             user_id: bob_id.clone(),
             room_id: Some(room_id.clone()),
         });
-        let profile = recv_until(&mut events, "fetch bob profile", |e| match e {
+        let profile = heard(&mut events, "fetch bob profile", |e| match e {
             MatrixEvent::UserProfile {
                 request: 42,
                 result,
-            } => Some(result.unwrap()),
+            } => Some(result.as_ref().unwrap().clone()),
             _ => None,
         })
         .await;
@@ -619,7 +549,7 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
         handle.send(MatrixCmd::Verification(VerifyCmd::RequestUser {
             user_id: bob_id.clone(),
         }));
-        let flow = recv_until(&mut events, "verification event for bob", |e| match e {
+        let flow = heard(&mut events, "verification event for bob", |e| match e {
             MatrixEvent::Verification(v) if !v.own && v.peer == bob_id => Some(v.flow),
             _ => None,
         })
@@ -631,7 +561,7 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
 
         // 6. Fresh session without opening the room still discovers shared_rooms via bounded fallback.
         handle.send(MatrixCmd::Logout);
-        recv_until(&mut events, "logout session 1", |e| match e {
+        heard(&mut events, "logout session 1", |e| match e {
             MatrixEvent::NeedLogin { .. } => Some(()),
             _ => None,
         })
@@ -653,12 +583,12 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
             username,
             password: password.into(),
         });
-        recv_until(&mut events2, "login session 2", |e| match e {
+        heard(&mut events2, "login session 2", |e| match e {
             MatrixEvent::LoggedIn { .. } => Some(()),
             _ => None,
         })
         .await;
-        recv_until(&mut events2, "room list sees shared room", |e| match e {
+        heard(&mut events2, "room list sees shared room", |e| match e {
             MatrixEvent::Rooms(rooms) if rooms.iter().any(|r| r.id == room_id) => Some(()),
             _ => None,
         })
@@ -676,18 +606,17 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
                 user_id: bob_id.clone(),
                 room_id: None,
             });
-            let profile2 =
-                recv_until(
-                    &mut events2,
-                    "fetch bob profile in fresh session",
-                    |e| match e {
-                        MatrixEvent::UserProfile { request: r, result } if r == request => {
-                            Some(result.unwrap())
-                        }
-                        _ => None,
-                    },
-                )
-                .await;
+            let profile2 = heard(
+                &mut events2,
+                "fetch bob profile in fresh session",
+                |e| match e {
+                    MatrixEvent::UserProfile { request: r, result } if *r == request => {
+                        Some(result.as_ref().unwrap().clone())
+                    }
+                    _ => None,
+                },
+            )
+            .await;
             found = profile2.shared_rooms.iter().any(|r| r.room_id == room_id);
             seen.push((
                 profile2.shared_rooms.len(),
@@ -707,7 +636,7 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
         let _ = bob.get_room(&parsed_room).unwrap().leave().await;
         let _ = bob.logout().await;
         handle2.send(MatrixCmd::SetOwnDisplayName { name: None });
-        let _ = recv_until(&mut events2, "cleanup clear display name", |e| match e {
+        let _ = heard(&mut events2, "cleanup clear display name", |e| match e {
             MatrixEvent::OwnProfileResult {
                 what: OwnProfileAction::DisplayName,
                 ..
@@ -718,13 +647,13 @@ async fn own_profile_room_name_avatar_and_user_info_sync() {
         handle2.send(MatrixCmd::Manage(ManageCmd::Leave {
             room_id: room_id.clone(),
         }));
-        let _ = recv_until(&mut events2, "cleanup leave room", |e| match e {
+        let _ = heard(&mut events2, "cleanup leave room", |e| match e {
             MatrixEvent::Manage(_) => Some(()),
             _ => None,
         })
         .await;
         handle2.send(MatrixCmd::Logout);
-        recv_until(&mut events2, "cleanup logout", |e| match e {
+        heard(&mut events2, "cleanup logout", |e| match e {
             MatrixEvent::NeedLogin { .. } => Some(()),
             _ => None,
         })

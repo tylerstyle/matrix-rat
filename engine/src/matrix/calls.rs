@@ -903,6 +903,7 @@ mod tests {
 
         use crate::matrix::manage::tests::{ServerWorker, test_server_and_accounts};
         use crate::matrix::manage::{ManageCmd, ManageEvent};
+        use crate::matrix::testing::Listen;
 
         let (hs, alice_user, alice_pass, _, _) = test_server_and_accounts();
         let mut alice = ServerWorker::login("calls-alice", &hs, &alice_user, &alice_pass).await;
@@ -919,39 +920,36 @@ mod tests {
 
         let outcome = AssertUnwindSafe(async {
             let tag = std::process::id();
-            alice.manage(ManageCmd::Create {
+            let mut news = alice.ask(ManageCmd::Create {
                 request: 1,
                 name: format!("matrix-rat call {tag}"),
                 topic: None,
                 alias: None,
                 encrypted: false,
             });
-            let room_id = loop {
-                if let MatrixEvent::Manage(ManageEvent::Opened { result, .. }) =
-                    tokio::time::timeout(Duration::from_secs(30), alice.events.recv())
-                        .await
-                        .expect("timed out waiting for room creation")
-                        .expect("worker stopped")
-                {
-                    break result.expect("room creation failed");
-                }
-            };
+            let created = news.hear(|event| match event {
+                MatrixEvent::Manage(ManageEvent::Opened { result, .. }) => Some(result.clone()),
+                _ => None,
+            });
+            let room_id = tokio::time::timeout(Duration::from_secs(30), created)
+                .await
+                .expect("timed out waiting for room creation")
+                .expect("room creation failed");
             cleanup_rooms.push(room_id.clone());
 
             // Wait for initial Rooms update containing the created room.
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    if let Some(MatrixEvent::Rooms(rooms)) = alice.events.recv().await
-                        && rooms
-                            .iter()
-                            .any(|r| r.id == room_id && r.call_participants == 0)
-                    {
-                        break;
-                    }
-                }
-            })
-            .await
-            .expect("timed out waiting for created room in Rooms");
+            let listed = news.hear(|event| {
+                let MatrixEvent::Rooms(rooms) = event else {
+                    return None;
+                };
+                rooms
+                    .iter()
+                    .any(|r| r.id == room_id && r.call_participants == 0)
+                    .then_some(())
+            });
+            tokio::time::timeout(Duration::from_secs(30), listed)
+                .await
+                .expect("timed out waiting for created room in Rooms");
 
             // Sync helper client and send a valid m.call.member state event.
             helper.sync_once(SyncSettings::default()).await.unwrap();

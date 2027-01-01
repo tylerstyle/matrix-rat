@@ -68,6 +68,10 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         key_code: event.key_code(),
         repeat: event.repeat(),
     };
+    // Before anybody takes the key: many that tell of a real keyboard go no further than that.
+    if keys::only_on_a_real_keyboard(&down) && !shell.latch_active() {
+        shell.real_key();
+    }
     // While the video overlay is topmost, let the browser exit element fullscreen on Esc
     // first, trap Tab inside the overlay's visible controls, route keys bound by the
     // engine in video mode (Esc, q, F1, plus Save/Help/Palette under custom bindings),

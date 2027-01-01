@@ -1060,7 +1060,9 @@ pub(in crate::matrix) mod tests {
     use matrix_sdk::ruma::OwnedRoomId;
     use matrix_sdk::ruma::api::client::uiaa::{MatrixUserIdentifier, UserIdentifier};
 
-    use crate::matrix::testing::{homeserver, new_account, trace, wait_for, worker_paths};
+    use crate::matrix::testing::{
+        Listen, News, homeserver, new_account, trace, wait_for, worker_paths,
+    };
     use crate::matrix::{MatrixCmd, MatrixHandle, RoomCategory, UserVerifyStatus, spawn};
 
     /// A plain SDK client (like Element would be) logged in, synced once.
@@ -1129,7 +1131,7 @@ pub(in crate::matrix) mod tests {
 
     /// The next list for watch `id`, once `check` accepts it.
     async fn list_for(
-        events: &mut crate::matrix::MatrixEventRx,
+        events: &mut impl Listen,
         id: u64,
         what: &str,
         mut check: impl FnMut(&[ChangedPerson]) -> bool,
@@ -1252,13 +1254,14 @@ pub(in crate::matrix) mod tests {
         let told = list_for(&mut events, 2, "Bob in room 2", only_bob).await;
 
         // Accepted once: room 2, watched, lets him go at once.
-        alice.send(MatrixCmd::Identity(IdentityCmd::Resolve {
+        let accept = MatrixCmd::Identity(IdentityCmd::Resolve {
             request: 3,
             user_id: bob_id.to_string(),
             warning: Warning::Changed,
             key: told[0].key,
-        }));
-        wait_for(&mut events, "the acceptance", |event| {
+        });
+        let mut news = News::of(&alice, &mut events, accept);
+        wait_for(&mut news, "the acceptance", |event| {
             matches!(
                 event,
                 MatrixEvent::Identity(IdentityEvent::Resolved {
@@ -1268,7 +1271,7 @@ pub(in crate::matrix) mod tests {
             )
         })
         .await;
-        list_for(&mut events, 2, "nobody in room 2", <[_]>::is_empty).await;
+        list_for(&mut news, 2, "nobody in room 2", <[_]>::is_empty).await;
         // And room 1 has nobody either: the acceptance is about Bob, not a room.
         watch_room(3, &rooms[0]);
         let room_1 = list_for(&mut events, 3, "room 1 again", |_| true).await;

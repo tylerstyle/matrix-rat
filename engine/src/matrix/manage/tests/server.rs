@@ -2,13 +2,15 @@
 //! accounts, as the user would do it. They are ignored unless asked for.
 
 use super::{
-    ServerWorker, access, answer, done, info, left, next_manage, opened, test_server_and_accounts,
+    ServerWorker, access, answer, done, info, left, managed, next_manage, opened,
+    test_server_and_accounts,
 };
 use crate::matrix::access::{RoomAllow, RoomGuestAccess};
 use crate::matrix::manage::{
     Change, ManageCmd, ManageEvent, MemberRole, NotifyLevel, RoomDetails, RoomHistory, RoomJoinRule,
 };
 use crate::matrix::spaces::SpaceEdit;
+use crate::matrix::testing::{Listen, News};
 use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
 use crate::paths::Paths;
 use crate::picture_metadata::Metadata;
@@ -133,15 +135,16 @@ async fn a_room_from_creation_to_forgetting() {
     assert!(me.role >= MemberRole::Admin, "{:?}", me.role);
 
     // Invite bob: he is listed as invited, after us.
-    manage(ManageCmd::Invite {
+    let invite = MatrixCmd::Manage(ManageCmd::Invite {
         request: 1,
         room_id: room_id.clone(),
         user_id: bob_id.clone(),
         share: true,
         despite: None,
     });
-    done(&mut events, Change::Invite).await;
-    let details = info(&mut events, &room_id, |d| d.members.len() == 2).await;
+    let mut news = News::of(&handle, &mut events, invite);
+    done(&mut news, Change::Invite).await;
+    let details = info(&mut news, &room_id, |d| d.members.len() == 2).await;
     let listed = &details.members[1];
     assert!(listed.user_id == bob_id && listed.invited && listed.removable);
     assert_eq!(listed.role, MemberRole::User);
@@ -339,18 +342,21 @@ async fn a_room_from_creation_to_forgetting() {
     let err = opened(&mut events).await.unwrap_err();
     assert!(err.contains("already taken"), "{err}");
 
-    // Remove bob from the first room.
+    // Remove bob from the first room. (He is seen in it before: while its members are loaded, the
+    // details can have us alone, as after the removal.)
     manage(ManageCmd::Info {
         room_id: room_id.clone(),
     });
-    manage(ManageCmd::Kick {
+    info(&mut events, &room_id, |d| d.members.len() == 2).await;
+    let kick = MatrixCmd::Manage(ManageCmd::Kick {
         request: 1,
         room_id: room_id.clone(),
         user_id: bob_id.clone(),
         reason: None,
     });
-    done(&mut events, Change::Kick).await;
-    let details = info(&mut events, &room_id, |d| d.members.len() == 1).await;
+    let mut news = News::of(&handle, &mut events, kick);
+    done(&mut news, Change::Kick).await;
+    let details = info(&mut news, &room_id, |d| d.members.len() == 1).await;
     assert!(details.members[0].own);
 
     // Leave and forget all three; they are gone from the client afterwards.
@@ -452,48 +458,41 @@ async fn low_priority_tag_syncs_and_clears_favourite() {
     let room_id = opened(&mut events).await.expect("created room");
 
     async fn wait_category(
-        events: &mut crate::matrix::MatrixEventRx,
+        events: &mut impl Listen,
         room_id: &str,
         wanted: crate::matrix::RoomCategory,
     ) {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                match events.recv().await.expect("worker event") {
-                    MatrixEvent::Rooms(list) => {
-                        if list.iter().any(|r| r.id == room_id && r.category == wanted) {
-                            return;
-                        }
-                    }
-                    MatrixEvent::Error(err) => panic!("{err}"),
-                    _ => {}
-                }
+        let wait = events.hear(|event| match event {
+            MatrixEvent::Rooms(list) => {
+                let there = list.iter().any(|r| r.id == room_id && r.category == wanted);
+                there.then_some(())
             }
-        })
-        .await
-        .expect("timed out waiting for room category sync");
+            MatrixEvent::Error(err) => panic!("{err}"),
+            _ => None,
+        });
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("timed out waiting for room category sync");
     }
 
     // 1. Favourite on -> RoomCategory::Favourite & details.favourite.
-    handle.send(MatrixCmd::Manage(ManageCmd::SetFavourite {
+    let favourite = MatrixCmd::Manage(ManageCmd::SetFavourite {
         room_id: room_id.clone(),
         on: true,
-    }));
-    done(&mut events, Change::Favourite(true)).await;
-    wait_category(
-        &mut events,
-        &room_id,
-        crate::matrix::RoomCategory::Favourite,
-    )
-    .await;
+    });
+    let mut news = News::of(&handle, &mut events, favourite);
+    done(&mut news, Change::Favourite(true)).await;
+    wait_category(&mut news, &room_id, crate::matrix::RoomCategory::Favourite).await;
 
     // 2. Low priority on -> replaces Favourite (mutually exclusive).
-    handle.send(MatrixCmd::Manage(ManageCmd::SetLowPriority {
+    let low_priority = MatrixCmd::Manage(ManageCmd::SetLowPriority {
         room_id: room_id.clone(),
         on: true,
-    }));
-    done(&mut events, Change::LowPriority(true)).await;
+    });
+    let mut news = News::of(&handle, &mut events, low_priority);
+    done(&mut news, Change::LowPriority(true)).await;
     wait_category(
-        &mut events,
+        &mut news,
         &room_id,
         crate::matrix::RoomCategory::LowPriority,
     )
@@ -505,17 +504,13 @@ async fn low_priority_tag_syncs_and_clears_favourite() {
     assert!(d.low_priority && !d.favourite);
 
     // 3. Favourite on -> clears LowPriority.
-    handle.send(MatrixCmd::Manage(ManageCmd::SetFavourite {
+    let favourite = MatrixCmd::Manage(ManageCmd::SetFavourite {
         room_id: room_id.clone(),
         on: true,
-    }));
-    done(&mut events, Change::Favourite(true)).await;
-    wait_category(
-        &mut events,
-        &room_id,
-        crate::matrix::RoomCategory::Favourite,
-    )
-    .await;
+    });
+    let mut news = News::of(&handle, &mut events, favourite);
+    done(&mut news, Change::Favourite(true)).await;
+    wait_category(&mut news, &room_id, crate::matrix::RoomCategory::Favourite).await;
     handle.send(MatrixCmd::Manage(ManageCmd::Info {
         room_id: room_id.clone(),
     }));
@@ -754,11 +749,11 @@ async fn a_room_picture_from_bytes_is_set_and_removed() {
         let _ = checker.logout().await;
         assert_eq!(held.expect("the room picture could not be fetched"), png);
 
-        alice.manage(ManageCmd::RemoveRoomAvatar {
+        let mut news = alice.ask(ManageCmd::RemoveRoomAvatar {
             room_id: room_id.clone(),
         });
-        done(&mut alice.events, Change::RemoveRoomAvatar).await;
-        info(&mut alice.events, &room_id, |d| d.avatar_url.is_none()).await;
+        done(&mut news, Change::RemoveRoomAvatar).await;
+        info(&mut news, &room_id, |d| d.avatar_url.is_none()).await;
     })
     .catch_unwind()
     .await;
@@ -1075,14 +1070,14 @@ async fn a_member_of_a_space_joins_a_room_that_lets_them_in() {
         .await;
         assert_eq!(before.allow, RoomAllow::default());
         assert!(before.known_rules.is_some_and(|rules| rules.restricted));
-        alice.manage(ManageCmd::SetJoinRule {
+        let mut news = alice.ask(ManageCmd::SetJoinRule {
             room_id: room_id.clone(),
             rule: RoomJoinRule::Restricted,
             add: vec![space_id.clone()],
             remove: Vec::new(),
         });
-        done(&mut alice.events, Change::JoinRule).await;
-        let after = info(&mut alice.events, &room_id, |d| {
+        done(&mut news, Change::JoinRule).await;
+        let after = info(&mut news, &room_id, |d| {
             d.join_rule == Some(RoomJoinRule::Restricted)
         })
         .await;
@@ -1156,12 +1151,12 @@ async fn enabling_encryption_in_fresh_room() {
         .await;
         assert_eq!(before.encrypted, Some(false));
 
-        alice.manage(ManageCmd::EnableEncryption {
+        let mut news = alice.ask(ManageCmd::EnableEncryption {
             room_id: room_id.clone(),
         });
-        done(&mut alice.events, Change::EnableEncryption).await;
+        done(&mut news, Change::EnableEncryption).await;
 
-        let after = info(&mut alice.events, &room_id, |d| d.encrypted == Some(true)).await;
+        let after = info(&mut news, &room_id, |d| d.encrypted == Some(true)).await;
         assert_eq!(after.encrypted, Some(true));
     })
     .catch_unwind()
@@ -1232,23 +1227,22 @@ async fn room_info_reports_joined_ancestor_spaces() {
         let initial = info(&mut alice.events, &child_id, |d| d.joined == 1).await;
         assert!(initial.in_spaces.is_empty(), "{:?}", initial.in_spaces);
 
-        alice.manage(ManageCmd::EditSpace {
+        let mut news = alice.ask(ManageCmd::EditSpace {
             request: 3,
             space_id: space_id.clone(),
             child_id: child_id.clone(),
             edit: SpaceEdit::Add,
         });
-        loop {
-            if let ManageEvent::SpaceEdited {
+        managed(&mut news, "the room in the space", |event| match event {
+            ManageEvent::SpaceEdited {
                 request: 3, result, ..
-            } = next_manage(&mut alice.events).await
-            {
-                result.expect("add child to space");
-                break;
-            }
-        }
+            } => Some(result.clone()),
+            _ => None,
+        })
+        .await
+        .expect("add child to space");
 
-        let linked = info(&mut alice.events, &child_id, |d| {
+        let linked = info(&mut news, &child_id, |d| {
             d.in_spaces.iter().any(|s| s == &space_name)
         })
         .await;
@@ -1265,18 +1259,14 @@ async fn room_info_reports_joined_ancestor_spaces() {
 
 /// The first room list that is `ready`.
 async fn rooms_until(
-    events: &mut crate::matrix::MatrixEventRx,
+    events: &mut impl Listen,
     ready: impl Fn(&[crate::matrix::RoomSummary]) -> bool,
 ) -> Vec<crate::matrix::RoomSummary> {
-    let wait = async {
-        loop {
-            match events.recv().await.expect("worker stopped") {
-                MatrixEvent::Rooms(rooms) if ready(&rooms) => return rooms,
-                MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => panic!("{err}"),
-                _ => {}
-            }
-        }
-    };
+    let wait = events.hear(|event| match event {
+        MatrixEvent::Rooms(rooms) if ready(rooms) => Some(rooms.clone()),
+        MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => panic!("{err}"),
+        _ => None,
+    });
     tokio::time::timeout(Duration::from_secs(60), wait)
         .await
         .expect("timed out waiting for the room list")
@@ -1361,13 +1351,13 @@ async fn an_upgraded_room_is_followed_into_its_new_room() {
         // Alice may. (Whether a new room is bridged may still be looked up, and her
         // client may not have the room's permissions yet either.)
         let mut request = 10;
-        let new = loop {
-            alice.manage(ManageCmd::Upgrade {
+        let (new, mut news) = loop {
+            let mut news = alice.ask(ManageCmd::Upgrade {
                 request,
                 room_id: old.clone(),
             });
-            match answer(&mut alice.events, request).await {
-                Ok(new) => break new,
+            match answer(&mut news, request).await {
+                Ok(new) => break (new, news),
                 Err(err)
                     if (err.contains("still looking")
                         || err == crate::manage::PERMISSIONS_NOT_YET)
@@ -1398,7 +1388,7 @@ async fn an_upgraded_room_is_followed_into_its_new_room() {
         assert!(!left_out(&rooms).contains(&old));
 
         // Closed once: not again (once Alice's client knows it is closed).
-        rooms_until(&mut alice.events, |rooms| {
+        rooms_until(&mut news, |rooms| {
             rooms.iter().any(|r| r.id == old && r.lineage.tombstoned)
         })
         .await;
@@ -1413,12 +1403,12 @@ async fn an_upgraded_room_is_followed_into_its_new_room() {
 
         // "Go to new room": Bob joins it; then the old room leaves his list, and
         // the new one leads back.
-        bob.manage(ManageCmd::FollowTombstone {
+        let mut news = bob.ask(ManageCmd::FollowTombstone {
             request: 30,
             room_id: old.clone(),
         });
-        assert_eq!(answer(&mut bob.events, 30).await, Ok(new.clone()));
-        let rooms = rooms_until(&mut bob.events, |rooms| {
+        assert_eq!(answer(&mut news, 30).await, Ok(new.clone()));
+        let rooms = rooms_until(&mut news, |rooms| {
             rooms.iter().any(|r| {
                 r.id == new
                     && !matches!(r.category, crate::matrix::RoomCategory::Invite)

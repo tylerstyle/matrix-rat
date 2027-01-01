@@ -221,6 +221,7 @@ impl App {
             rooms,
             active: 0,
             focus: Pane::Composer,
+            writing: false,
             sidebar: SidebarState {
                 width: config.sidebar_width,
                 hidden: config.sidebar_hidden,

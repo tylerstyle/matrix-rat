@@ -24,11 +24,6 @@ pub(crate) struct ViewportWatch {
 }
 
 impl ViewportWatch {
-    /// Current visual-viewport metrics.
-    fn metrics(&self) -> viewport::VisualViewportMetrics {
-        dom::visual_viewport_metrics(&self.viewport)
-    }
-
     /// Takes `next` as written and says what changed since the pin written last.
     fn update(&self, next: Option<viewport::ViewportPin>) -> viewport::PinChange {
         let mut pins = self.pins.get();
@@ -37,11 +32,33 @@ impl ViewportWatch {
         change
     }
 
+    /// What is known of the phone's keyboard, as of the last look at the viewport, by an event
+    /// or without one.
+    pub(crate) fn keyboard(&self) -> viewport::KeyboardState {
+        self.keyboard.get().state()
+    }
+
+    /// A key was pressed that only a real keyboard has
+    /// ([`viewport::KeyboardTracker::real_key`]). Returns whether to look at the viewport again.
+    pub(crate) fn real_key(&self) -> bool {
+        let mut keyboard = self.keyboard.get();
+        let news = keyboard.real_key();
+        self.keyboard.set(keyboard);
+        news
+    }
+
+    /// Looks at the visual viewport now: the pin it asks for, and whether the keyboard opened
+    /// or closed since the last look.
+    fn look(&self) -> (Option<viewport::ViewportPin>, bool) {
+        let sample = dom::keyboard_sample(dom::visual_viewport_metrics(&self.viewport));
+        let kbd_changed = self.sync_kbd_open(sample);
+        (self.keyboard.get().pin(sample), kbd_changed)
+    }
+
     /// Updates `body.mr-kbd-open` only when the soft-keyboard-open boolean changes, and
     /// scrolls the page back where the browser pushed it up for nothing
     /// ([`viewport::KeyboardTracker::pushed_up`]); its `scroll` and `resize` bring the pin.
-    fn sync_kbd_open(&self, metrics: viewport::VisualViewportMetrics) -> bool {
-        let sample = dom::keyboard_sample(metrics);
+    fn sync_kbd_open(&self, sample: viewport::KeyboardSample) -> bool {
         let mut keyboard = self.keyboard.get();
         let open = keyboard.update(sample);
         self.keyboard.set(keyboard);
@@ -62,10 +79,8 @@ impl ViewportWatch {
     /// something changed since the pin written last (the pin, and `resize` on `window` for
     /// a new size); while nothing changed, nothing is written.
     pub(crate) fn recheck(&self) -> viewport::PinChange {
-        let metrics = self.metrics();
-        let next = viewport::viewport_pin(metrics);
+        let (next, kbd_changed) = self.look();
         let change = self.update(next);
-        let kbd_changed = self.sync_kbd_open(metrics);
         match change {
             viewport::PinChange::Unchanged => {
                 if kbd_changed {
@@ -105,11 +120,11 @@ pub(crate) fn install_viewport() -> Result<Option<Rc<ViewportWatch>>, &'static s
     let Some(viewport) = window.visual_viewport() else {
         return Ok(None);
     };
-    let initial_metrics = dom::visual_viewport_metrics(&viewport);
-    let initial = viewport::viewport_pin(initial_metrics);
+    let sample = dom::keyboard_sample(dom::visual_viewport_metrics(&viewport));
+    let mut keyboard = viewport::KeyboardTracker::new(dom::is_ios());
+    let initial_kbd = keyboard.update(sample);
+    let initial = keyboard.pin(sample);
     dom::apply_viewport_pin(initial);
-    let mut keyboard = viewport::KeyboardTracker::default();
-    let initial_kbd = keyboard.update(dom::keyboard_sample(initial_metrics));
     if initial_kbd {
         dom::set_kbd_open(true);
     }
@@ -124,12 +139,10 @@ pub(crate) fn install_viewport() -> Result<Option<Rc<ViewportWatch>>, &'static s
     on(&window, "resize", {
         let watch = watch.clone();
         move |_| {
-            let metrics = watch.metrics();
-            let next = viewport::viewport_pin(metrics);
+            let (next, _) = watch.look();
             if watch.update(next) != viewport::PinChange::Unchanged {
                 dom::apply_viewport_pin(next);
             }
-            let _ = watch.sync_kbd_open(metrics);
         }
     })?;
 
@@ -148,34 +161,26 @@ pub(crate) fn install_viewport() -> Result<Option<Rc<ViewportWatch>>, &'static s
 /// again on a window `resize` (its own listener, added before this one) and builds it in its next
 /// draw.
 pub(super) fn install(shell: &Rc<Shell>, window: &Window) -> Result<(), NotAdded> {
-    on(window, "resize", {
-        let window = window.clone();
-        with(shell, move |shell, _: &Event| {
-            if let Some(viewport) = window.visual_viewport() {
-                shell.observe_visual_viewport(dom::visual_viewport_metrics(&viewport));
-            }
+    on(
+        window,
+        "resize",
+        with(shell, |shell, _: &Event| {
             shell.refresh_cached_grid();
             shell.sync_overlay_rect();
             shell.ask_frame();
-        })
-    })?;
+        }),
+    )?;
     if let Some(viewport) = window.visual_viewport() {
-        on(&viewport, "resize", {
-            let viewport = viewport.clone();
-            with(shell, move |shell, _: &Event| {
-                shell.observe_visual_viewport(dom::visual_viewport_metrics(&viewport));
-                shell.refresh_cached_grid();
-                shell.sync_overlay_rect();
-            })
-        })?;
-        on(
-            &viewport,
-            "scroll",
-            with(shell, |shell, _: &Event| {
-                shell.refresh_cached_grid();
-                shell.sync_overlay_rect();
-            }),
-        )?;
+        for kind in ["resize", "scroll"] {
+            on(
+                &viewport,
+                kind,
+                with(shell, |shell, _: &Event| {
+                    shell.refresh_cached_grid();
+                    shell.sync_overlay_rect();
+                }),
+            )?;
+        }
     }
     Ok(())
 }

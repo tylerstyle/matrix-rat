@@ -256,7 +256,7 @@ impl App {
                         self.end_edit();
                     }
                     self.compose_mode = ComposeMode::Reply(i);
-                    self.set_focus(Pane::Composer);
+                    self.write_in_box();
                 }
             }
             Action::Edit => {
@@ -482,7 +482,13 @@ impl App {
             Action::Verify(button) => self.verify_button(button),
             Action::OpenThread => {
                 if let Some(i) = self.timeline.selected {
+                    // ("Reply in thread": nobody has answered there yet, and nothing is to be read.)
+                    let begins = !self.thread_open()
+                        && self.messages().get(i).is_some_and(|m| m.thread.is_none());
                     self.open_thread(i);
+                    if begins && self.thread_open() {
+                        self.write_in_box();
+                    }
                 }
             }
             Action::CloseThread => self.close_thread(),
