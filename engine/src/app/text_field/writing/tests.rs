@@ -80,6 +80,13 @@ fn the_shells_field_says_when_the_user_writes_and_when_no_more() {
     app.modal = None;
     assert!(wants_keyboard(&app));
 
+    // An answer of a poll is among the messages.
+    app.on_field_focus(true);
+    app.click_timeline_poll_answer(0, 0);
+    assert!(!wants_keyboard(&app));
+    app.perform(Action::Focus(Pane::Composer));
+    app.on_field_focus(true);
+
     // The messages have the keys: what the field shows then is not written in.
     app.perform(Action::Focus(Pane::Timeline));
     app.perform(Action::Focus(Pane::Composer));

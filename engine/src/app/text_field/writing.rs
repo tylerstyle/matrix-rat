@@ -4,7 +4,8 @@
 //!
 //! It begins with what is done to write there ([`App::write_in_box`]) and with a tap into the box,
 //! of which the shell tells ([`App::on_field_focus`]). It ends as the box or the conversation is
-//! left, with a tap on nothing, and as the shell's text field loses the focus.
+//! left, with a tap on nothing, as a recording begins or a file is chosen, and as the shell's text
+//! field loses the focus.
 //!
 //! [`TextFocus::auto_focus`]: super::TextFocus::auto_focus
 

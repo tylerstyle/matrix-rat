@@ -5,9 +5,11 @@
 //! there while the user writes, and the app says so ([`FieldTarget::auto_focus`]). A tap that begins
 //! something to write (`Edit`, `Reply`) opens it, one that leaves the user in the text (the cross
 //! of a file, a reaction) leaves it as it is, and any other closes it. That the text has the keys
-//! is not enough: in a room that was just opened it has them, too.
+//! is not enough: in a room that was just opened it has them, too. A window over the text leaves it
+//! as it was, once it is closed. A key that leads elsewhere, of the key bar or the keyboard's own
+//! (`Go`), goes by the same.
 
-use matrix_rat_engine::engine::{EnterHint, TextKind};
+use matrix_rat_engine::engine::{App, EnterHint, TextKind};
 
 use super::FieldTarget;
 use super::element::attrs_for;
@@ -77,9 +79,9 @@ pub fn should_focus_after_gesture(
 }
 
 /// Whether the shell should explicitly blur an already-focused native text field after
-/// `gesture` (for example, tapping a non-text row such as `"▸ Room settings"` or opening
-/// `Room info` from the command palette, so Android Chrome closes / does not re-pop the
-/// soft keyboard).
+/// `gesture` (for example, tapping a non-text row such as `"▸ Room settings"`, or opening
+/// `Room info` or a room from the command palette, so Android Chrome closes / does not re-pop
+/// the soft keyboard).
 pub fn should_blur_after_gesture(
     before: Option<FieldTarget>,
     after: Option<FieldTarget>,
@@ -95,21 +97,25 @@ pub fn should_blur_after_gesture(
     match gesture {
         GestureFocus::GridTap {
             tapped_text_hit: false,
-        } => {
-            !after.auto_focus
-                && !(after.kind == TextKind::Composer
-                    && before.is_some_and(|b| b.label == "Find a command"))
-        }
+        } => !after.auto_focus,
+        // (The message box: the key opened a room, closed a window or left a thread.)
         GestureFocus::KeyOrBar | GestureFocus::Preserve => {
             !after.auto_focus
                 && before != Some(after)
-                && matches!(after.label, "Filter" | "Filter rooms")
+                && (after.kind == TextKind::Composer
+                    || matches!(after.label, "Filter" | "Filter rooms"))
         }
         GestureFocus::None
         | GestureFocus::GridTap {
             tapped_text_hit: true,
         } => false,
     }
+}
+
+/// A phone's text field has lost the focus: by the phone's own key that puts its keyboard away, or
+/// because something else took it. Nobody writes in the message box any more.
+pub fn field_left(app: &mut App) {
+    app.on_field_focus(false);
 }
 
 /// What one sync of the native field does with the DOM focus, decided from the targets,

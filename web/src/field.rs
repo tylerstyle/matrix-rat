@@ -39,7 +39,7 @@ pub use element::{
     is_slash_command_draft, mount_transition,
 };
 pub use focus::{
-    FieldFocusPlan, GestureFocus, field_focus_plan, should_blur_after_gesture,
+    FieldFocusPlan, GestureFocus, field_focus_plan, field_left, should_blur_after_gesture,
     should_focus_after_gesture,
 };
 pub use presentation::{

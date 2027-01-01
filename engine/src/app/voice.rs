@@ -572,6 +572,8 @@ impl App {
                 full: false,
             });
             self.audio.browser_record_control = Some((id, receiver));
+            // Nothing is written meanwhile, and a phone's keyboard goes.
+            self.writing = false;
             self.os_requests
                 .push(OsRequest::StartRecording { id, limits });
             self.dirty = true;

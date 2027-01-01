@@ -570,6 +570,19 @@ impl Shell {
         self.run(Work::ClearRoomFilterActive);
     }
 
+    /// The phone's text field has lost the focus: the app hears of it at once, as the next tap may
+    /// come before the next beat. In the middle of work of ours (a control of the field gives the
+    /// focus to another, a window takes it) nobody knows yet who has it in the end: the sync after
+    /// that work says it.
+    pub(crate) fn field_left(&self) {
+        if self.stopped() || self.busy.get() {
+            return;
+        }
+        if let Ok(mut app) = self.app.try_borrow_mut() {
+            field::field_left(&mut app);
+        }
+    }
+
     /// Handles a tap on the phone Send block beside the message box: submits the composer
     /// when enabled while preserving soft-keyboard focus state (no blur if open, no
     /// unsolicited open if the timeline was focused).

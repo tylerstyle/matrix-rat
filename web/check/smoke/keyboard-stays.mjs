@@ -8,21 +8,25 @@ import { findCenter, focusComposer, tapText, touchId } from "./driver/phone.mjs"
 
 const OWN = "Good to know";
 const OTHERS = "Morning! Is";
+const PALETTE = "Command palette";
+// What is begun in the message box, and the tap that gives it up.
+const BEGUN = [["Editing", "✕"], ["Replying", "✕"], ["a.txt", "✕"], ["Thread reply", "← back"]];
 
 export async function keyboardAfterTaps() {
   const page = await Page.open("keyboard-after-taps", null, 390, 844);
   await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
   await page.size(390, 844, true);
 
-  // Each case begins on a new page, with #rust open and the keyboard closed.
-  const inRust = async () => {
+  const keyboard = () => page.eval(`(() => {
+    const el = document.activeElement;
+    const open = el?.closest?.("#field") && el.getAttribute("inputmode") !== "none";
+    return { open: open ? el.id : "", ...window.__keys };
+  })()`);
+  // A new page, for each group of cases.
+  const load = async () => {
     await page.navigate(demoUrl);
     await page.waitText("Rooms");
     await page.waitGeometry((g) => g.rows > 25 && fits(g));
-    await tapText(page, "‹ Rooms");
-    await page.waitText(" design");
-    await tapText(page, " rust", 0, 25);
-    await page.waitText(OWN);
     // How often the field gets the focus and loses it, and whether it gets it before the page is
     // through with the finger's leaving: iOS opens its keyboard for nothing later.
     await page.eval(`(() => {
@@ -35,15 +39,28 @@ export async function keyboardAfterTaps() {
       field.addEventListener("blur", () => { window.__keys.lost += 1; });
     })()`);
   };
-  const keyboard = () => page.eval(`(() => {
-    const el = document.activeElement;
-    const open = el?.closest?.("#field") && el.getAttribute("inputmode") !== "none";
-    return { open: open ? el.id : "", ...window.__keys };
-  })()`);
+  // #rust, with nothing begun in its message box and the keyboard closed: each case begins there.
+  const inRust = async () => {
+    for (const [begun, tap] of BEGUN) {
+      if (!(await page.find(begun))) continue;
+      await tapText(page, tap);
+      if (!(await page.waitGone(begun, 5000))) throw new Error(`still there from the case before: ${begun}`);
+    }
+    await tapText(page, "‹ Rooms");
+    await page.waitText(" design");
+    await tapText(page, " rust", 0, 25);
+    await page.waitText(OWN);
+    await sleep(100);
+    const now = await keyboard();
+    if (now.open) throw new Error(`the keyboard is open in a room that was just opened: ${now.open}`);
+  };
   const write = async () => {
     await focusComposer(page);
     if ((await keyboard()).open !== "field-text") throw new Error("a tap into the message box opens no keyboard");
   };
+  // The phone's own key that closes its keyboard. (The next tap may be quicker than the app's own
+  // beat: nothing waits here.)
+  const putAway = () => page.eval("document.activeElement?.blur()");
   const press = async (words) => {
     const at = await findCenter(page, words);
     await page.longPress(at[0], at[1], 650, touchId());
@@ -68,8 +85,9 @@ export async function keyboardAfterTaps() {
     `${now.open || "no field"}, focus ${now.inTap - from.inTap} in the tap, ${now.later - from.later} later, lost ${now.lost - from.lost}`;
 
   const opened = [];
+  await load();
   for (const [message, entry, shows] of [
-    [OWN, "Edit", "Editing"], [OTHERS, "Reply ", "Replying"], [OTHERS, "Reply in thread", "Thread"],
+    [OWN, "Edit", "Editing"], [OTHERS, "Reply ", "Replying"], [OTHERS, "Reply in thread", "Thread reply"],
   ]) {
     await inRust();
     const before = await keyboard();
@@ -87,6 +105,7 @@ export async function keyboardAfterTaps() {
     opened.every((one) => one.fits), opened.map((one) => one.says).join("; "));
 
   const kept = [];
+  await load();
   for (const [what, prepare, tap, gone] of [
     ["the cross of a file", attach, () => tapText(page, "✕"), "a.txt"],
     ["the cross of a reply", () => choose(OTHERS, "Reply "), () => tapText(page, "✕"), "Replying"],
@@ -98,8 +117,7 @@ export async function keyboardAfterTaps() {
       await prepare();
       await sleep(300);
       if (open) await write();
-      else await page.eval("document.activeElement?.blur()");
-      await sleep(300);
+      else await putAway();
       const before = await keyboard();
       await tap();
       const done = !gone || await page.waitGone(gone, 5000);
@@ -116,30 +134,36 @@ export async function keyboardAfterTaps() {
     kept.every((one) => one.fits), kept.map((one) => one.says).join("; "));
 
   const closed = [];
-  const inDesign = () => page.waitText("#design", 5000);
+  await load();
   for (const [what, tap, shows = async () => true] of [
+    // (Of the row above the chat, where a room is its first letter and what is new there. That is
+    // gone once it was opened, so these come first, and each has a room of its own.)
+    ["a room of the row", (open) => tapText(page, open ? "D ⁵" : "B ²"),
+      (open) => page.waitText(open ? "#design" : "The usual place?", 5000)],
     ["a message", () => tapText(page, OTHERS)],
     ["nothing", async () => {
       const [x, y] = await findCenter(page, "3 Message");
       await page.tap(x, y - (await page.geometry()).cellH, touchId());
     }],
-    ["a message's menu", () => press(OTHERS)],
+    ["a message's menu, closed again", async () => {
+      await press(OTHERS);
+      await page.waitText("Reply in thread", 5000);
+      await sleep(300);
+      await tapText(page, "3 Message");
+    }, () => page.waitGone("Reply in thread", 5000)],
     ["a room", async () => {
       await tapText(page, "‹ Rooms");
       await page.waitText(" design");
       await sleep(300);
       await tapText(page, " design", 0, 25);
-    }, inDesign],
-    // (Of the row above the chat, where a room is its first letter and what is new there.)
-    ["a room of the row", () => tapText(page, "D ⁵"), inDesign],
+    }, () => page.waitText("#design", 5000)],
   ]) {
     for (const open of [true, false]) {
       await inRust();
       if (open) await write();
-      await sleep(300);
       const before = await keyboard();
-      await tap();
-      const there = await shows();
+      await tap(open);
+      const there = await shows(open);
       await sleep(500);
       const now = await keyboard();
       closed.push({
@@ -150,5 +174,81 @@ export async function keyboardAfterTaps() {
   }
   ok("a tap on a room, a message, its menu or nothing closes the keyboard and opens none",
     closed.every((one) => one.fits), closed.map((one) => one.says).join("; "));
+
+  // The palette has a field of its own over the message box. From the key bar, with real touches.
+  await load();
+  const bar = async (key) => (await page.keybarState()).keys[key];
+  const openPalette = async (at) => {
+    await page.tap(at[0], at[1], touchId());
+    if (!(await page.waitText(PALETTE, 5000))) throw new Error("the key bar opens no palette");
+    await sleep(100);
+    if ((await keyboard()).open !== "field-line") throw new Error("the palette has no keyboard");
+  };
+  const tapEsc = async () => {
+    const at = await bar("esc");
+    await page.tap(at[0], at[1], touchId());
+  };
+  // (The row of rooms lies beside the window, out of reach.)
+  const tapBeside = () => tapText(page, "‹ Rooms");
+  const goThere = [
+    ["a tap on it", () => tapText(page, " design")],
+    ["Go", () => page.eval(`document.getElementById("field-line").dispatchEvent(
+      new InputEvent("beforeinput", { inputType: "insertLineBreak", cancelable: true, bubbles: true }))`)],
+    ["↵ of the key bar", async () => {
+      const at = await bar("enter");
+      await page.tap(at[0], at[1], touchId());
+    }],
+  ];
+  let seen = [];
+  const look = async (what, wanted, shows) => {
+    const there = await page.waitGone(PALETTE, 5000) && await page.waitText(shows, 5000);
+    await sleep(400);
+    const now = await keyboard();
+    seen.push({ fits: there && now.open === wanted, says: `${what}: ${now.open || "no field"}` });
+  };
+  for (const open of [true, false]) {
+    const before = open ? "open" : "closed";
+    for (const [how, close] of [["Esc", tapEsc], ["a tap beside it", tapBeside]]) {
+      await inRust();
+      if (open) await write();
+      await openPalette(await bar("palette"));
+      await close();
+      await look(`closed by ${how}, ${before} before`, open ? "field-text" : "", OWN);
+    }
+    for (const [how, go] of goThere) {
+      await inRust();
+      if (open) await write();
+      await openPalette(await bar("palette"));
+      await page.cmd("Input.insertText", { text: "desig" });
+      await page.waitText(" design", 5000);
+      await sleep(100);
+      await go();
+      await look(`a room by ${how}, ${before} before`, "", "New palette is up");
+    }
+  }
+  ok("the palette leaves the keyboard as it was, and a room that is opened from it shows none",
+    seen.every((one) => one.fits), seen.map((one) => one.says).join("; "));
+
+  // More than once: the app's own beat, four times a second, may come between the two.
+  seen = [];
+  for (let i = 0; i < 4; i += 1) {
+    await inRust();
+    await write();
+    const at = await bar("palette");
+    await putAway();
+    await openPalette(at);
+    await tapEsc();
+    await look("before the palette", "", OWN);
+
+    await inRust();
+    await write();
+    await openPalette(at);
+    const beside = await findCenter(page, "‹ Rooms");
+    await putAway();
+    await page.tap(beside[0], beside[1], touchId());
+    await look("in the palette", "", OWN);
+  }
+  ok("a keyboard that was put away stays away when the palette closes, however quick the next tap is",
+    seen.every((one) => one.fits), seen.map((one) => one.says).join("; "));
   await page.close();
 }

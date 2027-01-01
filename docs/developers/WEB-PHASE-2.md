@@ -189,7 +189,9 @@ never in the page.
 - After a tap on anything but a text, the keyboard is there while the user writes, which the app says
   (`engine/src/app/text_field/writing.rs`): `Edit` and `Reply` open it, the cross of a file leaves it as
   it is, a room or a message closes it. That the composer has the keys says too little: it has them in
-  every opened room.
+  every opened room. The key bar's keys and the keyboard's own `Go` go by the same, and a window over
+  the composer leaves the keyboard as it was before. The app hears of the field's `blur` at once: the
+  next tap may come before the next beat.
 - With the messages in focus the field shows the draft but is not focused, so a letter typed on a
   phone never reaches the messages' one-key actions.
 

@@ -2,12 +2,12 @@
 //! box, leaves the user there, or leads elsewhere.
 
 use matrix_rat_engine::engine::{
-    App, ColorScheme, Config, InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-    NothingHere, Picked, Platform, ShellCommand, Source, draw,
+    App, BarKey, ColorScheme, Config, InputEvent, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind, NothingHere, Picked, Platform, ShellCommand, Source, draw,
 };
 use ratzilla::ratatui::{Terminal, backend::TestBackend};
 
-use super::{FieldFocusPlan, GestureFocus, field_focus_plan};
+use super::{FieldFocusPlan, GestureFocus, field_focus_plan, field_left};
 use crate::field::FieldTarget;
 use crate::storage::{BrowserStorage, MemoryStore};
 
@@ -23,12 +23,13 @@ impl Phone {
     /// With a room of the demo open, and the keyboard closed.
     fn in_room(name: &str) -> Self {
         let storage = Box::new(BrowserStorage::new(MemoryStore::default()));
-        let config = Config::parse("").unwrap();
+        let config = Config::parse("record_voice = true").unwrap();
         let probes = Box::new(NothingHere);
         let mut app = App::new_in_scheme(&config, storage, probes, None, ColorScheme::Dark);
         app.set_platform(Platform::Browser);
         app.set_coarse_pointer(true);
         app.set_key_bar(true);
+        app.set_voice_recording_supported(true);
         app.add_demo_space();
         let mut phone = Self {
             app,
@@ -123,12 +124,54 @@ impl Phone {
     }
 
     fn tap_box(&mut self) {
-        let (column, row) = self.find("3 Message", true);
-        self.touch((column + 2, row + 1), MouseButton::Left);
+        let (column, row) = self.find("╭ 3 ", true);
+        self.touch((column + 4, row + 1), MouseButton::Left);
+    }
+
+    fn resize(&mut self, width: u16, height: u16) {
+        self.terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        self.follow(GestureFocus::None);
+    }
+
+    fn scroll_up(&mut self) {
+        self.app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }));
+        self.follow(GestureFocus::None);
     }
 
     fn long_press(&mut self, words: &str) {
         self.touch(self.find(words, false), MouseButton::Right);
+    }
+
+    /// A key of the key bar.
+    fn press(&mut self, key: BarKey) {
+        let event = self.app.press_bar_key(key);
+        self.app.on_event(event.expect("the key does something"));
+        self.follow(GestureFocus::KeyOrBar);
+    }
+
+    /// `Go` of the phone's own keyboard.
+    fn go(&mut self) {
+        assert!(self.keyboard);
+        self.app.on_event(InputEvent::Shell(ShellCommand::Submit));
+        self.follow(GestureFocus::Preserve);
+    }
+
+    /// The phone's own key that puts its keyboard away. The next tap comes before anything else.
+    fn put_away(&mut self) {
+        self.keyboard = false;
+        field_left(&mut self.app);
+    }
+
+    /// With the palette open, and what there is for `words`.
+    fn look_up(&mut self, words: &str) {
+        self.press(BarKey::Palette);
+        assert!(self.keyboard, "the palette is there to type in");
+        self.type_in(words);
     }
 
     fn shows(&self, words: &str) -> bool {
@@ -155,6 +198,9 @@ impl Phone {
         self.follow(GestureFocus::None);
     }
 }
+
+/// What a test does with the phone.
+type Step = fn(&mut Phone);
 
 const OWN: &str = "Good to know";
 const OTHERS: &str = "Morning! Is";
@@ -184,10 +230,43 @@ fn what_is_begun_by_a_tap_to_be_written_opens_the_keyboard() {
     }
 }
 
+/// With the key bar, and out of the palette, whose own field has the keyboard.
+#[test]
+fn what_is_begun_by_a_key_to_be_written_opens_the_keyboard() {
+    let begin: [(&str, Step); 4] = [
+        ("Replying", |phone| {
+            phone.long_press(OTHERS);
+            phone.press(BarKey::Enter);
+        }),
+        ("Editing", |phone| {
+            phone.look_up("edit your last");
+            phone.press(BarKey::Enter);
+        }),
+        ("/notice", |phone| {
+            phone.look_up("send a notice");
+            phone.go();
+        }),
+        ("/notice", |phone| {
+            phone.look_up("send a notice");
+            phone.tap_last("Send a notice");
+        }),
+    ];
+    for (begun, begin) in begin {
+        for keyboard in [false, true] {
+            let mut phone = Phone::in_room("rust");
+            if keyboard {
+                phone.tap_box();
+            }
+            begin(&mut phone);
+            assert!(phone.shows(begun), "{}", phone.screen());
+            assert!(phone.keyboard, "{begun}, before: {keyboard}");
+        }
+    }
+}
+
 #[test]
 fn what_leaves_the_user_in_the_message_box_leaves_the_keyboard_as_it_is() {
-    type Step = fn(&mut Phone);
-    let cases: [(&str, Step, Step); 5] = [
+    let cases: [(&str, Step, Step); 6] = [
         (
             "the cross of a file",
             |phone| phone.attach(),
@@ -222,6 +301,18 @@ fn what_leaves_the_user_in_the_message_box_leaves_the_keyboard_as_it_is() {
         ),
         ("a reaction", |_| {}, |phone| phone.tap("👍")),
         (
+            "the way to the newest message",
+            |phone| {
+                phone.resize(41, 20);
+                phone.scroll_up();
+                assert!(phone.shows("newest"), "{}", phone.screen());
+            },
+            |phone| {
+                phone.tap("↓ newest");
+                assert!(!phone.shows("newest"), "{}", phone.screen());
+            },
+        ),
+        (
             "a completion",
             |phone| phone.type_in("@car"),
             |phone| {
@@ -237,9 +328,7 @@ fn what_leaves_the_user_in_the_message_box_leaves_the_keyboard_as_it_is() {
             if keyboard {
                 phone.tap_box();
             } else {
-                // The phone's own key for it.
-                phone.keyboard = false;
-                phone.follow(GestureFocus::None);
+                phone.put_away();
             }
             tap(&mut phone);
             assert_eq!(phone.keyboard, keyboard, "{what}");
@@ -249,8 +338,7 @@ fn what_leaves_the_user_in_the_message_box_leaves_the_keyboard_as_it_is() {
 
 #[test]
 fn what_leads_out_of_the_message_box_closes_the_keyboard_and_opens_none() {
-    type Step = fn(&mut Phone);
-    let cases: [(&str, Step); 6] = [
+    let cases: [(&str, Step); 16] = [
         ("a message", |phone| phone.tap(OTHERS)),
         ("the room list", |phone| phone.tap("‹ Rooms")),
         ("nothing", |phone| {
@@ -267,6 +355,44 @@ fn what_leads_out_of_the_message_box_closes_the_keyboard_and_opens_none() {
         ("a room", |phone| {
             phone.tap("‹ Rooms");
             phone.tap("design");
+        }),
+        ("the room that mentions the user", |phone| {
+            phone.tap("@1");
+            assert!(phone.shows("#design"), "{}", phone.screen());
+        }),
+        ("the microphone", |phone| phone.tap("🎤")),
+        ("the key for the microphone", |phone| {
+            phone.press(BarKey::Record);
+        }),
+        ("the paper clip", |phone| phone.tap("📎")),
+        ("the emoji window", |phone| phone.tap("🙂")),
+        ("an emoji out of it", |phone| {
+            phone.tap("🙂");
+            let rev = phone.app.browser_emoji_state().unwrap().rev;
+            phone.app.emoji_pick_at(0, rev, false);
+            phone.follow(GestureFocus::None);
+            assert!(!phone.app.composer_text().is_empty());
+        }),
+        ("the box's own menu", |phone| {
+            let (column, row) = phone.find("3 Message", true);
+            phone.touch((column + 2, row + 1), MouseButton::Right);
+            phone.tap("Paste");
+        }),
+        ("the key up to the messages", |phone| {
+            phone.press(BarKey::Up);
+        }),
+        // (Windows with nothing to type in, and the way back from there.)
+        ("the settings", |phone| {
+            phone.look_up("settings");
+            phone.go();
+            assert!(!phone.keyboard && phone.shows("Settings"));
+            phone.press(BarKey::Esc);
+        }),
+        ("the help", |phone| {
+            phone.look_up("this help");
+            phone.tap_last("This help");
+            assert!(!phone.keyboard && !phone.shows("Command palette"));
+            phone.press(BarKey::Esc);
         }),
     ];
     for (what, tap) in cases {
@@ -297,8 +423,7 @@ fn a_tap_on_a_room_that_is_shown_with_the_chat_closes_the_keyboard_also_on_the_o
     // In the list beside it, on a tablet.
     for (room, title) in [(" design", "#design"), (" rust", "#rust")] {
         let mut tablet = Phone::in_room("rust");
-        tablet.terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-        tablet.follow(GestureFocus::None);
+        tablet.resize(100, 30);
         tablet.tap_box();
         assert!(tablet.keyboard);
         tablet.tap(room);
@@ -307,16 +432,179 @@ fn a_tap_on_a_room_that_is_shown_with_the_chat_closes_the_keyboard_also_on_the_o
     }
 }
 
+/// The ways to close a window again.
+const CLOSE: [(&str, Step); 3] = [
+    ("Esc", |phone| phone.press(BarKey::Esc)),
+    ("its own esc", |phone| phone.tap("Esc")),
+    ("a tap beside it", |phone| {
+        phone.touch((0, 0), MouseButton::Left);
+    }),
+];
+
 /// The phone closes its keyboard by itself, too: with a key of its own. The box still has the keys
 /// then, and a window over it that is closed leaves them there.
 #[test]
 fn a_keyboard_that_was_put_away_does_not_come_back_as_a_window_closes() {
     let mut phone = Phone::writing_in("rust");
-    phone.keyboard = false;
-    phone.follow(GestureFocus::None);
+    phone.put_away();
     phone.long_press(OTHERS);
     assert!(phone.shows("Reply "), "{}", phone.screen());
     phone.tap("3 Message");
     assert!(!phone.shows("Reply "), "{}", phone.screen());
     assert!(!phone.keyboard);
+
+    let mut wrong = Vec::new();
+    for in_the_window in [false, true] {
+        for (how, close) in CLOSE {
+            let mut phone = Phone::writing_in("rust");
+            if !in_the_window {
+                phone.put_away();
+            }
+            phone.press(BarKey::Palette);
+            assert!(phone.keyboard && phone.shows("Command palette"));
+            if in_the_window {
+                phone.put_away();
+            }
+            close(&mut phone);
+            assert!(!phone.shows("Command palette"), "{}", phone.screen());
+            if phone.keyboard {
+                wrong.push(format!("{how}, put away in it: {in_the_window}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "it is back: {wrong:#?}");
+}
+
+#[test]
+fn a_window_that_is_closed_again_leaves_the_keyboard_as_it_was_before() {
+    let windows: [(&str, Step); 3] = [
+        ("Command palette", |phone| {
+            phone.press(BarKey::Palette);
+            // On nothing in the window, which says nothing about what is below it.
+            phone.tap("Command palette");
+        }),
+        (" Find ", |phone| {
+            phone.look_up("find in this room");
+            phone.go();
+        }),
+        ("Start a poll", |phone| {
+            phone.look_up("start a poll");
+            phone.press(BarKey::Enter);
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (title, open) in windows {
+        for (how, close) in CLOSE {
+            for keyboard in [false, true] {
+                let mut phone = Phone::in_room("rust");
+                if keyboard {
+                    phone.tap_box();
+                }
+                open(&mut phone);
+                assert!(phone.shows(title), "{}", phone.screen());
+                assert!(phone.keyboard, "{title}");
+                close(&mut phone);
+                assert!(!phone.shows(title), "{}", phone.screen());
+                if phone.keyboard != keyboard {
+                    wrong.push(format!("{title}, {how}, before: {keyboard}"));
+                }
+            }
+        }
+    }
+    // A command that has nothing to do with the message box is no more than that.
+    let run: [(&str, Step); 3] = [
+        ("Go", Phone::go),
+        ("↵", |phone| phone.press(BarKey::Enter)),
+        ("a tap", |phone| phone.tap_last("Next theme")),
+    ];
+    for (how, run) in run {
+        for keyboard in [false, true] {
+            let mut phone = Phone::in_room("rust");
+            if keyboard {
+                phone.tap_box();
+            }
+            phone.look_up("next theme");
+            run(&mut phone);
+            assert!(!phone.shows("Command palette"), "{}", phone.screen());
+            if phone.keyboard != keyboard {
+                wrong.push(format!("a command by {how}, before: {keyboard}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not as before: {wrong:#?}");
+}
+
+#[test]
+fn a_room_that_was_looked_up_is_opened_to_be_read() {
+    let look: [(&str, Step); 2] = [
+        ("the palette", |phone| phone.look_up("design")),
+        ("the room list", |phone| {
+            phone.tap("‹ Rooms");
+            phone.tap("type to filter");
+            assert!(phone.keyboard, "{}", phone.screen());
+            phone.type_in("design");
+        }),
+    ];
+    let open: [(&str, Step); 3] = [
+        ("Go", Phone::go),
+        ("↵", |phone| phone.press(BarKey::Enter)),
+        ("a tap", |phone| phone.tap_last(" design")),
+    ];
+    let mut wrong = Vec::new();
+    for (place, look) in look {
+        for (how, open) in open {
+            for keyboard in [false, true] {
+                let mut phone = Phone::in_room("rust");
+                if keyboard {
+                    phone.tap_box();
+                }
+                look(&mut phone);
+                open(&mut phone);
+                assert!(phone.shows("#design"), "{}", phone.screen());
+                assert!(phone.shows("New palette is up"), "{}", phone.screen());
+                if phone.keyboard {
+                    wrong.push(format!("{place}, {how}, before: {keyboard}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "the keyboard is there: {wrong:#?}");
+}
+
+#[test]
+fn a_thread_is_left_to_read_by_the_key_as_by_the_arrow() {
+    let leave: [(&str, Step); 2] = [
+        ("Esc", |phone| phone.press(BarKey::Esc)),
+        ("the arrow", |phone| phone.tap("← back")),
+    ];
+    for (how, leave) in leave {
+        let mut phone = Phone::in_room("matrix-rat");
+        // (The line under the message: the keys stay in the message box, there and after it.)
+        phone.tap("2 replies");
+        assert!(phone.shows("Threads work too"), "{}", phone.screen());
+        assert!(!phone.keyboard, "a thread is opened to be read");
+        phone.tap_box();
+        assert!(phone.keyboard);
+        leave(&mut phone);
+        assert!(!phone.shows("Threads work too"), "{}", phone.screen());
+        assert!(phone.shows("Welcome to the demo"), "{}", phone.screen());
+        assert!(!phone.keyboard, "{how}");
+    }
+}
+
+/// What a key of the phone does in the message box, while it stays there.
+#[test]
+fn what_is_sent_leaves_the_keyboard_open() {
+    let send: [(&str, Step); 3] = [
+        ("Go", Phone::go),
+        ("➤", |phone| phone.tap_last("➤")),
+        ("↵", |phone| phone.press(BarKey::Enter)),
+    ];
+    for (how, send) in send {
+        let mut phone = Phone::writing_in("rust");
+        phone.type_in("On my way");
+        send(&mut phone);
+        assert!(phone.shows("On my way"), "{}", phone.screen());
+        assert!(phone.keyboard, "{how}");
+    }
 }
