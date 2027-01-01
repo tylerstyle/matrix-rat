@@ -107,7 +107,7 @@ impl World {
             let aside = self.app.drafts.aside.contains_key(&scope);
             let stashed = !self.app.attach.stashed(&scope).is_empty();
             let editing = self.editing() && self.app.attach_scope().as_ref() == Some(&scope);
-            if !(self.changed.contains(&scope) || aside || stashed || editing) {
+            if !(self.changed.contains_key(&scope) || aside || stashed || editing) {
                 continue;
             }
             let mut there = self.texts_of(&scope);

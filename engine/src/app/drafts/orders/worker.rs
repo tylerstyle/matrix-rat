@@ -60,7 +60,8 @@ impl World {
                 ..
             } = inner
             {
-                self.changed.insert((room_id.clone(), thread.cloned()));
+                self.changed
+                    .insert((room_id.clone(), thread.cloned()), None);
                 let (Outgoing::Text { plain, .. }
                 | Outgoing::Emote { plain, .. }
                 | Outgoing::Notice { plain, .. }) = message

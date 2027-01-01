@@ -176,8 +176,10 @@ struct World {
     /// The words the user has seen since the app was started: typed, opened, or in the
     /// composer for a while.
     in_view: HashSet<String>,
-    /// The conversations whose draft the user has changed since the app was started.
-    changed: HashSet<Scope>,
+    /// The conversations whose draft the user has changed since the app was started, with what it was
+    /// before: who types something and takes it back has changed nothing. (None: they have, whatever
+    /// there is now. They have sent something, or changed a draft that the store had told.)
+    changed: HashMap<Scope, Option<String>>,
     /// Words that may be there twice: the user has changed a draft for which the drafts file
     /// has a text with them as well, or they are in the store below a draft that the app was
     /// not told before the worker went, so that it cannot know they are.
@@ -282,7 +284,7 @@ impl World {
             read: None,
             words: BTreeMap::new(),
             in_view: HashSet::new(),
-            changed: HashSet::new(),
+            changed: HashMap::new(),
             may_double: HashSet::new(),
             in_file: HashSet::new(),
             unsaid: HashSet::new(),
@@ -417,10 +419,17 @@ impl World {
 
     /// The user has changed the drafts, which were `before`.
     fn changed_since(&mut self, before: [Option<String>; 3]) {
-        let after = self.drafts();
+        let after = self.drafts().map(Option::unwrap_or_default);
+        let before = before.map(Option::unwrap_or_default);
         let changed = before.into_iter().zip(after).zip(Self::scopes());
-        let changed = changed.filter(|((before, after), _)| before != after);
-        self.changed.extend(changed.map(|(_, scope)| scope));
+        for ((before, after), scope) in changed.filter(|((before, after), _)| before != after) {
+            let was = self.changed.entry(scope.clone()).or_insert(Some(before));
+            if self.app.drafts.told.contains(&scope) {
+                *was = None;
+            } else if *was == Some(after) {
+                self.changed.remove(&scope);
+            }
+        }
     }
 
     /// The session ends, and the app is closed at the login screen: mostly before it has heard
@@ -765,7 +774,7 @@ fn an_order_is_the_same_at_each_run() {
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 130] = [
+const FAILED_ONCE: [u64; 132] = [
     77,
     109,
     200,
@@ -896,6 +905,8 @@ const FAILED_ONCE: [u64; 130] = [
     13000008826,
     13000009853,
     13000013564,
+    13000065183,
+    13000066325,
 ];
 
 #[test]

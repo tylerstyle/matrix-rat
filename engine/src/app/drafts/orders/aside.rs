@@ -296,7 +296,6 @@ impl World {
             return true;
         };
         let gone: Vec<bool> = self.asides.iter().map(|aside| aside.gone).collect();
-        let before = self.store.clone();
         let shelf = Shelf {
             dice: RefCell::new(&mut dice),
             cuts: RefCell::new(self.cuts.as_mut()),
@@ -315,14 +314,15 @@ impl World {
         let (unreadable, found) = (shelf.unreadable.take(), shelf.found.take());
         let over = shelf.over.get();
         self.waiting = Some(dice);
-        for (scope, text) in &self.store {
-            let before = before.get(scope).map_or("", String::as_str);
-            let before: HashSet<&str> = words_of(before).collect();
-            let brought = words_of(text).filter(|word| !before.contains(word));
-            self.brought.extend(brought.map(str::to_owned));
-        }
+        let of_asides = words_in(self.asides.iter());
         let mut said = Vec::new();
         for CameBack { places, note } in taken.came_back {
+            // (Also what was there already as the start looked for it.)
+            let there = places.iter().flatten();
+            let there = there.filter_map(|scope| self.store.get(scope));
+            let brought = there.flat_map(|text| words_of(text));
+            let brought = brought.filter(|word| of_asides.contains(*word));
+            self.brought.extend(brought.map(str::to_owned));
             said.push(places.clone());
             // (None: it cannot say where.)
             let anywhere = || Self::scopes().into();
