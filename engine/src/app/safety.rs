@@ -223,7 +223,8 @@ impl super::App {
     pub(super) fn on_report_result(&mut self, result: Result<(), String>) {
         match result {
             Ok(()) => self.show_toast("Message reported"),
-            Err(err) => self.show_toast(format!("Could not report message: {err}")),
+            // (As a toast alone the reason is cut on a phone, or gone before it is read.)
+            Err(err) => self.tell_until_read(&format!("Could not report message: {err}")),
         }
     }
 
@@ -767,6 +768,38 @@ mod tests {
             sent.as_slice(),
             [MatrixCmd::ReportContent { reason: None, .. }]
         ));
+    }
+
+    /// The status line of a phone showed "Could not report message: the serve…", for a moment.
+    #[test]
+    fn why_a_message_was_not_reported_can_be_read_whole_on_a_phone_too() {
+        let said = "The server did not accept it. ".repeat(5);
+        let long = format!("not allowed ({})", said.trim());
+        for (width, height, phone) in [(41, 23, true), (80, 24, false)] {
+            for why in ["the server could not be reached", &long] {
+                let at = format!("{width}x{height}");
+                let whole = format!("Could not report message: {why}");
+                let (mut app, _, _commands) = connected();
+                if phone {
+                    app.set_platform(crate::platform::Platform::Browser);
+                    app.set_key_bar(true);
+                }
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                app.on_matrix(MatrixEvent::ReportResult(Err(why.to_owned())));
+                screen(&mut app, &mut terminal);
+                assert!(matches!(app.modal, Some(Modal::Toast(_))), "{at}");
+                let words = crate::app::inventory::words_in_the_window(&app, &terminal);
+                assert!(words.contains(&whole), "{at}: {words}");
+
+                // A window over a message that is being written would take its next letters.
+                app.modal = None;
+                type_text(&mut app, "hello");
+                app.on_matrix(MatrixEvent::ReportResult(Err(why.to_owned())));
+                assert!(app.modal.is_none(), "{at}");
+                assert_eq!(app.toast.as_ref().map(|it| it.0.as_str()), Some(&*whole));
+                assert_eq!(app.tell_later, [whole]);
+            }
+        }
     }
 
     #[test]
