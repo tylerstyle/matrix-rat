@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::Drafts;
 use crate::app::attach::Scope;
 use crate::app::{App, ComposeMode};
-use crate::matrix::below_stored;
+use crate::matrix::{below_stored, without_written};
 use crate::time::Instant;
 
 /// So long after the last change in the shell's own text field
@@ -195,13 +195,10 @@ impl App {
         // (A tick, which may bring it, draws nothing by itself.)
         self.dirty = true;
         // What was written since the conversation was opened went below it into the store.
-        // Where the worker was restarted since, that is what it read.
+        // Where the worker was restarted since, that is what it read. (Two older stores may
+        // have had it: then it is there twice.)
         let written = self.drafts.stored.remove(&scope).unwrap_or_default();
-        let unseen: &str = match text.strip_suffix(written.as_str()) {
-            Some("") => "",
-            Some(above) if !written.is_empty() => above.strip_suffix("\n\n").unwrap_or(&text),
-            _ => &text,
-        };
+        let unseen = without_written(&text, &written);
         // (What an older session of this run was given at its end is in there, too, and is not
         // from before.)
         self.offline_drafts.told_first(&scope, unseen);
