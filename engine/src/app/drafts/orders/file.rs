@@ -86,57 +86,21 @@ impl World {
         texts
     }
 
-    /// The text of the drafts file comes to what this run has. Where the user has changed
-    /// nothing it takes the place of the stored one, and every word is there once. Else both
-    /// stay: what is in both may be there twice, and what the user has sent or deleted of the
-    /// file's since is back. So does a stored draft that was to be replaced.
+    /// The text of the drafts file takes the place of the stored one, and every word is there
+    /// once. But where that was not seen both stay, and the app does not know that the store may
+    /// have some of it already: that is there twice, and what the user has sent or deleted of it
+    /// since is back. (What a store has for certain is in no file.)
     fn file_comes(&mut self, drafts: &[PendingDraft]) {
-        for draft in drafts {
+        for draft in drafts.iter().filter(|draft| draft.below_stored) {
             let scope = (draft.room_id.clone(), draft.thread.clone());
-            // (Then it is what became of it that stays.)
-            let kept = &self.app.offline_drafts;
-            if kept.was_stored_before(ME, &scope, &draft.text) {
-                continue;
-            }
-            if !draft.below_stored {
-                self.older_ones_go(&scope);
-            }
-            let stored = self.store.get(&scope).cloned();
-            if draft.below_stored && !self.app.drafts.told.contains(&scope) {
-                // (Nor does the app know then that the store has it already. What a store has
-                // for certain is in no file.)
-                let confirmed = self.confirmed.get(&scope).map(|(text, _)| text.as_str());
-                let confirmed: HashSet<&str> = words_of(confirmed.unwrap_or_default()).collect();
-                let twice = words_of(stored.as_deref().unwrap_or_default());
-                let twice = twice.filter(|word| words_of(&draft.text).any(|it| it == *word));
-                let twice = twice.filter(|word| !confirmed.contains(word));
-                let twice: Vec<String> = twice.map(str::to_owned).collect();
-                self.may_return.extend(twice.iter().cloned());
-                self.may_double.extend(twice);
-            }
-            let aside = self.app.drafts.aside.contains_key(&scope);
-            let stashed = !self.app.attach.stashed(&scope).is_empty();
-            let editing = self.editing() && self.app.attach_scope().as_ref() == Some(&scope);
-            if !(self.changed.contains_key(&scope) || aside || stashed || editing) {
-                continue;
-            }
-            let mut there = self.texts_of(&scope);
-            there.extend(stored);
-            let there: HashSet<&str> = there.iter().flat_map(|text| words_of(text)).collect();
-            for word in words_of(&draft.text) {
-                if there.contains(word) {
-                    self.may_double.insert(word.to_owned());
-                }
-                if self.words[word].1 != Fate::Written {
-                    self.may_return.insert(word.to_owned());
-                }
-            }
-            for word in there {
-                let fate = &mut self.words.get_mut(word).expect("a word").1;
-                if *fate == Fate::Replaced && !draft.below_stored {
-                    *fate = Fate::Open;
-                }
-            }
+            let confirmed = self.confirmed.get(&scope).map(|(text, _)| text.as_str());
+            let confirmed: HashSet<&str> = words_of(confirmed.unwrap_or_default()).collect();
+            let twice = words_of(self.store.get(&scope).map_or("", String::as_str));
+            let twice = twice.filter(|word| words_of(&draft.text).any(|it| it == *word));
+            let twice = twice.filter(|word| !confirmed.contains(word));
+            let twice: Vec<String> = twice.map(str::to_owned).collect();
+            self.may_return.extend(twice.iter().cloned());
+            self.may_double.extend(twice);
         }
     }
 
@@ -184,28 +148,6 @@ impl World {
         let twice: Vec<String> = twice.map(str::to_owned).collect();
         self.may_return.extend(twice.iter().cloned());
         self.may_double.extend(twice);
-    }
-
-    /// The file takes the place of the stored draft at the top of the composer. With that goes
-    /// what this run had written below it before the worker went: the user has it as they left
-    /// it since, or has taken that away, and this is the older one of the two.
-    fn older_ones_go(&mut self, scope: &Scope) {
-        let Some(unseen) = self.app.unseen_draft_in_composer() else {
-            return;
-        };
-        if self.app.attach_scope().as_ref() != Some(scope) {
-            return;
-        }
-        let stored = self.app.drafts.unseen.as_ref().map_or(0, |it| it.stored);
-        let left = &self.app.composer.text()[stored..];
-        let left: HashSet<&str> = words_of(left).collect();
-        for word in words_of(&unseen[..stored]) {
-            let fate = &mut self.words.get_mut(word).expect("a word").1;
-            let older = self.below_unknown.contains(word) && !left.contains(word);
-            if *fate == Fate::Written && older {
-                *fate = Fate::Open;
-            }
-        }
     }
 
     /// `words` were sent or deleted: of one that was there twice, the other may be left.

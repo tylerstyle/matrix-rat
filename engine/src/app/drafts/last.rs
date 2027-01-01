@@ -63,11 +63,9 @@ impl OfflineDrafts {
                 }
                 self.file_changed = true;
             }
-            // (Only a draft that nobody has touched may still give way to that of the file. Where the
-            // last was no text nothing came, and the file still speaks of what the store has.)
-            let untouched =
-                || *text == self.as_told(owner, scope) && self.is_as_told(owner, scope, text);
-            if !text.is_empty() && !untouched() {
+            // (Where the last was no text nothing came, and the file still speaks of what the store
+            // has.)
+            if !text.is_empty() {
                 came_back.push(scope.clone());
             }
         }

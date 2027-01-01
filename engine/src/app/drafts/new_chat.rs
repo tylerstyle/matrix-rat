@@ -32,7 +32,6 @@ impl App {
                 self.drafts.unseen = self.draft_scope().map(|scope| Unseen {
                     scope,
                     text: stash,
-                    stored: 0,
                     shown: None,
                     reply: false,
                 });
@@ -54,18 +53,11 @@ impl App {
                     let before = self.drafts.unseen.take();
                     let before =
                         before.filter(|it| it.scope == scope && draft.starts_with(&it.text));
-                    let as_stored = self.drafts.stored.get(&scope) == Some(&draft)
-                        && !self.drafts.sent_by_us.contains_key(&scope);
-                    let (stored, reply) = match before {
-                        Some(unseen) => (unseen.stored, unseen.reply),
-                        None if as_stored => (draft.len(), false),
-                        None => (0, false),
-                    };
+                    let reply = before.is_some_and(|unseen| unseen.reply);
                     self.merge_saved_draft(&scope, &draft, true);
                     if let Some(unseen) = &mut self.drafts.unseen {
                         let replies = matches!(self.compose_mode, ComposeMode::Reply(_));
                         unseen.reply = reply || replies;
-                        unseen.stored = stored;
                     }
                 }
             }

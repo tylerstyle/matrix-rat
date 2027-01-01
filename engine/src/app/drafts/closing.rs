@@ -85,48 +85,25 @@ impl App {
                     below_stored,
                 } = draft;
                 let scope = (room_id, thread);
-                if scope.0.is_empty()
-                    || self.offline_drafts.was_stored_before(&owner, &scope, &text)
-                {
+                if scope.0.is_empty() {
                     continue;
                 }
-                // Nobody has touched it (see `take_untouched`), be it that this run has put it
-                // into a new store as it was.
-                let kept = &self.offline_drafts;
-                let untouched = |text: &String| kept.is_as_told(&owner, &scope, text);
+                let below_stored = below_stored || self.offline_drafts.may_have_its_own(&scope);
                 // This run's own draft there is in the store by now, and is not written in
                 // plain text: it stays, and the file's goes below it.
-                let resent = resend_only.get(&scope).map(|draft| &draft.text);
-                let sent = self.drafts.stored.get(&scope);
-                let ours = resent.is_some_and(|text| !untouched(text))
-                    || (self.drafts.sent_by_us.contains_key(&scope)
-                        && !sent.is_some_and(untouched));
-                match dirty.entry(scope.clone()) {
+                let ours =
+                    resend_only.contains_key(&scope) || self.drafts.sent_by_us.contains_key(&scope);
+                match dirty.entry(scope) {
                     Entry::Occupied(mut written) => {
                         let written = written.get_mut();
-                        if untouched(&written.text) {
-                            written.text =
-                                kept.with_file(&owner, &scope, &written.text, text, below_stored);
-                        } else if !holds(&written.text, &text) {
+                        if !holds(&written.text, &text) {
                             written.text = above(&text, &written.text);
                         }
-                        written.below_stored &=
-                            below_stored || kept.stays_below(&owner, &scope, &written.text);
+                        written.below_stored &= below_stored;
                     }
                     Entry::Vacant(_) if ours && text.trim().is_empty() => {}
                     Entry::Vacant(free) => {
-                        // (What nobody has touched is in the store, and goes with it.)
-                        let told = kept.as_told(&owner, &scope);
-                        let whole = kept.with_file(&owner, &scope, &told, text.clone(), false);
-                        // (All of what came back stays, so the file's goes below it. Were both
-                        // written, the next start would put them below it: until the user was
-                        // told, it says once more that this came back.)
-                        let all_stays = kept.is_new(&scope) && whole == above(&told, &text);
-                        let below_stored = below_stored
-                            || ours
-                            || all_stays
-                            || kept.stays_below(&owner, &scope, &whole);
-                        let text = if below_stored { text } else { whole };
+                        let below_stored = below_stored || ours;
                         free.insert(OfflineDraft { text, below_stored });
                     }
                 }

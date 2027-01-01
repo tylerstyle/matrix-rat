@@ -268,7 +268,7 @@ impl App {
             self.save_draft();
             Back::Composer
         } else {
-            let merged = self.put_unseen_elsewhere(&scope, text, None);
+            let merged = self.put_unseen_elsewhere(&scope, text, false);
             self.write_draft_of(scope, merged);
             Back::Waiting
         }

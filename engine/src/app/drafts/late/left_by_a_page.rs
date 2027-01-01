@@ -359,8 +359,8 @@ fn a_message_sent_right_before_a_reload_is_a_draft_only_until_it_is_queued() {
 /// The terminal app has a file for that, which holds only what no worker took.
 #[test]
 fn the_terminal_app_leaves_nothing_that_way() {
-    let mut run = Run::new(false);
-    run.read_file(KEPT, false);
+    let scope = ("!a:x".to_owned(), None);
+    let mut run = Run::with_file(Run::old_one(&scope), scope, &[(KEPT, false)]);
     run.work();
     run.app.perform(Action::OpenRoom(1));
     run.app.perform(Action::Focus(Pane::Composer));

@@ -171,7 +171,7 @@ fn a_half_written_reply_stays_one_below_the_text_of_the_drafts_file() {
     run.app.perform(Action::Reply);
     run.type_text("I think");
     begun_for_the_chat(&mut run, "hello ann");
-    run.read_file("from the file", false);
+    run.worker_is_back_with_file(&[("from the file", false)]);
     let all = "from the file\n\nI think\n\nhello ann";
     assert_eq!(run.composer(), all);
     run.key(KeyCode::Enter);
@@ -253,7 +253,7 @@ fn a_text_with_a_command_in_it_stays_whole_as_the_drafts_file_comes() {
     run.type_text(" Today");
     let written = format!("{OLD}\n\n/poll Lunch? Today");
     assert_eq!(run.composer(), written);
-    run.read_file("from the file", false);
+    run.worker_is_back_with_file(&[("from the file", false)]);
     let all = format!("from the file\n\n{written}");
     assert_eq!(run.composer(), all);
     run.work();

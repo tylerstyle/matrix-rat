@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::{App, PendingDraft, Scope};
+use super::{App, PendingDraft, PendingDraftsLoad, Scope};
 use crate::action::{Action, Pane};
 use crate::format::Outgoing;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
@@ -104,11 +104,7 @@ impl Run {
     pub(super) fn new(thread: bool) -> Self {
         let thread = thread.then(|| "$e0".to_owned());
         let scope = ("!a:x".to_owned(), thread);
-        let store = Store {
-            held: [(scope.clone(), OLD.to_owned())].into(),
-            ..Store::default()
-        };
-        Self::on(store, scope)
+        Self::on(Self::old_one(&scope), scope)
     }
 
     /// A start with `store`.
@@ -116,6 +112,35 @@ impl Run {
         let mut run = Self::not_logged_in(store, scope);
         run.log_in();
         run
+    }
+
+    /// A start with `store` that finds `file`, each text and whether it goes below the stored one,
+    /// in the drafts file for the conversation `scope`.
+    pub(super) fn with_file(store: Store, scope: Scope, file: &[(&str, bool)]) -> Self {
+        let mut run = Self::not_logged_in(store, scope);
+        run.finds_file(file);
+        run.log_in();
+        run
+    }
+
+    /// The drafts file is read, for a login that the app hears of next.
+    pub(super) fn finds_file(&mut self, file: &[(&str, bool)]) {
+        let draft = |(text, below_stored): &(&str, bool)| PendingDraft {
+            room_id: self.scope.0.clone(),
+            thread: self.scope.1.clone(),
+            text: (*text).to_owned(),
+            below_stored: *below_stored,
+        };
+        let loaded = PendingDraftsLoad::Ready(file.iter().map(draft).collect());
+        self.app.drafts_file_was_read(ME, Some(loaded));
+    }
+
+    /// The store of one who has [`OLD`] for the conversation `scope`.
+    pub(super) fn old_one(scope: &Scope) -> Store {
+        Store {
+            held: [(scope.clone(), OLD.to_owned())].into(),
+            ..Store::default()
+        }
     }
 
     /// The same, before the worker has said who is logged in.
@@ -281,18 +306,6 @@ impl Run {
         self.app.composer.text()
     }
 
-    /// The drafts file is read, in which an earlier run left `text` for the conversation.
-    fn read_file(&mut self, text: &str, below_stored: bool) {
-        let draft = PendingDraft {
-            room_id: self.scope.0.clone(),
-            thread: self.scope.1.clone(),
-            text: text.to_owned(),
-            below_stored,
-        };
-        let merged = self.app.restore_and_flush_pending_drafts(ME, vec![draft]);
-        assert!(merged);
-    }
-
     /// Whether the drafts file is to be removed now.
     pub(super) fn file_goes(&mut self) -> bool {
         let left = self.app.take_pending_drafts_left();
@@ -394,6 +407,14 @@ impl Run {
             user_id: ME.to_owned(),
         });
         self.work();
+    }
+
+    /// The worker has gone and is back. The drafts file could not be read as the app started, and
+    /// it can now.
+    fn worker_is_back_with_file(&mut self, file: &[(&str, bool)]) {
+        self.crash();
+        self.finds_file(file);
+        self.worker_is_back();
     }
 
     /// The session has to be confirmed with the password, and is.

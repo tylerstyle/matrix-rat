@@ -97,7 +97,7 @@ fn a_draft_for_a_conversation_left_with_a_command_goes_above_what_is_aside_there
             run.app.perform(Action::OpenRoom(1));
             run.pause();
             match of_the_file {
-                true => run.read_file(OLD, false),
+                true => run.worker_is_back_with_file(&[(OLD, false)]),
                 false => run.answer(),
             }
             run.app.perform(Action::OpenRoom(0));

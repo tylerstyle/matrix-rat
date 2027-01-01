@@ -161,9 +161,9 @@ fn the_last_of_the_drafts_is_said_as_the_session_ends() {
     assert_eq!(run.last_drafts(), []);
 }
 
-/// An earlier run has replaced or deleted a stored draft, which only the drafts file knows. Before
-/// the store has told that draft, and while there is no worker, the user types something there and
-/// deletes it. Then the session ends, and goes on after the password: its store was given nothing
+/// An earlier run has replaced or deleted a stored draft, which only the drafts file knows, and that
+/// could not be read as the app started. Before the store has told that draft, and while there is no
+/// worker, the user types something there and deletes it. Then the session ends, and goes on after the password: its store was given nothing
 /// there, and the draft is what the earlier run made of it.
 #[test]
 fn what_was_typed_and_deleted_before_a_session_ended_brings_no_older_draft_back() {
@@ -182,10 +182,8 @@ fn what_was_typed_and_deleted_before_a_session_ended_brings_no_older_draft_back(
         let last = run.keeps_the_last();
         let last = last.iter().map(|it| (&*it.text, it.below_stored));
         assert_eq!(last.collect::<Vec<_>>(), [("", true)]);
+        run.finds_file(&[(left, false)]);
         run.log_in();
-        run.work();
-        assert_eq!(run.held(), OLD);
-        run.read_file(left, false);
         run.work();
         assert_eq!(run.held(), left);
         run.answer();
@@ -366,13 +364,7 @@ fn an_earlier_form_that_the_old_store_has_is_not_dropped() {
 #[test]
 fn a_draft_is_there_once_after_a_quit_at_the_login_screen() {
     let whole = format!("{OLD}, longer");
-    for (answered, more, read_first) in [
-        (true, "", false),
-        (true, "!", false),
-        (false, "", false),
-        (false, "", true),
-        (false, "!", false),
-    ] {
+    for (answered, more) in [(true, ""), (true, "!"), (false, ""), (false, "!")] {
         let mut run = Run::new(false);
         run.answer();
         run.pause();
@@ -391,23 +383,21 @@ fn a_draft_is_there_once_after_a_quit_at_the_login_screen() {
         };
         assert_eq!(file.is_some(), !answered);
         let places = vec![run.scope.clone()];
-        let mut next = Run::on(std::mem::take(&mut run.store), run.scope.clone());
+        let mut next = Run::not_logged_in(std::mem::take(&mut run.store), run.scope.clone());
         next.app.on_matrix(MatrixEvent::DraftsCameBack {
             places: Some(places),
             note: None,
         });
-        if read_first && let Some(kept) = &file {
-            next.read_file(&kept.text, kept.below_stored);
+        if let Some(kept) = &file {
+            next.finds_file(&[(&kept.text, kept.below_stored)]);
         }
+        next.log_in();
         next.answer();
-        if !read_first && let Some(kept) = &file {
-            next.read_file(&kept.text, kept.below_stored);
-        }
         next.pause();
         next.type_text(more);
         next.pause();
         let now = format!("{whole}{more}");
-        let case = format!("{answered} {more:?} {read_first}");
+        let case = format!("{answered} {more:?}");
         assert_eq!((next.composer(), next.held()), (&*now, &*now), "{case}");
         assert_eq!(next.after_a_restart(), now, "{case}");
     }
@@ -436,14 +426,13 @@ impl Run {
 #[test]
 fn a_text_that_only_the_file_had_is_there_once_as_well() {
     let ways = [
-        ("", true, "the old draft\n\nof the file"),
-        (", longer", true, "of the file\n\nthe old draft, longer"),
-        (", longer", false, "of the file\n\nthe old draft, longer"),
-        // (It is newer than one that nobody has touched.)
-        ("", false, "of the file"),
+        ("", true),
+        (", longer", true),
+        (", longer", false),
+        ("", false),
     ];
     let ways = ways.into_iter().flat_map(|way| [(way, true), (way, false)]);
-    for ((more, below_stored, joined), for_good) in ways {
+    for ((more, below_stored), for_good) in ways {
         let case = format!("{more:?} {below_stored} {for_good}");
         let mut run = Run::new(false);
         run.answer();
@@ -456,8 +445,8 @@ fn a_text_that_only_the_file_had_is_there_once_as_well() {
         let written = run.quits_with_a_file_of_its_own("of the file", below_stored);
         // (The same store has the stored one still: nothing of it need be in the file.)
         let joined = match for_good || !more.is_empty() {
-            true => joined,
-            false => "of the file",
+            true => format!("of the file\n\n{OLD}{more}"),
+            false => "of the file".to_owned(),
         };
         assert_eq!(written.text, joined, "{case}");
         run.keeps_the_last();
@@ -470,14 +459,15 @@ fn a_text_that_only_the_file_had_is_there_once_as_well() {
         let is_newer = !for_good && more.is_empty() && !below_stored;
         assert_eq!(left, [("of the file", !is_newer)], "{case}");
 
-        let mut next = Run::on(std::mem::take(&mut run.store), run.scope.clone());
+        let mut next = Run::not_logged_in(std::mem::take(&mut run.store), run.scope.clone());
         let places = for_good.then(|| run.scope.clone());
         next.app.on_matrix(MatrixEvent::DraftsCameBack {
             places: Some(places.into_iter().collect()),
             note: None,
         });
+        next.finds_file(&[("of the file", !is_newer)]);
+        next.log_in();
         next.answer();
-        next.read_file("of the file", !is_newer);
         next.pause();
         let now = match is_newer {
             true => "of the file".to_owned(),
@@ -493,16 +483,16 @@ fn a_text_that_only_the_file_had_is_there_once_as_well() {
 /// store would be given a part of the draft once more.
 #[test]
 fn what_the_store_has_kept_below_another_text_leaves_the_file() {
-    let mut run = Run::new(false);
-    run.type_text("mine");
-    run.read_file(OLD, true);
-    assert_eq!(run.composer(), format!("{OLD}\n\nmine"));
+    let scope = ("!a:x".to_owned(), None);
+    let mut run = Run::with_file(Run::old_one(&scope), scope, &[(OLD, true)]);
+    run.type_text(", mine");
+    assert_eq!(run.composer(), format!("{OLD}, mine"));
     run.app.on_matrix(MatrixEvent::Draft {
         room_id: run.scope.0.clone(),
         thread: None,
         text: "told".to_owned(),
     });
-    let whole = format!("told\n\n{OLD}\n\nmine");
+    let whole = format!("told\n\n{OLD}, mine");
     assert_eq!(run.composer(), whole);
     run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
     let kept = run.keeps_the_last();
@@ -538,12 +528,13 @@ fn what_came_back_is_there_once_beside_a_text_that_only_the_file_had() {
             ("of the file", true)
         );
 
-        let mut next = Run::on(std::mem::take(&mut run.store), run.scope.clone());
+        let mut next = Run::not_logged_in(std::mem::take(&mut run.store), run.scope.clone());
         if again {
             came(&mut next.app, &run.scope);
         }
+        next.finds_file(&[(&written.text, written.below_stored)]);
+        next.log_in();
         next.answer();
-        next.read_file(&written.text, written.below_stored);
         next.pause();
         let now = format!("{OLD}\n\nof the file");
         assert_eq!((next.composer(), next.held()), (&*now, &*now), "{again}");

@@ -437,11 +437,10 @@ impl World {
 
     /// `text`, which the app or its file has for `scope`, without the draft that only the store has
     /// from now on, where that is above or below a text of its own. If it is in there all the same,
-    /// it must not come back twice. (Another version of it may, beside it.)
+    /// it must not come back twice.
     pub(super) fn but_confirmed(&self, scope: &Scope, text: &str) -> String {
-        let older = |whole: &str| words_of(whole).any(|word| self.in_file.contains(word));
         let confirmed = self.confirmed.get(scope);
-        let Some((whole, _)) = confirmed.filter(|(it, _)| !it.is_empty() && !older(it)) else {
+        let Some((whole, _)) = confirmed.filter(|(it, _)| !it.is_empty()) else {
             return text.to_owned();
         };
         let mut own: Vec<&str> = text.split("\n\n").collect();

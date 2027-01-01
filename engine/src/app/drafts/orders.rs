@@ -180,16 +180,10 @@ struct World {
     /// has a text with them as well, or they are in the store below a draft that the app was
     /// not told before the worker went, so that it cannot know they are.
     may_double: HashSet<String>,
-    /// What the drafts file had as the session ended, if that was not read yet: another version of
-    /// one of them, perhaps.
-    in_file: HashSet<String>,
     /// The app has kept these though the store had them, for nobody had said so.
     unsaid: HashSet<String>,
     /// Starts have put them into the store from older ones.
     brought: HashSet<String>,
-    /// The last kind of them by itself ([`Self::below_the_unknown`]): of these alone the copy at
-    /// the top of the composer may go ([`Self::older_ones_go`]).
-    below_unknown: HashSet<String>,
     /// Words that may be back though they were sent or deleted: a text of the drafts file,
     /// which the app reads only later, has them; or only a part of a stored draft was deleted,
     /// and nobody but the file knows.
@@ -280,10 +274,8 @@ impl World {
             in_view: HashSet::new(),
             changed: HashMap::new(),
             may_double: HashSet::new(),
-            in_file: HashSet::new(),
             unsaid: HashSet::new(),
             brought: HashSet::new(),
-            below_unknown: HashSet::new(),
             may_return: HashSet::new(),
             twice: HashSet::new(),
             out: HashMap::new(),

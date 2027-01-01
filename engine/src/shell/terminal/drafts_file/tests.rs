@@ -750,7 +750,7 @@ async fn a_quit_with_nothing_to_write_removes_the_drafts_file_it_has_read_and_no
     };
     let one_of = |version: u32, owner: &str| {
         format!(
-            r#"{{"version":{version},"owner":"{owner}","drafts":[{{"room_id":"!a:x","thread":null,"text":"old"}}]}}"#
+            r#"{{"version":{version},"owner":"{owner}","drafts":[{{"room_id":"!a:x","thread":null,"text":""}}]}}"#
         )
     };
     for (written, goes) in [

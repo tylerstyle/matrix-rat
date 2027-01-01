@@ -46,7 +46,7 @@ impl App {
                 | PendingDraftsLoad::DamagedSetAside,
             ) => {
                 file.clear_file_locked();
-                file.no_file_due(user_id);
+                file.no_file_due();
             }
             Some(PendingDraftsLoad::Locked) | None => {
                 file.mark_file_locked();

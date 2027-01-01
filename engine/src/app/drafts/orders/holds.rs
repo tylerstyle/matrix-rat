@@ -88,7 +88,7 @@ impl World {
         let aside = app.drafts.aside.iter().map(|it| (&it.0.0, &it.1.text));
         let caption = open.as_ref().map(|scope| app.attach.stashed(scope));
         let unseen = app.drafts.unseen.as_ref();
-        let unseen = unseen.map(|it| (&it.text, it.stored, it.shown.is_some()));
+        let unseen = unseen.map(|it| (&it.text, it.shown.is_some()));
         let dirty = app
             .offline_drafts
             .by_owner

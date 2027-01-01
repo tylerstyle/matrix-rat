@@ -1,5 +1,5 @@
+use super::super::PendingDraftsLoad;
 use super::super::late::{ME, OLD, Run, Store};
-use super::super::{PendingDraft, PendingDraftsLoad, Scope};
 use crate::action::{Action, Pane};
 use crate::matrix::MatrixEvent;
 
@@ -11,27 +11,10 @@ fn login(user: &str) -> MatrixEvent {
     }
 }
 
-fn of_the_file(scope: &Scope, text: &str, below_stored: bool) -> PendingDraft {
-    PendingDraft {
-        room_id: scope.0.clone(),
-        thread: scope.1.clone(),
-        text: text.to_owned(),
-        below_stored,
-    }
-}
-
-/// A start with `stored` in the store, and `file` in the drafts file: the login of the account.
-fn start(stored: &str, file: &[(&str, bool)]) -> Run {
+/// A start with [`OLD`] in the store, and `text` in the drafts file.
+fn start(text: &str, below_stored: bool) -> Run {
     let scope = ("!a:x".to_owned(), None);
-    let mut store = Store::default();
-    store.held.insert(scope.clone(), stored.to_owned());
-    let drafts = file.iter();
-    let drafts = drafts.map(|(text, below)| of_the_file(&scope, text, *below));
-    let loaded = PendingDraftsLoad::Ready(drafts.collect());
-    let mut run = Run::not_logged_in(store, scope);
-    run.app.drafts_file_was_read(ME, Some(loaded));
-    run.log_in();
-    run
+    Run::with_file(Run::old_one(&scope), scope, &[(text, below_stored)])
 }
 
 /// Each login waits for the file of its own account, and for no other's; not again once that was
@@ -52,7 +35,7 @@ fn a_login_waits_until_the_drafts_file_of_its_account_is_read() {
     // By the next one somebody may have put one there.
     assert_eq!(run.app.drafts_file_before(&login(ME)), Some(ME));
 
-    let run = start(OLD, &[("of the file", false)]);
+    let run = start("of the file", false);
     assert_eq!(run.app.drafts_file_before(&login(ME)), None);
     assert_eq!(run.app.drafts_file_before(&login(BOB)), Some(BOB));
 }
@@ -62,7 +45,7 @@ fn a_login_waits_until_the_drafts_file_of_its_account_is_read() {
 #[test]
 fn the_login_puts_the_drafts_of_the_file_where_they_belong() {
     for (below_stored, all) in [(false, "new".to_owned()), (true, format!("{OLD}\n\nnew"))] {
-        let mut run = start(OLD, &[("new", below_stored)]);
+        let mut run = start("new", below_stored);
         assert_eq!(run.composer(), "new");
         run.work();
         assert_eq!(run.held(), all);
@@ -108,9 +91,7 @@ fn what_was_written_without_a_worker_goes_to_the_store_with_the_text_of_the_file
     run.app.perform(Action::OpenRoom(1));
     run.app.perform(Action::Focus(Pane::Composer));
     run.type_text("elsewhere");
-    let draft = of_the_file(&run.scope, "of the file", false);
-    run.app
-        .drafts_file_was_read(ME, Some(PendingDraftsLoad::Ready(vec![draft])));
+    run.finds_file(&[("of the file", false)]);
     let (handle, commands) = crate::matrix::MatrixHandle::for_test();
     run.app.attach_worker(handle);
     run.commands = commands;
