@@ -43,14 +43,37 @@ pub enum Why {
     Http { status: u16, code: Option<Code> },
     /// A system call failed: only its kind, never the file it was about.
     Io(std::io::ErrorKind),
-    /// No answer came: the connection could not be made, broke, or took too long.
+    /// The request did not get through, or its answer did not: the connection could not be made,
+    /// broke, or took too long.
     Network(&'static str),
     /// A fixed word for the kind of failure, when nothing more precise is known.
     Word(&'static str),
 }
 
+/// What a failure says of the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heard {
+    /// It is there: it answered, also where it said no or where nobody can read what came.
+    Answered,
+    /// Nobody was there to ask: the connection could not be made, or broke before an answer.
+    Nobody,
+    /// Nothing. No answer came in time, which a server that is there can need as well, or the
+    /// failure was of this device.
+    Unknown,
+}
+
 /// For a timeout of our own, which is not an error value.
 pub const TIMED_OUT: Why = Why::Word("timed out");
+
+/// The SDK's own limit for one request was over.
+const REQUEST_TIMED_OUT: Why = Why::Network("timed out");
+
+/// The connection could not be made at all: the server was not asked. (The browser does not tell.)
+pub const NO_CONNECTION: Why = Why::Network("no connection");
+
+/// An answer came, and broke off or was none of its kind. The server may have done what it was
+/// asked.
+pub const BROKEN_ANSWER: Why = Why::Network("broken answer");
 
 /// A client that uses https alone was led to plain http by the server, and did not go
 /// there.
@@ -59,10 +82,19 @@ pub const PLAIN_HTTP: Why = Why::Network("the server points to an unencrypted ad
 /// The server answered, and nobody can read what. It may have done what it was asked.
 pub const UNREADABLE_ANSWER: Why = Why::Word("unreadable answer");
 
+/// A token that could not be renewed, whatever became of the request for it.
+pub const NO_NEW_TOKEN: Why = Why::Word("token refresh");
+
 /// A message that something was to be done with is not where it was looked for.
 pub const NOT_THERE: Why = Why::Word("message not there");
 
-/// For the user, where nobody was there to ask ([`Why::nobody_was_reached`]).
+/// The sync's answer could be read, and was none that the sync can go on from.
+const UNUSABLE_SYNC_ANSWER: Why = Why::Word("unusable sync answer");
+
+/// The server wants the password, say, before it does what it was asked.
+const MORE_IS_ASKED: Why = Why::Word("authentication needed");
+
+/// For the user, where nobody was there to ask ([`Heard::Nobody`]).
 pub const NOT_REACHED: &str = "the server could not be reached";
 
 /// When nothing in the error is known.
@@ -80,17 +112,36 @@ impl Why {
     /// Whether no answer came in time: in one of our own limits, or in the SDK's for one
     /// request. What was asked for may have been done.
     pub fn timed_out(self) -> bool {
-        matches!(self, TIMED_OUT | Self::Network("timed out"))
+        matches!(self, TIMED_OUT | REQUEST_TIMED_OUT)
     }
 
-    /// Whether nobody was there to ask: the connection could not be made, or broke. (A server that
-    /// leads to plain http was not asked either, but that is another reason.)
-    pub fn nobody_was_reached(self) -> bool {
+    /// Whether the server answered with what nobody can read.
+    pub fn is_unreadable(self) -> bool {
+        matches!(self, UNREADABLE_ANSWER | BROKEN_ANSWER)
+    }
+
+    /// What this says of the server. Everybody who wants to know whether it is there goes by this.
+    pub fn heard(self) -> Heard {
         match self {
-            Self::Network(_) => self != PLAIN_HTTP,
-            Self::Io(kind) => of_a_connection(kind),
-            Self::Http { .. } | Self::Word(_) => false,
+            Self::Http { .. }
+            | BROKEN_ANSWER
+            | UNREADABLE_ANSWER
+            | UNUSABLE_SYNC_ANSWER
+            | MORE_IS_ASKED
+            | NOT_OFFERED
+            | REFUSED_LOGIN
+            // (It was an answer that led there.)
+            | PLAIN_HTTP => Heard::Answered,
+            REQUEST_TIMED_OUT => Heard::Unknown,
+            Self::Network(_) => Heard::Nobody,
+            Self::Io(kind) if of_a_connection(kind) => Heard::Nobody,
+            Self::Io(_) | Self::Word(_) => Heard::Unknown,
         }
+    }
+
+    /// Whether nobody was there to ask.
+    pub fn nobody_was_reached(self) -> bool {
+        self.heard() == Heard::Nobody
     }
 
     /// Whether the server said no to what it was asked. One that has a problem or too much to do has
@@ -107,6 +158,9 @@ impl Why {
             return NOT_REACHED;
         }
         match self {
+            REQUEST_TIMED_OUT => "it took too long",
+            BROKEN_ANSWER => "the server's answer could not be read",
+            PLAIN_HTTP => "the server points to an unencrypted address",
             Self::Http { status: 429, .. } => "the server asks to slow down; try again in a moment",
             Self::Http {
                 status: 401 | 403, ..
@@ -114,7 +168,7 @@ impl Why {
             Self::Http { status: 500.., .. } => "the server has a problem; try again later",
             Self::Http { status: 408, .. } => "it took too long",
             Self::Http { .. } => "the server refused",
-            Self::Network(_) => "the server points to an unencrypted address",
+            Self::Network(_) => NOT_REACHED,
             Self::Io(_) => "a file could not be read or written",
             Self::Word("timed out") => "it took too long",
             Self::Word("not logged in") => "this device is not logged in",
@@ -125,7 +179,7 @@ impl Why {
             NOT_THERE => "the message is not there any more",
             Self::Word("invalid input") => "an ID or an address is not valid",
             Self::Word("no key backup") => "there is no key backup",
-            Self::Word("token refresh") => "your login could not be renewed",
+            NO_NEW_TOKEN => "your login could not be renewed",
             Self::Word("no homeserver") => "no Matrix server was found there",
             Self::Word("OAuth: not offered") => "the server does not offer it",
             Self::Word("OAuth: cancelled") => "it was cancelled in the browser",
@@ -610,7 +664,7 @@ fn sliding_sync(err: &matrix_sdk::sliding_sync::Error) -> Why {
         reason = "foreign matrix_sdk::sliding_sync::Error"
     )]
     match err {
-        S::BadResponse(_) => Why::Word("unusable sync answer"),
+        S::BadResponse(_) => UNUSABLE_SYNC_ANSWER,
         S::JoinError { .. } => Why::Word("sync task ended"),
         S::CryptoStoreError(err) => store(err),
         S::InternalChannelIsBroken => Why::Word("sync channel broken"),
@@ -625,7 +679,7 @@ fn http(err: &HttpError) -> Why {
         return answer(err);
     }
     if err.as_uiaa_response().is_some() {
-        return Why::Word("authentication needed");
+        return MORE_IS_ASKED;
     }
     match err {
         H::Reqwest(err) => network(err),
@@ -645,7 +699,7 @@ fn token_refresh(err: &RefreshTokenError) -> Why {
         RefreshTokenError::MatrixAuth(err) if http(err) == PLAIN_HTTP => PLAIN_HTTP,
         RefreshTokenError::OAuth(_)
         | RefreshTokenError::MatrixAuth(_)
-        | RefreshTokenError::RefreshTokenRequired => Why::Word("token refresh"),
+        | RefreshTokenError::RefreshTokenRequired => NO_NEW_TOKEN,
     }
 }
 
@@ -689,15 +743,15 @@ fn network(err: &matrix_sdk::reqwest::Error) -> Why {
     #[cfg(target_family = "wasm")]
     let connect = false;
     if connect && !err.is_timeout() {
-        return Why::Network("no connection");
+        return NO_CONNECTION;
     }
-    Why::Network(if err.is_timeout() {
-        "timed out"
+    if err.is_timeout() {
+        REQUEST_TIMED_OUT
     } else if err.is_body() || err.is_decode() {
-        "broken answer"
+        BROKEN_ANSWER
     } else {
-        "request failed"
-    })
+        Why::Network("request failed")
+    }
 }
 
 /// What the timeline says itself; what it holds of the SDK's is found before ([`sdk_error`]).
@@ -899,6 +953,104 @@ pub(crate) mod tests {
         ));
         let err = matrix_sdk::Error::StateStore(Box::new(backend));
         assert_eq!(kind(&err).to_string(), "store: DataCloneError");
+    }
+
+    /// Who tells the user that the server could not be reached, and who notes it, go by one rule.
+    /// A timeout is not known to be either, and a broken answer is an answer.
+    #[test]
+    fn what_a_failure_says_of_the_server_is_one_of_three_things() {
+        use std::io::ErrorKind as K;
+        let http = |status| Why::Http { status, code: None };
+        let answered = [
+            http(200),
+            http(401),
+            http(404),
+            http(429),
+            http(500),
+            http(502),
+            http(504),
+            Why::Network("broken answer"),
+            Why::Network("the server points to an unencrypted address"),
+            Why::Word("unreadable answer"),
+            Why::Word("unusable sync answer"),
+            Why::Word("authentication needed"),
+            Why::Word("OAuth: not offered"),
+            Why::Word("OAuth: refused"),
+        ];
+        let nobody = [
+            Why::Network("no connection"),
+            Why::Network("request failed"),
+            Why::Io(K::ConnectionRefused),
+            Why::Io(K::ConnectionReset),
+            Why::Io(K::ConnectionAborted),
+            Why::Io(K::NotConnected),
+            Why::Io(K::HostUnreachable),
+            Why::Io(K::NetworkUnreachable),
+            Why::Io(K::NetworkDown),
+        ];
+        let unknown = [
+            Why::Network("timed out"),
+            Why::Word("timed out"),
+            Why::Io(K::NotFound),
+            Why::Io(K::StorageFull),
+            Why::Io(K::TimedOut),
+        ];
+        let of = |heard: Heard, all: &[Why]| {
+            for why in all {
+                assert_eq!(why.heard(), heard, "{why}");
+                assert_eq!(why.nobody_was_reached(), heard == Heard::Nobody, "{why}");
+                // And what the user reads of it says the same.
+                assert_eq!(
+                    why.in_words() == NOT_REACHED,
+                    heard == Heard::Nobody,
+                    "{why}"
+                );
+            }
+        };
+        of(Heard::Answered, &answered);
+        of(Heard::Nobody, &nobody);
+        of(Heard::Unknown, &unknown);
+
+        // Every other word that the program writes out is about this device, or says too little.
+        // (Who adds one that the server is heard in puts it into the list above and into `heard`.)
+        let listed = [&answered[..], &nobody[..], &unknown[..]].concat();
+        let mut others = 0;
+        for (name, code) in crate::sources::of_the_program() {
+            for (made, network) in [("Why::Word(\"", false), ("Why::Network(\"", true)] {
+                for (at, _) in code.match_indices(made) {
+                    let word: &'static str = code[at + made.len()..]
+                        .split('"')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned()
+                        .leak();
+                    let why = if network {
+                        Why::Network(word)
+                    } else {
+                        Why::Word(word)
+                    };
+                    if listed.contains(&why) {
+                        continue;
+                    }
+                    assert!(!network, "{name}: {why} is in none of the three lists");
+                    of(Heard::Unknown, &[why]);
+                    others += 1;
+                }
+            }
+        }
+        assert!(others > 30, "only {others} words were found");
+    }
+
+    #[test]
+    fn a_timeout_and_a_broken_answer_are_told_by_name() {
+        for (why, expected) in [
+            (Why::Network("timed out"), "it took too long"),
+            (TIMED_OUT, "it took too long"),
+            (BROKEN_ANSWER, "the server's answer could not be read"),
+            (UNREADABLE_ANSWER, "the server's answer could not be read"),
+        ] {
+            assert_eq!(why.in_words(), expected, "{why:?}");
+        }
     }
 
     /// What the windows of verification and recovery show of an error is ours, and says what

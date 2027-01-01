@@ -37,7 +37,7 @@
 use std::time::Duration;
 
 use super::reach::Reach;
-use crate::logsafe::{self, Why};
+use crate::logsafe::{self, Heard, Why};
 use crate::time::Instant;
 
 /// The pause before the second start in a row; each one after waits twice as long.
@@ -254,11 +254,20 @@ impl Retry {
         self.reach.clone()
     }
 
+    /// What the error of a sync that failed says of the server (`sync_state::sync_heard`), for
+    /// those who ask [`Self::reach`]. Where it says nothing, what was known still holds.
+    pub(super) fn heard(&self, heard: Heard) {
+        match heard {
+            Heard::Nobody => self.reach.set_lost(true),
+            // (What came right before the network went says nothing of it now.)
+            Heard::Answered if self.gone.is_none() => self.reach.set_lost(false),
+            Heard::Answered | Heard::Unknown => {}
+        }
+    }
+
     /// The sync failed at `now` for `why`.
     pub(super) fn failed(&mut self, why: Why, now: Instant) -> Failed {
         self.silence.over();
-        self.reach
-            .set_lost(self.gone.is_some() || why.nobody_was_reached());
         // Only `due` brings the sync back (and tells the loop); a failure that comes with
         // that timer still finds it down.
         self.steady(now);
@@ -695,31 +704,52 @@ mod tests {
         let t0 = Instant::now();
         let mut retry = Retry::default();
         let reach = retry.reach();
+        let fails = |retry: &mut Retry, why: Why, now| {
+            retry.heard(why.heard());
+            retry.failed(why, now);
+        };
         assert!(!reach.is_lost(), "nothing was tried yet");
-        retry.failed(NO_ANSWER, t0);
+        fails(&mut retry, NO_ANSWER, t0);
         assert!(reach.is_lost());
         retry.started();
         assert!(reach.is_lost(), "a start alone reaches nobody");
         retry.answered(t0 + ms(100));
         assert!(!reach.is_lost());
 
-        // A server that fails is there, and of one that hangs it is not known.
-        for why in [SERVER, logsafe::TIMED_OUT, STORE, logsafe::PLAIN_HTTP] {
-            retry.failed(NO_ANSWER, t0 + ms(200));
-            retry.failed(why, t0 + ms(300));
+        // A server that answers is there, whatever it says. One that hangs may be there or not, and
+        // what fails on this device has nothing to do with it.
+        for (why, lost) in [
+            (SERVER, false),
+            (logsafe::PLAIN_HTTP, false),
+            (logsafe::BROKEN_ANSWER, false),
+            (logsafe::UNREADABLE_ANSWER, false),
+            (Why::Network("timed out"), true),
+            (logsafe::TIMED_OUT, true),
+            (STORE, true),
+        ] {
+            fails(&mut retry, NO_ANSWER, t0 + ms(200));
+            fails(&mut retry, why, t0 + ms(300));
+            assert_eq!(reach.is_lost(), lost, "{why}");
+            // Nor does any of them say that nobody is there.
+            retry.answered(t0 + ms(400));
+            fails(&mut retry, why, t0 + ms(500));
             assert!(!reach.is_lost(), "{why}");
         }
+        fails(&mut retry, NO_ANSWER, t0 + ms(600));
+        retry.stalled(t0 + ms(700));
+        assert!(reach.is_lost(), "a stall is no answer");
 
         // What comes right after the network went was on its way before.
         retry.network_gone(t0 + ms(20_000));
         assert!(reach.is_lost());
         retry.answered(t0 + ms(20_100));
+        fails(&mut retry, SERVER, t0 + ms(20_200));
         assert!(reach.is_lost());
         retry.stalled(t0 + ms(21_000));
         assert!(reach.is_lost(), "there is still no network");
         assert!(retry.network_back());
         assert!(!reach.is_lost(), "the next try tells");
-        retry.failed(NO_ANSWER, t0 + ms(22_000));
+        fails(&mut retry, NO_ANSWER, t0 + ms(22_000));
         assert!(!retry.network_back());
         assert!(reach.is_lost(), "the network was never gone, the server is");
     }

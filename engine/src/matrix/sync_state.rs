@@ -29,6 +29,26 @@ pub(super) fn sync_why(err: &matrix_sdk_ui::sync_service::Error) -> crate::logsa
     }
 }
 
+/// What that says of the server, for those who fail and are not told why (`reach`). [`sync_why`]
+/// does not say it of a token that could not be renewed: it names the step.
+pub(super) fn sync_heard(err: &matrix_sdk_ui::sync_service::Error) -> crate::logsafe::Heard {
+    use matrix_sdk_ui::sync_service::Error;
+    use matrix_sdk_ui::{encryption_sync_service, room_list_service};
+    match err {
+        Error::RoomList(room_list_service::Error::SlidingSync(err))
+        | Error::EncryptionSync(
+            encryption_sync_service::Error::SlidingSync(err)
+            | encryption_sync_service::Error::LockError(err)
+            | encryption_sync_service::Error::ClientError(err),
+        ) => super::reason::heard(err),
+        Error::RoomList(room_list_service::Error::EventCache(err)) => super::reason::heard(err),
+        Error::RoomList(
+            room_list_service::Error::UnknownList(_) | room_list_service::Error::RoomNotFound(_),
+        )
+        | Error::Supervisor => crate::logsafe::Heard::Unknown,
+    }
+}
+
 /// Whether the sync failed in the event cache. matrix-sdk 0.21.0 puts a room's new events
 /// into its chain in memory before it stores them (`handle_sync` in its room event cache's
 /// state) and keeps them there when the store fails; every later sync of that room then fails

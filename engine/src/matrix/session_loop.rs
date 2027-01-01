@@ -53,7 +53,7 @@ use super::sync_start_stop::{
     should_restart_running_sync, start_sync, stop_for_pause, stop_sync, wait_sync_not_running,
 };
 use super::sync_state::{
-    caught_up_in, event_cache_failed, list_states, sync_states, sync_status, sync_why,
+    caught_up_in, event_cache_failed, list_states, sync_heard, sync_states, sync_status, sync_why,
     token_rejected,
 };
 use super::terminal_or_browser::{
@@ -1031,6 +1031,7 @@ impl Worker {
                         } else if let State::Error(err) = &state {
                             sync_seen.has_ended();
                             let why = sync_why(err);
+                            retry.heard(sync_heard(err));
                             let failed = retry.failed(why, crate::time::Instant::now());
                             tracing::warn!(
                                 %why,

@@ -497,6 +497,8 @@ pub(super) async fn fetch_preview(
         tokio::join!(preview_fut, summary_fut)
     })
     .await
+    // (That is not `unreached`: often it is another server that is slow to answer ours, and joining
+    // can work then.)
     .map_err(|_| "Timed out while loading the room preview.".to_owned())?;
 
     let preview = preview_res.map_err(|err| match &summary_res {
@@ -710,6 +712,34 @@ mod tests {
         // (The reason may hold what a server says.)
         let logged = format!("{no_preview:?}");
         assert_eq!(logged, "NoPreview { unreached: true, .. }");
+    }
+
+    /// A preview often takes that long because another server is slow to answer ours. Joining can
+    /// work then, and is offered.
+    #[tokio::test]
+    async fn a_preview_that_takes_too_long_does_not_say_that_nobody_is_there() {
+        use crate::matrix::reason::tests::{broken_off, unanswered, unreachable};
+        for (err, why, unreached) in [
+            (
+                unanswered().await,
+                "Could not load room preview: the server did not answer in time",
+                false,
+            ),
+            (
+                broken_off().await,
+                "Could not load room preview: the server's answer could not be read",
+                false,
+            ),
+            (
+                unreachable().await,
+                "Could not load room preview: the server could not be reached",
+                true,
+            ),
+        ] {
+            let no_preview = friendly_preview_error(&err, None);
+            assert_eq!(no_preview.why, why);
+            assert_eq!(no_preview.unreached, unreached, "{why}");
+        }
     }
 
     #[test]
