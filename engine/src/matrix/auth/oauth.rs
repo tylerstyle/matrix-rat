@@ -88,6 +88,9 @@ pub(crate) const TOO_LATE: &str = "The login by the browser took too long; try a
 /// `iss`), or none where the account service said it names itself.
 pub(crate) const OTHER_SERVICE: &str = "The answer that came back is not from the account \
      service this login went to; try again here.";
+/// Nobody was there to ask for the tokens, or the login under way names no address for it.
+pub(crate) const NOT_REACHED: &str = "The account service could not be reached; try again here.";
+pub(crate) const NOT_READ: &str = "The account service's answer could not be read; try again here.";
 pub(crate) const INVALID_CLIENT: &str = "The account service no longer knows this app's \
      registration: log in with the browser again to register it anew.";
 /// Said while the login starts again by itself after `invalid_client`.
@@ -581,8 +584,29 @@ pub(crate) fn not_confirmed(err: &matrix_sdk::reqwest::Error) -> String {
     })
 }
 
-/// What the login screen says of a refusal.
+/// What it says when the account service was asked for the tokens of a login, and no answer of it came
+/// whole.
+pub(crate) fn not_answered(err: &matrix_sdk::reqwest::Error) -> String {
+    let why = logsafe::kind(err);
+    if why.nobody_was_reached() {
+        NOT_REACHED.to_owned()
+    } else if why == logsafe::BROKEN_ANSWER {
+        NOT_READ.to_owned()
+    } else {
+        format!("Could not log in: {}.", explain(err))
+    }
+}
+
+/// What it says when nothing came of a login, and only the kind of the failure is known.
+pub(crate) fn because(why: Why) -> String {
+    format!("Could not log in: {}.", why.in_words())
+}
+
+/// What the login screen says of a refusal with this error `code` ([`error_code`]).
 pub(crate) fn refused_note(code: &str) -> String {
+    if code == OTHER_CODE {
+        return because(logsafe::account_service_said(code));
+    }
     format!("The login was not completed ({code}); try again here.")
 }
 
@@ -677,26 +701,50 @@ pub(crate) fn read_whoami(body: &str) -> Result<(OwnedUserId, String), NotWhoAmI
     }
 }
 
-/// Why the token endpoint refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Refusal {
+/// Why the token endpoint gave no tokens, where it answered with an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoTokens {
     /// It no longer knows the client id: the entry goes from the cache, and the login
     /// starts again with a new registration, once ([`after_invalid_client`]).
     InvalidClient,
-    /// Any other error code, as it may be shown ([`error_code`]).
-    Other(&'static str),
+    /// It said no, with this error code of RFC 6749's.
+    Refused(&'static str),
+    /// Anything else: mostly it has a problem or too much to do, and has refused nothing.
+    Because(Why),
 }
 
-/// Reads a token endpoint's error answer (RFC 6749 §5.2).
-pub(crate) fn read_refusal(body: &str) -> Refusal {
-    #[derive(Deserialize)]
-    struct Error {
-        error: String,
+impl NoTokens {
+    /// Reads the token endpoint's error answer (RFC 6749 §5.2), which has this HTTP `status`. That
+    /// counts where the answer names no error that is known: it may be of a proxy before the service.
+    pub(crate) fn read(status: u16, body: &str) -> Self {
+        #[derive(Deserialize)]
+        struct Error {
+            error: String,
+        }
+        let code = match serde_json::from_str::<Error>(body) {
+            Ok(Error { error }) => error_code(&error),
+            Err(_) => OTHER_CODE,
+        };
+        let why = match code {
+            "invalid_client" => return Self::InvalidClient,
+            OTHER_CODE => Why::Http { status, code: None },
+            code => logsafe::account_service_said(code),
+        };
+        if why.is_refusal() && code != OTHER_CODE {
+            Self::Refused(code)
+        } else {
+            Self::Because(why)
+        }
     }
-    match serde_json::from_str::<Error>(body) {
-        Ok(Error { error }) if error == "invalid_client" => Refusal::InvalidClient,
-        Ok(Error { error }) => Refusal::Other(error_code(&error)),
-        Err(_) => Refusal::Other(OTHER_CODE),
+
+    /// For the browser's console.
+    pub(crate) fn in_the_console(self) -> &'static str {
+        match self {
+            Self::Because(why) if !why.is_refusal() => "nothing came of the token request",
+            Self::InvalidClient | Self::Refused(_) | Self::Because(_) => {
+                "the token request was refused"
+            }
+        }
     }
 }
 
@@ -1232,6 +1280,10 @@ mod tests {
             panic!("a refusal");
         };
         assert_eq!(code, "other");
+        assert_eq!(
+            refused_note(code),
+            "Could not log in: the server answered with an error."
+        );
         // No code, an empty one or two.
         for search in [
             "?state=S7aTe",
@@ -1354,16 +1406,84 @@ mod tests {
         assert!(read_granted(r#"{"access_token":""}"#).is_none());
         assert!(read_granted(r#"{"refresh_token":"rt"}"#).is_none());
         assert!(read_granted("<html>").is_none());
+    }
 
-        assert_eq!(
-            read_refusal(r#"{"error":"invalid_grant","error_description":"used"}"#),
-            Refusal::Other("invalid_grant")
+    /// Only a no is called one. Else the reason is said, and that it can be tried again.
+    #[test]
+    fn a_token_request_is_refused_only_where_the_account_service_says_so() {
+        let said = |status, body: &str| {
+            let why = NoTokens::read(status, body);
+            let words = match why {
+                NoTokens::InvalidClient => "a new registration".to_owned(),
+                NoTokens::Refused(code) => refused_note(code),
+                NoTokens::Because(why) => because(why),
+            };
+            (words, why.in_the_console())
+        };
+        let (refused, nothing) = (
+            "the token request was refused",
+            "nothing came of the token request",
         );
-        assert_eq!(
-            read_refusal(r#"{"error":"<script>"}"#),
-            Refusal::Other("other")
-        );
-        assert_eq!(read_refusal("Bad Gateway"), Refusal::Other("other"));
+        let no = "Could not log in: the server refused.";
+        let busy = "Could not log in: the server has a problem; try again later.";
+        for (status, expected, log) in [
+            (400, no, refused),
+            (
+                403,
+                "Could not log in: the server does not allow it.",
+                refused,
+            ),
+            (404, no, refused),
+            (408, "Could not log in: it took too long.", nothing),
+            (
+                429,
+                "Could not log in: the server asks to slow down; try again in a moment.",
+                nothing,
+            ),
+            (500, busy, nothing),
+            (502, busy, nothing),
+            (503, busy, nothing),
+        ] {
+            for body in [
+                "Bad Gateway",
+                "",
+                r#"{"error":"<script>"}"#,
+                r#"{"error":1}"#,
+            ] {
+                assert_eq!(
+                    said(status, body),
+                    (expected.to_owned(), log),
+                    "{status} {body}"
+                );
+            }
+        }
+        // Its own word counts before the status.
+        let used = r#"{"error":"invalid_grant","error_description":"used"}"#;
+        let words = "The login was not completed (invalid_grant); try again here.";
+        assert_eq!(said(400, used), (words.to_owned(), refused));
+        for code in ["server_error", "temporarily_unavailable"] {
+            let body = format!(r#"{{"error":"{code}"}}"#);
+            assert_eq!(said(400, &body), (busy.to_owned(), nothing), "{code}");
+        }
+        assert_eq!(said(401, r#"{"error":"invalid_client"}"#).1, refused);
+    }
+
+    #[tokio::test]
+    async fn a_token_request_without_an_answer_says_why() {
+        use crate::matrix::reason::tests::{broken_off, unanswered, unreachable};
+        for (err, expected) in [
+            (unreachable().await, NOT_REACHED),
+            (broken_off().await, NOT_READ),
+            (
+                unanswered().await,
+                "Could not log in: the server did not answer in time.",
+            ),
+        ] {
+            let HttpError::Reqwest(err) = err else {
+                panic!("none of a request");
+            };
+            assert_eq!(not_answered(&err), expected);
+        }
     }
 
     #[test]
@@ -1447,8 +1567,8 @@ mod tests {
         };
         remember_client(&local, &local_page, "LOCAL").unwrap();
         assert_eq!(
-            read_refusal(r#"{"error":"invalid_client"}"#),
-            Refusal::InvalidClient
+            NoTokens::read(401, r#"{"error":"invalid_client"}"#),
+            NoTokens::InvalidClient
         );
         forget_client(&local, &login.registered(), &login.client_id);
         // The next login registers anew; the other page's client stays.

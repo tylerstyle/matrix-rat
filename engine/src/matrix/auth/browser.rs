@@ -36,7 +36,7 @@ use super::format;
 use super::kv::{Kv, PageStorage, Unreadable};
 use super::leftovers::{self, LogoutDecision, LogoutPlan};
 use super::oauth::{
-    self, AfterInvalidClient, Answer, Pending, Refusal, Registration, Return, Unusable,
+    self, AfterInvalidClient, Answer, NoTokens, Pending, Registration, Return, Unusable,
 };
 use super::old_logins;
 use super::page;
@@ -80,8 +80,6 @@ const NOT_RESTORED_KEPT: &str = "Could not restore your session just now; it was
 const PREVIOUS_FULL: &str = "This browser keeps the stores of 20 earlier sessions already, \
      and this login would set aside one more. Clearing this site's data in the browser's \
      settings deletes them (and their keys); then log in again.";
-const NOT_REACHED: &str = "The account service could not be reached; try again here.";
-const NOT_READ: &str = "The account service's answer could not be read; try again here.";
 /// Said by the login screen when a browser login went to the account service and the
 /// page never got its answer (Back, an unknown client id, a closed tab).
 const LOGIN_NOT_BACK: &str = "The browser login did not come back to this page; try again.";
@@ -1290,12 +1288,16 @@ async fn finish_redirect(
     let token_endpoint = Url::parse(&pending.token_endpoint)
         .ok()
         .filter(oauth::require_https)
-        .ok_or_else(|| NOT_REACHED.to_owned())?;
+        .ok_or_else(|| oauth::NOT_REACHED.to_owned())?;
     let homeserver = Url::parse(&pending.homeserver)
         .ok()
         .filter(oauth::https_or_loopback)
-        .ok_or_else(|| NOT_REACHED.to_owned())?;
+        .ok_or_else(|| oauth::NOT_REACHED.to_owned())?;
 
+    let no_answer = |err: matrix_sdk::reqwest::Error| {
+        page::log_kind("nothing came of the token request");
+        oauth::not_answered(&err)
+    };
     let http = matrix_sdk::reqwest::Client::new();
     let response = http
         .post(token_endpoint)
@@ -1305,17 +1307,15 @@ async fn finish_redirect(
         .timeout(WAIT)
         .send()
         .await
-        .map_err(|_| {
-            page::log_kind("the token request failed");
-            NOT_REACHED.to_owned()
-        })?;
+        .map_err(no_answer)?;
     drop(code);
     let status = response.status();
-    let body = Zeroizing::new(response.text().await.map_err(|_| NOT_READ.to_owned())?);
+    let body = Zeroizing::new(response.text().await.map_err(no_answer)?);
     if !status.is_success() {
-        page::log_kind("the token request was refused");
-        return Err(match oauth::read_refusal(&body) {
-            Refusal::InvalidClient => {
+        let why = NoTokens::read(status.as_u16(), &body);
+        page::log_kind(why.in_the_console());
+        return Err(match why {
+            NoTokens::InvalidClient => {
                 did_not_come_back(local, &pending);
                 match oauth::after_invalid_client(&pending) {
                     AfterInvalidClient::StartAgain => {
@@ -1335,12 +1335,13 @@ async fn finish_redirect(
                     AfterInvalidClient::GiveUp => oauth::INVALID_CLIENT.to_owned(),
                 }
             }
-            Refusal::Other(code) => oauth::refused_note(code),
+            NoTokens::Refused(code) => oauth::refused_note(code),
+            NoTokens::Because(why) => oauth::because(why),
         });
     }
     let granted = oauth::read_granted(&body).ok_or_else(|| {
         page::log_kind("the token answer could not be read");
-        NOT_READ.to_owned()
+        oauth::NOT_READ.to_owned()
     })?;
     drop(body);
     let give_back = GiveBack::Revoke {
