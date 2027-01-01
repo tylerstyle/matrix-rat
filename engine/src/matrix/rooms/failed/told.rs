@@ -12,7 +12,7 @@ impl Stage {
     async fn told(&mut self) -> Option<HeldUp> {
         let told = async {
             loop {
-                match self.events.recv().await.expect("the worker goes on") {
+                match self.next().await {
                     MatrixEvent::QueueWaits { room_id, held_up } => {
                         assert_eq!(room_id, ROOM);
                         return held_up;
@@ -195,8 +195,8 @@ async fn of_a_file_that_was_refused_its_message_and_thread_are_told() {
         }
         let (thread, item) = stage.told_where().await;
         assert_eq!(thread, in_a_thread.then(bobs_thread).flatten());
-        // It is what the chat shows it by. (That it was not sent comes there by a way of its own.)
-        stage.edit_mine("changed").await;
+        // It is what the chat shows it by. (That it was not sent comes there by a way of its own, maybe
+        // before this was told.)
         let is_shown = |messages: &[Message]| {
             let mut all = messages.iter();
             let it = all.find(|message| message.item.as_ref() == Some(&item));

@@ -8,7 +8,7 @@
 //! ("wedged") and blocks the room's queue. Whoever turns the queues (`outbox`) is at work here, with
 //! a pause after a failure that no test waits for.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -89,6 +89,8 @@ struct Stage {
     client: matrix_sdk::Client,
     timelines: super::Timelines,
     events: crate::matrix::MatrixEventRx,
+    /// The last timeline of each generation that came while something else was waited for.
+    shown: BTreeMap<u64, Vec<Message>>,
     left: LeftRooms,
     keeper: Keeper,
     _watches: (
@@ -211,6 +213,7 @@ impl Stage {
             client,
             timelines,
             events,
+            shown: BTreeMap::new(),
             left,
             keeper,
             _watches: watches,
@@ -227,7 +230,40 @@ impl Stage {
 
     /// The first messages of the room that `ready` accepts.
     async fn until(&mut self, ready: impl Fn(&[Message]) -> bool) -> Vec<Message> {
-        timeline_where(&mut self.events, ROOM, 1, ready).await
+        self.until_in(1, ready).await
+    }
+
+    /// The same of the timeline with this number. It may have come already, and no other one may follow.
+    async fn until_in(
+        &mut self,
+        generation: u64,
+        ready: impl Fn(&[Message]) -> bool,
+    ) -> Vec<Message> {
+        let comes = async {
+            loop {
+                let shown = self.shown.remove(&generation);
+                if let Some(messages) = shown.filter(|messages| ready(messages)) {
+                    return messages;
+                }
+                self.next().await;
+            }
+        };
+        let comes = tokio::time::timeout(Duration::from_secs(15), comes).await;
+        comes.expect("timed out waiting for the timeline")
+    }
+
+    /// What the worker says next. A timeline is kept for [`Self::until_in`], whoever waits for what.
+    async fn next(&mut self) -> MatrixEvent {
+        let event = self.events.recv().await.expect("the worker goes on");
+        if let MatrixEvent::Timeline {
+            generation,
+            messages,
+            ..
+        } = &event
+        {
+            self.shown.insert(*generation, messages.clone());
+        }
+        event
     }
 
     async fn handle(&mut self, command: MatrixCmd) {
@@ -303,7 +339,7 @@ impl Stage {
     async fn refusal(&mut self) -> String {
         let refused = async {
             loop {
-                if let MatrixEvent::ActionFailed(said) = self.events.recv().await.unwrap() {
+                if let MatrixEvent::ActionFailed(said) = self.next().await {
                     break said;
                 }
             }
