@@ -31,7 +31,7 @@ use crate::model::{ImageSource, MediaRef};
 use crate::paths::Paths;
 use crate::upload::tests::png;
 
-/// Discriminates `downloads N5` and `R3-8`: every cached thumbnail step reserves at
+/// Every cached thumbnail step reserves at
 /// least `limit + cache_copy_allowance` (reverting server thumbnails to 1 MiB fails).
 #[test]
 fn cached_picture_reservations_include_transfer_and_cache_copy_allowance() {
@@ -62,7 +62,7 @@ fn cached_picture_reservations_include_transfer_and_cache_copy_allowance() {
     assert!(sender_3m_res >= sender_3m_lim + cache_copy_allowance(true, sender_3m_lim));
 }
 
-/// Discriminates `downloads N6`: a 3 MiB browser sender thumbnail with `thumbnail_info.size`
+/// A 3 MiB browser sender thumbnail with `thumbnail_info.size`
 /// declared downloads directly instead of being capped at 2 MiB and falling back to a
 /// much larger full file.
 #[tokio::test(flavor = "multi_thread")]

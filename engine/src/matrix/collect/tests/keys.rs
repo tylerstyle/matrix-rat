@@ -42,7 +42,7 @@ async fn sync_without_timeline(client: &matrix_sdk::Client, room_id: &matrix_sdk
     );
 }
 
-/// Server-backed M2 test: an encrypted message whose Megolm key exists ONLY in the
+/// Server-backed test: an encrypted message whose Megolm key exists ONLY in the
 /// server-side key backup (Device A logs out after backing up; fresh Device B recovers
 /// the backup without opening a live timeline) is decrypted on the archive's UTD retry.
 ///
@@ -202,7 +202,7 @@ async fn archive_decrypts_utd_from_key_backup() {
     let _ = dev_b.matrix_auth().logout().await;
 }
 
-/// Server-backed N1 test: with backups enabled, a room containing UTD events whose
+/// Server-backed test: with backups enabled, a room containing UTD events whose
 /// session keys are NOT in the server backup stops at the ~1 s idle timeout (never
 /// waiting 5 s per archive) and attempts ZERO decryption retries on each archive.
 #[tokio::test(flavor = "multi_thread")]
@@ -450,7 +450,7 @@ async fn archive_missing_backup_keys_stops_early_without_retrying() {
     let _ = dev_b.matrix_auth().logout().await;
 }
 
-/// Server-backed test for Task 150 item 1(e): a room key arriving via to-device
+/// Server-backed test: a room key arriving via to-device
 /// (`m.room_key`, NOT from key backup) while `archive_at` is waiting on
 /// `room_keys_received_stream()` wakes the wait early and decrypts the UTD event.
 #[tokio::test(flavor = "multi_thread")]
@@ -609,7 +609,7 @@ async fn archive_decrypts_utd_from_todevice_key_during_wait() {
     let _ = client_b.matrix_auth().logout().await;
 }
 
-/// Server-backed test for Task 152 item 2: one `/messages` page containing > 10
+/// Server-backed test: one `/messages` page containing > 10
 /// distinct Megolm sessions (15 sessions via `discard_room_key`) whose keys come from
 /// key backup is drained concurrently during paging with 0 broadcast lags.
 #[tokio::test(flavor = "multi_thread")]
@@ -785,7 +785,7 @@ async fn archive_concurrent_key_drain_avoids_lag_over_ten_sessions() {
     let _ = dev_b.matrix_auth().logout().await;
 }
 
-/// Server-backed test for Task 152 item 3: a cached UTD in `RoomEventCache` whose key
+/// Server-backed test: a cached UTD in `RoomEventCache` whose key
 /// is already imported into the crypto store is decrypted by `Span::Loaded` in one
 /// bounded local pass with no wait. The SDK's R2D2 redecrypts what the cache loads as
 /// well, and either may be first: so the pass is tested on events of the test's own,

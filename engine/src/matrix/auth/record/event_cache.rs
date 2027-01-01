@@ -9,7 +9,7 @@ use crate::matrix::auth::kv::Kv;
 pub(crate) const EVENT_CACHE_SUFFIX: &str = "::event_cache";
 
 /// Returns ONLY the event-cache IndexedDB database name (`{store}::event_cache`) for a
-/// valid `mr-<24hex>` store prefix — NEVER crypto, state, media, or session keys (`A1-7`).
+/// valid `mr-<24hex>` store prefix — NEVER crypto, state, media, or session keys.
 pub(crate) fn event_cache_database(store: &str) -> Option<String> {
     is_store_prefix(store).then(|| format!("{store}{EVENT_CACHE_SUFFIX}"))
 }
@@ -71,7 +71,7 @@ pub(crate) fn event_cache_reset_outcome(
     }
 }
 
-/// Why startup is resetting `{store}::event_cache` before opening IndexedDB (`A1-7`).
+/// Why startup is resetting `{store}::event_cache` before opening IndexedDB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventCacheReset {
     /// User clicked "Reload & reset message cache" (`mr.reset_event_cache = "1"`).
@@ -83,7 +83,7 @@ pub(crate) enum EventCacheReset {
 /// Inspects `sessionStorage` (`mr.reset_event_cache` and `mr.crash_loop`) once on startup.
 /// Consumes and clears both keys when a reset triggers so the reset never loops; keeps a
 /// single recent crash timestamp intact so a second crash within 60 s triggers on reload,
-/// and sweeps stale or corrupt values cleanly (`A1-7`).
+/// and sweeps stale or corrupt values cleanly.
 pub(crate) fn take_event_cache_reset(
     session: &dyn Kv,
     now_secs: Option<u64>,

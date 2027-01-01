@@ -1,5 +1,5 @@
 //! Room archiving without touching the room's live timeline or event-focused cache
-//! (Option A: `RoomEventCache::events()` for `Span::Loaded`, and
+//! (`RoomEventCache::events()` for `Span::Loaded`, and
 //! `room.messages(MessagesOptions::backward())` + local aggregation for `Span::Days` and
 //! `Span::Everything`).
 //!
@@ -277,8 +277,8 @@ async fn archive_with_name_at(
     // right now; bounded <= 5 s, stopping early once all needed UTD sessions arrive or after
     // ~1 s idle measured from the last page fetch, Esc-cancellable) and retry UTD events
     // whose session key arrived (or all remaining UTDs after a broadcast lag). When no page
-    // was fetched (`Span::Loaded` or the M3 cache fallback), do one local yielding decrypt
-    // pass over cached UTDs without waiting.
+    // was fetched (`Span::Loaded`, or the cache because the first page failed), do one local
+    // yielding decrypt pass over cached UTDs without waiting.
     retry_utd_events(
         room,
         &mut raw_events,

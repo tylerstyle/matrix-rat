@@ -197,8 +197,9 @@ async fn slow_first_secret_reply_dropped_after_retry_is_recovered_by_the_second_
     let mut pair = Pair::new(OTHER).await;
     pair.share_secrets = true;
     // Use the exact production `KEY_WAIT` (retries at 3 s and 15 s). Hold the signature
-    // until all 3 encrypted R1 replies are captured so `await_signing_keys` starts its
-    // 3 s clock only after R1's replies are safely stashed, even under heavy load.
+    // until all 3 encrypted replies to the first request (R1) are captured so
+    // `await_signing_keys` starts its 3 s clock only after R1's replies are safely
+    // stashed, even under heavy load.
     {
         let mut home = pair.home.lock().unwrap();
         home.held = Some(Vec::new());

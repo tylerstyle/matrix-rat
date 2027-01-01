@@ -21,8 +21,8 @@ use crate::rt;
 /// For a picture of a room or person, or a custom emoji.
 const SMALL_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// An avatar larger than this is not worth showing in two cells. Tighter on wasm32 (`1 MiB`,
-/// `images M3`) to bound un-thumbnailed fallback avatar download memory.
+/// An avatar larger than this is not worth showing in two cells. Tighter on wasm32 (`1 MiB`)
+/// to bound un-thumbnailed fallback avatar download memory.
 const AVATAR_DOWNLOAD: u64 = if cfg!(target_family = "wasm") {
     1024 * 1024
 } else {

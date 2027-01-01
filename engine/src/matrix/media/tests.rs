@@ -230,7 +230,7 @@ impl Files {
     }
 }
 
-/// Discriminates `downloads N2`: native `download_for_forward` (`max_bytes = None`)
+/// Native `download_for_forward` (`max_bytes = None`)
 /// accepts a transfer whose declared size exceeds 100 MB and whose real body exceeds
 /// `BIG_FILE` (20 MB), counting real bytes without applying the browser cap.
 #[tokio::test(flavor = "multi_thread")]

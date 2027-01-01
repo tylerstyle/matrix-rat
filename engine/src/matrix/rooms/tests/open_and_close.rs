@@ -126,7 +126,7 @@ async fn timelines_dropped_without_a_stop_end_the_tasks_they_started() {
     );
 }
 
-/// A4-8: On a cache miss, `OpenRoom` starts building the SDK timeline off the worker
+/// On a cache miss, `OpenRoom` starts building the SDK timeline off the worker
 /// loop (`room_opener`) and returns immediately; `CloseRoom` cancels an in-flight open,
 /// and a subsequent `OpenRoom` for the now-cached room hits cache synchronously.
 #[tokio::test]

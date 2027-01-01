@@ -115,7 +115,7 @@ impl Drop for PendingGuard {
 }
 
 /// Clears all pending/queued rooms fail-closed if `run_fetch_loop` exits or panics, so
-/// `Shield::SenderMismatch` (`⚠`) warnings are never silently suppressed (`A4-5`).
+/// `Shield::SenderMismatch` (`⚠`) warnings are never silently suppressed.
 struct FetcherAliveGuard {
     states: BridgeStates,
     own_refresh: Arc<watch::Sender<u64>>,

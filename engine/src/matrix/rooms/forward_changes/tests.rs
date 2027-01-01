@@ -7,7 +7,7 @@ use crate::matrix::rooms::tests::asks_for_older;
 use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
 use crate::paths::Paths;
 
-/// A4-2: When `pin_stream` terminates (`None`), `next_diff_or_pin` disables the pin
+/// When `pin_stream` terminates (`None`), `next_diff_or_pin` disables the pin
 /// branch instead of re-polling `Ready(None)` in a 100% CPU busy loop.
 #[tokio::test]
 async fn finite_pin_stream_ending_does_not_busy_spin() {

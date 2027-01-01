@@ -188,7 +188,7 @@ async fn fetcher_serializes_coalesces_suppresses_while_pending_and_fails_closed(
     .await
     .expect("fetches settled");
 
-    // M2: strictly serialized on the single shared conn_id, duplicate coalesced.
+    // Strictly serialized on the single shared conn_id, duplicate coalesced.
     assert_eq!(max_active.load(Ordering::SeqCst), 1);
     let bodies = msc4186_bodies.lock().unwrap().clone();
     assert_eq!(bodies.len(), 3, "duplicate room request must coalesce");
@@ -297,7 +297,7 @@ fn a_lookup_that_ends_in_any_way_wakes_the_timelines() {
     assert_eq!(ended(Some(PendingMark::Requeued)), (true, 0));
 }
 
-/// A4-5(a): If the bridge fetch loop panics while rooms are queued, `FetcherAliveGuard`
+/// If the bridge fetch loop panics while rooms are queued, `FetcherAliveGuard`
 /// fails closed: all queued rooms' `pending` flags clear, `own_refresh` bumps so open
 /// timelines stop suppressing `Shield::SenderMismatch` (`⚠`), and new `request()` calls
 /// while the fetch loop is down do not set `pending = true`.
