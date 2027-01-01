@@ -64,6 +64,18 @@ struct NewStore {
     told: HashSet<Scope>,
 }
 
+/// Where a new store has drafts that this run did not put there, as far as it has said so.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ItsOwn {
+    /// Only where it said that some came back ([`OfflineDrafts::drafts_came_back`]).
+    #[default]
+    Named,
+    /// So it is once the session begins, which says that first.
+    NotSaidYet,
+    /// It could not say where.
+    Anywhere,
+}
+
 /// Offline drafts held on `App` outside `Drafts` so session resets (`NeedReauth`,
 /// `NeedLogin`, `Blocked`) never discard unsent drafts. Only an explicit user logout
 /// clears them; only a `LoggedIn` for the matching account flushes them into the store.
@@ -115,6 +127,8 @@ pub struct OfflineDrafts {
     /// A session has ended for good in this run, so the store of the next one is a new one:
     /// see [`Self::a_new_store_comes`].
     store_is_new: bool,
+    /// Where that has drafts which this run did not put there.
+    its_own: ItsOwn,
     /// Where the store there was has got drafts since: see [`Self::drafts_came_back`].
     came_back: HashSet<Scope>,
     /// The number of the note by which that was said last ([`App::on_drafts_came_back`]).
@@ -163,6 +177,7 @@ impl std::fmt::Debug for OfflineDrafts {
             .field("first_told", &self.first_told.len())
             .field("file_is_last", &self.file_is_last)
             .field("store_is_new", &self.store_is_new)
+            .field("its_own", &self.its_own)
             .field("came_back", &self.came_back.len())
             .field("note_heard", &self.note_heard.is_some())
             .field("new_stores", &self.new_stores.len())
@@ -191,6 +206,7 @@ impl OfflineDrafts {
         self.file_is_written = false;
         self.file_is_last = false;
         self.store_is_new = false;
+        self.its_own = ItsOwn::Named;
         self.came_back.clear();
         self.note_heard = None;
         self.new_stores.clear();
@@ -422,12 +438,27 @@ impl OfflineDrafts {
     /// ([`Self::with_file`]).
     pub(in crate::app) fn a_new_store_comes(&mut self) {
         self.store_is_new = true;
+        self.its_own = ItsOwn::NotSaidYet;
         self.came_back.clear();
         self.note_heard = None;
         for store in self.new_stores.values_mut() {
             store.told.clear();
         }
         self.goes_below(|_| true);
+    }
+
+    /// The store there is cannot say where it has got drafts: there may be some anywhere.
+    pub(super) fn drafts_came_back_somewhere(&mut self) {
+        self.a_new_store_comes();
+        self.its_own = ItsOwn::Anywhere;
+    }
+
+    /// A session begins, which has said before where drafts came back. Everywhere else its store
+    /// has what this run puts there, and nothing else.
+    pub(in crate::app) fn all_came_back(&mut self) {
+        if self.its_own == ItsOwn::NotSaidYet {
+            self.its_own = ItsOwn::Named;
+        }
     }
 
     /// The store there is has got a draft for each of `places`, by the same way: so it is there
@@ -548,12 +579,13 @@ impl OfflineDrafts {
         joined(stays)
     }
 
-    /// Whether `text` cannot take the place of what the store has for `scope`: it is a new one,
-    /// and holds what this run was not told, or what is not in `text`.
+    /// Whether `text` cannot take the place of what the store has for `scope`: something came
+    /// back there that this run was not told, or that is not in `text`. (What it has put into a new
+    /// store itself does not keep the drafts file from replacing it.)
     pub(super) fn stays_below(&self, owner: &str, scope: &Scope, text: &str) -> bool {
         let told = |store: &NewStore| store.told.contains(scope);
         let held = self.held_by_new_stores(owner, scope);
-        self.is_new(scope)
+        (self.its_own != ItsOwn::Named || self.came_back.contains(scope))
             && (!self.new_stores.get(owner).is_some_and(told)
                 || !held.is_empty() && !holds(text, held))
     }
@@ -884,6 +916,7 @@ crate::app::fresh::fields!(OfflineDrafts {
     first_told,
     file_is_last,
     store_is_new,
+    its_own,
     came_back,
     note_heard,
     new_stores,

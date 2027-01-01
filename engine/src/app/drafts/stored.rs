@@ -122,7 +122,7 @@ impl App {
     ) {
         let Some(places) = places else {
             self.drafts.told.clear();
-            self.offline_drafts.a_new_store_comes();
+            self.offline_drafts.drafts_came_back_somewhere();
             return;
         };
         if std::mem::replace(&mut self.offline_drafts.note_heard, note) == note && note.is_some() {

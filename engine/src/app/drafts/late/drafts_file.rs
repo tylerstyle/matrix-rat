@@ -907,11 +907,17 @@ fn an_untouched_draft_is_replaced_by_the_drafts_file_also_after_a_new_login() {
     // (The next login has a new store, of which the file knows nothing.)
     assert_eq!(left, [(KEPT.to_owned(), true)]);
 
-    // The new store has it since a while, and the session has ended once more. (Unless it told
-    // what it had before, that may be anything.)
+    // The new store has it since a while, and the session has ended once more. (Where it cannot
+    // say what came back, and has not told it, that may be anything.)
     for file in [KEPT, "another draft", ""] {
-        for told in [false, true] {
+        for (told, says_where) in [(false, true), (false, false), (true, true), (true, false)] {
             let mut run = ended();
+            if !says_where {
+                run.app.on_matrix(MatrixEvent::DraftsCameBack {
+                    places: None,
+                    note: None,
+                });
+            }
             run.log_in();
             run.work();
             assert_eq!(run.held(), OLD);
@@ -922,7 +928,8 @@ fn an_untouched_draft_is_replaced_by_the_drafts_file_also_after_a_new_login() {
                 .age_sent_draft_for_test("!a:x", Duration::from_secs(60));
             run.must_log_in_again();
             let left = run.quit_before_the_file_is_read(&[(file, false)]);
-            assert_eq!(left, [(file.to_owned(), !told)]);
+            let case = format!("{file:?} {told} {says_where}");
+            assert_eq!(left, [(file.to_owned(), !told && !says_where)], "{case}");
         }
     }
 
@@ -1024,4 +1031,54 @@ fn the_drafts_file_replaces_nothing_that_was_written_in_this_run() {
             assert_eq!(run.after_a_restart(), now, "{case}");
         }
     }
+}
+
+/// The session ended for good, and nothing waited in its store. So the new one has only what this
+/// run put there itself: the draft as the first one told it. The drafts file has a newer version of
+/// that, or another text in its place, and that is the only one then, though nobody has opened the
+/// conversation since the login.
+#[test]
+fn a_draft_that_this_run_put_into_a_new_store_gives_way_to_the_drafts_file() {
+    let another = "another draft";
+    for (file, quits) in [
+        (KEPT, false),
+        (KEPT, true),
+        (another, false),
+        (another, true),
+    ] {
+        let mut run = super::another_room();
+        run.app.perform(Action::OpenRoom(1));
+        run.answer();
+        run.pause();
+        assert_eq!(run.composer(), OLD);
+        run.new_device();
+        assert_eq!(run.app.open_room_id(), Some("!a:x"));
+        assert_eq!(run.held(), OLD);
+        if quits {
+            run.must_log_in_again();
+            let left = run.quit_before_the_file_is_read(&[(file, false)]);
+            assert_eq!(left, [(file.to_owned(), false)]);
+        } else {
+            run.read_file(file, false);
+            run.work();
+            assert_eq!(run.held(), file);
+        }
+    }
+    // Where the store cannot say what it got, there may be something above it.
+    let mut run = super::another_room();
+    run.app.perform(Action::OpenRoom(1));
+    run.answer();
+    run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+    run.app.modal = None;
+    run.store.first.clear();
+    run.store.held.insert(run.scope.clone(), "above".to_owned());
+    run.app.on_matrix(MatrixEvent::DraftsCameBack {
+        places: None,
+        note: None,
+    });
+    run.log_in();
+    run.work();
+    run.read_file(KEPT, false);
+    run.work();
+    assert!(run.held().starts_with("above\n\n"), "{}", run.held());
 }

@@ -90,7 +90,8 @@ pub enum MatrixEvent {
     /// Before `LoggedIn`: the store has got drafts for these rooms and threads, of texts that
     /// waited when an earlier session ended ([`Waited`]). Whatever is kept for them, here or in
     /// the drafts file, was written before anybody knew of that: it goes below, and takes the
-    /// place of nothing there.
+    /// place of nothing there. In all other places there is nothing from an older store: the app
+    /// relies on that.
     DraftsCameBack {
         /// None: there may be some anywhere, the store could not tell.
         places: Option<Vec<(String, Option<String>)>>,
