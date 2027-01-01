@@ -4,8 +4,9 @@
 
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
-use matrix_sdk::ruma::events::TimelineEventType;
+use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevelsEventContent;
+use matrix_sdk::ruma::events::{EmptyStateKey, InitialStateEvent, TimelineEventType};
 use serde_json::Value;
 
 use super::*;
@@ -38,10 +39,14 @@ struct Bob {
 impl Bob {
     /// He makes a room called `name`, and invites alice.
     async fn with_a_room(name: String) -> Self {
-        in_time("bob makes a room", Self::makes_a_room(name)).await
+        Self::with_a_room_that_is(name, false).await
     }
 
-    async fn makes_a_room(name: String) -> Self {
+    async fn with_a_room_that_is(name: String, encrypted: bool) -> Self {
+        in_time("bob makes a room", Self::makes_a_room(name, encrypted)).await
+    }
+
+    async fn makes_a_room(name: String, encrypted: bool) -> Self {
         let bob = matrix_sdk::Client::builder()
             .homeserver_url(homeserver())
             .build()
@@ -57,6 +62,11 @@ impl Bob {
         let mut create = CreateRoom::new();
         create.invite = vec!["@alice:localhost".try_into().unwrap()];
         create.name = Some(name);
+        if encrypted {
+            let encryption = RoomEncryptionEventContent::with_recommended_defaults();
+            let encryption = InitialStateEvent::new(EmptyStateKey, encryption);
+            create.initial_state = vec![encryption.to_raw_any()];
+        }
         let room = bob.create_room(create).await.expect("create room");
         // Bob's client knows the room's state from the sync.
         let sync = tokio::spawn({
@@ -104,7 +114,8 @@ impl Bob {
         sent.await.unwrap();
     }
 
-    /// What his server gives him of the room's latest events, as JSON.
+    /// What his server gives him of the room's latest events, as JSON. What he has no key for is one that
+    /// is encrypted.
     async fn sees(&self) -> Vec<Value> {
         let options = matrix_sdk::room::MessagesOptions::backward();
         let page = self.room.messages(options).await.unwrap();
