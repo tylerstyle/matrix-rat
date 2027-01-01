@@ -507,7 +507,7 @@ export async function avatars() {
       };
     })()`);
     await avPage.screenshot("14-avatars-terminal-theme.png");
-    ok("avatars: terminal theme reversed active row clears avatar cells to row's effective blue bg (L1)",
+    ok("avatars: terminal theme reversed active row clears avatar cells to row's effective blue bg",
       !!termCheck?.ok && termCheck.sameAsRow && termCheck.tileText === " ",
       JSON.stringify(termCheck));
     await runPalette("Theme: rat-dark");
@@ -600,7 +600,7 @@ export async function avatars() {
       }
       return window.__avMultiDropReads;
     })()`);
-    ok("avatars: dropping two files on avatar picker refuses without calling File.prototype.arrayBuffer (U-N2/R3-9)",
+    ok("avatars: dropping two files on avatar picker refuses without calling File.prototype.arrayBuffer",
       multiDropRefused && multiDropReads === 0,
       `refused=${multiDropRefused}, reads=${multiDropReads}`);
     await avPage.key("Escape", "Escape", 27);
@@ -1150,7 +1150,7 @@ export async function avatars() {
     await sleep(250);
     const afterPill = await readPhoneChat();
     const afterPillClip = await avPage.eval(`getComputedStyle(document.getElementById('avatars')).clipPath`);
-    ok("avatars: 2-line completion popup clips #avatars around cutout keeping own-profile avatar mounted (L4)",
+    ok("avatars: 2-line completion popup clips #avatars around cutout keeping own-profile avatar mounted",
       !!pillPhoneChat?.ownPill && !!pillCheck?.hasPopup && pillCheck.canvasesBelowRoomsBar === 1 &&
         pillCheck.clipPath.startsWith("path(") && pillCheck.clipPath.includes("evenodd") &&
         pillCheck.clipVarSet && pillCheck.clippedAvatar &&

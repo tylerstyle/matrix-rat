@@ -322,7 +322,7 @@ export async function firstContact({ aPage, aTmp, cPage, cTmp, cUser, phPass }) 
   } finally {
     await releaseEncSync();
   }
-  ok("phone-live R7/F14/R2: first-contact verification auto-pops on phone, shows peer at 844x260, matches 7 SAS emoji, and persists Verified across reload",
+  ok("phone-live: first-contact verification auto-pops on phone, shows peer at 844x260, matches 7 SAS emoji, and persists Verified across reload",
     cLogin.synced && cRecSetup.ok && cOpenedLobby && whoisReady && cRequested &&
     inviteListed && heldEncSyncCount > 0 && utdSeen && !popupBeforeKey &&
     !!autoPopup && verifyShortOk && aCompare && cCompare &&

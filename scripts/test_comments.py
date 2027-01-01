@@ -51,7 +51,12 @@ PAGE = re.compile(r"(docs/[\w./-]+\.md),? +(?:[a-z]+ )?([A-Z]\d{1,2})\b")
 """What looks like such a number and is the name of something, wherever it stands."""
 NAMES = {"X11"}
 """The same, in the one file (or folder) that speaks of it."""
-NAMES_IN: dict[str, set[str]] = {}
+NAMES_IN: dict[str, set[str]] = {
+    "scripts/test_comments.py": {"Finding 2", "Finding #2", "N5", "Round 6", "Item 2"},  # its own examples
+    "web/check/bench-emoji.mjs": {"V8"},  # Chromium's JavaScript engine
+    "web/check/smoke/encryption.mjs": {"R1", "R2"},  # the two browsers of the one who receives
+    "web/tools/check_modules.mjs": {"V8"},  # Node's JavaScript engine
+}
 
 
 def maybe(text: str) -> bool:

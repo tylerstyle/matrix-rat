@@ -919,7 +919,7 @@ export async function voice() {
       6000,
     );
     const afterFin = await waitVoice(deskPage, (s) => s.trackCount > tracksBeforeFin && s.allEnded, 5000);
-    ok("voice: Stop arriving while finalize_take awaits arrayBuffer keeps the finished draft (N1)",
+    ok("voice: Stop arriving while finalize_take awaits arrayBuffer keeps the finished draft",
       heldAb && stillSavingDuringFin && finDraftKept && !!afterFin && afterFin.allEnded,
       JSON.stringify({ heldAb, stillSavingDuringFin, finDraftKept, tracks: afterFin?.trackStates }));
     const finX = await deskPage.find("✕");
@@ -1074,7 +1074,7 @@ export async function voice() {
         );
       }
     }
-    ok("voice: tapping phone key bar ■ stops recording even while Command palette modal is open (H3)",
+    ok("voice: tapping phone key bar ■ stops recording even while Command palette modal is open",
       modalStopStarted && modalPalOpen && !!modalStopEnded && modalStopEnded.allEnded,
       JSON.stringify({ modalStopStarted, modalPalOpen, tracks: modalStopEnded?.trackStates }));
   } finally {

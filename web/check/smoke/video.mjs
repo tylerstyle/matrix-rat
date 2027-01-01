@@ -1285,7 +1285,7 @@ export async function video() {
         else delete document.exitFullscreen;
       })()`);
     }
-    ok("video: Ctrl-P in fullscreen exits fullscreen before opening Command palette (H1)",
+    ok("video: Ctrl-P in fullscreen exits fullscreen before opening Command palette",
       !!fsPlay && fsPalOpen && fsExits >= 1 && fsCovered,
       JSON.stringify({ fsPlay: !!fsPlay, fsPalOpen, fsExits, fsCovered }));
     await deskPage.key("Escape", "Escape", 27);
@@ -1303,7 +1303,7 @@ export async function video() {
       beforeFsPlay.videoUrlsCreated,
       (b) => b.made > 0 && b.revoked === b.made,
     );
-    ok("video: pagehide clears engine and DOM video so redraw/bfcache does not re-open a dead player (M2)",
+    ok("video: pagehide clears engine and DOM video so redraw/bfcache does not re-open a dead player",
       !afterPagehideVid.overlayVisible && !afterPagehideVid.hasSrc &&
         pagehideBlobs?.made === 1 && pagehideBlobs?.revoked === 1,
       JSON.stringify({

@@ -129,7 +129,7 @@ export async function emojiPicker() {
         await again.close();
       }
     }
-    ok("S3 emoji-overlay: first open completes promptly at 4x CPU throttle",
+    ok("emoji-overlay: first open completes promptly at 4x CPU throttle",
       firstOpens.every((ms) => ms !== null) && Math.min(...firstOpens) < promptMs,
       `firstOpenMs=${firstOpens.join(",")}`);
 
@@ -145,7 +145,7 @@ export async function emojiPicker() {
     await sleep(120);
     const closedByCancel = await emojiCloses(deskEmoji);
     const afterCancelText = await deskEmoji.text();
-    ok("S3 emoji-overlay: Enter on Cancel in React mode closes without sending a reaction",
+    ok("emoji-overlay: Enter on Cancel in React mode closes without sending a reaction",
       cancelInfo.label === "Cancel" && cancelInfo.activeId === "emoji-close" && closedByCancel && afterCancelText === beforeCancelText,
       `cancelLabel=${cancelInfo.label}, activeId=${cancelInfo.activeId}, closed=${closedByCancel}, textUnchanged=${afterCancelText === beforeCancelText}`);
     ok("quick-react pill: standalone r floats 7 slots + '+' without dimming and '+' morphs into #emoji-overlay",
@@ -252,7 +252,7 @@ export async function emojiPicker() {
       obs.observe(ov, { childList: true, attributes: true, characterData: true, subtree: true });
       setTimeout(() => { obs.disconnect(); resolve(count); }, 600);
     })`);
-    ok("S3 emoji-overlay: steady-state idle picker performs zero DOM mutations",
+    ok("emoji-overlay: steady-state idle picker performs zero DOM mutations",
       steadyEpMut === 0,
       `mutations=${steadyEpMut}`);
 
@@ -311,7 +311,7 @@ export async function emojiPicker() {
       return { secs, hasRat: glyphs.includes('🐀'), count: glyphs.length, firstGlyph: glyphs[0] ?? '' };
     })()`);
     const stillOpenAfterShift = await deskEmoji.eval(`!document.getElementById('emoji-overlay').hidden`);
-    ok("S3 emoji-overlay: Shift+click keeps #emoji-search focused so typing continues filtering",
+    ok("emoji-overlay: Shift+click keeps #emoji-search focused so typing continues filtering",
       afterShiftFocus.activeId === "emoji-search" && afterShiftFocus.searchVal === "rat"
       && stillOpenAfterShift && searchInfo.secs === 0 && searchInfo.count > 0,
       JSON.stringify({ afterShiftFocus, stillOpenAfterShift, searchInfo }));
@@ -357,7 +357,7 @@ export async function emojiPicker() {
       return body.includes(${JSON.stringify(shiftPick.picked)});
     })()`) : false;
 
-    ok("S3 emoji-overlay: desktop popover auto-focuses search, filters flat results, Shift+click stays open, tab jump clears search & scrolls, Alt-Arrow steps tab, and #backdrop stays quiet",
+    ok("emoji-overlay: desktop popover auto-focuses search, filters flat results, Shift+click stays open, tab jump clears search & scrolls, Alt-Arrow steps tab, and #backdrop stays quiet",
       idleBd?.hidden === true && idleBd?.display === "none"
       && pickerOpenInfo.open && !pickerOpenInfo.sheet && pickerOpenInfo.focusedSearch
       && pickerOpenInfo.secs >= 9 && !pickerOpenInfo.hasAllTab && pickerOpenInfo.hasFlagsTab
@@ -437,7 +437,7 @@ export async function emojiPicker() {
     }
     const tileClosed = await emojiCloses(deskEmoji);
     const afterTileDraft = await draftBodyNow();
-    ok("S3 emoji-overlay: tiles use tabindex=-1 and ArrowRight moves focus + selection so Enter picks the highlighted tile",
+    ok("emoji-overlay: tiles use tabindex=-1 and ArrowRight moves focus + selection so Enter picks the highlighted tile",
       tileSetup.allTabNeg && tileSetup.ok
       && afterArrow.activeDataIdx === tileSetup.nextDataIdx
       && afterArrow.nextSelected && !afterArrow.origSelected
@@ -485,7 +485,7 @@ export async function emojiPicker() {
     const lightTintOk = lightOn && lightBd && !lightBd.hidden && lightBd.rects.length >= 1
       && lightBd.rects.every((r) => r.bg === "rgb(244, 241, 234)");
 
-    ok("S3 backdrop overlay: centered palette uses 4 exact cutout strips, clicks pass through #backdrop to close palette, and rat-light theme tints #backdrop with light --mr-bg",
+    ok("backdrop overlay: centered palette uses 4 exact cutout strips, clicks pass through #backdrop to close palette, and rat-light theme tints #backdrop with light --mr-bg",
       palOpen && palCutoutClean && dimCovered && dimHitSpan && palClosedByBackdropClick
       && palClosedBd?.hidden === true && lightTintOk,
       `palOpen=${palOpen}, palRects=${palBd?.rects?.length}, palClean=${palCutoutClean}, dimCovered=${dimCovered}, dimHitSpan=${dimHitSpan}, closedByClick=${palClosedByBackdropClick}, lightOn=${lightOn}, lightBg=${lightBd?.rects?.[0]?.bg}`);

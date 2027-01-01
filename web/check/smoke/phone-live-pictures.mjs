@@ -165,7 +165,7 @@ export async function emojiSheetOverPhoto({ aPage, bTmp, alphaId }) {
     }
     await aPage.waitText("Default", 4000);
   }
-  ok("phone-live F3/F4/F5/F11/F12: live emoji sheet over photo keeps photo visible, tabs fit, selection off, skin tone clean, landscape compact, reopen resets scroll",
+  ok("phone-live: live emoji sheet over photo keeps photo visible, tabs fit, selection off, skin tone clean, landscape compact, reopen resets scroll",
     photoSend.ok && !!photoCanvasReady && !!sheetState &&
     !sheetState.searchFocused && sheetState.photoVisible && sheetState.bdRects <= 4 &&
     sheetState.cellUserSelect === "none" && sheetState.tabsCount > 0 &&
@@ -304,7 +304,7 @@ export async function bigEmojiAndAnimation({ aPage, bTmp, alphaId }) {
       await sleep(150);
     }
   }
-  ok("phone-live F6/F7: big emoji stays jumbo beside context menu, and animated GIF plays in viewer, pauses under palette, and resumes",
+  ok("phone-live: big emoji stays jumbo beside context menu, and animated GIF plays in viewer, pauses under palette, and resumes",
     jumboSend.ok && gifSend.ok && !!jumboReady && menuOpen &&
     Array.isArray(beside) && beside.some((e) => e.text === "🎉" && e.off < 1.5 && e.fits) &&
     String(jumboClip).startsWith("path(") &&

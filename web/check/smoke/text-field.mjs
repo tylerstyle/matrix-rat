@@ -129,7 +129,7 @@ export async function field() {
   await sleep(100);
   const afterEmptyTapField = await phone.fieldState();
   const textAfterEmptyTap = await phone.text();
-  ok("phone Send block (Task 146): tapping when draft is empty does nothing and does not focus field",
+  ok("phone Send block: tapping when draft is empty does nothing and does not focus field",
     afterEmptyTapField.activeId !== "field-text" && textAfterEmptyTap === textBeforeEmptyTap,
     `active=${afterEmptyTapField.activeId || "-"}, unchanged=${textAfterEmptyTap === textBeforeEmptyTap}`);
 
@@ -272,7 +272,7 @@ export async function field() {
   const gboardField = await phone.fieldState();
   const gboardText = await phone.text();
   const gboardInTimeline = gboardText.split("3 Message")[0].includes("gboard1");
-  ok("phone composer (Task 142): Gboard Unidentified/229 letters + Enter (code=Enter, keyCode=13) inserts new line and sends nothing",
+  ok("phone composer: Gboard Unidentified/229 letters + Enter (code=Enter, keyCode=13) inserts new line and sends nothing",
     gboardField.ta?.value === "gboard1\ngboard2" &&
     gboardText.includes("gboard1") && gboardText.includes("gboard2") &&
     !gboardInTimeline && gboardField.activeId === "field-text",
@@ -288,7 +288,7 @@ export async function field() {
   await sleep(150);
   const afterHwEnter = await phone.fieldState();
   const hwSent = (await phone.text()).split("3 Message")[0].includes("hw-enter-msg");
-  ok("phone composer (Task 142): hardware printable letter followed by Enter (code=Enter) sends and clears field",
+  ok("phone composer: hardware printable letter followed by Enter (code=Enter) sends and clears field",
     afterHwEnter.ta?.value === "" && afterHwEnter.activeId === "field-text" && hwSent,
     `len=${afterHwEnter.ta?.value?.length}, active=${afterHwEnter.activeId}, sent=${hwSent}`);
 
@@ -578,7 +578,7 @@ export async function field() {
     await sleep(120);
   }
   const textAfterDimPaste = await phone.text();
-  ok("phone Timeline focus (Task 149): Paste is dimmed and inert at identical column while ☰..→ stay put",
+  ok("phone Timeline focus: Paste is dimmed and inert at identical column while ☰..→ stay put",
     (timelineKb.paste?.label === "Pst" || timelineKb.paste?.label === "Paste") &&
     timelineKb.paste?.enabled === false && timelineKb.paste?.dimmed === true &&
     timelineKb.cols.esc === draftKb.cols.esc && timelineKb.cols.palette === draftKb.cols.palette &&
@@ -843,7 +843,7 @@ export async function field() {
   const selCurRestored = await phone.gridCursor();
   const highlightCleared = !!selCleared && !!primaryBg &&
     selCleared.worldBgs.every((bg) => bg !== primaryBg);
-  ok("phone composer selection (Task 183 Part 2): opacity=1, range paints --mr-primary, hides mr-cursor, Left goes to its start, collapse clears highlight & restores cursor",
+  ok("phone composer selection: opacity=1, range paints --mr-primary, hides mr-cursor, Left goes to its start, collapse clears highlight & restores cursor",
     selField.opacity === "1" && worldHighlighted && selCurHidden?.count === 0 && leftToStart &&
     reCurHidden?.count === 0 && rePainted?.worldBgs.every((bg) => bg === primaryBg) &&
     highlightCleared && selCurRestored?.count === 1 &&
@@ -1290,7 +1290,7 @@ export async function field() {
     await sleep(300);
     const iRoom = await iosBar.fieldState();
     const iSel = JSON.parse((await iosBar.eval("JSON.stringify(window.__mrSel)")) || "null");
-    ok("iOS accessory bar (Task 268): taps that keep the keyboard closed set no caret in an unfocused field and leave no field control focused",
+    ok("iOS accessory bar: taps that keep the keyboard closed set no caret in an unfocused field and leave no field control focused",
       iOpen.activeId === "field-text" && iTyped && !!iSel && iSel.focused > 0 && iSel.unfocused === 0 &&
       noField(iTimeline) && !!iChevron && iListed && noField(iList) &&
       iList.line?.value === "" && iList.line?.type === "search" && iList.line?.inputMode === "search" &&
