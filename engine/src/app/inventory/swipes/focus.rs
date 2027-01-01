@@ -2,8 +2,8 @@
 //! but scroll is for the field or the button with the focus, or gives it to another one, and that one is
 //! to be seen then ([`crate::scroll::controls`]).
 
-use super::{Fixture, LOW, extra_sweep_fixtures, fixtures, open, popup_state, render};
-use std::collections::BTreeMap;
+use super::{Fixture, LOW, controls, extra_sweep_fixtures, fixtures, open, popup_state, render};
+use std::collections::{BTreeMap, BTreeSet};
 
 use ratatui::layout::Rect;
 
@@ -137,39 +137,40 @@ fn the_name_of_the_file_is_in_sight_as_the_recovery_key_is_to_be_saved() {
 }
 
 /// `Go` of a phone's keyboard, and the key bar's `↵`: both are for the field, which says then what is
-/// wrong with it.
+/// wrong with it. In some windows the next field gets the focus, and in others it stays.
 #[test]
 fn go_and_enter_bring_back_the_field_that_they_are_for() {
-    let windows = [
-        "extra: new create",
-        "extra: new space",
-        "extra: poll form many answers",
-        "report form",
-        "reason confirm",
-        "login idle",
-        "extra: login reauth password",
-    ];
-    let mut away = 0;
-    for name in windows {
-        let window = window(name);
+    // (The key window would write a file.)
+    let windows = fixtures().into_iter().chain(extra_sweep_fixtures());
+    let windows = windows.filter(|window| !window.name.contains("keys "));
+    let (mut wrong, mut stayed) = (Vec::new(), BTreeSet::new());
+    for window in windows {
         for size in LOW {
             for command in [ShellCommand::Submit, ShellCommand::Enter] {
                 let mut app = open(&window, Platform::Browser, size);
                 let state = popup_state(&app);
                 swipe_to_end(&mut app, size, 1);
-                away += usize::from(!field_is_seen(&app));
+                if app.modal.is_none() || app.text_focus().is_none() || field_is_seen(&app) {
+                    continue;
+                }
+                let field = app.text_focus().map(|field| field.label());
                 app.on_event(InputEvent::Shell(command));
                 let text = screen(&mut app, size);
-                if popup_state(&app) == state && app.text_focus().is_some() {
-                    assert!(
-                        field_is_seen(&app),
-                        "{name}, {command:?}, {size:?}:\n{text}"
-                    );
+                if popup_state(&app) != state || app.text_focus().is_none() {
+                    continue;
+                }
+                let name = window.name;
+                if app.text_focus().map(|field| field.label()) == field {
+                    stayed.insert(name);
+                }
+                if !field_is_seen(&app) {
+                    wrong.push(format!("{name}, {command:?}, {size:?}:\n{text}"));
                 }
             }
         }
     }
-    assert!(away > 20, "only {away} fields were out of sight");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(stayed.len() > 1, "the focus stays only in {stayed:?}");
 }
 
 /// A key that is let go, `Shift` alone, the page's field that says where its caret is and what it has
@@ -343,7 +344,8 @@ fn a_button_that_was_pressed_stays_in_sight() {
     assert!(names.is_empty(), "{names:?}\n{}", how.join("\n"));
 }
 
-/// With the keyboard gone there is room again: the window is the one that never was scrolled.
+/// With the keyboard gone there is room again for all that the window has: it is the one that never was
+/// scrolled, also where it is still too low for the gaps between its parts.
 #[test]
 fn a_login_that_was_scrolled_is_drawn_as_ever_once_all_of_it_has_room() {
     let mut low = 0;
@@ -355,6 +357,7 @@ fn a_login_that_was_scrolled_is_drawn_as_ever_once_all_of_it_has_room() {
     ] {
         let window = window(name);
         for platform in [Platform::Browser, Platform::Terminal] {
+            let all = controls(&open(&window, platform, (100, 40)), (100, 40));
             for before in 7..12 {
                 let small = (100, before);
                 let mut app = open(&window, platform, small);
@@ -363,17 +366,25 @@ fn a_login_that_was_scrolled_is_drawn_as_ever_once_all_of_it_has_room() {
                 if scrolled == first {
                     continue;
                 }
-                low += 1;
-                for after in [18, 24, 30] {
-                    let large = (100, after);
-                    let fresh = screen(&mut open(&window, platform, large), large);
-                    let text = screen(&mut app, large);
-                    assert_eq!(text, fresh, "{name}, {platform:?}, {before} to {after}");
+                for after in before + 1..30 {
+                    let size = (100, after);
+                    let mut fresh = open(&window, platform, size);
+                    let seen = controls(&fresh, size);
+                    if all.iter().any(|control| !seen.contains(control)) {
+                        continue;
+                    }
+                    low += 1;
+                    let text = screen(&mut app, size);
+                    let fresh = screen(&mut fresh, size);
+                    assert!(
+                        text == fresh,
+                        "{name}, {platform:?}, {before} to {after}:\n{fresh}\n{text}"
+                    );
                 }
             }
         }
     }
-    assert!(low > 5, "only {low} were scrolled");
+    assert!(low > 50, "only {low} had room for everything again");
 }
 
 /// Whose session it is that has ended, and where, can be read before the password is typed, however low
@@ -421,7 +432,8 @@ fn a_login_that_is_asked_for_again_is_not_scrolled_as_the_last_one_was() {
     assert!(field_is_seen(&app), "{text}");
 }
 
-/// A step of the wheel that changes nothing is taken for the end of the window.
+/// A step of the wheel that changes nothing is taken for the end of the window, on the way down and on
+/// the way back.
 #[test]
 fn each_step_of_a_swipe_shows_something_else_until_the_end() {
     let mut wrong = Vec::new();
@@ -429,19 +441,18 @@ fn each_step_of_a_swipe_shows_something_else_until_the_end() {
     for name in ["keys recovery key", "keys recovery key saving"] {
         let window = window(name);
         for platform in [Platform::Browser, Platform::Terminal] {
-            for width in [36, 41, 60, 80, 100] {
-                for height in 7..18 {
-                    let size = (width, height);
-                    let mut app = open(&window, platform, size);
-                    swipe_to_end(&mut app, size, -1);
-                    let mut last = screen(&mut app, size);
+            let sizes = [36, 41, 60, 80, 100].map(|width| (7..18).map(move |row| (width, row)));
+            for size in sizes.into_iter().flatten() {
+                let mut app = open(&window, platform, size);
+                for lines in [1, -1] {
+                    let mut last = swipe_to_end(&mut app, size, -lines);
                     let mut is_at_end = false;
                     for _ in 0..8 {
-                        let now = swipe(&mut app, size, 1);
+                        let now = swipe(&mut app, size, lines);
                         if now == last {
                             is_at_end = true;
                         } else if is_at_end {
-                            wrong.push(format!("{name}, {platform:?}, {size:?}:\n{last}"));
+                            wrong.push(format!("{name}, {platform:?}, {size:?}, {lines}:\n{last}"));
                             break;
                         } else {
                             moved += 1;

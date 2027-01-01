@@ -140,6 +140,14 @@ const MORE: &[Opened] = &[
             })
             .into();
     }),
+    ("a message with links and code", |app| {
+        let active = app.active;
+        let message = app.rooms[active].messages.last_mut().unwrap();
+        let link = |n| format!("<a href=\"https://example.org/{n}\">link {n}</a> ");
+        let code = |n| format!("<pre><code>code {n}\n</code></pre>");
+        let parts = [link(1), link(2), code(1), code(2)];
+        message.html = Some(parts.concat());
+    }),
     ("stickers of a pack that can be added", |app| {
         let mut catalog = packs(&["rat00", "rat01"]);
         catalog.packs[0].room_id = Some("!rats:example.org".into());
