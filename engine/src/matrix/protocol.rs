@@ -82,6 +82,9 @@ pub struct SyncTrouble {
     /// has not held since: in the browser, loading the page anew is worth offering (it
     /// ended such a loop on an iPhone).
     pub reload: bool,
+    /// The server answered, if only with an error: it is there, and what else it is asked may
+    /// well come through.
+    pub answered: bool,
 }
 
 /// Whether this device can read encrypted history.

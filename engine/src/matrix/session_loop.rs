@@ -245,15 +245,8 @@ impl Worker {
         let mut waited = None;
         if self.options.take_waited {
             let taken = Box::pin(waited::take(client, &self.paths, &user_id, &fenced)).await;
-            if taken
-                .came_back
-                .as_ref()
-                .is_none_or(|places| !places.is_empty())
-            {
-                self.emit(MatrixEvent::DraftsCameBack {
-                    places: taken.came_back,
-                    note: taken.note,
-                });
+            for waited::CameBack { places, note } in taken.came_back {
+                self.emit(MatrixEvent::DraftsCameBack { places, note });
             }
             waited = taken.untold;
         }
@@ -945,6 +938,7 @@ impl Worker {
                                 at: crate::time::Zone::Local.now().strftime("%H:%M").to_string(),
                                 in_a_row: failed.in_a_row,
                                 reload: failed.reload,
+                                answered: false,
                             };
                             self.emit(MatrixEvent::SyncTrouble(told.clone()));
                             trouble = Some(told);
@@ -1004,6 +998,7 @@ impl Worker {
                             }
                             if let Some(trouble) = trouble.as_mut().filter(|trouble| trouble.reload) {
                                 trouble.reload = false;
+                                trouble.answered = false;
                                 self.emit(MatrixEvent::SyncTrouble(trouble.clone()));
                             }
                         }
@@ -1031,7 +1026,7 @@ impl Worker {
                         } else if let State::Error(err) = &state {
                             sync_seen.has_ended();
                             let why = sync_why(err);
-                            retry.heard(sync_heard(err));
+                            let answered = retry.heard(sync_heard(err));
                             let failed = retry.failed(why, crate::time::Instant::now());
                             tracing::warn!(
                                 %why,
@@ -1050,6 +1045,7 @@ impl Worker {
                                 at: crate::time::Zone::Local.now().strftime("%H:%M").to_string(),
                                 in_a_row: failed.in_a_row,
                                 reload: failed.reload,
+                                answered,
                             };
                             self.emit(MatrixEvent::SyncTrouble(now.clone()));
                             trouble = Some(now);

@@ -173,6 +173,20 @@ fn what_the_user_wrote_meanwhile_stays_below_a_late_stored_draft() {
     assert_eq!(saves(&mut commands), ["!a=old\n\nmine"]);
 }
 
+/// The worker was restarted, and reads what was written below the draft. That came from two older
+/// stores, so it is there twice: the user finds it once, and so does the next start.
+#[test]
+fn what_the_store_has_twice_below_a_draft_is_found_once() {
+    let (mut app, mut commands) = connected();
+    type_text(&mut app, "new");
+    app.save_idle_draft(Duration::ZERO);
+    assert_eq!(saves(&mut commands), ["!a=new"]);
+    app.on_matrix(stored("!a", "old\n\nnew\n\nnew"));
+    assert_eq!(app.composer.text(), "old\n\nnew");
+    app.perform(Action::OpenRoom(1));
+    assert_eq!(saves(&mut commands), ["!a=old\n\nnew"]);
+}
+
 #[test]
 fn what_was_typed_and_deleted_before_the_store_answered_takes_nothing_from_it() {
     // Also where the room was left before the answer.

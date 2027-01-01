@@ -833,6 +833,224 @@ fn a_drafts_file_that_is_left_alone_is_not_changed_for_the_account_before() {
     assert!(run.app.take_pending_drafts_at_close().is_none());
 }
 
+/// The same, and another account has a session in between. It changes nothing in what the first
+/// one was told, whose drafts file is still to be read when it is back: what the user made of the
+/// draft takes its place, or the draft goes if they had deleted it.
+#[test]
+fn what_an_account_was_told_is_known_after_a_session_of_another_one() {
+    for (file, quits) in [
+        (KEPT, false),
+        (KEPT, true),
+        ("another draft", false),
+        ("another draft", true),
+        ("", false),
+        ("", true),
+    ] {
+        let mut run = super::another_room();
+        run.app.perform(Action::OpenRoom(1));
+        run.answer();
+        run.pause();
+        assert_eq!(run.composer(), OLD);
+        run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        run.app.modal = None;
+        run.app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@bob:x".to_owned(),
+        });
+        run.new_device();
+        assert_eq!(run.held(), OLD);
+        if quits {
+            run.must_log_in_again();
+            let left = run.quit_before_the_file_is_read(&[(file, false)]);
+            assert_eq!(left, [(file.to_owned(), false)]);
+        } else {
+            run.read_file(file, false);
+            run.work();
+            assert_eq!(run.held(), file);
+        }
+    }
+}
+
+/// What came back in a new session stands above the draft there was, and the user deletes it all.
+/// That session ends for good as well, and only then the drafts file is read. The text there
+/// replaces the draft there was, and nothing of what was deleted comes back above it: nor does it
+/// if that is all the file has.
+#[test]
+fn what_was_deleted_in_a_session_that_ended_does_not_come_back_with_the_drafts_file() {
+    for (file, is_left) in [(KEPT, KEPT), ("it waited", ""), (OLD, "")] {
+        for (stored, quits) in [(false, false), (false, true), (true, false), (true, true)] {
+            let why = format!("{file:?}, stored: {stored}, quits: {quits}");
+            let mut run = super::another_room();
+            run.app.perform(Action::OpenRoom(1));
+            run.answer();
+            run.pause();
+            assert_eq!(run.composer(), OLD, "{why}");
+            run.new_device_with("it waited");
+            run.app.perform(Action::OpenRoom(1));
+            run.answer();
+            // (They have a look at it first.)
+            run.pause();
+            assert_eq!(run.composer(), format!("it waited\n\n{OLD}"), "{why}");
+            run.clear();
+            if stored {
+                run.pause();
+                assert_eq!(run.held(), "", "{why}");
+            }
+            run.new_device();
+            assert_eq!(run.held(), "", "{why}");
+            if quits {
+                run.must_log_in_again();
+                let left = run.quit_before_the_file_is_read(&[(file, false)]);
+                let left = left.into_iter().map(|(text, _)| text);
+                assert_eq!(left.collect::<String>(), is_left, "{why}");
+            } else {
+                run.read_file(file, false);
+                run.work();
+                assert_eq!(run.held(), is_left, "{why}");
+            }
+        }
+    }
+}
+
+/// The user writes the last of a stored draft once more before that is told. Then they see all of it,
+/// and delete it. An earlier run has left more than they wrote of it in the drafts file, which is read
+/// only now, or at a quit: that does not come back, either.
+#[test]
+fn a_draft_written_again_and_deleted_does_not_come_back_with_the_drafts_file() {
+    let again = "more\n\nand the last";
+    for (file, is_left) in [(again, ""), ("another draft", "another draft")] {
+        for quits in [false, true] {
+            let mut run = super::another_room();
+            let all = format!("{OLD}\n\n{again}");
+            run.store.held.insert(run.scope.clone(), all.clone());
+            run.app.perform(Action::OpenRoom(1));
+            run.app.perform(Action::Focus(Pane::Composer));
+            run.type_text("and the last");
+            run.app.perform(Action::OpenRoom(0));
+            run.work();
+            run.app.perform(Action::OpenRoom(1));
+            run.answer();
+            run.pause();
+            assert_eq!((run.composer(), run.held()), (&*all, &*all));
+            run.app.perform(Action::Focus(Pane::Composer));
+            run.clear();
+            run.pause();
+            assert_eq!((run.composer(), run.held()), ("", ""));
+            if quits {
+                run.must_log_in_again();
+                let left = run.quit_before_the_file_is_read(&[(file, true)]);
+                let left = left.into_iter().map(|(text, _)| text);
+                assert_eq!(left.collect::<String>(), is_left);
+            } else {
+                run.read_file(file, true);
+                run.work();
+                assert_eq!(run.held(), is_left);
+            }
+        }
+    }
+}
+
+/// The stored draft went on to the next session, with what had waited above it. Before that is told
+/// the user types something there, and takes it back; and that session ends for good as well. They
+/// have deleted nothing by that: the text of the drafts file still takes the place of the draft there
+/// was, and only what had waited stays above it.
+#[test]
+fn what_was_typed_and_taken_back_before_the_store_told_deletes_nothing() {
+    let next_session = |run: &mut Run, held: &str| {
+        run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        run.app.modal = None;
+        run.app.on_matrix(MatrixEvent::DraftsKept {
+            user_id: ME.to_owned(),
+            places: vec![run.scope.clone()],
+            noted: false,
+        });
+        run.work();
+        run.store.held = [(run.scope.clone(), held.to_owned())].into();
+        run.store.first.clear();
+        run.app.on_matrix(MatrixEvent::DraftsCameBack {
+            places: Some(vec![run.scope.clone()]),
+            note: None,
+        });
+        run.log_in();
+        run.work();
+        run.app.perform(Action::OpenRoom(1));
+    };
+    for typed in [false, true] {
+        let mut run = super::another_room();
+        run.app.perform(Action::OpenRoom(1));
+        run.answer();
+        run.pause();
+        assert_eq!(run.composer(), OLD, "{typed}");
+        let both = format!("it waited\n\n{OLD}");
+        next_session(&mut run, &both);
+        assert_eq!(run.composer(), "", "{typed}");
+        if typed {
+            run.app.perform(Action::Focus(Pane::Composer));
+            run.type_text("x");
+            // (It is stored as they go elsewhere.)
+            run.app.perform(Action::OpenRoom(0));
+            run.work();
+            assert_eq!(run.held(), format!("{both}\n\nx"));
+            run.app.perform(Action::OpenRoom(1));
+            run.app.perform(Action::Focus(Pane::Composer));
+            run.take_back(1);
+            assert_eq!(run.composer(), "");
+        }
+        next_session(&mut run, &both);
+        run.answer();
+        run.pause();
+        assert_eq!(run.composer(), both, "{typed}");
+        run.read_file(KEPT, false);
+        run.work();
+        assert_eq!(run.held(), format!("it waited\n\n{KEPT}"), "{typed}");
+    }
+}
+
+/// The drafts file of one account is read, and its session ends for good; so does that of a second
+/// one, before its file is read. Then the first is here again, and a draft of it is told of which
+/// the user has just written the last again. The second has the same words in its file, for the same
+/// room: they are its own draft still.
+#[test]
+fn what_one_account_is_told_says_nothing_of_the_drafts_file_of_another() {
+    const BOB: &str = "@bob:x";
+    let ends = |run: &mut Run| {
+        run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        run.app.modal = None;
+        run.store = Store::default();
+    };
+    let bob_logs_in = |run: &mut Run| {
+        run.app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: BOB.to_owned(),
+        });
+        let rooms = vec![listed("!a:x"), listed("!b:x")];
+        run.app.on_matrix(MatrixEvent::Rooms(rooms));
+    };
+    let mut run = Run::not_logged_in(Store::default(), ("!b:x".to_owned(), None));
+    bob_logs_in(&mut run);
+    assert!(run.app.restore_and_flush_pending_drafts(BOB, Vec::new()));
+    ends(&mut run);
+    run.log_in();
+    ends(&mut run);
+
+    bob_logs_in(&mut run);
+    let his = format!("{OLD}\n\nand the last");
+    run.store.held.insert(run.scope.clone(), his.clone());
+    run.app.perform(Action::OpenRoom(1));
+    run.app.perform(Action::Focus(Pane::Composer));
+    run.type_text("and the last");
+    run.app.perform(Action::OpenRoom(0));
+    run.work();
+    run.app.perform(Action::OpenRoom(1));
+    run.answer();
+    run.pause();
+    assert_eq!((run.composer(), run.held()), (&*his, &*his));
+    ends(&mut run);
+
+    run.log_in();
+    run.read_file("and the last", false);
+    run.work();
+    assert_eq!(run.held(), "and the last");
+}
+
 /// The drafts file is looked for, and the session ends for good; another account logs in before
 /// the answer comes. That there is none for the first says nothing of the file of the second:
 /// it is still to be read, and what was stored as its session began is known until then.
@@ -843,6 +1061,10 @@ fn that_one_account_has_no_drafts_file_says_nothing_of_the_next() {
     assert_eq!(run.app.take_pending_drafts_load_user().as_deref(), Some(ME));
     run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
     run.app.modal = None;
+    run.app.on_matrix(MatrixEvent::DraftsCameBack {
+        places: Some(vec![run.scope.clone()]),
+        note: None,
+    });
     run.app.on_matrix(MatrixEvent::LoggedIn {
         user_id: BOB.to_owned(),
     });
@@ -907,11 +1129,17 @@ fn an_untouched_draft_is_replaced_by_the_drafts_file_also_after_a_new_login() {
     // (The next login has a new store, of which the file knows nothing.)
     assert_eq!(left, [(KEPT.to_owned(), true)]);
 
-    // The new store has it since a while, and the session has ended once more. (Unless it told
-    // what it had before, that may be anything.)
+    // The new store has it since a while, and the session has ended once more. (Where it cannot
+    // say what came back, and has not told it, that may be anything.)
     for file in [KEPT, "another draft", ""] {
-        for told in [false, true] {
+        for (told, says_where) in [(false, true), (false, false), (true, true), (true, false)] {
             let mut run = ended();
+            if !says_where {
+                run.app.on_matrix(MatrixEvent::DraftsCameBack {
+                    places: None,
+                    note: None,
+                });
+            }
             run.log_in();
             run.work();
             assert_eq!(run.held(), OLD);
@@ -922,7 +1150,8 @@ fn an_untouched_draft_is_replaced_by_the_drafts_file_also_after_a_new_login() {
                 .age_sent_draft_for_test("!a:x", Duration::from_secs(60));
             run.must_log_in_again();
             let left = run.quit_before_the_file_is_read(&[(file, false)]);
-            assert_eq!(left, [(file.to_owned(), !told)]);
+            let case = format!("{file:?} {told} {says_where}");
+            assert_eq!(left, [(file.to_owned(), !told && !says_where)], "{case}");
         }
     }
 
@@ -994,4 +1223,113 @@ fn a_quit_puts_the_text_of_the_drafts_file_where_merging_it_does() {
 
     let left = ended().quit_before_the_file_is_read(&[("of the file", true)]);
     assert_eq!(left, [(both, true)]);
+}
+
+/// The user writes before the store has told its draft, and the session ends. Its store gets what
+/// they wrote, below the other, and nobody can say so any more. After the login it tells both. The
+/// drafts file, which is read only now, speaks of the draft from before: what the user has written
+/// in this run stays, also where that was deleted.
+#[test]
+fn the_drafts_file_replaces_nothing_that_was_written_in_this_run() {
+    for thread in [false, true] {
+        for (of_the_file, quits) in [("", false), ("", true), (KEPT, false), (KEPT, true)] {
+            let case = format!("{thread} {of_the_file:?} {quits}");
+            let mut run = Run::new(thread);
+            run.crash();
+            run.type_text("new");
+            run.session_ends_without_an_answer();
+            run.answer();
+            assert_eq!(run.composer(), format!("{OLD}\n\nnew"), "{case}");
+            let now = crate::app::drafts::above(of_the_file, "new");
+            if quits {
+                // (There is a worker: the file's goes to that.)
+                let left = run.quit_before_the_file_is_read(&[(of_the_file, false)]);
+                assert_eq!(left, [(now.clone(), false)], "{case}");
+            } else {
+                run.read_file(of_the_file, false);
+                run.pause();
+                assert_eq!(run.composer(), now, "{case}");
+            }
+            assert_eq!(run.after_a_restart(), now, "{case}");
+        }
+    }
+}
+
+/// The session ended for good, and nothing waited in its store. So the new one has only what this
+/// run put there itself: the draft as the first one told it. The drafts file has a newer version of
+/// that, or another text in its place, and that is the only one then, though nobody has opened the
+/// conversation since the login.
+#[test]
+fn a_draft_that_this_run_put_into_a_new_store_gives_way_to_the_drafts_file() {
+    let another = "another draft";
+    for (file, quits) in [
+        (KEPT, false),
+        (KEPT, true),
+        (another, false),
+        (another, true),
+    ] {
+        let mut run = super::another_room();
+        run.app.perform(Action::OpenRoom(1));
+        run.answer();
+        run.pause();
+        assert_eq!(run.composer(), OLD);
+        run.new_device();
+        assert_eq!(run.app.open_room_id(), Some("!a:x"));
+        assert_eq!(run.held(), OLD);
+        if quits {
+            run.must_log_in_again();
+            let left = run.quit_before_the_file_is_read(&[(file, false)]);
+            assert_eq!(left, [(file.to_owned(), false)]);
+        } else {
+            run.read_file(file, false);
+            run.work();
+            assert_eq!(run.held(), file);
+        }
+    }
+    // That session ends as well. The next one tells it all, and nobody knows any more that this
+    // run has written it there.
+    for (file, quits) in [
+        (KEPT, false),
+        (KEPT, true),
+        (another, false),
+        (another, true),
+    ] {
+        let mut run = Run::new(false);
+        run.answer();
+        run.pause();
+        run.new_device();
+        run.must_log_in_again();
+        run.keeps_the_last();
+        run.log_in();
+        run.work();
+        run.answer();
+        run.pause();
+        assert_eq!((run.composer(), run.held()), (OLD, OLD));
+        if quits {
+            run.must_log_in_again();
+            let left = run.quit_before_the_file_is_read(&[(file, false)]);
+            assert_eq!(left, [(file.to_owned(), false)]);
+        } else {
+            run.read_file(file, false);
+            run.pause();
+            assert_eq!((run.composer(), run.held()), (file, file));
+        }
+    }
+    // Where the store cannot say what it got, there may be something above it.
+    let mut run = super::another_room();
+    run.app.perform(Action::OpenRoom(1));
+    run.answer();
+    run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+    run.app.modal = None;
+    run.store.first.clear();
+    run.store.held.insert(run.scope.clone(), "above".to_owned());
+    run.app.on_matrix(MatrixEvent::DraftsCameBack {
+        places: None,
+        note: None,
+    });
+    run.log_in();
+    run.work();
+    run.read_file(KEPT, false);
+    run.work();
+    assert!(run.held().starts_with("above\n\n"), "{}", run.held());
 }

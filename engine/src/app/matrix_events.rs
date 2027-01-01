@@ -279,6 +279,7 @@ impl App {
                 self.worker_restarted = false;
                 self.session_restarting = false;
                 self.worker_state = WorkerState::Running;
+                self.sync_answer_is_old();
                 if restarted && !already_cleared {
                     self.stash_sent_drafts_for_restart();
                     let rescue = self.clear_in_flight_for_restart();
@@ -331,6 +332,7 @@ impl App {
                 self.unread.session_begins();
                 self.discover_push();
                 self.offline_drafts.no_answers_come();
+                self.offline_drafts.all_came_back();
                 // (Before the rooms and the drafts of the store, which may come right after.)
                 if !self.take_in_what_a_page_left() {
                     self.flush_offline_drafts();
@@ -351,6 +353,7 @@ impl App {
             MatrixEvent::Sync(status) => {
                 self.sync = Some(status);
                 if self.sync == Some(SyncStatus::Synced) {
+                    self.sync_answer_is_old();
                     // The connection is back: older history that could not be loaded is
                     // asked for again: at once if its place is on screen (also in a full
                     // view, where only scrolling up asks otherwise), else once it is.

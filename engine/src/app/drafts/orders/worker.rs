@@ -1,10 +1,10 @@
 //! The worker, as far as drafts go: it does what the app told it, late or never, and the app hears of
 //! that in its own time.
 
-use super::{Fate, World, words_of};
+use super::{Fate, World, saved, words_of};
 use crate::app::drafts::{App, Scope};
 use crate::format::Outgoing;
-use crate::matrix::{MatrixCmd, MatrixEvent, below_stored};
+use crate::matrix::{MatrixCmd, MatrixEvent, below_stored, without_written};
 
 /// What the worker knows of the stored draft of a conversation (`matrix::drafts::First`).
 #[derive(Default)]
@@ -14,6 +14,8 @@ pub(super) struct First {
     pub(super) read: String,
     told: bool,
     asked: bool,
+    /// The app has written something below it.
+    below: bool,
 }
 
 impl First {
@@ -25,10 +27,28 @@ impl First {
     }
 }
 
+/// The conversation whose draft `command` has the worker store.
+fn place(command: &MatrixCmd) -> Option<Scope> {
+    match command {
+        MatrixCmd::InThread { root, command } => Some((place(command)?.0, Some(root.clone()))),
+        MatrixCmd::SaveDraft { room_id, .. } => Some((room_id.clone(), None)),
+        _ => None,
+    }
+}
+
 impl World {
     /// Takes what the app told the worker. What is sent has been in view.
     pub(super) fn drain(&mut self) {
-        while let Ok(command) = self.commands.try_recv() {
+        let mut commands: Vec<MatrixCmd> =
+            std::iter::from_fn(|| self.commands.try_recv().ok()).collect();
+        // (The drafts that go to the store at one time come in the order of a map, another one at
+        // each run.)
+        let both_save =
+            |one: &MatrixCmd, other: &MatrixCmd| saved(one).is_some() && saved(other).is_some();
+        for drafts in commands.chunk_by_mut(both_save) {
+            drafts.sort_by_cached_key(place);
+        }
+        for command in commands {
             let (thread, inner) = match &command {
                 MatrixCmd::InThread { root, command } => (Some(root), &**command),
                 command => (None, command),
@@ -40,7 +60,8 @@ impl World {
                 ..
             } = inner
             {
-                self.changed.insert((room_id.clone(), thread.cloned()));
+                self.changed
+                    .insert((room_id.clone(), thread.cloned()), None);
                 let (Outgoing::Text { plain, .. }
                 | Outgoing::Emote { plain, .. }
                 | Outgoing::Notice { plain, .. }) = message
@@ -126,7 +147,13 @@ impl World {
             let first = self.firsts.entry(scope.clone()).or_default();
             let text = if below {
                 first.reads(held);
-                below_stored(first.text.as_deref().unwrap_or_default(), &text)
+                let mut before = first.text.take().unwrap_or_default();
+                if !std::mem::replace(&mut first.below, true) {
+                    before.truncate(without_written(&before, &text).len());
+                }
+                let text = below_stored(&before, &text);
+                first.text = Some(before);
+                text
             } else {
                 *first = First {
                     told: true,

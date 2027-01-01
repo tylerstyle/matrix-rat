@@ -686,6 +686,7 @@ fn the_selected_setting_stays_in_sight_when_a_row_above_it_takes_more_lines() {
             at: "12:34".into(),
             in_a_row: 3,
             reload: false,
+            answered: false,
         })
     };
     for size in [(41, 23), (41, 9), (80, 14)] {

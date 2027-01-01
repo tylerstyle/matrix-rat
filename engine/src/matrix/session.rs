@@ -37,6 +37,8 @@ mod set_aside;
 mod stores;
 
 #[cfg(test)]
+mod account_service_tests;
+#[cfg(test)]
 mod https_tests;
 #[cfg(test)]
 mod not_kept_tests;

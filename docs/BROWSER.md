@@ -111,7 +111,8 @@ one.
 **Fingers:** two fingers on the chat change the text size. In the picture viewer they zoom, and a swipe sideways goes to the next picture.
 
 **At the bottom** you see only what is going on, such as a sound, an upload or a reminder. The state of the connection is in **Settings →
-Connection**.
+Connection**. A message that does not fit there is cut, and a tap shows all of it. Of a failure you still see
+the reason.
 
 ## What only the terminal app does
 

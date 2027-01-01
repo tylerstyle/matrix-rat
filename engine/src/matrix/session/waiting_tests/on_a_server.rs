@@ -255,8 +255,12 @@ async fn what_waited_in_two_rooms_and_a_thread_comes_back_after_a_sign_out() {
     stage.ann_logs_in(&mut ann).await;
     let told = ann.told().await;
     assert!(told.starts_with("3 messages were still waiting"), "{told}");
-    let mut came_back = ann.came_back.pop().unwrap().expect("it can say where");
+    // (Each old store is said by itself.)
+    let came_back = ann.came_back.drain(..);
+    let came_back = came_back.flat_map(|places| places.expect("it can say where"));
+    let mut came_back: Vec<_> = came_back.collect();
     came_back.sort();
+    came_back.dedup();
     let mut places = vec![
         (plain.clone(), None),
         (plain.clone(), Some(stage.thread.clone())),

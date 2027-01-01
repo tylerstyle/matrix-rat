@@ -143,18 +143,20 @@ fn a_room_without_a_preview_can_be_joined_all_the_same_and_a_phone_says_so() {
 /// said that one should try.
 #[test]
 fn nobody_is_told_to_try_to_join_a_room_while_the_server_cannot_be_reached() {
-    use crate::matrix::{MatrixHandle, NoPreview, SyncStatus};
+    use crate::matrix::{MatrixHandle, NoPreview, SyncStatus, SyncTrouble};
 
     let advice = ["try joining anyway", "you can still try"];
     for (width, height, phone) in [(41, 23, true), (80, 24, false)] {
-        for (sync, unreached, advised) in [
+        for (sync, answered, unreached, advised) in [
             // (The app may hear of it later than the one who asked for the preview.)
-            (SyncStatus::Synced, true, false),
-            (SyncStatus::Offline, false, false),
-            (SyncStatus::Stopped, false, false),
-            (SyncStatus::Synced, false, true),
+            (SyncStatus::Synced, false, true, false),
+            (SyncStatus::Offline, false, false, false),
+            (SyncStatus::Stopped, false, false, false),
+            (SyncStatus::Synced, false, false, true),
+            // The server is there, and its sync alone may have a problem.
+            (SyncStatus::Offline, true, false, true),
         ] {
-            let at = format!("{width}x{height}, {sync:?}, unreached: {unreached}");
+            let at = format!("{width}x{height}, {sync:?}, {answered}, unreached: {unreached}");
             let (handle, _commands) = MatrixHandle::for_test();
             let config = crate::config::Config::default();
             let mut app = App::new(&config, std::path::PathBuf::new(), Some(handle));
@@ -163,6 +165,13 @@ fn nobody_is_told_to_try_to_join_a_room_while_the_server_cannot_be_reached() {
                 app.set_key_bar(true);
             }
             app.sync = Some(sync);
+            app.sync_trouble = Some(SyncTrouble {
+                why: "HTTP 500".into(),
+                at: "07:20".into(),
+                in_a_row: 3,
+                reload: false,
+                answered,
+            });
             let mut form = NewPopup::new(Stage::Preview);
             form.preview_target = "#tea:example.org".into();
             form.preview_came(Err(NoPreview {
