@@ -10,13 +10,15 @@
 //! They are told to try again.
 //!
 //! What the user does to a list, by typing or with the wheel, they expect to see: there is no
-//! such moment after it ([`App::acts`]).
+//! such moment after it ([`App::acts`]). Only what still runs after a swipe they stop with a finger that
+//! aims at nothing: the page asks for that ([`App::has_just_moved`]).
 //!
 //! This holds for the rows of every window, for the completions and the waiting files at the
 //! message box, for the buttons of a call, and for the reactions, the answers of a poll, the links and
 //! the blocks of code at a message. In a chat where many write that moment would never end, so there
-//! it is as short as a hand on its way is late ([`JUST_MOVED`]), and only holds where a click says
-//! something in the user's name at once: a reaction, or an answer, where another one stood.
+//! it is as short as a hand on its way is late ([`JUST_MOVED`]), and only holds for what a click says
+//! at once in the user's name: a reaction or an answer, where anything else stood, be it the words of
+//! the same message.
 //! The lists whose keys act at once have a guard of their own, which holds the keys, too
 //! ([`super::rowguard`]). The messages and the rooms themselves are followed to where they went
 //! ([`super::drawn`]); they can be clicked at once where a window was that has gone.
@@ -64,12 +66,6 @@ impl Row {
     /// of them.)
     fn is_in_list(&self) -> bool {
         self.seen.is_some() && !names::in_message(self.id)
-    }
-
-    /// Whether others can change what stands here, and a click at once does something with it that
-    /// must not happen to another one.
-    fn is_guarded(&self) -> bool {
-        self.is_in_list() || names::is_said_at_once(self.id)
     }
 
     fn what(&self) -> Seen {
@@ -146,10 +142,9 @@ impl<'a> Top<'a> {
     /// Whether a click that was meant for this must not be taken by `is`, which has come to its
     /// place.
     fn is_kept_from(self, is: Self) -> bool {
-        if names::in_message(is.row.id) {
-            return names::is_said_at_once(self.row.id);
-        }
-        self.row.is_in_list() || (is.row.is_in_list() && self.is_control())
+        names::is_said_at_once(is.row.id)
+            || self.row.is_in_list()
+            || (is.row.is_in_list() && self.is_control())
     }
 
     /// Whether this is something in a window that a click does something with. Nobody aims at the
@@ -178,7 +173,7 @@ impl Frame {
 #[derive(Default)]
 pub(super) struct RowsSeen {
     rows: Vec<Row>,
-    /// The frames before, the last one at the end. The first of them went by what others did.
+    /// The frames before, the last one at the end, as far as they showed something else.
     before: Vec<Frame>,
     /// The user has done something since the last frame.
     acted: bool,
@@ -211,10 +206,6 @@ impl RowsSeen {
         if last.len() == self.rows.len() && last.iter().zip(&self.rows).all(is_as_before) {
             return;
         }
-        let mut both = last.iter().chain(&self.rows);
-        if self.before.is_empty() && (by_user || !both.any(Row::is_guarded)) {
-            return;
-        }
         self.before.push(Frame {
             rows: last,
             until: Instant::now(),
@@ -222,6 +213,20 @@ impl RowsSeen {
         });
         let too_many = self.before.len().saturating_sub(MOST);
         self.before.drain(..too_many);
+    }
+
+    /// Whether something else was at this place a moment ago, or the same thing stood elsewhere. (A
+    /// picture or a long message has many rows, and may lie there still.)
+    fn has_just_moved(&self, place: Position) -> bool {
+        let stands = |rows: &[Row]| {
+            let what = Top::at(rows, place)?.row.what();
+            let all = rows.iter().filter(|row| row.what() == what);
+            let whole = all.map(|row| row.at).reduce(Rect::union)?;
+            Some((what, whole))
+        };
+        let is = stands(&self.rows);
+        let mut before = self.before.iter().rev();
+        before.any(|frame| frame.was_there(JUST_MOVED) && stands(&frame.rows) != is)
     }
 
     /// Whether a click on what was drawn at `at` as `id` is for the entry `now`, which that is
@@ -332,6 +337,11 @@ impl App {
         let seen = &self.rows_seen;
         let now = Names::new(self, &seen.hashes, Texts::default()).of(hit.1);
         seen.is_meant(Position::new(column, row), hit, now)
+    }
+
+    /// Whether what the user sees at this place has come or moved there only now, whoever did that.
+    pub fn has_just_moved(&self, (column, row): (u16, u16)) -> bool {
+        self.rows_seen.has_just_moved(Position::new(column, row))
     }
 
     /// The click that is handled now is not taken: it changes nothing, and what others change

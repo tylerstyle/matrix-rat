@@ -13,6 +13,8 @@
 
 use crate::action::Pane;
 use crate::app::App;
+use crate::app::meant::Refused;
+use crate::app::rows_seen::CHAT_CHANGED;
 use crate::input::{MouseButton, MouseEvent, MouseEventKind};
 use crate::model::ItemRef;
 use crate::ui::hit::HitId;
@@ -30,16 +32,9 @@ pub struct TouchedMessage {
     /// Where it stood. This tells the messages of the demo apart, which have no ids, and where nothing
     /// comes: they move only as the user deletes one.
     index: usize,
-    /// `None`: what was seen there was no part of the message any more, or another one's stood there
+    /// `None`: what was seen there was no part of the message any more, or something else stood there
     /// until a moment ago.
     part: Option<Part>,
-}
-
-impl TouchedMessage {
-    /// Whether nobody can say which part of a message the finger was for.
-    pub(super) fn is_unsure(&self) -> bool {
-        self.part.is_none()
-    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -69,21 +64,27 @@ impl App {
         })
     }
 
-    /// What `mouse` is for, which a touch became that had begun on `touched`. `None`: the chat with
-    /// that message is not what lies there now, or the message is not in it any more.
+    /// What `mouse` is for, which a touch became that had begun on `touched`. It is for nothing where
+    /// the chat with that message is not what lies there now, or the message is not in it any more. Nor
+    /// is a tap where nobody can say which part of the message was meant: that is told.
     pub(super) fn find_touched(
         &self,
         mouse: &MouseEvent,
         touched: &TouchedMessage,
-    ) -> Option<HitId> {
+    ) -> Result<HitId, Refused> {
         if !self.is_chat_at(mouse) {
-            return None;
+            return Err(Refused::NotMeant);
         }
-        let index = self.find_message_of(touched)?;
+        let index = self.find_message_of(touched).ok_or(Refused::NotMeant)?;
         let part = touched.part.as_ref();
-        let part = part.and_then(|part| self.hit_of(index, part));
-        let is_tap = mouse.kind == MouseEventKind::Down(MouseButton::Left);
-        part.or_else(|| (!is_tap).then_some(HitId::Message(index)))
+        let now = part.and_then(|part| self.hit_of(index, part));
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+            return Ok(now.unwrap_or(HitId::Message(index)));
+        }
+        now.ok_or(match part {
+            Some(_) => Refused::NotMeant,
+            None => Refused::Told(CHAT_CHANGED),
+        })
     }
 
     /// Whether the chat is what lies there, whatever of it: no window, no list and no other pane.

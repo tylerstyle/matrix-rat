@@ -27,7 +27,7 @@ use std::fmt;
 use super::App;
 use super::calls::CALL_CHANGED;
 use super::meant::Refused;
-use super::rows_seen::{CHAT_CHANGED, Seen};
+use super::rows_seen::Seen;
 use crate::action::{Action, Pane};
 use crate::input::{InputEvent, MouseEvent};
 use crate::ui::hit::HitId;
@@ -162,13 +162,7 @@ impl App {
                 let is_bar = self.is_rooms_bar(mouse.row, hit);
                 at(id).filter(|_| is_bar).map(HitId::BarRoom)
             }
-            Touched::Message(touched) => {
-                let now = self.find_touched(mouse, touched);
-                if now.is_none() && touched.is_unsure() {
-                    return Err(Refused::Told(CHAT_CHANGED));
-                }
-                now
-            }
+            Touched::Message(touched) => return self.find_touched(mouse, touched).map(Some),
             Touched::Chat => {
                 let chat = HitId::Pane(Pane::Timeline);
                 self.is_chat_at(mouse).then_some(chat)
