@@ -677,3 +677,31 @@ fn what_the_drafts_file_waits_for_does_not_go_over_a_draft_that_was_told_since()
         }
     }
 }
+
+/// The store tells its draft while the user writes on in the one that the file waits for. They take
+/// that back at once. So the draft is as it was handed over, and nobody keeps what was deleted, for
+/// the next session or for the next start.
+#[test]
+fn what_is_deleted_before_it_was_stored_is_not_what_the_drafts_file_waits_for() {
+    for store_stays in [false, true] {
+        let scope = ("!a:x".to_owned(), None);
+        let store = Store {
+            full: true,
+            ..Store::default()
+        };
+        let mut run = Run::with_file(store, scope.clone(), &[(KEPT, true)]);
+        run.work();
+        run.type_text("!");
+        run.answer();
+        assert_eq!(run.composer(), format!("{KEPT}!"));
+        run.take_back(1);
+        let waits = &run.app.offline_drafts.file_waits[&scope];
+        assert_eq!((&*waits.text, waits.below_stored), (KEPT, false));
+        match store_stays {
+            true => run.must_log_in_again(),
+            false => run.app.on_matrix(MatrixEvent::NeedLogin { reason: None }),
+        }
+        let left = run.quit_file().expect("no store has it");
+        assert_eq!(left.text, KEPT, "{store_stays}");
+    }
+}

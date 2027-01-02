@@ -12,7 +12,7 @@ use super::file::PendingDraft;
 use super::slow_file::Meanwhile;
 use crate::app::App;
 use crate::app::attach::Scope;
-use crate::matrix::LastDraft;
+use crate::matrix::{LastDraft, below_stored};
 use crate::time::Instant;
 
 /// A draft to be handed to the worker once there is one.
@@ -231,6 +231,20 @@ impl OfflineDrafts {
             && (every || self.file_waits.contains_key(scope))
         {
             self.file_waits.insert(scope.clone(), draft.clone());
+        }
+    }
+
+    /// The store of `owner` has told `text` for `scope`. If the file waits for a draft there, that
+    /// was handed over without the user having seen `text`, and went below it. Handed over once
+    /// more, it takes the place of what was told: so it is both of them from now on. (What the user
+    /// makes of that counts once it is handed over, like everything they write.)
+    pub(super) fn told_above(&mut self, owner: Option<&str>, scope: &Scope, text: &str) {
+        if owner.is_some_and(|owner| self.is_file_applied_for(owner))
+            && let Some(draft) = self.file_waits.get_mut(scope)
+            && draft.below_stored
+        {
+            draft.text = below_stored(text, &draft.text);
+            draft.below_stored = false;
         }
     }
 

@@ -7,7 +7,6 @@
 use std::time::Duration;
 
 use super::Drafts;
-use super::offline::OfflineDraft;
 use crate::app::attach::Scope;
 use crate::app::{App, ComposeMode};
 use crate::matrix::{below_stored, without_written};
@@ -202,6 +201,8 @@ impl App {
         // have had it: then it is there twice.)
         let written = self.drafts.stored.remove(&scope).unwrap_or_default();
         let unseen = without_written(&text, &written);
+        let owner = self.user_id.as_deref();
+        self.offline_drafts.told_above(owner, &scope, &text);
         let open = self.draft_scope().as_ref() == Some(&scope);
         self.drafts
             .stored
@@ -221,15 +222,6 @@ impl App {
         };
         let kept = self.drafts.to_store(&scope, now.clone());
         let differs = self.is_kept_otherwise(&scope, &kept, false);
-        // So far the file waits for what was written without this draft, which went below it. Handed
-        // over once more after a crash, that would take the place of it, as it was told by then.
-        let draft = OfflineDraft {
-            text: kept,
-            below_stored: false,
-        };
-        let owner = self.user_id.as_deref();
-        self.offline_drafts
-            .note_in_file(owner, &scope, &draft, false);
         if open {
             self.drafts.seen = Some((scope, now));
             // Stored in its time (`due.rs`).
