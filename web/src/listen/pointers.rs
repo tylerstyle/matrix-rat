@@ -431,21 +431,22 @@ impl Pointers {
         if shell.stopped() {
             return;
         }
-        shell.cancel_glide();
+        let was_gliding = shell.cancel_glide();
         shell.field().commit_composition();
         shell.observe_pointer_type(&event.pointer_type());
         if is_touch(event) {
             shell.reset_hover_cursor();
             // One pointer at a time: ignore touch while a mouse drag or bar press is active.
             if self.held.get().is_none() && self.bar_press.get().is_none() {
-                self.finger_down(event);
+                self.finger_down(event, was_gliding);
             }
         } else {
             self.mouse_down(event);
         }
     }
 
-    fn finger_down(self: &Rc<Self>, event: &PointerEvent) {
+    /// `was_gliding`: something still ran after a swipe, and has stopped for this finger.
+    fn finger_down(self: &Rc<Self>, event: &PointerEvent, was_gliding: bool) {
         let shell = &self.shell;
         let pointer = event.pointer_id();
         let (x, y) = position(event);
@@ -461,7 +462,7 @@ impl Pointers {
                 return;
             }
             // Not kept: with it the browser moves the page that it zoomed.
-            self.follow_finger(event, false);
+            self.follow_finger(event, false, was_gliding);
             return;
         }
         let viewer = shell.viewer_interactive();
@@ -487,11 +488,12 @@ impl Pointers {
             event.prevent_default();
             return;
         }
-        self.follow_finger(event, true);
+        self.follow_finger(event, true, was_gliding);
     }
 
-    /// A single finger on the grid: a tap, a long press or a swipe begins.
-    fn follow_finger(self: &Rc<Self>, event: &PointerEvent, keep: bool) {
+    /// A single finger on the grid: a tap, a long press or a swipe begins. Where it has stopped what ran
+    /// there, only a swipe.
+    fn follow_finger(self: &Rc<Self>, event: &PointerEvent, keep: bool, was_gliding: bool) {
         let pointer = event.pointer_id();
         let (x, y) = position(event);
         let Some(grid) = self.shell.grid(&self.term) else {
@@ -505,6 +507,9 @@ impl Pointers {
         let Some(generation) = generation else {
             return;
         };
+        if was_gliding && start_cell.is_some_and(|cell| self.shell.has_just_moved(cell)) {
+            self.touch.borrow_mut().only_stops();
+        }
         *self.touched.borrow_mut() =
             start_cell.and_then(|(column, row)| self.shell.touched_at(column, row));
         if keep {
