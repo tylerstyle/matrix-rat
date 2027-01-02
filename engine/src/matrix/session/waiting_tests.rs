@@ -1,6 +1,7 @@
 //! What waits in the send queue when the session ends for good: the app with the real worker,
 //! at a stand-in for a server with the sliding sync.
 
+mod asked_again;
 mod drafts;
 mod ended;
 mod leaving;
@@ -72,6 +73,9 @@ struct Turns {
     /// It takes a message at once and says so only later. Until then the message is in the send
     /// queue as well: should the session end first, nobody knows that it went.
     answers_late: AtomicBool,
+    /// It says what the window of the key backup asks for: that the account has nothing of it.
+    /// (Usually its answers to that make no sense.)
+    has_no_backup: AtomicBool,
 }
 
 struct Stage {
@@ -154,6 +158,16 @@ impl Stage {
             }
             if fake::asks_for_the_limit(request) {
                 return Some(Reply::Json(fake::UPLOADS.to_owned()));
+            }
+            if now.has_no_backup.load(Ordering::SeqCst) && request.method == "GET" {
+                if path.ends_with("/devices") {
+                    return Some(Reply::Json(json!({ "devices": [] }).to_string()));
+                }
+                let of_it = ["/room_keys/version", "/dehydrated_device", "/account_data/"];
+                if of_it.iter().any(|part| path.contains(part)) {
+                    let none = json!({ "errcode": "M_NOT_FOUND", "error": "not found" });
+                    return Some(Reply::Status(404, none.to_string()));
+                }
             }
             let is_upload = path.ends_with("/upload") && path.contains("/media/");
             if (is_message(request) || is_upload)

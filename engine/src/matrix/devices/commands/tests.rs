@@ -1,8 +1,15 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::matrix::MatrixEvent;
+use serde_json::json;
+
+use crate::matrix::dehydrated::Catching;
 use crate::matrix::devices::tests::offline;
-use crate::matrix::devices::{Devices, DevicesCmd, DevicesEvent, SignOutOutcome};
+use crate::matrix::devices::{Devices, DevicesCmd, DevicesEvent, ServerBackup, SignOutOutcome};
+use crate::matrix::keyring::SecretStoreMode;
+use crate::matrix::spaces::fake;
+use crate::matrix::{MatrixEvent, MatrixEventRx, WorkerOptions};
 
 /// What the sessions popup is told of the list, a new name and a sign-out, without a network.
 #[tokio::test]
@@ -152,5 +159,88 @@ async fn work_on_the_sessions_that_panics_is_answered_and_looked_at_again() {
         ));
         let looks_again = devices.refresh.notified().now_or_never().is_some();
         assert_eq!(looks_again, changes);
+    }
+}
+
+/// What the windows of the sessions and of the key backup show, each asked for with a request of its
+/// own: how that ends, and whether the server has said it.
+const ASKED: [&str; 3] = ["/devices", "/room_keys/version", "/dehydrated_device"];
+type Known = [Option<bool>; 3];
+
+/// Takes what the watch tells until it is `all` that is known.
+async fn until(shown: &mut MatrixEventRx, known: &mut Known, all: Known) {
+    // Less than the time after which it asks again by itself.
+    let waited = tokio::time::timeout(Duration::from_secs(20), async {
+        while *known != all {
+            match shown.recv().await.expect("events closed") {
+                MatrixEvent::Devices(DevicesEvent::List { list, .. }) => {
+                    known[0] = Some(list.is_ok());
+                }
+                MatrixEvent::Devices(DevicesEvent::Backup { server, .. }) => {
+                    known[1] = Some(server != ServerBackup::Unknown);
+                }
+                MatrixEvent::Devices(DevicesEvent::Catching { state, .. }) => {
+                    known[2] = Some(!matches!(state, Catching::Unknown | Catching::Unreached));
+                }
+                _ => {}
+            }
+        }
+    });
+    assert!(waited.await.is_ok(), "{known:?} and not {all:?}");
+}
+
+/// How much the server was asked for, once nothing more comes. (What a first look brings, as the keys of
+/// this device, can have the watch look again.)
+async fn asked(server: &fake::Server) -> usize {
+    let quiet = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let asked = server.requests().len();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if server.requests().len() == asked {
+                return asked;
+            }
+        }
+    });
+    quiet.await.expect("it asks on and on")
+}
+
+/// Whatever of it the server could not be asked for is asked again as the sync is back, and not only
+/// by the clock. Where nothing is missing, a sync that is back costs no request.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_open_windows_lack_is_asked_as_the_sync_is_back() {
+    for missing in [Some(0), Some(1), Some(2), None] {
+        let connected = Arc::new(AtomicBool::new(false));
+        let now = connected.clone();
+        let answer = move |request: &fake::Request| {
+            let what = ASKED.iter().position(|path| request.path.ends_with(path));
+            if what.is_some() && what == missing && !now.load(Ordering::SeqCst) {
+                return Some(fake::Reply::Cut);
+            }
+            if what == Some(0) {
+                return Some(fake::Reply::Json(json!({ "devices": [] }).to_string()));
+            }
+            let none = json!({ "errcode": "M_NOT_FOUND", "error": "not found" }).to_string();
+            let asks = what.is_some() || request.path.contains("/account_data/");
+            asks.then_some(fake::Reply::Status(404, none))
+        };
+        let server = fake::Server::answering(json!({}), Box::new(answer)).await;
+        let patience = Some(Duration::from_secs(5));
+        let (client, crypto) = fake::own_client(&server, patience).await;
+        let (events, mut shown) = crate::matrix::matrix_event_channel();
+        let mut devices = Devices::new(client, events);
+        devices.catch_messages(&crypto, &WorkerOptions::app(SecretStoreMode::File, false));
+        devices.handle(DevicesCmd::Watch(Some(1)));
+        let mut known = Known::default();
+        let first = std::array::from_fn(|what| Some(Some(what) != missing));
+        until(&mut shown, &mut known, first).await;
+
+        let before = asked(&server).await;
+        connected.store(true, Ordering::SeqCst);
+        devices.sync_is_back();
+        if missing.is_some() {
+            until(&mut shown, &mut known, [Some(true); 3]).await;
+        } else {
+            assert_eq!(asked(&server).await, before);
+        }
     }
 }

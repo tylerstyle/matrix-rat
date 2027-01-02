@@ -34,6 +34,7 @@ use super::dehydrated::{CatchCmd, CatchOutcome, Catcher, Catching, Fetching};
 use super::direct::Door;
 use super::grant::{GrantStep, GrantSupport};
 use super::recovery::RecoveryOutcome;
+use super::sync_back::SyncBack;
 use crate::rt::{AbortHandle, JoinHandle, JoinSet};
 
 #[cfg(test)]
@@ -417,6 +418,8 @@ pub struct Devices {
     patience: Duration,
     /// Closed while another page has the stores: nobody asks for keys then.
     door: Door,
+    /// Tells the watcher that the sync is back.
+    sync_back: SyncBack,
 }
 
 /// An exchange with another device that is under way (or has ended by itself).

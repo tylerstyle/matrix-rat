@@ -24,6 +24,7 @@ use crate::matrix::dehydrated::{CatchOutcome, Catcher};
 use crate::matrix::direct::Door;
 use crate::matrix::grant::{self, GrantEnd, GrantStep, GrantSupport};
 use crate::matrix::reason::explain;
+use crate::matrix::sync_back::SyncBack;
 use crate::matrix::{MatrixEvent, WorkerOptions, recovery, requests};
 use crate::rt::{self, AbortHandle, JoinSet};
 
@@ -44,6 +45,7 @@ impl Devices {
             granting: None,
             patience: grant::PATIENCE,
             door: Door::default(),
+            sync_back: SyncBack::default(),
         }
     }
 
@@ -77,6 +79,11 @@ impl Devices {
             )
             .await;
         });
+    }
+
+    /// The sync gets answers again: what the open window lacks is asked now.
+    pub(in crate::matrix) fn sync_is_back(&self) {
+        self.sync_back.tell();
     }
 
     /// Resolves each time keys were imported from a file: what is on screen may be
@@ -113,6 +120,7 @@ impl Devices {
                             self.catcher.clone(),
                             events,
                             refresh,
+                            self.sync_back.returns(),
                             id,
                             budget,
                         ),

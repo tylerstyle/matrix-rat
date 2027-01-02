@@ -25,11 +25,12 @@ use super::incoming::{Looks, addressed_to, in_room_step, is_fresh, within};
 use super::own_identity::{own_identity_there, refresh_own_keys, set_up};
 #[cfg(test)]
 use super::signing_keys::KEY_WAIT;
-use super::status::watch_security;
+use super::status::{AskAgain, watch_security};
 use super::{Answer, Incoming, Verifier, VerifyCmd, late};
 use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::direct::Door;
 use crate::matrix::own_lists::DirectChats;
+use crate::matrix::sync_back::SyncBack;
 use crate::matrix::{MatrixEvent, own_keys};
 use crate::rt::{self, JoinSet};
 use crate::time::Instant;
@@ -135,6 +136,7 @@ impl Verifier {
             async move { poke.notify_one() }
         });
         let own_keys = own_keys::Found::new(refresh.clone(), wake.clone());
+        let sync_back = SyncBack::default();
         let mut tasks = JoinSet::new();
         {
             let (client, door) = (client.clone(), door.clone());
@@ -142,6 +144,7 @@ impl Verifier {
             let refresh = refresh.clone();
             let askable = askable.clone();
             let own_keys = own_keys.clone();
+            let sync_back = sync_back.clone();
             tasks.spawn(async move {
                 crate::reply_guard::supervise_background_loop(
                     "verify::watch_security",
@@ -153,6 +156,7 @@ impl Verifier {
                             refresh.clone(),
                             askable.clone(),
                             own_keys.clone(),
+                            AskAgain::new(&sync_back),
                         )
                     },
                 )
@@ -197,11 +201,17 @@ impl Verifier {
             tasks,
             refresh,
             own_keys,
+            sync_back,
             key_wakes,
             hurry,
             #[cfg(test)]
             key_wait: &KEY_WAIT,
         }
+    }
+
+    /// The sync gets answers again: what could not be asked before is asked now.
+    pub(in crate::matrix) fn sync_is_back(&self) {
+        self.sync_back.tell();
     }
 
     /// Where the look at this device's own keys tells what it found.

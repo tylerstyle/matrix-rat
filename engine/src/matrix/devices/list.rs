@@ -16,9 +16,10 @@ use matrix_sdk::ruma::api::error::ErrorKind;
 use tokio::sync::Notify;
 
 use super::{BackupUpload, DevicesEvent, ServerBackup, Session, SessionList, SessionTrust};
-use crate::matrix::dehydrated::Catcher;
+use crate::matrix::dehydrated::{Catcher, Catching};
 use crate::matrix::direct::{Blocked, Door, Unsaid};
 use crate::matrix::reason::explain;
+use crate::matrix::sync_back::Returns;
 use crate::matrix::{MatrixEvent, requests};
 use crate::rt;
 use crate::time::Instant;
@@ -33,17 +34,20 @@ const POLL: Duration = Duration::from_secs(30);
 ///
 /// What makes it look again: news about this account's devices from the SDK; a
 /// change of the backup's state; a request from this module after it changed
-/// something; and the clock ([`POLL`]). The SDK's device stream has no entry for a
-/// device that was removed: a removal shows there, if at all, as an update that
-/// names no device (`DeviceChanges::deleted` is not passed on), so such an update
-/// makes it look too. A removal that arrives together with other people's device
-/// news is not recognisable and waits for the clock.
+/// something; the sync, which is back after the server could not be asked for some of
+/// it; and the clock ([`POLL`]). The SDK's device stream has no entry for a device that
+/// was removed: a removal shows there, if at all, as an update that names no device
+/// (`DeviceChanges::deleted` is not passed on), so such an update makes it look too. A
+/// removal that arrives together with other people's device news is not recognisable
+/// and waits for the clock.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn watch(
     client: Client,
     door: Door,
     catcher: Option<Catcher>,
     events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
+    mut returns: Returns,
     id: u64,
     budget: Duration,
 ) {
@@ -64,6 +68,7 @@ pub(super) async fn watch(
     let mut fetch = true;
     loop {
         if fetch {
+            returns.asks_now();
             // Each look within its budget: one that is never answered would leave the
             // popup at "loading" for good (in the browser nothing else ends it).
             let now = rt::timeout(budget, list(&client, &door, &mut keyless, budget))
@@ -106,6 +111,9 @@ pub(super) async fn watch(
             }));
             last_backup = Some(now);
         }
+        let lacks_something = matches!(last_list, Some(Err(_)))
+            || server == ServerBackup::Unknown
+            || matches!(last_catching, Some(Catching::Unknown | Catching::Unreached));
         let poll = rt::sleep(POLL);
         tokio::pin!(poll);
         fetch = loop {
@@ -144,6 +152,7 @@ pub(super) async fn watch(
                     }
                 }
                 () = refresh.notified() => break true,
+                () = returns.next(), if lacks_something => break true,
                 // (It may be down already: the page was frozen, and has gone on.)
                 () = door.while_fenced(), if keyless.is_cut_short => break true,
                 () = &mut poll => break true,

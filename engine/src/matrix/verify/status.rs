@@ -22,6 +22,7 @@ use super::{BackupStatus, DeviceTrust, Identity, Security};
 use crate::matrix::direct::Door;
 use crate::matrix::own_keys::{self, OwnKeys};
 use crate::matrix::requests::BOTH_TRIES;
+use crate::matrix::sync_back::{Returns, SyncBack};
 use crate::matrix::sync_state::recovery_status;
 use crate::matrix::{MatrixEvent, RecoveryStatus};
 use crate::rt;
@@ -53,6 +54,7 @@ pub(super) async fn watch_security(
     refresh: Arc<Notify>,
     askable: Arc<AtomicBool>,
     own_keys: own_keys::Found,
+    mut again: AskAgain,
 ) {
     let Some(user_id) = client.user_id().map(ToOwned::to_owned) else {
         return;
@@ -72,6 +74,7 @@ pub(super) async fn watch_security(
     let mut checks = IdentityChecks::default();
     let mut last = None;
     loop {
+        again.returns.asks_now();
         let mut now = security(&client, &door, &user_id, &mut checks).await;
         now.own_keys = own_keys.get();
         askable.store(can_ask_for_keys(&client).await, Ordering::Relaxed);
@@ -106,14 +109,28 @@ pub(super) async fn watch_security(
                 }
             }
             _ = refresh.notified() => {}
-            () = rt::sleep(ASK_AGAIN), if checks.unasked => {}
+            () = again.returns.next(), if checks.unasked => {}
+            () = rt::sleep(again.every), if checks.unasked => {}
         }
     }
 }
 
-/// While the server does not answer which identity the account has, it is asked again this
-/// often: nothing else may come that says so.
-const ASK_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 30_000 });
+/// When the server is asked again which identity the account has, while it does not answer that.
+pub(super) struct AskAgain {
+    /// As the sync is back.
+    pub returns: Returns,
+    /// And this often: nothing else may come that says so.
+    pub every: Duration,
+}
+
+impl AskAgain {
+    pub fn new(sync_back: &SyncBack) -> Self {
+        Self {
+            returns: sync_back.returns(),
+            every: Duration::from_secs(30),
+        }
+    }
+}
 
 /// What the server said about the account's cross-signing identity.
 #[derive(Default)]
