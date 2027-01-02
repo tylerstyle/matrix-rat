@@ -299,6 +299,7 @@ pub(super) const BY_DEBUG: &[(&str, &[&str])] = &[
             "images.requests",
             "rooms.each.messages",
             "row_cache.memo",
+            "rows_seen.before",
         ],
     ),
     ("their text leaves nothing out", &["hits", "manage.leaving"]),
