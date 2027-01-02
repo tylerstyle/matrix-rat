@@ -23,11 +23,12 @@ use tokio::sync::watch;
 mod new_below;
 
 use self::new_below::{Entry, NewBelow};
+use super::changed_polls::ChangedPollsRx;
 use super::older_messages::{PageEffectFence, first_event_id, page_back, start_loaded};
 use super::to_show::prepare_messages;
 use super::{DetachedForward, is_joined, polls, to_send};
 use crate::logsafe;
-use crate::matrix::held_up::RefusedHere;
+use crate::matrix::held_up::QueueHere;
 use crate::matrix::outbox::ReasonHere;
 use crate::matrix::safety::{IgnoredSet, is_ignored_in};
 use crate::matrix::{DetachedTimeline, MatrixEvent, threads};
@@ -726,9 +727,10 @@ struct RoomForwardHooks {
     reuse: crate::matrix::convert::Reuse,
     requests: crate::matrix::asked::Requests,
     ended_polls: polls::EndedRx,
+    changed_polls: ChangedPollsRx,
     /// Why something waits in the room's send queue.
     reason: ReasonHere,
-    refused: RefusedHere,
+    queue: QueueHere,
     deletions: super::refused::Deletions,
     found: to_send::Found,
     read_threads: threads::ReadThreads,
@@ -884,7 +886,6 @@ impl RoomForwardHooks {
         events: &crate::matrix::MatrixEventTx,
     ) -> bool {
         let marks = self.unread(items).await;
-        let refused = self.refused.now(&self.room.client()).await;
         let mut messages = prepare_messages(
             &self.room,
             items,
@@ -897,8 +898,9 @@ impl RoomForwardHooks {
             &mut self.dedup,
             &mut self.reuse,
             &mut self.requests,
+            &self.changed_polls,
             self.reason.now().is_some(),
-            &refused,
+            &self.queue.now(),
             &mut self.deletions,
         )
         .await;
@@ -1004,8 +1006,9 @@ impl ForwardHooks for RoomForwardHooks {
         tokio::select! {
             () = self.requests.found() => {}
             () = self.ended_polls.changed() => {}
+            () = self.changed_polls.changed() => {}
             () = self.reason.changed() => {}
-            () = self.refused.changed() => {}
+            () = self.queue.changed() => {}
         }
     }
 
@@ -1077,8 +1080,9 @@ pub(super) async fn forward(
     bridge_fetcher: Option<crate::matrix::bridge::BridgeFetcher>,
     left: crate::matrix::left::LeftRooms,
     ended_polls: polls::EndedRx,
+    changed_polls: ChangedPollsRx,
     reason: ReasonHere,
-    refused: RefusedHere,
+    queue: QueueHere,
     ctl: UnboundedReceiver<ForwardCtl>,
 ) {
     if !is_joined(&room, &left) {
@@ -1128,8 +1132,9 @@ pub(super) async fn forward(
         reuse: crate::matrix::convert::Reuse::default(),
         requests: crate::matrix::asked::Requests::default(),
         ended_polls,
+        changed_polls,
         reason,
-        refused,
+        queue,
         deletions: super::refused::Deletions::default(),
         found: to_send::Found::default(),
         read_threads: threads::ReadThreads::default(),

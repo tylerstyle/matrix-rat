@@ -52,7 +52,7 @@ pub(super) use timeline::Reuse;
 pub use timeline::convert;
 #[cfg(test)]
 pub(super) use timeline::convert_at;
-pub(super) use unsent_edit::lay_over;
+pub(super) use unsent_edit::{lay_over, lay_poll_over};
 
 /// Why a message could not be decrypted, from the cause the SDK worked out: `None` for one
 /// that is not encrypted the way messages in rooms are.

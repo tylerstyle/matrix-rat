@@ -284,8 +284,7 @@ of one. It says so before you write anything there, as that would wait as well.
 If you are offline, messages wait and go out once you are back, even after a restart.
 
 You can still change a message or a poll that has not gone out: with `e`, or with **Edit** in its menu. It goes out
-as if you had written it that way. One with a `✕` is sent again with the new text. A file cannot be changed. (The
-chat goes on showing a poll as it was until the server has it.)
+as if you had written it that way. One with a `✕` is sent again with the new text. A file cannot be changed.
 
 After an outage, a pause or a sleep the first message in an encrypted room waits a moment more, four seconds at
 most: matrix-rat asks who is in the room, and with which devices, so that new ones can read it, too. If messages
@@ -312,10 +311,10 @@ with it, what you send after it in that room waits.**
 `Del` on a file that is still on its way cancels it, also while matrix-rat reads it or prepares a picture. In the
 moment in which it is handed over for sending you are told to press it again.
 
-An edit, a deletion, a reaction or a vote can fail in the same way, also on somebody else's message. While an edit,
-a deletion or a reaction waits, for the connection or behind something with a `✕`, it says so (`◌ deletion
-waiting`): you see it already, the others do not. The `✕` may be in another conversation of the room, a thread, say:
-they share one line.
+An edit, a deletion, a reaction or a vote can fail in the same way, also on somebody else's message. While one of
+them waits, for the connection or behind something with a `✕`, it says so (`◌ deletion waiting`): you see it
+already, the others do not. The `✕` may be in another conversation of the room, a thread, say: they share one
+line.
 
 If your session ends for good while messages wait, because you signed it out from another device, say, they
 are not sent. After the next login with the same account, each text is a draft in its room or thread again.

@@ -22,6 +22,7 @@ use matrix_sdk::ruma::events::sticker::StickerEventContent;
 use matrix_sdk_ui::timeline::Timeline;
 use tokio::sync::oneshot;
 
+use super::changed_polls::ChangedPolls;
 use super::{
     NOT_IN_THIS_ROOM, Parked, Timelines, content_without_relation, is_joined, noted, to_send,
 };
@@ -156,11 +157,13 @@ impl Timelines {
             }
         };
         let (went, noted, events) = (self.went.clone(), self.noted.clone(), self.events.clone());
+        let polls = self.changed_polls.clone();
         self.in_lane_shown(
             room_id,
             answer,
             move |mut turn, timeline, mut answer| async move {
-                let changed = change(&mut turn, &timeline, &went, &mut answer, &item, new).await;
+                let changed =
+                    change(&mut turn, &timeline, &went, &polls, &mut answer, &item, new).await;
                 if matches!(changed, Some(Ok(_))) {
                     noted.is_over(&item);
                 }
@@ -403,6 +406,7 @@ async fn change(
     turn: &mut Turn,
     timeline: &Timeline,
     went: &to_send::Went,
+    polls: &ChangedPolls,
     answer: &mut Answer,
     item: &ItemRef,
     new: to_send::New,
@@ -416,9 +420,13 @@ async fn change(
                 let queued = turn.write(timeline.room(), answer, queue).await?;
                 return Some(queued.sdk().map(|_| None));
             }
-            Ok(to_send::Change::Waits(handle, new)) => {
+            Ok(to_send::Change::Waits { handle, content }) => {
                 let writes = async {
-                    let written = handle.edit(new).await;
+                    let failed = to_send::failure_in(timeline, item).await;
+                    let written = handle.edit(content).await;
+                    if matches!(written, Ok(true)) {
+                        polls.is_changed(item, &new, failed);
+                    }
                     let beside = match item {
                         ItemRef::Transaction(number) if matches!(written, Ok(true)) => {
                             noted::beside(timeline.room(), number.as_str().into()).await

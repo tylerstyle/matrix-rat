@@ -12,6 +12,7 @@ async fn only_what_is_tried_again_by_itself_still_waits_after_it_has_failed() {
             edit,
             deletion,
             reaction,
+            vote: false,
         },
     };
     let message = TriedAgain {

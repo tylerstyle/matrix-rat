@@ -221,9 +221,12 @@ fn changes_that_wait_are_counted_too() {
     };
     seat.say(changed.clone());
     assert_eq!(says(&seat), "2 changes wait: no connection");
+    changed[1].waits.vote = true;
+    seat.say(changed.clone());
+    assert_eq!(says(&seat), "3 changes wait: no connection");
     changed.push(ours("1", true));
     seat.say(changed);
-    assert_eq!(says(&seat), "3 wait: no connection");
+    assert_eq!(says(&seat), "4 wait: no connection");
 }
 
 /// After a first try the chat says of it that it was not sent, and is tried again. So it still waits.

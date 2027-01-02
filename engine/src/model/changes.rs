@@ -1,6 +1,6 @@
-//! Changes of ours to a message (an edit, its deletion, a reaction to it) that are shown already,
-//! while they still wait in the room's send queue: there is no connection, or something before them
-//! could not be sent.
+//! Changes of ours to a message (an edit, its deletion, a reaction to it, a vote in the poll that it is)
+//! that are shown already, while they still wait in the room's send queue: there is no connection, or
+//! something before them could not be sent.
 //!
 //! The others see the message as it was, for as long as that takes. So it is said next to it.
 //! What could not be sent itself is another matter ([`super::Message::failed_change`]).
@@ -14,6 +14,7 @@ use super::{Message, SendState};
 const EDIT: &str = "◌ edit waiting";
 const DELETION: &str = "◌ deletion waiting";
 const REACTION: &str = "◌ reaction waiting";
+const VOTE: &str = "◌ vote waiting";
 
 /// Which changes of ours to a message wait.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -21,6 +22,7 @@ pub struct ChangesWaiting {
     pub edit: bool,
     pub deletion: bool,
     pub reaction: bool,
+    pub vote: bool,
 }
 
 impl ChangesWaiting {
@@ -30,6 +32,7 @@ impl ChangesWaiting {
             edit: self.edit || other.edit,
             deletion: self.deletion || other.deletion,
             reaction: self.reaction || other.reaction,
+            vote: self.vote || other.vote,
         }
     }
 
@@ -39,6 +42,7 @@ impl ChangesWaiting {
             (self.edit, EDIT),
             (self.deletion, DELETION),
             (self.reaction, REACTION),
+            (self.vote, VOTE),
         ];
         let waiting = all.into_iter().filter(|(waits, _)| *waits);
         waiting.map(|(_, label)| label)
@@ -46,14 +50,14 @@ impl ChangesWaiting {
 
     /// Whether `words` are one of these labels.
     pub fn is_label(words: &str) -> bool {
-        [EDIT, DELETION, REACTION].contains(&words)
+        [EDIT, DELETION, REACTION, VOTE].contains(&words)
     }
 }
 
 /// What failed of a message of ours, or of our changes to a message, and is tried again by itself.
 ///
 /// (No vote is in it. Of a vote the timeline does not say how far it is, so the only ones that are known to
-/// have failed are those that the server refused for good.)
+/// have failed are those that the server refused for good. Any other is just said to wait.)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct TriedAgain {
     pub message: bool,

@@ -4,8 +4,9 @@
 
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
-use matrix_sdk::ruma::events::TimelineEventType;
+use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevelsEventContent;
+use matrix_sdk::ruma::events::{EmptyStateKey, InitialStateEvent, TimelineEventType};
 use serde_json::Value;
 
 use super::*;
@@ -13,6 +14,8 @@ use crate::matrix::chaos::{Fault, Proxy, Rule};
 use crate::matrix::testing::spawn_that_asks_for_older;
 use crate::matrix::{MatrixEventRx, MatrixHandle};
 use crate::paths::Paths;
+
+mod votes;
 
 fn homeserver() -> String {
     let named = std::env::var("MATRIX_RAT_TEST_HOMESERVER");
@@ -36,10 +39,14 @@ struct Bob {
 impl Bob {
     /// He makes a room called `name`, and invites alice.
     async fn with_a_room(name: String) -> Self {
-        in_time("bob makes a room", Self::makes_a_room(name)).await
+        Self::with_a_room_that_is(name, false).await
     }
 
-    async fn makes_a_room(name: String) -> Self {
+    async fn with_a_room_that_is(name: String, encrypted: bool) -> Self {
+        in_time("bob makes a room", Self::makes_a_room(name, encrypted)).await
+    }
+
+    async fn makes_a_room(name: String, encrypted: bool) -> Self {
         let bob = matrix_sdk::Client::builder()
             .homeserver_url(homeserver())
             .build()
@@ -55,6 +62,11 @@ impl Bob {
         let mut create = CreateRoom::new();
         create.invite = vec!["@alice:localhost".try_into().unwrap()];
         create.name = Some(name);
+        if encrypted {
+            let encryption = RoomEncryptionEventContent::with_recommended_defaults();
+            let encryption = InitialStateEvent::new(EmptyStateKey, encryption);
+            create.initial_state = vec![encryption.to_raw_any()];
+        }
         let room = bob.create_room(create).await.expect("create room");
         // Bob's client knows the room's state from the sync.
         let sync = tokio::spawn({
@@ -102,7 +114,8 @@ impl Bob {
         sent.await.unwrap();
     }
 
-    /// What his server gives him of the room's latest events, as JSON.
+    /// What his server gives him of the room's latest events, as JSON. What he has no key for is one that
+    /// is encrypted.
     async fn sees(&self) -> Vec<Value> {
         let options = matrix_sdk::room::MessagesOptions::backward();
         let page = self.room.messages(options).await.unwrap();
@@ -151,13 +164,7 @@ impl Alice {
         let name = format!("matrix-rat-{tag}-{}", std::process::id());
         let root = std::env::temp_dir().join(name);
         let _ = std::fs::remove_dir_all(&root);
-        let paths = Paths {
-            config_dir: root.join("config"),
-            data_dir: root.join("data"),
-            log_dir: root.join("log"),
-            runtime_dir: root.join("run"),
-            profile: "it".into(),
-        };
+        let paths = paths_in(&root);
         paths.create_dirs().unwrap();
         let (handle, events) = spawn_that_asks_for_older(paths);
         handle.send(MatrixCmd::LoginPassword {
@@ -258,6 +265,16 @@ impl Alice {
         let ends = async { while self.events.recv().await.is_some() {} };
         in_time("the worker ends", ends).await;
         let _ = std::fs::remove_dir_all(self.root);
+    }
+}
+
+fn paths_in(root: &std::path::Path) -> Paths {
+    Paths {
+        config_dir: root.join("config"),
+        data_dir: root.join("data"),
+        log_dir: root.join("log"),
+        runtime_dir: root.join("run"),
+        profile: "it".into(),
     }
 }
 
@@ -490,6 +507,11 @@ async fn a_change_that_is_refused_once_its_message_went_out_can_be_retried_or_di
     proxy.short_polls(Duration::from_secs(1));
     let bob = Bob::with_a_room(format!("refused change {pid}")).await;
     let mut alice = Alice::in_the_room_of(&bob, proxy.url.clone(), "refused-change").await;
+    // (The SDK puts a message that went out into the chat only if it has something of the room already. Until
+    // then the chat would go on showing what she changed hers into, also once that is thrown away.)
+    alice
+        .until("the chat shows something", |messages| !messages.is_empty())
+        .await;
     // (Once a sync brings her message, she changes what is at the server, and nothing waits beside.)
     proxy.hold_sync().await;
     for retried in [true, false] {
@@ -550,8 +572,12 @@ async fn a_change_that_is_refused_once_its_message_went_out_can_be_retried_or_di
         let messages = messages.await;
         // (That the change is out she hears by a sync, and none comes here.)
         if !retried {
-            assert!(messages.iter().any(|message| message.body == original));
-            assert!(messages.iter().all(|message| message.body != edited));
+            let all: Vec<_> = messages
+                .iter()
+                .map(|m| (&m.body, m.edited, m.state))
+                .collect();
+            assert!(all.iter().any(|(body, ..)| **body == original), "{all:?}");
+            assert!(all.iter().all(|(body, ..)| **body != edited), "{all:?}");
         }
         let seen = bob
             .sees_soon("the next message", |seen| says(seen, &after))

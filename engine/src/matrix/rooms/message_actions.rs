@@ -66,7 +66,7 @@ impl Timelines {
                     Ok(TimelineEventItemId::EventId(event)) if ours.is_none() => {
                         let kind = Kind::Reaction(key.clone());
                         let room = timeline.room().room_id();
-                        self.refused.has(room, event, &kind)
+                        self.queues.refused(room, event, &kind)
                     }
                     _ => false,
                 };

@@ -460,8 +460,9 @@ impl Forward {
             &mut self.dedup,
             &mut self.reuse,
             &mut self.requests,
+            &super::changed_polls::ChangedPolls::default().subscribe(),
             false,
-            &[],
+            &Default::default(),
             &mut Default::default(),
         )
         .await

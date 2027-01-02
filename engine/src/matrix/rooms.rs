@@ -36,6 +36,7 @@ use crate::time::Instant;
 mod as_written;
 mod beside;
 mod building;
+mod changed_polls;
 mod commands;
 mod forward_changes;
 mod jump_to_date;
@@ -317,14 +318,16 @@ pub struct Timelines {
     noted_watches: rt::JoinHandle<()>,
     /// Tells the app why nothing goes out of a room. `None` while nobody turns the send queues.
     held_up: Option<rt::JoinHandle<()>>,
-    /// What the server refused, as far as [`Self::held_up`] knows it.
-    refused: super::held_up::AllRefused,
+    /// What is in the send queues, as far as [`Self::held_up`] knows it.
+    queues: super::held_up::AllQueues,
     /// How far the user has read, for what is announced late.
     read_here: super::notify::ReadHere,
     /// Whoever turns the send queues.
     outbox: Outbox,
     /// Polls that were ended here.
     ended_polls: polls::Ended,
+    /// Polls that were changed while they waited to be sent.
+    changed_polls: changed_polls::ChangedPolls,
 }
 
 impl Timelines {
@@ -359,7 +362,7 @@ impl Timelines {
             noted,
             noted_watches,
             held_up: None,
-            refused: Default::default(),
+            queues: Default::default(),
             big_uploads: super::big_upload::BigUploads::new(client.clone(), events.clone()),
             client,
             cache: VecDeque::new(),
@@ -403,6 +406,7 @@ impl Timelines {
             read_here: Default::default(),
             outbox,
             ended_polls: polls::Ended::default(),
+            changed_polls: Default::default(),
             events,
         }
     }
@@ -447,7 +451,8 @@ impl Timelines {
             self.client.clone(),
             outbox.clone(),
             self.events.clone(),
-            self.refused.clone(),
+            self.queues.clone(),
+            super::held_up::in_queue,
         );
         if let Some(before) = self.held_up.replace(rt::spawn(tells)) {
             before.abort();
@@ -651,7 +656,7 @@ impl Timelines {
         let (ctl_tx, ctl_rx) = unbounded_channel();
         self.forward_ctl = Some(ctl_tx);
         let reason = self.outbox.reason_in(room.room_id());
-        let refused = self.refused.in_room(room.room_id());
+        let queue = self.queues.in_room(room.room_id());
         self.forwarder = Some(rt::spawn(forward(
             room,
             timeline,
@@ -668,8 +673,9 @@ impl Timelines {
             self.bridge_fetcher.clone(),
             self.left.clone(),
             self.ended_polls.subscribe(),
+            self.changed_polls.subscribe(),
             reason,
-            refused,
+            queue,
             ctl_rx,
         )));
     }

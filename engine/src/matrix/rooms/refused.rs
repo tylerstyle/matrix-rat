@@ -253,6 +253,7 @@ mod tests {
             edit: true,
             deletion: true,
             reaction: true,
+            vote: false,
         };
         let kinds = [Kind::Edit, Kind::Deletion, Kind::Reaction("yes".to_owned())];
         for (n, kind) in kinds.into_iter().enumerate() {
@@ -378,7 +379,7 @@ mod tests {
                 own,
                 &HashSet::new(),
             );
-            super::super::mark_held(&mut messages, false, &deletions);
+            super::super::mark_held(&mut messages, false, &Default::default(), &deletions);
             let [message] = messages;
             (message.delete_error.is_some(), message.waits.deletion)
         };

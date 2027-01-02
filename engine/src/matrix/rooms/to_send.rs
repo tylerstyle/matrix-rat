@@ -23,7 +23,9 @@ use matrix_sdk::ruma::events::{AnyMessageLikeEventContent, Mentions};
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedTransactionId};
 use matrix_sdk::send_queue::{RoomSendQueueUpdate, SendHandle, SendQueueUpdate};
 use matrix_sdk_ui::eyeball_im::Vector;
-use matrix_sdk_ui::timeline::{EventTimelineItem, Timeline, TimelineItem, TimelineItemContent};
+use matrix_sdk_ui::timeline::{
+    EventSendState, EventTimelineItem, Timeline, TimelineItem, TimelineItemContent,
+};
 use tokio::sync::broadcast::error::RecvError;
 
 use super::content_without_relation;
@@ -247,7 +249,30 @@ pub(super) enum Change {
     /// The message is with the server: this goes there, too.
     Sent(AnyMessageLikeEventContent),
     /// The message waits to be sent: this takes its place.
-    Waits(SendHandle, AnyMessageLikeEventContent),
+    Waits {
+        handle: SendHandle,
+        content: AnyMessageLikeEventContent,
+    },
+}
+
+/// Why `item`, a message of ours that waits, could not be sent, if `timeline` says so now.
+pub(super) async fn failure_in(
+    timeline: &Timeline,
+    item: &ItemRef,
+) -> Option<Arc<matrix_sdk::Error>> {
+    let ItemRef::Transaction(number) = item else {
+        return None;
+    };
+    let item = queued_as(timeline, &number.as_str().into()).await?;
+    failure_of(&item).cloned()
+}
+
+/// The same of what the timeline shows of it.
+pub(super) fn failure_of(item: &EventTimelineItem) -> Option<&Arc<matrix_sdk::Error>> {
+    match item.send_state()? {
+        EventSendState::SendingFailed { error, .. } => Some(error),
+        EventSendState::NotSentYet { .. } | EventSendState::Sent { .. } => None,
+    }
 }
 
 /// What changes `item`, a message of ours that `timeline` shows, into `new`. One that is with the
@@ -277,8 +302,10 @@ pub(super) async fn change(
                         if let Some(handle) = item.local_echo_send_handle()
                             && !gone
                         {
-                            let new = in_place_of(timeline, item.content(), new).await?;
-                            return Ok(Change::Waits(handle, new));
+                            return Ok(Change::Waits {
+                                handle,
+                                content: in_place_of(timeline, item.content(), new).await?,
+                            });
                         }
                     }
                     None if looks == HEARD_LOOKS => bail!("that message is not here any more"),

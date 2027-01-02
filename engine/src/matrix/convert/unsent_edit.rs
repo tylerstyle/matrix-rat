@@ -5,6 +5,8 @@
 //! What the edit says comes from the send queue, but it takes the same way as what a server says: through
 //! [`say`], with its bounds. As in the timeline, a message with words takes other words and a poll another
 //! poll, and nothing else.
+//!
+//! A poll that waits to be sent and was changed takes the same way ([`lay_poll_over`]).
 
 use std::collections::HashSet;
 
@@ -46,11 +48,26 @@ pub(in crate::matrix) fn lay_over(
             Some(before),
         ) => {
             let new = edit.relates_to.new_content.poll_start;
-            with_poll(message.clone(), before, new, own, ignored)
+            with_poll(message.clone(), before, new, true, own, ignored)
         }
         _ => None,
     };
     if let Some(changed) = changed {
+        *message = changed;
+    }
+}
+
+/// Has `message`, a poll of ours that the server does not have yet, say what it was changed into. (Nobody
+/// has seen it as it was, so it does not count as edited.)
+pub(in crate::matrix) fn lay_poll_over(
+    message: &mut Message,
+    new: UnstablePollStartContentBlock,
+    own: &UserId,
+    ignored: &HashSet<OwnedUserId>,
+) {
+    if let Some(before) = &message.poll
+        && let Some(changed) = with_poll(message.clone(), before, new, false, own, ignored)
+    {
         *message = changed;
     }
 }
@@ -87,6 +104,7 @@ fn with_poll(
     message: Message,
     before: &PollInfo,
     new: UnstablePollStartContentBlock,
+    edited: bool,
     own: &UserId,
     ignored: &HashSet<OwnedUserId>,
 ) -> Option<Message> {
@@ -99,7 +117,7 @@ fn with_poll(
         // They are counted already in `before`.
         votes: Default::default(),
         ended: before.ended,
-        edited: true,
+        edited,
         editable: before.editable,
     };
     let profile = TimelineDetails::Unavailable;
