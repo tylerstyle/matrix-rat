@@ -34,7 +34,7 @@ use crate::keybar::{KeyBarMode, ModifierLatch};
 use crate::notify::{DeliveryState, NoticeClick};
 use crate::storage::LocalStore;
 use crate::{
-    audio_dom, avatars_dom, backdrop_dom, bitmaps, dom, emoji_dom, field_dom, files_dom, jumbo_dom,
+    audio_dom, avatars_dom, back, backdrop_dom, bitmaps, dom, emoji_dom, field_dom, files_dom, jumbo_dom,
     listen, notify_dom, page, pictures_dom, pointer, push_dom, service_worker, video_dom,
     voice_dom,
 };
@@ -360,6 +360,8 @@ pub(crate) struct Shell {
     /// Single-sentinel `history.pushState` / `popstate` fallback for browsers without
     /// `CloseWatcher`; also stores the `disabled` flag on stop/reload for both paths.
     overlay_history: Cell<page::OverlayHistory>,
+    /// The phone's Back, however the page is asked: whether the keyboard had one already.
+    back: Cell<back::Back>,
     /// The next animation frame must run a full grid draw (`Shell::draw`).
     grid_draw_needed: Cell<bool>,
     /// The next animation frame must repaint the zoomed/panned viewer canvas (coalesced to

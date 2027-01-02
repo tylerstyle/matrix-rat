@@ -108,6 +108,9 @@ into the box: you will mostly want to read first.
 **Enter** makes a new line, unless you set **Settings → Enter on phones** to `send`. Then `Alt` and Enter, or **Line break** in `☰`, make
 one.
 
+**Your phone's Back** closes the keyboard first. The next one closes the window that is open, as `Esc` does. What you typed there stays
+until then.
+
 **Fingers:** two fingers on the chat change the text size. In the picture viewer they zoom, and a swipe sideways goes to the next picture.
 In a window with more fields and buttons than there is room for above the keyboard, a swipe brings the others into sight.
 

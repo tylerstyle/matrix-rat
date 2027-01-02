@@ -8,6 +8,7 @@ import { heldByFinger, heldByMouse, heldUnderAPicture } from "./held-bar-keys.mj
 import { keyboardAfterTaps } from "./keyboard-stays.mjs";
 import { swipeInALowWindow } from "./low-window.mjs";
 import { nearTheTextField } from "./near-touches.mjs";
+import { backOverTheKeyboard } from "./phone-back.mjs";
 
 // --- Touch: tap selects, long press opens context menu, swipe scrolls, page fixed ----
 
@@ -242,6 +243,7 @@ export async function touch() {
   await onABorder();
   await nearTheTextField();
   await keyboardAfterTaps();
+  await backOverTheKeyboard();
 }
 
 // A finger exactly on the border between two rows. On a phone, whose screen is finer than the page's

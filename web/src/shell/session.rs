@@ -177,6 +177,7 @@ impl Shell {
             pointer_modality: _,
             hardware_keyboard: _,
             use_close_watcher: _,
+            back: _,
             document_hidden: _,
             window_focused: _,
             dpr_watch: _,

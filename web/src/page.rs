@@ -539,8 +539,8 @@ pub enum HistoryAction {
     PushSentinel,
     /// Pop the sentinel we previously pushed (`history.back()`).
     PopSentinel,
-    /// Dismiss the topmost overlay via the same `Esc` path.
-    DismissOverlay,
+    /// The phone's Back: it closes the keyboard or the topmost overlay ([`crate::back`]).
+    Back,
 }
 
 /// Single-sentinel state machine bridging dismissible overlays and Android Back
@@ -613,7 +613,7 @@ impl OverlayHistory {
         }
         if self.sentinel_pushed && !is_sentinel_state {
             self.sentinel_pushed = false;
-            return HistoryAction::DismissOverlay;
+            return HistoryAction::Back;
         }
         if !self.sentinel_pushed && is_sentinel_state {
             // Forward onto a previously popped sentinel: step back off it so a later
@@ -1361,7 +1361,7 @@ mod tests {
         assert_eq!(h.depth(), 1);
 
         // Pressing Back pops the sentinel and dismisses the topmost overlay.
-        assert_eq!(h.on_popstate(false), HistoryAction::DismissOverlay);
+        assert_eq!(h.on_popstate(false), HistoryAction::Back);
         assert_eq!(h.depth(), 0);
         // Closed after Back: no extra history.back() is issued.
         assert_eq!(h.sync(false), HistoryAction::None);
@@ -1370,7 +1370,7 @@ mod tests {
         // Nested overlay Back: overlay remains open after popstate, so one fresh sentinel
         // is pushed again (depth returns to 1, never > 1).
         assert_eq!(h.sync(true), HistoryAction::PushSentinel);
-        assert_eq!(h.on_popstate(false), HistoryAction::DismissOverlay);
+        assert_eq!(h.on_popstate(false), HistoryAction::Back);
         assert_eq!(h.depth(), 0);
         assert_eq!(h.sync(true), HistoryAction::PushSentinel);
         assert_eq!(h.depth(), 1);
@@ -1415,7 +1415,7 @@ mod tests {
         assert_eq!(h.sync(false), HistoryAction::PopSentinel);
         h.on_back_failed();
         assert_eq!(h.sync(true), HistoryAction::PushSentinel);
-        assert_eq!(h.on_popstate(false), HistoryAction::DismissOverlay);
+        assert_eq!(h.on_popstate(false), HistoryAction::Back);
         assert_eq!(h.depth(), 0);
 
         // Disabled history emits nothing on sync or popstate.
@@ -1445,7 +1445,7 @@ mod tests {
         // Reopening an overlay pushes one fresh sentinel, and Back dismisses it.
         assert_eq!(h.sync(true), HistoryAction::PushSentinel);
         assert_eq!(h.depth(), 1);
-        assert_eq!(h.on_popstate(false), HistoryAction::DismissOverlay);
+        assert_eq!(h.on_popstate(false), HistoryAction::Back);
         assert_eq!(h.depth(), 0);
     }
 }

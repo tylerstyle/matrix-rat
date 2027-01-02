@@ -196,6 +196,11 @@ never in the page.
   and input methods work only there. What tells of one is a key while the phone's own keyboard is closed
   (`HardwareKeyboard::in_use` in `web/src/field/routing.rs`), until that opens again. The focus alone
   tells nothing: Android's Back closes the keyboard and leaves it.
+- Android asks the one that came last for Back: the keyboard, or the page while a window is open in it. So
+  the page is asked first where the window was opened over the keyboard. It then closes the keyboard
+  itself, by taking the focus from the field, and asks for the next Back as well, which closes the window
+  (`web/src/back.rs`). No opening of the keyboard takes more than one Back from it: the page may be wrong
+  about the keyboard, and a window must not stay open for that.
 - With the messages in focus the field shows the draft but is not focused, so a letter typed on a
   phone never reaches the messages' one-key actions.
 
