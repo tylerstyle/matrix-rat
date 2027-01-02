@@ -242,7 +242,12 @@ fn what_this_run_wrote_is_not_what_the_store_told_without_the_drafts_file() {
         run.crash();
         run.app.drafts_file_was_read(ME, None);
         run.worker_is_back();
-        run.answer();
+        // (Read before the app handed it over once more.)
+        run.app.on_matrix(MatrixEvent::Draft {
+            room_id: scope.0.clone(),
+            thread: None,
+            text: "Thanks".to_owned(),
+        });
         assert_eq!((run.composer(), run.held()), ("Thanks", "Thanks"));
         run.field("");
         run.pause();
