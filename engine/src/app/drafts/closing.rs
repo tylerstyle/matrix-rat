@@ -169,7 +169,9 @@ impl App {
         let owner = quit_owner.or_else(|| file.due_at_quit().cloned())?;
         let held = file.unmerged_file.as_ref();
         let held = held.is_some_and(|(file_owner, _)| *file_owner == owner);
-        (!held && !file.is_file_applied_for(&owner)).then_some(owner)
+        // (For a login that the app has not heard of: there was none.)
+        let is_read = file.file_read_for.as_ref() == Some(&owner) && !file.is_file_late_for(&owner);
+        (!held && !is_read && !file.is_file_applied_for(&owner)).then_some(owner)
     }
 
     /// `pending-drafts.json` was read for `owner` before the app closes

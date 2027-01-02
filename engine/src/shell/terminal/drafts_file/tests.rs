@@ -920,14 +920,16 @@ async fn a_slow_folder_has_one_limit_for_all_that_a_login_waits_for() {
     }
 }
 
-/// The app is quit while the folder is being asked, and has drafts that nobody else has. That
-/// question has its time, and no second one is put beside it or after it, which would find the file
-/// here. So the file stays as it is. Without anything to save the quit does not wait for it.
+/// The app is quit while the folder is being asked. If it has drafts that nobody else has, it waits
+/// for the answer, which comes by the limit of the question, or that bit later which a timer may
+/// be; and the folder is asked no second time, which would find the file here. Without an answer the
+/// file stays as it is. Without anything to save the quit does not wait for one.
 #[tokio::test(start_paused = true)]
-async fn a_quit_puts_no_second_question_to_a_folder_that_does_not_answer() {
+async fn a_quit_hears_the_answer_of_the_folder_and_asks_it_nothing_twice() {
     use std::time::Duration;
 
     use super::super::{App, Config};
+    use crate::app::PendingDraftsLoad;
     use crate::matrix::{MatrixHandle, RoomCategory, RoomSummary};
 
     let room = || RoomSummary {
@@ -953,8 +955,26 @@ async fn a_quit_puts_no_second_question_to_a_folder_that_does_not_answer() {
     let file = dir.0.join("pending-drafts.json");
     let written = r#"{"version":1,"owner":"@alice:x","drafts":[{"room_id":"!a:x","thread":null,"text":"from before"}]}"#;
     std::fs::write(&file, written).unwrap();
-    // (It answers after the quit, or that its time is over.)
-    for (has_drafts, says_so) in [(true, false), (true, true), (false, false)] {
+    let from_before = || crate::app::load_pending_drafts_for_user(&file, "@alice:x");
+    let limit = super::PENDING_DRAFTS_IO_TIMEOUT;
+    let (soon, a_bit) = (Duration::from_millis(100), Duration::from_millis(1));
+    for (has_drafts, after, answer, left) in [
+        (true, limit + a_bit, None, None),
+        (
+            true,
+            limit + a_bit,
+            Some(from_before()),
+            Some("from before\n\nmine"),
+        ),
+        (true, soon, Some(PendingDraftsLoad::Missing), Some("mine")),
+        (
+            true,
+            soon,
+            Some(PendingDraftsLoad::OtherOwner),
+            Some("mine"),
+        ),
+        (false, limit + a_bit, None, None),
+    ] {
         let (handle, _commands) = MatrixHandle::for_test();
         let mut app = App::new_in_scheme(
             &Config::default(),
@@ -974,22 +994,22 @@ async fn a_quit_puts_no_second_question_to_a_folder_that_does_not_answer() {
         }
         let mut io = crate::shell::terminal::PendingDraftsIo::new(file.clone());
         io.in_flight = true;
-        if says_so {
-            let back = io.back.clone();
-            io.tasks.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
-                let _ = back.send(("@alice:x".to_owned(), None, Vec::new()));
-            });
-        }
+        let back = io.back.clone();
+        io.tasks.spawn(async move {
+            tokio::time::sleep(after).await;
+            let _ = back.send(("@alice:x".to_owned(), answer, Vec::new()));
+        });
         let begun = tokio::time::Instant::now();
         io.finish_at_quit(&mut app).await;
-        let waited = match (has_drafts, says_so) {
-            (true, false) => super::PENDING_DRAFTS_IO_TIMEOUT,
-            (true, true) => Duration::from_millis(1500),
-            (false, _) => Duration::from_millis(250),
+        let waited = match has_drafts {
+            true => after,
+            // (And what every read gets that is under way.)
+            false => Duration::from_millis(250 + 500),
         };
         assert_eq!(begun.elapsed(), waited);
-        assert!(app.take_unsaved_drafts_for_quit().is_none());
+        let to_write = app.take_unsaved_drafts_for_quit();
+        let to_write = to_write.map(|file| file.drafts[0].text.clone());
+        assert_eq!(to_write.as_deref(), left);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
     }
 }

@@ -199,19 +199,21 @@ impl PendingDraftsIo {
     }
 
     /// At quit, before the drafts are written: a load still on its way gets a moment, or all of
-    /// its time if there are drafts to write; a file the quit would write over unread is
-    /// read now, bounded, its drafts kept beside this run's. One that cannot be read counts as
-    /// locked, so the quit write never replaces unread drafts. A folder that has just not
-    /// answered is not asked again. A read that was started gets up to 500 ms to end.
+    /// its time if there are drafts to write (its limit is its own: [`load_bounded`]). A file the
+    /// quit would write over unread is read now, bounded, its drafts kept beside this run's. One
+    /// that cannot be read counts as locked, so the quit write never replaces unread drafts. A
+    /// folder that has just not answered is not asked again, nor one that had no such file. A read
+    /// that was started gets up to 500 ms to end.
     pub(super) async fn finish_at_quit(mut self, app: &mut App) {
         let mut answers = true;
         if self.in_flight {
-            let wait = match app.pending_drafts_to_read_before_quit() {
-                Some(_) => PENDING_DRAFTS_IO_TIMEOUT,
-                None => Duration::from_millis(250),
+            let loaded = if app.pending_drafts_to_read_before_quit().is_some() {
+                while self.tasks.join_next().await.is_some() {}
+                self.loaded.try_recv().ok()
+            } else {
+                let wait = Duration::from_millis(250);
+                rt::timeout(wait, self.loaded.recv()).await.ok().flatten()
             };
-            let loaded = rt::timeout(wait, self.loaded.recv()).await;
-            let loaded = loaded.ok().flatten();
             answers = matches!(loaded, Some((_, Some(_), _)));
             if let Some(loaded) = loaded {
                 self.on_loaded(app, loaded);
