@@ -17,9 +17,10 @@ use crate::input::{
 use crate::keybar::BarKey;
 use crate::lineedit::LineEdit;
 use crate::matrix::{MatrixEvent, ReauthKind, ReauthTarget};
-use crate::modal::{Modal, PollFormPopup};
+use crate::modal::{Modal, PollFormPopup, PollFormSlot};
 use crate::platform::Platform;
-use crate::recovery::KEY_BUTTONS;
+use crate::recovery::{KEY_BUTTONS, KEY_GUARD, SaveForm, ShownKey};
+use crate::time::Instant;
 use crate::ui::hit::HitId;
 
 type Size = (u16, u16);
@@ -251,9 +252,7 @@ fn the_question_of_a_poll_comes_back_as_it_is_missing() {
             .into();
         assert_eq!(form.focus, 0);
         let slots = form.slots();
-        let submit = slots
-            .iter()
-            .position(|slot| *slot == crate::modal::PollFormSlot::Submit);
+        let submit = slots.iter().position(|slot| *slot == PollFormSlot::Submit);
         let submit = HitId::PollFormSlot(submit.unwrap());
         app.modal = Some(Modal::PollForm(form));
         screen(&mut app, size);
@@ -294,6 +293,200 @@ fn an_answer_that_is_taken_away_leaves_the_others_where_they_are() {
         // The next one has come to where it was.
         assert_eq!(crosses(&app), left, "{text}");
     }
+}
+
+/// The same with the focus on an answer below the one that goes: it is at another place then, and nobody
+/// has asked for it.
+#[test]
+fn an_answer_that_is_taken_away_above_the_focus_leaves_that_out_of_sight() {
+    let many = window("extra: poll form many answers");
+    let size = (100, 8);
+    let mut app = open(&many, Platform::Browser, size);
+    let last = |app: &App| match &app.modal {
+        Some(Modal::PollForm(form)) => form.answers.len() - 1,
+        other => panic!("no poll: {other:?}"),
+    };
+    let at = PollFormSlot::Answer(last(&app));
+    if let Some(Modal::PollForm(form)) = &mut app.modal {
+        let slots = form.slots();
+        form.focus = slots.iter().position(|slot| *slot == at).expect("it");
+    }
+    screen(&mut app, size);
+    assert!(field_is_seen(&app));
+    let answer = app.text_focus().map(|field| field.text().to_owned());
+    swipe_to_end(&mut app, size, -1);
+    let mut gone = 0;
+    while last(&app) > 3 {
+        let cross = HitId::PollFormRemove(0);
+        let was = app.hits.rect_of(cross).expect("its button");
+        assert!(!field_is_seen(&app) && app.controls.is_away());
+        let text = tap(&mut app, size, cross);
+        gone += 1;
+        let now = app.text_focus().map(|field| field.text().to_owned());
+        assert_eq!(now, answer, "the focus is on another one");
+        assert!(app.controls.is_away(), "{gone}:\n{text}");
+        // The next one has come to where it was.
+        assert_eq!(app.hits.rect_of(cross), Some(was), "{gone}:\n{text}");
+    }
+    assert!(gone > 1, "only {gone} went");
+}
+
+/// The page has a text field of its own over the window. Who taps on it wants to see what it is for.
+#[test]
+fn a_tap_on_the_pages_own_field_brings_back_what_it_stands_for() {
+    for name in ["extra: new create", "extra: poll form many answers"] {
+        for size in LOW {
+            let mut app = open(&window(name), Platform::Browser, size);
+            let before = swipe_to_end(&mut app, size, 1);
+            if field_is_seen(&app) {
+                continue;
+            }
+            app.take_dirty();
+            app.field_tapped();
+            assert!(app.take_dirty(), "{name}, {size:?}: nothing is drawn");
+            let text = screen(&mut app, size);
+            assert!(field_is_seen(&app), "{name}, {size:?}:\n{before}\n{text}");
+        }
+    }
+}
+
+fn shown_key(app: &mut App) -> &mut ShownKey {
+    match &mut app.modal {
+        Some(Modal::Keys(popup)) => match &mut popup.stage {
+            KeysStage::Key(shown) => shown,
+            other => panic!("the key is gone: {other:?}"),
+        },
+        other => panic!("the key is gone: {other:?}"),
+    }
+}
+
+/// The key is shown this once. "I've saved it" does not count at first, nor without a connection, and a
+/// click on it then is none: an Enter later on does what it would have done without that click.
+#[test]
+fn a_click_on_saved_that_does_not_count_makes_no_enter_close_the_recovery_key() {
+    let (key_page, saved) = (window("keys recovery key"), devices(Click::KeySaved));
+    let mut clicked = 0;
+    for platform in [Platform::Browser, Platform::Terminal] {
+        for size in LOW.into_iter().chain([(100, 40)]) {
+            for (is_too_early, steps) in [(true, 0), (false, 0), (true, 3), (false, 3)] {
+                let mut app = open(&key_page, platform, size);
+                let now = Instant::now();
+                let long_ago = now.checked_sub(KEY_GUARD).expect("a time before");
+                shown_key(&mut app).shown_at = if is_too_early { now } else { long_ago };
+                app.is_demo = is_too_early;
+                for _ in 0..steps {
+                    swipe(&mut app, size, 1);
+                }
+                let case = format!("{platform:?}, {size:?}, early: {is_too_early}, {steps}");
+                if !is_seen(&app, saved) {
+                    continue;
+                }
+                clicked += 1;
+                let (focus, is_away) = (shown_key(&mut app).focus, app.controls.is_away());
+                let text = tap(&mut app, size, saved);
+                assert_eq!(shown_key(&mut app).focus, focus, "{case}");
+                assert_eq!(app.controls.is_away(), is_away, "{case}");
+                assert!(is_seen(&app, saved), "{case}:\n{text}");
+
+                shown_key(&mut app).shown_at = long_ago;
+                app.is_demo = true;
+                key(&mut app, KeyCode::Enter, KeyEventKind::Press);
+                shown_key(&mut app);
+                // (With the focus there, Enter is the yes, as is another click.)
+                app.clicks_apart();
+                screen(&mut app, size);
+                if is_seen(&app, saved) {
+                    tap(&mut app, size, saved);
+                    assert!(!app.recovery_key_shown(), "{case}");
+                }
+            }
+        }
+    }
+    assert!(clicked > 10, "only {clicked} clicks");
+}
+
+/// A form about the keys: where its focus is, the number of its request, and what went wrong.
+type KeysForm<'a> = (&'a mut usize, &'a mut Option<u64>, &'a mut Option<String>);
+
+fn keys_form(app: &mut App) -> KeysForm<'_> {
+    let Some(Modal::Keys(popup)) = &mut app.modal else {
+        panic!("the window about the keys is open");
+    };
+    match &mut popup.stage {
+        KeysStage::Export(form) => (&mut form.focus, &mut form.request, &mut form.error),
+        KeysStage::Import(form) => (&mut form.focus, &mut form.request, &mut form.error),
+        KeysStage::Key(shown) => {
+            let save = shown.save.as_mut().expect("its page is open");
+            (&mut save.focus, &mut save.request, &mut save.error)
+        }
+        _ => panic!("another page is open"),
+    }
+}
+
+/// What was sent is on its way as the next click comes, and the window has not been drawn since: that
+/// click is for nothing, and brings nothing back into sight.
+#[test]
+fn a_click_on_a_button_that_waits_moves_nothing() {
+    let names = ["keys export", "keys import", "keys recovery key saving"];
+    let sizes = [24, 41, 100].map(|width| (6..10).map(move |height| (width, height)));
+    let sizes: Vec<Size> = sizes.into_iter().flatten().collect();
+    let button = devices(Click::Confirm);
+    for name in names {
+        let mut clicked = 0;
+        for &size in &sizes {
+            let mut app = open(&window(name), Platform::Browser, size);
+            let (focus, _, error) = keys_form(&mut app);
+            *focus = 0;
+            // (It takes rows, and leaves no window room for all.)
+            *error = Some("There is no such file, or it cannot be read".to_owned());
+            screen(&mut app, size);
+            swipe_to_end(&mut app, size, 1);
+            if !app.controls.is_away() || !is_seen(&app, button) {
+                continue;
+            }
+            *keys_form(&mut app).1 = Some(1);
+            let before = popup_state(&app);
+            let place = app.hits.rect_of(button).expect("it was there just now");
+            app.clicks_apart();
+            mouse(
+                &mut app,
+                MouseEventKind::Down(MouseButton::Left),
+                (place.x, place.y),
+            );
+            assert_eq!(popup_state(&app), before, "{name}, {size:?}");
+            assert!(app.controls.is_away(), "{name}, {size:?}");
+            assert!(app.has_refused(), "{name}, {size:?}");
+            app.on_event(InputEvent::FocusGained);
+            assert!(!app.has_refused(), "{name}, {size:?}");
+            clicked += 1;
+        }
+        assert!(clicked > 0, "{name}: never with the field out of sight");
+    }
+}
+
+/// While the file is being written nothing can be pressed: its name has the row, and no row is empty for
+/// a button that is not there.
+#[test]
+fn the_name_of_the_file_stays_as_the_recovery_key_is_being_saved() {
+    let saving = window("keys recovery key saving");
+    let mut low = 0;
+    let sizes = [36, 41, 60, 100].map(|width| (6..14).map(move |height| (width, height)));
+    for size in sizes.into_iter().flatten() {
+        for focus in 0..SaveForm::SLOTS {
+            let mut app = open(&saving, Platform::Terminal, size);
+            shown_key(&mut app).save.as_mut().expect("its page").focus = focus;
+            let before = screen(&mut app, size);
+            let save = shown_key(&mut app).save.as_mut();
+            save.expect("its page").request = Some(1);
+            let text = screen(&mut app, size);
+            let has = |words: &str| text.contains(words);
+            assert!(has("recovery-key.txt"), "{size:?}, {focus}:\n{text}");
+            assert!(has("Saving…"), "{size:?}, {focus}:\n{text}");
+            assert!(!is_seen(&app, devices(Click::Confirm)));
+            low += usize::from(!before.contains("recovery-key.txt"));
+        }
+    }
+    assert!(low > 5, "the name had no row before in {low} windows");
 }
 
 /// Swipes until this can be pressed: down, and then up again. (Not in a window too low to show it.)

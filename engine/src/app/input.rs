@@ -267,11 +267,17 @@ impl App {
         self.typing_from = None;
         self.input_done(input, &before);
         if is_for_the_focus && !self.has_refused() {
-            self.controls.reveal();
+            self.reveal_focus();
         }
         if acts {
             self.rows_after_input();
         }
+    }
+
+    /// The field or the button with the focus is to be in sight.
+    pub(super) fn reveal_focus(&mut self) {
+        self.dirty |= self.controls.is_away();
+        self.controls.reveal();
     }
 
     /// Whether the user does something with this event, which goes by what they see: only what

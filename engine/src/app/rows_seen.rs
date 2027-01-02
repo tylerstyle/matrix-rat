@@ -261,8 +261,10 @@ impl App {
         });
     }
 
-    /// An event of the user's comes: what has changed in the lists until now was not by that.
+    /// An event of the user's comes: what has changed in the lists until now was not by that, nor is it
+    /// the click that was refused before.
     pub(super) fn rows_before_input(&mut self) {
+        self.rows_seen.refused = false;
         self.with_rows(RowsSeen::look_for_changes);
     }
 
@@ -270,7 +272,7 @@ impl App {
     /// themselves.
     pub(super) fn rows_after_input(&mut self) {
         self.with_rows(|seen, names| {
-            if std::mem::take(&mut seen.refused) {
+            if seen.refused {
                 return;
             }
             seen.acted = true;
@@ -305,7 +307,7 @@ impl App {
         self.rows_seen.refused = true;
     }
 
-    /// Whether the event that is handled now was a click that is not taken.
+    /// Whether the event that is handled now, or the last one, was a click that is not taken.
     pub(super) fn has_refused(&self) -> bool {
         self.rows_seen.refused
     }

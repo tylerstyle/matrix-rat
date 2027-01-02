@@ -534,10 +534,12 @@ impl App {
         self.input_done(input, &before);
     }
 
-    /// The text field that a shell has of its own was tapped: the user looked at it.
+    /// The text field that a shell has of its own was tapped: the user looked at it, and wants to see
+    /// what it stands for.
     pub fn field_tapped(&mut self) {
         self.first_room_touched();
         self.done_by_user(Input::Click);
+        self.reveal_focus();
     }
 
     /// Whether a shell with a text field of its own is to write it anew, asked each time it

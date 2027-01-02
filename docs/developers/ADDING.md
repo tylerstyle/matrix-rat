@@ -89,7 +89,8 @@ Read `doctor.rs`, `app/doctor.rs` and `ui/doctor.rs` for a small one, and the th
      to come into sight by a swipe, and not only as the focus goes to them: `Controls`
      (`scroll/controls.rs`) is told what there is, and says where to begin. Whatever the user does but
      scroll brings what has the focus back into sight. So a button takes the focus as it is clicked, in
-     what the click does or in `app/clicked.rs`: else it goes out of sight where it is refused.
+     what the click does or in `app/clicked.rs`: else it goes out of sight where it is refused. (One that
+     does not count yet, or waits for an answer, does not: there the click moves nothing.)
 
 A window scrolls when it does not fit, keeps its hint line, and works at 80x24 and in the 40 columns of
 a phone.
@@ -124,7 +125,8 @@ a click on a list that has just changed does nothing to another entry). If it li
 asks for the pair in `is_allowed_parent_child_hit` (`app/inventory/hits.rs`).
 
 **With rows** the tests in `app/rows_seen/tests.rs` ask how news can change the list (`change`), or why it
-cannot change (`HELD_OTHERWISE`).
+cannot change (`HELD_OTHERWISE`). In a list whose keys act at once `clicked_row` (`app/rowguard.rs`) says
+which row a click is for.
 
 **The tests ask:**
 

@@ -7,8 +7,8 @@
 //!
 //! The one with the focus comes back into sight by one rule: as another one gets it, and with
 //! whatever the user does but scroll. Only the app's input knows what that is
-//! ([`App::on_event`](crate::app::App::on_event)), so that is the one place to call
-//! [`Controls::reveal`]. Nothing moves then that does not have to.
+//! ([`App::on_event`](crate::app::App::on_event), and a tap on a page's own text field), so nothing else
+//! calls [`Controls::reveal`]. Nothing moves then that does not have to.
 //!
 //! Only one window is open, so there is one state for all of them ([`Controls`]). A window that has
 //! not the room for all says as it is drawn what it has ([`Listed`]), and is told where to begin.
@@ -114,6 +114,12 @@ impl Controls {
         self.is_away = false;
     }
 
+    /// One above the one with the focus is taken away. That one keeps the focus, and is at another place
+    /// from now on: no other one has got it.
+    pub fn one_above_goes(&mut self) {
+        self.focus = self.focus.map(|at| at.saturating_sub(1));
+    }
+
     /// Whether the user has scrolled, and the one with the focus may be out of sight for that.
     pub fn is_away(&self) -> bool {
         self.is_scrolled && self.is_away
@@ -160,6 +166,24 @@ mod tests {
         draw(&mut controls, &form(0, 5));
         assert!(!controls.wheel(1));
         assert_eq!(draw(&mut controls, &form(0, 5)), None);
+    }
+
+    #[test]
+    fn the_one_with_the_focus_stays_away_as_one_above_it_goes() {
+        let mut controls = Controls::default();
+        draw(&mut controls, &form(3, 2));
+        assert!(controls.wheel(-9));
+        assert_eq!(draw(&mut controls, &form(3, 2)), Some(0));
+        controls.one_above_goes();
+        let less = |focus| Listed {
+            total: 4,
+            ..form(focus, 2)
+        };
+        assert_eq!(draw(&mut controls, &less(2)), Some(0));
+        assert!(controls.is_away());
+        // (And where another one gets it, that one is shown.)
+        assert_eq!(draw(&mut controls, &less(3)), Some(2));
+        assert!(!controls.is_away());
     }
 
     #[test]

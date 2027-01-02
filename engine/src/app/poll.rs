@@ -372,7 +372,10 @@ impl App {
 
     pub(super) fn remove_poll_answer(&mut self, index: usize) {
         if let Some(Modal::PollForm(form)) = &mut self.modal {
-            form.remove_answer(index);
+            let focus = form.focus;
+            if form.remove_answer(index) && form.focus < focus {
+                self.controls.one_above_goes();
+            }
         }
     }
 
