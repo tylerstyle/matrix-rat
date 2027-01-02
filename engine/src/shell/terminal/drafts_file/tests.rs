@@ -887,6 +887,113 @@ async fn a_quit_reads_the_drafts_file_that_was_late() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The folder does not answer before the app hears of a login. That waits for two things from there,
+/// but not twice as long; and what was read by then counts.
+#[tokio::test(start_paused = true)]
+async fn a_slow_folder_has_one_limit_for_all_that_a_login_waits_for() {
+    use std::time::Duration;
+
+    use super::{PENDING_DRAFTS_IO_TIMEOUT, within_one_limit};
+
+    let after = async |wait: Option<Duration>| match wait {
+        Some(wait) => tokio::time::sleep(wait).await,
+        None => std::future::pending().await,
+    };
+    let (soon, late) = (Duration::from_millis(100), Duration::from_millis(1900));
+    for (first, second, read, others, in_all) in [
+        (Some(soon), Some(soon), true, true, soon * 2),
+        (Some(late), None, true, false, PENDING_DRAFTS_IO_TIMEOUT),
+        (None, Some(soon), false, false, PENDING_DRAFTS_IO_TIMEOUT),
+    ] {
+        let begun = tokio::time::Instant::now();
+        let reads = async {
+            after(first).await;
+            Some(())
+        };
+        let then = async |_: Option<&()>| {
+            after(second).await;
+            vec!["left out".to_owned()]
+        };
+        let (loaded, left_out) = within_one_limit(reads, then).await;
+        assert_eq!((loaded.is_some(), !left_out.is_empty()), (read, others));
+        assert_eq!(begun.elapsed(), in_all);
+    }
+}
+
+/// The app is quit while the folder is being asked, and has drafts that nobody else has. That
+/// question has its time, and no second one is put beside it or after it, which would find the file
+/// here. So the file stays as it is. Without anything to save the quit does not wait for it.
+#[tokio::test(start_paused = true)]
+async fn a_quit_puts_no_second_question_to_a_folder_that_does_not_answer() {
+    use std::time::Duration;
+
+    use super::super::{App, Config};
+    use crate::matrix::{MatrixHandle, RoomCategory, RoomSummary};
+
+    let room = || RoomSummary {
+        id: "!a:x".to_owned(),
+        name: "Room".to_owned(),
+        category: RoomCategory::Room,
+        notifications: 0,
+        preview: None,
+        server_notifications: 0,
+        mention: false,
+        mentions: 0,
+        unread: false,
+        marked_unread: false,
+        avatar: None,
+        alias: None,
+        direct: false,
+        muted: false,
+        encrypted: true,
+        call_participants: 0,
+        lineage: Default::default(),
+    };
+    let dir = crate::notify::tests::TempDir::new("pending-drafts-asked-once");
+    let file = dir.0.join("pending-drafts.json");
+    let written = r#"{"version":1,"owner":"@alice:x","drafts":[{"room_id":"!a:x","thread":null,"text":"from before"}]}"#;
+    std::fs::write(&file, written).unwrap();
+    // (It answers after the quit, or that its time is over.)
+    for (has_drafts, says_so) in [(true, false), (true, true), (false, false)] {
+        let (handle, _commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.drafts_file_was_read("@alice:x", None);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![room()]));
+        app.on_worker_crashed(false);
+        if has_drafts {
+            app.composer.set_text("mine");
+        }
+        let mut io = crate::shell::terminal::PendingDraftsIo::new(file.clone());
+        io.in_flight = true;
+        if says_so {
+            let back = io.back.clone();
+            io.tasks.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let _ = back.send(("@alice:x".to_owned(), None, Vec::new()));
+            });
+        }
+        let begun = tokio::time::Instant::now();
+        io.finish_at_quit(&mut app).await;
+        let waited = match (has_drafts, says_so) {
+            (true, false) => super::PENDING_DRAFTS_IO_TIMEOUT,
+            (true, true) => Duration::from_millis(1500),
+            (false, _) => Duration::from_millis(250),
+        };
+        assert_eq!(begun.elapsed(), waited);
+        assert!(app.take_unsaved_drafts_for_quit().is_none());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+    }
+}
+
 /// The drafts file is being changed as the app is quit, on a slow disk: that ends before
 /// the quit writes the file, or it could go over that. If nothing is under way the quit
 /// does not wait.

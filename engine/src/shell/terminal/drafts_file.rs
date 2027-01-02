@@ -5,8 +5,6 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
-
 use super::programs::reap_shell_join_set;
 use crate::app::{App, PendingDraftsLoad};
 use crate::matrix::MatrixEvent;
@@ -44,28 +42,16 @@ pub(super) fn remove_or_set_aside_pending_drafts_sync(path: &std::path::Path, ow
     }
 }
 
-/// One bounded read of `pending-drafts.json` for `owner`, off the UI loop: `None` when it
-/// did not finish in time (a hung data folder).
-async fn load_pending_drafts_bounded(
-    path: &std::path::Path,
-    owner: String,
-) -> Option<PendingDraftsLoad> {
-    let read_path = path.to_path_buf();
-    let read = tokio::task::spawn_blocking(move || {
-        crate::app::load_pending_drafts_for_user(&read_path, &owner)
-    });
-    let read = rt::timeout(PENDING_DRAFTS_IO_TIMEOUT, read).await;
-    let loaded = read.ok().and_then(Result::ok);
-    if loaded.is_none() {
-        tracing::warn!("timed out or failed reading pending offline drafts");
-    }
-    loaded
+/// One read of `pending-drafts.json` for `owner`, off the UI loop, and as long as that takes.
+async fn load_pending_drafts(path: &std::path::Path, owner: String) -> Option<PendingDraftsLoad> {
+    let path = path.to_path_buf();
+    let read = move || crate::app::load_pending_drafts_for_user(&path, &owner);
+    tokio::task::spawn_blocking(read).await.ok()
 }
 
 /// The files with drafts that an earlier run left beside `pending-drafts.json` for want of room in
-/// it, of which the user is told now. Asked at the start only, and bounded as well: at a quit
-/// nobody could read it.
-async fn left_out_drafts_bounded(
+/// it, of which the user is told now. Asked at the start only: at a quit nobody could read it.
+async fn left_out_drafts(
     path: &std::path::Path,
     owner: String,
     loaded: Option<&PendingDraftsLoad>,
@@ -82,18 +68,42 @@ async fn left_out_drafts_bounded(
         }
     }
     let path = path.to_path_buf();
-    rt::timeout(
-        PENDING_DRAFTS_IO_TIMEOUT,
-        tokio::task::spawn_blocking(move || crate::app::keep_left_out_drafts(&path, &owner)),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or_default()
+    let keep = move || crate::app::keep_left_out_drafts(&path, &owner);
+    tokio::task::spawn_blocking(keep).await.unwrap_or_default()
+}
+
+/// What a start asks of the folder before the app hears of a login: both of the above.
+async fn load_bounded(path: std::path::PathBuf, user_id: String) -> PendingDraftsLoaded {
+    let read = load_pending_drafts(&path, user_id.clone());
+    let others = async |loaded: Option<&_>| left_out_drafts(&path, user_id.clone(), loaded).await;
+    let (loaded, left_out) = within_one_limit(read, others).await;
+    (user_id, loaded, left_out)
+}
+
+/// `first` and then `second`, and what there is of both once the limit is over (a hung data
+/// folder): the login waits for them.
+async fn within_one_limit<T>(
+    first: impl Future<Output = Option<T>>,
+    second: impl AsyncFnOnce(Option<&T>) -> Vec<String>,
+) -> (Option<T>, Vec<String>) {
+    let (mut loaded, mut others) = (None, Vec::new());
+    let both = async {
+        loaded = first.await;
+        others = second(loaded.as_ref()).await;
+    };
+    let in_time = rt::timeout(PENDING_DRAFTS_IO_TIMEOUT, both).await.is_ok();
+    tell_if_late(in_time && loaded.is_some());
+    (loaded, others)
+}
+
+fn tell_if_late(in_time: bool) {
+    if !in_time {
+        tracing::warn!("timed out or failed reading pending offline drafts");
+    }
 }
 
 /// What a read of `pending-drafts.json` sends back: the account it was read for,
-/// what was found, and the files with drafts beside it ([`left_out_drafts_bounded`]).
+/// what was found, and the files with drafts beside it ([`left_out_drafts`]).
 type PendingDraftsLoaded = (String, Option<PendingDraftsLoad>, Vec<String>);
 
 /// The terminal's `pending-drafts.json` work, all of it off the UI loop: the load before the
@@ -149,10 +159,7 @@ impl PendingDraftsIo {
             let read_path = self.path.clone();
             let back = self.back.clone();
             self.tasks.spawn(async move {
-                let loaded = load_pending_drafts_bounded(&read_path, user_id.clone()).await;
-                let left_out =
-                    left_out_drafts_bounded(&read_path, user_id.clone(), loaded.as_ref()).await;
-                let _ = back.send((user_id, loaded, left_out));
+                let _ = back.send(load_bounded(read_path, user_id).await);
             });
         }
         reap_shell_join_set("shell::pending_drafts", &mut self.tasks);
@@ -191,24 +198,37 @@ impl PendingDraftsIo {
         self.change.join_next().await.map(drop)
     }
 
-    /// At quit, before the drafts are written: a load still on its way gets a moment;
-    /// a file the quit would write over unread (that load's too, when it is late) is
-    /// read now, bounded, its drafts kept below this run's, and one that cannot be read
-    /// counts as locked, so the quit write never replaces unread drafts; a read that was
-    /// started gets up to 500 ms to end.
+    /// At quit, before the drafts are written: a load still on its way gets a moment, or all of
+    /// its time if there are drafts to write; a file the quit would write over unread is
+    /// read now, bounded, its drafts kept beside this run's. One that cannot be read counts as
+    /// locked, so the quit write never replaces unread drafts. A folder that has just not
+    /// answered is not asked again. A read that was started gets up to 500 ms to end.
     pub(super) async fn finish_at_quit(mut self, app: &mut App) {
-        if self.in_flight
-            && let Ok(Some(loaded)) =
-                rt::timeout(Duration::from_millis(250), self.loaded.recv()).await
-        {
-            self.on_loaded(app, loaded);
+        let mut answers = true;
+        if self.in_flight {
+            let wait = match app.pending_drafts_to_read_before_quit() {
+                Some(_) => PENDING_DRAFTS_IO_TIMEOUT,
+                None => Duration::from_millis(250),
+            };
+            let loaded = rt::timeout(wait, self.loaded.recv()).await;
+            let loaded = loaded.ok().flatten();
+            answers = matches!(loaded, Some((_, Some(_), _)));
+            if let Some(loaded) = loaded {
+                self.on_loaded(app, loaded);
+            }
         }
         // A change of the file under way ends first, or it could go over what the quit
         // writes: it takes no longer than its own bound. (What else is to be changed is part
         // of the quit's write, or done after it.)
         while self.changed().await.is_some() {}
         if let Some(owner) = app.pending_drafts_to_read_before_quit() {
-            let loaded = load_pending_drafts_bounded(&self.path, owner.clone()).await;
+            let mut loaded = None;
+            if answers {
+                let read = load_pending_drafts(&self.path, owner.clone());
+                let read = rt::timeout(PENDING_DRAFTS_IO_TIMEOUT, read).await;
+                loaded = read.ok().flatten();
+                tell_if_late(loaded.is_some());
+            }
             app.drafts_file_was_read_at_quit(&owner, loaded);
         }
         let _ = rt::timeout(Duration::from_millis(500), async {
