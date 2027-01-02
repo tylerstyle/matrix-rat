@@ -67,11 +67,12 @@ impl ScrollGlide {
         self.last_ms = now_ms;
     }
 
-    /// Stops any active glide immediately.
-    pub fn cancel(&mut self) {
-        self.active = false;
+    /// Stops any active glide immediately. Whether there was one.
+    pub fn cancel(&mut self) -> bool {
+        let was_active = std::mem::take(&mut self.active);
         self.velocity = 0.0;
         self.remainder = 0.0;
+        was_active
     }
 
     /// Advances the glide to `now_ms` and returns any signed whole-line scroll delta

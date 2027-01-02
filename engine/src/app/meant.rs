@@ -9,7 +9,9 @@
 //! (A button that does not count yet is another thing: it was meant. See [`super::clicked`].)
 
 use super::App;
+use super::calls::CALL_CHANGED;
 use super::finger::Touch;
+use super::rows_seen::CHAT_CHANGED;
 use crate::input::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crate::rowguard::JUST_CHANGED;
 use crate::ui::hit::HitId;
@@ -69,5 +71,14 @@ impl App {
             self.show_toast(words);
         }
         self.click_is_refused();
+    }
+
+    /// The click that is handled now counts. So the user is not told to try again any more: who did
+    /// that once more would take back what this click does.
+    pub(super) fn click_is_taken(&mut self) {
+        let is_old = |text: &str| [JUST_CHANGED, CHAT_CHANGED, CALL_CHANGED].contains(&text);
+        if self.toast.as_ref().is_some_and(|(text, _)| is_old(text)) {
+            self.hide_toast();
+        }
     }
 }

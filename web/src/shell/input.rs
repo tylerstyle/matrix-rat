@@ -88,11 +88,16 @@ impl Shell {
         }
     }
 
-    /// Cancels any active inertia glide immediately.
-    pub(crate) fn cancel_glide(&self) {
-        if let Ok(mut glide) = self.glide.try_borrow_mut() {
-            glide.cancel();
-        }
+    /// Cancels any active inertia glide immediately. Whether there was one.
+    pub(crate) fn cancel_glide(&self) -> bool {
+        let glide = self.glide.try_borrow_mut();
+        glide.is_ok_and(|mut glide| glide.cancel())
+    }
+
+    /// Whether what is seen at `cell` has come or moved there only now.
+    pub(crate) fn has_just_moved(&self, cell: (u16, u16)) -> bool {
+        let app = self.app.try_borrow();
+        app.is_ok_and(|app| app.has_just_moved(cell))
     }
 
     /// Updates engine key-bar visibility and `#field` presentation when the primary

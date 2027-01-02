@@ -110,6 +110,7 @@ one.
 
 **Fingers:** two fingers on the chat change the text size. In the picture viewer they zoom, and a swipe sideways goes to the next picture.
 In a window with more fields and buttons than there is room for above the keyboard, a swipe brings the others into sight.
+A quick swipe goes on by itself. The finger that stops it does nothing else: it opens no picture and gives no vote.
 
 **At the bottom** you see only what is going on, such as a sound, an upload or a reminder. The state of the connection is in **Settings →
 Connection**. A message that does not fit there is cut, and a tap shows all of it. Of a failure you still see

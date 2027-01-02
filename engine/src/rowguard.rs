@@ -23,7 +23,7 @@ use crate::time::Instant;
 use crate::verify::GUARD;
 
 /// What the user is told where a key or a click was not taken because of it.
-pub const JUST_CHANGED: &str = "The list just changed: please try again";
+pub const JUST_CHANGED: &str = "The list just changed: try again";
 
 /// The way on where nobody is highlighted.
 pub const CHOOSE_ANOTHER: &str = "↑↓ choose another";

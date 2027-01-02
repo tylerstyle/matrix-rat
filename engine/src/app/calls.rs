@@ -7,7 +7,7 @@ use crate::matrix::MatrixCmd;
 
 /// What the user is told where a click on a button of a call was not taken: by then that is for
 /// another call.
-pub(super) const CALL_CHANGED: &str = "The call just changed: please try again";
+pub(super) const CALL_CHANGED: &str = "The call just changed: try again";
 
 impl App {
     pub(crate) fn can_open_call(&self) -> bool {

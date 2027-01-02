@@ -1,8 +1,8 @@
 //! One finger on the grid ([`TouchGesture`]). As long as it stays where it came down it is a tap
 //! or, held for longer, a long press: the click with the right button, or a key of the key bar that
 //! is held (`bar_hold.rs`). Once it has moved it is a swipe, which scrolls line by line; where it
-//! leaves the screen quickly, the swipe goes on by itself (`glide.rs`). A second finger is not
-//! looked at here (`pinch.rs`).
+//! leaves the screen quickly, the swipe goes on by itself (`glide.rs`). A finger that stops that aims
+//! at nothing ([`TouchGesture::only_stops`]). A second finger is not looked at here (`pinch.rs`).
 //!
 //! [`TouchFor`] says who gets a tap or a long press: a key of the key bar and Send count only if
 //! the finger came down on them, too.
@@ -84,6 +84,9 @@ impl TouchFor {
 enum TouchPhase {
     /// Finger down and still within [`MOVE_TOLERANCE_PX`] of start.
     Pending { generation: u64 },
+    /// The same, and the finger has stopped what ran there by itself: it is for nothing else, unless
+    /// it goes on as a swipe.
+    Stopping,
     /// Long press already fired: ignore further movement and the final lift. (A key of the key
     /// bar has its own rules for both: `crate::bar_hold`.)
     LongPressed { generation: u64 },
@@ -225,6 +228,14 @@ impl TouchGesture {
         Some(generation)
     }
 
+    /// The finger that has just come down stops what was still running there after a swipe. Nobody can
+    /// see in time what comes to lie under it, so it is no tap and no long press.
+    pub fn only_stops(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.phase = TouchPhase::Stopping;
+        }
+    }
+
     /// Called when the 500 ms long-press timer fires for `(pointer, generation)`.
     /// Emits [`TouchEffect::LongPress`] only if that exact touch is still pending.
     pub fn long_press(&mut self, pointer: i32, generation: u64) -> Option<TouchEffect> {
@@ -240,6 +251,7 @@ impl TouchGesture {
                 })
             }
             TouchPhase::Pending { .. }
+            | TouchPhase::Stopping
             | TouchPhase::LongPressed { .. }
             | TouchPhase::Swiping { .. } => None,
         }
@@ -266,7 +278,7 @@ impl TouchGesture {
         }
         let (dy, mut remainder_y) = match active.phase {
             TouchPhase::LongPressed { .. } => return None,
-            TouchPhase::Pending { .. } => {
+            TouchPhase::Pending { .. } | TouchPhase::Stopping => {
                 let dx = x - active.start_x;
                 let dy_start = y - active.start_y;
                 if dx.hypot(dy_start) < MOVE_TOLERANCE_PX {
@@ -337,7 +349,7 @@ impl TouchGesture {
             TouchPhase::Pending { .. } => Some(TouchEffect::Tap {
                 cell: active.start_cell,
             }),
-            TouchPhase::LongPressed { .. } => None,
+            TouchPhase::Stopping | TouchPhase::LongPressed { .. } => None,
             TouchPhase::Swiping { .. } => {
                 active
                     .release_velocity(time_ms)

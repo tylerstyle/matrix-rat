@@ -8,12 +8,13 @@ use std::mem::discriminant;
 
 use super::Row;
 use super::texts::{Parts, Texts};
-use crate::action::Action;
+use crate::action::{Action, Pane};
 use crate::app::App;
 use crate::app::voice::DraftKey;
 use crate::devices::Click as DevicesClick;
 use crate::manage::{Click as ManageClick, SettingSubview};
 use crate::modal::{Modal, Pick};
+use crate::model::Message;
 use crate::people::UserInfoRow;
 use crate::ui::hit::HitId;
 
@@ -23,6 +24,22 @@ pub(super) fn in_message(hit: HitId) -> bool {
         hit,
         HitId::Reaction(..) | HitId::PollAnswer(..) | HitId::Link(..) | HitId::CopyCode(..)
     )
+}
+
+/// Whether this is the chat or something in it.
+pub(super) fn in_chat(hit: HitId) -> bool {
+    hit == HitId::Pane(Pane::Timeline) || hit.message().is_some()
+}
+
+/// Whether a click on this part of a message says something in the user's name at once.
+pub(super) fn is_said_at_once(hit: HitId) -> bool {
+    matches!(hit, HitId::Reaction(..) | HitId::PollAnswer(..))
+}
+
+/// What tells a message from the others: messages have the same reactions, and polls may number their
+/// answers alike. (The event, where there is one: a timeline that is loaded anew has other ids.)
+fn name_of(message: &Message) -> &str {
+    message.event_id().unwrap_or(&message.id)
 }
 
 /// The entries of the lists as they are now.
@@ -195,12 +212,14 @@ impl<'a> Names<'a> {
                 }
             }
             HitId::Reaction(message, at) => {
-                let reactions = &app.messages().get(message)?.reactions;
-                self.name("reactions", &reactions.get(at)?.key)
+                let message = app.messages().get(message)?;
+                let key = &message.reactions.get(at)?.key;
+                self.name("reactions", (name_of(message), key))
             }
             HitId::PollAnswer(message, at) => {
-                let poll = app.messages().get(message)?.poll.as_ref()?;
-                self.name("answers", &poll.answers.get(at)?.id)
+                let message = app.messages().get(message)?;
+                let answer = message.poll.as_ref()?.answers.get(at)?;
+                self.name("answers", (name_of(message), &answer.id))
             }
             HitId::Link(message, at) => {
                 self.in_text(message, |parts| self.name("links", parts.links.get(at)?))

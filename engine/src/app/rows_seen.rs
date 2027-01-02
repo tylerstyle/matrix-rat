@@ -10,11 +10,16 @@
 //! They are told to try again.
 //!
 //! What the user does to a list, by typing or with the wheel, they expect to see: there is no
-//! such moment after it ([`App::acts`]).
+//! such moment after it ([`App::acts`]). Only what still runs after a swipe they stop with a finger that
+//! aims at nothing: the page asks for that ([`App::has_just_moved`]).
 //!
 //! This holds for the rows of every window, for the completions and the waiting files at the
-//! message box, for the buttons of a call, and (without that moment) for the reactions, the answers of
-//! a poll, the links and the blocks of code at a message.
+//! message box, for the buttons of a call, and for the reactions, the answers of a poll, the links and
+//! the blocks of code at a message. In a chat where many write that moment would never end, so there
+//! it is as short as a hand on its way is late ([`JUST_MOVED`]), and only holds for what a click says
+//! at once in the user's name: a reaction or an answer, where anything else stood, be it the words of
+//! the same message, and whatever has come to where one of them stood. That does no harm, but the user
+//! has missed what they aimed at, and would not know.
 //! The lists whose keys act at once have a guard of their own, which holds the keys, too
 //! ([`super::rowguard`]). The messages and the rooms themselves are followed to where they went
 //! ([`super::drawn`]); they can be clicked at once where a window was that has gone.
@@ -23,6 +28,7 @@ mod names;
 mod texts;
 
 use std::hash::RandomState;
+use std::time::Duration;
 
 use names::Names;
 use ratatui::layout::{Position, Rect};
@@ -38,6 +44,12 @@ use crate::verify::GUARD;
 
 /// How many frames are remembered: more than are drawn within that moment.
 const MOST: usize = 64;
+
+/// So long a hand that is on its way cannot react any more to what it sees.
+pub(super) const JUST_MOVED: Duration = Duration::from_millis(250);
+
+/// What the user is told where a part of a message was not taken because of it.
+pub(super) const CHAT_CHANGED: &str = "The chat just changed: try again";
 
 /// Something of a frame that can be clicked.
 struct Row {
@@ -94,9 +106,12 @@ impl Seen {
 
     /// What the user is told where another entry is behind it by now.
     pub(super) fn words_for_a_change(&self) -> &'static str {
-        match self.is_of_a_call() {
-            true => CALL_CHANGED,
-            false => JUST_CHANGED,
+        if self.is_of_a_call() {
+            CALL_CHANGED
+        } else if names::in_chat(self.id) {
+            CHAT_CHANGED
+        } else {
+            JUST_CHANGED
         }
     }
 }
@@ -125,6 +140,17 @@ impl<'a> Top<'a> {
         }
     }
 
+    /// Whether a click that was meant for this must not be taken by `is`, which has come to its
+    /// place.
+    fn is_kept_from(self, is: Self) -> bool {
+        self.row.is_in_list() || (is.row.is_in_list() && self.is_control())
+    }
+
+    /// The same where `is` belongs to the chat.
+    fn is_kept_from_chat(self, is: Self) -> bool {
+        names::is_said_at_once(self.row.id) || names::is_said_at_once(is.row.id)
+    }
+
     /// Whether this is something in a window that a click does something with. Nobody aims at the
     /// ground of a window, or at what is around it.
     fn is_control(self) -> bool {
@@ -141,8 +167,9 @@ struct Frame {
 }
 
 impl Frame {
-    fn may_be_meant(&self) -> bool {
-        self.until.elapsed() < GUARD
+    /// Whether it was on the screen within this time.
+    fn was_there(&self, within: Duration) -> bool {
+        self.until.elapsed() < within
     }
 }
 
@@ -150,7 +177,7 @@ impl Frame {
 #[derive(Default)]
 pub(super) struct RowsSeen {
     rows: Vec<Row>,
-    /// The frames before, the last one at the end. The first of them went by what others did.
+    /// The frames before, the last one at the end, as far as they showed something else.
     before: Vec<Frame>,
     /// The user has done something since the last frame.
     acted: bool,
@@ -178,13 +205,9 @@ impl RowsSeen {
         let (acted, by_others) = (self.acted, self.by_others);
         (self.acted, self.by_others) = (false, false);
         let by_user = acted && !by_others;
-        self.before.retain(Frame::may_be_meant);
+        self.before.retain(|frame| frame.was_there(GUARD));
         let is_as_before = |(was, is): (&Row, &Row)| was.at == is.at && was.is_same(is);
         if last.len() == self.rows.len() && last.iter().zip(&self.rows).all(is_as_before) {
-            return;
-        }
-        let mut both = last.iter().chain(&self.rows);
-        if self.before.is_empty() && (by_user || !both.any(Row::is_in_list)) {
             return;
         }
         self.before.push(Frame {
@@ -196,11 +219,25 @@ impl RowsSeen {
         self.before.drain(..too_many);
     }
 
+    /// Whether something else was at this place a moment ago, or the same thing stood elsewhere. (A
+    /// picture or a long message has many rows, and may lie there still.)
+    fn has_just_moved(&self, place: Position) -> bool {
+        let stands = |rows: &[Row]| {
+            let what = Top::at(rows, place)?.row.what();
+            let all = rows.iter().filter(|row| row.what() == what);
+            let whole = all.map(|row| row.at).reduce(Rect::union)?;
+            Some((what, whole))
+        };
+        let is = stands(&self.rows);
+        let mut before = self.before.iter().rev();
+        before.any(|frame| frame.was_there(JUST_MOVED) && stands(&frame.rows) != is)
+    }
+
     /// Whether a click on what was drawn at `at` as `id` is for the entry `now`, which that is
     /// by now.
     fn is_meant(&self, click: Position, (at, id): (Rect, HitId), now: Option<u64>) -> bool {
         // (A message, and with it what is part of it, has another number once it was followed.)
-        let same = |row: &Row| row.at == at && (row.id == id || names::in_message(id));
+        let same = |row: &Row| row.at == at && row.id.on_message(0) == id.on_message(0);
         let Some(number) = self.rows.iter().rposition(same) else {
             return true;
         };
@@ -208,16 +245,22 @@ impl RowsSeen {
         if now != is.row.seen {
             return false;
         }
-        if names::in_message(id) || (now.is_none() && !is.in_window) {
+        let in_chat = names::in_chat(id);
+        if !in_chat && now.is_none() && !is.in_window {
             return true;
         }
+        let moment = if in_chat { JUST_MOVED } else { GUARD };
+        let is_kept = |was: Top<'_>| match in_chat {
+            true => was.is_kept_from_chat(is),
+            false => was.is_kept_from(is),
+        };
         // Back from frame to frame: what was on top here?
         let mut later = Some(is);
         for frame in self
             .before
             .iter()
             .rev()
-            .filter(|frame| frame.may_be_meant())
+            .filter(|frame| frame.was_there(moment))
         {
             let was = Top::at(&frame.rows, click);
             let has_changed = match (was, later) {
@@ -231,7 +274,7 @@ impl RowsSeen {
             }
             if let Some(was) = was
                 && !was.row.is_same(is.row)
-                && (was.row.is_in_list() || (is.row.is_in_list() && was.is_control()))
+                && is_kept(was)
             {
                 return false;
             }
@@ -299,6 +342,11 @@ impl App {
         let seen = &self.rows_seen;
         let now = Names::new(self, &seen.hashes, Texts::default()).of(hit.1);
         seen.is_meant(Position::new(column, row), hit, now)
+    }
+
+    /// Whether what the user sees at this place has come or moved there only now, whoever did that.
+    pub fn has_just_moved(&self, (column, row): (u16, u16)) -> bool {
+        self.rows_seen.has_just_moved(Position::new(column, row))
     }
 
     /// The click that is handled now is not taken: it changes nothing, and what others change

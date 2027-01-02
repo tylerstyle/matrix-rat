@@ -7,6 +7,7 @@ import { demoUrl, fits, GRID, Page, sizeNote } from "./driver/page.mjs";
 import { heldByFinger, heldByMouse, heldUnderAPicture } from "./held-bar-keys.mjs";
 import { keyboardAfterTaps } from "./keyboard-stays.mjs";
 import { swipeInALowWindow } from "./low-window.mjs";
+import { aFingerThatStops } from "./stopping-finger.mjs";
 import { nearTheTextField } from "./near-touches.mjs";
 
 // --- Touch: tap selects, long press opens context menu, swipe scrolls, page fixed ----
@@ -241,6 +242,7 @@ export async function touch() {
     `line ${stood} -> ${stands}, opened=${openedHeld}`);
   await onABorder();
   await nearTheTextField();
+  await aFingerThatStops();
   await keyboardAfterTaps();
 }
 

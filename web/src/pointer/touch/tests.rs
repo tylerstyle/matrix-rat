@@ -13,7 +13,12 @@ fn send_and_the_bars_keys_are_pressed_only_by_a_finger_that_came_down_on_them() 
     let enter = Some(BarKey::Enter);
     let room = Touched::Room("!room:example.org".into());
     let in_bar = Touched::BarRoom("!room:example.org".into());
-    for touched in [room, in_bar, Touched::Chat, Touched::Else(None)] {
+    for touched in [
+        room,
+        in_bar,
+        Touched::Chat { is_seen: true },
+        Touched::Else(None),
+    ] {
         let ends = |key, send| TouchFor::new(Some(&touched), key, send);
         assert_eq!(ends(enter, false), TouchFor::Nothing, "{touched:?}");
         assert_eq!(ends(None, true), TouchFor::Nothing, "{touched:?}");
@@ -110,6 +115,31 @@ fn touch_long_press_fires_once_and_suppresses_tap_and_swipe() {
     assert_eq!(touch.move_to(7, 90.0, 200.0, 520.0, &GRID), None);
     assert_eq!(touch.up(7, 540.0), None);
     assert!(!touch.is_active());
+}
+
+/// Whoever stops what runs there aims at nothing that lies there. They may hold it, or move it on.
+#[test]
+fn a_finger_that_only_stops_is_no_tap_and_no_long_press_and_may_swipe() {
+    let mut touch = TouchGesture::default();
+    let token = touch.down(1, 50.0, 60.0, 0.0, &GRID).unwrap();
+    touch.only_stops();
+    assert_eq!(touch.move_to(1, 51.0, 61.0, 10.0, &GRID), None);
+    assert_eq!(touch.up(1, 40.0), None);
+    assert!(!touch.is_active());
+
+    let held = touch.down(1, 50.0, 60.0, 100.0, &GRID).unwrap();
+    assert_ne!(held, token);
+    touch.only_stops();
+    assert_eq!(touch.long_press(1, held), None);
+    assert_eq!(touch.long_pressed(), None);
+    let cell = GRID.cell_at(50.0, 60.0).unwrap();
+    let moved = touch.move_to(1, 50.0, 60.0 + 2.0 * GRID.cell_height, 700.0, &GRID);
+    assert_eq!(moved, Some(TouchEffect::Swipe { lines: -2, cell }));
+    assert_eq!(touch.up(1, 1500.0), None);
+
+    // The next one is a tap again.
+    touch.down(1, 50.0, 60.0, 1600.0, &GRID).unwrap();
+    assert_eq!(touch.up(1, 1650.0), Some(TouchEffect::Tap { cell }));
 }
 
 #[test]

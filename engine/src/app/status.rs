@@ -310,6 +310,14 @@ impl App {
         }
     }
 
+    /// Takes the notice away that is there.
+    pub(super) fn hide_toast(&mut self) {
+        self.toast = None;
+        self.toast_truncated = false;
+        self.toast_room = None;
+        self.dirty = true;
+    }
+
     pub(crate) fn show_toast(&mut self, text: impl Into<String>) {
         // Toasts often quote what a server or another person said.
         let text = crate::text::sanitize_line(&text.into());

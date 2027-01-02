@@ -4,12 +4,16 @@ use matrix_sdk::ruma::events::room::MediaSource;
 use ratatui::layout::Rect;
 
 use super::*;
+use crate::app::calls::CALL_CHANGED;
+use crate::app::meant::Refused;
+use crate::app::rows_seen::{CHAT_CHANGED, JUST_MOVED};
 use crate::images::ImageStore;
 use crate::images::testing::{kitty, remote_image};
 use crate::model::{
     Attachment, ItemRef, MediaKind, MsgKind, PollAnswer, PollInfo, Reaction, SendState,
     ThreadSummary,
 };
+use crate::time::given::GivenClock;
 use crate::ui::hit::Button;
 
 /// A click at this place.
@@ -282,9 +286,11 @@ fn of_a_touch(
     news: bool,
     knows: bool,
 ) -> Came {
+    let clock = GivenClock::start();
     let mut messages = vec![said("before1", "one"), said("before2", "two")];
     messages.extend(["1", "2"].map(kind));
     let mut seat = Seat::in_chat(messages.clone());
+    clock.pass(JUST_MOVED);
     let mut finger = seat.down(part(seat.position("1")));
     if news {
         messages.push(kind("3"));
@@ -295,6 +301,8 @@ fn of_a_touch(
     }
     if !knows {
         finger.touched = None;
+        // (What has only just come there is not clicked in every case.)
+        clock.pass(JUST_MOVED);
     }
     seat.app.timeline.selected = None;
     seat.came();
@@ -508,8 +516,10 @@ fn a_part_of_a_message_is_known_by_what_it_is() {
             &[],
         ),
     ];
+    let clock = GivenClock::start();
     for (what, on, before, after, want) in cases {
         let mut seat = Seat::in_chat(vec![before.clone()]);
+        clock.pass(JUST_MOVED);
         let finger = seat.down(on);
         seat.messages(vec![after.clone()]);
         seat.draw();
@@ -529,6 +539,382 @@ fn a_part_of_a_message_is_known_by_what_it_is() {
         seat.click(&finger, MouseButton::Right);
         assert_eq!(seat.menu_of(), Some("1"), "{what}");
     }
+}
+
+/// A line more of the one who wrote the message before.
+fn more(of: &str, id: &str) -> Message {
+    Message {
+        sender: format!("ann{of}"),
+        sender_id: Some(format!("@ann{of}:example.org")),
+        ..said(id, "more")
+    }
+}
+
+/// A name for it, the chat, what comes into it, what stood at a place and what does then, and what a tap
+/// on that would do.
+type Moved = (
+    &'static str,
+    Vec<Message>,
+    Message,
+    (HitId, HitId),
+    &'static str,
+);
+
+/// `news` has just come into a chat with these messages and has moved `is` to where `was` stood until
+/// then: the chat, and that place.
+fn just_moved(
+    clock: &GivenClock,
+    messages: &[Message],
+    news: &Message,
+    (was, is): (HitId, HitId),
+) -> (Seat, (u16, u16)) {
+    let after = [messages, std::slice::from_ref(news)].concat();
+    let at = Seat::in_chat(after.clone()).down(is).at;
+    let mut seat = Seat::in_chat(messages.to_vec());
+    // (The chat itself has come to this place only now.)
+    clock.pass(JUST_MOVED);
+    assert_eq!(seat.app.hits.at(at.0, at.1), Some(was));
+    seat.messages(after);
+    seat.draw();
+    assert_eq!(seat.app.hits.at(at.0, at.1), Some(is));
+    seat.came();
+    (seat, at)
+}
+
+/// The chat moves as the hand is on its way, and an answer or a reaction comes to where it goes: one of
+/// another message, the neighbour in the same poll, or the one under the words that were aimed at. Nobody
+/// sees that in time. So it is not taken, whether a finger or a mouse does it, and the user is told. A
+/// moment later it is.
+#[test]
+fn a_tap_gives_no_vote_to_what_has_just_come_to_its_place() {
+    let clock = GivenClock::start();
+    let polls = |ids: &[&str]| -> Vec<Message> {
+        let all = ids.iter().map(|id| poll(id, &["yes", "no"]));
+        all.collect()
+    };
+    let reacted = |ids: &[&str]| -> Vec<Message> {
+        let all = ids.iter().map(|id| Message {
+            reactions: vec![reaction("👍")],
+            ..said(id, "words")
+        });
+        all.collect()
+    };
+    let answer = HitId::PollAnswer;
+    let cases: [Moved; 5] = [
+        (
+            "the answer of another poll",
+            polls(&["1", "2"]),
+            poll("3", &["yes", "no"]),
+            (answer(0, 1), answer(1, 1)),
+            "voted in $ev2 for [\"no-2\"]",
+        ),
+        (
+            "the next answer",
+            polls(&["1"]),
+            more("1", "2"),
+            (answer(0, 0), answer(0, 1)),
+            "voted in $ev1 for [\"no-1\"]",
+        ),
+        (
+            "the first answer, where the question was",
+            polls(&["1"]),
+            more("1", "2"),
+            (HitId::Message(0), answer(0, 0)),
+            "voted in $ev1 for [\"yes-1\"]",
+        ),
+        (
+            "the same reaction of another message",
+            reacted(&["1", "2"]),
+            reacted(&["3"]).remove(0),
+            (HitId::Reaction(0, 0), HitId::Reaction(1, 0)),
+            "reacted to $ev2 with 👍",
+        ),
+        (
+            "the reaction, where the words were",
+            reacted(&["1"]),
+            more("1", "2"),
+            (HitId::Message(0), HitId::Reaction(0, 0)),
+            "reacted to $ev1 with 👍",
+        ),
+    ];
+    for (what, messages, news, places, done) in cases {
+        for by_finger in [true, false] {
+            let touch = |seat: &Seat, at| {
+                let mut finger = seat.down_at(at);
+                finger.touched = finger.touched.filter(|_| by_finger);
+                finger
+            };
+            let (mut seat, at) = just_moved(&clock, &messages, &news, places);
+            let finger = touch(&seat, at);
+            assert!(!seat.app.is_tap_meant(at, finger.touched.as_ref()));
+            seat.tap(&finger);
+            assert_eq!(seat.came(), Came::new(), "{what}");
+            assert_eq!(seat.toast(), Some(CHAT_CHANGED), "{what}");
+
+            clock.pass(JUST_MOVED);
+            let finger = touch(&seat, at);
+            assert!(seat.app.is_tap_meant(at, finger.touched.as_ref()));
+            seat.tap(&finger);
+            assert_eq!(seat.came().last().map(String::as_str), Some(done), "{what}");
+            // Who did now what that says would take it back.
+            assert_eq!(seat.toast(), None, "{what}");
+        }
+    }
+}
+
+/// An answer of a poll has just slid away from this place, and what `is_next` tells from the others stands
+/// there: of a message of somebody else with these words, or between the two.
+fn answer_has_gone(clock: &GivenClock, body: &str, is_next: IsNext) -> Gone {
+    let messages = vec![poll("1", &["yes", "no"]), said("2", body)];
+    // So many lines come that it is at a place where an answer was.
+    let gone = (1..8).find_map(|lines| {
+        let mut seat = Seat::in_chat(messages.clone());
+        clock.pass(JUST_MOVED);
+        let before = seat.app.hits.entries().to_vec();
+        let mut messages = messages.clone();
+        messages.push(Message {
+            body: vec!["news"; lines].join("\n"),
+            ..more("2", "3")
+        });
+        seat.messages(messages.clone());
+        seat.draw();
+        let answers = before
+            .iter()
+            .filter(|(_, hit)| matches!(hit, HitId::PollAnswer(..)));
+        let mut places = answers.flat_map(|(at, _)| at.positions());
+        let at = places.find(|at| seat.app.hits.at(at.x, at.y).is_some_and(is_next))?;
+        seat.came();
+        Some(Gone {
+            seat,
+            at: (at.x, at.y),
+            messages,
+        })
+    });
+    gone.expect("it comes to where an answer stood")
+}
+
+/// Tells it from the others.
+type IsNext = fn(HitId) -> bool;
+
+struct Gone {
+    seat: Seat,
+    at: (u16, u16),
+    /// What is in the chat by now.
+    messages: Vec<Message>,
+}
+
+/// What can come to where an answer stood, and the words of the message below the poll.
+const IN_ITS_PLACE: [(&str, IsNext); 3] = [
+    ("words", |hit| matches!(hit, HitId::Message(_))),
+    ("https://example.org", |hit| matches!(hit, HitId::Link(..))),
+    ("the line between", |hit| hit == ON_THE_CHAT),
+];
+
+/// The answer that the user aims at slides away as the hand is on its way, and plain words, a link or the
+/// empty line between two messages come there. The tap is for none of them, and the user is told, for
+/// they have missed the answer. So it is, too, where older messages have come that are not drawn yet. A
+/// moment later a tap there is for what it is on.
+#[test]
+fn a_tap_where_an_answer_has_just_gone_is_told() {
+    let clock = GivenClock::start();
+    for (body, is_next) in IN_ITS_PLACE {
+        for (by_finger, older_came) in [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let what = format!("{body}, by a finger: {by_finger}, older ones: {older_came}");
+            let Gone {
+                mut seat,
+                at,
+                messages,
+            } = answer_has_gone(&clock, body, is_next);
+            if older_came {
+                seat.messages([vec![said("0", "older")], messages].concat());
+            }
+            let touch = |seat: &Seat| {
+                let mut finger = seat.down_at(at);
+                finger.touched = finger.touched.filter(|_| by_finger);
+                finger
+            };
+            let finger = touch(&seat);
+            assert!(
+                !seat.app.is_tap_meant(at, finger.touched.as_ref()),
+                "{what}"
+            );
+            seat.tap(&finger);
+            assert_eq!(seat.came(), Came::new(), "{what}");
+            assert_eq!(seat.toast(), Some(CHAT_CHANGED), "{what}");
+
+            clock.pass(JUST_MOVED);
+            let finger = touch(&seat);
+            assert!(seat.app.is_tap_meant(at, finger.touched.as_ref()), "{what}");
+            seat.tap(&finger);
+            assert_ne!(seat.toast(), Some(CHAT_CHANGED), "{what}");
+        }
+    }
+}
+
+/// Only a tap can have been for the answer: there is no menu on one.
+#[test]
+fn a_long_press_where_an_answer_has_just_gone_is_told_nothing() {
+    let clock = GivenClock::start();
+    for (body, is_next) in IN_ITS_PLACE {
+        let Gone { mut seat, at, .. } = answer_has_gone(&clock, body, is_next);
+        seat.click(&seat.down_at(at), MouseButton::Right);
+        assert_eq!(seat.toast(), None, "{body}");
+    }
+}
+
+/// On an upright phone each of these notices is there whole: one that is cut stays longer, and it ends
+/// with what to do.
+#[test]
+fn the_notice_of_a_change_fits_on_a_phone() {
+    for words in [CHAT_CHANGED, CALL_CHANGED, JUST_CHANGED] {
+        assert!(crate::text::width(words) <= 36, "{words}");
+    }
+}
+
+/// On a screen where it is cut all the same, a click on it opens the whole of it, as with every other.
+#[test]
+fn the_notice_of_a_change_that_is_cut_can_be_opened() {
+    let mut seat = Seat::in_chat(vec![said("1", "words")]);
+    seat.terminal = Terminal::new(TestBackend::new(28, 40)).unwrap();
+    // (A phone has one row for it.)
+    seat.app.set_platform(crate::platform::Platform::Browser);
+    seat.app.set_key_bar(true);
+    seat.app.show_toast(CHAT_CHANGED);
+    seat.draw();
+    seat.tap(&seat.down(HitId::ToastDetails));
+    assert!(matches!(seat.app.modal, Some(Modal::Toast(_))));
+}
+
+/// A link says nothing in the user's name, and opens at once.
+#[test]
+fn a_link_that_has_just_come_to_its_place_opens() {
+    let clock = GivenClock::start();
+    let linked = |id: &str| said(id, &format!("https://example.org/{id}"));
+    let (mut seat, at) = just_moved(
+        &clock,
+        &["1", "2"].map(linked),
+        &linked("3"),
+        (HitId::Link(0, 0), HitId::Link(1, 0)),
+    );
+    seat.tap(&seat.down_at(at));
+    assert_eq!(seat.came(), ["selected 2", "went to https://example.org/2"]);
+}
+
+/// Where nobody can say which part of a message was meant, only a tap on it is told so. The menu of a
+/// long press is the message's. And if that has gone meanwhile, or the chat, nothing happens, as with
+/// every other message.
+#[test]
+fn a_touch_on_what_has_just_come_there_is_told_only_as_a_tap_on_its_message() {
+    let clock = GivenClock::start();
+    let reacted = Message {
+        reactions: vec![reaction("👍")],
+        ..said("1", "words")
+    };
+    let news = more("1", "2");
+    let places = (HitId::Message(0), HitId::Reaction(0, 0));
+    let begin = || just_moved(&clock, std::slice::from_ref(&reacted), &news, places);
+
+    let (mut seat, at) = begin();
+    seat.click(&seat.down_at(at), MouseButton::Right);
+    assert_eq!(seat.menu_of(), Some("1"));
+    assert_eq!(seat.toast(), None);
+
+    for button in [MouseButton::Left, MouseButton::Right] {
+        let (mut seat, at) = begin();
+        let finger = seat.down_at(at);
+        seat.messages(vec![news.clone()]);
+        seat.draw();
+        seat.click(&finger, button);
+        assert_eq!((seat.came(), seat.toast()), (Came::new(), None));
+
+        let (mut seat, at) = begin();
+        let finger = seat.down_at(at);
+        seat.app.perform(Action::CloseChat);
+        seat.draw();
+        seat.came();
+        seat.click(&finger, button);
+        assert_eq!((seat.menu_of(), seat.toast()), (None, None));
+        assert!(seat.commands.try_recv().is_err());
+    }
+}
+
+/// Who has moved the chat themselves knows what comes there, and is not made to wait.
+#[test]
+fn a_tap_gives_a_vote_at_once_where_the_user_has_scrolled() {
+    let _clock = GivenClock::start();
+    let ids: Vec<String> = (1..=20).map(|id| id.to_string()).collect();
+    let messages = ids.iter().map(|id| poll(id, &["a", "b", "c", "d"]));
+    let mut seat = Seat::in_chat(messages.collect());
+    let all = seat.app.hits.entries().to_vec();
+    let answers = all
+        .iter()
+        .filter(|(_, hit)| matches!(hit, HitId::PollAnswer(..)));
+    let places: Vec<_> = answers.map(|(at, hit)| ((at.x, at.y), *hit)).collect();
+    seat.app.on_event(InputEvent::Scroll {
+        column: 5,
+        row: 10,
+        lines: -1,
+    });
+    seat.draw();
+    let other = places.into_iter().find_map(|((column, row), was)| {
+        let now = seat.app.hits.at(column, row)?;
+        let is_another = now != was && matches!(now, HitId::PollAnswer(..));
+        is_another.then_some((column, row))
+    });
+    let at = other.expect("an answer stands where another one was");
+    seat.came();
+    seat.tap(&seat.down_at(at));
+    let came = seat.came();
+    assert!(came.iter().any(|it| it.starts_with("voted")), "{came:?}");
+}
+
+/// A swipe still runs, line by line, and a finger stops it. What is under it has just moved, also where
+/// the same picture lies there still. What stands beside the chat has not, and counts as ever. Nor has
+/// anything where the end was reached, or a moment after the last line.
+#[test]
+fn what_a_swipe_has_just_moved_is_told_from_what_stands_still() {
+    let clock = GivenClock::start();
+    let pictured = |id: &str| Message {
+        image: Some(remote_image(
+            &format!("mxc://example.org/{id}"),
+            Some((40, 40)),
+        )),
+        ..said(id, "cat.png")
+    };
+    let mut messages: Vec<Message> = (1..=60).map(|id| pictured(&id.to_string())).collect();
+    messages.push(poll("61", &["yes", "no"]));
+    let mut seat = Seat::in_chat(messages);
+    clock.pass(JUST_MOVED);
+    let chat = seat.app.hits.rect_of(ON_THE_CHAT).expect("it is drawn");
+    let middle = (chat.x + 3, chat.y + chat.height / 2);
+    let button = seat.down(HitId::Do(Action::CloseChat)).at;
+    let run = |seat: &mut Seat, lines| {
+        seat.app.on_event(InputEvent::Scroll {
+            column: middle.0,
+            row: middle.1,
+            lines,
+        });
+        seat.draw();
+    };
+    assert!(!seat.app.has_just_moved(middle));
+    let mut same_picture = false;
+    for _ in 0..chat.height {
+        let was = seat.app.hits.at(middle.0, middle.1);
+        run(&mut seat, -1);
+        let is = seat.app.hits.at(middle.0, middle.1);
+        same_picture |= is == was && matches!(is, Some(HitId::Image(_)));
+        assert!(seat.app.has_just_moved(middle), "{was:?}, then {is:?}");
+        assert!(!seat.app.has_just_moved(button));
+        clock.pass(JUST_MOVED);
+        assert!(!seat.app.has_just_moved(middle));
+    }
+    assert!(same_picture);
+
+    run(&mut seat, 500);
+    clock.pass(JUST_MOVED);
+    run(&mut seat, 1);
+    assert!(!seat.app.has_just_moved(middle), "it was at its end");
 }
 
 /// A reaction came while nothing was drawn yet, or the message was changed and has another link or
@@ -581,7 +967,7 @@ fn a_part_of_a_message_that_has_moved_unseen_gives_its_touch_to_no_other_one() {
         let touched = None;
         seat.tap(&Finger { at, touched });
         assert_eq!(seat.came(), Came::new(), "{part:?}");
-        assert_eq!(seat.toast(), Some(JUST_CHANGED), "{part:?}");
+        assert_eq!(seat.toast(), Some(CHAT_CHANGED), "{part:?}");
     }
 }
 
@@ -750,14 +1136,14 @@ fn a_finger_on_the_speed_of_a_sound_is_for_that_sound() {
     let Some(Touched::Message(touched)) = finger.on() else {
         panic!("it is a part of a message");
     };
-    for (sounds, want) in [("1", Some(HitId::AudioSpeed)), ("2", None)] {
+    for (sounds, want) in [("1", Ok(HitId::AudioSpeed)), ("2", Err(Refused::NotMeant))] {
         let seat = with_speed(&["1", "2", "3"], sounds);
         let at = seat.down(ON_THE_CHAT).at;
         let tap = click(at, MouseButton::Left);
         assert_eq!(seat.app.find_touched(&tap, touched), want);
         let long = click(at, MouseButton::Right);
         let menu = want.unwrap_or(HitId::Message(seat.position("1")));
-        assert_eq!(seat.app.find_touched(&long, touched), Some(menu));
+        assert_eq!(seat.app.find_touched(&long, touched), Ok(menu));
     }
 }
 

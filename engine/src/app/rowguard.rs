@@ -486,7 +486,7 @@ mod tests {
             seat.press(KeyCode::Down);
             seat.press(KeyCode::Enter);
             assert!(seat.let_in().is_empty(), "drawn: {drawn}");
-            assert_eq!(seat.toast(), "The list just changed: please try again");
+            assert_eq!(seat.toast(), JUST_CHANGED);
             seat.look();
             seat.clock.pass(GUARD);
             seat.press(KeyCode::Enter);
@@ -517,7 +517,7 @@ mod tests {
             let accept = seat.spot(" accept ");
             seat.click(accept);
             assert!(seat.let_in().is_empty(), "{size:?}");
-            assert_eq!(seat.toast(), "The list just changed: please try again");
+            assert_eq!(seat.toast(), JUST_CHANGED);
             seat.clock.pass(GUARD);
             let accept = seat.spot(" accept ");
             seat.click(accept);
@@ -906,7 +906,7 @@ mod tests {
         seat.press(KeyCode::Up);
         seat.press(KeyCode::Enter);
         assert_eq!(seat.app.window_asks(), None, "{}", seat.toast());
-        assert_eq!(seat.toast(), "The list just changed: please try again");
+        assert_eq!(seat.toast(), JUST_CHANGED);
         seat.look();
         seat.clock.pass(GUARD);
         seat.press(KeyCode::Enter);
@@ -1348,7 +1348,7 @@ mod tests {
             seat.look();
             seat.click(at);
             assert!(seat.published().is_empty(), "{size:?}");
-            assert_eq!(seat.toast(), "The list just changed: please try again");
+            assert_eq!(seat.toast(), JUST_CHANGED);
             seat.clock.pass(GUARD);
             seat.click(at);
             let alts = vec!["#ants:example.org".to_owned()];

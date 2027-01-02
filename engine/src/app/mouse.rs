@@ -204,6 +204,12 @@ impl App {
             Ok(hit) => hit,
             Err(why) => return self.refuse_click(why),
         };
+        // (A click on a notice that is cut opens the whole of it.)
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && hit != Some(HitId::ToastDetails)
+        {
+            self.click_is_taken();
+        }
         if self.menu_mouse(&mouse, hit) {
             return;
         }

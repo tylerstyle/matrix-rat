@@ -441,7 +441,7 @@ fn what_a_finger_touched_is_not_printed() {
     let touched = [
         Touched::Room("!secret:example.org".into()),
         Touched::BarRoom("!secret:example.org".into()),
-        Touched::Chat,
+        Touched::Chat { is_seen: true },
         Touched::Key,
         Touched::Send,
         Seat::new(&ROOMS).app.touched_at(0, 0).on,

@@ -374,7 +374,7 @@ impl HitId {
     }
 
     /// The position of the message this is a part of, if it is one.
-    fn message(mut self) -> Option<usize> {
+    pub(crate) fn message(mut self) -> Option<usize> {
         self.message_mut().copied()
     }
 
