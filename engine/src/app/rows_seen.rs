@@ -237,7 +237,7 @@ impl RowsSeen {
     /// by now.
     fn is_meant(&self, click: Position, (at, id): (Rect, HitId), now: Option<u64>) -> bool {
         // (A message, and with it what is part of it, has another number once it was followed.)
-        let same = |row: &Row| row.at == at && (row.id == id || names::in_message(id));
+        let same = |row: &Row| row.at == at && row.id.on_message(0) == id.on_message(0);
         let Some(number) = self.rows.iter().rposition(same) else {
             return true;
         };

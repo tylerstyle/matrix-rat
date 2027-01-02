@@ -27,9 +27,9 @@ use std::fmt;
 use super::App;
 use super::calls::CALL_CHANGED;
 use super::meant::Refused;
-use super::rows_seen::Seen;
+use super::rows_seen::{CHAT_CHANGED, Seen};
 use crate::action::{Action, Pane};
-use crate::input::{InputEvent, MouseEvent};
+use crate::input::{InputEvent, MouseButton, MouseEvent, MouseEventKind};
 use crate::ui::hit::HitId;
 use message::TouchedMessage;
 
@@ -52,7 +52,10 @@ pub enum Touched {
     /// A message of the open chat, or something that hangs on it.
     Message(TouchedMessage),
     /// The chat beside its messages: the free space, or a line between two of them.
-    Chat,
+    Chat {
+        /// `false`: something else stood there until a moment ago, and may be what was meant.
+        is_seen: bool,
+    },
     /// A key of the key bar.
     Key,
     /// Send beside the message box.
@@ -67,13 +70,13 @@ impl Touched {
     pub fn is_followed(&self) -> bool {
         matches!(
             self,
-            Self::Room(_) | Self::BarRoom(_) | Self::Message(_) | Self::Chat
+            Self::Room(_) | Self::BarRoom(_) | Self::Message(_) | Self::Chat { .. }
         )
     }
 
     /// Whether it is a message or the chat, and not for what is seen at its place by now.
     pub(super) fn is_followed_in_chat(&self) -> bool {
-        matches!(self, Self::Message(_) | Self::Chat)
+        matches!(self, Self::Message(_) | Self::Chat { .. })
     }
 }
 
@@ -84,7 +87,7 @@ impl fmt::Debug for Touched {
             Self::Room(_) => "Room",
             Self::BarRoom(_) => "BarRoom",
             Self::Message(_) => "Message",
-            Self::Chat => "Chat",
+            Self::Chat { .. } => "Chat",
             Self::Key => "Key",
             Self::Send => "Send",
             Self::Else(_) => "Else",
@@ -118,7 +121,8 @@ impl App {
         } else if hit == Some(HitId::ComposerSend) {
             Some(Touched::Send)
         } else if hit == Some(HitId::Pane(Pane::Timeline)) {
-            Some(Touched::Chat)
+            let is_seen = self.is_what_is_seen(column, row);
+            Some(Touched::Chat { is_seen })
         } else {
             self.touched_message(column, row).map(Touched::Message)
         };
@@ -136,10 +140,11 @@ impl App {
     /// What `mouse` is for, which began as `touch`, with `hit` at its place now. A finger that came down
     /// on a room means that one, as long as the room list or the rooms bar is still what lies there: not
     /// if a window has come over it or a chat has taken its place, nor if the room is gone. So it is with
-    /// a message and its chat. One that came down beside the messages means the chat, and no message. One
-    /// that came down on Send or on a key of the bar means nothing else. And one that came down elsewhere
-    /// means what it came down on, if that is still what is seen there. None of them means anything
-    /// where another window is open than as it came down.
+    /// a message and its chat. One that came down beside the messages means the chat, and no message: a tap
+    /// is told if it may have been for an answer or a reaction that had just gone from there. One that came
+    /// down on Send or on a key of the bar means nothing else. And one that came down elsewhere means what
+    /// it came down on, if that is still what is seen there. None of them means anything where another
+    /// window is open than as it came down.
     pub(super) fn find_meant(
         &self,
         mouse: &MouseEvent,
@@ -163,9 +168,13 @@ impl App {
                 at(id).filter(|_| is_bar).map(HitId::BarRoom)
             }
             Touched::Message(touched) => return self.find_touched(mouse, touched).map(Some),
-            Touched::Chat => {
-                let chat = HitId::Pane(Pane::Timeline);
-                self.is_chat_at(mouse).then_some(chat)
+            Touched::Chat { is_seen } => {
+                let is_tap = mouse.kind == MouseEventKind::Down(MouseButton::Left);
+                let is_there = self.is_chat_at(mouse);
+                if is_there && is_tap && !is_seen {
+                    return Err(Refused::Told(CHAT_CHANGED));
+                }
+                is_there.then_some(HitId::Pane(Pane::Timeline))
             }
             // (Those the page presses itself, if they are still there.)
             Touched::Key | Touched::Send => None,
