@@ -151,14 +151,17 @@ impl App {
             self.offline_drafts.unmerged_file = Some((owner, drafts));
         }
         self.snapshot_open_draft_for_quit();
-        let quit_owner = self.offline_drafts.quit_owner(self.user_id.as_deref());
-        let owner = quit_owner.or_else(|| self.offline_drafts.due_at_quit().cloned())?;
-        let held = self
-            .offline_drafts
-            .unmerged_file
-            .as_ref()
-            .is_some_and(|(file_owner, _)| *file_owner == owner);
-        (!held && !self.offline_drafts.is_file_applied_for(&owner)).then_some(owner)
+        if self.texts_out() {
+            // (Once the send queue has such a message, its text goes from the store.)
+            let owner = self.user_id.as_deref();
+            self.offline_drafts.stores_without_file(owner);
+        }
+        let file = &self.offline_drafts;
+        let quit_owner = file.quit_owner(self.user_id.as_deref());
+        let owner = quit_owner.or_else(|| file.due_at_quit().cloned())?;
+        let held = file.unmerged_file.as_ref();
+        let held = held.is_some_and(|(file_owner, _)| *file_owner == owner);
+        (!held && !file.is_file_applied_for(&owner)).then_some(owner)
     }
 
     /// `pending-drafts.json` was read for `owner` before the app closes

@@ -268,7 +268,7 @@ impl Run {
         self.work();
     }
 
-    fn key(&mut self, code: KeyCode) {
+    pub(super) fn key(&mut self, code: KeyCode) {
         self.app
             .on_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
     }

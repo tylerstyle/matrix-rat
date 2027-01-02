@@ -1,6 +1,7 @@
 use super::super::PendingDraftsLoad;
 use super::super::late::{ME, OLD, Run, Store};
 use crate::action::{Action, Pane};
+use crate::input::KeyCode;
 use crate::matrix::MatrixEvent;
 
 const BOB: &str = "@bob:x";
@@ -260,6 +261,24 @@ fn what_this_run_wrote_is_not_what_the_store_told_without_the_drafts_file() {
         next.answer();
         assert_eq!(next.composer(), "Thanks", "{at_quit}");
     }
+}
+
+/// The app is quit right after a message was sent whose text was told as the stored draft. Until the
+/// send queue has it nothing is given to the store, and then it is: so the folder is asked again.
+#[test]
+fn a_quit_asks_a_slow_folder_again_also_for_a_message_on_its_way() {
+    let scope = ("!a:x".to_owned(), None);
+    let mut run = Run::not_logged_in(Run::old_one(&scope), scope.clone());
+    run.app.drafts_file_was_read(ME, None);
+    run.log_in();
+    run.answer();
+    run.pause();
+    run.key(KeyCode::Enter);
+    assert!(run.app.texts_out());
+    let left = run.quit_before_the_file_is_read(&[(OLD, false)]);
+    run.work();
+    assert_eq!(run.held(), "");
+    assert!(left.is_empty());
 }
 
 /// A folder that did not answer is asked once more at the quit only for a run that has given the
