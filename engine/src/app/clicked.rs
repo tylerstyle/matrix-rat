@@ -13,7 +13,7 @@
 use super::App;
 use crate::action::Action;
 use crate::devices::{Click, ExportForm, ImportForm, KeysStage};
-use crate::modal::{Modal, ReasonConfirmPopup};
+use crate::modal::Modal;
 use crate::recovery::{KEY_BUTTONS, SaveForm};
 use crate::ui::hit::HitId;
 
@@ -24,9 +24,6 @@ impl App {
         match (&mut self.modal, hit) {
             (Some(Modal::Report(form)), Some(HitId::ReportSubmit)) => {
                 form.focus = form.submit_slot();
-            }
-            (Some(Modal::ReasonConfirm(form)), Some(HitId::ReasonConfirmBtn(true))) => {
-                form.focus = ReasonConfirmPopup::CONFIRM;
             }
             (Some(Modal::Keys(popup)), Some(HitId::Do(Action::Devices(click)))) => {
                 match (&mut popup.stage, click) {

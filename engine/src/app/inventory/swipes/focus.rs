@@ -296,43 +296,58 @@ fn an_answer_that_is_taken_away_leaves_the_others_where_they_are() {
     }
 }
 
+/// Swipes until this can be pressed: down, and then up again. (Not in a window too low to show it.)
+fn bring(app: &mut App, size: Size, button: HitId) -> bool {
+    for lines in [1, -1] {
+        while !is_seen(app, button) {
+            let before = screen(app, size);
+            if swipe(app, size, lines) == before {
+                break;
+            }
+        }
+    }
+    is_seen(app, button)
+}
+
 /// Nothing can be sent while there is no connection, and a row says so. That row comes from somewhere:
-/// the button that was pressed is still there to be pressed once more. So is the one that copies.
+/// the button that was pressed is still there to be pressed once more, whatever had the focus. So is the
+/// one that copies.
 #[test]
 fn a_button_that_was_pressed_stays_in_sight() {
     let windows = [
         ("report form", HitId::ReportSubmit),
+        // (Both of what it has are in sight in every window.)
         ("reason confirm", HitId::ReasonConfirmBtn(true)),
         ("keys export", devices(Click::Confirm)),
         ("keys import", devices(Click::Confirm)),
         ("keys recovery key", devices(Click::CopyKey)),
+        ("keys recovery key saving", devices(Click::Confirm)),
     ];
-    let sizes = [24, 36, 41, 100].map(|width| (7..18).map(move |height| (width, height)));
+    let sizes = [24, 36, 41, 100].map(|width| (6..14).map(move |height| (width, height)));
     let sizes: Vec<Size> = sizes.into_iter().flatten().collect();
+    let platforms = [Platform::Browser, Platform::Terminal];
     let mut gone = BTreeMap::new();
     for (name, button) in windows {
         let window = window(name);
         let mut pressed = 0;
-        for platform in [Platform::Browser, Platform::Terminal] {
+        let starts = platforms.map(|platform| (0..3).map(move |tabs| (platform, tabs)));
+        for (platform, tabs) in starts.into_iter().flatten() {
             for &size in &sizes {
                 let mut app = open(&window, platform, size);
                 app.is_demo = false;
-                while !is_seen(&app, button) {
-                    let before = screen(&mut app, size);
-                    if swipe(&mut app, size, 1) == before {
-                        break;
-                    }
+                for _ in 0..tabs {
+                    key(&mut app, KeyCode::Tab, KeyEventKind::Press);
                 }
+                screen(&mut app, size);
                 for _ in 0..2 {
-                    if !is_seen(&app, button) {
-                        // (Too low for a window, which has the whole screen then.)
+                    if !bring(&mut app, size, button) {
                         break;
                     }
                     pressed += 1;
                     let text = tap(&mut app, size, button);
                     assert!(app.modal.is_some(), "{name}: it was sent");
                     if !is_seen(&app, button) {
-                        let how = format!("{name}, {platform:?}, {size:?}:\n{text}");
+                        let how = format!("{name}, {platform:?}, {size:?}, {tabs}:\n{text}");
                         gone.entry(name).or_insert(how);
                     }
                 }
