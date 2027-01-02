@@ -21,8 +21,14 @@ export async function aFingerThatStops() {
 
     // The window with the longest list of all: every row does something and closes it.
     const open = async () => {
-      if (!(await page.text()).includes(WINDOW)) await page.pressBar("palette", touchId());
-      if (!(await page.waitText(WINDOW, 5000))) throw new Error("no palette");
+      let isOpen = (await page.text()).includes(WINDOW);
+      for (let tries = 0; !isOpen && tries < 3; tries += 1) {
+        // (A tap that did count may have opened another window instead.)
+        if (tries > 0) await page.key("Escape", "Escape", 27);
+        await page.pressBar("palette", touchId());
+        isOpen = await page.waitText(WINDOW, 3000);
+      }
+      if (!isOpen) throw new Error("no palette");
       await sleep(900);
     };
     // A quick swipe there and back as often as it takes: does the list run after it? `touch` comes
