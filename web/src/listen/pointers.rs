@@ -500,6 +500,11 @@ impl Pointers {
             return;
         };
         let start_cell = grid.cell_at(x, y);
+        if keep && start_cell.is_none() {
+            // The strip that is too low for a row, between the last one and the keyboard. Held there, the
+            // browser would take the focus from the text field, and the phone its keyboard away.
+            event.prevent_default();
+        }
         let generation = self
             .touch
             .borrow_mut()

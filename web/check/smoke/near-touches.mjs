@@ -189,5 +189,31 @@ export async function nearTheTextField() {
   }
   ok("an emoji of the row over the chat takes a finger in its middle and near each of its sides",
     hits.every((one) => one === "3"), `touched ${hits.join(", ")}`);
+  await belowTheLastRow(page, touch);
   await page.close();
+}
+
+// The page is seldom as high as a whole number of rows: below the last one is a strip that is none, and
+// with the keyboard open a finger easily comes down there. Held there, it would be the browser's, which
+// takes the focus from the text field and so the phone's keyboard away. (A browser without a screen does
+// not do that: what is asked is whether the touch is left to it.)
+async function belowTheLastRow(page, touch) {
+  let strip = 0;
+  let geo = null;
+  for (let height = 440; strip < 6 && height < 470; height += 3) {
+    await page.size(390, height, true);
+    geo = await page.waitGeometry((g) => g.rows > 0 && g.rows < 30 && fits(g));
+    strip = geo.term.bottom - geo.lastBottom;
+  }
+  await page.eval(`(() => {
+    window.__strip = null;
+    window.addEventListener("pointerdown", (e) => {
+      window.__strip = { on: e.target?.id, prevented: e.defaultPrevented };
+    }, { once: true });
+  })()`);
+  await touch(geo.term.left + 100, geo.lastBottom + strip / 2, 650);
+  const seen = await page.eval("window.__strip");
+  ok("a finger held in the strip below the last row is not left to the browser",
+    strip >= 6 && seen?.prevented === true && seen.on !== "field-text",
+    JSON.stringify({ strip: Number(strip.toFixed(1)), seen }));
 }
