@@ -4,9 +4,11 @@ use std::time::Duration;
 
 use matrix_sdk::Client;
 
+use crate::matrix::MatrixEvent;
 use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::direct::Door;
-use crate::matrix::verify::{Answer, Running, Verifier};
+use crate::matrix::spaces::fake;
+use crate::matrix::verify::{Answer, Identity, Running, Verifier};
 use crate::rt;
 
 #[tokio::test]
@@ -85,4 +87,38 @@ async fn abandon_aborts_running_verification_without_sending_cancel() {
         !told_abandon.load(Ordering::SeqCst),
         "abandon must abort locally without telling it anything"
     );
+}
+
+/// Which identity the account has is asked again as the sync is back, and not only by the clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn how_the_encryption_stands_is_looked_at_again_as_the_sync_is_back() {
+    let connected = Arc::new(AtomicBool::new(false));
+    let now = connected.clone();
+    let answer = move |request: &fake::Request| {
+        let fails = request.path.ends_with("/keys/query") && !now.load(Ordering::SeqCst);
+        fails.then_some(fake::Reply::Cut)
+    };
+    let server = fake::Server::answering(serde_json::json!({}), Box::new(answer)).await;
+    let (client, crypto) = fake::own_client(&server, Some(Duration::from_secs(5))).await;
+    let (events, mut told) = crate::matrix::matrix_event_channel();
+    let verifier = Verifier::start(&client, &crypto, events, Door::default());
+    let mut told_until = async |known: bool| {
+        // Less than the time after which it asks again by itself.
+        let waited = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let MatrixEvent::Security(now) = told.recv().await.expect("events closed")
+                    && (now.identity != Identity::Unknown) == known
+                {
+                    return;
+                }
+            }
+        });
+        waited.await.is_ok()
+    };
+    assert!(told_until(false).await, "it could be asked all the same");
+    // (What else has it look again at the start is over by then.)
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    connected.store(true, Ordering::SeqCst);
+    verifier.sync_is_back();
+    assert!(told_until(true).await, "it was not asked again");
 }
