@@ -36,8 +36,8 @@ pub(super) fn drain_matrix_events(
     app: &mut App,
     limits: BatchLimits,
 ) -> Option<WorkerStop> {
-    if held.is_empty() && app.drafts_file_before(&first).is_some() {
-        held.push(first);
+    if app.drafts_file_before(&first).is_some() {
+        held.put_back(first);
         return None;
     }
     // Made here, so that what the channel takes counts too.

@@ -1229,6 +1229,37 @@ fn turn(app: &mut App, worker: &mut WorkerLoopState, io: &mut PendingDraftsIo) {
     }
 }
 
+/// A login that is to wait for the drafts file goes back to where it was, also in front of what is
+/// held behind it: the app hears of neither.
+#[test]
+fn a_login_that_waits_for_the_drafts_file_stays_in_front() {
+    use super::super::Config;
+    use crate::matrix::{MatrixHandle, SyncStatus};
+
+    let (handle, _commands) = MatrixHandle::for_test();
+    let mut app = App::new_in_scheme(
+        &Config::default(),
+        Box::new(crate::storage::MemStorage::default()),
+        Box::new(crate::probes::TestProbes::default()),
+        Some(handle),
+        crate::theme::ColorScheme::Dark,
+    );
+    for behind in [false, true] {
+        let mut held = crate::shell::terminal::external_editor::HeldEvents::default();
+        if behind {
+            held.push(MatrixEvent::Sync(SyncStatus::Synced));
+        }
+        let login = MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        };
+        let stop = drain_matrix_events(login, &mut held, None, &mut app, MATRIX_BATCH);
+        assert_eq!(stop, None);
+        assert!(!app.is_account("@alice:x"));
+        assert_eq!(held.len(), 1 + usize::from(behind));
+        assert!(matches!(held.pop(), Some(MatrixEvent::LoggedIn { .. })));
+    }
+}
+
 /// The folder is slow as the app starts. Until it has read what an earlier run left, the app does
 /// not hear that somebody is logged in, nor anything that the worker says after that. So nothing
 /// can be written into the store that the file knows nothing of: if this run were killed now, the
