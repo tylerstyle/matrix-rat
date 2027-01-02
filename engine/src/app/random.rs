@@ -55,6 +55,7 @@ use super::inventory::{is_bordered_popup, modal_variant, popup_hits_slice, popup
 use super::question::{About, NO_ROOM};
 use super::samples::{self, Asked as AskedOfWorker};
 use super::twice::Question;
+use super::typed::Along;
 use crate::action::Action;
 use crate::devices::{Click as DevicesClick, ExportForm, ImportForm, KeysStage, SessionStage};
 use crate::input::{
@@ -351,6 +352,8 @@ struct Run<'a> {
     /// The user has scrolled, and nothing that they have done since was for the field or the button
     /// with the focus: it may be out of sight.
     away: bool,
+    /// The last event was typed right after the app moved the keys, for the window before.
+    went_nowhere: bool,
     /// An error among words that the user has moved with a key since it came: its beginning may be
     /// out of sight now, until something else is said or it comes anew.
     read_on: Option<String>,
@@ -399,6 +402,7 @@ impl<'a> Run<'a> {
             asked: None,
             scrolled: false,
             away: false,
+            went_nowhere: false,
             read_on: None,
             steps: 0,
             over: false,
@@ -530,7 +534,9 @@ impl<'a> Run<'a> {
         };
         let away = self.away;
         self.away = match kind % 32 {
-            19 | 20 => true,
+            // (A swipe by no row is none.)
+            19 => away || wheel_lines(b) != 0,
+            20 => true,
             21..=24 | 28..=31 => away,
             _ => false,
         };
@@ -591,7 +597,7 @@ impl<'a> Run<'a> {
             }
             19 => {
                 let (column, row) = self.cell(a, b);
-                let lines = i16::from(b % 7) - 3;
+                let lines = wheel_lines(b);
                 self.input(InputEvent::Scroll { column, row, lines });
             }
             20 => {
@@ -667,7 +673,7 @@ impl<'a> Run<'a> {
             },
         }
         // (What was typed for the screen before goes nowhere, and is for no field here.)
-        self.away |= away && self.app.has_dropped();
+        self.away |= away && (self.app.has_dropped() || self.went_nowhere);
         self.after()
     }
 
@@ -692,6 +698,7 @@ impl<'a> Run<'a> {
         self.say(format_args!("{event:?}"));
         let said = |app: &App| (errors::of(app), errors::words_at(app));
         let (error, at) = said(&self.app);
+        self.went_nowhere = self.app.along(&event) == Along::Nowhere;
         self.app.on_event(event);
         let (error_now, at_now) = said(&self.app);
         if error_now == error && at.is_some() && at_now.is_some() && at_now != at {
@@ -739,8 +746,8 @@ impl<'a> Run<'a> {
         // (The app does nothing with some: with the second one of a double click, with one on the key
         // bar that has just moved, and with one on a list that has just changed.)
         let down = mouse(MouseEventKind::Down(button), column, row);
-        let on_the_bar = matches!(target, Some(HitId::KeyBar(_)));
-        let mut refused = on_the_bar && self.app.key_bar_rests()
+        let rests = |key| self.app.key_bar_rests() || self.app.is_second_tap(key);
+        let mut refused = matches!(target, Some(HitId::KeyBar(key)) if rests(key))
             || matches!(&down, InputEvent::Mouse(down) if self.app.is_second_click(down));
         self.input(down);
         refused |= self.app.has_refused();
@@ -1199,6 +1206,11 @@ impl<'a> Run<'a> {
         }
         Ok(())
     }
+}
+
+/// How many rows a swipe is for: some up, some down, or none.
+fn wheel_lines(which: u8) -> i16 {
+    i16::from(which % 7) - 3
 }
 
 /// What the page around the app can ask of it.

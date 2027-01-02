@@ -327,6 +327,7 @@ mod tests {
         popup.input.set("other-secret");
         popup.pending = Some((3, Pending::Remove("secret-project".into())));
         popup.error = Some("Could not remove secret-project".into());
+        popup.made_way = Some("secret-project".into());
         let mut state = KeywordsState::default();
         state.demo.push("secret-demo".into());
         let printed = format!("{popup:?} {state:?}");
