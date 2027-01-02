@@ -3,10 +3,43 @@
 //! clicked on.
 
 use super::*;
-use crate::manage::SettingSubview;
+use crate::action::Action;
+use crate::manage::{Click, SettingSubview};
 use crate::rowguard::{JUST_CHANGED, RowGuard};
 use crate::saved::Stage;
 use crate::ui::hit::HitId;
+
+/// The row of the open list that a click on `hit` acts on at once, or highlights for the next key. `at`
+/// is the highlighted one, which some buttons are for. (What only leads to a message is not among them.)
+fn clicked_row(hit: HitId, at: usize) -> Option<usize> {
+    if let HitId::IgnoredRow(row)
+    | HitId::IgnoredUnignore(row)
+    | HitId::PinnedUnpin(row)
+    | HitId::SavedRemind(row)
+    | HitId::SavedRemove(row) = hit
+    {
+        return Some(row);
+    }
+    let HitId::Do(Action::Manage(click)) = hit else {
+        return None;
+    };
+    if let Click::Row(row)
+    | Click::Step(row, _)
+    | Click::Select(row)
+    | Click::AddressRow(row)
+    | Click::AddressMakeMain(row)
+    | Click::AddressPublishAlt(row)
+    | Click::AddressUnpublish(row)
+    | Click::AddressDeleteLocal(row) = click
+    {
+        Some(row)
+    } else if matches!(click, Click::KnockAccept | Click::ChildSuggest) {
+        Some(at)
+    } else {
+        // (The button that takes the main address away: that is the first one.)
+        (click == Click::SettingSlot(3)).then_some(0)
+    }
+}
 
 impl App {
     /// What guards the rows of the open list, and which of them the highlight is on.
@@ -57,27 +90,54 @@ impl App {
         counts
     }
 
+    /// As [`Self::guarded_list`], to be asked only.
+    fn list_guard(&self) -> Option<(&RowGuard, usize)> {
+        match &self.modal {
+            Some(Modal::RoomInfo(info)) => match info.on_top.page() {
+                Some(SettingSubview::Addresses { selected, .. }) => {
+                    Some((&info.address_guard, *selected))
+                }
+                Some(_) => None,
+                None => Some((&info.guard, info.selected)),
+            },
+            Some(Modal::IgnoredUsers(popup)) => Some((&popup.guard, popup.place.selected)),
+            Some(Modal::Pinned(popup)) => Some((&popup.guard, popup.place.selected)),
+            Some(Modal::Saved(popup)) if matches!(popup.stage, Stage::List) => {
+                Some((&popup.guard, popup.place.selected))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a click on `hit` is not taken, as the open list has just changed. Nothing is done here
+    /// yet: [`App::what_is_meant`] asks. (What the click does asks once more, with
+    /// [`Self::row_click_counts`].)
+    pub(super) fn list_refuses(&self, hit: Option<HitId>) -> bool {
+        let counts = |hit| {
+            self.list_guard().is_none_or(|(guard, at)| {
+                clicked_row(hit, at).is_none_or(|row| guard.click_counts(row))
+            })
+        };
+        self.is_in_unseen_list(hit) || !hit.is_none_or(counts)
+    }
+
     /// Whether `hit` is something in a list that has changed since it was drawn, so that the
     /// click is on what is not there any more. Closing the popup is not, nor is a key of the
     /// key bar, which is held to what holds for the key.
-    pub(super) fn clicked_unseen(&mut self, hit: Option<HitId>) -> bool {
+    fn is_in_unseen_list(&self, hit: Option<HitId>) -> bool {
         let in_list = !matches!(
             hit,
             None | Some(HitId::Backdrop | HitId::Overlay | HitId::PopupEscape | HitId::KeyBar(_))
         );
-        if !in_list {
-            return false;
-        }
-        let Some((guard, _)) = self.guarded_list() else {
-            return false;
-        };
-        let unseen = guard.unseen();
-        if unseen {
+        in_list && self.list_guard().is_some_and(|(guard, _)| guard.unseen())
+    }
+
+    /// A click was not taken, as something has just changed: in the open list no key acts for a moment
+    /// either.
+    pub(super) fn list_clicked_in_vain(&mut self) {
+        if let Some((guard, _)) = self.guarded_list() {
             guard.refused();
-            self.dirty = true;
-            self.show_toast(JUST_CHANGED);
         }
-        unseen
     }
 
     /// For the tests, where no time passes: the user has seen what has changed in the open
@@ -537,6 +597,99 @@ mod tests {
         }
     }
 
+    // ----- what the page asks before it hands over a tap ---------------------------------
+
+    /// The phone's keyboard stays as it is with a tap that is not taken: so it has to be said of every
+    /// place, before the click comes, whether that is refused.
+    #[test]
+    fn a_tap_is_said_to_be_taken_where_its_click_is() {
+        type Step = fn(&mut Seat);
+        let lists: [(&str, Step, Step); 7] = [
+            (
+                "requests to join",
+                |seat| seat.open_info(asking(&[CAROL, DAVE, ERIN]), InfoRow::KnockRequest(1)),
+                |seat| seat.details(asking(&[DAVE, ERIN])),
+            ),
+            (
+                "the rooms of a space",
+                |seat| seat.open_info(rooms_inside(&["ants", "bees", "cats"]), InfoRow::Child(1)),
+                |seat| seat.details(rooms_inside(&["bees", "cats"])),
+            ),
+            (
+                "the addresses",
+                |seat| seat.open_addresses(addresses("main", &["ants", "bees"], &["bees"]), 1),
+                |seat| seat.details(addresses("ants", &["bees"], &["bees"])),
+            ),
+            (
+                "the addresses, the first one",
+                |seat| seat.open_addresses(addresses("main", &["ants", "bees"], &["bees"]), 0),
+                |seat| seat.details(addresses("cats", &["main", "ants"], &["ants", "bees"])),
+            ),
+            (
+                "ignored users",
+                |seat| seat.open_ignored(&[CAROL, DAVE, ERIN], 1),
+                |seat| seat.ignored(&[DAVE, ERIN]),
+            ),
+            (
+                "pinned messages",
+                |seat| seat.open_pinned(&["$a", "$b", "$c"], 1),
+                |seat| seat.pinned(&["$b", "$c"]),
+            ),
+            (
+                "saved messages",
+                |seat| seat.open_saved(&["$a", "$b", "$c"], 0),
+                |seat| {
+                    seat.press(KeyCode::Delete);
+                    seat.press(KeyCode::Delete);
+                },
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for size in SIZES {
+            for (name, open, change) in lists {
+                for (drawn, later) in [(false, false), (true, false), (true, true)] {
+                    let changed = || {
+                        let mut seat = Seat::take(size);
+                        open(&mut seat);
+                        change(&mut seat);
+                        seat.glance(drawn);
+                        if later {
+                            seat.clock.pass(GUARD);
+                        }
+                        seat.app.toast = None;
+                        seat.app.clicks_apart();
+                        seat
+                    };
+                    let mut spots: Vec<((u16, u16), HitId)> = Vec::new();
+                    {
+                        let seat = changed();
+                        let hits = &seat.app.hits;
+                        for &(rect, hit) in hits.entries() {
+                            let on_top = rect.positions().map(|cell| (cell.x, cell.y));
+                            let mut on_top = on_top.filter(|&(x, y)| hits.at(x, y) == Some(hit));
+                            spots.extend(on_top.next().map(|cell| (cell, hit)));
+                        }
+                    }
+                    let mut refused = 0;
+                    for &(cell, hit) in &spots {
+                        let mut seat = changed();
+                        let is_meant = seat.app.is_tap_meant(cell, None);
+                        seat.click(cell);
+                        let is_refused = seat.toast() == JUST_CHANGED;
+                        refused += usize::from(is_refused);
+                        if is_meant == is_refused {
+                            let when = format!("{size:?}, drawn: {drawn}, later: {later}");
+                            wrong.push(format!("{name}, {when}: {hit:?}"));
+                        }
+                    }
+                    let some = refused > 0 && refused < spots.len();
+                    assert!(if later { refused == 0 } else { some }, "{name}: {refused}");
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     // ----- the room info's other rows that act at once -----------------------------------
 
     fn rooms_inside(rooms: &[&str]) -> RoomDetails {
@@ -899,7 +1052,7 @@ mod tests {
         seat.look();
         seat.details(asking(&[CAROL, ERIN, DAVE]));
         let button = HitId::Do(Action::Manage(crate::manage::Click::SettingChoice(0)));
-        assert!(!seat.app.clicked_unseen(Some(button)));
+        assert!(!seat.app.is_in_unseen_list(Some(button)));
         assert!(seat.app.row_key_counts());
         assert_eq!(seat.toast(), "");
     }
@@ -1629,12 +1782,12 @@ mod tests {
             Some(HitId::PopupEscape),
             Some(HitId::KeyBar(crate::keybar::BarKey::Esc)),
         ] {
-            assert!(!seat.app.clicked_unseen(hit), "{hit:?}");
+            assert!(!seat.app.is_in_unseen_list(hit), "{hit:?}");
         }
         let accept = Some(HitId::Do(Action::Manage(crate::manage::Click::KnockAccept)));
-        assert!(seat.app.clicked_unseen(accept));
+        assert!(seat.app.is_in_unseen_list(accept));
         seat.look();
-        assert!(!seat.app.clicked_unseen(accept));
+        assert!(!seat.app.is_in_unseen_list(accept));
     }
 
     #[test]

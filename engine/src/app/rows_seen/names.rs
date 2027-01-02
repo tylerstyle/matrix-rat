@@ -208,6 +208,11 @@ impl<'a> Names<'a> {
             HitId::CopyCode(message, at) => {
                 self.in_text(message, |parts| self.name("code", parts.code.get(at)?))
             }
+            // By its room: a call that is opened or declined is that one, also if it rings anew.
+            HitId::Do(Action::OpenCall) => self.name("open call", app.call_to_open()?),
+            HitId::Do(Action::DeclineCall) => {
+                self.name("decline call", &app.ringing_call.as_ref()?.room_id)
+            }
             HitId::Do(Action::Manage(click)) => self.in_room_popups(click),
             HitId::Do(Action::Devices(click)) => self.in_sessions(click),
             // They have a guard of their own.

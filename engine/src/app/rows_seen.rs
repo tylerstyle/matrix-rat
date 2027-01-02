@@ -13,8 +13,8 @@
 //! such moment after it ([`App::acts`]).
 //!
 //! This holds for the rows of every window, for the completions and the waiting files at the
-//! message box, and (without that moment) for the reactions, the answers of a poll, the links and the
-//! blocks of code at a message.
+//! message box, for the buttons of a call, and (without that moment) for the reactions, the answers of
+//! a poll, the links and the blocks of code at a message.
 //! The lists whose keys act at once have a guard of their own, which holds the keys, too
 //! ([`super::rowguard`]). The messages and the rooms themselves are followed to where they went
 //! ([`super::drawn`]); they can be clicked at once where a window was that has gone.
@@ -29,6 +29,8 @@ use ratatui::layout::{Position, Rect};
 use texts::Texts;
 
 use super::App;
+use super::calls::CALL_CHANGED;
+use crate::action::Action;
 use crate::rowguard::JUST_CHANGED;
 use crate::time::Instant;
 use crate::ui::hit::HitId;
@@ -83,6 +85,21 @@ impl PartialEq for Seen {
 }
 
 impl Eq for Seen {}
+
+impl Seen {
+    /// Whether it is a button of the call over the messages.
+    pub(super) fn is_of_a_call(&self) -> bool {
+        matches!(self.id, HitId::Do(Action::OpenCall | Action::DeclineCall))
+    }
+
+    /// What the user is told where another entry is behind it by now.
+    pub(super) fn words_for_a_change(&self) -> &'static str {
+        match self.is_of_a_call() {
+            true => CALL_CHANGED,
+            false => JUST_CHANGED,
+        }
+    }
+}
 
 /// What was on top of the others at a place.
 #[derive(Clone, Copy)]
@@ -280,16 +297,6 @@ impl App {
         let seen = &self.rows_seen;
         let now = Names::new(self, &seen.hashes, Texts::default()).of(hit.1);
         seen.is_meant(Position::new(column, row), hit, now)
-    }
-
-    /// Whether a click at this place is for what the user sees there. Where not, they are told.
-    pub(super) fn click_is_on_what_is_seen(&mut self, column: u16, row: u16) -> bool {
-        let meant = self.is_what_is_seen(column, row);
-        if !meant {
-            self.dirty = true;
-            self.show_toast(JUST_CHANGED);
-        }
-        meant
     }
 
     /// The click that is handled now is not taken: it changes nothing, and what others change

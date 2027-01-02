@@ -11,8 +11,10 @@
 //! What changes between a frame and that moment is followed in [`super::drawn`].)
 //!
 //! Everything else that can be tapped stays where it is: a finger that came down on a button means that
-//! one, if it is still there, and not the one that has taken its place. And no finger means anything in
-//! a window that has come meanwhile, or beside one: a tap there would close it unread.
+//! one, if it is still there, and not the one that has taken its place. The buttons of a call look the
+//! same for the next one: they mean the call of that room, and the user is told if it is another. And no
+//! finger means anything in a window that has come meanwhile, or beside one: a tap there would close it
+//! unread.
 //!
 //! A swipe is for no message and no room: it scrolls the pane it began on.
 //!
@@ -23,9 +25,11 @@ mod message;
 use std::fmt;
 
 use super::App;
+use super::calls::CALL_CHANGED;
+use super::meant::Refused;
 use super::rows_seen::Seen;
 use crate::action::{Action, Pane};
-use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crate::input::{InputEvent, MouseEvent};
 use crate::ui::hit::HitId;
 use message::TouchedMessage;
 
@@ -66,6 +70,11 @@ impl Touched {
             Self::Room(_) | Self::BarRoom(_) | Self::Message(_) | Self::Chat
         )
     }
+
+    /// Whether it is a message or the chat, and not for what is seen at its place by now.
+    pub(super) fn is_followed_in_chat(&self) -> bool {
+        matches!(self, Self::Message(_) | Self::Chat)
+    }
 }
 
 /// Never prints which room or message it is.
@@ -82,10 +91,6 @@ impl fmt::Debug for Touched {
         })
     }
 }
-
-/// The finger came down on something else than what is there now: the touch does nothing.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct NotMeant;
 
 impl App {
     /// A finger comes down at this place.
@@ -128,27 +133,6 @@ impl App {
         self.touched = None;
     }
 
-    /// Whether a tap at this place, which began as `touch`, is for anything that is there now.
-    pub fn is_tap_meant(&self, (column, row): (u16, u16), touch: Option<&Touch>) -> bool {
-        let hit = self.hits.at(column, row);
-        let mouse = MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column,
-            row,
-            modifiers: KeyModifiers::NONE,
-        };
-        self.find_meant(&mouse, hit, touch).is_ok()
-    }
-
-    /// What `mouse` is for, with `hit` at its place now: see [`App::find_meant`].
-    pub(super) fn is_meant_for(
-        &self,
-        mouse: &MouseEvent,
-        hit: Option<HitId>,
-    ) -> Result<Option<HitId>, NotMeant> {
-        self.find_meant(mouse, hit, self.touched.as_ref())
-    }
-
     /// What `mouse` is for, which began as `touch`, with `hit` at its place now. A finger that came down
     /// on a room means that one, as long as the room list or the rooms bar is still what lies there: not
     /// if a window has come over it or a chat has taken its place, nor if the room is gone. So it is with
@@ -156,17 +140,17 @@ impl App {
     /// that came down on Send or on a key of the bar means nothing else. And one that came down elsewhere
     /// means what it came down on, if that is still what is seen there. None of them means anything
     /// where another window is open than as it came down.
-    fn find_meant(
+    pub(super) fn find_meant(
         &self,
         mouse: &MouseEvent,
         hit: Option<HitId>,
         touch: Option<&Touch>,
-    ) -> Result<Option<HitId>, NotMeant> {
+    ) -> Result<Option<HitId>, Refused> {
         let Some(touch) = touch else {
             return Ok(hit);
         };
         if touch.window != self.window_now() {
-            return Err(NotMeant);
+            return Err(Refused::NotMeant);
         }
         let at = |id: &str| self.rooms.iter().position(|room| room.id == id);
         let now = match &touch.on {
@@ -186,21 +170,19 @@ impl App {
             // (Those the page presses itself, if they are still there.)
             Touched::Key | Touched::Send => None,
             Touched::Else(seen) => {
-                return if self.seen_at(mouse.column, mouse.row) == *seen {
+                let now = self.seen_at(mouse.column, mouse.row);
+                let is_a_call = |seen: &Option<Seen>| seen.is_some_and(|seen| seen.is_of_a_call());
+                return if now == *seen {
                     Ok(hit)
+                } else if is_a_call(seen) && is_a_call(&now) {
+                    // (The buttons of one call look like those of the next.)
+                    Err(Refused::Told(CALL_CHANGED))
                 } else {
-                    Err(NotMeant)
+                    Err(Refused::NotMeant)
                 };
             }
         };
-        now.map(Some).ok_or(NotMeant)
-    }
-
-    /// Whether the click that is handled now is for a message or the chat that a finger came down on,
-    /// and not for what is seen at its place.
-    pub(super) fn is_followed_in_chat(&self) -> bool {
-        let on = self.touched.as_ref().map(|touch| &touch.on);
-        matches!(on, Some(Touched::Message(_) | Touched::Chat))
+        now.map(Some).ok_or(Refused::NotMeant)
     }
 
     /// Whether the rooms bar is drawn in this row, with nothing over it where `hit` is. (Its way back

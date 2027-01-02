@@ -14,8 +14,8 @@ use crate::input::{
 };
 use crate::manage::{Click as ManageClick, NewPopup, SettingSubview, Stage};
 use crate::matrix::{
-    EmoteCatalog, EmotePack, MatrixEvent, MatrixHandle, PastMessages, Session, SessionTrust,
-    StickerItem,
+    EmoteCatalog, EmotePack, MatrixEvent, MatrixHandle, PastMessages, RingingCall, Session,
+    SessionTrust, StickerItem,
 };
 use crate::modal::{Modal, PollVotePopup, StickerPicker};
 use crate::model::{PollAnswer, PollInfo, Reaction, SendState};
@@ -118,6 +118,16 @@ fn press(app: &mut App, code: KeyCode) {
     app.on_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
 }
 
+/// Somebody calls from this room.
+fn ring(app: &mut App, room_id: &str) {
+    app.ringing_call = Some(RingingCall {
+        room_id: room_id.into(),
+        room_name: "Rats".into(),
+        caller: "Carol".into(),
+        event_id: "$ring".into(),
+    });
+}
+
 /// A screen, and how the app gets there.
 type Opened = (&'static str, fn(&mut App));
 
@@ -150,6 +160,11 @@ const MORE: &[Opened] = &[
         let parts = [link(1), link(2), code(1), code(2)];
         message.html = Some(parts.concat());
     }),
+    ("a call in the chat", |app| {
+        let active = app.active;
+        app.rooms[active].call_participants = 2;
+    }),
+    ("a call that rings", |app| ring(app, "!cheese:example.org")),
     ("stickers of a pack that can be added", |app| {
         let mut catalog = packs(&["rat00", "rat01"]);
         catalog.packs[0].room_id = Some("!rats:example.org".into());
@@ -318,6 +333,7 @@ fn change(app: &mut App, hit: HitId) -> bool {
             let poll = app.rooms[active].messages[at].poll.as_mut().unwrap();
             poll.answers.reverse();
         }
+        (HitId::Do(Action::OpenCall | Action::DeclineCall), _) => ring(app, "!mice:example.org"),
         // It was changed by who wrote it, and has another one first.
         (HitId::Link(at, _), _) => begin_with(app, at, "<a href=\"https://example.org/0\">0</a> "),
         (HitId::CopyCode(at, _), _) => begin_with(app, at, "<pre><code>0\n</code></pre>"),
@@ -347,9 +363,8 @@ fn click(app: &mut App, (column, row): Cell) {
 
 /// Whether the last click was not taken, and the user told why.
 fn refused(app: &App) -> bool {
-    app.toast
-        .as_ref()
-        .is_some_and(|(said, _)| said == JUST_CHANGED)
+    let said = app.toast.as_ref().map(|(said, _)| said.as_str());
+    said.is_some_and(|said| said == JUST_CHANGED || said == CALL_CHANGED)
 }
 
 /// What a click can change, as far as it is not in a list.
@@ -406,6 +421,9 @@ const FOR_THE_HIGHLIGHTED: [&str; 4] = [
     "Do(Devices(Verify))",
     "StickerPackGlobal",
 ];
+
+/// The buttons of the call over the messages, for they look the same for every call.
+const OF_A_CALL: [&str; 2] = ["Do(OpenCall)", "Do(DeclineCall)"];
 
 /// What a message can have several of.
 const IN_A_MESSAGE: [&str; 4] = [
@@ -466,6 +484,9 @@ fn a_click_does_nothing_where_another_entry_is_by_now() {
                     continue;
                 }
                 let before = state(app);
+                if app.is_tap_meant(cell, None) {
+                    wrong.push(format!("{case}: a tap at {cell:?} is said to be taken"));
+                }
                 click(app, cell);
                 if !refused(app) || state(app) != before {
                     wrong.push(format!("{case}: the click at {cell:?} was taken"));
@@ -477,7 +498,8 @@ fn a_click_does_nothing_where_another_entry_is_by_now() {
     none(&wrong);
     // What this goes through is not nothing.
     assert!(clicked.len() >= 22, "{clicked:?}");
-    for kind in FOR_THE_HIGHLIGHTED.into_iter().chain(IN_A_MESSAGE) {
+    let others = IN_A_MESSAGE.into_iter().chain(OF_A_CALL);
+    for kind in FOR_THE_HIGHLIGHTED.into_iter().chain(others) {
         assert!(clicked.contains(kind), "{kind} was in no window");
     }
 }
@@ -512,6 +534,9 @@ fn for_a_moment_after_the_change_was_drawn_a_click_does_nothing_there_either() {
             };
             clicked.insert(kind.clone());
             let before = state(app);
+            if app.is_tap_meant(cell, None) != part_of_a_message {
+                wrong.push(format!("{case}: a tap is not said to be what it is"));
+            }
             click(app, cell);
             if part_of_a_message {
                 if refused(app) {
@@ -524,6 +549,9 @@ fn for_a_moment_after_the_change_was_drawn_a_click_does_nothing_there_either() {
             }
             seat.look();
             clock.pass(GUARD);
+            if !seat.app.is_tap_meant(cell, None) {
+                wrong.push(format!("{case}: a tap is not said to be taken later"));
+            }
             click(&mut seat.app, cell);
             if refused(&seat.app) {
                 wrong.push(format!("{case}: the click was not taken later either"));

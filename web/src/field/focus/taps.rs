@@ -1,9 +1,12 @@
 //! What taps do to a phone's keyboard, with the app itself: every case that leads into the message
 //! box, leaves the user there, or leads elsewhere.
 
+use std::cell::RefCell;
+
 use matrix_rat_engine::engine::{
-    App, BarKey, ColorScheme, Config, InputEvent, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind, NothingHere, Picked, Platform, ShellCommand, Source, Touch, draw,
+    App, BarKey, ColorScheme, Config, InputEvent, KeyCode, KeyEvent, KeyModifiers, MatrixEvent,
+    MouseButton, MouseEvent, MouseEventKind, NothingHere, Picked, Platform, ShellCommand, Source,
+    Touch, draw,
 };
 use ratzilla::ratatui::{Terminal, backend::TestBackend};
 
@@ -610,6 +613,52 @@ fn a_tap_that_is_for_nothing_any_more_leaves_the_keyboard_as_it_is() {
         phone.tap("Start a poll");
         assert!(!phone.keyboard);
     }
+}
+
+/// Somebody is ignored no more as the user looks for another one in that list, and the tap is refused:
+/// they are told so, and go on with what they type.
+#[test]
+fn a_tap_on_a_list_that_has_just_changed_leaves_the_keyboard_as_it_is() {
+    const CAROL: &str = "@carol:example.org";
+    const DAVE: &str = "@dave:example.org";
+    let ignored = |people: &[&str]| {
+        let people = people.iter().map(|user| (*user).to_owned());
+        MatrixEvent::IgnoredUsers(people.collect())
+    };
+    for keyboard in [false, true] {
+        let mut phone = Phone::in_room("rust");
+        phone.app.on_matrix(ignored(&[CAROL, DAVE]));
+        phone.look_up("settings");
+        phone.go();
+        let end = KeyEvent::new(KeyCode::End, KeyModifiers::NONE);
+        phone.app.on_event(InputEvent::Key(end));
+        phone.follow(GestureFocus::KeyOrBar);
+        phone.tap_last("Ignored users");
+        if keyboard {
+            phone.tap("Filter");
+        }
+        assert_eq!(phone.keyboard, keyboard, "{}", phone.screen());
+
+        let at = phone.find(CAROL, false);
+        phone.app.on_matrix(ignored(&[DAVE]));
+        phone.touch(at, MouseButton::Left);
+        assert!(phone.shows("just changed"), "{}", phone.screen());
+        assert_eq!(phone.keyboard, keyboard);
+    }
+}
+
+/// The app is at something else for a moment, and cannot say what a tap is for.
+#[test]
+fn a_tap_that_the_app_cannot_be_asked_about_leaves_the_keyboard_as_it_is() {
+    let app = RefCell::new(Phone::in_room("rust").app);
+    let closes = GestureFocus::GridTap {
+        tapped_text_hit: false,
+    };
+    assert_eq!(GestureFocus::asked_of(&app, |_| closes), closes);
+    let busy = app.borrow_mut();
+    let asked = GestureFocus::asked_of(&app, |_| closes);
+    drop(busy);
+    assert_eq!(asked, GestureFocus::Preserve);
 }
 
 #[test]

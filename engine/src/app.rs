@@ -103,6 +103,7 @@ mod lists;
 mod login;
 mod logout;
 mod matrix_events;
+mod meant;
 #[cfg(test)]
 mod measure;
 mod media;

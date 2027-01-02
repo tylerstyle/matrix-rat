@@ -27,13 +27,7 @@ impl Shell {
 
     /// What a click or a tap does with the focus of the page's text field, as `of` says.
     pub(crate) fn focus_of(&self, of: impl FnOnce(&App) -> GestureFocus) -> GestureFocus {
-        let app = self.app.try_borrow();
-        app.map_or(
-            GestureFocus::GridTap {
-                tapped_text_hit: false,
-            },
-            |app| of(&app),
-        )
+        GestureFocus::asked_of(&self.app, of)
     }
 
     /// Whether the text target in focus holds exactly `text` (nothing is copied).

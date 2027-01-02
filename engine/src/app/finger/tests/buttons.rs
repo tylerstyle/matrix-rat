@@ -2,7 +2,10 @@
 
 use super::messages::words;
 use super::*;
+use crate::app::calls::CALL_CHANGED;
 use crate::matrix::RingingCall;
+use crate::time::given::GivenClock;
+use crate::verify::GUARD;
 
 const OPEN_CALL: HitId = HitId::Do(Action::OpenCall);
 const DECLINE: HitId = HitId::Do(Action::DeclineCall);
@@ -23,11 +26,15 @@ impl Seat {
 
     /// Somebody calls from the other room.
     fn ring(&mut self) {
+        self.ring_from("Beta", "$ring");
+    }
+
+    fn ring_from(&mut self, room: &str, event_id: &str) {
         self.app.ringing_call = Some(RingingCall {
-            room_id: "!Beta".into(),
-            room_name: "Beta".into(),
+            room_id: format!("!{room}"),
+            room_name: room.into(),
             caller: "Bob".into(),
-            event_id: "$ring".into(),
+            event_id: event_id.into(),
         });
         self.draw();
     }
@@ -58,6 +65,7 @@ impl Seat {
 /// place. And the other way round, as that one has stopped ringing.
 #[test]
 fn a_finger_on_a_button_presses_none_that_has_taken_its_place() {
+    let clock = GivenClock::start();
     let mut seat = Seat::with_call();
     let finger = seat.down(OPEN_CALL);
     assert!(seat.is_meant(&finger));
@@ -68,6 +76,7 @@ fn a_finger_on_a_button_presses_none_that_has_taken_its_place() {
     seat.tap(&finger);
     assert_eq!(seat.about_calls(), Vec::<String>::new());
     assert!(seat.app.ringing_call.is_some());
+    assert_eq!(seat.toast(), Some(CALL_CHANGED));
 
     let finger = seat.down_at(finger.at);
     seat.app.ringing_call = None;
@@ -77,6 +86,7 @@ fn a_finger_on_a_button_presses_none_that_has_taken_its_place() {
     assert_eq!(seat.about_calls(), Vec::<String>::new());
 
     // (What is still there does what it says, and a mouse is for what it points at.)
+    clock.pass(GUARD);
     let finger = seat.down(OPEN_CALL);
     seat.tap(&finger);
     assert_eq!(seat.about_calls(), ["open !Alpha"]);
@@ -85,9 +95,39 @@ fn a_finger_on_a_button_presses_none_that_has_taken_its_place() {
         touched: None,
         ..finger
     };
+    assert!(!seat.is_meant(&finger), "the other one was there just now");
+    clock.pass(GUARD);
     assert!(seat.is_meant(&finger));
     seat.tap(&finger);
     assert_eq!(seat.about_calls(), ["decline !Beta"]);
+}
+
+/// The buttons of a call look like those of the one that rings next. They are for the call of that room,
+/// also if it rings anew, and for no other one.
+#[test]
+fn a_finger_on_a_button_of_a_call_means_the_call_of_that_room() {
+    for (button, asked) in [(OPEN_CALL, "open !Gamma"), (DECLINE, "decline !Gamma")] {
+        let clock = GivenClock::start();
+        let mut seat = Seat::with_call();
+        seat.ring();
+        clock.pass(GUARD);
+        let finger = seat.down(button);
+        seat.ring_from("Gamma", "$ring");
+        assert_eq!(seat.there(&finger), Some(button));
+        assert!(!seat.is_meant(&finger));
+        seat.about_calls();
+        seat.tap(&finger);
+        assert_eq!(seat.about_calls(), Vec::<String>::new());
+        assert_eq!(seat.toast(), Some(CALL_CHANGED));
+
+        seat.draw();
+        clock.pass(GUARD);
+        let finger = seat.down(button);
+        seat.ring_from("Gamma", "$again");
+        assert!(seat.is_meant(&finger));
+        seat.tap(&finger);
+        assert_eq!(seat.about_calls(), [asked]);
+    }
 }
 
 /// A menu covers nothing beside it, so the messages are still there to be seen: a tap on one closes

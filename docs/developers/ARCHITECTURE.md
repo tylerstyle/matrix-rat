@@ -142,6 +142,7 @@ write the rule a second time next to your code.
 | Whether a phone's keyboard opens, stays or closes after a tap | `web/src/field/focus.rs`. For the message box it goes by what the app says: `app/text_field/writing.rs`. What gives the box the keys for the user to write uses `App::write_in_box`, anything else `set_focus`. |
 | When a low window goes back to the field or the button with the focus | `App::on_event` in `app/input.rs`, for every window: with whatever the user does but scroll. Where a window begins otherwise is in `scroll/controls.rs`. |
 | Rows that change while the user aims at one | Clicks, in every window: `app/rows_seen.rs`. Keys too, where a key acts at once: `rowguard.rs` |
+| What a click is for, and why it is refused | `App::what_is_meant` in `app/meant.rs`, which asks all of the above. The browser asks it before it hands over a tap, as its keyboard stays with one that is refused. |
 
 `clippy.toml` refuses many calls that would go around an owner, and names the owner in the message.
 
