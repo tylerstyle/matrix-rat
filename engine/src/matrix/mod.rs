@@ -157,6 +157,7 @@ mod source;
 mod spaces;
 mod still_joined;
 mod stores;
+mod sync_back;
 mod sync_retry;
 mod sync_start_stop;
 mod sync_state;

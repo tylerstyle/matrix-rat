@@ -220,6 +220,7 @@ impl Shell {
             close_watcher_seq: Cell::new(0),
             close_watcher_failed: Cell::new(false),
             overlay_history: Cell::new(page::OverlayHistory::default()),
+            back: Cell::default(),
             grid_draw_needed: Cell::new(false),
             viewer_repaint_pending: Cell::new(false),
             on_frame: OnceCell::new(),

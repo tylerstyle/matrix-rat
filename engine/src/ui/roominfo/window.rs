@@ -92,7 +92,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     // What became of it has the last rows. In the lowest window it stands in the title, so that no
     // row moves below a finger. Only a title that names somebody stays, for they are at stake, and
     // while something is asked nothing older is told.
-    let told = status_text(info, None, current, None, app.key_bar);
+    let told = status_text(app, info, None, current, None);
     let told = Some(told).filter(|(_, role)| info.busy.is_some() || *role != Role::Muted);
     let told = told.filter(|_| app.question().is_none());
     let has_room = rect.height >= 6;
@@ -416,7 +416,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     }
     let blank = asked.as_ref().map_or(0, |(stay, _)| stay.blank);
     let joined = info.selected_child().map(|child| app.child_joined(child));
-    let (hint_text, hint_role) = status_text(info, prompt.as_deref(), current, joined, app.key_bar);
+    let (hint_text, hint_role) = status_text(app, info, prompt.as_deref(), current, joined);
     let max_status_rows = if has_status {
         height
             .saturating_sub(prompt_rows + 2)

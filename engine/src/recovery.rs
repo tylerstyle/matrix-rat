@@ -21,6 +21,8 @@ pub const KEY_GUARD: Duration = Duration::from_secs(1);
 pub enum Refusal {
     /// The encryption state of the account is not known yet.
     Unknown,
+    /// The same, and nothing reaches the server now.
+    Unreached,
     /// Setting up: the account has recovery already, and this device its keys.
     SetUpAlready,
     /// The account has recovery, and this device still needs the recovery key.
@@ -44,6 +46,7 @@ impl Refusal {
     pub fn short(self) -> &'static str {
         match self {
             Self::Unknown => "status not known yet",
+            Self::Unreached => crate::logsafe::NOT_REACHED,
             Self::SetUpAlready => "set up already",
             Self::NeedsKey => "enter your recovery key first",
             Self::NotSetUp => "recovery is not set up",
@@ -58,8 +61,10 @@ impl Refusal {
     pub fn long(self) -> &'static str {
         match self {
             Self::Unknown => {
-                "The encryption state of your account is not known yet. Try again in a moment."
+                "Not known yet, try again shortly: your homeserver has not said how your \
+                 encryption stands."
             }
+            Self::Unreached => crate::not_yet::UNREACHED,
             Self::SetUpAlready => {
                 "Recovery is set up for your account, and this device has its keys."
             }

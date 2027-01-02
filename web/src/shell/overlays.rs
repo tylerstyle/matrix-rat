@@ -1,8 +1,9 @@
 //! What lies over the grid or plays beside it: the video player, the emoji window, sound, a voice
-//! recording. And the phone's Back, which closes what is open instead of leaving the page.
+//! recording. And the phone's Back, which closes the keyboard or what is open instead of leaving the
+//! page.
 
 use super::{Shell, Work};
-use crate::{audio_dom, dom, emoji_dom, page, video_dom, voice_dom};
+use crate::{audio_dom, back, dom, emoji_dom, page, video_dom, voice_dom};
 use matrix_rat_engine::engine::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use std::rc::Rc;
 
@@ -175,20 +176,47 @@ impl Shell {
         {
             return;
         }
-        // Drop the consumed watcher before dispatching Esc so sync_overlay_history()
-        // inside run() creates a fresh CloseWatcher if another overlay remains open.
+        // Drop the consumed watcher first, so that sync_overlay_history() creates a fresh
+        // CloseWatcher if an overlay remains open.
         if let Ok(mut slot) = self.close_watcher.try_borrow_mut() {
             slot.take();
         }
-        self.run(Work::Input(InputEvent::Key(KeyEvent::new(
-            KeyCode::Esc,
-            KeyModifiers::NONE,
-        ))));
+        self.on_back();
+    }
+
+    /// The phone's Back, which the page was asked for: it closes the keyboard or, as `Esc` does,
+    /// what is open in the app ([`back`]).
+    fn on_back(self: &Rc<Self>) {
+        // The phone may have closed its keyboard since the page last looked.
+        self.recheck_viewport();
+        let keyboard = self
+            .viewport_watch
+            .as_ref()
+            .map(|watch| watch.keyboard())
+            .unwrap_or_default();
+        let mut back = self.back.get();
+        let closes = back.pressed(keyboard, dom::text_control_focused());
+        self.back.set(back);
+        match closes {
+            back::Closes::Keyboard => {
+                // (`Esc` ends by itself what still scrolls.)
+                self.cancel_glide();
+                dom::leave_text_control();
+                // (Nobody else looks again after the search for an emoji lost the focus.)
+                self.recheck_viewport_after_blur();
+                // What is open stays, so the next Back is for the page, too.
+                self.sync_overlay_history();
+            }
+            back::Closes::Window => self.run(Work::Input(InputEvent::Key(KeyEvent::new(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+            )))),
+        }
     }
 
     fn apply_overlay_history_action(&self, action: page::HistoryAction) {
         match action {
-            page::HistoryAction::None | page::HistoryAction::DismissOverlay => {}
+            page::HistoryAction::None | page::HistoryAction::Back => {}
             page::HistoryAction::PushSentinel => {
                 if !dom::push_overlay_history_sentinel() {
                     let mut history = self.overlay_history.get();
@@ -217,7 +245,7 @@ impl Shell {
     }
 
     /// Handles browser `popstate` (Android Back fallback on browsers without
-    /// `CloseWatcher`): dismisses the topmost overlay via `Esc` when our single sentinel
+    /// `CloseWatcher`): does what Back does when our single sentinel
     /// is popped, or ignores synthetic `popstate` events from our own sentinel cleanup.
     pub(crate) fn on_popstate(self: &Rc<Self>, is_sentinel_state: bool) {
         if self.stopped() || self.use_close_watcher {
@@ -227,12 +255,7 @@ impl Shell {
         let action = history.on_popstate(is_sentinel_state);
         self.overlay_history.set(history);
         match action {
-            page::HistoryAction::DismissOverlay => {
-                self.run(Work::Input(InputEvent::Key(KeyEvent::new(
-                    KeyCode::Esc,
-                    KeyModifiers::NONE,
-                ))));
-            }
+            page::HistoryAction::Back => self.on_back(),
             page::HistoryAction::None
             | page::HistoryAction::PushSentinel
             | page::HistoryAction::PopSentinel => self.apply_overlay_history_action(action),

@@ -775,7 +775,7 @@ mod tests {
     };
     use crate::matrix::{
         Change, ManageCmd, ManageEvent, MatrixEvent, MatrixHandle, MemberRole, RoomDetails,
-        RoomMember,
+        RoomMember, SyncStatus,
     };
     use crate::model::{MsgKind, RoomPower, SendState};
     use crate::time::given::GivenClock;
@@ -1179,17 +1179,27 @@ mod tests {
                         "Redact",
                     ),
                 };
-                for (event, why) in [
-                    (MatrixEvent::SessionRestarting, NOT_CONNECTED),
-                    (room_a(not_yet.clone()), crate::manage::PERMISSIONS_NOT_YET),
-                    (room_a(nothing.clone()), may_not),
+                let offline = MatrixEvent::Sync(SyncStatus::Offline);
+                for (events, why) in [
+                    (vec![MatrixEvent::SessionRestarting], NOT_CONNECTED),
+                    (
+                        vec![room_a(not_yet.clone())],
+                        crate::manage::PERMISSIONS_NOT_YET,
+                    ),
+                    (
+                        vec![room_a(not_yet.clone()), offline],
+                        crate::not_yet::UNREACHED,
+                    ),
+                    (vec![room_a(nothing.clone())], may_not),
                 ] {
                     let (mut app, _, mut commands) = connected();
                     let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
                     app.on_matrix(room_a(all.clone()));
                     app.open_modal(Modal::ReasonConfirm(popup.clone()));
                     type_text(&mut app, "spam");
-                    app.on_matrix(event);
+                    for event in events {
+                        app.on_matrix(event);
+                    }
                     drain_cmds(&mut commands);
                     app.on_event(key(KeyCode::Enter));
                     let what = format!("{size:?} {sends}: {why}");

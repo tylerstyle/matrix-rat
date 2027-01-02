@@ -55,8 +55,7 @@ pub const NO_UPGRADE_RIGHTS: &str = "You do not have permission to upgrade this 
 pub const UPGRADED_ALREADY: &str = "This room has been replaced already.";
 /// Why who may upgrade is not known yet: the room's permissions (or its creation, which
 /// names its creators) have not arrived, as just after joining it.
-pub const PERMISSIONS_NOT_YET: &str =
-    "This room's permissions have not arrived yet. Try again in a moment.";
+pub const PERMISSIONS_NOT_YET: &str = "Permissions have not arrived yet. Try again in a moment.";
 
 /// Said when a join rule that lets the members of a space in would name none.
 pub const NO_SPACE_CHOSEN: &str = "Choose at least one space.";

@@ -18,8 +18,9 @@ use crate::matrix::crypto_handle::tests::session;
 use crate::matrix::direct::Door;
 use crate::matrix::recovery::tests::uploads;
 use crate::matrix::spaces::fake;
+use crate::matrix::sync_back::SyncBack;
 use crate::matrix::verify::own_identity::UNPUBLISHED;
-use crate::matrix::verify::status::{IdentityChecks, security, watch_security};
+use crate::matrix::verify::status::{AskAgain, IdentityChecks, security, watch_security};
 use crate::matrix::verify::{
     DeviceTrust, Identity, SET_UP_ELSEWHERE, Security, SetUpOutcome, set_up_cross_signing,
 };
@@ -499,14 +500,21 @@ async fn the_identity_made_here_is_known_by_its_key() {
     assert_eq!(mark.unwrap(), None);
 }
 
-/// What the user hears of `client` while `home` is down at first, until `there`.
+/// What the user hears of `client` while `home` is down at first, until `there`. It is asked again
+/// by the clock, or only as the sync is back.
 async fn hears(
     client: Client,
     home: &Mutex<Home>,
+    by_the_clock: bool,
     there: impl Fn(&Security) -> bool,
 ) -> Vec<Security> {
     home.lock().unwrap().down = true;
     let (tx, mut events) = crate::matrix::matrix_event_channel();
+    let sync_back = SyncBack::default();
+    let again = AskAgain {
+        returns: sync_back.returns(),
+        every: Duration::from_millis(if by_the_clock { 100 } else { 3_600_000 }),
+    };
     let watching = tokio::spawn(watch_security(
         client,
         Door::default(),
@@ -514,6 +522,7 @@ async fn hears(
         Arc::default(),
         Arc::default(),
         crate::matrix::own_keys::Found::new(Arc::default(), Arc::default()),
+        again,
     ));
     let mut said: Vec<Security> = Vec::new();
     let end = async {
@@ -523,6 +532,9 @@ async fn hears(
                 // (What wakes it at the start anyway is over by then.)
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 home.lock().unwrap().down = false;
+                if !by_the_clock {
+                    sync_back.tell();
+                }
             }
         }
     };
@@ -536,32 +548,38 @@ async fn hears(
 /// device until it can.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_is_not_called_verified_before_the_server_could_be_asked() {
-    let home = Arc::new(Mutex::new(Home::default()));
-    let server = serving(&home).await;
-    let dir = Folder::new("asked-later");
-    let client = kept_in(&dir.0, &server.url, true).await;
-    assert!(!sets_up(&client, false, None).await);
-    let store = client.state_store();
-    store.set_custom_value(UNPUBLISHED, vec![1]).await.unwrap();
-    let said = hears(client, &home, |now| now.device == DeviceTrust::Verified).await;
-    let mut said: Vec<_> = said.iter().map(|now| (now.device, now.identity)).collect();
-    said.dedup();
-    let unknown = (DeviceTrust::Unknown, Identity::Unknown);
-    assert_eq!(said, [unknown, (DeviceTrust::Verified, Identity::Present)]);
+    for by_the_clock in [true, false] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        let server = serving(&home).await;
+        let dir = Folder::new("asked-later");
+        let client = kept_in(&dir.0, &server.url, true).await;
+        assert!(!sets_up(&client, false, None).await);
+        let store = client.state_store();
+        store.set_custom_value(UNPUBLISHED, vec![1]).await.unwrap();
+        let verified = |now: &Security| now.device == DeviceTrust::Verified;
+        let said = hears(client, &home, by_the_clock, verified).await;
+        let mut said: Vec<_> = said.iter().map(|now| (now.device, now.identity)).collect();
+        said.dedup();
+        let unknown = (DeviceTrust::Unknown, Identity::Unknown);
+        assert_eq!(said, [unknown, (DeviceTrust::Verified, Identity::Present)]);
+    }
 }
 
 /// The same where nothing is known of an identity: it is asked for again, too.
 #[tokio::test(flavor = "multi_thread")]
 async fn whether_there_is_an_identity_is_asked_until_the_server_answers() {
-    let home = Arc::new(Mutex::new(Home::default()));
-    let other = OlmMachine::new(me(), device_id!("OTHER")).await;
-    makes_the_identity(&other, &home).await;
-    let server = serving(&home).await;
-    let dir = Folder::new("asked-until");
-    let client = kept_in(&dir.0, &server.url, false).await;
-    let said = hears(client, &home, |now| now.identity != Identity::Unknown).await;
-    assert_eq!(said.first().unwrap().identity, Identity::Unknown);
-    assert_eq!(said.last().unwrap().identity, Identity::Present);
+    for by_the_clock in [true, false] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        makes_the_identity(&other, &home).await;
+        let server = serving(&home).await;
+        let dir = Folder::new("asked-until");
+        let client = kept_in(&dir.0, &server.url, false).await;
+        let known = |now: &Security| now.identity != Identity::Unknown;
+        let said = hears(client, &home, by_the_clock, known).await;
+        assert_eq!(said.first().unwrap().identity, Identity::Unknown);
+        assert_eq!(said.last().unwrap().identity, Identity::Present);
+    }
 }
 
 /// Another app made the account's identity while ours waited for the password: it stays the

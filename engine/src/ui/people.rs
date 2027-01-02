@@ -61,7 +61,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
     // What became of it has the last row. In the lowest window it stands in the title, so that no
     // row moves below a finger. Only a title that names somebody stays, for they are at stake, and
     // while something is asked nothing older is told.
-    let told = user_status_text(info, None, current, &ctx);
+    let told = user_status_text(app, info, None, current, &ctx);
     let told = Some(told).filter(|(_, role)| info.busy.is_some() || *role != Role::Muted);
     let told = told.filter(|_| app.question().is_none());
     let news = told
@@ -160,8 +160,8 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         // Why nothing is offered that could be done to them there.
         if info.permissions_pending() {
             let width = room.saturating_sub(FACT_LABEL).max(1);
-            let text = crate::manage::PERMISSIONS_NOT_YET;
-            let lines = crate::text::wrap_at_spaces(text, width);
+            let text = app.or_unreached(crate::manage::PERMISSIONS_NOT_YET);
+            let lines = crate::text::wrap_at_spaces(&text, width);
             for (n, line) in lines.into_iter().enumerate() {
                 let label = if n == 0 { "Permissions" } else { "" };
                 entries.push(fact(&theme, label, line, Role::Muted, room));
@@ -255,7 +255,8 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         app.question_is_shown();
     }
     let question = question.filter(|_| asks);
-    let (status_text, status_role) = user_status_text(info, question.as_deref(), current, &ctx);
+    let (status_text, status_role) =
+        user_status_text(app, info, question.as_deref(), current, &ctx);
 
     let turned = info.drawn.is_some_and(|drawn| drawn.inner != inner);
     // Another height brings the row back only where it was in sight.
@@ -468,6 +469,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
 }
 
 fn user_status_text(
+    app: &App,
     info: &UserInfoPopup,
     question: Option<&str>,
     current: Option<UserInfoRow>,
@@ -480,7 +482,7 @@ fn user_status_text(
         return (busy.to_owned(), Role::Muted);
     }
     if let Some(error) = &info.error {
-        return (sanitize_line(error), Role::Error);
+        return (app.or_unreached(sanitize_line(error)), Role::Error);
     }
     if let Some(notice) = &info.notice {
         return (sanitize_line(notice), Role::StatusOk);

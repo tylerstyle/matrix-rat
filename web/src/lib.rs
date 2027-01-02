@@ -42,6 +42,7 @@
 
 pub mod audio;
 pub mod avatars;
+pub mod back;
 pub mod bar_hold;
 pub mod bitmaps;
 pub mod canvas_encode;

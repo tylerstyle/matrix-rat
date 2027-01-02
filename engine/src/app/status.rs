@@ -8,6 +8,7 @@ use super::App;
 use super::os_request::OsRequest;
 use crate::matrix::{MatrixCmd, SyncStatus};
 use crate::model::{Message, SendState};
+use crate::not_yet::{UNREACHED, is_not_yet};
 use crate::time::Instant;
 
 pub(super) const TOAST_TIME: Duration = Duration::from_secs(3);
@@ -258,6 +259,20 @@ impl App {
         self.sync_is_down() && !there
     }
 
+    /// Why something cannot be done: `why`, or, where that says only that something has not come
+    /// from the server yet ([`crate::not_yet`]), that nothing reaches the server now.
+    ///
+    /// Asked where a reason is shown, and not where it is kept: in [`Self::show_toast`], and where a
+    /// window draws its own. The connection may have gone since, or be back.
+    pub(crate) fn or_unreached(&self, why: impl Into<String>) -> String {
+        let why = why.into();
+        if self.connection_lost() && is_not_yet(&why) {
+            UNREACHED.to_owned()
+        } else {
+            why
+        }
+    }
+
     /// Whether nothing comes by the sync, for whatever reason.
     fn sync_is_down(&self) -> bool {
         matches!(
@@ -320,7 +335,7 @@ impl App {
 
     pub(crate) fn show_toast(&mut self, text: impl Into<String>) {
         // Toasts often quote what a server or another person said.
-        let text = crate::text::sanitize_line(&text.into());
+        let text = crate::text::sanitize_line(&self.or_unreached(text));
         self.toast = Some((text, Instant::now()));
         self.toast_truncated = false;
         self.toast_room = None;

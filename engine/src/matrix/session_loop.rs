@@ -874,6 +874,8 @@ impl Worker {
                         }
                         if came || (first && retry.has_answered()) {
                             ignore_tracker.sync_is_back();
+                            verifier.sync_is_back();
+                            devices.sync_is_back();
                         }
                         // The server has this device's own keys by now, or is just getting
                         // them.

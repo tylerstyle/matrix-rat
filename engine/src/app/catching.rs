@@ -20,20 +20,33 @@ impl App {
         {
             return Some(CatchRefusal::Busy);
         }
-        catch_refusal(self.verify.security, self.devices.catching)
-    }
-
-    /// Why, for a place where the server has not been asked how it stands: only what this
-    /// device knows by itself.
-    pub(crate) fn catch_refusal_from_afar(&self) -> Option<CatchRefusal> {
-        match self.catch_refusal() {
-            Some(CatchRefusal::Unknown)
-                if self.verify.security.is_some() && self.devices.catching.is_none() =>
-            {
-                None
-            }
+        // The worker may know that the server is gone before the sync has noticed.
+        let unreached =
+            self.connection_lost() || self.devices.catching == Some(Catching::Unreached);
+        // Where it is on, its page shows how it stands.
+        let on = matches!(self.devices.catching, Some(Catching::On { .. }));
+        match catch_refusal(self.verify.security, self.devices.catching) {
+            // (Also where it was off when the server was last asked: it takes the server to turn
+            // it on.)
+            Some(CatchRefusal::Unknown) | None if unreached && !on => Some(CatchRefusal::Unreached),
             why => why,
         }
+    }
+
+    /// Why, for a place from which the server is asked how it stands: only what this device knows
+    /// by itself, and that the server cannot be reached now.
+    pub(crate) fn catch_refusal_from_afar(&self) -> Option<CatchRefusal> {
+        let why = self.catch_refusal();
+        // (The popup keeps asking while it is open, and what it has is the answer. What it had when
+        // it closed is not: it is asked again as it opens.)
+        let open = matches!(self.modal, Some(Modal::Keys(_)));
+        if self.connection_lost() {
+            // Also where it was on then.
+            return why.or((!open).then_some(CatchRefusal::Unreached));
+        }
+        let answered = self.devices.catching.is_some() && open;
+        let asks = self.verify.security.is_some() && !answered;
+        why.filter(|why| !(asks && matches!(why, CatchRefusal::Unknown | CatchRefusal::Unreached)))
     }
 
     fn catch_form(&mut self) -> Option<&mut CatchForm> {
@@ -258,7 +271,7 @@ impl App {
             CatchStep::On(before) if *before != state => match state {
                 Catching::On { .. } => form.show(CatchStep::On(state)),
                 // Turned off elsewhere, or not to be asked now: the status page says so.
-                Catching::Off | Catching::Unknown | Catching::Unsupported => {
+                Catching::Off | Catching::Unknown | Catching::Unreached | Catching::Unsupported => {
                     if let Some(Modal::Keys(popup)) = &mut self.modal {
                         popup.stage = KeysStage::Status;
                     }

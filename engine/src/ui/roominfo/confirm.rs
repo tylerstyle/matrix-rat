@@ -61,7 +61,7 @@ pub(super) fn draw_encrypt(
         shorter
     };
     let warning = if fits(WARNING, 1) { WARNING } else { shorter };
-    let mut news = subview_news(info, error, None, hint);
+    let mut news = subview_news(app, info, error, None, hint);
     let said = wrap_at_spaces(&sanitize_line(&news.text), room);
     let said = said.into_iter().map(|line| (line, ())).collect();
     let said = fit_lines(said, rows.saturating_sub(lines(warning)).max(1), room);
@@ -225,7 +225,7 @@ fn draw_question(
         Part::Gap,
         Part::Buttons(slot_pills(focus, info.busy.is_some(), &buttons)),
         Part::Gap,
-        Part::News(subview_news(info, question.error, None, question.hint)),
+        Part::News(subview_news(app, info, question.error, None, question.hint)),
     ];
     let form = Form {
         width: WIDTH,

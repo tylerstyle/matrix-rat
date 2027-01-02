@@ -70,6 +70,17 @@ pub(in crate::ui) fn confirm_prompt(info: &InfoPopup, question: &Confirm, touch:
 /// The bottom line: what is being asked (`question`), what is under way, what went wrong, or
 /// what the selected row is for. `joined`: whether we are in the selected room of a space.
 pub(super) fn status_text(
+    app: &App,
+    info: &InfoPopup,
+    question: Option<&str>,
+    current: Option<InfoRow>,
+    joined: Option<bool>,
+) -> (String, Role) {
+    let (text, role) = status(info, question, current, joined, app.key_bar);
+    (app.or_unreached(text), role)
+}
+
+fn status(
     info: &InfoPopup,
     question: Option<&str>,
     current: Option<InfoRow>,
@@ -353,13 +364,14 @@ pub(super) fn draw_subview_status(
     notice: Option<&str>,
     default_hint: &str,
 ) {
-    let (text, role) = subview_status(busy, error, notice, default_hint);
+    let (text, role) = subview_status(app, busy, error, notice, default_hint);
     draw_last_row(frame, app, inner, (&text, role));
 }
 
 /// What the last line of a setting's page says: what is being done, what became of it, or how the
 /// page is used.
 fn subview_status(
+    app: &App,
     busy: Option<&str>,
     error: Option<&str>,
     notice: Option<&str>,
@@ -368,7 +380,7 @@ fn subview_status(
     if let Some(busy) = busy {
         (busy.to_owned(), Role::Muted)
     } else if let Some(err) = error {
-        (sanitize_line(err), Role::Error)
+        (app.or_unreached(sanitize_line(err)), Role::Error)
     } else if let Some(ok) = notice {
         (sanitize_line(ok), Role::StatusOk)
     } else {
@@ -379,13 +391,14 @@ fn subview_status(
 /// The same for a page that is laid out as a form; `error` is that of the page. What became of
 /// another setting (the notice of `info`) is only told where the page gives it as its `notice`.
 pub(super) fn subview_news(
+    app: &App,
     info: &InfoPopup,
     error: Option<&str>,
     notice: Option<&str>,
     default_hint: &str,
 ) -> News {
     let error = error.or(info.error.as_deref());
-    let (text, role) = subview_status(info.busy, error, notice, default_hint);
+    let (text, role) = subview_status(app, info.busy, error, notice, default_hint);
     News {
         text,
         role,

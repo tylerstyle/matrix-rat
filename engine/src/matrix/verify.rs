@@ -53,6 +53,7 @@ use super::crypto_handle::CryptoHandle;
 use super::direct::Door;
 use super::own_keys::{self, OwnKeys};
 use super::own_lists::DirectChats;
+use super::sync_back::SyncBack;
 use super::{RecoveryStatus, Secret};
 use crate::rt::{JoinHandle, JoinSet};
 use elsewhere::Elsewhere;
@@ -427,6 +428,8 @@ pub struct Verifier {
     refresh: Arc<Notify>,
     /// What the look at this device's own keys found.
     own_keys: own_keys::Found,
+    /// Tells the status watcher that the sync is back.
+    sync_back: SyncBack,
     /// Rations the wakes made for messages that cannot be decrypted.
     key_wakes: Arc<Mutex<KeyRequestWakes>>,
     /// Has the SDK send what it queued; see [`send_queued`](hurry::send_queued).

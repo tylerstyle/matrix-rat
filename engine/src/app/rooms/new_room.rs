@@ -17,6 +17,7 @@ use crate::manage::{
 use crate::matrix::{DirectoryPage, ManageCmd, MatrixCmd};
 use crate::modal::Modal;
 use crate::model::RoomKind;
+use crate::not_yet::REQUEST_NOT_YET;
 use crate::text::sanitize_line;
 use crate::time::Instant;
 use crate::ui::hit::InputTarget;
@@ -955,7 +956,7 @@ impl App {
                 let not_now = if !self.worker_live() {
                     Some(self.offline_or_demo_reason())
                 } else if knocked.is_none() {
-                    Some("Your join request is not in the room list yet; try again in a moment")
+                    Some(REQUEST_NOT_YET)
                 } else {
                     None
                 };

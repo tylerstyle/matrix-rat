@@ -15,6 +15,7 @@ use crate::matrix::{
     Change, ManageCmd, PermissionsEdit, RoomGuestAccess, RoomHistory, RoomJoinRule,
 };
 use crate::modal::Modal;
+use crate::not_yet::{ENCRYPTED_NOT_YET, LISTED_NOT_YET};
 use crate::rowguard::RowGuard;
 use crate::time::Instant;
 use crate::ui::hit::InputTarget;
@@ -229,9 +230,7 @@ impl App {
                 }
                 Some(Ok(true)) => self.set_listed(false),
                 Some(Err(_)) => self.ask_access(),
-                None => {
-                    info.error = Some("The server has not answered yet.".to_owned());
-                }
+                None => self.setting_view_error(LISTED_NOT_YET),
             },
             RoomSetting::History => {
                 if !editable {
@@ -252,8 +251,7 @@ impl App {
                     return;
                 }
                 if details.encrypted.is_none() {
-                    info.error = Some("Encryption status is not known yet.".to_owned());
-                    return;
+                    return self.setting_view_error(ENCRYPTED_NOT_YET);
                 }
                 if !editable {
                     info.error =
@@ -300,8 +298,7 @@ impl App {
             RoomSetting::Direct => {}
             RoomSetting::Upgrade => {
                 if let Some(why) = info.upgrade_refused() {
-                    info.error = Some(why.to_owned());
-                    return;
+                    return self.setting_view_error(why);
                 }
                 // On Cancel: upgrading is for good, it takes a step more to do it.
                 info.on_top = OnTop::Page(SettingSubview::UpgradeConfirm {

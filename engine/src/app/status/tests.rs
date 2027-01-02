@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::app::tests::{connected, drain, redraw};
 use crate::app::{App, WorkerState};
 use crate::input::InputEvent;
-use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
+use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, SyncStatus, SyncTrouble};
 use crate::time::Instant;
 
 /// A note of more than a few words takes longer to read, also in a window where all of it
@@ -181,4 +181,51 @@ fn pause_and_resume_sync_send_commands_only_when_connected_and_logged_in() {
     app.pause_sync();
     app.resume_sync();
     assert!(commands.try_recv().is_err());
+}
+
+/// What has not come from the server yet does not come "in a moment" while nothing reaches it.
+#[test]
+fn without_a_connection_that_is_said_instead_of_what_is_not_known_yet() {
+    use crate::not_yet::UNREACHED;
+    let not_yet = [
+        crate::manage::PERMISSIONS_NOT_YET,
+        crate::manage::PAST_NOT_YET,
+        crate::not_yet::LISTED_NOT_YET,
+        crate::not_yet::ENCRYPTED_NOT_YET,
+        crate::not_yet::REQUEST_NOT_YET,
+        crate::not_yet::ROOM_NOT_YET,
+    ];
+    let (mut app, _, _commands) = connected();
+    app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+    let told = |app: &mut App, why: &str| {
+        app.show_toast(why);
+        let (notice, _) = app.toast.take().unwrap();
+        assert_eq!(notice, app.or_unreached(why), "{why}");
+        notice
+    };
+    for why in not_yet {
+        assert_eq!(told(&mut app, why), why);
+    }
+    app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+    for why in not_yet {
+        assert_eq!(told(&mut app, why), UNREACHED, "{why}");
+    }
+    // What is known is the reason all the same.
+    let known = "You do not have permission to pin messages";
+    assert_eq!(told(&mut app, known), known);
+    // A server that answers the sync with an error is there, and what it did not say is not known.
+    app.on_matrix(MatrixEvent::SyncTrouble(SyncTrouble {
+        why: "HTTP 502".into(),
+        at: "12:00".into(),
+        in_a_row: 3,
+        reload: false,
+        answered: true,
+    }));
+    for why in not_yet {
+        assert_eq!(told(&mut app, why), why);
+    }
+    // Nor does the demo lack a connection: it has none to lose.
+    for why in not_yet {
+        assert_eq!(told(&mut App::demo(), why), why);
+    }
 }

@@ -72,9 +72,11 @@ use crate::time::{Instant, SystemTime, UNIX_EPOCH};
 /// now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Catching {
-    /// Not asked yet, or the server could not be reached.
+    /// Not asked yet, or the server gave no answer that says it.
     #[default]
     Unknown,
+    /// Asked, and the server could not be reached.
+    Unreached,
     /// The homeserver has no such thing.
     Unsupported,
     Off,
@@ -91,6 +93,24 @@ pub enum Catching {
         /// The last try to fetch what was caught did not get to its end.
         unfinished: bool,
     },
+}
+
+impl Catching {
+    /// What is known where asking the server ended with `why`.
+    fn not_known(why: Stopped) -> Self {
+        match why {
+            Stopped::Unsupported => Self::Unsupported,
+            Stopped::Unreached => Self::Unreached,
+            Stopped::Locked
+            | Stopped::Endless
+            | Stopped::TooSlow
+            | Stopped::TurnedOff
+            | Stopped::TurnedOn
+            | Stopped::NotVerified
+            | Stopped::Fenced
+            | Stopped::Failed => Self::Unknown,
+        }
+    }
 }
 
 /// What the user asks for.
@@ -185,6 +205,8 @@ enum Stopped {
     /// The write fence is up: whether this device may is not known.
     Fenced,
     Unsupported,
+    /// Nobody was there to ask.
+    Unreached,
     Failed,
 }
 
@@ -192,7 +214,11 @@ impl Stopped {
     /// Logged here as a kind, while the error is still a value.
     fn failed(what: &'static str, err: &(dyn std::error::Error + 'static)) -> Self {
         tracing::warn!(why = %crate::logsafe::kind(err), "{what}");
-        Self::Failed
+        if super::reason::nobody_was_reached(err) {
+            Self::Unreached
+        } else {
+            Self::Failed
+        }
     }
 
     /// For the user, after "Could not …: ".
@@ -209,6 +235,7 @@ impl Stopped {
             Self::NotVerified => "this device is not verified",
             Self::Fenced => "another tab is in use",
             Self::Unsupported => "your homeserver does not support it",
+            Self::Unreached => crate::logsafe::NOT_REACHED,
             Self::Failed => "the homeserver or this device's store reported an error",
         }
     }
@@ -966,11 +993,11 @@ impl Catcher {
     pub(super) async fn state(&self) -> Catching {
         let stored = match self.stored().await {
             Ok(stored) => stored,
-            Err(Stopped::Unsupported) => return Catching::Unsupported,
-            Err(_) => return Catching::Unknown,
+            Err(why) => return Catching::not_known(why),
         };
-        let Ok(secret) = Secret::fetch(&self.client, self.limits.request).await else {
-            return Catching::Unknown;
+        let secret = match Secret::fetch(&self.client, self.limits.request).await {
+            Ok(secret) => secret,
+            Err(why) => return Catching::not_known(why),
         };
         if !secret.on() {
             return Catching::Off;
@@ -1032,6 +1059,16 @@ impl Catcher {
     async fn turn_on(&self, recovery_key: RecoveryKey, may_lose: bool) -> CatchOutcome {
         const FAILED: &str = "Could not turn it on: the homeserver or this device's store \
                               reported an error. Try again.";
+        let failed = |why: Stopped| {
+            if matches!(why, Stopped::Unreached) {
+                CatchOutcome::Failed(format!(
+                    "Could not turn it on: {}. Try again later.",
+                    why.reason()
+                ))
+            } else {
+                CatchOutcome::failed(FAILED)
+            }
+        };
         let lane = self.lane().await;
         // Everything that can say no comes before anything is written.
         let stored = match self.stored().await {
@@ -1039,7 +1076,7 @@ impl Catcher {
             Err(Stopped::Unsupported) => {
                 return CatchOutcome::failed("Your homeserver does not support it.");
             }
-            Err(_) => return CatchOutcome::failed(FAILED),
+            Err(why) => return failed(why),
         };
         match self.may_create().await {
             Ok(()) => {}
@@ -1060,8 +1097,9 @@ impl Catcher {
         else {
             return CatchOutcome::failed(FAILED);
         };
-        let Ok(secret) = Secret::fetch(&self.client, self.limits.request).await else {
-            return CatchOutcome::failed(FAILED);
+        let secret = match Secret::fetch(&self.client, self.limits.request).await {
+            Ok(secret) => secret,
+            Err(why) => return failed(why),
         };
         let account_key = secret.open(&id, &storage);
         let own_key = self.own_key().await.ok().flatten();
@@ -1159,10 +1197,15 @@ impl Catcher {
                 "Set up recovery first: without it nothing opens the messages again.",
             )),
             Ok(Err(err)) => {
-                Stopped::failed("could not open the account's secrets", &err);
-                Err(CatchOutcome::failed(
-                    "Could not open your account's secrets.",
-                ))
+                let why = Stopped::failed("could not open the account's secrets", &err);
+                Err(if why == Stopped::Unreached {
+                    CatchOutcome::Failed(format!(
+                        "Could not open your account's secrets: {}. Try again later.",
+                        why.reason()
+                    ))
+                } else {
+                    CatchOutcome::failed("Could not open your account's secrets.")
+                })
             }
             Err(_) => Err(CatchOutcome::failed(
                 "Could not open your account's secrets: the server did not answer in time.",

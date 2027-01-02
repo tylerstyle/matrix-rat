@@ -197,7 +197,7 @@ pub(super) fn of(app: &App) -> Option<String> {
         | Modal::Gallery(_)
         | Modal::Toast(_) => None,
     }?;
-    as_drawn(error)
+    as_drawn(&app.or_unreached(error))
 }
 
 /// Where the words of the open window stand that a key moves up and down, if they can hold an error:

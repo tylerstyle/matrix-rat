@@ -714,16 +714,16 @@ pub fn wants_recovery_key(security: Option<Security>) -> bool {
     security.is_some_and(|security| security.recovery == RecoveryStatus::NeedsKey)
 }
 
-/// Why the recovery key cannot be entered right now.
-pub fn no_recovery_key_reason(security: Option<Security>) -> &'static str {
-    match security.map(|security| security.recovery) {
-        Some(RecoveryStatus::Ready) => {
-            "Nothing to unlock: this device already has everything the recovery key gives."
+/// Why there is no recovery key to enter; `None` where that is not known yet.
+pub fn no_recovery_key_reason(security: Option<Security>) -> Option<&'static str> {
+    match security?.recovery {
+        RecoveryStatus::Ready => {
+            Some("Nothing to unlock: this device already has everything the recovery key gives.")
         }
-        Some(RecoveryStatus::NotSetUp) => {
-            "Your account has no recovery key yet: set up recovery first."
+        RecoveryStatus::NotSetUp => {
+            Some("Your account has no recovery key yet: set up recovery first.")
         }
-        _ => "The state of recovery is not known yet. Try again in a moment.",
+        RecoveryStatus::NeedsKey | RecoveryStatus::Unknown => None,
     }
 }
 
@@ -1027,7 +1027,9 @@ mod tests {
         );
         assert!(!lines.contains("Element"), "{lines}");
         assert!(!wants_recovery_key(Some(bare)));
-        assert!(no_recovery_key_reason(Some(bare)).contains("no recovery key"));
+        assert!(
+            no_recovery_key_reason(Some(bare)).is_some_and(|why| why.contains("no recovery key"))
+        );
         // A backup that another app made without recovery: where to connect it.
         let lines = texts(&backup_lines(Some(bare), &present(4), U::Unknown));
         assert!(

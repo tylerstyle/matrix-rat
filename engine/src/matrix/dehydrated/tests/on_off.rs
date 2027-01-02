@@ -60,6 +60,43 @@ async fn another_recovery_key_or_a_server_without_it_changes_nothing() {
     assert!(phone.catcher.own_key().await.ok().flatten().is_none());
 }
 
+/// A server that answers with an error is there, and what it says of this is not known.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_is_gone_is_told_from_one_that_does_not_say() {
+    let house = House::open().await;
+    let (phone, recovery_key) = house.first().await;
+    house.trouble(Trouble {
+        expired: true,
+        ..Trouble::default()
+    });
+    assert_eq!(phone.catcher.state().await, Catching::Unknown);
+    let fetched = |budget| Secret::fetch(&phone.client, budget);
+    house.trouble(Trouble {
+        silent_secret: true,
+        ..Trouble::default()
+    });
+    let late = fetched(Duration::from_millis(50)).await.err();
+    assert!(matches!(late, Some(Stopped::TooSlow)), "{late:?}");
+    assert_eq!(Catching::not_known(Stopped::TooSlow), Catching::Unknown);
+
+    // Gone while it is being turned on: each of the questions before anything is written says so.
+    drop(house);
+    assert_eq!(phone.catcher.state().await, Catching::Unreached);
+    let gone = fetched(Duration::from_secs(30)).await.err();
+    assert!(matches!(gone, Some(Stopped::Unreached)), "{gone:?}");
+    let opened = phone.catcher.secret_store(&recovery_key).await.err();
+    let command = CatchCmd::On {
+        key: recovery_key,
+        may_lose: false,
+    };
+    for outcome in [opened, Some(phone.catcher.handle(command).await)] {
+        assert!(
+            matches!(&outcome, Some(CatchOutcome::Failed(why)) if why.contains(crate::logsafe::NOT_REACHED)),
+            "{outcome:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn turning_it_off_empties_the_secret_first_and_leaves_nothing() {
     let house = House::open().await;

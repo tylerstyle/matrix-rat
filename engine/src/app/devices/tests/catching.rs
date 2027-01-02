@@ -18,8 +18,10 @@ use crate::input::{InputEvent, KeyCode};
 use crate::matrix::{
     BackupStatus, BackupUpload, CatchCmd, CatchOutcome, Catching, DeviceTrust, DevicesCmd,
     DevicesEvent, Fetching, MatrixCmd, MatrixEvent, RecoveryKey, RecoveryOutcome, RecoveryStatus,
+    SyncStatus,
 };
 use crate::modal::{Modal, Setting};
+use crate::platform::Platform;
 use crate::ui::hit::HitId;
 
 fn on(stored: bool, key: bool, current: bool, unfinished: bool) -> Catching {
@@ -475,12 +477,139 @@ fn from_the_command_palette_the_page_follows_the_servers_answer() {
     app.perform(Action::Devices(Click::Catch));
     app.on_matrix(state(&app, Catching::Unknown));
     assert!(on_status(&app));
-    assert!(toast(&app).contains("has not said"), "{}", toast(&app));
+    assert!(toast(&app).starts_with("Not known yet"), "{}", toast(&app));
     // Turned off elsewhere while its page is open.
     let (mut app, _, _commands) = popup(FINE);
     app.on_event(key(KeyCode::Char('c')));
     app.on_matrix(state(&app, Catching::Off));
     assert!(on_status(&app));
+}
+
+/// What is on a phone's screen, whose notice has one row of some 35 letters.
+fn on_a_phone(app: &mut App) -> String {
+    screen(app, &mut Terminal::new(TestBackend::new(41, 23)).unwrap())
+}
+
+fn phone() -> (App, UnboundedReceiver<MatrixCmd>) {
+    let (mut app, _, commands) = connected();
+    app.set_platform(Platform::Browser);
+    app.set_key_bar(true);
+    app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+    (app, commands)
+}
+
+#[test]
+fn without_a_connection_that_is_why_it_cannot_be_turned_on() {
+    const WHY: &str = "The server could not be reached.";
+    // The app knows it already: the palette says so, and so does the button.
+    let (mut app, _commands) = phone();
+    app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+    app.perform(Action::OpenPalette);
+    type_text(&mut app, "catch messages");
+    app.on_event(key(KeyCode::Enter));
+    let text = on_a_phone(&mut app);
+    let said = text
+        .split(['"', '│', '\n', ' '])
+        .filter(|word| !word.is_empty());
+    let said = said.collect::<Vec<_>>().join(" ");
+    let whole = "Catch messages while logged out: the server could not be reached";
+    assert!(said.contains(whole), "{text}");
+    app.on_event(key(KeyCode::Esc));
+    app.perform(Action::Setting(Setting::KeyBackup));
+    assert!(
+        app.catch_refusal_from_afar().is_some(),
+        "the button is grey"
+    );
+    app.on_event(key(KeyCode::Char('c')));
+    assert!(on_status(&app));
+    find(&on_a_phone(&mut app), WHY);
+
+    // The worker finds it out before the sync does.
+    let (mut app, _commands) = phone();
+    app.perform(Action::Devices(Click::Catch));
+    assert!(matches!(form(&mut app).step, CatchStep::Asking));
+    app.on_matrix(state(&app, Catching::Unreached));
+    assert!(on_status(&app));
+    find(&on_a_phone(&mut app), WHY);
+
+    // What this device lacks is said all the same.
+    let (mut app, _commands) = phone();
+    app.on_matrix(MatrixEvent::Security(security(
+        DeviceTrust::Verified,
+        BackupStatus::Inactive,
+        RecoveryStatus::NotSetUp,
+    )));
+    app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+    let why = Some("set up recovery first");
+    assert_eq!(app.palette_context().catch_refused, why);
+}
+
+/// What the server said last is no answer once nothing reaches it: it takes the server to turn it
+/// on, and the window asks anew as it opens.
+#[test]
+fn without_a_connection_an_earlier_answer_of_the_server_does_not_count() {
+    const WHY: &str = "the server could not be reached";
+    for before in [Catching::Off, FINE] {
+        let (mut app, _commands) = phone();
+        app.perform(Action::Setting(Setting::KeyBackup));
+        app.on_matrix(state(&app, before));
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert_eq!(app.palette_context().catch_refused, None, "{before:?}");
+
+        // From the palette, with the window closed again.
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+        assert_eq!(app.palette_context().catch_refused, Some(WHY), "{before:?}");
+        app.perform(Action::Devices(Click::Catch));
+        assert!(on_status(&app), "{before:?}");
+        assert_eq!(toast(&app), crate::not_yet::UNREACHED, "{before:?}");
+        app.on_event(key(KeyCode::Esc));
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+        assert_eq!(app.palette_context().catch_refused, None, "{before:?}");
+
+        // The connection goes while the window is open.
+        app.perform(Action::Setting(Setting::KeyBackup));
+        app.on_matrix(state(&app, before));
+        assert_eq!(app.catch_refusal_from_afar(), None, "{before:?}");
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+        app.toast = None;
+        app.on_event(key(KeyCode::Char('c')));
+        if before == Catching::Off {
+            assert!(
+                app.catch_refusal_from_afar().is_some(),
+                "the button is grey"
+            );
+            assert!(on_status(&app));
+            assert_eq!(toast(&app), crate::not_yet::UNREACHED);
+            let mut wide = Terminal::new(TestBackend::new(100, 40)).unwrap();
+            let said = words(&mut app, &mut wide, STATUS);
+            assert!(said.contains(&format!("changes that ({WHY}).")), "{said}");
+        } else {
+            // Where it is on its page says how it stands.
+            assert!(matches!(form(&mut app).step, CatchStep::On(FINE)));
+            assert!(app.toast.is_none());
+        }
+    }
+}
+
+#[test]
+fn a_server_that_has_not_answered_is_asked_again_from_the_palette() {
+    let (mut app, _commands) = phone();
+    app.perform(Action::Devices(Click::Catch));
+    app.on_matrix(state(&app, Catching::Unknown));
+    assert!(on_status(&app));
+    find(&on_a_phone(&mut app), "Not known yet, try again shortly");
+    // While the popup is open it keeps asking by itself, and the button says what it has heard.
+    assert!(app.catch_refusal_from_afar().is_some());
+    for heard in [Catching::Unknown, Catching::Unreached] {
+        app.on_matrix(state(&app, heard));
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert_eq!(app.palette_context().catch_refused, None, "{heard:?}");
+        app.perform(Action::Devices(Click::Catch));
+        assert!(matches!(form(&mut app).step, CatchStep::Asking));
+        app.on_event(key(KeyCode::Esc));
+    }
 }
 
 #[test]
@@ -649,7 +778,8 @@ fn what_other_pages_say_of_it_fits_a_phone() {
             on(true, true, false, false),
         ] {
             let (mut app, _, _commands) = popup(state);
-            let lines = crate::catching::catch_lines(app.verify.security, Some(state), false);
+            let lines =
+                crate::catching::catch_lines(app.verify.security, Some(state), false, false);
             assert!(!lines.is_empty(), "{state:?}");
             for (_, line) in lines {
                 whole(&mut app, "Key backup and recovery", &line);

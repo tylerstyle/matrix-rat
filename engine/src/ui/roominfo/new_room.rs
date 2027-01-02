@@ -240,23 +240,20 @@ pub(super) fn chooser(frame: &mut Frame, app: &mut App, area: Rect, form: &NewPo
 }
 
 /// Error, or what is being waited for.
-fn message_text(form: &NewPopup) -> Option<(String, Role)> {
+fn message_text(app: &App, form: &NewPopup) -> Option<(String, Role)> {
     match (&form.busy, &form.error) {
         (Some(busy), _) => Some(((*busy).to_owned(), Role::Muted)),
-        (None, Some(error)) => Some((crate::text::sanitize(error), Role::Error)),
+        (None, Some(error)) => {
+            let error = app.or_unreached(crate::text::sanitize(error));
+            Some((error, Role::Error))
+        }
         (None, None) => None,
     }
 }
 
 /// [`message_text`] under a form, and those of its lines that are shown.
-fn message(
-    frame: &mut Frame,
-    theme: &Theme,
-    form: &NewPopup,
-    inner: Rect,
-    top: u16,
-) -> Vec<String> {
-    let Some((text, role)) = message_text(form) else {
+fn message(frame: &mut Frame, app: &App, form: &NewPopup, inner: Rect, top: u16) -> Vec<String> {
+    let Some((text, role)) = message_text(app, form) else {
         return Vec::new();
     };
     let top = top.min(inner.height);
@@ -277,7 +274,7 @@ fn message(
                 .map(|it| Line::from(it.as_str()))
                 .collect::<Vec<_>>(),
         )
-        .style(theme.style(role)),
+        .style(app.theme.style(role)),
         Rect::new(inner.x, inner.y + top, inner.width, rows),
     );
     lines
@@ -420,7 +417,7 @@ fn starting_chat(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPop
         form_field(frame, &mut app.hits, &theme, at, person.waiting(true));
     }
     if below >= 2
-        && let Some((text, role)) = message_text(form)
+        && let Some((text, role)) = message_text(app, form)
     {
         let line = Line::from(Span::styled(text, theme.style(role)));
         crate::ui::draw_line(frame.buffer_mut(), row(inner, message - 1), &line);
@@ -503,7 +500,7 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
             .max(2)
             .saturating_add(1)
     };
-    let msg_lines = message_text(form).map_or(0, |(text, _)| {
+    let msg_lines = message_text(app, form).map_or(0, |(text, _)| {
         u16::try_from(wrap(&text, inner_w).len()).unwrap_or(u16::MAX)
     });
     let controls_full = 4u16
@@ -658,7 +655,7 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         button(frame, &theme, rect, action, true);
         app.hits.add(rect, hit(Click::Submit));
     }
-    let said = message(frame, &theme, form, inner, msg_row);
+    let said = message(frame, app, form, inner, msg_row);
     form.message_drawn(&said);
 }
 
@@ -1007,7 +1004,7 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     let columns = usize::from(room).max(1);
     let theme = app.theme.clone();
     let busy = form.busy.is_some();
-    let (title, footer, message) = (form.stage.title(), footer(form), message_text(form));
+    let (title, footer, message) = (form.stage.title(), footer(form), message_text(app, form));
     let one = |text: &str, role: Role| {
         let text = Span::styled(truncate(text, columns), theme.style(role));
         Part::Line(Line::from(text))
@@ -1286,7 +1283,7 @@ fn create(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     let focus = form.focus;
     let space = form.stage == Stage::CreateSpace;
     let (title, footer) = (form.stage.title(), footer(form));
-    let (text, role) = message_text(form).unwrap_or((String::new(), Role::Muted));
+    let (text, role) = message_text(app, form).unwrap_or((String::new(), Role::Muted));
     let field = |label, value, slot: usize| {
         let field = Field::new(label, value, InputTarget::NewField(slot));
         field.focused(focus == slot).waiting(busy)

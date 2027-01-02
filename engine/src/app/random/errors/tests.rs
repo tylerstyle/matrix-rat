@@ -6,11 +6,14 @@ use ratatui::layout::Rect;
 
 use super::*;
 use crate::app::NOT_CONNECTED;
-use crate::app::inventory::{extra_sweep_fixtures, fixtures, popup_hits_slice};
+use crate::app::inventory::{
+    extra_sweep_fixtures, fixtures, popup_hits_slice, words_in_the_window,
+};
 use crate::app::random::{Broken, Rule, Run, window_name};
 use crate::details::{EditHistoryState, SourceState};
 use crate::input::{KeyCode, KeyEvent, KeyModifiers};
-use crate::manage::{InfoRow, RoomSetting};
+use crate::manage::{InfoRow, PERMISSIONS_NOT_YET, RoomSetting};
+use crate::matrix::SyncStatus;
 use crate::ui::hit::HitId;
 
 /// A window that tells what went wrong: its name, how it is opened, and how that comes into it.
@@ -639,6 +642,54 @@ fn not_connected() -> Vec<Telling> {
         ),
     ];
     says.chain(more).collect()
+}
+
+/// Every window that keeps why something in a room cannot be done yet, and every page of room info,
+/// at every height: the connection went after that was told.
+#[test]
+fn without_a_connection_no_window_says_that_something_comes_in_a_moment() {
+    let all = || fixtures().into_iter().chain(extra_sweep_fixtures());
+    let anywhere: fn(&mut App) = |app| say(app, PERMISSIONS_NOT_YET);
+    let on_page: fn(&mut App) = |app| {
+        say_on_page(app, PERMISSIONS_NOT_YET);
+    };
+    let both = all().flat_map(|it| [(it.name, it.setup, anywhere), (it.name, it.setup, on_page)]);
+    let (mut wrong, mut windows) = (Vec::new(), BTreeSet::new());
+    for (name, open, tell) in both {
+        let mut app = App::demo();
+        open(&mut app);
+        let keeps = match &app.modal {
+            Some(Modal::RoomInfo(_) | Modal::UserInfo(_) | Modal::ReasonConfirm(_)) => true,
+            Some(Modal::New(form)) => form.stage != Stage::Browse,
+            _ => false,
+        };
+        tell(&mut app);
+        if !keeps || of(&app).as_deref() != Some(PERMISSIONS_NOT_YET) {
+            continue;
+        }
+        windows.insert(window_name(&app));
+        for height in 6..=24 {
+            let drawn = |app: &mut App, sync| {
+                app.sync = Some(sync);
+                let mut terminal = Terminal::new(TestBackend::new(41, height)).unwrap();
+                // A window finds its place in the first frame, and has it in the second.
+                for _ in 0..2 {
+                    terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+                }
+                words_in_the_window(app, &terminal)
+            };
+            let before = drawn(&mut app, SyncStatus::Synced);
+            let after = drawn(&mut app, SyncStatus::Offline);
+            let told = |text: &str, why: &str| text.contains(why);
+            // (Where the window has room for that much of it, it has it for the other, too.)
+            let seen = told(&before, "Permissions have not");
+            if told(&after, "have not arrived") || seen && !told(&after, "The server could not") {
+                wrong.push(format!("{name}, {height} rows: {after}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(windows.len() > 15, "only {windows:?}");
 }
 
 /// The server could not be asked what the settings of a room show, and this one is highlighted.

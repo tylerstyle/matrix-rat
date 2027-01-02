@@ -9,7 +9,7 @@ use crate::input::{InputEvent, KeyCode, KeyModifiers, MouseEvent, MouseEventKind
 use crate::manage::{InfoRow, RoomSetting, SettingSubview};
 use crate::matrix::{
     Change, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MemberRole, PermissionsEdit,
-    RoomCategory, RoomDetails, RoomGuestAccess, RoomHistory, RoomJoinRule, RoomSummary,
+    RoomCategory, RoomDetails, RoomGuestAccess, RoomHistory, RoomJoinRule, RoomSummary, SyncStatus,
 };
 use crate::modal::Modal;
 use ratatui::Terminal;
@@ -340,6 +340,14 @@ fn what_only_the_server_knows_is_asked_for_when_the_settings_open_and_old_answer
     assert!(info(&app).on_top.page().is_none());
     assert!(sent(&mut commands).is_empty());
     find(&screen(&mut app, &mut terminal), "has not answered yet");
+    // While nothing reaches it, that is why.
+    app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+    app.on_event(key(KeyCode::Enter));
+    let text = screen(&mut app, &mut terminal);
+    find(&text, "The server could not be reached.");
+    assert!(!text.contains("has not answered yet"), "{text}");
+    app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+    sent(&mut commands);
 
     // Closed and opened again before the answer: it is asked for anew.
     select(&mut app, InfoRow::SettingsToggle);

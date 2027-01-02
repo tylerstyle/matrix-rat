@@ -909,21 +909,31 @@ pub(crate) fn reset_page_scroll() {
 
 /// Whether the focused element is one that brings up the on-screen keyboard. The field of a
 /// computer ([`crate::typing`]) is none: it has the focus nearly always.
-fn text_control_focused() -> bool {
-    let Some(active) = document().and_then(|document| document.active_element()) else {
-        return false;
-    };
+pub(crate) fn text_control_focused() -> bool {
+    focused_text_control().is_some()
+}
+
+/// Takes the focus from the element that brings up the on-screen keyboard, which puts it away.
+pub(crate) fn leave_text_control() {
+    if let Some(control) = focused_text_control() {
+        let _ = control.blur();
+    }
+}
+
+fn focused_text_control() -> Option<HtmlElement> {
+    let active = document()?.active_element()?;
     let on_a_computer = |field: Element| field.class_list().contains(DESKTOP_FIELD);
     if active.parent_element().is_some_and(on_a_computer) {
-        return false;
+        return None;
     }
-    if let Some(input) = active.dyn_ref::<HtmlInputElement>() {
-        return matches!(
+    let brings_it_up = match active.dyn_ref::<HtmlInputElement>() {
+        Some(input) => matches!(
             input.type_().as_str(),
             "text" | "password" | "search" | "email" | "url" | "tel" | "number"
-        );
-    }
-    active.tag_name().eq_ignore_ascii_case("textarea")
+        ),
+        None => active.tag_name().eq_ignore_ascii_case("textarea"),
+    };
+    active.dyn_into().ok().filter(|_| brings_it_up)
 }
 
 /// Layout viewport height in CSS pixels (stays at full height where the soft keyboard

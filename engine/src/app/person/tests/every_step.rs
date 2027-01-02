@@ -306,46 +306,46 @@ Remove
   Allowed, Invited: asks > Removing… + Kick(reason: false)
   NotAllowed, Banned, Creator: You are not allowed to remove this member.
   Myself: To go yourself, use “Leave”.
-  NotKnown: This room's permissions have not arrived yet. Try again in a moment.
+  NotKnown: Permissions have not arrived yet. Try again in a moment.
   Offline: Not connected; try later.
   ThenOffline: asks > Not connected; try later.
   Demo: The demo has no account to do this with.
   ThenNotAllowed: asks > You are not allowed to remove this member.
   ThenGone: asks >
-  ThenNotKnown: asks > This room's permissions have not arrived yet. Try again in a moment.
+  ThenNotKnown: asks > Permissions have not arrived yet. Try again in a moment.
 Ban
   Allowed, Invited: reason > Banning… + Ban(reason: true)
   NotAllowed, Creator: You are not allowed to ban this member.
   Myself: You cannot ban yourself.
   Banned: This user is already banned.
-  NotKnown: This room's permissions have not arrived yet. Try again in a moment.
+  NotKnown: Permissions have not arrived yet. Try again in a moment.
   Offline: Not connected; try later.
   ThenOffline: reason > reason + Not connected; try later.
   Demo: The demo has no account to do this with.
   ThenNotAllowed, ThenGone: reason > You are no longer allowed to ban this member.
-  ThenNotKnown: reason > This room's permissions have not arrived yet. Try again in a moment.
+  ThenNotKnown: reason > Permissions have not arrived yet. Try again in a moment.
 Unban
   Allowed, Banned: asks > Unbanning… + Unban(reason: false)
   NotAllowed, Creator, Invited: You are not allowed to unban this user.
   Myself: That is you.
-  NotKnown: This room's permissions have not arrived yet. Try again in a moment.
+  NotKnown: Permissions have not arrived yet. Try again in a moment.
   Offline: Not connected; try later.
   ThenOffline: asks > Not connected; try later.
   Demo: The demo has no account to do this with.
   ThenNotAllowed: asks > You are not allowed to unban this user.
   ThenGone: asks >
-  ThenNotKnown: asks > This room's permissions have not arrived yet. Try again in a moment.
+  ThenNotKnown: asks > Permissions have not arrived yet. Try again in a moment.
 Role
   Allowed: roles > Updating role… + SetRole(50)
   NotAllowed, Banned, Invited: You are not allowed to change this member's role.
   Creator: The creator of a room has no role to change.
   Myself: roles > asks + roles
-  NotKnown: This room's permissions have not arrived yet. Try again in a moment.
+  NotKnown: Permissions have not arrived yet. Try again in a moment.
   Offline: Not connected; try later.
   ThenOffline: roles > roles + Not connected; try later.
   Demo: The demo has no account to do this with.
   ThenNotAllowed, ThenGone: roles > You are no longer allowed to change this role.
-  ThenNotKnown: roles > This room's permissions have not arrived yet. Try again in a moment.
+  ThenNotKnown: roles > Permissions have not arrived yet. Try again in a moment.
 Ignore
   Allowed, NotAllowed, Banned, Invited, Creator, NotKnown: asks > Ignoring… + IgnoreUser
   ThenNotAllowed, ThenNotKnown: asks > Ignoring… + IgnoreUser
@@ -365,28 +365,28 @@ Unignore
 Accept
   Allowed: Accepting… + AcceptKnock(share: true)
   NotAllowed: You are not allowed to accept this request.
-  NotKnown: This room's permissions have not arrived yet. Try again in a moment.
+  NotKnown: Permissions have not arrived yet. Try again in a moment.
   Offline: Not connected; try later.
   Demo: The demo has no account to do this with.
 Decline
   Allowed: asks > Declining… + DeclineKnock
   NotAllowed: You are not allowed to decline this request.
-  NotKnown: This room's permissions have not arrived yet. Try again in a moment.
+  NotKnown: Permissions have not arrived yet. Try again in a moment.
   Offline: Not connected; try later.
   ThenOffline: asks > Not connected; try later.
   Demo: The demo has no account to do this with.
   ThenNotAllowed: asks > You are not allowed to decline this request.
   ThenGone: asks >
-  ThenNotKnown: asks > This room's permissions have not arrived yet. Try again in a moment.
+  ThenNotKnown: asks > Permissions have not arrived yet. Try again in a moment.
 BanKnock
   Allowed: reason > Banning… + BanKnock(reason: true)
   NotAllowed: You are not allowed to ban this user.
-  NotKnown: This room's permissions have not arrived yet. Try again in a moment.
+  NotKnown: Permissions have not arrived yet. Try again in a moment.
   Offline: Not connected; try later.
   ThenOffline: reason > reason + Not connected; try later.
   Demo: The demo has no account to do this with.
   ThenNotAllowed, ThenGone: reason > You are no longer allowed to ban this user.
-  ThenNotKnown: reason > This room's permissions have not arrived yet. Try again in a moment.
+  ThenNotKnown: reason > Permissions have not arrived yet. Try again in a moment.
 ";
 
 /// What user info does otherwise, whichever way it was opened, and why.

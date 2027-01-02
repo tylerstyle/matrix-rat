@@ -4,7 +4,7 @@
 
 use super::{App, OsRequest};
 use crate::catching::CatchForm;
-use crate::devices::{Click, KeysPopup, KeysStage, key_file_path};
+use crate::devices::{Click, KeysPopup, KeysStage, key_file_path, no_recovery_key_reason};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::LineEdit;
 use crate::matrix::{DevicesCmd, MatrixCmd, RecoveryOutcome, RecoveryStatus};
@@ -48,7 +48,7 @@ impl App {
         {
             return Some(Refusal::Busy);
         }
-        set_up_refusal(self.verify.security, &self.devices.backup)
+        self.refusal_now(set_up_refusal(self.verify.security, &self.devices.backup))
     }
 
     /// Why a new recovery key cannot be made from here right now, if it cannot.
@@ -59,7 +59,24 @@ impl App {
         {
             return Some(Refusal::Busy);
         }
-        reset_refusal(self.verify.security)
+        self.refusal_now(reset_refusal(self.verify.security))
+    }
+
+    /// Without a connection, that is why nothing is known.
+    fn refusal_now(&self, why: Option<Refusal>) -> Option<Refusal> {
+        match why {
+            Some(Refusal::Unknown) if self.connection_lost() => Some(Refusal::Unreached),
+            why => why,
+        }
+    }
+
+    /// Why the recovery key cannot be entered right now.
+    pub(crate) fn no_recovery_key_reason(&self) -> &'static str {
+        match no_recovery_key_reason(self.verify.security) {
+            Some(why) => why,
+            None if self.connection_lost() => Refusal::Unreached.long(),
+            None => Refusal::Unknown.long(),
+        }
     }
 
     /// A recovery key is on screen that the user has not said is saved: nothing may

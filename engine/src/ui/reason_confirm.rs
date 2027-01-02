@@ -56,7 +56,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reas
         Part::Gap,
         Part::Field(reason),
         Part::News(News {
-            text: form.error.clone().unwrap_or_default(),
+            text: app.or_unreached(form.error.clone().unwrap_or_default()),
             role: Role::Error,
             kept: 4,
         }),
