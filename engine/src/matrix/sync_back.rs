@@ -73,6 +73,9 @@ impl Returns {
         if let Some(at) = self.not_before {
             rt::sleep_until(at).await;
         }
+        // Whatever came while it was held back goes with this one. (What comes from here on does not:
+        // it is there for the next wait.)
+        self.told.borrow_and_update();
         self.is_due = false;
         self.not_before = Some(Instant::now() + self.at_most_every);
     }
@@ -134,7 +137,11 @@ mod tests {
         let next = tokio::time::timeout(HELD_BACK * 10, returns.next()).await;
         next.expect("what was held back is told all the same");
         assert!(first.elapsed() >= HELD_BACK);
-        assert!(!told(&mut returns).await, "three are one");
+        // (Were one left, it would be held back again, and come after that.)
+        let another = tokio::time::timeout(HELD_BACK * 2, returns.next()).await;
+        assert!(another.is_err(), "three are one");
+        sync.tell();
+        assert!(told(&mut returns).await, "one that comes later is told");
     }
 
     /// The end of the session is no return.
