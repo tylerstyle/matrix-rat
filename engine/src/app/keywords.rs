@@ -145,7 +145,7 @@ impl App {
         if pressed == Pressed::Waits {
             return;
         }
-        popup.error = None;
+        popup.made_way = popup.error.take();
         if pressed == Pressed::Asks {
             // Scrolled away from: which one it is about comes into view with the question.
             popup.place.reveal = true;
@@ -545,6 +545,48 @@ mod tests {
         let (col, row) = find(&screen(&mut app, &mut terminal), "alpha");
         app.on_event(click(col, row));
         assert_eq!(popup(&app).selected_keyword(), Some("alpha"));
+    }
+
+    /// The explanation makes way for a long reason. It came back as the question took the place of that,
+    /// and moved the button down, away from the second click.
+    #[test]
+    fn the_button_that_asks_stays_where_it_was_as_the_question_takes_the_place_of_an_error() {
+        let error = "Could not remove the keyword: the server did not answer or did not take it; \
+                     try again in a moment";
+        let many: Vec<String> = (0..20).map(|n| format!("word{n:02}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let mut without_explanation = 0;
+        for (list, at) in [(&["lunch"][..], 0), (&many, 0), (&many, 19)] {
+            for size in [(22, 60), (22, 41), (30, 20), (36, 16), (41, 23), (80, 24)] {
+                let (mut app, _, mut commands) = with_list(list);
+                let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+                let Some(Modal::Keywords(popup)) = &mut app.modal else {
+                    panic!("no keywords");
+                };
+                popup.select(at);
+                popup.place.reveal = true;
+                popup.error = Some(error.to_owned());
+                let text = screen(&mut app, &mut terminal);
+                without_explanation += usize::from(!text.contains("Messages with"));
+                let button = HitId::KeywordRemove(at);
+                let before = app.hits.rect_of(button).expect("the button");
+                app.on_event(click(before.x + 1, before.y));
+                assert!(app.window_asks().is_some(), "{size:?}: {text}");
+                let text = screen(&mut app, &mut terminal);
+                let now = app.hits.rect_of(button);
+                assert_eq!(now, Some(before), "{at}, {size:?}:\n{text}");
+                // The second click is for it.
+                app.clicks_apart();
+                app.is_seen();
+                app.on_event(click(before.x + 1, before.y));
+                let asked = sent(&mut commands);
+                assert!(
+                    matches!(&asked[..], [KeywordsCmd::Remove { .. }]),
+                    "{at}, {size:?}"
+                );
+            }
+        }
+        assert!(without_explanation >= 4, "{without_explanation}");
     }
 
     /// Twenty keywords on a screen of this size, the first one highlighted, and the list

@@ -45,11 +45,16 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
     if inner.width < 10 || inner.height < 3 {
         return;
     }
-    let (status, status_role) = status_text(state);
-    let status_rows = |free| match status_role == Role::Error {
-        true => rows_of_error(&status, inner.width, free),
-        false => 1,
+    let asked = match app.question() {
+        Some(About::Keyword(keyword)) => Some(keyword.clone()),
+        _ => None,
     };
+    let (status, status_role) = status_text(state);
+    let told = match asked {
+        Some(_) => state.made_way.as_deref(),
+        None => (status_role == Role::Error).then_some(&*status),
+    };
+    let status_rows = |free| told.map_or(1, |error| rows_of_error(error, inner.width, free));
     // Where the screen is low, the explanation makes way for the list. It stays when
     // there is room for it and a blank line, the field and a blank line, three rows of
     // the list, and the status line. It also makes way for why something did not work, if
@@ -89,10 +94,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
     state
         .place
         .show(rows, 1, state.list.as_ref().map_or(0, Vec::len));
-    let asked = match app.question() {
-        Some(About::Keyword(keyword)) => Some(keyword.clone()),
-        _ => None,
-    };
     let confirm_block: Option<(Vec<String>, Range<u16>)> = asked.as_ref().and_then(|keyword| {
         let prompt = confirm_prompt(keyword, app.key_bar);
         let lines = wrap_at_spaces(&prompt, inner.width as usize);

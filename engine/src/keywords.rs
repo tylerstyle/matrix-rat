@@ -90,6 +90,9 @@ pub struct KeywordsPopup {
     /// The request the worker is busy with, and what it is about.
     pub pending: Option<(u64, Pending)>,
     pub error: Option<String>,
+    /// The error that the question whether to remove a keyword took the place of. While it is asked the
+    /// window is laid out as if that were still there: the button to press again stays where it is.
+    pub made_way: Option<String>,
 }
 
 /// Neither the keywords nor what is being typed.
@@ -123,6 +126,7 @@ impl KeywordsPopup {
             place: Place::default(),
             pending: None,
             error: None,
+            made_way: None,
         }
     }
 
