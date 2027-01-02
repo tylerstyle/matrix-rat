@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::super::PendingDraftsLoad;
 use super::super::late::{ME, OLD, Run, Store};
 use crate::action::{Action, Pane};
@@ -279,6 +281,33 @@ fn a_quit_asks_a_slow_folder_again_also_for_a_message_on_its_way() {
     run.work();
     assert_eq!(run.held(), "");
     assert!(left.is_empty());
+}
+
+/// What the store refuses as the app closes is in no file if that is left alone: the log says so, by
+/// the number of drafts.
+#[test]
+fn a_draft_that_is_refused_last_and_cannot_be_in_the_file_is_logged() {
+    for loaded in [None, Some(PendingDraftsLoad::Locked)] {
+        let scope = ("!a:x".to_owned(), None);
+        let mut run = Run::not_logged_in(Store::default(), scope);
+        run.app.drafts_file_was_read(ME, loaded);
+        run.log_in();
+        run.answer();
+        run.store.full = true;
+        run.type_text("mine");
+        run.pause();
+        let log = crate::logging::logged("matrix_rat=warn", || {
+            assert!(run.app.take_pending_drafts_at_close().is_none());
+        });
+        assert!(log.contains("count=1") && !log.contains("mine"), "{log}");
+        run.store.full = false;
+        run.app.retry_unsaved_drafts(Duration::ZERO);
+        run.work();
+        let log = crate::logging::logged("matrix_rat=warn", || {
+            assert!(run.app.take_pending_drafts_at_close().is_none());
+        });
+        assert_eq!(log, "");
+    }
 }
 
 /// A folder that did not answer is asked once more at the quit only for a run that has given the

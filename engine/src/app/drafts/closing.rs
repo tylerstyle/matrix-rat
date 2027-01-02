@@ -20,7 +20,15 @@ impl App {
             && !self.logged_out
             && !self.offline_drafts.file_is_last
         {
-            for (scope, text) in self.refused_drafts() {
+            let refused = self.refused_drafts();
+            let file = &self.offline_drafts;
+            if !refused.is_empty() && (file.file_locked || file.is_file_late_for(&owner)) {
+                tracing::warn!(
+                    count = refused.len(),
+                    "skipping pending offline drafts write because an existing drafts file is locked or did not answer"
+                );
+            }
+            for (scope, text) in refused {
                 let draft = OfflineDraft {
                     text: self.drafts.to_store(&scope, text),
                     below_stored: !self.drafts.told.contains(&scope),
@@ -183,7 +191,10 @@ impl App {
                 self.offline_drafts.clear_file_locked();
                 self.offline_drafts.file_is_not_late_for(owner);
             }
-            Some(PendingDraftsLoad::Locked) => self.offline_drafts.mark_file_locked(),
+            Some(PendingDraftsLoad::Locked) => {
+                self.offline_drafts.mark_file_locked();
+                self.offline_drafts.file_is_not_late_for(owner);
+            }
             None => self.offline_drafts.file_is_late_for(owner),
         }
     }
